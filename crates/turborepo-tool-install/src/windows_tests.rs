@@ -2,7 +2,13 @@
 //! may be able to change what a seal vouches for.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{cell::Cell, process::Command};
+use std::{
+    cell::Cell,
+    io::{BufRead, BufReader, Read},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
 
 use super::*;
 
@@ -86,7 +92,12 @@ fn canonical_repo(f: &Fixture) -> PathBuf {
 fn archive_tool() -> Tool {
     Tool {
         id: "probe".into(),
-        executables: BTreeMap::from([("probe".into(), "bin/probe.exe".into())]),
+        executables: BTreeMap::from([(
+            "probe".into(),
+            Export::InPlace {
+                in_place: "bin/probe.exe".into(),
+            },
+        )]),
         ..tool()
     }
 }
@@ -98,6 +109,7 @@ fn install(f: &Fixture, tool: Tool) -> PathBuf {
         populate(root)?;
         fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE)?;
         fs::write(root.join("bin").join("data.txt"), "data")?;
+        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 5\r\n")?;
         Ok(())
     };
     let session = f.store.begin_setup(f.repo.path(), Reuse::Sealed).unwrap();
@@ -121,6 +133,86 @@ fn an_archive_executable_runs_from_its_own_tree() {
     assert_eq!(output.status.code(), Some(7), "{stderr}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().collect::<Vec<_>>(), arguments);
+}
+
+#[test]
+fn ending_the_launcher_ends_the_program_it_started() {
+    let f = fixture();
+    let bin = install(&f, archive_tool());
+    let mut launcher = Command::new(bin.join("probe.exe"))
+        .arg("wait")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The program runs until this closes, and `Child::wait` would close it.
+    let stdin = launcher.stdin.take();
+    let mut stdout = BufReader::new(launcher.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "wait", "the program is running");
+    launcher.kill().unwrap();
+    launcher.wait().unwrap();
+    // The program holds the other end of this pipe for as long as it runs.
+    let (ended, end) = mpsc::channel();
+    std::thread::spawn(move || ended.send(stdout.read_to_string(&mut line)));
+    let ended = end.recv_timeout(Duration::from_secs(10));
+    drop(stdin);
+    assert!(ended.is_ok(), "the program outlived its launcher");
+}
+
+#[test]
+fn file_exports_are_still_hard_links_and_forwarders() {
+    let f = fixture();
+    let executables = [("tool", "bin/tool.exe"), ("helper", "bin/helper.cmd")];
+    let files = Tool {
+        executables: BTreeMap::from(executables.map(|(name, path)| (name.into(), path.into()))),
+        ..tool()
+    };
+    let bin = install(&f, files.clone());
+    let tree = f.store.sealed_tree(&files).unwrap().unwrap().join("bin");
+    assert!(same_file::is_same_file(bin.join("tool.exe"), tree.join("tool.exe")).unwrap());
+    let forwarder = fs::read_to_string(bin.join("helper.cmd")).unwrap();
+    assert!(forwarder.contains(tree.join("helper.cmd").to_str().unwrap()));
+    let status = Command::new("cmd")
+        .args(["/d", "/c", "helper"])
+        .env("PATH", &bin)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(5));
+}
+
+#[test]
+fn a_launcher_whose_bytes_changed_is_damage_that_setup_repairs() {
+    let f = fixture();
+    let bin = install(&f, archive_tool());
+    let selection = Selection::new(vec![archive_tool()]).unwrap();
+    f.store.check(&selection).unwrap();
+    // The same program with another target.
+    let other = launcher::windows_launcher(r"C:\Windows\System32\whoami.exe");
+    fs::write(bin.join("probe.exe"), other).unwrap();
+    assert!(matches!(f.store.check(&selection), Err(Error::Damaged(_))));
+    let activated = f.store.activate(&canonical_repo(&f), selection.key());
+    assert!(matches!(activated, Err(Error::Damaged(_))));
+    install(&f, archive_tool());
+    f.store.check(&selection).unwrap();
+}
+
+#[test]
+fn a_launcher_without_a_target_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let malformed: &[u8] = b"\xff\xff\xff\xffturbo-launcher\0";
+    for (name, trailer) in [("bare.exe", &[][..]), ("malformed.exe", malformed)] {
+        let path = dir.path().join(name);
+        fs::write(&path, [launcher::PROGRAM, trailer].concat()).unwrap();
+        let output = Command::new(&path).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(126), "{stderr}");
+        assert!(
+            stderr.starts_with("turbo launcher: its file names"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

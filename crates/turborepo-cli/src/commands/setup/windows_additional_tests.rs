@@ -76,7 +76,7 @@ fn additional_tools_export_and_find_resources_then_repeat_offline_and_remove() {
     let path = f.activation().path(Some(system32().as_os_str())).unwrap();
     // The `.cmd` forwarder runs the real launcher, so `%~dp0` is its tree.
     assert_eq!(exit_code(&path, "fixture"), Some(5));
-    // PATHEXT lookup is case-insensitive and reaches the `.exe` hard link.
+    // PATHEXT lookup is case-insensitive and reaches the `.exe` launcher.
     assert_eq!(exit_code(&path, "FIXTURE-EXE /d /c exit 9"), Some(9));
     // An archive's `.exe` finds the files beside it, as Zig finds its `lib`.
     assert_eq!(exit_code(&path, "fixture-in-place"), Some(7));

@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Export, Staging, Tool, TreeRef, UserStore, VarValue, create_directory, directory,
-    is_sha256, make_read_only, owner_only_directory, read_bounded, real_directory, relative_path,
-    repo_turbo::RepoTurbo, selection, sha256_hex, shim_name, sync_directory, sync_tree, tree_hash,
-    validate_tools, write_private,
+    is_sha256, launcher, make_read_only, owner_only_directory, read_bounded, real_directory,
+    relative_path, repo_turbo::RepoTurbo, selection, sha256_hex, shim_name, sync_directory,
+    sync_tree, tree_hash, validate_tools, write_private,
 };
 
 /// Bump when the store's tree layout or seal changes. A change in how one
@@ -96,9 +96,7 @@ impl Selection {
     pub fn new(mut tools: Vec<Tool>) -> Result<Self, Error> {
         validate_tools(&tools)?;
         tools.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut bytes = format!("turbo-env\0{ENV_REVISION}\0").into_bytes();
-        bytes.extend(serde_json::to_vec(&tools)?);
-        let key = EnvKey(sha256_hex(&bytes));
+        let key = env_key(&tools, launcher::PROGRAM)?;
         let trees = (tools.iter())
             .map(|tool| Ok((tool.id.clone(), TreeId::of(tool)?.key)))
             .collect::<Result<_, Error>>()?;
@@ -117,6 +115,20 @@ impl Selection {
     pub fn key(&self) -> &EnvKey {
         &self.key
     }
+}
+
+/// The key of the environment for the sorted `tools`. An environment with an
+/// in-place export may hold launchers, so the `launcher` program is part of
+/// its key: no turbo shares an environment whose launchers another built.
+fn env_key(tools: &[Tool], launcher: &[u8]) -> Result<EnvKey, Error> {
+    let mut bytes = format!("turbo-env\0{ENV_REVISION}\0").into_bytes();
+    bytes.extend(serde_json::to_vec(tools)?);
+    let in_place = |export: &Export| matches!(export, Export::InPlace { .. });
+    if (tools.iter()).any(|tool| tool.executables.values().any(in_place)) {
+        bytes.extend(b"\0launcher\0");
+        bytes.extend(sha256_hex(launcher).as_bytes());
+    }
+    Ok(EnvKey(sha256_hex(&bytes)))
 }
 
 /// Everything that makes a tree's bytes: the verified artifact and how its
@@ -528,21 +540,31 @@ impl UserStore {
                 // Forwarders interpolate the root into a batch line.
                 (!root.contains(['%', '!', '"'])).then(|| root.to_owned())
             };
+            let tree_file = |path: &str| {
+                let key = selection.tree_key(&tool.id);
+                let root = self.tree_root(key.ok_or(Error::InvalidInventory)?);
+                Ok::<_, Error>(root.join(relative_path(path)))
+            };
             Ok(match export {
                 Export::File(path) if crate::windows_kind(path)? == "exe" => {
-                    let key = selection
-                        .tree_key(&tool.id)
-                        .ok_or(Error::InvalidInventory)?;
-                    Shim::HardLink(self.tree_root(key).join(relative_path(path)))
+                    Shim::HardLink(tree_file(path)?)
                 }
-                Export::File(path) => Shim::Script(selection::windows_forwarder(
-                    &crate::Launch {
-                        program: TreeRef::new(tool.id.clone(), path.clone()),
-                        args: Vec::new(),
-                        dyld_fallback: None,
-                    },
-                    tree,
-                )?),
+                Export::InPlace { in_place: path } if crate::windows_kind(path)? == "exe" => {
+                    let target = tree_file(path)?;
+                    let target = target.to_str().ok_or(Error::InvalidInventory)?;
+                    Shim::Launcher(launcher::windows_launcher(target))
+                }
+                // A forwarder runs its `.cmd` by its tree path, so in place.
+                Export::File(path) | Export::InPlace { in_place: path } => {
+                    Shim::Script(selection::windows_forwarder(
+                        &crate::Launch {
+                            program: TreeRef::new(tool.id.clone(), path.clone()),
+                            args: Vec::new(),
+                            dyld_fallback: None,
+                        },
+                        tree,
+                    )?)
+                }
                 Export::Launch(launch) => Shim::Script(selection::windows_forwarder(launch, tree)?),
             })
         }
@@ -555,7 +577,7 @@ impl UserStore {
                 None => format!("envs/{}/unselected/{id}", selection.key()),
             };
             Ok(match export {
-                Export::File(path) => Shim::Link(
+                Export::File(path) | Export::InPlace { in_place: path } => Shim::Link(
                     Path::new("../../..")
                         .join(tree(&tool.id))
                         .join(relative_path(path)),
@@ -815,10 +837,14 @@ enum Shim {
     #[cfg(not(windows))]
     Link(PathBuf),
     /// A hard link to this tree file, on the store's volume. The image path
-    /// becomes `bin\name.exe`, so `.exe` exports must not load adjacent
-    /// resources.
+    /// becomes `bin\name.exe`, so an `.exe` that loads adjacent resources
+    /// must be an [`Export::InPlace`].
     #[cfg(windows)]
     HardLink(PathBuf),
+    /// A generated launcher with these bytes: the launcher program followed
+    /// by the absolute path of the tree file that it starts.
+    #[cfg(windows)]
+    Launcher(Vec<u8>),
     /// A generated script with these bytes.
     Script(Vec<u8>),
 }
@@ -835,6 +861,8 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
         }
         #[cfg(windows)]
         Shim::HardLink(target) => Ok(fs::hard_link(target, path)?),
+        #[cfg(windows)]
+        Shim::Launcher(bytes) => make_shim(path, Shim::Script(bytes)),
         Shim::Script(bytes) => {
             use std::io::Write;
             OpenOptions::new()
@@ -869,6 +897,8 @@ fn check_shim(path: &Path, shim: Shim) -> Result<bool, Error> {
         Shim::Link(target) => metadata.file_type().is_symlink() && fs::read_link(path)? == target,
         #[cfg(windows)]
         Shim::HardLink(target) => regular && same_file::is_same_file(path, target)?,
+        #[cfg(windows)]
+        Shim::Launcher(bytes) => regular && fs::read(path)? == bytes,
         Shim::Script(bytes) => {
             regular && fs::read(path)? == bytes && {
                 #[cfg(unix)]
@@ -881,4 +911,35 @@ fn check_shim(path: &Path, shim: Shim) -> Result<bool, Error> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_environment_with_an_in_place_export_is_keyed_by_the_launcher() {
+        let tool = |export: Export| Tool {
+            id: "tool".into(),
+            version: "1.2.3".into(),
+            platform: "windows-x64".into(),
+            artifact_sha256: "a".repeat(64),
+            executables: BTreeMap::from([("tool".into(), export)]),
+            vars: BTreeMap::new(),
+            staging: Staging::new("fixture", 1, &()).unwrap(),
+        };
+        let key = |export, launcher: &str| env_key(&[tool(export)], launcher.as_bytes()).unwrap();
+        let in_place = || Export::InPlace {
+            in_place: "tool.exe".into(),
+        };
+        // Two turbo builds whose launcher programs differ never share an
+        // environment that holds a launcher.
+        assert_ne!(key(in_place(), "one build"), key(in_place(), "another"));
+        assert_eq!(key(in_place(), "one build"), key(in_place(), "one build"));
+        // Every other environment keeps its key, whatever the launcher is.
+        let file = || Export::File("tool.exe".into());
+        assert_eq!(key(file(), "one build"), key(file(), "another"));
+        let selection = Selection::new(vec![tool(file())]).unwrap();
+        assert_eq!(selection.key(), &key(file(), "one build"));
+    }
 }

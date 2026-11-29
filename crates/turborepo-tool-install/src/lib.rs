@@ -7,7 +7,8 @@
 //! without reading trees. The store is NOT authorization: callers bind a
 //! repository to an environment with their own user-owned evidence. Managed
 //! paths reject symlinks; staging is private. Windows exports are `.exe`
-//! hard links or generated `.cmd` forwarders found through PATHEXT.
+//! hard links, generated `.exe` launchers or generated `.cmd` forwarders,
+//! found through PATHEXT.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +19,7 @@ use std::{
 
 #[cfg(windows)]
 pub mod dacl;
+mod launcher;
 mod repo_turbo;
 mod selection;
 mod store;
@@ -327,7 +329,9 @@ fn windows_kind(path: &str) -> Result<&'static str, Error> {
 fn shim_name(name: &str, export: &Export) -> Result<String, Error> {
     #[cfg(windows)]
     return Ok(match export {
-        Export::File(path) => format!("{name}.{}", windows_kind(path)?),
+        Export::File(path) | Export::InPlace { in_place: path } => {
+            format!("{name}.{}", windows_kind(path)?)
+        }
         Export::Launch(_) => format!("{name}.cmd"),
     });
     #[cfg(not(windows))]
