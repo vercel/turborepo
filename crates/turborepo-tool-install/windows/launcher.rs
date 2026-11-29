@@ -22,7 +22,8 @@ struct StartupInfo {
     reserved: *mut u16,
     desktop: *mut u16,
     title: *mut u16,
-    window_and_flags: [u32; 8],
+    window: [u32; 7],
+    flags: u32,
     show_window: u16,
     reserved2_size: u16,
     reserved2: *mut u8,
@@ -56,6 +57,9 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 /// `JobObjectExtendedLimitInformation`.
 const JOB_LIMITS: i32 = 9;
 const CREATE_SUSPENDED: u32 = 0x4;
+const STARTF_USESTDHANDLES: u32 = 0x100;
+const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
 const CTRL_BREAK_EVENT: u32 = 1;
 const INFINITE: u32 = u32::MAX;
 
@@ -63,6 +67,17 @@ const INFINITE: u32 = u32::MAX;
 unsafe extern "system" {
     fn GetCommandLineW() -> *mut u16;
     fn GetStartupInfoW(startup: *mut StartupInfo);
+    fn GetStdHandle(id: u32) -> Handle;
+    fn GetCurrentProcess() -> Handle;
+    fn DuplicateHandle(
+        source_process: Handle,
+        source: Handle,
+        target_process: Handle,
+        target: *mut Handle,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
     fn SetConsoleCtrlHandler(handler: unsafe extern "system" fn(u32) -> i32, add: i32) -> i32;
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
@@ -87,11 +102,6 @@ unsafe extern "system" {
 fn fail(reason: impl Display) -> ! {
     eprintln!("turbo launcher: {reason}");
     process::exit(CANNOT_RUN)
-}
-
-/// [`fail`] with the last error of a Windows function.
-fn fail_os(action: impl Display) -> ! {
-    fail(format_args!("{action}: {}", io::Error::last_os_error()))
 }
 
 /// The target path from this file's trailer.
@@ -128,6 +138,18 @@ fn main() {
 
         let mut startup: StartupInfo = mem::zeroed();
         GetStartupInfoW(&mut startup);
+        // The launcher's standard handles may not be inheritable: Windows
+        // copies them as they are into a process whose parent named none and
+        // let it inherit nothing. The target gets inheritable copies of the
+        // three. A handle that cannot be copied passes as it is.
+        let process = GetCurrentProcess();
+        for (index, copy) in startup.standard_handles.iter_mut().enumerate() {
+            let own = GetStdHandle(STD_INPUT_HANDLE - index as u32);
+            if DuplicateHandle(process, own, process, copy, 0, 1, DUPLICATE_SAME_ACCESS) == 0 {
+                *copy = own;
+            }
+        }
+        startup.flags |= STARTF_USESTDHANDLES;
         let mut started: ProcessInfo = mem::zeroed();
         // The original command line, unparsed: the target splits it by its
         // own rules, which re-quoted arguments might not survive. Suspended,
@@ -146,7 +168,8 @@ fn main() {
             &mut started,
         );
         if created == 0 {
-            fail_os(format_args!("cannot start {target}"));
+            let error = io::Error::last_os_error();
+            fail(format_args!("cannot start {target}: {error}"));
         }
         // `turbo run` stops a task by ending the process it started, which is
         // this launcher. Closing the job's only handle then ends the target.

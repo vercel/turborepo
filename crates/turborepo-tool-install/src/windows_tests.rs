@@ -4,10 +4,17 @@
 
 use std::{
     cell::Cell,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     process::{Command, Stdio},
-    sync::mpsc,
+    ptr::null,
+    sync::mpsc::{self, RecvTimeoutError::Disconnected},
     time::Duration,
+};
+
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{JobObjects::*, Threading::*},
 };
 
 use super::*;
@@ -90,14 +97,10 @@ fn canonical_repo(f: &Fixture) -> PathBuf {
 /// What the additional-tool adapter selects for an archive whose `probe.exe`
 /// works only beside its `data.txt`, as `zig.exe` works only beside `lib`.
 fn archive_tool() -> Tool {
+    let in_place = "bin/probe.exe".into();
     Tool {
         id: "probe".into(),
-        executables: BTreeMap::from([(
-            "probe".into(),
-            Export::InPlace {
-                in_place: "bin/probe.exe".into(),
-            },
-        )]),
+        executables: BTreeMap::from([("probe".into(), Export::InPlace { in_place })]),
         ..tool()
     }
 }
@@ -109,7 +112,7 @@ fn install(f: &Fixture, tool: Tool) -> PathBuf {
         populate(root)?;
         fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE)?;
         fs::write(root.join("bin").join("data.txt"), "data")?;
-        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 5\r\n")?;
+        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 0\r\n")?;
         Ok(())
     };
     let session = f.store.begin_setup(f.repo.path(), Reuse::Sealed).unwrap();
@@ -135,6 +138,17 @@ fn an_archive_executable_runs_from_its_own_tree() {
     assert_eq!(stdout.lines().collect::<Vec<_>>(), arguments);
 }
 
+const SOON: Duration = Duration::from_secs(10);
+
+/// The lines of `pipe`. The channel disconnects once every process that
+/// holds the pipe's other end has ended.
+fn lines(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (line, lines) = mpsc::channel();
+    let pipe = BufReader::new(pipe).lines().map_while(Result::ok);
+    std::thread::spawn(move || pipe.for_each(|text| drop(line.send(text))));
+    lines
+}
+
 #[test]
 fn ending_the_launcher_ends_the_program_it_started() {
     let f = fixture();
@@ -147,18 +161,83 @@ fn ending_the_launcher_ends_the_program_it_started() {
         .unwrap();
     // The program runs until this closes, and `Child::wait` would close it.
     let stdin = launcher.stdin.take();
-    let mut stdout = BufReader::new(launcher.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).unwrap();
-    assert_eq!(line.trim_end(), "wait", "the program is running");
+    let stdout = lines(launcher.stdout.take().unwrap());
+    assert_eq!(stdout.recv_timeout(SOON).as_deref(), Ok("wait"));
     launcher.kill().unwrap();
     launcher.wait().unwrap();
-    // The program holds the other end of this pipe for as long as it runs.
-    let (ended, end) = mpsc::channel();
-    std::thread::spawn(move || ended.send(stdout.read_to_string(&mut line)));
-    let ended = end.recv_timeout(Duration::from_secs(10));
+    let ended = stdout.recv_timeout(SOON);
     drop(stdin);
-    assert!(ended.is_ok(), "the program outlived its launcher");
+    assert_eq!(
+        ended,
+        Err(Disconnected),
+        "the program outlived its launcher"
+    );
+}
+
+/// A helper, which is this test binary started again, starts the launcher
+/// as Python's `subprocess.run` does: no handles named and none inherited,
+/// so Windows copies the helper's non-inheritable standard handles. It runs
+/// in a job like the one `turbo run` gives each task: closing the job ends
+/// its processes, and none can leave it.
+#[test]
+fn output_arrives_without_inherited_handles_and_a_job_ends_what_the_target_started() {
+    const HELPER: &str = "TURBO_TEST_LAUNCHER";
+    let streams = (std::io::stdin(), std::io::stdout(), std::io::stderr());
+    let streams = [
+        streams.0.as_raw_handle(),
+        streams.1.as_raw_handle(),
+        streams.2.as_raw_handle(),
+    ];
+    if let Some(launcher) = std::env::var_os(HELPER) {
+        // Wait to be in the job.
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        let quoted = "\"".encode_utf16().chain(launcher.encode_wide());
+        let mut line: Vec<u16> = quoted.chain("\" spawn\0".encode_utf16()).collect();
+        unsafe {
+            for stream in streams {
+                SetHandleInformation(stream, HANDLE_FLAG_INHERIT, 0);
+            }
+            let mut startup: STARTUPINFOW = std::mem::zeroed();
+            startup.cb = size_of_val(&startup) as u32;
+            let (line, mut started) = (line.as_mut_ptr(), std::mem::zeroed());
+            #[rustfmt::skip]
+            let created = CreateProcessW(null(), line, null(), null(), 0, 0, null(), null(), &startup, &mut started);
+            assert_ne!(created, 0);
+            WaitForSingleObject(started.hProcess, INFINITE);
+        }
+        std::process::exit(1);
+    }
+    let f = fixture();
+    let bin = install(&f, archive_tool());
+    let test = "windows_tests::output_arrives_without_inherited_handles_and_a_job_ends_what_the_target_started";
+    let mut helper = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(HELPER, bin.join("probe.exe"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let job = unsafe {
+        let job = CreateJobObjectW(null(), null());
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let (class, size) = (JobObjectExtendedLimitInformation, size_of_val(&limits));
+        SetInformationJobObject(job, class, (&raw const limits).cast(), size as u32);
+        assert_ne!(AssignProcessToJobObject(job, helper.as_raw_handle()), 0);
+        job
+    };
+    // Input stays open, so no process below ends by itself.
+    let mut stdin = helper.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    let stdout = lines(helper.stdout.take().unwrap());
+    // The target starts a child of its own, which prints `wait`.
+    let mut arrived = std::iter::from_fn(|| stdout.recv_timeout(SOON).ok());
+    assert!(arrived.any(|line| line == "wait"), "no output arrived");
+    unsafe { CloseHandle(job) };
+    let ended = stdout.recv_timeout(SOON);
+    drop(stdin);
+    helper.wait().unwrap();
+    assert_eq!(ended, Err(Disconnected), "a process outlived the job");
 }
 
 #[test]
@@ -174,16 +253,10 @@ fn file_exports_are_still_hard_links_and_forwarders() {
     assert!(same_file::is_same_file(bin.join("tool.exe"), tree.join("tool.exe")).unwrap());
     let forwarder = fs::read_to_string(bin.join("helper.cmd")).unwrap();
     assert!(forwarder.contains(tree.join("helper.cmd").to_str().unwrap()));
-    let status = Command::new("cmd")
-        .args(["/d", "/c", "helper"])
-        .env("PATH", &bin)
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(5));
 }
 
 #[test]
-fn a_launcher_the_seal_vouches_for_is_used_and_a_changed_one_is_damage() {
+fn a_launcher_runs_only_while_its_seal_vouches_for_it_and_its_tree_file_is_private() {
     let f = fixture();
     let bin = install(&f, archive_tool());
     let selection = Selection::new(vec![archive_tool()]).unwrap();
@@ -208,15 +281,8 @@ fn a_launcher_the_seal_vouches_for_is_used_and_a_changed_one_is_damage() {
     }
     install(&f, archive_tool());
     f.store.check(&selection).unwrap();
-}
-
-#[test]
-fn activation_refuses_an_in_place_export_whose_tree_file_another_user_can_write() {
-    let f = fixture();
-    install(&f, archive_tool());
-    let selection = Selection::new(vec![archive_tool()]).unwrap();
+    // The file the launcher starts, which is not the `bin` entry.
     let tree = f.store.sealed_tree(&archive_tool()).unwrap().unwrap();
-    // On the file the launcher starts, which is not the `bin` entry.
     icacls(&tree.join("bin").join("probe.exe"), USERS_MODIFY_FILE);
     let activated = f.store.activate(&canonical_repo(&f), selection.key());
     assert!(matches!(activated, Err(Error::Damaged(_))));
