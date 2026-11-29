@@ -379,6 +379,18 @@ fn check_reports_an_environment_that_was_never_installed() {
 }
 
 #[test]
+fn an_environment_without_a_launcher_is_sealed_as_it_always_was() {
+    let (f, repo, tools) = (fixture(), repo(), [tool("alpha")]);
+    let ensured = ensure(&f.store, repo.path(), &tools, &Cell::new(0));
+    let seal = f.store.env_dir(&ensured.env).join("seal.json");
+    let tools = serde_json::to_string(&tools).unwrap();
+    assert_eq!(
+        fs::read_to_string(seal).unwrap(),
+        format!(r#"{{"schema":1,"tools":{tools}}}"#)
+    );
+}
+
+#[test]
 fn setups_racing_on_the_same_missing_tree_both_succeed_and_leave_one_tree() {
     let f = fixture();
     let repos = [repo(), repo()];

@@ -8,11 +8,10 @@ pub(crate) const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/laun
 #[cfg(not(windows))]
 pub(crate) const PROGRAM: &[u8] = &[];
 
-/// A launcher that starts the file at the absolute path `target`: the
-/// program, then the trailer it reads from the end of its own file.
-#[cfg(windows)]
-pub(crate) fn windows_launcher(target: &str) -> Vec<u8> {
-    let mut bytes = PROGRAM.to_vec();
+/// The trailer that names the absolute path `target`. A launcher is the
+/// program, then the trailer, which it reads from the end of its own file.
+pub(crate) fn trailer(target: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
     bytes.extend(target.as_bytes());
     bytes.extend((target.len() as u32).to_le_bytes());
     bytes.extend(b"turbo-launcher\0");

@@ -22,10 +22,6 @@ fn compile(program: &str) -> Result<(), Box<dyn Error>> {
         .arg(format!("{program}.rs"))
         .args(["--edition=2024", "--crate-type=bin"])
         .args(["-Copt-level=s", "-Cpanic=abort"])
-        // The launcher's bytes are part of an environment's key, so one
-        // toolchain must always build the same bytes. By default the MSVC
-        // linker stamps the build time into them and writes a debug file.
-        .args(["-Clink-arg=/DEBUG:NONE", "-Clink-arg=/Brepro"])
         // A clean Windows machine has no C runtime DLL.
         .arg("-Ctarget-feature=+crt-static")
         .arg(format!("--target={}", env::var("TARGET")?))

@@ -96,7 +96,9 @@ impl Selection {
     pub fn new(mut tools: Vec<Tool>) -> Result<Self, Error> {
         validate_tools(&tools)?;
         tools.sort_by(|a, b| a.id.cmp(&b.id));
-        let key = env_key(&tools, launcher::PROGRAM)?;
+        let mut bytes = format!("turbo-env\0{ENV_REVISION}\0").into_bytes();
+        bytes.extend(serde_json::to_vec(&tools)?);
+        let key = EnvKey(sha256_hex(&bytes));
         let trees = (tools.iter())
             .map(|tool| Ok((tool.id.clone(), TreeId::of(tool)?.key)))
             .collect::<Result<_, Error>>()?;
@@ -115,20 +117,6 @@ impl Selection {
     pub fn key(&self) -> &EnvKey {
         &self.key
     }
-}
-
-/// The key of the environment for the sorted `tools`. An environment with an
-/// in-place export may hold launchers, so the `launcher` program is part of
-/// its key: no turbo shares an environment whose launchers another built.
-fn env_key(tools: &[Tool], launcher: &[u8]) -> Result<EnvKey, Error> {
-    let mut bytes = format!("turbo-env\0{ENV_REVISION}\0").into_bytes();
-    bytes.extend(serde_json::to_vec(tools)?);
-    let in_place = |export: &Export| matches!(export, Export::InPlace { .. });
-    if (tools.iter()).any(|tool| tool.executables.values().any(in_place)) {
-        bytes.extend(b"\0launcher\0");
-        bytes.extend(sha256_hex(launcher).as_bytes());
-    }
-    Ok(EnvKey(sha256_hex(&bytes)))
 }
 
 /// Everything that makes a tree's bytes: the verified artifact and how its
@@ -182,6 +170,11 @@ struct TreeSeal {
 struct EnvSeal {
     schema: u32,
     tools: Vec<Tool>,
+    /// The SHA-256 of the launcher program in `bin`, when `bin` has launchers.
+    /// It vouches for those bytes as a tree's seal vouches for the tree, so
+    /// a turbo that embeds another launcher program still uses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launcher_sha256: Option<String>,
 }
 
 enum TreeState {
@@ -318,12 +311,12 @@ impl UserStore {
     /// evidence.
     pub fn activate(&self, repo: &Path, env: &EnvKey) -> Result<Activation, Error> {
         let dir = self.env_dir(env);
-        let selection = self
+        let (selection, launcher) = self
             .env_seal(&dir, env)?
             .ok_or_else(|| Error::NotInstalled(format!("environment {env}")))?;
         // A missing shim must fail closed, never fall through to a host tool
         // later on PATH. Shims and seals only: O(exports), no tree contents.
-        if !self.env_bin_matches(&selection, &dir.join("bin"))? {
+        if !self.env_bin_matches(&selection, &dir.join("bin"), launcher.as_deref())? {
             return Err(Error::Damaged(format!("environment {env}")));
         }
         for tool in selection.tools() {
@@ -387,7 +380,8 @@ impl UserStore {
     /// The selection environment `env` was sealed with, for reports. `None`
     /// when the environment is gone. Reads only the seal.
     pub fn sealed_selection(&self, env: &EnvKey) -> Result<Option<Selection>, Error> {
-        self.env_seal(&self.env_dir(env), env)
+        let sealed = self.env_seal(&self.env_dir(env), env)?;
+        Ok(sealed.map(|(selection, _)| selection))
     }
 
     /// The root of the tree plain setup would reuse for `tool`, for reports
@@ -436,9 +430,9 @@ impl UserStore {
         }
         let dir = self.env_dir(selection.key());
         let label = || format!("environment {}", selection.key());
-        self.env_seal(&dir, selection.key())?
-            .ok_or_else(|| Error::NotInstalled(label()))?;
-        if !self.env_bin_matches(selection, &dir.join("bin"))? {
+        let sealed = self.env_seal(&dir, selection.key())?;
+        let (_, launcher) = sealed.ok_or_else(|| Error::NotInstalled(label()))?;
+        if !self.env_bin_matches(selection, &dir.join("bin"), launcher.as_deref())? {
             return Err(Error::Damaged(label()));
         }
         Ok(())
@@ -483,9 +477,14 @@ impl UserStore {
         }
     }
 
-    /// The selection an environment directory seals, when its seal names
-    /// exactly `key` and `bin` is a real directory.
-    pub(crate) fn env_seal(&self, dir: &Path, key: &EnvKey) -> Result<Option<Selection>, Error> {
+    /// The selection an environment directory seals and the launcher hash
+    /// sealed with it, when its seal names exactly `key` and `bin` is a real
+    /// directory.
+    fn env_seal(
+        &self,
+        dir: &Path,
+        key: &EnvKey,
+    ) -> Result<Option<(Selection, Option<String>)>, Error> {
         let bytes = match read_bounded(&dir.join("seal.json")) {
             Ok(bytes) => bytes,
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -502,20 +501,37 @@ impl UserStore {
             return Ok(None);
         }
         match real_directory(&dir.join("bin")) {
-            Ok(()) => Ok(Some(selection)),
+            Ok(()) => Ok(Some((selection, seal.launcher_sha256))),
             Err(Error::UnsafePath) => Ok(None),
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Exactly the rendered shims, and nothing else, in `bin`.
-    fn env_bin_matches(&self, selection: &Selection, bin: &Path) -> Result<bool, Error> {
+    /// Whether `dir` is a sealed environment for `selection` with its shims.
+    fn env_usable(&self, selection: &Selection, dir: &Path) -> Result<bool, Error> {
+        Ok(match self.env_seal(dir, selection.key())? {
+            Some((_, launcher)) => {
+                self.env_bin_matches(selection, &dir.join("bin"), launcher.as_deref())?
+            }
+            None => false,
+        })
+    }
+
+    /// Exactly the rendered shims, and nothing else, in `bin`. `launcher` is
+    /// the sealed hash of the launcher program.
+    fn env_bin_matches(
+        &self,
+        selection: &Selection,
+        bin: &Path,
+        launcher: Option<&str>,
+    ) -> Result<bool, Error> {
         let mut expected = BTreeSet::new();
         for tool in selection.tools() {
             for (name, export) in &tool.executables {
                 let name = shim_name(name, export)?;
-                match check_shim(&bin.join(&name), self.shim(selection, tool, export)?) {
+                let shim = self.shim(selection, tool, export)?;
+                match check_shim(&bin.join(&name), shim, launcher) {
                     Ok(true) => {}
                     Ok(false) => return Ok(false),
                     Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -552,7 +568,7 @@ impl UserStore {
                 Export::InPlace { in_place: path } if crate::windows_kind(path)? == "exe" => {
                     let target = tree_file(path)?;
                     let target = target.to_str().ok_or(Error::InvalidInventory)?;
-                    Shim::Launcher(launcher::windows_launcher(target))
+                    Shim::Launcher(target.to_owned())
                 }
                 // A forwarder runs its `.cmd` by its tree path, so in place.
                 Export::File(path) | Export::InPlace { in_place: path } => {
@@ -661,9 +677,7 @@ impl SetupSession<'_> {
         let dir = self.store.env_dir(selection.key());
         // Shims are checked every time, as activation checks them: a damaged
         // env that run/exec reject must be one plain setup repairs.
-        let usable = self.store.env_seal(&dir, selection.key())?.is_some()
-            && self.store.env_bin_matches(selection, &dir.join("bin"))?;
-        if !usable {
+        if !self.store.env_usable(selection, &dir)? {
             self.install_env(selection, &dir)?;
         }
         record(selection.key())?;
@@ -709,28 +723,30 @@ impl SetupSession<'_> {
         let staged = staging(&self.store.tmp(), "env-")?;
         let bin = staged.path().join("bin");
         directory(&bin)?;
+        let mut launcher_sha256 = None;
         for tool in selection.tools() {
             crate::check_executables(tool, |id| {
                 selection.tree_key(id).map(|key| self.store.tree_root(key))
             })?;
             for (name, export) in &tool.executables {
-                make_shim(
-                    &bin.join(shim_name(name, export)?),
-                    self.store.shim(selection, tool, export)?,
-                )?;
+                let shim = self.store.shim(selection, tool, export)?;
+                if matches!(shim, Shim::Launcher(_)) {
+                    launcher_sha256 = Some(sha256_hex(launcher::PROGRAM));
+                }
+                make_shim(&bin.join(shim_name(name, export)?), shim)?;
             }
         }
         let seal = EnvSeal {
             schema: SEAL_SCHEMA,
             tools: selection.tools().to_vec(),
+            launcher_sha256,
         };
         write_private(
             &staged.path().join("seal.json"),
             &serde_json::to_vec(&seal)?,
         )?;
         publish(staged, target, &self.store.tmp(), replace, || {
-            Ok(self.store.env_seal(target, selection.key())?.is_some()
-                && self.store.env_bin_matches(selection, &target.join("bin"))?)
+            self.store.env_usable(selection, target)
         })
     }
 
@@ -841,10 +857,10 @@ enum Shim {
     /// must be an [`Export::InPlace`].
     #[cfg(windows)]
     HardLink(PathBuf),
-    /// A generated launcher with these bytes: the launcher program followed
-    /// by the absolute path of the tree file that it starts.
-    #[cfg(windows)]
-    Launcher(Vec<u8>),
+    /// A launcher: a launcher program, then the trailer that names this
+    /// absolute path of the tree file it starts. Only Windows renders one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Launcher(String),
     /// A generated script with these bytes.
     Script(Vec<u8>),
 }
@@ -861,8 +877,10 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
         }
         #[cfg(windows)]
         Shim::HardLink(target) => Ok(fs::hard_link(target, path)?),
-        #[cfg(windows)]
-        Shim::Launcher(bytes) => make_shim(path, Shim::Script(bytes)),
+        Shim::Launcher(target) => {
+            let launcher = [launcher::PROGRAM, &launcher::trailer(&target)].concat();
+            make_shim(path, Shim::Script(launcher))
+        }
         Shim::Script(bytes) => {
             use std::io::Write;
             OpenOptions::new()
@@ -880,7 +898,7 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
     }
 }
 
-fn check_shim(path: &Path, shim: Shim) -> Result<bool, Error> {
+fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, Error> {
     let metadata = fs::symlink_metadata(path)?;
     // A hard link shares its tree file's descriptor, so this also covers
     // the bytes it runs.
@@ -897,8 +915,12 @@ fn check_shim(path: &Path, shim: Shim) -> Result<bool, Error> {
         Shim::Link(target) => metadata.file_type().is_symlink() && fs::read_link(path)? == target,
         #[cfg(windows)]
         Shim::HardLink(target) => regular && same_file::is_same_file(path, target)?,
-        #[cfg(windows)]
-        Shim::Launcher(bytes) => regular && fs::read(path)? == bytes,
+        // Any program the seal vouches for, then exactly this trailer.
+        Shim::Launcher(target) => {
+            let file = fs::read(path)?;
+            let program = file.strip_suffix(&launcher::trailer(&target)[..]);
+            regular && program.is_some_and(|program| Some(&*sha256_hex(program)) == launcher)
+        }
         Shim::Script(bytes) => {
             regular && fs::read(path)? == bytes && {
                 #[cfg(unix)]
@@ -911,35 +933,4 @@ fn check_shim(path: &Path, shim: Shim) -> Result<bool, Error> {
             }
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_an_environment_with_an_in_place_export_is_keyed_by_the_launcher() {
-        let tool = |export: Export| Tool {
-            id: "tool".into(),
-            version: "1.2.3".into(),
-            platform: "windows-x64".into(),
-            artifact_sha256: "a".repeat(64),
-            executables: BTreeMap::from([("tool".into(), export)]),
-            vars: BTreeMap::new(),
-            staging: Staging::new("fixture", 1, &()).unwrap(),
-        };
-        let key = |export, launcher: &str| env_key(&[tool(export)], launcher.as_bytes()).unwrap();
-        let in_place = || Export::InPlace {
-            in_place: "tool.exe".into(),
-        };
-        // Two turbo builds whose launcher programs differ never share an
-        // environment that holds a launcher.
-        assert_ne!(key(in_place(), "one build"), key(in_place(), "another"));
-        assert_eq!(key(in_place(), "one build"), key(in_place(), "one build"));
-        // Every other environment keeps its key, whatever the launcher is.
-        let file = || Export::File("tool.exe".into());
-        assert_eq!(key(file(), "one build"), key(file(), "another"));
-        let selection = Selection::new(vec![tool(file())]).unwrap();
-        assert_eq!(selection.key(), &key(file(), "one build"));
-    }
 }

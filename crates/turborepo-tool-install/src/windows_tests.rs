@@ -183,17 +183,29 @@ fn file_exports_are_still_hard_links_and_forwarders() {
 }
 
 #[test]
-fn a_launcher_whose_bytes_changed_is_damage_that_setup_repairs() {
+fn a_launcher_the_seal_vouches_for_is_used_and_a_changed_one_is_damage() {
     let f = fixture();
     let bin = install(&f, archive_tool());
     let selection = Selection::new(vec![archive_tool()]).unwrap();
+    let (entry, seal) = (bin.join("probe.exe"), bin.with_file_name("seal.json"));
+    let ours = fs::read(&entry).unwrap();
+    let trailer = &ours[launcher::PROGRAM.len()..];
+    // The environment as a turbo that embeds another program would build it.
+    let program = [launcher::PROGRAM, b"another build"].concat();
+    let sealed = fs::read_to_string(&seal).unwrap();
+    let sealed = sealed.replace(&sha256_hex(launcher::PROGRAM), &sha256_hex(&program));
+    fs::write(&seal, sealed).unwrap();
+    fs::write(&entry, [&program, trailer].concat()).unwrap();
     f.store.check(&selection).unwrap();
-    // The same program with another target.
-    let other = launcher::windows_launcher(r"C:\Windows\System32\whoami.exe");
-    fs::write(bin.join("probe.exe"), other).unwrap();
-    assert!(matches!(f.store.check(&selection), Err(Error::Damaged(_))));
-    let activated = f.store.activate(&canonical_repo(&f), selection.key());
-    assert!(matches!(activated, Err(Error::Damaged(_))));
+    assert_eq!(Command::new(&entry).status().unwrap().code(), Some(7));
+    // Another program, then the sealed program with another target.
+    let other = launcher::trailer(r"C:\Windows\System32\whoami.exe");
+    for damaged in [ours, [program, other].concat()] {
+        fs::write(&entry, damaged).unwrap();
+        assert!(matches!(f.store.check(&selection), Err(Error::Damaged(_))));
+        let activated = f.store.activate(&canonical_repo(&f), selection.key());
+        assert!(matches!(activated, Err(Error::Damaged(_))));
+    }
     install(&f, archive_tool());
     f.store.check(&selection).unwrap();
 }
