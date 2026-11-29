@@ -1,15 +1,16 @@
 //! Compiles the programs in `windows` with the `rustc` that compiles this
-//! crate. Only Windows has them: the launcher that `src/launcher.rs` embeds,
-//! and the probe its tests install.
+//! crate. Only Windows has them: the launcher that `src/launcher.rs` embeds
+//! and, with the `test-support` feature, the probe that tests install.
 
 use std::{env, error::Error, path::PathBuf, process::Command};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=windows");
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         compile("launcher")?;
-        compile("probe")?;
+        if env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
+            compile("probe")?;
+        }
     }
     Ok(())
 }

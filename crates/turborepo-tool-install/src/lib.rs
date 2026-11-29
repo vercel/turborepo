@@ -608,8 +608,7 @@ fn sync_tree(root: &Path) -> Result<(), Error> {
 
 /// A program that exits 7 only when it runs from inside its own tree, built
 /// from `windows/probe.rs` for the Windows tests here and in `turborepo-cli`.
-#[cfg(windows)]
-#[doc(hidden)]
+#[cfg(all(windows, feature = "test-support"))]
 pub const IN_PLACE_PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.exe"));
 
 #[cfg(all(test, unix))]

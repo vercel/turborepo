@@ -4,11 +4,11 @@
 //! with `wait`. When the first is either, it waits for standard input to
 //! close. Then it exits 7.
 
-use std::{env, io, path::PathBuf, process};
+use std::{env, io, process};
 
 fn main() {
-    let beside = env::current_exe().map(|exe| exe.with_file_name("data.txt"));
-    if !beside.is_ok_and(|data: PathBuf| data.is_file()) {
+    let exe = env::current_exe().unwrap_or_default();
+    if !exe.with_file_name("data.txt").is_file() {
         eprintln!("probe: no data.txt beside the executable");
         process::exit(3);
     }
@@ -18,9 +18,7 @@ fn main() {
     }
     let mode = arguments.first().map(String::as_str);
     if mode == Some("spawn") {
-        let _ = process::Command::new(env::current_exe().unwrap())
-            .arg("wait")
-            .spawn();
+        let _ = process::Command::new(&exe).arg("wait").spawn();
     }
     if matches!(mode, Some("wait" | "spawn")) {
         let _ = io::copy(&mut io::stdin(), &mut io::sink());

@@ -5,12 +5,7 @@
 //! source would add its own plan type. No resolution, hooks, tool-provided
 //! scripts, privileged installers, source builds, or PATH changes.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeSet, fs, io, path::Path, time::Duration};
 
 use serde::Serialize;
 use turborepo_archive::{ExtractedArtifact, Layout};
@@ -401,10 +396,10 @@ impl ArtifactPlan {
 /// tree from its own location, as `zig.exe` finds `lib`, so it runs in place.
 /// A binary artifact is one file with nothing beside it.
 fn exports(
-    executables: &BTreeMap<String, String>,
+    executables: &std::collections::BTreeMap<String, String>,
     platform: Platform,
     staged: &Staged,
-) -> BTreeMap<String, Export> {
+) -> std::collections::BTreeMap<String, Export> {
     let archive = platform.windows() && matches!(staged, Staged::Archive { .. });
     let exe = |path: &str| path.to_ascii_lowercase().ends_with(".exe");
     let export = |path: &String| match archive && exe(path) {
