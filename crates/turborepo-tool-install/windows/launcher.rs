@@ -55,6 +55,7 @@ const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x1000;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 /// `JobObjectExtendedLimitInformation`.
 const JOB_LIMITS: i32 = 9;
+const CREATE_SUSPENDED: u32 = 0x4;
 const CTRL_BREAK_EVENT: u32 = 1;
 const INFINITE: u32 = u32::MAX;
 
@@ -78,7 +79,7 @@ unsafe extern "system" {
         startup: *const StartupInfo,
         process: *mut ProcessInfo,
     ) -> i32;
-    fn TerminateProcess(process: Handle, code: u32) -> i32;
+    fn ResumeThread(thread: Handle) -> u32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
 }
@@ -121,19 +122,6 @@ fn main() {
     // SAFETY: every pointer names a live value of the type its function
     // documents, and all-zero structures are valid inputs to those functions.
     unsafe {
-        // `turbo run` stops a task by ending the process it started, which is
-        // this launcher. Closing the job's only handle then ends the target.
-        // Processes the target starts stay out of the job, so they outlive
-        // the launcher exactly as they would outlive the target alone.
-        let job = CreateJobObjectW(ptr::null(), ptr::null());
-        let limits = JobLimits {
-            flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
-            ..mem::zeroed()
-        };
-        let (info, size) = (ptr::from_ref(&limits).cast(), size_of::<JobLimits>() as u32);
-        if job.is_null() || SetInformationJobObject(job, JOB_LIMITS, info, size) == 0 {
-            fail_os("cannot create a job");
-        }
         // A handler function, never the null handler: a new process inherits
         // the null handler and would ignore Ctrl+C itself.
         SetConsoleCtrlHandler(leave_to_target, 1);
@@ -142,7 +130,8 @@ fn main() {
         GetStartupInfoW(&mut startup);
         let mut started: ProcessInfo = mem::zeroed();
         // The original command line, unparsed: the target splits it by its
-        // own rules, which re-quoted arguments might not survive.
+        // own rules, which re-quoted arguments might not survive. Suspended,
+        // so the target can neither exit nor start a process before its job.
         let (application, null) = (application.as_ptr(), ptr::null());
         let created = CreateProcessW(
             application,
@@ -150,7 +139,7 @@ fn main() {
             null,
             null,
             1,
-            0,
+            CREATE_SUSPENDED,
             null,
             ptr::null(),
             &startup,
@@ -159,11 +148,21 @@ fn main() {
         if created == 0 {
             fail_os(format_args!("cannot start {target}"));
         }
-        if AssignProcessToJobObject(job, started.process) == 0 {
-            let error = io::Error::last_os_error();
-            TerminateProcess(started.process, CANNOT_RUN as u32);
-            fail(format_args!("cannot add {target} to its job: {error}"));
+        // `turbo run` stops a task by ending the process it started, which is
+        // this launcher. Closing the job's only handle then ends the target.
+        // Processes the target starts stay out of the job, so they outlive
+        // the launcher exactly as they would outlive the target alone. The
+        // job only helps cleanup: a target that cannot join one still runs.
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        let limits = JobLimits {
+            flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            ..mem::zeroed()
+        };
+        let (info, size) = (ptr::from_ref(&limits).cast(), size_of::<JobLimits>() as u32);
+        if !job.is_null() && SetInformationJobObject(job, JOB_LIMITS, info, size) != 0 {
+            AssignProcessToJobObject(job, started.process);
         }
+        ResumeThread(started.thread);
         WaitForSingleObject(started.process, INFINITE);
         let mut code = CANNOT_RUN as u32;
         GetExitCodeProcess(started.process, &mut code);
