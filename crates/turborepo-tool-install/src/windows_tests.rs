@@ -136,6 +136,10 @@ fn an_archive_executable_runs_from_its_own_tree() {
     assert_eq!(output.status.code(), Some(7), "{stderr}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().collect::<Vec<_>>(), arguments);
+    // An exit code with its high bit set, as Windows reports a crash.
+    let mut crash = Command::new(bin.join("probe.exe"));
+    let crash = crash.args(["exit", "3221225477"]).status().unwrap();
+    assert_eq!(crash.code(), Some(0xC000_0005_u32 as i32));
 }
 
 const SOON: Duration = Duration::from_secs(10);
