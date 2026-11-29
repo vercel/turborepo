@@ -83,7 +83,7 @@
     "turborepo-crates#format": {
       "cache": true,
       "command": ["cargo", "fmt", "--check"],
-      "tags": ["ci". "ci:cpus:8"]
+      "tags": ["ci", "ci:cpus:8"]
     },
     // Match the stricter cargo alias used by the Rust lint CI job.
     "turborepo-crates#lint": {
