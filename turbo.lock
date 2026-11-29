@@ -1317,6 +1317,77 @@
           }
         }
       }
+    },
+    "zig": {
+      "adapter": "artifact",
+      "version": "0.17.0",
+      "declarations": [
+        {
+          "file": "turbo.json",
+          "field": "/setup/additionalTools/zig",
+          "request": "0.17.0"
+        }
+      ],
+      "options": {
+        "source": [
+          "aqua:ziglang/zig"
+        ]
+      },
+      "installation": {
+        "kind": "managed",
+        "artifacts": {
+          "macos-x64": {
+            "artifact": {
+              "url": "https://ziglang.org/download/0.17.0/zig-x86_64-macos-0.17.0.tar.xz",
+              "sha256": "4f9a1c5269aa17ebda5e6d3c2b89d6cbf36f7d2b22a0306e9ab98f25f95529c6",
+              "format": "tar-xz",
+              "executables": {
+                "zig": "zig-x86_64-macos-0.17.0/zig"
+              }
+            }
+          },
+          "macos-arm64": {
+            "artifact": {
+              "url": "https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz",
+              "sha256": "b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a",
+              "format": "tar-xz",
+              "executables": {
+                "zig": "zig-aarch64-macos-0.17.0/zig"
+              }
+            }
+          },
+          "linux-x64-gnu": {
+            "artifact": {
+              "url": "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz",
+              "sha256": "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026",
+              "format": "tar-xz",
+              "executables": {
+                "zig": "zig-x86_64-linux-0.17.0/zig"
+              }
+            }
+          },
+          "linux-arm64-gnu": {
+            "artifact": {
+              "url": "https://ziglang.org/download/0.17.0/zig-aarch64-linux-0.17.0.tar.xz",
+              "sha256": "9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8",
+              "format": "tar-xz",
+              "executables": {
+                "zig": "zig-aarch64-linux-0.17.0/zig"
+              }
+            }
+          },
+          "windows-x64": {
+            "artifact": {
+              "url": "https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip",
+              "sha256": "b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428",
+              "format": "zip",
+              "executables": {
+                "zig": "zig-x86_64-windows-0.17.0/zig.exe"
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

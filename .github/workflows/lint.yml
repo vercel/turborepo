@@ -35,15 +35,6 @@ jobs:
       - name: "Setup Node"
         uses: ./.github/actions/setup-node
 
-      - name: Install Zig
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/zig"
-          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz \
-            | tar -xJ --strip-components=1 -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/zig/zig" version
-
       - name: Install capnproto
         run: sudo apt-get update && sudo apt-get install -y capnproto
 

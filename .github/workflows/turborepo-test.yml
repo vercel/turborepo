@@ -140,9 +140,6 @@ jobs:
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
 
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-
       - name: Setup capnproto
         uses: ./.github/actions/setup-capnproto
 
@@ -257,9 +254,6 @@ jobs:
       - name: Add cargo problem matchers
         shell: bash
         run: echo "::add-matcher::.github/actions/setup-rust/matchers.json"
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
 
       - name: Setup capnproto
         if: runner.os != 'macOS'
@@ -393,9 +387,6 @@ jobs:
       - name: Add cargo problem matchers
         shell: bash
         run: echo "::add-matcher::.github/actions/setup-rust/matchers.json"
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
 
       - name: Setup capnproto
         uses: ./.github/actions/setup-capnproto
