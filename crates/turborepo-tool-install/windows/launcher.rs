@@ -1,15 +1,13 @@
 //! The launcher an environment's `bin` holds for an `.exe` that must run
-//! from its tool's tree. `src/launcher.rs` appends the trailer that names
-//! the target: its absolute path as UTF-8, that path's length as a
-//! little-endian `u32`, then [`MAGIC`].
-//!
-//! The launcher starts the target by that path, so the target finds its own
+//! from its tool's tree. The trailer after this program names that target.
+//! The launcher starts the target by its path, so the target finds its own
 //! files, and changes nothing else: the target gets the same command line,
 //! console and standard handles, and its exit code is the launcher's.
 
 use std::{env, ffi::c_void, fmt::Display, fs, io, mem, process, ptr};
 
-const MAGIC: &[u8] = b"turbo-launcher\0";
+mod trailer;
+
 /// What the Unix launchers exit with when they cannot run their program.
 const CANNOT_RUN: i32 = 126;
 
@@ -104,22 +102,6 @@ fn fail(reason: impl Display) -> ! {
     process::exit(CANNOT_RUN)
 }
 
-/// The target path from this file's trailer.
-fn target() -> Result<String, &'static str> {
-    let bytes = env::current_exe()
-        .and_then(fs::read)
-        .map_err(|_| "cannot read its own file")?;
-    let trailer = (bytes.strip_suffix(MAGIC)).ok_or("its file names no target")?;
-    let malformed = "its file names a malformed target";
-    let (path, size) = trailer.split_last_chunk::<4>().ok_or(malformed)?;
-    let size = u32::from_le_bytes(*size) as usize;
-    let path = &path[path.len().checked_sub(size).ok_or(malformed)?..];
-    match str::from_utf8(path) {
-        Ok(path) if !path.is_empty() && !path.contains('\0') => Ok(path.to_owned()),
-        _ => Err(malformed),
-    }
-}
-
 /// Ctrl+C and Ctrl+Break reach the target too, and the target decides what
 /// they mean. The launcher outlives them to return the target's exit code.
 unsafe extern "system" fn leave_to_target(event: u32) -> i32 {
@@ -127,7 +109,11 @@ unsafe extern "system" fn leave_to_target(event: u32) -> i32 {
 }
 
 fn main() {
-    let target = target().unwrap_or_else(|reason| fail(reason));
+    let file = env::current_exe().and_then(fs::read);
+    let file = file.unwrap_or_else(|_| fail("cannot read its own file"));
+    let Some((_, target)) = trailer::parse(&file) else {
+        fail("its file names no target")
+    };
     let application: Vec<u16> = target.encode_utf16().chain([0]).collect();
     // SAFETY: every pointer names a live value of the type its function
     // documents, and all-zero structures are valid inputs to those functions.

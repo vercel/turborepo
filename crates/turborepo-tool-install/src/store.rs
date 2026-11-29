@@ -878,7 +878,7 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
         #[cfg(windows)]
         Shim::HardLink(target) => Ok(fs::hard_link(target, path)?),
         Shim::Launcher(target) => {
-            let launcher = [launcher::PROGRAM, &launcher::trailer(&target)].concat();
+            let launcher = [launcher::PROGRAM, &launcher::trailer::encode(&target)].concat();
             make_shim(path, Shim::Script(launcher))
         }
         Shim::Script(bytes) => {
@@ -921,7 +921,7 @@ fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, E
         // Any program the seal vouches for, then exactly this trailer.
         Shim::Launcher(target) => {
             let file = fs::read(path)?;
-            let program = file.strip_suffix(&launcher::trailer(&target)[..]);
+            let program = file.strip_suffix(&launcher::trailer::encode(&target)[..]);
             regular
                 && store_file(Path::new(&target), &fs::symlink_metadata(&target)?)
                 && program.is_some_and(|program| Some(&*sha256_hex(program)) == launcher)

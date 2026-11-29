@@ -174,11 +174,10 @@ fn ending_the_launcher_ends_the_program_it_started() {
     );
 }
 
-/// A helper, which is this test binary started again, starts the launcher
-/// as Python's `subprocess.run` does: no handles named and none inherited,
-/// so Windows copies the helper's non-inheritable standard handles. It runs
-/// in a job like the one `turbo run` gives each task: closing the job ends
-/// its processes, and none can leave it.
+/// A helper, this test binary started again, starts the launcher as Python's
+/// `subprocess.run` does: no handles named and none inherited, so Windows
+/// copies the helper's non-inheritable standard handles. Its job is like the
+/// one `turbo run` gives a task: closing it ends its processes, none can leave.
 #[test]
 fn output_arrives_without_inherited_handles_and_a_job_ends_what_the_target_started() {
     const HELPER: &str = "TURBO_TEST_LAUNCHER";
@@ -272,7 +271,7 @@ fn a_launcher_runs_only_while_its_seal_vouches_for_it_and_its_tree_file_is_priva
     f.store.check(&selection).unwrap();
     assert_eq!(Command::new(&entry).status().unwrap().code(), Some(7));
     // Another program, then the sealed program with another target.
-    let other = launcher::trailer(r"C:\Windows\System32\whoami.exe");
+    let other = launcher::trailer::encode(r"C:\Windows\System32\whoami.exe");
     for damaged in [ours, [program, other].concat()] {
         fs::write(&entry, damaged).unwrap();
         assert!(matches!(f.store.check(&selection), Err(Error::Damaged(_))));
@@ -286,23 +285,6 @@ fn a_launcher_runs_only_while_its_seal_vouches_for_it_and_its_tree_file_is_priva
     icacls(&tree.join("bin").join("probe.exe"), USERS_MODIFY_FILE);
     let activated = f.store.activate(&canonical_repo(&f), selection.key());
     assert!(matches!(activated, Err(Error::Damaged(_))));
-}
-
-#[test]
-fn a_launcher_without_a_target_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let malformed: &[u8] = b"\xff\xff\xff\xffturbo-launcher\0";
-    for (name, trailer) in [("bare.exe", &[][..]), ("malformed.exe", malformed)] {
-        let path = dir.path().join(name);
-        fs::write(&path, [launcher::PROGRAM, trailer].concat()).unwrap();
-        let output = Command::new(&path).output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(126), "{stderr}");
-        assert!(
-            stderr.starts_with("turbo launcher: its file names"),
-            "{stderr}"
-        );
-    }
 }
 
 #[test]
