@@ -211,6 +211,18 @@ fn a_launcher_the_seal_vouches_for_is_used_and_a_changed_one_is_damage() {
 }
 
 #[test]
+fn activation_refuses_an_in_place_export_whose_tree_file_another_user_can_write() {
+    let f = fixture();
+    install(&f, archive_tool());
+    let selection = Selection::new(vec![archive_tool()]).unwrap();
+    let tree = f.store.sealed_tree(&archive_tool()).unwrap().unwrap();
+    // On the file the launcher starts, which is not the `bin` entry.
+    icacls(&tree.join("bin").join("probe.exe"), USERS_MODIFY_FILE);
+    let activated = f.store.activate(&canonical_repo(&f), selection.key());
+    assert!(matches!(activated, Err(Error::Damaged(_))));
+}
+
+#[test]
 fn a_launcher_without_a_target_fails() {
     let dir = tempfile::tempdir().unwrap();
     let malformed: &[u8] = b"\xff\xff\xff\xffturbo-launcher\0";

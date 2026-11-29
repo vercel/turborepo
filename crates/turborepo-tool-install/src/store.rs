@@ -901,15 +901,18 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
 fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, Error> {
     let metadata = fs::symlink_metadata(path)?;
     // A hard link shares its tree file's descriptor, so this also covers
-    // the bytes it runs.
+    // the bytes it runs. A launcher's target is checked the same way below.
     #[cfg(windows)]
-    let regular = metadata.is_file()
-        && std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 == 0
-        && crate::dacl::open(path, false)
-            .ok()
-            .is_some_and(|file| crate::store_object(&file).is_ok());
+    let store_file = |path: &Path, metadata: &fs::Metadata| {
+        metadata.is_file()
+            && std::os::windows::fs::MetadataExt::file_attributes(metadata) & 0x400 == 0
+            && crate::dacl::open(path, false)
+                .ok()
+                .is_some_and(|file| crate::store_object(&file).is_ok())
+    };
     #[cfg(not(windows))]
-    let regular = metadata.is_file();
+    let store_file = |_: &Path, metadata: &fs::Metadata| metadata.is_file();
+    let regular = store_file(path, &metadata);
     Ok(match shim {
         #[cfg(not(windows))]
         Shim::Link(target) => metadata.file_type().is_symlink() && fs::read_link(path)? == target,
@@ -919,7 +922,9 @@ fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, E
         Shim::Launcher(target) => {
             let file = fs::read(path)?;
             let program = file.strip_suffix(&launcher::trailer(&target)[..]);
-            regular && program.is_some_and(|program| Some(&*sha256_hex(program)) == launcher)
+            regular
+                && store_file(Path::new(&target), &fs::symlink_metadata(&target)?)
+                && program.is_some_and(|program| Some(&*sha256_hex(program)) == launcher)
         }
         Shim::Script(bytes) => {
             regular && fs::read(path)? == bytes && {
