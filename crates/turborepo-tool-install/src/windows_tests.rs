@@ -81,6 +81,48 @@ fn canonical_repo(f: &Fixture) -> PathBuf {
     fs::canonicalize(f.repo.path()).unwrap()
 }
 
+/// What the additional-tool adapter selects for an archive whose `probe.exe`
+/// works only beside its `data.txt`, as `zig.exe` works only beside `lib`.
+fn archive_tool() -> Tool {
+    Tool {
+        id: "probe".into(),
+        executables: BTreeMap::from([("probe".into(), "bin/probe.exe".into())]),
+        ..tool()
+    }
+}
+
+/// Installs `tool` alone and returns its environment's `bin`.
+fn install(f: &Fixture, tool: Tool) -> PathBuf {
+    let selection = Selection::new(vec![tool]).unwrap();
+    let stage = |_: &Tool, root: &Path| {
+        populate(root)?;
+        fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE)?;
+        fs::write(root.join("bin").join("data.txt"), "data")?;
+        Ok(())
+    };
+    let session = f.store.begin_setup(f.repo.path(), Reuse::Sealed).unwrap();
+    let ensured = session.ensure(&selection, stage, |_| Ok(())).unwrap();
+    let activation = f.store.activate(&canonical_repo(f), &ensured.env).unwrap();
+    activation.bin().to_path_buf()
+}
+
+#[test]
+fn an_archive_executable_runs_from_its_own_tree() {
+    let f = fixture();
+    let bin = install(&f, archive_tool());
+    let arguments = ["two words", "a \"quoted\" one", r"C:\ends in a backslash\"];
+    // By bare name through `CreateProcess`, as a Rust build script starts it.
+    let output = Command::new("probe")
+        .env("PATH", &bin)
+        .args(arguments)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), arguments);
+}
+
 #[test]
 fn a_store_created_under_a_shared_directory_is_private() {
     let shared = tempfile::tempdir().unwrap();

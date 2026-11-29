@@ -18,6 +18,12 @@ fn tool(resource: &str) -> Vec<u8> {
             "bin/fixture-exe.exe",
             fs::read(system32().join("cmd.exe")).unwrap(),
         ),
+        // Exits 7 only from its own tree, where `data.txt` is beside it.
+        (
+            "bin/fixture-in-place.exe",
+            turborepo_tool_install::IN_PLACE_PROBE.to_vec(),
+        ),
+        ("bin/data.txt", b"data".to_vec()),
         ("share/data.txt", resource.as_bytes().to_vec()),
     ])
 }
@@ -30,7 +36,8 @@ fn declare(f: &Fixture, artifact: Option<&[u8]>) {
                 "url": format!("https://downloads.example.test{TOOL_ZIP}"),
                 "sha256": format!("{:x}", Sha256::digest(artifact)),
                 "format": "zip", "rootPrefix": PREFIX,
-                "executables": {"fixture": "bin/fixture.cmd", "fixture-exe": "bin/fixture-exe.exe"}}}}}});
+                "executables": {"fixture": "bin/fixture.cmd", "fixture-exe": "bin/fixture-exe.exe",
+                    "fixture-in-place": "bin/fixture-in-place.exe"}}}}}});
     }
     fs::write(f.owned.root().join("turbo.json"), config.to_string()).unwrap();
 }
@@ -59,6 +66,7 @@ fn additional_tools_export_and_find_resources_then_repeat_offline_and_remove() {
         exports(&f),
         [
             "fixture-exe.exe",
+            "fixture-in-place.exe",
             "fixture.cmd",
             "node.exe",
             "pnpm.cmd",
@@ -70,6 +78,8 @@ fn additional_tools_export_and_find_resources_then_repeat_offline_and_remove() {
     assert_eq!(exit_code(&path, "fixture"), Some(5));
     // PATHEXT lookup is case-insensitive and reaches the `.exe` hard link.
     assert_eq!(exit_code(&path, "FIXTURE-EXE /d /c exit 9"), Some(9));
+    // An archive's `.exe` finds the files beside it, as Zig finds its `lib`.
+    assert_eq!(exit_code(&path, "fixture-in-place"), Some(7));
 
     // Frozen, check, and offline repeats neither download nor republish.
     let (manifest, hits) = (f.manifest(), u.hits());
