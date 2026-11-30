@@ -15,10 +15,6 @@ inputs:
     description: "Setup Rust environment"
     required: false
     default: "true"
-  capnproto:
-    description: "Setup Capnproto"
-    required: false
-    default: "true"
   package-install:
     description: "Run pnpm install"
     required: false
@@ -58,7 +54,3 @@ runs:
     - name: "Setup Zig"
       if: inputs.rust == 'true'
       uses: ./.github/actions/setup-zig
-
-    - name: "Setup capnproto"
-      if: inputs.capnproto == 'true'
-      uses: ./.github/actions/setup-capnproto

@@ -359,7 +359,7 @@ pub fn run_lsp_server() {
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("failed to build tokio runtime: {err}");
+            turborepo_stdio::stderrln!("failed to build tokio runtime: {err}");
             return;
         }
     };

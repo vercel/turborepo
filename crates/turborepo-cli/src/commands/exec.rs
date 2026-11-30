@@ -110,7 +110,7 @@ pub fn print_env(
         return Err(Error::ManagedSetupRequired.into());
     };
     let (overrides, bin) = tools.activation().map_err(Error::Stale)?;
-    print!("{}", render(format, &overrides, &bin)?);
+    turborepo_stdio::stdout!("{}", render(format, &overrides, &bin)?);
     Ok(0)
 }
 

@@ -356,7 +356,7 @@ impl Input<'_> {
             .as_ref()
             .and_then(|u| u.bound.as_deref())
             .and_then(|b| b.split_once(" depends on the change)"))
-            .and_then(|(head, _)| head.rsplit_once('('))
+            .and_then(|(head, _)| head.split_once('('))
             .map(|(_, file)| file.to_owned())
             .filter(|file| e.witness.last().is_none_or(|&n| g.path(n) != file));
         let changed = match &e.cause {

@@ -10,7 +10,8 @@
       // whenever the binary's transitive Rust sources change.
       "dependsOn": ["turbo#build"],
       "passThroughEnv": ["VERCEL_TOKEN"],
-      "command": ["pnpm", "exec", "tsx", "check-lockfiles.ts"]
+      "command": ["pnpm", "exec", "tsx", "check-lockfiles.ts"],
+      "tags": ["ci", "ci:cpus:8"]
     }
   }
 }

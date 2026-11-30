@@ -6,11 +6,7 @@
 //! `trace` still runs. It is not a configuration key, not in `TURBO_MAPPING`
 //! and not a task-hash input.
 
-use std::{
-    env,
-    io::{self, Write},
-    time::Instant,
-};
+use std::{env, io::Write, time::Instant};
 
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
@@ -49,7 +45,7 @@ pub fn refuse_unless_enabled() -> Option<i32> {
     if enabled() {
         None
     } else {
-        eprintln!("{GATE_MESSAGE}");
+        turborepo_stdio::stderrln!("{GATE_MESSAGE}");
         Some(1)
     }
 }
@@ -81,6 +77,14 @@ fn affected_json(tests: &AffectedTests) -> Result<String, serde_json::Error> {
             length: tests.uncovered_tasks.len(),
         },
     })?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// The `--for-runners` document: what the runner plugins of `@turbo/trace`
+/// read through `TURBO_TRACE_SELECTION`.
+fn runners_json(tests: &AffectedTests) -> Result<String, serde_json::Error> {
+    let mut json = serde_json::to_string(&tests.for_runners())?;
     json.push('\n');
     Ok(json)
 }
@@ -167,7 +171,7 @@ pub async fn run(
     );
     match run_inner(base, args, telemetry, command).await {
         Err(error) if exit_code_contract => {
-            eprintln!("{:?}", miette::Report::new(error));
+            turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
             Ok(2)
         }
         result => result,
@@ -271,9 +275,11 @@ async fn run_inner(
     {
         let candidates = transport::candidates(&root, &scm, changes);
         match transport::restore(&root, cache, &candidates).await {
-            Ok(Some(restored)) => eprintln!("turbo trace: {restored}"),
+            Ok(Some(restored)) => turborepo_stdio::stderrln!("turbo trace: {restored}"),
             Ok(None) => {}
-            Err(error) => eprintln!("turbo trace: {error}; building the graph from scratch"),
+            Err(error) => {
+                turborepo_stdio::stderrln!("turbo trace: {error}; building the graph from scratch")
+            }
         }
     }
     let started = Instant::now();
@@ -282,7 +288,7 @@ async fn run_inner(
     // was taken from the run, so it runs in place on this worker, which tokio
     // replaces meanwhile.
     let code = turborepo_rayon_compat::block_in_place(|| -> Result<i32, cli::Error> {
-        let mut out = io::stdout().lock();
+        let mut out = turborepo_stdio::stdout().lock();
         match command {
             TraceCommand::Affected(args) => {
                 let request = affected_request(&args, filtered_packages);
@@ -294,8 +300,10 @@ async fn run_inner(
                 let tests = turborepo_trace::affected(&repo, &request)?;
                 let rendered = if args.json {
                     affected_json(&tests)?
+                } else if args.for_runners {
+                    runners_json(&tests)?
                 } else {
-                    eprint!("{}", uncovered_text(&tests));
+                    turborepo_stdio::stderr!("{}", uncovered_text(&tests));
                     affected_text(&tests)
                 };
                 out.write_all(rendered.as_bytes())
@@ -322,9 +330,11 @@ async fn run_inner(
     {
         let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match transport::save(&root, cache, &sha, duration).await {
-            Ok(true) => eprintln!("turbo trace: put the graph of {sha} into the cache"),
+            Ok(true) => {
+                turborepo_stdio::stderrln!("turbo trace: put the graph of {sha} into the cache")
+            }
             Ok(false) => {}
-            Err(error) => eprintln!("turbo trace: {error}"),
+            Err(error) => turborepo_stdio::stderrln!("turbo trace: {error}"),
         }
     }
     // The graph directory follows `cacheMaxAge` and `cacheMaxSize` as the task
@@ -355,6 +365,9 @@ mod tests {
     fn sample() -> AffectedTests {
         AffectedTests {
             uncovered_tasks: vec![],
+            run_all: false,
+            run_whole: vec!["packages/c/".into()],
+            unselected: vec!["packages/a/other.test.ts".into()],
             items: vec![
                 AffectedTest {
                     path: "packages/a/a.test.ts".into(),
@@ -427,8 +440,24 @@ mod tests {
             affected_text(&AffectedTests {
                 items: vec![],
                 uncovered_tasks: vec![],
+                run_all: false,
+                run_whole: vec![],
+                unselected: vec![],
             }),
             ""
+        );
+    }
+
+    #[test]
+    fn the_runners_document_is_one_line_by_path() {
+        assert_eq!(
+            runners_json(&sample()).unwrap(),
+            concat!(
+                r#"{"version":1,"runAll":false,"runWhole":["packages/c/"],"#,
+                r#""files":["packages/a/a.test.ts","packages/b/b.test.ts"],"#,
+                r#""unselected":["packages/a/other.test.ts"],"total":3}"#,
+                "\n"
+            )
         );
     }
 }

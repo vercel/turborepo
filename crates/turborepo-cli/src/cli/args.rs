@@ -1,10 +1,4 @@
-use std::{
-    env,
-    ffi::OsString,
-    fmt,
-    io::{self, Write},
-    str::FromStr,
-};
+use std::{env, ffi::OsString, fmt, io::Write, str::FromStr};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
@@ -620,19 +614,13 @@ fn duplicate_argument(os_args: &[OsString], error_text: &str) -> Option<Duplicat
 }
 
 fn print_help(help: &str) {
-    let result = io::stdout().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stdout().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
 
 fn eprint_help(help: &str) {
-    let result = io::stderr().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stderr().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
@@ -764,7 +752,7 @@ impl Args {
             Ok(args) => args,
             Err(error_text) => {
                 if let Some(error) = duplicate_argument(&os_args, &error_text) {
-                    eprintln!("{:?}", Report::new(error));
+                    turborepo_stdio::stderrln!("{:?}", Report::new(error));
                 } else {
                     error!(
                         "{}",
@@ -777,7 +765,7 @@ impl Args {
         // We have to override the --version flag because we use `get_version`
         // instead of a hard-coded version or the crate version
         if parsed_args.version {
-            println!("{}", get_version());
+            turborepo_stdio::stdoutln!("{}", get_version());
             exit_with_heap_profile(0);
         }
 
@@ -1731,11 +1719,15 @@ pub struct TraceAffectedArgs {
     pub strict: bool,
     /// Explain why each of these tests is or is not selected, instead of
     /// listing the selection
-    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "exit_code"))]
+    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "for_runners", "exit_code"))]
     pub explain: Vec<String>,
     /// Output the selection as JSON
     #[usage(long)]
     pub json: bool,
+    /// Output the selection as the document the test runner plugins of
+    /// `@turbo/trace` read (`TURBO_TRACE_SELECTION`)
+    #[usage(long, conflicts = "json")]
+    pub for_runners: bool,
     /// Exit with code 1 when a test is selected, 0 when none is, or 2 on
     /// errors. Useful for CI gating
     #[usage(long)]

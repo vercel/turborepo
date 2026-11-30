@@ -22,6 +22,7 @@
 mod baseline;
 mod config;
 mod cwdpaths;
+mod gocwd;
 mod output;
 mod patterns;
 mod suppress;
@@ -177,6 +178,14 @@ pub const RULES: &[Rule] = &[
         summary: "a test pattern that matches through the directories the checkout lies below: \
                   which files are tests depends on the place",
         run: patterns::above_root,
+    },
+    Rule {
+        name: "go-working-directory",
+        default: Severity::Warn,
+        summary: "a Go file that changes the working directory: the relative paths of its package \
+                  are followed, a string of another package and the importers of a package that \
+                  changes it in its init are assumed",
+        run: gocwd::changes,
     },
     Rule {
         name: "cwd-path-explained",
@@ -656,7 +665,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
             }
         )?;
         for m in &sup.meta {
-            eprintln!("warning: {}:{}: {}: {}", m.file, m.line, m.rule, m.message);
+            turborepo_stdio::stderrln!("warning: {}:{}: {}: {}", m.file, m.line, m.rule, m.message);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -709,7 +718,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
         floor: ctx.floor.get().map(|f| (f.floor, f.entries)),
     };
     if cmd.stats {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "lint: {} finding(s) from {ran} rule(s), {} entr(ies); graph {} ms, derived {:.1} ms, \
              entries {:.1} ms, rules {:.1} ms (floor {:.1} ms), sources {:.1} ms ({} file(s) \
              read), total {} ms",
