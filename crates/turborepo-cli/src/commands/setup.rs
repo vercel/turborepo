@@ -408,7 +408,7 @@ fn run_reporting(
         ));
     }
     for line in plan.report() {
-        println!("{line}");
+        turborepo_stdio::stdoutln!("{line}");
     }
     // Managed Rust's Windows linker is an external prerequisite: reported,
     // never installed, and never a failure.
@@ -433,7 +433,7 @@ fn run_reporting(
                      locked tools",
                 ));
             }
-            println!("Nothing to prepare: every toolchain is skipped.");
+            turborepo_stdio::stdoutln!("Nothing to prepare: every toolchain is skipped.");
             return Ok(output::Completed::Reported(0));
         }
         if snapshot
@@ -451,7 +451,7 @@ fn run_reporting(
         &snapshot.ignored_declarations(),
         snapshot.declarations(),
     ) {
-        eprintln!("{report}");
+        turborepo_stdio::stderrln!("{report}");
     }
     // Decided before any download, so a missing ecosystem lockfile fails first.
     let dependencies = dependencies::Dependencies::select(&discovery, &plan, &snapshot, &request)?;
@@ -484,7 +484,7 @@ fn run_reporting(
             &status,
         )?;
         drop(spinner);
-        println!("{report}");
+        turborepo_stdio::stdoutln!("{report}");
         return Ok(output::Completed::Reported(0));
     }
     // Offline setup reuses the trusted installation or trees already in the

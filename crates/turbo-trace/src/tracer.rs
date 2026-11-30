@@ -80,7 +80,7 @@ impl TraceResult {
         // and write each rendered chunk with a single call instead.
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         for chunk in render_errors(&self.errors, threads) {
-            eprint!("{chunk}");
+            turborepo_stdio::stderr!("{chunk}");
         }
     }
 }

@@ -27,11 +27,7 @@ mod file;
 mod override_env;
 mod turbo_json;
 
-use std::{
-    collections::HashMap,
-    ffi::OsString,
-    io::{self, IsTerminal},
-};
+use std::{collections::HashMap, ffi::OsString, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use env::EnvVars;
@@ -519,7 +515,7 @@ impl ConfigurationOptions {
 
     pub fn ui(&self) -> UIMode {
         // If we aren't hooked up to a TTY, then do not use TUI
-        if !std::io::stdout().is_terminal() {
+        if !turborepo_stdio::stdout().is_terminal() {
             return UIMode::Stream;
         }
 

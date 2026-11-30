@@ -38,7 +38,7 @@ pub(crate) fn run_query<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> O
     match request(args)? {
         Request::Invalid => {
             let _ = writeln!(
-                std::io::stderr().lock(),
+                turborepo_stdio::stderr().lock(),
                 "error: {QUERY_FLAG} must be used alone"
             );
             Some(1)
@@ -47,15 +47,15 @@ pub(crate) fn run_query<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> O
             let bytes = match Capabilities::current(crate::get_version()).encode() {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    let _ = writeln!(std::io::stderr().lock(), "error: {err}");
+                    let _ = writeln!(turborepo_stdio::stderr().lock(), "error: {err}");
                     return Some(1);
                 }
             };
             // Do not use println!: a broken stdout pipe must not panic and enter
             // the crash-reporting path for this otherwise side-effect-free query.
-            if std::io::stdout().lock().write_all(&bytes).is_err() {
+            if turborepo_stdio::deliver(&bytes).is_err() {
                 let _ = writeln!(
-                    std::io::stderr().lock(),
+                    turborepo_stdio::stderr().lock(),
                     "error: cannot write managed-run capability response"
                 );
                 return Some(1);

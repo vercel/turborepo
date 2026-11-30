@@ -672,7 +672,7 @@ pub(crate) fn build<V: GraphView>(
         }
     }
     if turborepo_trace_core::debug::var_os("NAMES_TIMING").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "names facts: source files {:.1} ms, data files {:.1} ms",
             t_facts.as_secs_f64() * 1e3,
             (t.elapsed() - t_facts).as_secs_f64() * 1e3
