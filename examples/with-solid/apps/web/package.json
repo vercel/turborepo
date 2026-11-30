@@ -4,29 +4,28 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
-    "start": "node .output/server/index.mjs",
     "preview": "vite preview",
     "lint": "eslint . --max-warnings 0",
     "check-types": "tsc --noEmit"
   },
   "dependencies": {
     "@repo/ui": "workspace:*",
-    "@solidjs/meta": "0.29.4",
-    "@solidjs/router": "1.0.0",
-    "@solidjs/start": "2.1.0",
-    "@tailwindcss/vite": "4.3.3",
-    "nitro": "3.0.260903-beta",
-    "solid-js": "1.9.17",
-    "tailwindcss": "4.3.3",
-    "vite": "8.3.5"
+    "@solidjs/meta": "2.0.0",
+    "@solidjs/router": "2.0.1",
+    "@solidjs/web": "2.0.4",
+    "solid-js": "2.0.4"
   },
   "devDependencies": {
     "@repo/eslint-config": "workspace:*",
     "@repo/tailwind-config": "workspace:*",
-    "eslint": "10.13.0",
-    "typescript": "7.0.2"
+    "@solidjs/vite-plugin": "3.0.1",
+    "@tailwindcss/vite": "4.3.5",
+    "eslint": "10.16.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
   },
   "engines": {
-    "node": ">=26.12.1"
+    "node": ">=26.13.1"
   }
 }

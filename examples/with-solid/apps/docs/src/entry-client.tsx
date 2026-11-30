@@ -1,4 +1,4 @@
-// @refresh reload
-import { mount, StartClient } from "@solidjs/start/client";
+import { render } from "@solidjs/web";
+import App from "./app";
 
-mount(() => <StartClient />, document.getElementById("app")!);
+render(() => <App />, document.getElementById("app")!);
