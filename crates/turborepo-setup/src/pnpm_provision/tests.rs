@@ -15,10 +15,13 @@ use tokio::{
     net::TcpListener,
 };
 use turborepo_download::Error as DownloadError;
-use turborepo_tool_install::Outcome;
 
 use super::*;
-use crate::{pnpm_provision::PnpmTransport, source_policy::test_support::LoopbackServer};
+use crate::{
+    pnpm_provision::PnpmTransport,
+    source_policy::test_support::LoopbackServer,
+    test_store::{Outcome, TestStore},
+};
 
 const TARGET: Platform = Platform::MacosArm64;
 
@@ -158,18 +161,15 @@ fn node_stage(_: &Tool, destination: &Path) -> Result<(), turborepo_tool_install
     )?;
     Ok(())
 }
-fn manifest(repo: &Path) -> Vec<u8> {
-    fs::read(repo.join(".turbo/tools/manifest.json")).unwrap()
-}
-fn seeded(repo: &Path, node: &NodePlan) -> Store {
-    let mut store = Store::open(repo).unwrap();
+fn seeded(repo: &Path, node: &NodePlan) -> TestStore {
+    let store = TestStore::open(repo);
     store
         .reconcile(&[node.inventory_tool().clone()], node_stage)
         .unwrap();
     store
 }
 async fn install(
-    store: &mut Store,
+    store: &TestStore,
     node: &NodePlan,
     pnpm: &PnpmPlan,
     registry: &Registry,
@@ -227,7 +227,7 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
         .prefix("pnpm repo ' spaces ")
         .tempdir()
         .unwrap();
-    let mut store = Store::open(repo.path()).unwrap();
+    let store = TestStore::open(repo.path());
     let desired = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
     let prepared = pnpm
         .prepare_if_needed(&store, &desired, &registry.transport)
@@ -244,20 +244,16 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
             }
         })
         .unwrap();
-    assert_eq!(
-        fs::read_dir(repo.path().join(".turbo/tools"))
-            .unwrap()
-            .count(),
-        3
-    );
+    // Two trees and the environment that shares them.
+    assert_eq!(store.published().len(), 3);
     let current = store.current().unwrap().unwrap();
-    let root = current.bin.parent().unwrap().join("tools/pnpm");
+    let root = store.tree_of(pnpm.inventory_tool());
     assert_eq!(
         fs::read_to_string(root.join("dist/templates/config.json")).unwrap(),
         "adjacent runtime resource"
     );
     let resource_mode = fs::metadata(root.join("dist/templates/config.json")).unwrap();
-    assert_eq!(resource_mode.permissions().mode() & 0o777, 0o640);
+    assert_eq!(resource_mode.permissions().mode() & 0o777, 0o440);
     let cli_mode = fs::metadata(root.join("bin/pnpm.cjs")).unwrap();
     assert_eq!(cli_mode.permissions().mode() & 0o100, 0);
     let bait = tempfile::tempdir().unwrap();
@@ -267,11 +263,7 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
     )
     .unwrap();
     fs::set_permissions(bait.path().join("node"), fs::Permissions::from_mode(0o755)).unwrap();
-    for path in [
-        current.bin.join("pnpm"),
-        root.join(&pnpm.inventory_tool().executables["pnpm"]),
-        current.bin.join("pnpx"),
-    ] {
+    for path in [current.bin.join("pnpm"), current.bin.join("pnpx")] {
         let output = Command::new(path)
             .args(["space argument", "literal'quote", "--version"])
             .env("PATH", bait.path())
@@ -285,12 +277,12 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
         assert!(!stdout.contains("ambient-node"));
     }
     assert!(!repo.path().join("should-never-run").exists());
-    let before = manifest(repo.path());
+    let before = store.published();
     assert_eq!(
-        install(&mut store, &node, &pnpm, &registry).await.unwrap(),
+        install(&store, &node, &pnpm, &registry).await.unwrap(),
         Outcome::Unchanged
     );
-    assert_eq!(manifest(repo.path()), before);
+    assert_eq!(store.published(), before);
     assert_eq!(registry.requests.lock().unwrap().len(), 2);
     let extra = Tool {
         id: "extra".into(),
@@ -298,6 +290,8 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
         platform: "any".into(),
         artifact_sha256: "ab".repeat(32),
         executables: BTreeMap::from([("extra".into(), "bin/node".into())]),
+        vars: Default::default(),
+        staging: turborepo_tool_install::Staging::new("fixture", 1, &()).unwrap(),
     };
     let expanded = [
         node.inventory_tool().clone(),
@@ -312,14 +306,17 @@ async fn full_tree_bound_shims_repeat_reuse_and_stale_replacement() {
     );
     store.reconcile(&expanded, node_stage).unwrap();
     assert_eq!(registry.requests.lock().unwrap().len(), 2);
-    let bin = store.current().unwrap().unwrap().bin;
+    let bin = store.bin();
     fs::remove_file(bin.join("pnpm")).unwrap();
-    std::os::unix::fs::symlink("../tools/pnpm/bin/pnpm.cjs", bin.join("pnpm")).unwrap();
-    install(&mut store, &node, &pnpm, &registry).await.unwrap();
-    let bin = store.current().unwrap().unwrap().bin;
-    assert_eq!(
-        fs::read_link(bin.join("pnpm")).unwrap(),
-        Path::new("../tools/pnpm").join(&pnpm.inventory_tool().executables["pnpm"])
+    std::os::unix::fs::symlink("../../../elsewhere/pnpm.cjs", bin.join("pnpm")).unwrap();
+    install(&store, &node, &pnpm, &registry).await.unwrap();
+    let bin = store.bin();
+    let output = Command::new(bin.join("pnpm")).output().unwrap();
+    assert_eq!(output.status.code(), Some(19));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("managed-node\n<")
     );
     assert!(!bin.join("extra").exists());
 }
@@ -349,11 +346,11 @@ async fn metadata_security_failures_do_not_download_or_mutate() {
         let registry = serve(meta, bytes.clone()).await;
         let (node, pnpm) = plans(&fixture(&bytes));
         let repo = tempfile::tempdir().unwrap();
-        let mut store = seeded(repo.path(), &node);
-        let snapshot = manifest(repo.path());
-        assert!(install(&mut store, &node, &pnpm, &registry).await.is_err());
+        let store = seeded(repo.path(), &node);
+        let snapshot = store.published();
+        assert!(install(&store, &node, &pnpm, &registry).await.is_err());
         assert_eq!(registry.requests.lock().unwrap().len(), 1);
-        assert_eq!(manifest(repo.path()), snapshot);
+        assert_eq!(store.published(), snapshot);
         assert_eq!(
             store.current().unwrap().unwrap().tools,
             [node.inventory_tool().clone()]
@@ -390,11 +387,9 @@ async fn both_hashes_and_package_layout_are_mandatory() {
         let (node, pnpm) = plans(&value);
         let registry = serve(meta, bytes).await;
         let repo = tempfile::tempdir().unwrap();
-        let mut store = seeded(repo.path(), &node);
-        let snapshot = manifest(repo.path());
-        let error = install(&mut store, &node, &pnpm, &registry)
-            .await
-            .unwrap_err();
+        let store = seeded(repo.path(), &node);
+        let snapshot = store.published();
+        let error = install(&store, &node, &pnpm, &registry).await.unwrap_err();
         let kind = match error {
             Error::Download(DownloadError::DigestMismatch) => "sha256",
             Error::Download(DownloadError::Sha512DigestMismatch) => "sha512",
@@ -403,7 +398,7 @@ async fn both_hashes_and_package_layout_are_mandatory() {
             _ => panic!("unexpected error: {error}"),
         };
         assert_eq!(kind, expected);
-        assert_eq!(manifest(repo.path()), snapshot);
+        assert_eq!(store.published(), snapshot);
     }
 }
 
@@ -413,7 +408,7 @@ async fn desired_node_binding_and_damaged_generation_repair() {
     let registry = serve(metadata(&bytes), bytes.clone()).await;
     let (node, pnpm) = plans(&fixture(&bytes));
     let repo = tempfile::tempdir().unwrap();
-    let mut store = Store::open(repo.path()).unwrap();
+    let store = TestStore::open(repo.path());
     let mut wrong = node.inventory_tool().clone();
     wrong.artifact_sha256 = "22".repeat(32);
     for nodes in [vec![], vec![wrong]] {
@@ -426,32 +421,29 @@ async fn desired_node_binding_and_damaged_generation_repair() {
         assert!(registry.requests.lock().unwrap().is_empty());
         assert!(store.current().unwrap().is_none());
     }
-    install(&mut store, &node, &pnpm, &registry).await.unwrap();
-    let snapshot = manifest(repo.path());
+    install(&store, &node, &pnpm, &registry).await.unwrap();
     registry.requests.lock().unwrap().clear();
-    let old = store.current().unwrap().unwrap().bin;
-    fs::write(
-        old.parent().unwrap().join("tools/node/bin/node"),
-        "corrupted",
-    )
-    .unwrap();
+    // A missing environment is rebuilt from the sealed trees, offline.
+    let old = store.bin();
+    fs::remove_dir_all(old.parent().unwrap()).unwrap();
     let desired = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
     assert!(
         pnpm.prepare_if_needed(&store, &desired, &registry.transport)
             .await
             .unwrap()
-            .is_some()
+            .is_none()
     );
-    assert_eq!(registry.requests.lock().unwrap().len(), 2);
-    assert_eq!(manifest(repo.path()), snapshot);
-    install(&mut store, &node, &pnpm, &registry).await.unwrap();
+    install(&store, &node, &pnpm, &registry).await.unwrap();
     assert!(store.is_current(&desired).unwrap());
+    assert_eq!(store.bin(), old);
+    assert!(registry.requests.lock().unwrap().is_empty());
     registry.requests.lock().unwrap().clear();
     let mut changed = fixture(&bytes);
     changed["tools"]["node"]["installation"]["artifacts"]["macos-arm64"]["distribution"]
         ["sha256"] = json!("22".repeat(32));
     let (_, new_pnpm) = plans(&changed);
-    assert_ne!(pnpm.inventory_tool(), new_pnpm.inventory_tool());
+    // pnpm's tree and identity never depend on Node; only the plan binds it.
+    assert_eq!(pnpm.inventory_tool(), new_pnpm.inventory_tool());
     let desired = [
         node.inventory_tool().clone(),
         new_pnpm.inventory_tool().clone(),
@@ -466,6 +458,37 @@ async fn desired_node_binding_and_damaged_generation_repair() {
     let result = PnpmPlan::from_lock(&lock, TARGET, &node, None);
     assert!(matches!(result, Err(Error::NodeBinding)));
     assert!(registry.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pnpm_tree_hash_is_the_same_beside_any_node() {
+    let bytes = archive(&package().to_string(), "bin/pnpm.cjs");
+    let registry = serve(metadata(&bytes), bytes.clone()).await;
+    let mut other = fixture(&bytes);
+    let node = &mut other["tools"]["node"];
+    node["version"] = json!("22.0.0");
+    node["declarations"][0]["request"] = json!("22.0.0");
+    let distribution = &mut node["installation"]["artifacts"]["macos-arm64"]["distribution"];
+    distribution["url"] = json!("https://nodejs.org/dist/v22.0.0/node-v22.0.0-darwin-arm64.tar.gz");
+    distribution["sha256"] = json!("22".repeat(32));
+    distribution["rootPrefix"] = json!("node-v22.0.0-darwin-arm64");
+    let mut hashes = Vec::new();
+    for value in [fixture(&bytes), other] {
+        let (node, pnpm) = plans(&value);
+        let repo = tempfile::tempdir().unwrap();
+        let store = TestStore::open(repo.path());
+        install(&store, &node, &pnpm, &registry).await.unwrap();
+        let seal = |tool: &Tool| -> Value {
+            let tree = store.tree_of(tool);
+            serde_json::from_slice(&fs::read(tree.with_file_name("seal.json")).unwrap()).unwrap()
+        };
+        hashes.push((
+            seal(node.inventory_tool())["spec"].clone(),
+            seal(pnpm.inventory_tool())["tree_sha256"].clone(),
+        ));
+    }
+    assert_ne!(hashes[0].0, hashes[1].0, "the two Node selections differ");
+    assert_eq!(hashes[0].1, hashes[1].1);
 }
 
 #[test]
@@ -528,10 +551,10 @@ async fn authored_pins_and_bounded_metadata_fail_before_artifacts() {
     let lock = Lock::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
     let (node, unpinned) = plans(&value);
     let repo = tempfile::tempdir().unwrap();
-    let mut store = seeded(repo.path(), &node);
+    let store = seeded(repo.path(), &node);
     let good = serve(metadata(&bytes), bytes.clone()).await;
-    install(&mut store, &node, &unpinned, &good).await.unwrap();
-    let snapshot = manifest(repo.path());
+    install(&store, &node, &unpinned, &good).await.unwrap();
+    let snapshot = store.published();
     for (algorithm, digest) in [
         ("sha512", "00".repeat(64)),
         ("sha256", "00".repeat(32)),
@@ -542,18 +565,18 @@ async fn authored_pins_and_bounded_metadata_fail_before_artifacts() {
         let pnpm = PnpmPlan::from_lock(&lock, TARGET, &node, Some(&pin)).unwrap();
         assert_ne!(pnpm.inventory_tool(), unpinned.inventory_tool());
         let registry = serve(metadata(&bytes), bytes.clone()).await;
-        assert!(install(&mut store, &node, &pnpm, &registry).await.is_err());
+        assert!(install(&store, &node, &pnpm, &registry).await.is_err());
         assert_eq!(registry.requests.lock().unwrap().len(), 1);
-        assert_eq!(manifest(repo.path()), snapshot);
+        assert_eq!(store.published(), snapshot);
     }
     let registry = serve_raw(vec![b' '; MAX_METADATA_BYTES + 1], bytes).await;
     let (_, pnpm) = plans(&fixture(b"force metadata recheck"));
-    let result = install(&mut store, &node, &pnpm, &registry).await;
+    let result = install(&store, &node, &pnpm, &registry).await;
     assert!(matches!(
         result,
         Err(Error::Download(DownloadError::TooLarge))
     ));
-    assert_eq!(manifest(repo.path()), snapshot);
+    assert_eq!(store.published(), snapshot);
 }
 
 #[tokio::test]
@@ -563,8 +586,8 @@ async fn corepack_sha224_pins_check_downloaded_bytes_in_addition_to_sha512() {
     let lock = Lock::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
     let (node, unpinned) = plans(&value);
     let repo = tempfile::tempdir().unwrap();
-    let mut store = seeded(repo.path(), &node);
-    let snapshot = manifest(repo.path());
+    let store = seeded(repo.path(), &node);
+    let snapshot = store.published();
     let pin = |digest: String| CorepackIntegrity {
         algorithm: "sha224",
         digest,
@@ -586,17 +609,17 @@ async fn corepack_sha224_pins_check_downloaded_bytes_in_addition_to_sha512() {
     ] {
         let pnpm = PnpmPlan::from_lock(&lock, TARGET, &node, Some(&authored)).unwrap();
         let registry = serve(document, bytes.clone()).await;
-        let result = install(&mut store, &node, &pnpm, &registry).await;
+        let result = install(&store, &node, &pnpm, &registry).await;
         assert!(matches!(&result, Err(Error::Download(error))
             if std::mem::discriminant(error) == std::mem::discriminant(&expected)));
         assert_eq!(registry.requests.lock().unwrap().len(), 2);
-        assert_eq!(manifest(repo.path()), snapshot);
+        assert_eq!(store.published(), snapshot);
     }
     let pnpm = PnpmPlan::from_lock(&lock, TARGET, &node, Some(&good)).unwrap();
     assert_ne!(pnpm.inventory_tool(), unpinned.inventory_tool());
     let registry = serve(metadata(&bytes), bytes.clone()).await;
-    install(&mut store, &node, &pnpm, &registry).await.unwrap();
-    assert_ne!(manifest(repo.path()), snapshot);
+    install(&store, &node, &pnpm, &registry).await.unwrap();
+    assert_ne!(store.published(), snapshot);
 }
 
 #[tokio::test]
@@ -632,9 +655,9 @@ async fn pnpm_11_module_entry_points_and_aliases_run_on_managed_node() {
     artifact["executables"] = bins;
     let (node, pnpm) = plans(&value);
     let repo = tempfile::tempdir().unwrap();
-    let mut store = seeded(repo.path(), &node);
-    install(&mut store, &node, &pnpm, &registry).await.unwrap();
-    let bin = store.current().unwrap().unwrap().bin;
+    let store = seeded(repo.path(), &node);
+    install(&store, &node, &pnpm, &registry).await.unwrap();
+    let bin = store.bin();
     for (name, entry) in [
         ("pn", "pnpm"),
         ("pnpm", "pnpm"),
@@ -649,7 +672,7 @@ async fn pnpm_11_module_entry_points_and_aliases_run_on_managed_node() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.starts_with("managed-node\n<"), "{stdout}");
         assert!(
-            stdout.ends_with(&format!("/pnpm/bin/{entry}.mjs>\n<--version>\n")),
+            stdout.ends_with(&format!("/root/bin/{entry}.mjs>\n<--version>\n")),
             "{stdout}"
         );
     }
@@ -672,6 +695,45 @@ async fn pnpm_11_module_entry_points_and_aliases_run_on_managed_node() {
     }
 }
 
+/// The pnpm 12 lock resolution writes for the native fixture routes.
+async fn native_lock(transport: &PnpmTransport, wrapper: &[u8]) -> Value {
+    use crate::registry_provision::native_fixture as fx;
+    let selected = transport
+        .resolve_exact(Manager::Pnpm, fx::VERSION, None)
+        .await
+        .unwrap();
+    let mut value = fixture(wrapper);
+    value["tools"]["pnpm"]["version"] = json!(fx::VERSION);
+    value["tools"]["pnpm"]["installation"]["artifacts"] =
+        serde_json::to_value(selected.into_artifacts()).unwrap();
+    value
+}
+
+/// Prepare `pnpm` into a fresh store seeded with `node`.
+async fn prepare_native(
+    node: &NodePlan,
+    pnpm: &PnpmPlan,
+    transport: &PnpmTransport,
+) -> (tempfile::TempDir, TestStore, Result<(), Error>) {
+    let repo = tempfile::tempdir().unwrap();
+    let store = seeded(repo.path(), node);
+    let desired = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
+    let prepared = match pnpm.prepare_if_needed(&store, &desired, transport).await {
+        Ok(prepared) => prepared.unwrap(),
+        Err(error) => return (repo, store, Err(error)),
+    };
+    store
+        .reconcile(&desired, |tool, path| {
+            if tool == node.inventory_tool() {
+                node_stage(tool, path)
+            } else {
+                prepared.stage(tool, path)
+            }
+        })
+        .unwrap();
+    (repo, store, Ok(()))
+}
+
 #[tokio::test]
 async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
     use crate::{
@@ -680,22 +742,26 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
     let (wrapper, natives) = (fx::wrapper(&[]), fx::natives());
     let server = LoopbackServer::new(fx::routes(&wrapper, &natives), |_| {}).unwrap();
     let transport = PnpmTransport::loopback_http_for_tests(server.origin()).unwrap();
-    let selected = transport
-        .resolve_exact(Manager::Pnpm, fx::VERSION, None)
-        .await
-        .unwrap();
-    let mut value = fixture(&wrapper);
-    value["tools"]["pnpm"]["version"] = json!(fx::VERSION);
-    value["tools"]["pnpm"]["installation"]["artifacts"] =
-        serde_json::to_value(selected.into_artifacts()).unwrap();
+    let value = native_lock(&transport, &wrapper).await;
     let (node, pnpm) = plans(&value);
     let lock = Lock::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-    // Authored pins describe the wrapper, never the platform package.
+    // The native part locks the registry SHA-512 of this host's package.
     let parts = value["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"].clone();
+    let host = &natives.iter().find(|(p, _)| *p == TARGET).unwrap().1;
+    let native_sha512 = format!("{:x}", Sha512::digest(host));
+    assert_eq!(parts["native"]["sha512"], json!(native_sha512));
+    assert!(parts["native"].get("sha256").is_none());
     let wrapper_sha256 = format!("{:x}", Sha256::digest(&wrapper));
+    let identity = format!("pnpm-native-sha512\0{wrapper_sha256}\0{native_sha512}");
+    assert_eq!(
+        pnpm.inventory_tool().artifact_sha256,
+        format!("{:x}", Sha256::digest(identity))
+    );
+    // Authored pins describe the wrapper, never the platform package.
+    let native_sha256 = format!("{:x}", Sha256::digest(host));
     for (digest, valid) in [
         (wrapper_sha256.as_str(), true),
-        (parts["native"]["sha256"].as_str().unwrap(), false),
+        (native_sha256.as_str(), false),
     ] {
         let manager = discover_package_manager(
             &json!({"packageManager":format!("pnpm@{}+sha256.{digest}", fx::VERSION)}),
@@ -707,23 +773,23 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
             valid
         );
     }
-    let repo = tempfile::tempdir().unwrap();
-    let mut store = seeded(repo.path(), &node);
+    let hits = server.hits();
+    let (_repo, store, prepared) = prepare_native(&node, &pnpm, &transport).await;
+    prepared.unwrap();
+    // The wrapper's metadata and bytes, then only this host's locked package.
+    let native_path = format!(
+        "/@pnpm/exe.darwin-arm64/-/exe.darwin-arm64-{}.tgz",
+        fx::VERSION
+    );
+    assert_eq!(
+        server.requests()[hits..],
+        [
+            format!("/pnpm/{}", fx::VERSION),
+            format!("/pnpm/-/pnpm-{}.tgz", fx::VERSION),
+            native_path,
+        ]
+    );
     let desired = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
-    let prepared = pnpm
-        .prepare_if_needed(&store, &desired, &transport)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .reconcile(&desired, |tool, path| {
-            if tool == node.inventory_tool() {
-                node_stage(tool, path)
-            } else {
-                prepared.stage(tool, path)
-            }
-        })
-        .unwrap();
     let current = store.current().unwrap().unwrap();
     for (name, dlx) in [
         ("pn", ""),
@@ -743,7 +809,7 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
         assert_eq!(output.status.code(), Some(0));
     }
     // The wrapper's placeholders stay as published; its hooks never run.
-    let root = current.bin.parent().unwrap().join("tools/pnpm");
+    let root = store.tree_of(pnpm.inventory_tool());
     assert_eq!(
         fs::read_to_string(root.join("pnpm")).unwrap(),
         fx::PLACEHOLDER
@@ -756,25 +822,42 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
             .is_none()
     );
     assert_eq!(server.hits(), hits);
-    // Each part is verified against its own locked SHA-256 before staging, and
-    // only qualified hosts provision.
+    // The native part is verified against its locked SHA-512 before staging:
+    // a different locked digest or different served bytes both fail.
     let mut tampered = value.clone();
-    tampered["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["native"]["sha256"] =
-        json!("00".repeat(32));
+    tampered["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["native"]["sha512"] =
+        json!("00".repeat(64));
     let (_, tampered) = plans(&tampered);
-    let repo = tempfile::tempdir().unwrap();
-    let store = seeded(repo.path(), &node);
-    let desired = [
-        node.inventory_tool().clone(),
-        tampered.inventory_tool().clone(),
-    ];
-    let result = tampered
-        .prepare_if_needed(&store, &desired, &transport)
-        .await;
+    let (_repo, _, result) = prepare_native(&node, &tampered, &transport).await;
     assert!(matches!(
         result,
-        Err(Error::Download(DownloadError::DigestMismatch))
+        Err(Error::Download(DownloadError::Sha512DigestMismatch))
     ));
+    let mut served = natives.clone();
+    let index = served.iter().position(|(p, _)| *p == TARGET).unwrap();
+    served[index].1 = fx::tgz(&[
+        (
+            "package.json",
+            r#"{"name":"@pnpm/exe.darwin-arm64","version":"12.11.2"}"#,
+            0o644,
+        ),
+        ("pnpm", "#!/bin/sh\nexit 0\n", 0o755),
+    ]);
+    let other = LoopbackServer::new(fx::routes(&wrapper, &served), |_| {}).unwrap();
+    let other_transport = PnpmTransport::loopback_http_for_tests(other.origin()).unwrap();
+    let (_repo, _, result) = prepare_native(&node, &pnpm, &other_transport).await;
+    assert!(matches!(
+        result,
+        Err(Error::Download(DownloadError::Sha512DigestMismatch))
+    ));
+    // Only native pnpm parts may pin SHA-512.
+    let mut package = value.clone();
+    let wrapper_sha512 = format!("{:x}", Sha512::digest(&wrapper));
+    let part = &mut package["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["package"];
+    part.as_object_mut().unwrap().remove("sha256");
+    part["sha512"] = json!(wrapper_sha512);
+    assert!(Lock::parse(&serde_json::to_vec(&package).unwrap()).is_err());
+    // Only qualified hosts provision.
     for platform in [Platform::WindowsX64, Platform::LinuxX64Musl] {
         assert!(matches!(
             PnpmPlan::from_lock(&lock, platform, &node, None),
@@ -812,70 +895,56 @@ async fn native_pnpm_runs_the_verified_platform_binary_beside_its_wrapper() {
     }
 }
 
+/// Locks written before native parts pinned SHA-512 keep their SHA-256 parts,
+/// tree identity and metadata-checked download.
 #[tokio::test]
-async fn native_pnpm_cache_reuses_and_reverifies_both_locked_parts_across_repositories() {
+async fn native_pnpm_locks_with_sha256_parts_still_provision() {
     use crate::registry_provision::native_fixture as fx;
     let (wrapper, natives) = (fx::wrapper(&[]), fx::natives());
     let server = LoopbackServer::new(fx::routes(&wrapper, &natives), |_| {}).unwrap();
-    let base = tempfile::tempdir().unwrap();
-    let cache = ArtifactCache::new(base.path()).unwrap();
-    let transport = PnpmTransport::loopback_http_for_tests(server.origin())
-        .unwrap()
-        .with_cache(Some(cache.clone()));
-    let selected = transport
-        .resolve_exact(Manager::Pnpm, fx::VERSION, None)
-        .await
-        .unwrap();
-    let mut value = fixture(&wrapper);
-    value["tools"]["pnpm"]["version"] = json!(fx::VERSION);
-    value["tools"]["pnpm"]["installation"]["artifacts"] =
-        serde_json::to_value(selected.into_artifacts()).unwrap();
-    let (node, pnpm) = plans(&value);
-    let desired = [node.inventory_tool().clone(), pnpm.inventory_tool().clone()];
-    let native_sha = value["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["native"]
-        ["sha256"]
-        .as_str()
-        .unwrap();
-    let wrapper_sha = format!("{:x}", Sha256::digest(&wrapper));
-    let before = server.hits();
-    for (index, expected_hits, cached) in [(0, 4, false), (1, 4, true), (2, 6, false)] {
-        if index == 2 {
-            let entry = base
-                .path()
-                .join("turborepo/setup-artifacts/v1/macos-arm64")
-                .join(native_sha);
-            fs::remove_file(&entry).unwrap();
-            fs::write(&entry, b"torn native archive").unwrap();
-        }
-        let repo = tempfile::tempdir().unwrap();
-        let mut store = seeded(repo.path(), &node);
-        let prepared = pnpm
-            .prepare(&store, &desired, &transport, crate::Preparation::Fresh)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(prepared.from_cache(), cached);
-        assert_eq!(server.hits() - before, expected_hits);
-        assert!(cache.get(TARGET, &wrapper_sha, PACKAGE_LIMIT).is_some());
-        assert!(cache.get(TARGET, native_sha, PACKAGE_LIMIT).is_some());
-        store
-            .reconcile(&desired, |tool, path| {
-                if tool == node.inventory_tool() {
-                    node_stage(tool, path)
-                } else {
-                    prepared.stage(tool, path)
-                }
-            })
-            .unwrap();
-        let current = store.current().unwrap().unwrap();
-        assert_eq!(
-            fs::read_to_string(current.bin.parent().unwrap().join("tools/pnpm/pnpm-native"))
-                .unwrap(),
-            fx::BINARY
-        );
-        assert_eq!(
-            fs::read_to_string(current.bin.parent().unwrap().join("tools/pnpm/pnpm")).unwrap(),
-            fx::PLACEHOLDER
-        );
+    let transport = PnpmTransport::loopback_http_for_tests(server.origin()).unwrap();
+    let mut value = native_lock(&transport, &wrapper).await;
+    let artifacts = &mut value["tools"]["pnpm"]["installation"]["artifacts"];
+    for (platform, bytes) in &natives {
+        let platform = serde_json::to_value(platform).unwrap();
+        let native = &mut artifacts[platform.as_str().unwrap()]["native"];
+        native.as_object_mut().unwrap().remove("sha512");
+        native["sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
     }
+    let (node, pnpm) = plans(&value);
+    let host = &natives.iter().find(|(p, _)| *p == TARGET).unwrap().1;
+    let identity = format!(
+        "pnpm-native\0{:x}\0{:x}",
+        Sha256::digest(&wrapper),
+        Sha256::digest(host)
+    );
+    assert_eq!(
+        pnpm.inventory_tool().artifact_sha256,
+        format!("{:x}", Sha256::digest(identity))
+    );
+    let hits = server.hits();
+    let (_repo, store, prepared) = prepare_native(&node, &pnpm, &transport).await;
+    prepared.unwrap();
+    assert!(
+        server.requests()[hits..].contains(&format!("/@pnpm/exe.darwin-arm64/{}", fx::VERSION))
+    );
+    let current = store.current().unwrap().unwrap();
+    let output = Command::new(current.bin.join("pnpm"))
+        .arg("--version")
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "native:pnpm-native\n<--version>\n"
+    );
+    let mut tampered = value.clone();
+    tampered["tools"]["pnpm"]["installation"]["artifacts"]["macos-arm64"]["native"]["sha256"] =
+        json!("00".repeat(32));
+    let (_, tampered) = plans(&tampered);
+    let (_repo, _, result) = prepare_native(&node, &tampered, &transport).await;
+    assert!(matches!(
+        result,
+        Err(Error::Download(DownloadError::DigestMismatch))
+    ));
 }

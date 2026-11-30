@@ -58,7 +58,6 @@ fn native_failure(error: &turborepo_setup::native_baseline::Error) -> SetupFailu
     match error {
         Native::Invalid | Native::Storage(_) => SetupFailure::LockInvalid,
         Native::RuntimeArrayGap(_) => SetupFailure::Unsupported,
-        Native::Install(_) => SetupFailure::Install,
     }
 }
 
@@ -79,7 +78,9 @@ fn activation_failure(error: &turborepo_setup::activation::Error) -> SetupFailur
 fn dependencies_failure(error: &super::dependencies::Error) -> SetupFailure {
     use super::dependencies::Error as Dependencies;
     match error {
-        Dependencies::UndeclaredManager => SetupFailure::Discovery,
+        Dependencies::UndeclaredManager | Dependencies::InstallOrder { .. } => {
+            SetupFailure::Discovery
+        }
         Dependencies::Unlocked(_) | Dependencies::Sources(_) => SetupFailure::LockInvalid,
         Dependencies::NotInstalled(_) | Dependencies::Untrusted => SetupFailure::Readiness,
         // Refused before any installer runs: these installers have no
@@ -109,7 +110,6 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
             SetupFailure::LockMissing
         }
         Error::LockDiagnostics(super::lock_diagnostics::Error::Drift(_)) => SetupFailure::LockStale,
-        Error::Offline(_) => SetupFailure::Readiness,
         Error::OfflineMissing(_) => SetupFailure::Download,
         Error::Unsupported(message) => match *message {
             "managed promotion requires macOS or GNU Linux"
@@ -147,7 +147,14 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         | Error::Go(_)
         | Error::Bun(_)
         | Error::Artifact(_) => SetupFailure::Download,
-        Error::AdditionalToolDrift(_) => SetupFailure::LockStale,
+        Error::AdditionalToolDrift(_) | Error::CatalogOffline(_) => SetupFailure::LockStale,
+        Error::Catalog(error) => {
+            use turborepo_setup_catalog::Error as Catalog;
+            match error {
+                Catalog::Download { .. } | Catalog::Transport(_) => SetupFailure::Download,
+                _ => SetupFailure::Resolution,
+            }
+        }
         Error::Mirror(_) => SetupFailure::Request,
         Error::Native(error) => native_failure(error),
         Error::Ephemeral(error) => {
@@ -157,7 +164,6 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
                 Ephemeral::Native(error) => native_failure(error),
                 Ephemeral::Reconcile(_) => SetupFailure::Resolution,
                 Ephemeral::Storage(_) => SetupFailure::LockInvalid,
-                Ephemeral::Install(_) => SetupFailure::Install,
                 Ephemeral::Node(_) | Ephemeral::Pnpm(_) => SetupFailure::Download,
                 Ephemeral::Check(_) => SetupFailure::Io,
             }
@@ -296,8 +302,7 @@ mod tests {
         for (error, expected) in [
             (Activation::MissingLock, SetupFailure::LockMissing),
             (Activation::DeclarationDrift, SetupFailure::LockStale),
-            (Activation::MissingInventory, SetupFailure::Readiness),
-            (Activation::StaleInventory, SetupFailure::Readiness),
+            (Activation::InvalidSelection, SetupFailure::Readiness),
         ] {
             assert_eq!(failure(&Error::Activation(error)), expected);
         }

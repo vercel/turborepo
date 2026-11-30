@@ -12,7 +12,7 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
         api_url: args.api.clone(),
         login_url: args.login.clone(),
         team_slug: args.team.clone(),
-        token: args.token.clone(),
+        token: args.token.clone().map(Into::into),
         timeout: args.remote_cache_timeout,
         preflight: args.preflight.then_some(true),
         ui: args.ui.map(Into::into),
@@ -25,7 +25,9 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
             .and_then(|execution_args| execution_args.env_mode.map(Into::into)),
         cache_dir: args
             .execution_args()
-            .and_then(|execution_args| execution_args.cache_dir.clone().map(Into::into)),
+            .and_then(|execution_args| execution_args.cache_dir.clone())
+            .or_else(|| args.trace_affected_args()?.cache_dir.clone())
+            .map(Into::into),
         root_turbo_json_path: args
             .root_turbo_json
             .clone()
@@ -44,6 +46,7 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
         cache: args
             .run_args()
             .and_then(|run_args| run_args.cache.as_deref())
+            .or_else(|| args.trace_affected_args()?.cache.as_deref())
             .map(|cache| cache.parse())
             .transpose()?,
         run_summary: args.run_args().and_then(|run_args| run_args.summarize()),
@@ -66,7 +69,9 @@ pub(crate) fn resolve_configuration_from_args(
 ) -> Result<ConfigurationOptions, ConfigError> {
     let overrides = cli_overrides_from_args(args)?;
     let (environment, file_inputs) = crate::cli::configuration_inputs_from_process()?;
-    resolve_configuration_with_overrides(repo_root, overrides, environment, file_inputs)
+    let config =
+        resolve_configuration_with_overrides(repo_root, overrides, environment, file_inputs)?;
+    Ok(config)
 }
 
 #[cfg(test)]

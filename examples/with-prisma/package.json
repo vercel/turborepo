@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "build": "turbo run build",
+    "check-types": "turbo run check-types",
     "db:migrate:deploy": "turbo run db:migrate:deploy",
     "db:migrate:dev": "turbo run db:migrate:dev",
     "db:push": "turbo run db:push",
@@ -13,14 +14,14 @@
     "lint": "turbo run lint"
   },
   "devDependencies": {
-    "pnpm": "12.4.2",
-    "prettier": "3.9.8",
-    "prisma": "8.0.0-rc.15",
-    "tsx": "4.23.13",
-    "turbo": "2.10.13"
+    "pnpm": "12.23.0",
+    "prettier": "3.10.1",
+    "prisma": "8.0.0-rc.35",
+    "tsx": "4.23.15",
+    "turbo": "2.11.13"
   },
   "engines": {
-    "node": ">=24.21.0"
+    "node": ">=26.13.1"
   },
-  "packageManager": "pnpm@12.4.2"
+  "packageManager": "pnpm@12.23.0"
 }

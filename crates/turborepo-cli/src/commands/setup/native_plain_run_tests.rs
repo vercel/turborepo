@@ -105,6 +105,7 @@ impl NativeArtifacts {
         let result = crate::cli::dispatch_setup(&args, |args, setup| run_with_policy(args, setup,
             Some(provision::Transports {
                 bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
+                catalog: None,
                 artifact: None,
                 node: turborepo_setup::node_provision::NodeTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 pnpm: turborepo_setup::pnpm_provision::PnpmTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
@@ -113,7 +114,7 @@ impl NativeArtifacts {
                 rustup: turborepo_setup::rustup_provision::RustupTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 python: turborepo_setup::python_resolution::PythonTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 go: turborepo_setup::go_resolution::GoTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
-                trust_base: Some(user_base(&f)),
+                tool_store: Some(user_base(&f).join("turborepo/tools")),
             }), f.git.clone(), || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?))).unwrap();
         assert_eq!(result.unwrap(), 0);
         assert!(root.join("turbo.lock").exists());
@@ -122,19 +123,16 @@ impl NativeArtifacts {
 }
 
 fn user_base(f: &Fixture) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        f.owned.home().join("Library/Application Support")
-    } else {
-        f.owned.home().join("data")
-    }
+    f.owned.home().join("data")
 }
 fn record(f: &Fixture) -> PathBuf {
-    fs::read_dir(user_base(f).join("turborepo/setup-roots"))
+    fs::read_dir(user_base(f).join("turborepo/tools/repos"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path()
+        .join("record.json")
 }
 fn inherited(f: &Fixture) -> EnvironmentVariableMap {
     HashMap::from([

@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
     process,
 };
@@ -129,7 +129,7 @@ fn print_info(
         "   Shell (SHELL): {}",
         env::var("SHELL").unwrap_or_else(|_| "unknown".to_owned())
     )?;
-    writeln!(out, "   stdin: {}", turborepo_ci::is_ci())?;
+    writeln!(out, "   stdin: {}", io::stdin().is_terminal())?;
     writeln!(out, "   Node.js version: {node_version}")?;
     writeln!(out)
 }

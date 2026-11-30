@@ -9,13 +9,13 @@ use std::{
 };
 
 use tracing::{debug, warn};
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{
     APIAuth, APIClient, CacheClient, Response,
     analytics::{self, AnalyticsEvent},
 };
-use turborepo_types::SecretString;
+use turborepo_types::Credential;
 
 use crate::{
     CacheError, CacheHitMetadata, CacheOpts, CacheSource, LazyScmState,
@@ -78,8 +78,8 @@ struct PrefetchSlot {
     result: tokio::sync::oneshot::Receiver<(DownloadResult, tokio::sync::OwnedSemaphorePermit)>,
 }
 
-fn replace_api_auth_token(api_auth: &mut APIAuth, token: SecretString) -> bool {
-    if api_auth.token.expose() == token.expose() {
+fn replace_api_auth_token(api_auth: &mut APIAuth, token: Credential) -> bool {
+    if api_auth.token == token {
         return false;
     }
 
@@ -90,7 +90,6 @@ fn replace_api_auth_token(api_auth: &mut APIAuth, token: SecretString) -> bool {
 pub struct HTTPCache {
     client: APIClient,
     signer_verifier: Option<ArtifactSignatureAuthenticator>,
-    repo_root: AbsoluteSystemPathBuf,
     api_auth: Arc<Mutex<APIAuth>>,
     recovery_lock: tokio::sync::Mutex<()>,
     disabled: AtomicBool,
@@ -107,7 +106,6 @@ impl HTTPCache {
     pub fn new(
         client: APIClient,
         opts: &CacheOpts,
-        repo_root: AbsoluteSystemPathBuf,
         api_auth: APIAuth,
         analytics_recorder: Option<AnalyticsSender>,
         scm_state: LazyScmState,
@@ -148,7 +146,6 @@ impl HTTPCache {
         Ok(HTTPCache {
             client,
             signer_verifier,
-            repo_root,
             uploads: Arc::new(Mutex::new(HashMap::new())),
             api_auth: Arc::new(Mutex::new(api_auth)),
             recovery_lock: tokio::sync::Mutex::new(()),
@@ -240,12 +237,12 @@ impl HTTPCache {
     async fn try_refresh_token<F, Fut, E>(
         &self,
         access: RemoteAccess,
-        rejected_token: &SecretString,
+        rejected_token: &Credential,
         recover: F,
     ) -> bool
     where
-        F: FnOnce(SecretString) -> Fut,
-        Fut: std::future::Future<Output = Result<Option<SecretString>, E>>,
+        F: FnOnce(Credential) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Credential>, E>>,
         E: std::fmt::Debug,
     {
         let _recovery_guard = self.recovery_lock.lock().await;
@@ -261,7 +258,7 @@ impl HTTPCache {
                 .token
                 .clone()
         };
-        if current_token.expose() != rejected_token.expose() {
+        if current_token != *rejected_token {
             return true;
         }
 
@@ -322,8 +319,8 @@ impl HTTPCache {
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
-        R: FnOnce(SecretString) -> RecoveryFut,
-        RecoveryFut: std::future::Future<Output = Result<Option<SecretString>, E>>,
+        R: FnOnce(Credential) -> RecoveryFut,
+        RecoveryFut: std::future::Future<Output = Result<Option<Credential>, E>>,
         E: std::fmt::Debug,
     {
         self.execute_with_access_and_recovery(RemoteAccess::Read, hash, operation, recover)
@@ -340,8 +337,8 @@ impl HTTPCache {
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
-        R: FnOnce(SecretString) -> RecoveryFut,
-        RecoveryFut: std::future::Future<Output = Result<Option<SecretString>, E>>,
+        R: FnOnce(Credential) -> RecoveryFut,
+        RecoveryFut: std::future::Future<Output = Result<Option<Credential>, E>>,
         E: std::fmt::Debug,
     {
         if self.is_disabled_for(access) {
@@ -368,8 +365,8 @@ impl HTTPCache {
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
-        R: FnOnce(SecretString) -> RecoveryFut,
-        RecoveryFut: std::future::Future<Output = Result<Option<SecretString>, E>>,
+        R: FnOnce(Credential) -> RecoveryFut,
+        RecoveryFut: std::future::Future<Output = Result<Option<Credential>, E>>,
         E: std::fmt::Debug,
     {
         if self.is_disabled_for(access) {
@@ -610,13 +607,15 @@ impl HTTPCache {
         }
     }
 
+    /// Fetches the artifact and restores its files below `anchor`.
     #[tracing::instrument(skip_all)]
     pub async fn fetch(
         &self,
+        anchor: &AbsoluteSystemPath,
         hash: &str,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
         Ok(self
-            .fetch_with_archive(hash)
+            .fetch_with_archive(anchor, hash)
             .await?
             .map(|(metadata, files, _artifact)| (metadata, files)))
     }
@@ -629,6 +628,7 @@ impl HTTPCache {
     #[tracing::instrument(skip_all)]
     pub(crate) async fn fetch_with_archive(
         &self,
+        anchor: &AbsoluteSystemPath,
         hash: &str,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>, Artifact)>, CacheError> {
         let Some(DownloadedArtifact {
@@ -646,9 +646,9 @@ impl HTTPCache {
         // work; run them on the blocking pool so a large restore does not
         // occupy a runtime worker.
         let body = Arc::new(body);
-        let repo_root = self.repo_root.clone();
+        let anchor = anchor.to_owned();
         let (files, artifact) =
-            tokio::task::spawn_blocking(move || body.restore(&repo_root)).await??;
+            tokio::task::spawn_blocking(move || body.restore(&anchor)).await??;
 
         self.log_fetch(analytics::CacheEvent::Hit, hash, duration);
         Ok(Some((
@@ -892,7 +892,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_analytics::start_analytics;
     use turborepo_api_client::{APIClient, CacheClient, analytics};
-    use turborepo_types::SecretString;
+    use turborepo_types::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
@@ -902,8 +902,6 @@ mod test {
     };
 
     fn cache_with_token(token: &str) -> HTTPCache {
-        let repo_root = tempfile::tempdir().unwrap();
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -922,14 +920,13 @@ mod test {
         };
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new(token.to_string()),
+            token: Credential::from(token.to_string()),
             team_slug: None,
         };
 
         HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path,
             api_auth,
             None,
             LazyScmState::resolved(None),
@@ -1005,10 +1002,9 @@ mod test {
                 cache_max_age: None,
                 cache_max_size: None,
             },
-            repo_root_path.clone(),
             APIAuth {
                 team_id: Some("my-team".to_string()),
-                token: SecretString::new("my-token".to_string()),
+                token: Credential::from("my-token".to_string()),
                 team_slug: None,
             },
             None,
@@ -1055,9 +1051,7 @@ mod test {
                             }
                         },
                         |_| async move {
-                            Ok::<_, ()>(
-                                replace_token.then(|| SecretString::new("replacement".into())),
-                            )
+                            Ok::<_, ()>(replace_token.then(|| Credential::from("replacement")))
                         },
                     )
                     .await;
@@ -1101,16 +1095,19 @@ mod test {
         })
         .await?;
 
-        let (metadata, files) = cache.fetch("hit").await?.expect("remote hit");
+        let (metadata, files) = cache
+            .fetch(&repo_root_path, "hit")
+            .await?
+            .expect("remote hit");
         assert_eq!(metadata.time_saved, 42);
         assert_eq!(files, vec![AnchoredSystemPathBuf::from_raw("out.txt")?]);
         assert_eq!(
             std::fs::read_to_string(repo_root_path.join_component("out.txt").as_std_path())?,
             "prefetched"
         );
-        assert!(cache.fetch("miss").await?.is_none());
+        assert!(cache.fetch(&repo_root_path, "miss").await?.is_none());
         // The prefetcher skipped this one, so the fetch downloads it itself.
-        assert!(cache.fetch("skipped").await?.is_some());
+        assert!(cache.fetch(&repo_root_path, "skipped").await?.is_some());
 
         let denied = server
             .mock_async(|when, then| {
@@ -1130,7 +1127,7 @@ mod test {
                             .await
                     }
                 },
-                |_| async { Ok::<Option<SecretString>, ()>(None) },
+                |_| async { Ok::<Option<Credential>, ()>(None) },
             )
             .await;
         assert!(matches!(
@@ -1138,7 +1135,7 @@ mod test {
             Err(crate::CacheError::ForbiddenRemoteCacheWrite)
         ));
         assert!(matches!(
-            cache.fetch("hit").await,
+            cache.fetch(&repo_root_path, "hit").await,
             Err(crate::CacheError::ForbiddenRemoteCacheWrite)
         ));
         assert!(matches!(
@@ -1215,7 +1212,7 @@ mod test {
         };
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
         let (analytics_recorder, analytics_handle) =
@@ -1224,7 +1221,6 @@ mod test {
         let cache = HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path.to_owned(),
             api_auth,
             Some(analytics_recorder),
             LazyScmState::resolved(None),
@@ -1232,7 +1228,7 @@ mod test {
         .unwrap();
 
         // Should be a cache miss at first
-        let miss = cache.fetch(hash).await?;
+        let miss = cache.fetch(&repo_root_path, hash).await?;
         assert!(miss.is_none());
 
         let anchored_files: Vec<_> = files.iter().map(|f| f.path().to_owned()).collect();
@@ -1245,7 +1241,7 @@ mod test {
         assert_eq!(cache_response.time_saved, duration);
         assert_eq!(cache_response.source, CacheSource::Remote);
 
-        let (cache_response, received_files) = cache.fetch(hash).await?.unwrap();
+        let (cache_response, received_files) = cache.fetch(&repo_root_path, hash).await?.unwrap();
 
         assert_eq!(cache_response.time_saved, duration);
 
@@ -1296,7 +1292,7 @@ mod test {
         let duration = 42;
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
         let opts = CacheOpts {
@@ -1308,7 +1304,7 @@ mod test {
             cache_max_size: None,
         };
 
-        let make_cache = |root: &AbsoluteSystemPathBuf| {
+        let make_cache = || {
             HTTPCache::new(
                 APIClient::new(
                     format!("http://localhost:{port}"),
@@ -1319,7 +1315,6 @@ mod test {
                 )
                 .unwrap(),
                 &opts,
-                root.to_owned(),
                 api_auth.clone(),
                 None,
                 LazyScmState::resolved(None),
@@ -1327,7 +1322,7 @@ mod test {
             .unwrap()
         };
 
-        let put_cache = make_cache(&put_root_path);
+        let put_cache = make_cache();
         put_cache
             .put(
                 &put_root_path,
@@ -1340,9 +1335,9 @@ mod test {
         // Restore into a different root so the bytes must actually travel.
         let fetch_root = tempdir()?;
         let fetch_root_path = AbsoluteSystemPathBuf::try_from(fetch_root.path())?;
-        let fetch_cache = make_cache(&fetch_root_path);
+        let fetch_cache = make_cache();
 
-        let (metadata, received_files) = fetch_cache.fetch(hash).await?.unwrap();
+        let (metadata, received_files) = fetch_cache.fetch(&fetch_root_path, hash).await?.unwrap();
         assert_eq!(metadata.time_saved, duration);
         assert_eq!(received_files.len(), 1);
         let restored = std::fs::read(fetch_root_path.resolve(&received_files[0]))?;
@@ -1386,7 +1381,7 @@ mod test {
         };
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
 
@@ -1395,15 +1390,7 @@ mod test {
             dirty_hash: Some("dirty789".to_string()),
         }));
 
-        let cache = HTTPCache::new(
-            api_client,
-            &opts,
-            repo_root_path.to_owned(),
-            api_auth,
-            None,
-            scm_state,
-        )
-        .unwrap();
+        let cache = HTTPCache::new(api_client, &opts, api_auth, None, scm_state).unwrap();
 
         let anchored_files: Vec<_> = test_case
             .files
@@ -1421,7 +1408,7 @@ mod test {
         assert_eq!(exists_response.dirty_hash.as_deref(), Some("dirty789"));
 
         // Verify fetch returns scm metadata
-        let (fetch_response, _files) = cache.fetch(&hash).await?.unwrap();
+        let (fetch_response, _files) = cache.fetch(&repo_root_path, &hash).await?.unwrap();
         assert_eq!(fetch_response.source, CacheSource::Remote);
         assert_eq!(fetch_response.sha.as_deref(), Some("abc123def456"));
         assert_eq!(fetch_response.dirty_hash.as_deref(), Some("dirty789"));
@@ -1464,7 +1451,7 @@ mod test {
         };
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
 
@@ -1472,7 +1459,6 @@ mod test {
         let cache = HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path.to_owned(),
             api_auth,
             None,
             LazyScmState::resolved(None),
@@ -1493,7 +1479,7 @@ mod test {
         assert_eq!(exists_response.sha, None);
         assert_eq!(exists_response.dirty_hash, None);
 
-        let (fetch_response, _files) = cache.fetch(&hash).await?.unwrap();
+        let (fetch_response, _files) = cache.fetch(&repo_root_path, &hash).await?.unwrap();
         assert_eq!(fetch_response.sha, None);
         assert_eq!(fetch_response.dirty_hash, None);
 
@@ -1598,7 +1584,7 @@ mod test {
                                     started.send(()).unwrap();
                                     release.await.unwrap();
                                 }
-                                Ok::<_, ()>(Some(SecretString::new("refreshed-token".into())))
+                                Ok::<_, ()>(Some(Credential::from("refreshed-token")))
                             },
                         )
                         .await
@@ -1650,7 +1636,7 @@ mod test {
                             |_| async move {
                                 recoveries.fetch_add(1, Ordering::SeqCst);
                                 tokio::task::yield_now().await;
-                                Err::<Option<SecretString>, _>("recovery failed")
+                                Err::<Option<Credential>, _>("recovery failed")
                             },
                         )
                         .await
@@ -1700,7 +1686,7 @@ mod test {
             |_| async {
                 panic!("stale 403 must not recover the replacement token");
                 #[allow(unreachable_code)]
-                Ok::<Option<SecretString>, ()>(None)
+                Ok::<Option<Credential>, ()>(None)
             },
         );
         tokio::pin!(operation);
@@ -1710,7 +1696,7 @@ mod test {
         }
         super::replace_api_auth_token(
             &mut cache.api_auth.lock().unwrap(),
-            SecretString::new("new-token".into()),
+            Credential::from("new-token"),
         );
         release.send(()).unwrap();
         assert_eq!(operation.await.unwrap(), "retried");
@@ -1740,7 +1726,7 @@ mod test {
                     |token| {
                         recoveries.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(token.expose(), rejected);
-                        async move { Ok::<_, ()>(Some(SecretString::new(replacement.into()))) }
+                        async move { Ok::<_, ()>(Some(Credential::from(replacement))) }
                     },
                 )
                 .await
@@ -1781,7 +1767,7 @@ mod test {
                 },
                 |current_token| async move {
                     assert_eq!(current_token.expose(), "expired-token");
-                    Ok::<_, ()>(Some(SecretString::new("refreshed-token".to_string())))
+                    Ok::<_, ()>(Some(Credential::from("refreshed-token".to_string())))
                 },
             )
             .await
@@ -1878,7 +1864,7 @@ mod test {
                         backtrace: Backtrace::capture(),
                     })
                 },
-                |_| async { Err::<Option<SecretString>, _>("recovery failed") },
+                |_| async { Err::<Option<Credential>, _>("recovery failed") },
             )
             .await;
         assert!(matches!(
@@ -1905,7 +1891,7 @@ mod test {
                         })
                     }
                 },
-                |_| async { Ok::<_, ()>(Some(SecretString::new("new-token".into()))) },
+                |_| async { Ok::<_, ()>(Some(Credential::from("new-token"))) },
             )
             .await;
         assert!(matches!(
@@ -1925,7 +1911,7 @@ mod test {
                 |_| async {
                     panic!("successful reads must not recover");
                     #[allow(unreachable_code)]
-                    Ok::<Option<SecretString>, ()>(None)
+                    Ok::<Option<Credential>, ()>(None)
                 },
             )
             .await
@@ -1949,7 +1935,7 @@ mod test {
                 |_| async {
                     panic!("skipped uploads must not recover");
                     #[allow(unreachable_code)]
-                    Ok::<Option<SecretString>, ()>(None)
+                    Ok::<Option<Credential>, ()>(None)
                 },
             )
             .await;
@@ -1976,7 +1962,7 @@ mod test {
                 |_| async { Err::<(), _>(forbidden()) },
                 |_| {
                     recoveries.fetch_add(1, Ordering::SeqCst);
-                    async { Ok::<Option<SecretString>, ()>(None) }
+                    async { Ok::<Option<Credential>, ()>(None) }
                 },
             )
             .await;
@@ -2001,7 +1987,7 @@ mod test {
                 super::RemoteAccess::Write,
                 "hash",
                 |_| async { Err::<(), _>(forbidden()) },
-                |_| async { Ok::<_, ()>(Some(SecretString::new("refreshed-token".into()))) },
+                |_| async { Ok::<_, ()>(Some(Credential::from("refreshed-token"))) },
             )
             .await;
         assert!(matches!(
@@ -2180,9 +2166,6 @@ mod test {
         // Test that the Arc<Mutex<APIAuth>> is properly thread-safe
         use std::{sync::Arc, thread};
 
-        let repo_root = tempfile::tempdir().unwrap();
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2202,7 +2185,7 @@ mod test {
 
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("thread-test-token".to_string()),
+            token: Credential::from("thread-test-token".to_string()),
             team_slug: None,
         };
 
@@ -2210,7 +2193,6 @@ mod test {
             HTTPCache::new(
                 api_client,
                 &opts,
-                repo_root_path,
                 api_auth,
                 None,
                 LazyScmState::resolved(None),
@@ -2244,28 +2226,25 @@ mod test {
     fn test_replace_api_auth_token_requires_a_new_token() {
         let mut api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("initial-token".to_string()),
+            token: Credential::from("initial-token".to_string()),
             team_slug: None,
         };
 
         assert!(!super::replace_api_auth_token(
             &mut api_auth,
-            SecretString::new("initial-token".to_string())
+            Credential::from("initial-token".to_string())
         ));
         assert_eq!(api_auth.token.expose(), "initial-token");
 
         assert!(super::replace_api_auth_token(
             &mut api_auth,
-            SecretString::new("replacement-token".to_string())
+            Credential::from("replacement-token".to_string())
         ));
         assert_eq!(api_auth.token.expose(), "replacement-token");
     }
 
     #[test]
     fn test_short_signature_key_rejected_when_enforced() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2289,7 +2268,7 @@ mod test {
 
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
 
@@ -2300,7 +2279,6 @@ mod test {
         let result = HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path,
             api_auth,
             None,
             LazyScmState::resolved(None),
@@ -2322,9 +2300,6 @@ mod test {
 
     #[test]
     fn test_short_signature_key_accepted_without_enforcement() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2348,7 +2323,7 @@ mod test {
 
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
 
@@ -2359,7 +2334,6 @@ mod test {
         let result = HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path,
             api_auth,
             None,
             LazyScmState::resolved(None),
@@ -2373,9 +2347,6 @@ mod test {
 
     #[test]
     fn test_valid_signature_key_accepted_when_enforced() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2399,7 +2370,7 @@ mod test {
 
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
 
@@ -2413,7 +2384,6 @@ mod test {
         let result = HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path,
             api_auth,
             None,
             LazyScmState::resolved(None),
@@ -2427,9 +2397,6 @@ mod test {
 
     #[test]
     fn test_missing_signature_key_not_rejected_when_enforced() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2453,7 +2420,7 @@ mod test {
 
         let api_auth = APIAuth {
             team_id: Some("my-team".to_string()),
-            token: SecretString::new("my-token".to_string()),
+            token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
 
@@ -2464,7 +2431,6 @@ mod test {
         let result = HTTPCache::new(
             api_client,
             &opts,
-            repo_root_path,
             api_auth,
             None,
             LazyScmState::resolved(None),

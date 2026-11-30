@@ -9,16 +9,18 @@ use std::{collections::BTreeMap, io, path::Path, time::Duration};
 use semver::Version;
 use turborepo_archive::{ExtractedArtifact, Layout};
 use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256, Limits};
-use turborepo_tool_install::{Store, Tool};
+use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
     lock::{Artifact, Format, Installation, Lock, Platform},
     node_metadata::{Checksums, MAX_CHECKSUM_BYTES},
-    node_provision::copy_tree,
+    node_provision::move_tree,
     package_manager::{Declaration, Manager},
 };
 
 const RELEASES: &str = "https://github.com";
+/// Bump when this adapter stages different bytes for the same staging inputs.
+const STAGING_REVISION: u32 = 1;
 // GitHub answers release downloads with a redirect to its asset CDN.
 const ASSETS: [&str; 2] = [
     "https://release-assets.githubusercontent.com",
@@ -100,7 +102,8 @@ fn official(platform: Platform, version: &str, sha256: &str) -> Result<Artifact,
     Ok(Artifact {
         alternates: BTreeMap::new(),
         url: format!("{RELEASES}{}/bun-{target}.zip", release(version)?),
-        sha256: sha256.into(),
+        sha256: Some(sha256.into()),
+        sha512: None,
         format: Format::Zip,
         root_prefix: Some(format!("bun-{target}")),
         destination: None,
@@ -122,7 +125,11 @@ pub(crate) fn validate(tool: &crate::lock::Tool, declaration: &Declaration) -> R
     }
     for (platform, parts) in artifacts {
         let artifact = parts.get("distribution").ok_or(Error::InvalidLock)?;
-        let expected = official(*platform, &tool.version, &artifact.sha256);
+        let expected = official(
+            *platform,
+            &tool.version,
+            artifact.sha256_or(Error::InvalidLock)?,
+        );
         if parts.len() != 1 || expected.ok().as_ref() != Some(artifact) {
             return Err(Error::InvalidLock);
         }
@@ -249,20 +256,29 @@ impl BunPlan {
         };
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
         let artifact = parts.get("distribution").ok_or(Error::InvalidLock)?;
-        let expected =
-            official(platform, &bun.version, &artifact.sha256).map_err(|_| Error::InvalidLock)?;
+        let sha256 = artifact.sha256_or(Error::InvalidLock)?;
+        let expected = official(platform, &bun.version, sha256).map_err(|_| Error::InvalidLock)?;
         if parts.len() != 1 || artifact != &expected {
             return Err(Error::InvalidLock);
         }
-        ExpectedSha256::from_hex(&artifact.sha256)?;
+        ExpectedSha256::from_hex(artifact.sha256_or(Error::InvalidLock)?)?;
         let (_, spelling) = crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
         Ok(Self {
             tool: Tool {
                 id: "bun".into(),
                 version: bun.version.clone(),
                 platform: spelling.into(),
-                artifact_sha256: artifact.sha256.clone(),
-                executables: artifact.executables.clone(),
+                artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
+                executables: Export::files(&artifact.executables),
+                vars: Default::default(),
+                staging: Staging::new(
+                    "bun",
+                    STAGING_REVISION,
+                    &crate::staging::Archive {
+                        format: expected.format,
+                        root: expected.root_prefix.as_deref().ok_or(Error::InvalidLock)?,
+                    },
+                )?,
             },
             artifact: expected,
         })
@@ -274,7 +290,7 @@ impl BunPlan {
 
     pub async fn prepare_if_needed(
         &self,
-        store: &Store,
+        store: &SetupSession<'_>,
         desired: &[Tool],
         transport: &BunTransport,
     ) -> Result<Option<PreparedBun>, Error> {
@@ -282,11 +298,11 @@ impl BunPlan {
             .await
     }
 
-    /// Reuse only a healthy selected generation; otherwise download, verify
+    /// Reuse only a sealed tree in the tool store; otherwise download, verify
     /// the locked SHA-256, and extract. Never publishes or executes Bun.
     pub async fn prepare(
         &self,
-        store: &Store,
+        store: &SetupSession<'_>,
         desired: &[Tool],
         transport: &BunTransport,
         preparation: crate::Preparation,
@@ -308,7 +324,7 @@ impl BunPlan {
             .client
             .download_verified(
                 &format!("{}{path}", transport.origin),
-                ExpectedSha256::from_hex(&self.artifact.sha256)?,
+                ExpectedSha256::from_hex(self.artifact.sha256_or(Error::InvalidLock)?)?,
                 Limits::new(128 * 1024 * 1024, Duration::from_secs(300))?,
             )
             .await?;
@@ -322,7 +338,7 @@ impl BunPlan {
                     .root_prefix
                     .as_deref()
                     .ok_or(Error::InvalidLock)?,
-                required_files: &[&self.tool.executables["bun"]],
+                required_files: &[&self.artifact.executables["bun"]],
             },
         )?;
         Ok(Some(PreparedBun {
@@ -344,7 +360,8 @@ impl PreparedBun {
         self.downloaded_bytes
     }
 
-    /// Callback for Store::reconcile: copy the verified release tree as-is.
+    /// Staging callback for `SetupSession::ensure`: move the verified release
+    /// tree as-is.
     pub fn stage(
         &self,
         tool: &Tool,
@@ -358,7 +375,7 @@ impl PreparedBun {
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        copy_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination)?;
         Ok(())
     }
 }

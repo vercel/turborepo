@@ -30,7 +30,7 @@ use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{ScmStatePrefetch, observability};
 use turborepo_scm::SCM;
 use turborepo_scope::{
-    ChangedFilesDetector, GitChangeDetector, TargetSelector, filter::ResolutionError,
+    ChangedFilesDetector, GitChangeDetector, GitRange, TargetSelector, filter::ResolutionError,
 };
 use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
@@ -42,7 +42,7 @@ use turborepo_telemetry::events::{
     repo::{RepoEventBuilder, RepoType},
 };
 use turborepo_types::{
-    FilterMode, SecretString, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode,
+    Credential, FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode,
 };
 use turborepo_ui::ColorConfig;
 use turborepo_vercel_api::CachingStatusResponse;
@@ -186,6 +186,19 @@ struct SelectionModes {
 type RemoteCachePreflight =
     tokio::task::JoinHandle<turborepo_api_client::Result<CachingStatusResponse>>;
 
+/// The change-set query `--affected` uses: uncommitted changes included, diffed
+/// from the merge base of the base ref and head. Lockfile scoping reads the
+/// same range, so both compare against the same base revision.
+fn affected_git_range(from_ref: Option<&str>, to_ref: Option<&str>) -> GitRange {
+    GitRange {
+        from_ref: from_ref.map(str::to_owned),
+        to_ref: to_ref.map(str::to_owned),
+        include_uncommitted: true,
+        allow_unknown_objects: true,
+        merge_base: true,
+    }
+}
+
 pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     detector: &D,
     repo_root: &AbsoluteSystemPath,
@@ -195,13 +208,21 @@ pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
     turborepo_scm::Error,
 > {
-    detector.task_input_changes(repo_root, from_ref, to_ref, true, true, true)
+    let range = affected_git_range(from_ref, to_ref);
+    detector.task_input_changes(
+        repo_root,
+        range.from_ref.as_deref(),
+        range.to_ref.as_deref(),
+        range.include_uncommitted,
+        range.allow_unknown_objects,
+        range.merge_base,
+    )
 }
 
 trait CacheStatusProbe: Send + Sync + 'static {
     fn check_caching_status(
         &self,
-        token: &SecretString,
+        token: &Credential,
         team_id: Option<&str>,
         team_slug: Option<&str>,
     ) -> impl Future<Output = turborepo_api_client::Result<CachingStatusResponse>> + Send;
@@ -210,7 +231,7 @@ trait CacheStatusProbe: Send + Sync + 'static {
 impl CacheStatusProbe for APIClient {
     fn check_caching_status(
         &self,
-        token: &SecretString,
+        token: &Credential,
         team_id: Option<&str>,
         team_slug: Option<&str>,
     ) -> impl Future<Output = turborepo_api_client::Result<CachingStatusResponse>> + Send {
@@ -222,7 +243,7 @@ impl CacheStatusProbe for APIClient {
 /// can happen after the run has started; dropping it signals nothing.
 fn start_remote_cache_preflight(
     client: impl CacheStatusProbe,
-    token: SecretString,
+    token: Credential,
     team_id: Option<String>,
     team_slug: Option<String>,
     read_only_tx: tokio::sync::oneshot::Sender<()>,
@@ -298,6 +319,11 @@ fn apply_configured_read_only(status: RemoteCacheStatus, remote_write: bool) -> 
 
 fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatus {
     match &err {
+        turborepo_api_client::Error::SavedVercelCredentialDestination => {
+            RemoteCacheStatus::Unavailable(
+                RemoteCacheUnavailableReason::SavedVercelCredentialDestination,
+            )
+        }
         turborepo_api_client::Error::ReqwestError(e) if e.is_connect() || e.is_timeout() => {
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
         }
@@ -436,6 +462,9 @@ pub struct RunBuilder {
     // cache provenance. Skip the repository-wide work that only serves those consumers.
     skip_repo_index_and_scm_state: bool,
     skip_external_dependencies: bool,
+    // Change-detection queries a command makes through `Run::scm` itself after the build
+    // (`turbo trace`), started with the scope's own queries. They do not narrow the scope.
+    change_prefetch: Vec<turborepo_scm::git::ChangedFilesRequest>,
     // In watch mode, partial reruns may reuse the package graph built by the
     // previous full run instead of rediscovering the workspace, re-reading
     // every manifest, and re-parsing the lockfile. Only sound when the caller
@@ -487,6 +516,7 @@ impl RunBuilder {
             changed_files_for_watch: None,
             skip_repo_index_and_scm_state: false,
             skip_external_dependencies: false,
+            change_prefetch: Vec::new(),
             shared_pkg_graph: None,
             managed_environment,
         })
@@ -494,6 +524,19 @@ impl RunBuilder {
 
     pub fn skip_repo_index_and_scm_state(mut self) -> Self {
         self.skip_repo_index_and_scm_state = true;
+        self
+    }
+
+    /// Starts `requests` on the SCM as soon as it exists, overlapping package
+    /// graph construction, as the queries of `--affected` are. For a command
+    /// that makes the same `SCM::changed_files` calls itself through
+    /// [`crate::Run::scm`] once the run is built; unlike `--affected`, they do
+    /// not narrow the packages of the run.
+    pub fn prefetch_changed_files(
+        mut self,
+        requests: Vec<turborepo_scm::git::ChangedFilesRequest>,
+    ) -> Self {
+        self.change_prefetch.extend(requests);
         self
     }
 
@@ -566,7 +609,7 @@ impl RunBuilder {
             || (self.opts.cache_opts.cache.remote.should_use() && self.api_auth.is_some())
     }
 
-    fn api_client_from_http(&self, http_client: reqwest::Client) -> APIClient {
+    fn api_client_from_http(&self, http_client: turborepo_api_client::HttpClient) -> APIClient {
         let timeout = self.opts.api_client_opts.timeout;
         let upload_timeout = self.opts.api_client_opts.upload_timeout;
 
@@ -938,7 +981,8 @@ impl RunBuilder {
 
     /// The change-detection queries scope resolution will make for
     /// `--affected` and git-range `--filter`s, with the same arguments, so
-    /// they can start before the package graph exists.
+    /// they can start before the package graph exists, and those of
+    /// [`Self::prefetch_changed_files`].
     fn change_prefetch_requests(&self) -> Vec<turborepo_scm::git::ChangedFilesRequest> {
         let scope_opts = &self.opts.scope_opts;
         let affected = scope_opts
@@ -954,6 +998,7 @@ impl RunBuilder {
                 range.merge_base,
             ))
         });
+        let requested = self.change_prefetch.iter().cloned();
         affected
             .chain(filters)
             .map(
@@ -967,6 +1012,7 @@ impl RunBuilder {
                     }
                 },
             )
+            .chain(requested)
             .collect()
     }
 
@@ -2216,7 +2262,18 @@ impl RunBuilder {
                         );
                         return None;
                     }
-                    self.api_auth.as_ref().map(|auth| auth.token.expose())
+                    let credential = &self.api_auth.as_ref()?.token;
+                    if let Ok(url) = url::Url::parse(endpoint) {
+                        if let Err(error) =
+                            turborepo_api_client::validate_credential_destination(credential, &url)
+                        {
+                            tracing::warn!("Skipping OTEL cache token injection: {error}");
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                    Some(credential)
                 });
                 observability::Handle::try_init(opts, token)
             });
@@ -2448,6 +2505,7 @@ impl RunBuilder {
                     query_server: self.query_server,
                     shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
+                hash_inputs: Arc::new(tokio::sync::OnceCell::new()),
             },
             analytics_handle,
         ))
@@ -2495,6 +2553,14 @@ impl RunBuilder {
                     &changed_files,
                     &root_turbo_json.global_deps,
                     managed_setup,
+                    || {
+                        change_detector.lockfile_contents(
+                            &self.repo_root,
+                            pkg_dep_graph,
+                            &affected_git_range(from_ref.as_deref(), to_ref.as_deref()),
+                            &changed_files.files,
+                        )
+                    },
                 );
                 tracing::info!(
                     total_tasks,
@@ -4078,7 +4144,7 @@ mod remote_cache_status_tests {
     use std::{future::Future, sync::Mutex};
 
     use turborepo_run_opts::RemoteCacheDisabledReason;
-    use turborepo_types::SecretString;
+    use turborepo_types::Credential;
     use turborepo_vercel_api::{CachingStatus, CachingStatusResponse};
 
     use super::{
@@ -4091,7 +4157,7 @@ mod remote_cache_status_tests {
     impl CacheStatusProbe for StubCacheStatusProbe {
         fn check_caching_status(
             &self,
-            _token: &SecretString,
+            _token: &Credential,
             _team_id: Option<&str>,
             _team_slug: Option<&str>,
         ) -> impl Future<Output = turborepo_api_client::Result<CachingStatusResponse>> + Send
@@ -4108,7 +4174,7 @@ mod remote_cache_status_tests {
         let (read_only_tx, _read_only_rx) = tokio::sync::oneshot::channel();
         let handle = start_remote_cache_preflight(
             probe,
-            SecretString::new("test-token".to_string()),
+            Credential::from("test-token".to_string()),
             None,
             None,
             read_only_tx,
@@ -4124,7 +4190,7 @@ mod remote_cache_status_tests {
         let (read_only_tx, read_only_rx) = tokio::sync::oneshot::channel();
         let handle = start_remote_cache_preflight(
             probe,
-            SecretString::new("test-token".to_string()),
+            Credential::from("test-token".to_string()),
             None,
             None,
             read_only_tx,
@@ -4150,7 +4216,7 @@ mod remote_cache_status_tests {
         impl CacheStatusProbe for DeferredProbe {
             fn check_caching_status(
                 &self,
-                _token: &SecretString,
+                _token: &Credential,
                 _team_id: Option<&str>,
                 _team_slug: Option<&str>,
             ) -> impl Future<Output = turborepo_api_client::Result<CachingStatusResponse>> + Send
@@ -4170,7 +4236,7 @@ mod remote_cache_status_tests {
         let (read_only_tx, mut read_only_rx) = tokio::sync::oneshot::channel();
         let handle = start_remote_cache_preflight(
             DeferredProbe(Mutex::new(Some(wait))),
-            SecretString::new("test-token".into()),
+            Credential::from("test-token"),
             None,
             None,
             read_only_tx,

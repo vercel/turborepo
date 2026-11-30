@@ -8,7 +8,10 @@ use turbopath::{
 };
 use turborepo_lockfiles::Lockfile;
 
-use super::{ExternalDependencyChange, PackageGraph, PackageName, ROOT_PKG_NAME, WorkspacePackage};
+use super::{
+    ExternalDependencyChange, PackageGraph, PackageName, ROOT_PKG_NAME, RootDependencyInputs,
+    WorkspacePackage,
+};
 use crate::{
     external_resolution::{
         ExternalFileHashes, ExternalPackageIdentity, ExternalResolutionChanges,
@@ -320,7 +323,7 @@ fn hash_file_inputs(
     Ok((package_files, hashes))
 }
 
-fn lockfile_identity_resolution(
+pub(super) fn lockfile_identity_resolution(
     knowledge: &RepositoryKnowledge,
     lockfile: &dyn Lockfile,
     dependencies: HashMap<String, BTreeMap<String, String>>,
@@ -785,7 +788,7 @@ impl PackageGraph {
             .external_resolution
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let changes = compare_resolution_data(
+        self.compare_lockfile_resolutions(
             resolution_data(
                 current_resolution
                     .generation
@@ -794,12 +797,22 @@ impl PackageGraph {
             )?,
             &previous_resolution,
             current_lockfile.global_change(previous_lockfile),
-            ROOT_PKG_NAME,
         )
-        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+    }
 
-        let all_changes = || {
+    pub(super) fn compare_lockfile_resolutions(
+        &self,
+        current: &ExternalResolutionData,
+        previous: &ExternalResolutionData,
+        global_change: bool,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let changes = compare_resolution_data(current, previous, global_change, ROOT_PKG_NAME)
+            .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+        let inheriting_changes = || {
             self.package_task_contexts()
+                .filter(|context| {
+                    context.root_dependency_inputs() == RootDependencyInputs::Inherited
+                })
                 .map(|context| ExternalDependencyChange {
                     package: WorkspacePackage {
                         name: context.package().clone(),
@@ -811,7 +824,7 @@ impl PackageGraph {
                 .collect()
         };
         let ExternalResolutionChanges::Packages(changes) = changes else {
-            return Ok(all_changes());
+            return Ok(inheriting_changes());
         };
         changes
             .into_iter()

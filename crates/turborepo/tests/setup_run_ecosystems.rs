@@ -120,11 +120,7 @@ impl Journey {
 
     /// Where setup records trust and run reads it: the user data directory.
     fn user_base(&self) -> PathBuf {
-        if cfg!(target_os = "macos") {
-            self.owned.home().join("Library/Application Support")
-        } else {
-            self.owned.home().join("data")
-        }
+        self.owned.home().join("data")
     }
 
     /// `turbo setup <flags>` from `dir`, against the loopback upstream only.
@@ -132,7 +128,7 @@ impl Journey {
         let invocation = self.root().join(dir);
         let code = turborepo_cli::test_support::setup_for_tests(
             &invocation,
-            &self.user_base(),
+            &self.user_base().join("turborepo/tools"),
             self.upstream.origin(),
             flags,
             || self.owned.policy_at(&invocation),
@@ -366,9 +362,10 @@ impl Journey {
         calls
     }
 
-    /// The managed bin directory setup selected.
+    /// The environment `bin` the repository's setup record names.
     fn bin(&self) -> PathBuf {
-        turborepo_tool_install::Store::inspect(self.root())
+        let store = self.user_base().join("turborepo/tools");
+        turborepo_cli::test_support::recorded_installation_for_tests(self.root(), &store)
             .unwrap()
             .unwrap()
             .bin
