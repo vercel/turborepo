@@ -140,9 +140,6 @@ jobs:
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
 
-      - name: Setup capnproto
-        uses: ./.github/actions/setup-capnproto
-
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
 
@@ -230,7 +227,7 @@ jobs:
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       # Exchanges a GitHub OIDC token for a short-lived Remote Cache access
       # token, exported as TURBO_TOKEN/TURBO_TEAM for subsequent steps.
@@ -254,10 +251,6 @@ jobs:
       - name: Add cargo problem matchers
         shell: bash
         run: echo "::add-matcher::.github/actions/setup-rust/matchers.json"
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
 
       - name: Restore Cargo target
         id: cargo-target-restore
@@ -388,9 +381,6 @@ jobs:
         shell: bash
         run: echo "::add-matcher::.github/actions/setup-rust/matchers.json"
 
-      - name: Setup capnproto
-        uses: ./.github/actions/setup-capnproto
-
       - name: Restore Cargo target
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -443,7 +433,7 @@ jobs:
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       # Exchanges a GitHub OIDC token for a short-lived Remote Cache access
       # token, exported as TURBO_TOKEN/TURBO_TEAM for subsequent steps.
@@ -477,10 +467,6 @@ jobs:
         with:
           version: "0.13.5"
           enable-cache: false
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
 
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo

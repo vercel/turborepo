@@ -393,17 +393,13 @@ jobs:
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       - name: Setup Protoc
         uses: ./.github/actions/setup-protoc
         with:
           version: "26.x"
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
 
       - name: Rust Setup
         uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1

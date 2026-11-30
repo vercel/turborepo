@@ -35,9 +35,6 @@ jobs:
       - name: "Setup Node"
         uses: ./.github/actions/setup-node
 
-      - name: Install capnproto
-        run: sudo apt-get update && sudo apt-get install -y capnproto
-
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
 
