@@ -934,15 +934,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "capnpc"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "642d771bf5096ad1963fdbb9839f22e7bb1e308a2d1456fb1ad6cc99bb691115"
-dependencies = [
- "capnp",
-]
-
-[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8528,7 +8519,6 @@ name = "turborepo-hash"
 version = "0.1.0"
 dependencies = [
  "capnp",
- "capnpc",
  "hex",
  "serde_json",
  "test-case",
@@ -8553,7 +8543,6 @@ name = "turborepo-lockfile-hash"
 version = "0.1.0"
 dependencies = [
  "capnp",
- "capnpc",
  "hex",
  "thiserror 2.0.18",
  "xxhash-rust",
