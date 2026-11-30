@@ -50,12 +50,12 @@ async fn main() -> Result<(), PathError> {
 
     if !result.errors.is_empty() {
         for error in result.errors {
-            println!("{:?}", Report::new(error))
+            turborepo_stdio::stdoutln!("{:?}", Report::new(error))
         }
         std::process::exit(1);
     } else {
         for file in result.files.keys() {
-            println!("{file}");
+            turborepo_stdio::stdoutln!("{file}");
         }
     }
 

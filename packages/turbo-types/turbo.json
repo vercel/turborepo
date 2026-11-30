@@ -62,9 +62,12 @@
         "src/types/config-v2.ts"
       ]
     },
+    // `cargo run` builds the generator, so this task does not need its build
+    // task. The `topo` task re-runs the check when the Rust sources of the
+    // generator or of its crate dependencies change.
     "verify-schema": {
-      "dependsOn": ["turborepo-schema-gen#build"],
-      "cache": false,
+      "dependsOn": ["turborepo-schema-gen#topo"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/Cargo.lock"],
       "command": [
         "cargo",
         "run",
@@ -76,7 +79,8 @@
         "schemas/schema.json",
         "--typescript",
         "src/types/config-v2.ts"
-      ]
+      ],
+      "tags": ["ci", "ci:cpus:8"]
     },
     "package:types": {
       "command": ["pnpm", "exec", "attw", "--profile", "node16", "--pack"],

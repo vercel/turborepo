@@ -50,7 +50,7 @@ pub(super) fn run(
     }
     sources.ensure_current()?;
     for tool in plan.tools() {
-        println!("{} {}: ready", tool.id, tool.version);
+        turborepo_stdio::stdoutln!("{} {}: ready", tool.id, tool.version);
     }
     if let Some(npm) = sources
         .previous_lock()
@@ -60,13 +60,13 @@ pub(super) fn run(
             turborepo_setup::lock::Installation::Bundled { .. }
         )
     {
-        println!("npm {}: ready (bundled with managed Node)", npm.version);
+        turborepo_stdio::stdoutln!("npm {}: ready (bundled with managed Node)", npm.version);
     }
     // The activation plan above already required turbo.lock. Dependency
     // readiness is never claimed.
     if let Some(lock) = sources.previous_lock() {
         for line in dependencies.check(root, lock)? {
-            println!("{line}");
+            turborepo_stdio::stdoutln!("{line}");
         }
     }
     Ok(0)
