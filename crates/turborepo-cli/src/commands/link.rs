@@ -419,7 +419,7 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp_dir.path()).unwrap();
         repo_root
             .join_component("turbo.json")
-            .create_with_contents(&format!(
+            .create_with_contents(format!(
                 r#"{{"remoteCache": {{"apiUrl": "{api_url}"{remote_cache}}}}}"#
             ))
             .unwrap();
