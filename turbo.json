@@ -212,7 +212,9 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
-      ]
+      ],
+      // Vercel CI builds this for `lockfile-tests#check-lockfiles`.
+      "tags": ["ci:cpus:16"]
     },
     "turborepo-lsp#build": {
       "inputs": [
