@@ -202,7 +202,7 @@ pub async fn link(
         token = refreshed;
     }
 
-    println!(
+    turborepo_stdio::stdoutln!(
         "\n{}\n\n{}\n\nFor more information, visit: {}\n",
         base.color_config.rainbow(">>> Remote Caching"),
         REMOTE_CACHING_INFO,
@@ -286,7 +286,7 @@ pub async fn link(
         })?;
     }
 
-    println!(
+    turborepo_stdio::stdoutln!(
         "
     {}  Turborepo CLI authorized for {}
 
@@ -389,7 +389,7 @@ fn teams_request_error(error: turborepo_api_client::Error, api_url: &str) -> Err
 fn enable_caching(url: &str) -> Result<(), Error> {
     webbrowser::open(url).map_err(|err| Error::OpenBrowser(url.to_string(), err))?;
 
-    println!("Visit {url} in your browser to enable Remote Caching");
+    turborepo_stdio::stdoutln!("Visit {url} in your browser to enable Remote Caching");
 
     // We return an error no matter what
     Err(Error::EnableCaching)

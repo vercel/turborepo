@@ -56,7 +56,7 @@ pub(super) fn valid_token_callback(
     let message = message.to_string();
     let color_config = *color_config;
     move |user_email: &str| {
-        println!("{}", color_config.apply(BOLD.apply_to(message)));
+        turborepo_stdio::stdoutln!("{}", color_config.apply(BOLD.apply_to(message)));
         ui::print_cli_authorized(user_email, &color_config, hint);
     }
 }
@@ -346,7 +346,7 @@ pub(super) async fn login_vercel_device_flow<T: Client>(
 
     // RFC 8628 §3.3: the user code MUST be displayed so users can verify
     // it matches what the authorization server shows (anti-phishing).
-    println!(
+    turborepo_stdio::stdoutln!(
         "\n  Visit {} and confirm code {}",
         color_config.apply(BOLD.apply_to(&device_auth.verification_uri)),
         color_config.apply(BOLD.apply_to(&device_auth.user_code))
@@ -389,8 +389,8 @@ fn wait_for_browser_confirmation() -> Result<bool, Error> {
         return Ok(false);
     }
 
-    print!("  Press Enter to open the browser...");
-    io::stdout().flush()?;
+    turborepo_stdio::stdout!("  Press Enter to open the browser...");
+    turborepo_stdio::stdout().flush()?;
 
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
@@ -447,7 +447,7 @@ async fn login_redirect<T: Client>(
         .append_pair("redirect_uri", &redirect_url)
         .append_pair("state", &state);
 
-    println!(">>> Opening browser to {login_url}");
+    turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
     let spinner = start_spinner("Waiting for your authorization...");
 
     let url = login_url.as_str();

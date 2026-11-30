@@ -42,6 +42,9 @@ turborepo-repository = { path = "../turborepo-repository", features = [
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
+turborepo-tool-install = { path = "../turborepo-tool-install", features = [
+  "test-support",
+] }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
@@ -79,6 +82,7 @@ toml = { workspace = true }
 
 tracing-appender = "0.2.2"
 tracing.workspace = true
+turborepo-stdio = { workspace = true }
 usage = { package = "usage-rs", version = "=6.5.0", features = ["completions"] }
 
 turbo-updater = { workspace = true }

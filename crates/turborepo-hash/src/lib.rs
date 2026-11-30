@@ -19,12 +19,13 @@ pub use oid_hash::OidHash;
 pub use traits::TurboHash;
 use turborepo_types::{EnvMode, TaskOutputs};
 
+// `scripts/generate-capnp.sh` writes `proto_capnp.rs` from `proto.capnp`.
 // Generated Cap'n Proto setters use infallible unwraps.
 #[allow(dead_code, clippy::unwrap_used)]
 mod proto_capnp {
     use turborepo_types::EnvMode;
 
-    include!(concat!(env!("OUT_DIR"), "/src/proto_capnp.rs"));
+    include!("proto_capnp.rs");
 
     impl From<EnvMode> for global_hashable::EnvMode {
         fn from(value: EnvMode) -> Self {

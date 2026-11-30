@@ -1162,7 +1162,7 @@ impl<G: GraphView> Engine<'_, G> {
             turborepo_trace_core::debug::var_os("NAMES_TIMING").map(|_| std::time::Instant::now());
         let lap = |what: &str| {
             if let Some(t) = timing {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "names pass: {what} at {:.1} ms",
                     t.elapsed().as_secs_f64() * 1e3
                 );
@@ -1731,7 +1731,7 @@ impl<G: GraphView> Engine<'_, G> {
         lap("done");
         if timing.is_some() {
             let s = p.spent.borrow();
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "names pass: {} runner task(s); {} search(es) by runner: walks {:.1} ms, entries \
                  {:.1} ms ({} asked), tasks {:.1} ms ({} seen, {} asked); above tasks: {} \
                  walk(s), {:.1} ms",

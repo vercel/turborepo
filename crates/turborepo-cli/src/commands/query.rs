@@ -68,8 +68,8 @@ async fn execute_query_and_print(
         query,
         variables_json,
         version,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
+        &mut turborepo_stdio::stdout(),
+        &mut turborepo_stdio::stderr(),
     )
     .await
 }
@@ -199,7 +199,7 @@ pub async fn run(
                     return match affected_query_exit_code(&result_json) {
                         Some(exit_code) => Ok(exit_code),
                         None => {
-                            eprintln!(
+                            turborepo_stdio::stderrln!(
                                 "error: could not determine affected count from query result"
                             );
                             Ok(2)

@@ -381,7 +381,7 @@ async fn sso_redirect<T: Client>(
         .append_pair("next", &redirect_url)
         .append_pair("state", &state);
 
-    println!(">>> Opening browser to {login_url}");
+    turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
     let spinner = start_spinner("Waiting for your authorization...");
     let url = login_url.as_str();
 

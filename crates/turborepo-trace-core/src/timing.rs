@@ -90,7 +90,7 @@ pub fn report_spans() {
             s.calls.swap(0, Ordering::Relaxed),
         );
         if n > 0 {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "timing span {:10.1} thread-ms {n:9} call(s)  {}",
                 ns as f64 / 1e6,
                 s.name
@@ -123,7 +123,7 @@ pub fn mark(label: &str) {
     };
     let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    eprintln!(
+    turborepo_stdio::stderrln!(
         "timing {:8.1} ms (+{:7.1}) {label}",
         (now - s.0).as_secs_f64() * 1e3,
         (now - s.1).as_secs_f64() * 1e3

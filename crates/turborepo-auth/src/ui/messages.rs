@@ -46,7 +46,7 @@ impl RemoteCacheHint {
 }
 
 pub fn print_cli_authorized(user: &str, color_config: &ColorConfig, hint: RemoteCacheHint) {
-    print!("{}", authorized_message(user, color_config, hint));
+    turborepo_stdio::stdout!("{}", authorized_message(user, color_config, hint));
 }
 
 fn authorized_message(user: &str, color_config: &ColorConfig, hint: RemoteCacheHint) -> String {
