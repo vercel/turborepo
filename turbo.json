@@ -88,7 +88,8 @@
     // Match the stricter cargo alias used by the Rust lint CI job.
     "turborepo-crates#lint": {
       "cache": false,
-      "command": ["cargo", "lint"]
+      "command": ["cargo", "lint"],
+      "tags": ["ci", "ci:cpus:16"]
     },
     // Preserve the all-features coverage of cargo-deny-action.
     "turborepo-crates#check:licenses": {
