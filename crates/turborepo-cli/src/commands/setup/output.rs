@@ -7,7 +7,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, VecDeque},
     fmt::Write as _,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, Read, Write},
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -37,7 +37,7 @@ impl Mode {
     }
 
     pub(super) fn current(ci: bool, verbose: bool) -> Self {
-        Self::detect(ci, io::stderr().is_terminal(), verbose)
+        Self::detect(ci, turborepo_stdio::stderr().is_terminal(), verbose)
     }
 }
 
@@ -571,8 +571,8 @@ impl Console {
             width: console::Term::stdout()
                 .size_checked()
                 .map(|(_, columns)| usize::from(columns)),
-            out: Mutex::new(Box::new(io::stdout())),
-            err: Arc::new(Mutex::new(Box::new(io::stderr()))),
+            out: Mutex::new(Box::new(turborepo_stdio::stdout())),
+            err: Arc::new(Mutex::new(Box::new(turborepo_stdio::stderr()))),
             installs: Mutex::default(),
         }
     }

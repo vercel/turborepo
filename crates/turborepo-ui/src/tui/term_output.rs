@@ -172,7 +172,7 @@ impl<W> TerminalOutput<W> {
 
     #[tracing::instrument(skip(self))]
     pub fn persist_screen(&self, task_name: &str) -> std::io::Result<()> {
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = turborepo_stdio::stdout().lock();
         let title = self.title(task_name);
         match self.persist_behavior() {
             LogBehavior::Full => {

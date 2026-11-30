@@ -293,7 +293,7 @@ See: `Cargo.toml` (release-turborepo profile) and `.github/workflows/turborepo-r
 **Build Steps**:
 
 1. Install system dependencies (clang, musl-tools for Linux cross-compilation)
-2. Install Protoc (v26.x) and Cap'n Proto (code generation tools)
+2. Install Protoc (v26.x), which generates code during the build
 3. Run: `cargo build --profile release-turborepo -p turbo --target <target>`
 4. Upload binary artifact from `target/<target>/release-turborepo/turbo*`
 
