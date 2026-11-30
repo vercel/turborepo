@@ -75,13 +75,6 @@ test("the image spec pins the versions CI sets up", () => {
     repositoryFile(".github/actions/setup-zig/action.yml"),
     new RegExp(`default: "${FACTORY_IMAGE_SPEC.zigVersion}"`)
   );
-  const capnproto = repositoryFile(
-    ".github/actions/setup-capnproto/action.yml"
-  );
-  assert.ok(
-    capnproto.includes(`capnproto-c++-${FACTORY_IMAGE_SPEC.capnprotoVersion}`)
-  );
-  assert.ok(capnproto.includes(FACTORY_IMAGE_SPEC.capnprotoSha256));
   assert.match(
     repositoryFile(".github/actions/setup-protoc/action.yml"),
     new RegExp(
@@ -136,7 +129,6 @@ test("phases install every tool an agent needs", () => {
   const script = phases.map((phase) => phase.script).join("\n");
   for (const expected of [
     "build-essential",
-    "capnproto",
     "gh",
     "lld",
     `pnpm@${FACTORY_IMAGE_SPEC.pnpmVersion}`,

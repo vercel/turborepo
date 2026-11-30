@@ -4,8 +4,20 @@
   "noUpdateNotifier": true,
   "futureFlags": {
     "experimentalCargoWorkspaces": true,
+    "experimentalPythonWorkspaces": true,
     "experimentalSetup": true,
     "experimentalTaskCommand": true
+  },
+  "setup": {
+    "python": {
+      "dependencies": "skip"
+    },
+    "additionalTools": {
+      "cargo-deny": "0.19.2",
+      "cargo-nextest": "0.9.152",
+      "protoc": "26.1",
+      "zig": "0.17.0"
+    }
   },
   // The following are used by tools such as pnpm, gh actions to setup pnpm, etc.
   "globalPassThroughEnv": [
@@ -69,19 +81,25 @@
       ]
     },
     "turborepo-crates#format": {
-      "cache": true,
       "command": ["cargo", "fmt", "--check"],
-      "tags": ["ci"]
+      "tags": ["ci", "ci:cpus:8"]
     },
-    // Match the stricter cargo alias used by the Rust lint CI job.
+    // `cargo lint` is the stricter clippy alias in `.cargo/config.toml`.
+    // The automatic crate inputs leave out `clippy.toml` and `Cargo.lock`.
     "turborepo-crates#lint": {
-      "cache": false,
-      "command": ["cargo", "lint"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/clippy.toml",
+        "$TURBO_ROOT$/Cargo.lock"
+      ],
+      "command": ["cargo", "lint"],
+      "tags": ["ci", "ci:cpus:16"]
     },
     // Preserve the all-features coverage of cargo-deny-action.
     "turborepo-crates#check:licenses": {
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/deny.toml"],
-      "command": ["cargo", "deny", "--all-features", "check", "licenses"]
+      "command": ["cargo", "deny", "--all-features", "check", "licenses"],
+      "tags": ["ci"]
     },
 
     // docs lint task runs fumadocs-mdx
@@ -194,7 +212,9 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
-      ]
+      ],
+      // Vercel CI builds this for `lockfile-tests#check-lockfiles`.
+      "tags": ["ci:cpus:16"]
     },
     "turborepo-lsp#build": {
       "inputs": [

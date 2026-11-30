@@ -60,18 +60,18 @@ pub async fn run(
         server.auth_token()
     );
 
-    println!();
-    println!("  Turborepo Devtools");
-    println!("  ──────────────────────────────────────");
-    println!("  WebSocket: ws://localhost:{} (token required)", port);
-    println!("  Browser:   {}", url);
-    println!();
-    println!("  Press Ctrl+C to stop");
-    println!();
+    turborepo_stdio::stdoutln!();
+    turborepo_stdio::stdoutln!("  Turborepo Devtools");
+    turborepo_stdio::stdoutln!("  ──────────────────────────────────────");
+    turborepo_stdio::stdoutln!("  WebSocket: ws://localhost:{} (token required)", port);
+    turborepo_stdio::stdoutln!("  Browser:   {}", url);
+    turborepo_stdio::stdoutln!();
+    turborepo_stdio::stdoutln!("  Press Ctrl+C to stop");
+    turborepo_stdio::stdoutln!();
 
     // Open browser
     if !no_open && let Err(e) = webbrowser::open(&url) {
-        eprintln!("  Warning: Could not open browser: {}", e);
+        turborepo_stdio::stderrln!("  Warning: Could not open browser: {}", e);
     }
 
     // Run server
