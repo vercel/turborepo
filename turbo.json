@@ -87,7 +87,6 @@
     // `cargo lint` is the stricter clippy alias in `.cargo/config.toml`.
     // The automatic crate inputs leave out `clippy.toml` and `Cargo.lock`.
     "turborepo-crates#lint": {
-      "cache": true,
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/clippy.toml",
