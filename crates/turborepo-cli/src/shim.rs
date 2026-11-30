@@ -318,7 +318,9 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     #[cfg(not(feature = "heap-dhat"))]
     if !is_setup && args.heap_profile_file().is_some() {
-        eprintln!("turbo: --heap requires a binary built with the heap-dhat feature");
+        turborepo_stdio::stderrln!(
+            "turbo: --heap requires a binary built with the heap-dhat feature"
+        );
     }
 
     let color_config = args.color_config();

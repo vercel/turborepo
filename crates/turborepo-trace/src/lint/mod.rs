@@ -623,7 +623,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
             }
         )?;
         for m in &sup.meta {
-            eprintln!("warning: {}:{}: {}: {}", m.file, m.line, m.rule, m.message);
+            turborepo_stdio::stderrln!("warning: {}:{}: {}: {}", m.file, m.line, m.rule, m.message);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -676,7 +676,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
         floor: ctx.floor.get().map(|f| (f.floor, f.entries)),
     };
     if cmd.stats {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "lint: {} finding(s) from {ran} rule(s), {} entr(ies); graph {} ms, derived {:.1} ms, \
              entries {:.1} ms, rules {:.1} ms (floor {:.1} ms), sources {:.1} ms ({} file(s) \
              read), total {} ms",

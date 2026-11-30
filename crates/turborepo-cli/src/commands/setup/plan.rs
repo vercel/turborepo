@@ -291,7 +291,7 @@ fn installed(
         return Ok(None);
     };
     let path = match owner.executables.get(id) {
-        Some(Export::File(path)) => path,
+        Some(Export::File(path) | Export::InPlace { in_place: path }) => path,
         Some(Export::Launch(launch)) if launch.program.tool == owner.id => &launch.program.path,
         _ => return Ok(Some(root)),
     };

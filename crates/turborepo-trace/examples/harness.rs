@@ -888,6 +888,7 @@ fn floor(
     Ok(turborepo_trace::ExitCode::SUCCESS)
 }
 
+#[allow(clippy::disallowed_methods, clippy::print_stderr)]
 fn main() -> std::process::ExitCode {
     use std::io::Write;
 

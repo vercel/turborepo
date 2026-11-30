@@ -51,7 +51,7 @@ pub async fn run(repo_root: AbsoluteSystemPathBuf, args: Args) -> Result<(), cli
 
     let package_manager = package_graph.package_manager().map(|pm| pm.name());
 
-    println!(
+    turborepo_stdio::stdoutln!(
         "{}",
         serde_json::to_string_pretty(&ConfigOutput {
             api_url: config.api_url(),
