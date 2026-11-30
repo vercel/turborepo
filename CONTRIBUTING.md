@@ -30,7 +30,6 @@ You will need to have these dependencies installed on your machine to work on th
 - [Node.js](https://nodejs.org/en) v24
 - [pnpm](https://pnpm.io/) v12
 - [protoc](https://grpc.io/docs/protoc-installation/)
-- [capnp](https://capnproto.org)
 - [Zig](https://ziglang.org/download/) 0.17.x — required to build `libghostty-vt` for the TUI (`libghostty-vt-sys`). The `zig` binary must be on your `PATH` when running `cargo build`.
 
 ### Optional dependencies
@@ -65,7 +64,7 @@ workspace member.
 
 ### Managed tools
 
-This repository commits `turbo.lock`, so `turbo run` uses the Node.js, pnpm, and Rust versions that `turbo.lock` records. Install `turbo` globally, then run `turbo setup` at the root of the repository after you clone it. Run `turbo setup` again when `turbo.lock` changes.
+This repository commits `turbo.lock`, so `turbo run` uses the Node.js, pnpm, Rust, `uv`, `protoc`, `zig`, `cargo-deny`, and `cargo-nextest` versions that `turbo.lock` records. Install `turbo` globally, then run `turbo setup` at the root of the repository after you clone it. Run `turbo setup` again when `turbo.lock` changes.
 
 Until you run `turbo setup`, `turbo run` exits with `managed setup validation failed`. The pre-push hook runs `turbo run format check:toml`, so `git push` fails the same way.
 

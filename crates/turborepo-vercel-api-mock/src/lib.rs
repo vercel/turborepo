@@ -487,7 +487,7 @@ pub async fn start_test_server(
     }
 
     // We print the port so integration tests can use it
-    println!("{port}");
+    turborepo_stdio::stdoutln!("{port}");
     axum::serve(listener, app).await?;
 
     Ok(())

@@ -2314,7 +2314,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     }
     listings_prev.warm();
     if turborepo_trace_core::debug::var_os("DEBUG_WALK").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "obs cache: {} tree parts, changed walked dirs: {:?}",
             obs_prev.len(),
             tree_changed
@@ -2541,7 +2541,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         }
         let mut v: Vec<_> = why.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "tree parts: prev {} entries; reuse dirs: {:?}",
             cx.obs_prev.len(),
             &v[..v.len().min(8)]
@@ -2695,7 +2695,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 );
                 shard.obs.states = states;
                 if debug_assemble() {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "assemble {:?}: shard {} ms, observations {} ms ({} probes, {} \
                          memberships, {} found)",
                         p.def.root,
@@ -3190,7 +3190,7 @@ fn assemble_first_party(
             let tt = Instant::now();
             let pt = tasks.package_tasks(&p.def.root, &root_abs);
             if debug_assemble() {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "assemble {:?}: tasks {} ms",
                     p.def.root,
                     tt.elapsed().as_millis()

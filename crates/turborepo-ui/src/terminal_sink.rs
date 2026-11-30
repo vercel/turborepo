@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, Write},
+    io::Write,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -224,7 +224,7 @@ impl TerminalSink {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = tasks.get_mut(task) else {
             // Task not registered — write raw bytes as fallback
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             self.write_bytes(&mut handle, bytes);
             return;
@@ -249,7 +249,7 @@ impl TerminalSink {
         }
 
         if !rendered.is_empty() {
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             let _ = handle.write_all(&rendered);
         }
@@ -340,7 +340,7 @@ impl LogSink for TerminalSink {
                 if mode == MODE_STDERR_ONLY {
                     return;
                 }
-                let stdout = io::stdout();
+                let stdout = turborepo_stdio::stdout();
                 let mut handle = stdout.lock();
                 // Print the raw message — it may carry its own ANSI
                 // formatting (e.g., summary colors). Don't wrap in GREY.
@@ -362,7 +362,7 @@ impl LogSink for TerminalSink {
             // Single-task streaming shows the task's output verbatim —
             // no per-line prefix — matching what the TUI pane displays.
             StreamDisposition::Verbatim => {
-                let stdout = io::stdout();
+                let stdout = turborepo_stdio::stdout();
                 let mut handle = stdout.lock();
                 self.write_bytes(&mut handle, bytes);
             }
@@ -388,7 +388,7 @@ impl LogSink for TerminalSink {
             return;
         }
         if self.ci_annotations {
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             if is_error {
                 let _ = writeln!(handle, "\x1b[;31m{task}\x1b[;0m");
@@ -405,7 +405,7 @@ impl LogSink for TerminalSink {
         // Error tasks use a red header instead of ::group::, so
         // emitting ::endgroup:: would be unpaired.
         if self.ci_annotations && !is_error {
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             let _ = writeln!(handle, "::endgroup::");
         }
@@ -465,7 +465,7 @@ impl TerminalSink {
 
         line.push('\n');
 
-        let stderr = io::stderr();
+        let stderr = turborepo_stdio::stderr();
         let mut handle = stderr.lock();
         self.write_bytes(&mut handle, line.as_bytes());
     }
