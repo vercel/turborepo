@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
+test-support = []
+
 [dependencies]
 dirs-next = "2.0.0"
 hex = { workspace = true }
@@ -25,6 +29,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }
 
@@ -34,6 +39,9 @@ sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
+
+[dev-dependencies]
+turborepo-tool-install = { path = ".", features = ["test-support"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
