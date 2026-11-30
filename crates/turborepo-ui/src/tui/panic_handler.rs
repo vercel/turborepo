@@ -101,7 +101,7 @@ pub fn restore_terminal_best_effort() -> bool {
     //
     // We use raw escape sequences instead of crossterm to avoid any potential
     // panics from crossterm itself.
-    let mut stdout = std::io::stdout();
+    let mut stdout = turborepo_stdio::stdout();
 
     // Only the alternate-screen-related restoration is gated on `tui_active`;
     // these sequences are meaningless (though harmless) when we're already on

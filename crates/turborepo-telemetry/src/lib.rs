@@ -85,7 +85,9 @@ pub fn telem(event: events::TelemetryEvent) {
         None => {
             // If we're in debug mode - log a warning
             if cfg!(debug_assertions) && !cfg!(test) {
-                println!("\n[DEVELOPMENT ERROR] telemetry sender not initialized\n");
+                turborepo_stdio::stdoutln!(
+                    "\n[DEVELOPMENT ERROR] telemetry sender not initialized\n"
+                );
             }
             debug!("telemetry sender not initialized");
         }
@@ -271,7 +273,7 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
             for event in &events {
                 let pretty_event = serde_json::to_string_pretty(&event)
                     .unwrap_or("Error serializing event".to_string());
-                println!(
+                turborepo_stdio::stdoutln!(
                     "\n{}\n{}\n",
                     color!(self.color_config, BOLD, "{}", "[telemetry event]"),
                     color!(self.color_config, GREY, "{}", pretty_event)

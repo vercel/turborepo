@@ -163,6 +163,7 @@ enum Staged {
 enum ArchiveFormat {
     Tar,
     TarGz,
+    TarXz,
     Zip,
 }
 
@@ -252,6 +253,10 @@ impl ArtifactPlan {
                 format: ArchiveFormat::TarGz,
                 root: root(),
             },
+            Format::TarXz => Staged::Archive {
+                format: ArchiveFormat::TarXz,
+                root: root(),
+            },
             Format::Zip => Staged::Archive {
                 format: ArchiveFormat::Zip,
                 root: root(),
@@ -263,7 +268,7 @@ impl ArtifactPlan {
                 version: tool.version.clone(),
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(invalid())?.to_owned(),
-                executables: Export::files(&artifact.executables),
+                executables: exports(&artifact.executables, platform, &staged),
                 vars: Default::default(),
                 staging: Staging::new(ADAPTER, STAGING_REVISION, &staged)?,
             },
@@ -343,6 +348,7 @@ impl ArtifactPlan {
         let format = match format {
             ArchiveFormat::Tar => turborepo_archive::Format::Tar,
             ArchiveFormat::TarGz => turborepo_archive::Format::TarGz,
+            ArchiveFormat::TarXz => turborepo_archive::Format::TarXz,
             ArchiveFormat::Zip => turborepo_archive::Format::Zip,
         };
         let unpack = |source| Error::Archive {
@@ -383,6 +389,28 @@ impl ArtifactPlan {
             .await
             .map_err(download)
     }
+}
+
+/// What an environment's `bin` exports for an artifact's `name -> path`
+/// executables. A Windows `.exe` from an archive may find the rest of its
+/// tree from its own location, as `zig.exe` finds `lib`, so it runs in place.
+/// A binary artifact is one file with nothing beside it.
+fn exports(
+    executables: &std::collections::BTreeMap<String, String>,
+    platform: Platform,
+    staged: &Staged,
+) -> std::collections::BTreeMap<String, Export> {
+    let archive = platform.windows() && matches!(staged, Staged::Archive { .. });
+    let exe = |path: &str| path.to_ascii_lowercase().ends_with(".exe");
+    let export = |path: &String| match archive && exe(path) {
+        true => Export::InPlace {
+            in_place: path.clone(),
+        },
+        false => Export::File(path.clone()),
+    };
+    (executables.iter())
+        .map(|(name, path)| (name.clone(), export(path)))
+        .collect()
 }
 
 /// Rejects an additional-tool export that shares a PATH name with any other

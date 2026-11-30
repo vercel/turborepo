@@ -1,7 +1,7 @@
 //! Real bash, zsh, fish, and PowerShell sessions driving `turbo hook` at each
 //! prompt.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 use std::{
     collections::BTreeMap,

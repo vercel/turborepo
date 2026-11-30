@@ -1070,12 +1070,12 @@ pub async fn graphiql() -> impl IntoResponse {
 
 pub async fn run_query_server(run: Arc<dyn QueryRun>, signal: SignalHandler) -> Result<(), Error> {
     let subscriber = signal.subscribe().ok_or(Error::NoSignalHandler)?;
-    println!("GraphiQL IDE: http://localhost:8000");
+    turborepo_stdio::stdoutln!("GraphiQL IDE: http://localhost:8000");
     webbrowser::open("http://localhost:8000")?;
     select! {
         biased;
         _ = subscriber.listen() => {
-            println!("Shutting down GraphQL server");
+            turborepo_stdio::stdoutln!("Shutting down GraphQL server");
             return Ok(());
         }
         result = server::run_server(run) => {
