@@ -1069,28 +1069,44 @@ pub fn manifest_runs(manifest: &Path) -> Vec<(String, Run)> {
     out
 }
 
-/// The nearest `package.json` in `dir` or above it whose scripts start a run.
+/// The nearest `package.json` in `dir` or above it whose scripts start a run,
+/// up to the repository of `dir`.
 fn manifest_above(dir: &Path) -> Option<PathBuf> {
+    manifest_above_until(dir, crate::jsconfig::repo_root(dir).as_deref())
+}
+
+/// The nearest `package.json` in `dir` or above it whose scripts start a run,
+/// stopping at `stop` (the repository root, when it is known).
+fn manifest_above_until(dir: &Path, stop: Option<&Path>) -> Option<PathBuf> {
     dir.ancestors()
+        .take_while(|d| stop.is_none_or(|stop| d.starts_with(stop)))
         .map(|d| d.join("package.json"))
         .find(|m| m.fx_is_file() && !manifest_runs(m).is_empty())
 }
 
 /// The runs that can take a file below `dir` as a test: those of the nearest
 /// `package.json` with a run, and of every such manifest above it (a root
-/// script can name the files of a package below it). What [`NodeTest`] loads
-/// for that manifest.
+/// script can name the files of a package below it), up to the repository of
+/// `dir`. A run whose `cd` leaves the repository is not one of them: its tests
+/// are not files of this checkout. What [`NodeTest`] loads for that manifest.
 pub fn governing_runs(dir: &Path) -> Vec<(PathBuf, String, Run)> {
+    let stop = crate::jsconfig::repo_root(dir);
     let mut out = Vec::new();
-    let mut at = manifest_above(dir);
+    let mut at = manifest_above_until(dir, stop.as_deref());
     while let Some(manifest) = at {
         for (name, run) in manifest_runs(&manifest) {
+            if stop
+                .as_deref()
+                .is_some_and(|stop| !run.cwd.starts_with(stop))
+            {
+                continue;
+            }
             out.push((manifest.clone(), name, run));
         }
         at = manifest
             .parent()
             .and_then(Path::parent)
-            .and_then(manifest_above);
+            .and_then(|dir| manifest_above_until(dir, stop.as_deref()));
     }
     out
 }
@@ -1236,6 +1252,34 @@ mod tests {
             Parsed::Run(r) => r.patterns,
             other => panic!("not a run: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_manifest_above_the_checkout_does_not_govern() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("pkg")).unwrap();
+        let manifest = |dir: &Path| {
+            std::fs::write(
+                dir.join("package.json"),
+                "{\"scripts\":{\"test\":\"node --test\"}}",
+            )
+            .unwrap();
+        };
+        manifest(&repo);
+        manifest(t.path());
+        let runs = governing_runs(&repo.join("pkg"));
+        assert!(
+            runs.iter().any(|(m, _, _)| m == &repo.join("package.json")),
+            "{runs:?}"
+        );
+        assert!(
+            !runs
+                .iter()
+                .any(|(m, _, _)| m == &t.path().join("package.json")),
+            "{runs:?}"
+        );
     }
 
     #[test]
