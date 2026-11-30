@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     path::Path,
     process,
 };
@@ -8,15 +8,15 @@ use std::{
 use sysinfo::{RefreshKind, System, SystemExt};
 use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
 
-use super::{CommandBase, ignore_broken_pipe};
-use crate::{DaemonConnector, DaemonConnectorError, cli};
+use super::CommandBase;
+use crate::{DaemonConnector, DaemonConnectorError};
 
 // https://superuser.com/questions/1749781/how-can-i-check-if-the-environment-is-wsl-from-a-shell-script/1749811#1749811
 fn is_wsl() -> bool {
     Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
 }
 
-pub async fn run(base: CommandBase) -> Result<(), cli::Error> {
+pub async fn run(base: CommandBase) {
     // Only available memory is reported. Refreshing everything would also
     // enumerate every process, disk, network interface, and sensor.
     let system = System::new_with_specifics(RefreshKind::new().with_memory());
@@ -37,55 +37,34 @@ pub async fn run(base: CommandBase) -> Result<(), cli::Error> {
         })
         .unwrap_or_else(|| "Not found".to_owned());
 
-    ignore_broken_pipe(
-        print_info(
-            &mut io::stdout().lock(),
-            &base,
-            &system,
-            daemon_status,
-            &package_manager,
-        )
-        .map_err(Into::into),
-    )
-}
-
-fn print_info(
-    out: &mut impl Write,
-    base: &CommandBase,
-    system: &System,
-    daemon_status: &str,
-    package_manager: &str,
-) -> io::Result<()> {
-    writeln!(out, "CLI:")?;
-    writeln!(out, "   Version: {}", base.version)?;
+    turborepo_stdio::stdoutln!("CLI:");
+    turborepo_stdio::stdoutln!("   Version: {}", base.version);
 
     let exe_path = std::env::current_exe().map_or_else(
         |e| format!("Cannot determine current binary: {e}").to_owned(),
         |path| path.to_string_lossy().into_owned(),
     );
 
-    writeln!(out, "   Path to executable: {exe_path}")?;
-    writeln!(out, "   Daemon status: {daemon_status}")?;
-    writeln!(out, "   Package manager: {package_manager}")?;
-    writeln!(out)?;
+    turborepo_stdio::stdoutln!("   Path to executable: {exe_path}");
+    turborepo_stdio::stdoutln!("   Daemon status: {daemon_status}");
+    turborepo_stdio::stdoutln!("   Package manager: {package_manager}");
+    turborepo_stdio::stdoutln!();
 
-    writeln!(out, "Platform:")?;
-    writeln!(out, "   Architecture: {}", std::env::consts::ARCH)?;
-    writeln!(out, "   Operating system: {}", std::env::consts::OS)?;
-    writeln!(out, "   WSL: {}", is_wsl())?;
-    writeln!(
-        out,
+    turborepo_stdio::stdoutln!("Platform:");
+    turborepo_stdio::stdoutln!("   Architecture: {}", std::env::consts::ARCH);
+    turborepo_stdio::stdoutln!("   Operating system: {}", std::env::consts::OS);
+    turborepo_stdio::stdoutln!("   WSL: {}", is_wsl());
+    turborepo_stdio::stdoutln!(
         "   Available memory (MB): {}",
         system.available_memory() / 1024 / 1024
-    )?;
-    writeln!(
-        out,
+    );
+    turborepo_stdio::stdoutln!(
         "   Available CPU cores: {}",
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-    )?;
-    writeln!(out)?;
+    );
+    turborepo_stdio::stdoutln!();
 
     let node_version = process::Command::new("node")
         .arg("--version")
@@ -101,35 +80,30 @@ fn print_info(
         })
         .unwrap_or_else(|| "Not found".to_owned());
 
-    writeln!(out, "Environment:")?;
-    writeln!(out, "   CI: {:#?}", turborepo_ci::Vendor::get_name())?;
-    writeln!(
-        out,
+    turborepo_stdio::stdoutln!("Environment:");
+    turborepo_stdio::stdoutln!("   CI: {:#?}", turborepo_ci::Vendor::get_name());
+    turborepo_stdio::stdoutln!(
         "   AI agent: {}",
         turborepo_ai_agents::get_agent().unwrap_or("None")
-    )?;
-    writeln!(
-        out,
+    );
+    turborepo_stdio::stdoutln!(
         "   Terminal (TERM): {}",
         env::var("TERM").unwrap_or_else(|_| "unknown".to_owned())
-    )?;
+    );
 
-    writeln!(
-        out,
+    turborepo_stdio::stdoutln!(
         "   Terminal program (TERM_PROGRAM): {}",
         env::var("TERM_PROGRAM").unwrap_or_else(|_| "unknown".to_owned())
-    )?;
-    writeln!(
-        out,
+    );
+    turborepo_stdio::stdoutln!(
         "   Terminal program version (TERM_PROGRAM_VERSION): {}",
         env::var("TERM_PROGRAM_VERSION").unwrap_or_else(|_| "unknown".to_owned())
-    )?;
-    writeln!(
-        out,
+    );
+    turborepo_stdio::stdoutln!(
         "   Shell (SHELL): {}",
         env::var("SHELL").unwrap_or_else(|_| "unknown".to_owned())
-    )?;
-    writeln!(out, "   stdin: {}", io::stdin().is_terminal())?;
-    writeln!(out, "   Node.js version: {node_version}")?;
-    writeln!(out)
+    );
+    turborepo_stdio::stdoutln!("   stdin: {}", io::stdin().is_terminal());
+    turborepo_stdio::stdoutln!("   Node.js version: {node_version}");
+    turborepo_stdio::stdoutln!();
 }

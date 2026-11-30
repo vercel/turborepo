@@ -132,7 +132,7 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
             if turborepo_trace_core::debug::var_os("CHECK_WALK").is_some() {
                 let full = walk_stamped(root, out_dir, threads);
                 let dirs = |s: &Stamp| s.dirs.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>();
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "walk check: incremental {} files, full {} files: {}",
                     w.0.len(),
                     full.0.len(),
@@ -158,7 +158,7 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
             .map(|(d, _)| d)
             .take(5)
             .collect();
-        eprintln!("walk cache: not trusted (recent directories {recent:?})");
+        turborepo_stdio::stderrln!("walk cache: not trusted (recent directories {recent:?})");
     }
     if trusted {
         crate::create_cache_dir(out_dir);
@@ -364,7 +364,7 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
             let ok = std::fs::symlink_metadata(abs(d))
                 .is_ok_and(|md| md.is_dir() && mtime_ns(&md) == *m);
             if !ok && debug {
-                eprintln!("walk cache: directory {d:?} changed");
+                turborepo_stdio::stderrln!("walk cache: directory {d:?} changed");
             }
             !ok
         })
@@ -382,7 +382,7 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
             Err(_) => *z == -1,
         };
         if !ok && debug {
-            eprintln!("walk cache: ignore file {f:?} changed");
+            turborepo_stdio::stderrln!("walk cache: ignore file {f:?} changed");
         }
         ok
     });

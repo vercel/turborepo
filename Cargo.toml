@@ -28,6 +28,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assert)'] }
 [workspace.lints.clippy]
 expect_used = "deny"
 unwrap_used = "deny"
+# `println!` and `eprintln!` panic when the reader has gone away (`turbo ls | head -1`).
+# Use `turborepo_stdio::{stdoutln, stderrln}`.
+print_stdout = "deny"
+print_stderr = "deny"
 
 [profile.dev]
 debug = 0

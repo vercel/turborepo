@@ -354,7 +354,7 @@ impl BoundariesResult {
             // stderr costs one write syscall per fragment. Render each report
             // first and write it with a single call instead.
             let rendered = format!("{:?}\n", Report::new(diagnostic.clone()));
-            eprint!("{rendered}");
+            turborepo_stdio::stderr!("{rendered}");
         }
         let result_message = match self.diagnostics.len() {
             0 => color!(color_config, BOLD_GREEN, "no issues found"),
@@ -375,12 +375,14 @@ impl BoundariesResult {
             .emit();
         }
         if !self.warnings.is_empty() {
-            eprintln!();
+            turborepo_stdio::stderrln!();
         }
 
-        println!(
+        turborepo_stdio::stdoutln!(
             "Checked {} files in {} packages, {}",
-            self.files_checked, self.packages_checked, result_message
+            self.files_checked,
+            self.packages_checked,
+            result_message
         );
     }
 }
@@ -596,7 +598,7 @@ impl BoundariesChecker {
             .collect();
 
         let progress = if show_progress {
-            println!("Checking packages...");
+            turborepo_stdio::stdoutln!("Checking packages...");
             ProgressBar::new(packages_to_check.len() as u64)
         } else {
             ProgressBar::hidden()

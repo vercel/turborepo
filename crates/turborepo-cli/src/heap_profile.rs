@@ -43,7 +43,7 @@ impl HeapProfiler {
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             if let Err(error) = std::fs::create_dir_all(parent) {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "turbo: failed to create heap profile directory {}: {error}",
                     parent.display()
                 );
@@ -72,7 +72,7 @@ impl Drop for HeapProfiler {
         drop(profiler);
 
         if let Err(error) = write_summaries(&self.raw_path, totals) {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "turbo: failed to write heap profile summary for {}: {error}",
                 self.raw_path.display()
             );

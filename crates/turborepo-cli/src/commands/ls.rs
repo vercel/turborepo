@@ -21,11 +21,7 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_ui::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 
-use crate::{
-    cli,
-    cli::OutputFormat,
-    commands::{CommandBase, ignore_broken_pipe},
-};
+use crate::{cli, cli::OutputFormat, commands::CommandBase};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -138,12 +134,12 @@ pub async fn run(
 
     if packages.is_empty() {
         let repo = query_packages(run, query_server, &filtered_pkgs, &package_manager_name).await?;
-        ignore_broken_pipe(print_repo_details(
-            &mut io::stdout().lock(),
+        print_repo_details(
+            &mut turborepo_stdio::stdout().lock(),
             &repo,
             color_config,
             output,
-        ))?;
+        )?;
     } else {
         match output {
             Some(OutputFormat::Json) => {
@@ -153,7 +149,7 @@ pub async fn run(
                     packages: details_list,
                 };
                 let json = serde_json::to_string_pretty(&list)?;
-                ignore_broken_pipe(writeln!(io::stdout().lock(), "{json}").map_err(Into::into))?;
+                writeln!(turborepo_stdio::stdout().lock(), "{json}")?;
             }
             Some(OutputFormat::Pretty) | None => {
                 // Preserve the existing partial-output behavior when an argument is missing:
@@ -171,11 +167,11 @@ pub async fn run(
                     let details =
                         query_package_details(run.clone(), query_server, &packages[..valid_count])
                             .await?;
-                    ignore_broken_pipe(print_package_details(
-                        &mut io::stdout().lock(),
+                    print_package_details(
+                        &mut turborepo_stdio::stdout().lock(),
                         &details,
                         color_config,
-                    ))?;
+                    )?;
                 }
                 if let Some(package) = packages.get(valid_count) {
                     return Err(Error::PackageNotFound {

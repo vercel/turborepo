@@ -7909,6 +7909,7 @@ dependencies = [
  "turborepo-setup",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-tool-install",
  "turborepo-trace-tasks",
  "which",
@@ -7937,6 +7938,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turbopath",
+ "turborepo-stdio",
  "unrs_resolver",
  "usage-rs",
 ]
@@ -7951,6 +7953,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "turborepo-repository",
+ "turborepo-stdio",
  "update-informer",
 ]
 
@@ -8060,6 +8063,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-dirs",
  "turborepo-json-rewrite",
+ "turborepo-stdio",
  "turborepo-types",
  "turborepo-ui",
  "turborepo-vercel-api",
@@ -8101,6 +8105,7 @@ dependencies = [
  "turborepo-log",
  "turborepo-rayon-compat",
  "turborepo-repository",
+ "turborepo-stdio",
  "turborepo-ui",
  "unrs_resolver",
 ]
@@ -8230,6 +8235,7 @@ dependencies = [
  "turborepo-setup-catalog",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tool-install",
@@ -8269,6 +8275,7 @@ dependencies = [
  "turborepo-otel",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
 ]
@@ -8316,6 +8323,7 @@ dependencies = [
  "turborepo-filewatch",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-types",
  "uds_windows",
  "which",
@@ -8391,6 +8399,7 @@ dependencies = [
  "turborepo-graph-utils",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-stdio",
  "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-turbo-json",
@@ -8590,6 +8599,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "turborepo-stdio",
  "windows-sys 0.59.0",
 ]
 
@@ -8614,6 +8624,7 @@ dependencies = [
  "turbopath",
  "turborepo-daemon",
  "turborepo-repository",
+ "turborepo-stdio",
  "usage-rs",
  "wax",
 ]
@@ -8768,6 +8779,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "turbopath",
+ "turborepo-stdio",
  "turborepo-task-id",
  "windows-sys 0.59.0",
 ]
@@ -8803,6 +8815,7 @@ dependencies = [
  "turborepo-package-watcher",
  "turborepo-repository",
  "turborepo-setup",
+ "turborepo-stdio",
  "turborepo-telemetry",
  "turborepo-turbo-json",
  "turborepo-ui",
@@ -8834,6 +8847,7 @@ dependencies = [
  "turborepo-run-context",
  "turborepo-scm",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8957,6 +8971,7 @@ dependencies = [
  "turborepo-setup",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-task-access",
  "turborepo-task-filter",
  "turborepo-task-graph",
@@ -9061,6 +9076,7 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-types",
  "turborepo-ui",
@@ -9074,6 +9090,7 @@ dependencies = [
  "schemars",
  "serde_json",
  "ts-rs",
+ "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
  "usage-rs",
@@ -9104,6 +9121,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-hash",
  "turborepo-log",
+ "turborepo-stdio",
  "turborepo-telemetry",
  "wax",
  "which",
@@ -9159,6 +9177,7 @@ dependencies = [
  "turborepo-download",
  "turborepo-package-manager",
  "turborepo-platform",
+ "turborepo-stdio",
  "turborepo-tool-install",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -9403,6 +9422,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-ci",
  "turborepo-dirs",
+ "turborepo-stdio",
  "turborepo-ui",
  "turborepo-vercel-api",
  "url",
@@ -9466,6 +9486,7 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-graph",
@@ -9493,6 +9514,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "thiserror 2.0.18",
+ "turborepo-stdio",
  "xxhash-rust",
 ]
 
@@ -9515,6 +9537,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-graph",
  "turborepo-trace-lang-go",
@@ -9533,6 +9556,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "turborepo-stdio",
  "turborepo-trace-core",
 ]
 
@@ -9568,6 +9592,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-testkit",
  "xxhash-rust",
@@ -9617,6 +9642,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "toml",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-graph",
@@ -9667,6 +9693,7 @@ dependencies = [
  "tracing-appender",
  "tracing-chrome",
  "tracing-subscriber",
+ "turborepo-stdio",
  "turborepo-ui",
 ]
 
@@ -9749,6 +9776,7 @@ dependencies = [
  "turbopath",
  "turborepo-ghostty",
  "turborepo-log",
+ "turborepo-stdio",
  "turborepo-types",
  "which",
  "windows-sys 0.59.0",
@@ -9789,6 +9817,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "turborepo-stdio",
  "turborepo-vercel-api",
 ]
 

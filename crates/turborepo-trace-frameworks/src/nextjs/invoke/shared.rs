@@ -976,7 +976,7 @@ pub fn shared_relation<'a, G: GraphView>(
         ]
     };
     if timing {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "invoke timing: relation: map targets {} ms, file table {} ms, closures {} ms, routes \
              and counts {} ms",
             (t1 - t0).as_millis(),

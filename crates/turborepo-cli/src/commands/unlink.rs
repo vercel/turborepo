@@ -39,7 +39,7 @@ fn unlink_remote_caching(base: &mut CommandBase) -> Result<(), cli::Error> {
         "> No Remote Caching config found"
     };
 
-    println!("{}", base.color_config.apply(GREY.apply_to(output)));
+    turborepo_stdio::stdoutln!("{}", base.color_config.apply(GREY.apply_to(output)));
 
     Ok(())
 }

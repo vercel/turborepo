@@ -842,7 +842,9 @@ impl GitRepo {
                 self.execute_git_command(&["rev-parse", "--end-of-options", &github_base_ref], "");
             match local_result {
                 Ok(_) => {
-                    eprintln!("Resolved base ref from GitHub Actions event: {github_base_ref}");
+                    turborepo_stdio::stderrln!(
+                        "Resolved base ref from GitHub Actions event: {github_base_ref}"
+                    );
                     return Ok(github_base_ref);
                 }
                 Err(local_error) if self.github_actions_remote_base_ref_fallback => {
@@ -851,17 +853,19 @@ impl GitRepo {
                         .execute_git_command(&["rev-parse", "--end-of-options", &remote_ref], "")
                     {
                         Ok(_) => {
-                            eprintln!("Resolved base ref from GitHub Actions event: {remote_ref}");
+                            turborepo_stdio::stderrln!(
+                                "Resolved base ref from GitHub Actions event: {remote_ref}"
+                            );
                             return Ok(remote_ref);
                         }
-                        Err(remote_error) => eprintln!(
+                        Err(remote_error) => turborepo_stdio::stderrln!(
                             "Failed to resolve base ref '{github_base_ref}' ({local_error}) or \
                              '{remote_ref}' ({remote_error}) from GitHub Actions event"
                         ),
                     }
                 }
                 Err(error) => {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "Failed to resolve base ref '{github_base_ref}' from GitHub Actions \
                          event: {error}"
                     );

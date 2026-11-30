@@ -311,7 +311,7 @@ fn default_to_run_command(cli_args: &Args) -> Result<Command, Error> {
 
     if execution_args.tasks.is_empty() {
         if let Some(help) = Args::render_help(Args::command(), false) {
-            print!("{help}");
+            turborepo_stdio::stdout!("{help}");
         }
         exit_with_heap_profile(1);
     }
@@ -503,7 +503,7 @@ async fn run_main(
             }
         );
     if turborepo_run::should_print_version() && !reports_own_version {
-        eprintln!("{}", GREY.apply_to(format!("• turbo {}", get_version())));
+        turborepo_stdio::stderrln!("{}", GREY.apply_to(format!("• turbo {}", get_version())));
     }
 
     // Apply repository mode and package inference to command execution flags.
@@ -656,7 +656,7 @@ async fn run_main(
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
-            info::run(base).await?;
+            info::run(base).await;
             Ok(0)
         }
         Command::Telemetry { command } => {
@@ -711,7 +711,7 @@ async fn run_main(
             }
 
             if cli_args.test_run {
-                println!("Link test run successful");
+                turborepo_stdio::stdoutln!("Link test run successful");
                 return Ok(0);
             }
 
@@ -746,7 +746,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("login").with_parent(&root_telemetry);
             event.track_call();
             if cli_args.test_run {
-                println!("Login test run successful");
+                turborepo_stdio::stdoutln!("Login test run successful");
                 return Ok(0);
             }
 
@@ -766,7 +766,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("unlink").with_parent(&root_telemetry);
             event.track_call();
             if cli_args.test_run {
-                println!("Unlink test run successful");
+                turborepo_stdio::stdoutln!("Unlink test run successful");
                 return Ok(0);
             }
 
@@ -901,7 +901,7 @@ async fn run_main(
             client.shutdown().await;
             if let Some(path) = logger.stderr_redirect_path() {
                 logger.restore_stderr();
-                println!("Verbose logs written to {path}");
+                turborepo_stdio::stdoutln!("Verbose logs written to {path}");
             }
             return Ok(0);
         }
@@ -943,7 +943,7 @@ async fn run_main(
             CommandEventBuilder::new("completion")
                 .with_parent(&root_telemetry)
                 .track_call();
-            print!("{}", Args::completion_script((*shell).into()));
+            turborepo_stdio::stdout!("{}", Args::completion_script((*shell).into()));
             Ok(0)
         }
     };
