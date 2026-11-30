@@ -66,7 +66,7 @@
 //!
 //! A package with a `package.json` is a JavaScript package, never a native one.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use turborepo_trace_frameworks::fsx;
 
@@ -410,6 +410,138 @@ fn declared(m: &toml::Table) -> Vec<String> {
         .collect()
 }
 
+/// One dependency's normalized name, or `None` for an environment marker.
+fn dependency_name(dependency: &str) -> Option<String> {
+    if dependency.contains(';') {
+        return None;
+    }
+    let dependency = dependency.trim_start();
+    let end = dependency
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .unwrap_or(dependency.len());
+    (end > 0).then(|| {
+        dependency[..end]
+            .to_ascii_lowercase()
+            .replace(['_', '.'], "-")
+    })
+}
+
+/// The normalized names of an array of dependency declarations.
+fn dependency_names(value: Option<&toml::Value>) -> Vec<String> {
+    value
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|dependency| dependency.as_str())
+        .filter_map(dependency_name)
+        .collect()
+}
+
+/// A project name as uv and turbo compare it (PEP 503): lowercase, with runs of
+/// `-`, `_` and `.` collapsed to one `-`.
+fn normalize_project_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    let mut separator = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !separator && !normalized.is_empty() {
+                normalized.push('-');
+            }
+            separator = true;
+        } else {
+            normalized.push(c.to_ascii_lowercase());
+            separator = false;
+        }
+    }
+    normalized
+}
+
+/// The dependency groups uv activates by default: `[tool.uv].default-groups`
+/// (`all`, or a list), else `dev`.
+fn default_groups(m: &toml::Table) -> HashSet<String> {
+    match m
+        .get("tool")
+        .and_then(|t| t.get("uv"))
+        .and_then(|u| u.get("default-groups"))
+    {
+        Some(toml::Value::String(value)) if value == "all" => {
+            let mut groups: HashSet<String> = m
+                .get("dependency-groups")
+                .and_then(|g| g.as_table())
+                .map(|g| g.keys().cloned().collect())
+                .unwrap_or_default();
+            groups.insert("dev".to_string());
+            groups
+        }
+        Some(toml::Value::Array(values)) => values
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => HashSet::from(["dev".to_string()]),
+    }
+}
+
+/// The dependencies of one group, following `{ include-group = "…" }` entries.
+fn group_dependencies(
+    value: &toml::Value,
+    groups: &toml::Table,
+    out: &mut Vec<String>,
+    visiting: &mut HashSet<String>,
+) {
+    let Some(entries) = value.as_array() else {
+        return;
+    };
+    for entry in entries {
+        if let Some(dependency) = entry.as_str() {
+            if let Some(name) = dependency_name(dependency) {
+                out.push(name);
+            }
+        } else if let Some(name) = entry.get("include-group").and_then(toml::Value::as_str) {
+            if visiting.insert(name.to_string()) {
+                if let Some(included) = groups.get(name) {
+                    group_dependencies(included, groups, out, visiting);
+                }
+                visiting.remove(name);
+            }
+        }
+    }
+}
+
+/// The non-default dependency group that declares pytest, if that is where
+/// turbo takes the declaration from: a project dependency wins, then a default
+/// group, then the first non-default group.
+fn pytest_group(m: &toml::Table) -> Option<String> {
+    let project = m.get("project").and_then(|p| p.get("dependencies"));
+    if dependency_names(project).iter().any(|d| d == "pytest") {
+        return None;
+    }
+    let default = default_groups(m);
+    let dev = m
+        .get("tool")
+        .and_then(|t| t.get("uv"))
+        .and_then(|u| u.get("dev-dependencies"));
+    if dependency_names(dev).iter().any(|d| d == "pytest") {
+        return (!default.contains("dev")).then(|| "dev".to_string());
+    }
+    let Some(groups) = m.get("dependency-groups").and_then(|g| g.as_table()) else {
+        return None;
+    };
+    let mut best: Option<(u8, String)> = None;
+    for (name, value) in groups {
+        let mut names = Vec::new();
+        group_dependencies(value, groups, &mut names, &mut HashSet::new());
+        if names.iter().any(|d| d == "pytest") {
+            let rank = if default.contains(name) { 1 } else { 2 };
+            let candidate = (rank, name.clone());
+            if best.as_ref().is_none_or(|current| candidate < *current) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best.and_then(|(rank, name)| (rank == 2).then_some(name))
+}
+
 impl TaskSource for Native {
     fn id(&self) -> &'static str {
         "native"
@@ -491,35 +623,36 @@ impl TaskSource for Native {
         if f.python {
             let manifest = dir.join("pyproject.toml");
             let pytest = |m: &toml::Table| declared(m).iter().any(|d| d == "pytest");
-            let mut member = false;
-            if no_package_json
-                && let Some((name, m)) = project_at(root, dir)
-                && pytest(&m)
-            {
-                let rel = repo_rel(root, dir);
-                task(
-                    "test",
-                    format!("uv run --active --frozen --package {name} pytest {rel}"),
-                    &manifest,
-                    root,
-                );
-                member = true;
-            }
-            if dir == root
-                && !member
-                && let Some(m) = read_toml(&manifest)
-                && m.get("tool")
+            let root_manifest = (dir == root).then(|| read_toml(&manifest)).flatten();
+            let workspace_root = root_manifest.as_ref().is_some_and(|m| {
+                m.get("tool")
                     .and_then(|t| t.get("uv"))
                     .and_then(|u| u.get("workspace"))
                     .is_some()
+            });
+            if dir == root && workspace_root {
+                if let Some(m) = &root_manifest
+                    && pytest(m)
+                {
+                    task(
+                        "test",
+                        "uv run --active --frozen --all-packages pytest".to_owned(),
+                        &manifest,
+                        root,
+                    );
+                }
+            } else if no_package_json
+                && let Some((name, m)) = project_at(root, dir)
                 && pytest(&m)
             {
-                task(
-                    "test",
-                    "uv run --active --frozen --all-packages pytest".to_owned(),
-                    &manifest,
-                    root,
-                );
+                let name = normalize_project_name(&name);
+                let rel = repo_rel(root, dir);
+                let mut command = format!("uv run --active --frozen --package {name}");
+                if let Some(group) = pytest_group(&m) {
+                    command.push_str(&format!(" --no-default-groups --group {group}"));
+                }
+                command.push_str(&format!(" pytest {rel}"));
+                task("test", command, &manifest, root);
             }
         }
         out.extend(go);
@@ -551,6 +684,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(declared(&m), ["requests"]);
+    }
+
+    #[test]
+    fn project_names_are_normalized() {
+        assert_eq!(normalize_project_name("Py_Lib"), "py-lib");
+        assert_eq!(normalize_project_name("py..lib"), "py-lib");
+        assert_eq!(normalize_project_name("py-lib"), "py-lib");
+    }
+
+    #[test]
+    fn a_non_default_group_activates_for_pytest() {
+        let test_group: toml::Table =
+            toml::from_str("[dependency-groups]\ntest = [\"pytest\"]\n").unwrap();
+        assert_eq!(pytest_group(&test_group), Some("test".to_string()));
+
+        let dev_group: toml::Table =
+            toml::from_str("[dependency-groups]\ndev = [\"pytest\"]\n").unwrap();
+        assert_eq!(pytest_group(&dev_group), None);
+
+        let default_test: toml::Table = toml::from_str(
+            "[dependency-groups]\ntest = [\"pytest\"]\n[tool.uv]\ndefault-groups = [\"test\"]\n",
+        )
+        .unwrap();
+        assert_eq!(pytest_group(&default_test), None);
+
+        let project: toml::Table = toml::from_str(
+            "[project]\nname = \"a\"\ndependencies = [\"pytest\"]\n[dependency-groups]\ntest = \
+             [\"pytest\"]\n",
+        )
+        .unwrap();
+        assert_eq!(pytest_group(&project), None);
+    }
+
+    #[test]
+    fn an_included_group_declares_pytest() {
+        let m: toml::Table = toml::from_str(
+            "[dependency-groups]\ntest = [{ include-group = \"base\" }]\nbase = [\"pytest\"]\n",
+        )
+        .unwrap();
+        assert_eq!(pytest_group(&m), Some("base".to_string()));
     }
 
     #[test]
