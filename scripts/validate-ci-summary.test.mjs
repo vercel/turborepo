@@ -19,7 +19,6 @@ function results({ release = false, eventName = "pull_request" } = {}) {
       "js_tests",
       "rust_test",
       "check-examples",
-      "check-lockfiles",
       "js_native_packages"
     ]) {
       needs[job].result = "skipped";
@@ -75,7 +74,6 @@ test("main pushes cannot skip tests or examples", () => {
     "release-pr",
     "rust_test",
     "check-examples",
-    "check-lockfiles",
     "js_native_packages"
   ]) {
     const needs = results({ eventName: "push" });

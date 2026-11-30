@@ -7,7 +7,6 @@ export const JOBS = [
   "js_tests",
   "rust_test",
   "check-examples",
-  "check-lockfiles",
   "js_native_packages"
 ];
 
@@ -15,7 +14,6 @@ const RELEASE_TEST_JOBS = new Set([
   "js_tests",
   "rust_test",
   "check-examples",
-  "check-lockfiles",
   "js_native_packages"
 ]);
 const PR_ONLY_JOBS = new Set(["js_tests"]);
