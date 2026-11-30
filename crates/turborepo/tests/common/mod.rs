@@ -596,7 +596,6 @@ fn run_turbo_with_closed_pipe(
         .env("TURBO_TELEMETRY_DISABLED", "1")
         .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
         .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
-        .env("TURBO_PRINT_VERSION_DISABLED", "1")
         .env("DO_NOT_TRACK", "1");
     if close_stdout {
         cmd.stdout(closed).stderr(Stdio::piped());

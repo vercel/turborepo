@@ -15,7 +15,21 @@ fn basic_monorepo() -> tempfile::TempDir {
 fn test_closed_stdout_exits_quietly() {
     let tempdir = basic_monorepo();
 
-    for args in [&["info"][..], &["--version"]] {
+    for args in [
+        &["info"][..],
+        &["--version"],
+        &["config"],
+        &["bin"],
+        &["telemetry", "status"],
+        &["daemon", "status"],
+        &["boundaries"],
+        &["completion", "zsh"],
+        &["prune", "my-app"],
+        &["query", "{ packages { items { name } } }"],
+        &["run", "build", "--dry"],
+        &["run", "build", "--dry=json"],
+        &["run", "build", "--graph"],
+    ] {
         let (status, stderr) = run_turbo_with_closed_stdout(tempdir.path(), args);
         assert!(
             !stderr.contains("Turbo has crashed") && !stderr.contains("Broken pipe"),
@@ -26,16 +40,22 @@ fn test_closed_stdout_exits_quietly() {
 }
 
 #[test]
-fn test_error_with_closed_stderr_keeps_exit_code() {
+fn test_closed_stderr_keeps_exit_code() {
     let tempdir = basic_monorepo();
 
-    // Like `turbo run nosuchtask 2>&1 | head -1`: the error report can't be
-    // written, but turbo still exits 1 instead of panicking (101).
-    for args in [
-        &["run", "nosuchtask"][..],
-        &["run", "build", "--output-logs=full", "--output-logs=none"],
+    for (args, code) in [
+        (&["config"][..], 0),
+        (&["run", "nosuchtask"], 1),
+        (
+            &["run", "build", "--output-logs=full", "--output-logs=none"],
+            1,
+        ),
     ] {
         let (status, stdout) = run_turbo_with_closed_stderr(tempdir.path(), args);
-        assert_eq!(status.code(), Some(1), "turbo {args:?}, stdout: {stdout}");
+        assert_eq!(
+            status.code(),
+            Some(code),
+            "turbo {args:?}, stdout: {stdout}"
+        );
     }
 }
