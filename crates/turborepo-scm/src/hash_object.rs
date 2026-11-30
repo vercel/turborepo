@@ -1,6 +1,11 @@
+use std::collections::HashMap;
+
 use rayon::prelude::*;
 use tracing::{debug, info};
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPath,
+    RelativeUnixPathBuf,
+};
 
 use crate::{Error, GitHashes, OidHash};
 
@@ -173,15 +178,69 @@ fn hash_objects_inner(
 pub(crate) fn has_symlink(root: &AbsoluteSystemPath, path: &AbsoluteSystemPath) -> bool {
     let mut current = Some(path);
     while let Some(path) = current.filter(|path| *path != root) {
-        if path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
+        if is_symlink(path) {
             return true;
         }
         current = path.parent();
     }
     false
+}
+
+fn is_symlink(path: &AbsoluteSystemPath) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Answers [`has_symlink`] for many paths under the same root while checking
+/// each shared ancestor directory only once.
+///
+/// Package hashing checks every tracked file, and sibling files share most of
+/// their ancestors, so the uncached walk repeats the same `lstat` calls for
+/// every file in a directory.
+pub(crate) struct SymlinkChecker<'a> {
+    root: &'a AbsoluteSystemPath,
+    /// Whether a directory, or any of its ancestors below `root`, is a symlink.
+    ancestors: HashMap<AbsoluteSystemPathBuf, bool>,
+}
+
+impl<'a> SymlinkChecker<'a> {
+    pub(crate) fn new(root: &'a AbsoluteSystemPath) -> Self {
+        Self {
+            root,
+            ancestors: HashMap::new(),
+        }
+    }
+
+    /// Equivalent to `has_symlink(root, path)`.
+    pub(crate) fn has_symlink(&mut self, path: &AbsoluteSystemPath) -> bool {
+        if path == self.root {
+            return false;
+        }
+        // The leaf is not cached: it is usually checked once.
+        if is_symlink(path) {
+            return true;
+        }
+
+        let mut unresolved = Vec::new();
+        let mut current = path.parent();
+        let result = loop {
+            let Some(dir) = current.filter(|dir| *dir != self.root) else {
+                break false;
+            };
+            if let Some(&cached) = self.ancestors.get(dir) {
+                break cached;
+            }
+            unresolved.push(dir);
+            if is_symlink(dir) {
+                break true;
+            }
+            current = dir.parent();
+        };
+        for dir in unresolved {
+            self.ancestors.insert(dir.to_owned(), result);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -380,5 +439,59 @@ mod test {
         hash_objects(&tmp_path, &tmp_path, to_hash, &mut actual, None, None).unwrap();
 
         assert_eq!(actual, expected, "blob hashes must match git hash-object");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_checker_matches_has_symlink() {
+        use super::{SymlinkChecker, has_symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let real = root.join_components(&["pkg", "real", "nested"]);
+        real.create_dir_all().unwrap();
+        real.join_component("file.ts")
+            .create_with_contents("a")
+            .unwrap();
+        root.join_components(&["pkg", "real", "sibling.ts"])
+            .create_with_contents("b")
+            .unwrap();
+        std::os::unix::fs::symlink(
+            root.join_components(&["pkg", "real"]).as_std_path(),
+            root.join_components(&["pkg", "linked"]).as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            real.join_component("file.ts").as_std_path(),
+            real.join_component("file-link.ts").as_std_path(),
+        )
+        .unwrap();
+
+        let paths = [
+            root.join_components(&["pkg", "real", "nested", "file.ts"]),
+            root.join_components(&["pkg", "linked", "nested", "file.ts"]),
+            root.join_components(&["pkg", "real", "nested", "file-link.ts"]),
+            root.join_components(&["pkg", "real", "sibling.ts"]),
+            root.join_components(&["pkg", "linked", "sibling.ts"]),
+            root.join_components(&["pkg", "linked"]),
+            root.join_components(&["pkg", "real", "nested", "missing.ts"]),
+            root.join_components(&["pkg", "linked", "nested", "missing.ts"]),
+            root.join_components(&["pkg", "real", "nested", "file.ts"]),
+            root.clone(),
+        ];
+        let mut checker = SymlinkChecker::new(&root);
+        for path in &paths {
+            assert_eq!(
+                checker.has_symlink(path),
+                has_symlink(&root, path),
+                "cached symlink check differs for {path}"
+            );
+        }
+        assert!(checker.has_symlink(&paths[1]));
+        assert!(checker.has_symlink(&paths[2]));
+        assert!(!checker.has_symlink(&paths[0]));
     }
 }
