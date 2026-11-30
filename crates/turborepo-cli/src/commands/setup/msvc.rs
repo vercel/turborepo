@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 /// Report the external prerequisite before any traffic or installation.
 pub(super) fn report() {
     match linker() {
-        Some(path) => println!("{}", notice(Some(&path))),
-        None => eprintln!("{}", notice(None)),
+        Some(path) => turborepo_stdio::stdoutln!("{}", notice(Some(&path))),
+        None => turborepo_stdio::stderrln!("{}", notice(None)),
     }
 }
 

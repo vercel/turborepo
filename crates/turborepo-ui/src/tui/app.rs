@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    io::{self, Stdout, Write},
+    io::{self, Write},
     mem,
     sync::Arc,
     time::Duration,
@@ -19,6 +19,7 @@ use tokio::{
 use tracing::{debug, trace};
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_log::LogSink;
+use turborepo_stdio::Stdout;
 
 use crate::tui::popup::{popup, popup_area};
 
@@ -763,7 +764,7 @@ impl<W> App<W> {
     /// color codes baked in — we just need to replay the `Subsystem::Summary`
     /// subset to the terminal now that we've left the alternate screen.
     pub fn persist_summary(&self) -> std::io::Result<()> {
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = turborepo_stdio::stdout().lock();
         for event in &self.log_events {
             if event.source() == &turborepo_log::Source::turbo(turborepo_log::Subsystem::Summary) {
                 stdout.write_all(event.message().as_bytes())?;
@@ -1500,7 +1501,7 @@ fn print_stream_banner(color_config: ColorConfig, task: Option<&str>) {
         None => "Streaming logs for all tasks. Press s to return to the TUI.".to_string(),
     };
     let styled = color_config.apply(crate::GREY.apply_to(label));
-    let mut stdout = io::stdout();
+    let mut stdout = turborepo_stdio::stdout();
     let _ = write!(stdout, "\r\n{styled}\r\n");
     let _ = stdout.flush();
 }
@@ -1610,7 +1611,7 @@ pub fn terminal_big_enough() -> Result<bool, Error> {
 /// hotkey is always catchable.
 #[tracing::instrument(skip(terminal_sink))]
 fn enable_input(color_config: ColorConfig, terminal_sink: &TerminalSink) -> io::Result<()> {
-    if color_config.should_strip_ansi {
+    if color_config.should_strip_ansi() {
         crossterm::style::force_color_output(false);
     }
     crossterm::terminal::enable_raw_mode()?;
@@ -1624,7 +1625,7 @@ fn enable_input(color_config: ColorConfig, terminal_sink: &TerminalSink) -> io::
 /// reusing it (forcing a full repaint) on subsequent re-entries. Does not touch
 /// raw mode.
 fn enter_alt_screen(terminal: &mut Option<Terminal<CrosstermBackend<Stdout>>>) -> io::Result<()> {
-    let mut stdout = io::stdout();
+    let mut stdout = turborepo_stdio::stdout();
     // Ensure all pending writes are flushed before we switch to alternative screen
     stdout.flush()?;
 

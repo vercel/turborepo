@@ -10,7 +10,7 @@ use turborepo_types::{ContinueMode, DryRunMode, LogOrder, LogPrefix, OutputLogsM
 use crate::cli::{
     ContinueModeArg, DryRunModeArg, EnvModeArg, ExecutionArgs, GenerateCommand,
     GeneratorCustomArgs, GraphOutput, LogOrderArg, LogPrefixArg, NonEmptyPath, OutputLogsModeArg,
-    RunArgs, should_maintain_agent_guidance,
+    PrintEnv, RunArgs, should_maintain_agent_guidance,
 };
 
 fn parse_args<I, S>(args: I) -> Result<Args, String>
@@ -327,6 +327,40 @@ fn config_accepts_run_configuration_flags_before_command() {
 }
 
 #[test]
+fn setup_verbose_and_global_log_verbosity_are_independent() {
+    let args = parse_args(["turbo", "-vv", "setup", "--verbose"]).unwrap();
+    let Some(Command::Setup { setup_args }) = &args.command else {
+        panic!("not setup: {:?}", args.command);
+    };
+    assert!(setup_args.verbose);
+    assert_eq!(u8::from(args.verbosity), 2);
+}
+
+#[test]
+fn verbose_is_setup_only_and_points_other_commands_at_verbosity() {
+    for words in [
+        &["turbo", "setup", "--verbose"][..],
+        &["turbo", "--cwd", "repo", "setup", "--verbose"],
+        &["turbo", "run", "build", "--", "--verbose"],
+        &["turbo", "build", "--", "--verbose"],
+    ] {
+        assert!(parse_args(words.iter().copied()).is_ok(), "{words:?}");
+    }
+    for words in [
+        &["turbo", "build", "--verbose"][..],
+        &["turbo", "run", "build", "--verbose"],
+        &["turbo", "--verbose", "setup"],
+        &["turbo", "prune", "web", "--verbose"],
+    ] {
+        let error = parse_args(words.iter().copied()).unwrap_err();
+        assert!(
+            error.contains("The --verbose flag is not supported. Please use --verbosity instead."),
+            "{words:?}: {error}"
+        );
+    }
+}
+
+#[test]
 fn setup_parser_keeps_controls_separate_from_tasks() {
     use crate::cli::SetupArgs;
 
@@ -340,6 +374,7 @@ fn setup_parser_keeps_controls_separate_from_tasks() {
         "--tools-only",
         "--no-lock",
         "--update-lock",
+        "--verbose",
     ] {
         let args = parse_args(["turbo", "--verbosity=2", "setup", flag, "--cwd", "repo"]).unwrap();
         assert!(matches!(args.command, Some(Command::Setup { .. })));
@@ -443,6 +478,7 @@ fn setup_global_classification_uses_the_command_grammar() {
 
 fn exec(command: &[&str]) -> Option<Command> {
     Some(Command::Exec {
+        print_env: None,
         command: command.iter().map(OsString::from).collect(),
     })
 }
@@ -475,6 +511,35 @@ fn exec_preserves_every_word_after_the_separator() {
 }
 
 #[test]
+fn exec_print_env_takes_a_format_and_no_command() {
+    for (word, format) in [
+        ("bin", PrintEnv::Bin),
+        ("sh", PrintEnv::Sh),
+        ("fish", PrintEnv::Fish),
+        ("pwsh", PrintEnv::Pwsh),
+        ("json", PrintEnv::Json),
+    ] {
+        let flag = format!("--print-env={word}");
+        let args = parse_args(["turbo", "exec", flag.as_str()]).unwrap();
+        assert_eq!(
+            args.command,
+            Some(Command::Exec {
+                print_env: Some(format),
+                command: vec![],
+            })
+        );
+    }
+    for words in [
+        vec!["turbo", "exec", "--print-env=json", "--", "node"],
+        vec!["turbo", "exec", "--print-env"],
+        vec!["turbo", "exec", "--print-env=yaml"],
+        vec!["turbo", "exec"],
+    ] {
+        assert!(parse_args(words.clone()).is_err(), "{words:?}");
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn exec_preserves_non_utf8_arguments() {
     use std::os::unix::ffi::OsStringExt;
@@ -490,6 +555,7 @@ fn exec_preserves_non_utf8_arguments() {
     assert_eq!(
         args.command,
         Some(Command::Exec {
+            print_env: None,
             command: vec![word]
         })
     );
@@ -677,6 +743,125 @@ fn login_short_help() {
 fn logout_short_help() {
     let cmd = get_subcommand("logout");
     assert_snapshot!(Args::render_help(cmd, false).unwrap());
+}
+
+fn get_trace_subcommand(name: &str) -> &'static usage::Command<'static> {
+    get_subcommand("trace")
+        .subcommands
+        .iter()
+        .find(|command| command.name == name)
+        .unwrap_or_else(|| panic!("trace subcommand '{name}' not found"))
+}
+
+#[test]
+fn trace_short_help() {
+    assert_snapshot!(Args::render_help(get_subcommand("trace"), false).unwrap());
+}
+
+#[test]
+fn trace_affected_short_help() {
+    assert_snapshot!(Args::render_help(get_trace_subcommand("affected"), false).unwrap());
+}
+
+#[test]
+fn trace_why_short_help() {
+    assert_snapshot!(Args::render_help(get_trace_subcommand("why"), false).unwrap());
+}
+
+#[test]
+fn trace_lint_short_help() {
+    assert_snapshot!(Args::render_help(get_trace_subcommand("lint"), false).unwrap());
+}
+
+#[test]
+fn trace_is_hidden_from_top_level_help() {
+    for long in [false, true] {
+        let help = Args::render_help(Args::command(), long).unwrap();
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("trace")),
+            "{help}"
+        );
+    }
+}
+
+#[test]
+fn trace_parses_its_subcommands() {
+    use crate::cli::{TraceAffectedArgs, TraceCommand};
+
+    let trace = |words: &[&str]| {
+        parse_args(["turbo", "trace"].iter().chain(words))
+            .map(|args| args.command)
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(trace(&[]).unwrap(), Some(Command::Trace { command: None }));
+    assert_eq!(
+        trace(&[
+            "affected",
+            "--base",
+            "main",
+            "--head",
+            "HEAD",
+            "-F",
+            "web",
+            "--tests",
+            "jest",
+            "vitest",
+            "--strict",
+            "--json",
+            "--exit-code",
+        ])
+        .unwrap(),
+        Some(Command::Trace {
+            command: Some(TraceCommand::Affected(TraceAffectedArgs {
+                base: Some("main".into()),
+                head: Some("HEAD".into()),
+                filter: vec!["web".into()],
+                tests: vec!["jest".into(), "vitest".into()],
+                strict: true,
+                json: true,
+                exit_code: true,
+                ..Default::default()
+            })),
+        })
+    );
+    assert_eq!(
+        trace(&["affected", "--changed", "a.ts", "b.ts"]).unwrap(),
+        Some(Command::Trace {
+            command: Some(TraceCommand::Affected(TraceAffectedArgs {
+                changed: vec!["a.ts".into(), "b.ts".into()],
+                ..Default::default()
+            })),
+        })
+    );
+    assert_eq!(
+        trace(&["why", "a.test.ts", "src/a.ts"]).unwrap(),
+        Some(Command::Trace {
+            command: Some(TraceCommand::Why {
+                test: "a.test.ts".into(),
+                file: "src/a.ts".into(),
+            }),
+        })
+    );
+    assert_eq!(
+        trace(&["lint", "--json"]).unwrap(),
+        Some(Command::Trace {
+            command: Some(TraceCommand::Lint { json: true }),
+        })
+    );
+    // The explicit file list replaces git; the explanation replaces the list.
+    assert!(trace(&["affected", "--changed", "a.ts", "--base", "main"]).is_err());
+    assert!(trace(&["affected", "--explain", "a.test.ts", "--json"]).is_err());
+    assert!(trace(&["affected", "--explain", "a.test.ts", "--exit-code"]).is_err());
+    assert!(trace(&["why", "a.test.ts"]).is_err());
+}
+
+#[test]
+fn trace_filter_selects_output_packages() {
+    let args = parse_args(["turbo", "trace", "affected", "-F", "web..."]).unwrap();
+    let (_, execution) = args.selectors();
+    assert_eq!(execution.filter, vec!["web...".to_string()]);
 }
 
 #[test]

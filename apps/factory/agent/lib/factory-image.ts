@@ -33,9 +33,6 @@ export interface FactoryPerformanceTool {
 }
 
 export interface FactoryImageSpec {
-  /** Published checksum for the Cap'n Proto source fallback build. */
-  readonly capnprotoSha256: string;
-  readonly capnprotoVersion: string;
   /** Shared `CARGO_HOME`, readable and writable by every sandbox user. */
   readonly cargoHome: string;
   /** Canonical Turborepo checkout inside the image. */
@@ -58,9 +55,6 @@ export interface FactoryImageSpec {
 }
 
 export const FACTORY_IMAGE_SPEC: FactoryImageSpec = {
-  capnprotoSha256:
-    "07167580e563f5e821e3b2af1c238c16ec7181612650c5901330fa9a0da50939",
-  capnprotoVersion: "1.1.0",
   cargoHome: "/usr/local/cargo",
   checkoutPath: "/factory/turborepo",
   fxSha256: {
@@ -222,37 +216,19 @@ WRAPPER
 }`;
 }
 
-function systemPackagesPhase(spec: FactoryImageSpec): string {
+function systemPackagesPhase(): string {
   return `if have apt-get; then
   pkg_install build-essential pkg-config lld libssl-dev jq zstd curl git gh tmux \\
-    unzip xz-utils ca-certificates capnproto libcapnp-dev
+    unzip xz-utils ca-certificates
 elif have dnf || have yum; then
   pkg_install gcc gcc-c++ make pkgconf-pkg-config lld openssl-devel jq \\
-    zstd curl git gh tmux unzip xz tar ca-certificates capnproto capnproto-devel
+    zstd curl git gh tmux unzip xz tar ca-certificates
 elif have apk; then
   pkg_install build-base pkgconf lld openssl-dev jq zstd curl git gh tmux unzip xz \\
-    tar ca-certificates capnproto capnproto-dev
+    tar ca-certificates
 else
   factory_log "no supported package manager is available"
   exit 1
-fi
-
-# Cap'n Proto is absent from some minimal images; fall back to the
-# published source release, verified against its documented checksum.
-if ! have capnp; then
-  version=${spec.capnprotoVersion}
-  archive="capnproto-c++-$version.tar.gz"
-  curl --fail --show-error --silent --location --output "/tmp/$archive" \\
-    "https://capnproto.org/$archive"
-  printf '%s  %s\\n' ${spec.capnprotoSha256} "/tmp/$archive" \\
-    | sha256sum --check --strict
-  tar -zxf "/tmp/$archive" -C /tmp
-  cd "/tmp/capnproto-c++-$version"
-  ./configure --prefix=/usr --disable-shared
-  make -j"$(nproc)"
-  as_root make install
-  cd /tmp
-  rm -rf "/tmp/capnproto-c++-$version" "/tmp/$archive"
 fi
 
 # .cargo/config.toml links Linux builds with -fuse-ld=lld.
@@ -471,7 +447,7 @@ function verifyPhase(spec: FactoryImageSpec): string {
         `have ${tool.binary} || factory_warn "${tool.binary} is missing"`
     )
     .join("\n");
-  return `for tool in node pnpm cargo rustc protoc capnp zig jq zstd git gh fx \\
+  return `for tool in node pnpm cargo rustc protoc zig jq zstd git gh fx \\
   ld.lld; do
   if ! have "$tool"; then
     factory_log "required tool is missing: $tool"
@@ -497,7 +473,6 @@ ${optional}
 mkdir -p "$FACTORY_STATE"
 cat > "$FACTORY_STATE/image.json" <<JSON
 {
-  "capnp": "$(capnp --version | tr -d '"' | tail -n1)",
   "commit": "$(git -C "$FACTORY_REPO" rev-parse HEAD)",
   "fx": "$(FX_AUTO_UPGRADE=0 fx --version)",
   "node": "$(node --version)",
@@ -524,8 +499,8 @@ export function factoryImagePhases(
   const phases: FactoryImagePhase[] = [
     {
       id: "system-packages",
-      script: systemPackagesPhase(spec),
-      title: "Install build tooling, Cap'n Proto, and LLD"
+      script: systemPackagesPhase(),
+      title: "Install build tooling and LLD"
     },
     { id: "node", script: nodePhase(spec), title: "Install Node.js" },
     { id: "pnpm", script: pnpmPhase(spec), title: "Install pnpm" },

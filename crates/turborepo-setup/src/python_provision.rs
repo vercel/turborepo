@@ -1,7 +1,7 @@
 //! Locked CPython adapter: a verified python-build-standalone archive staged at
-//! uv's key directory inside the generation's `python` tool, which is where the
+//! uv's key directory inside the `python` tool's tree, which is where the
 //! managed uv launchers point `UV_PYTHON_INSTALL_DIR`. No resolution, no uv
-//! installer (it writes absolute links that a relocatable generation rejects)
+//! installer (it writes absolute links that a relocatable tree rejects)
 //! and no system Python. The only subprocess is the verified interpreter
 //! compiling its own standard library while staging.
 //!
@@ -18,14 +18,15 @@ use std::{
     time::Duration,
 };
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use turborepo_archive::{Allowances, ExtractedArtifact, Layout};
 use turborepo_download::ExpectedSha256;
-use turborepo_tool_install::{Store, Tool};
+use turborepo_tool_install::{SetupSession, Staging, Tool};
 
 use crate::{
     lock::{self, Installation, Lock, Platform},
-    node_provision::copy_tree,
+    node_provision::move_tree,
     python_resolution::{PythonTransport, is_official},
     uv::{ORIGIN, exact_release},
 };
@@ -41,6 +42,21 @@ const OFFICIAL_ARCHIVE: Allowances = Allowances {
 /// Windows launcher beside uv's key directory: `%~dp0` is its own directory,
 /// and the interpreter keeps its image path inside the build.
 const WINDOWS_LAUNCHER: &str = "@\"%~dp0..\\@KEY@\\@ENTRYPOINT@\" %*\r\n";
+/// Bump when this adapter stages different bytes for the same staging inputs.
+const STAGING_REVISION: u32 = 1;
+
+/// The official archive's `python/` entries copied into uv's `key`
+/// directory, its standard library compiled with `interpreter`, and on
+/// Windows one launcher per entry point in `launch_directory`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Staged<'a> {
+    key: &'a str,
+    interpreter: &'a str,
+    stdlib: &'a str,
+    launch_directory: Option<&'a str>,
+    entrypoints: &'a BTreeMap<String, String>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -107,7 +123,7 @@ impl PythonPlan {
         if !is_official(&version, platform, &artifact) {
             return Err(Error::InvalidLock);
         }
-        ExpectedSha256::from_hex(&artifact.sha256)?;
+        ExpectedSha256::from_hex(artifact.sha256_or(Error::InvalidLock)?)?;
         let key = artifact.destination.clone().ok_or(Error::InvalidLock)?;
         let spelling = serde_json::to_value(platform)
             .ok()
@@ -123,26 +139,37 @@ impl PythonPlan {
             let executables = artifact
                 .executables
                 .keys()
-                .map(|name| (name.clone(), format!("{launch}/{name}.cmd")))
+                .map(|name| (name.clone(), format!("{launch}/{name}.cmd").into()))
                 .collect();
             (executables, "python.exe".into(), "Lib".into(), Some(launch))
         } else {
             let executables = artifact
                 .executables
                 .iter()
-                .map(|(name, path)| (name.clone(), format!("{key}/{path}")))
+                .map(|(name, path)| (name.clone(), format!("{key}/{path}").into()))
                 .collect();
             let (interpreter, stdlib) =
                 (format!("bin/python{minor}"), format!("lib/python{minor}"));
             (executables, interpreter, stdlib, None)
         };
+        let staging = Staged {
+            key: &key,
+            interpreter: &interpreter,
+            stdlib: &stdlib,
+            launch_directory: launch_directory.as_deref(),
+            entrypoints: &artifact.executables,
+        };
+        let staging = Staging::new("python", STAGING_REVISION, &staging)?;
         Ok(Self {
             tool: Tool {
                 id: "python".into(),
                 version: locked.version.clone(),
                 platform: spelling,
-                artifact_sha256: artifact.sha256.clone(),
+                artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
                 executables,
+                // Activation only: Python's own exports need none of them.
+                vars: crate::uv_provision::interpreter_vars(Some(key.clone())),
+                staging,
             },
             artifact,
             key,
@@ -161,11 +188,11 @@ impl PythonPlan {
         &self.key
     }
 
-    /// The caller supplies ALL desired tools and reconciles that same set,
-    /// holding this Store lock throughout preparation and reconciliation.
+    /// The caller supplies ALL desired tools and ensures that same set
+    /// in the same setup session.
     pub async fn prepare(
         &self,
-        store: &Store,
+        store: &SetupSession<'_>,
         desired: &[Tool],
         transport: &PythonTransport,
         preparation: crate::Preparation,
@@ -190,7 +217,7 @@ impl PythonPlan {
             .client
             .download_verified(
                 &format!("{}{path}", transport.origin),
-                ExpectedSha256::from_hex(&self.artifact.sha256)?,
+                ExpectedSha256::from_hex(self.artifact.sha256_or(Error::InvalidLock)?)?,
                 turborepo_download::Limits::new(256 * 1024 * 1024, Duration::from_secs(300))?,
             )
             .await?;
@@ -234,9 +261,10 @@ impl PreparedPython {
         self.downloaded_bytes
     }
 
-    /// Callback for Store::reconcile: copy the FULL verified interpreter tree
-    /// into uv's key directory, preserving relative links and modes. Windows
-    /// adds the batch launchers that the Store's forwarders run.
+    /// Staging callback for `SetupSession::ensure`: move the FULL verified
+    /// interpreter tree into uv's key directory, preserving relative links
+    /// and modes. Windows adds the batch launchers that the Store's
+    /// forwarders run.
     pub fn stage(
         &self,
         tool: &Tool,
@@ -253,7 +281,7 @@ impl PreparedPython {
         }
         let installation = destination.join(&self.key);
         fs::create_dir(&installation)?;
-        copy_tree(&self.tree.root_path(), &installation)?;
+        move_tree(&self.tree.root_path(), &installation)?;
         self.compile_bytecode(&installation)?;
         if let Some(launch) = &self.launch_directory {
             let launchers = destination.join(launch);

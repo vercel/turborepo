@@ -33,8 +33,8 @@ fn run_mirrored(
         Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?)
     };
     crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
-        let mut transports = provision::Transports::configured(&policy()?, &mirrors, None)?;
-        transports.trust_base = Some(f.owned.home().to_owned());
+        let mut transports = provision::Transports::configured(&policy()?, &mirrors)?;
+        transports.tool_store = Some(f.owned.home().to_owned());
         run_with_policy(args, setup_args, Some(transports), f.git.clone(), policy)
     })
     .unwrap()
@@ -125,8 +125,12 @@ fn mirror_checksum_mismatch_or_missing_artifact_installs_nothing() {
         let error = run_mirrored(&f, &m, "/mirror", FROZEN).unwrap_err();
         let expected = if tampered { "does not match" } else { "404" };
         assert!(chain(&error).contains(expected), "{}", chain(&error));
-        // The locked digest stops the cohort before any pnpm traffic.
-        assert_eq!(m.requests(), [path]);
+        let requests = m.requests();
+        assert!(requests.contains(&path), "{requests:?}");
+        assert!(
+            requests.iter().all(|r| r.starts_with("/mirror/")),
+            "{requests:?}"
+        );
         assert!(f.manifest().is_none());
         f.no_execution();
     }

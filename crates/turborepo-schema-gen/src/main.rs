@@ -1134,6 +1134,17 @@ fn generate_setup_policy_interfaces() -> String {
    * official URLs, and environment variables override these values.
    */
   mirrors?: SetupMirrors;
+
+  /**
+   * Toolchain IDs in the order `turbo setup` installs their dependencies,
+   * one at a time. Without it, every toolchain's installer runs at the same
+   * time. Set it when one ecosystem's install needs another's dependencies,
+   * such as a Python build hook that runs npm.
+   *
+   * It must list each of the repository's toolchains exactly once; a
+   * missing, unknown, or repeated toolchain is an error.
+   */
+  dependencyInstallOrder?: string[];
 }
 
 export interface SetupMirrors {
@@ -1159,12 +1170,29 @@ export interface SetupMirrors {
   rust?: string;
 }
 
-export interface AdditionalTool {
+/**
+ * A tool that `turbo setup` installs. A string is the exact version of a tool
+ * in the bundled catalog, looked up by its tool ID.
+ */
+export type AdditionalTool = string | AdditionalToolDeclaration;
+
+export interface AdditionalToolDeclaration {
   /** The exact version of the tool. Ranges and channels are not allowed. */
   version: string;
 
-  /** Artifacts keyed by platform. Platforms without an artifact are unsupported. */
-  artifacts: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
+  /**
+   * The bundled catalog entry that provides the downloads, as `aqua:` followed
+   * by a package ID, such as `aqua:jj-vcs/jj`. Without `from` and `artifacts`,
+   * the tool ID is looked up in the catalog's name list. Not allowed with
+   * `artifacts`.
+   */
+  from?: string;
+
+  /**
+   * Artifacts keyed by platform. Platforms without an artifact are
+   * unsupported. Not allowed with `from`.
+   */
+  artifacts?: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
 }
 
 export interface AdditionalToolArtifact {
@@ -1239,10 +1267,10 @@ fn write_output(content: &str, path: Option<&PathBuf>) -> Result<(), Box<dyn std
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, content)?;
-            eprintln!("Wrote output to {}", path.display());
+            turborepo_stdio::stderrln!("Wrote output to {}", path.display());
         }
         None => {
-            std::io::stdout().write_all(content.as_bytes())?;
+            turborepo_stdio::stdout().write_all(content.as_bytes())?;
         }
     }
     Ok(())
@@ -1258,12 +1286,12 @@ fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
     let generated_value: serde_json::Value = serde_json::from_str(&generated)?;
 
     if existing_value == generated_value {
-        eprintln!("Schema verification passed: {}", path.display());
+        turborepo_stdio::stderrln!("Schema verification passed: {}", path.display());
         Ok(true)
     } else {
-        eprintln!("Schema verification FAILED: {}", path.display());
-        eprintln!("Generated schema differs from existing file.");
-        eprintln!(
+        turborepo_stdio::stderrln!("Schema verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated schema differs from existing file.");
+        turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen schema -o {}` to update.",
             path.display()
         );
@@ -1278,12 +1306,12 @@ fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>>
 
     // Simple string comparison (could be smarter about whitespace)
     if existing.trim() == generated.trim() {
-        eprintln!("TypeScript verification passed: {}", path.display());
+        turborepo_stdio::stderrln!("TypeScript verification passed: {}", path.display());
         Ok(true)
     } else {
-        eprintln!("TypeScript verification FAILED: {}", path.display());
-        eprintln!("Generated types differ from existing file.");
-        eprintln!(
+        turborepo_stdio::stderrln!("TypeScript verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated types differ from existing file.");
+        turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen typescript -o {}` to update.",
             path.display()
         );
@@ -1336,10 +1364,14 @@ mod cli_tests {
         let tools = &schema["definitions"]["ToolPolicy"]["enum"];
         assert_eq!(tools, &serde_json::json!(["managed", "skip"]));
         assert!(super::generate_typescript().contains("export interface ToolchainSetupPolicy {"));
-        let tool = &schema["definitions"]["AdditionalTool"];
+        let tool = &schema["definitions"]["AdditionalTool"]["anyOf"];
         assert_eq!(
-            tool["required"],
-            serde_json::json!(["artifacts", "version"])
+            tool[1]["$ref"], "#/definitions/AdditionalToolDeclaration",
+            "{tool}"
+        );
+        assert_eq!(
+            schema["definitions"]["AdditionalToolDeclaration"]["required"],
+            serde_json::json!(["version"])
         );
         assert_eq!(
             schema["definitions"]["AdditionalToolArtifact"]["required"],

@@ -18,6 +18,12 @@ fn tool(resource: &str) -> Vec<u8> {
             "bin/fixture-exe.exe",
             fs::read(system32().join("cmd.exe")).unwrap(),
         ),
+        // Exits 7 only from its own tree, where `data.txt` is beside it.
+        (
+            "bin/fixture-in-place.exe",
+            turborepo_tool_install::IN_PLACE_PROBE.to_vec(),
+        ),
+        ("bin/data.txt", b"data".to_vec()),
         ("share/data.txt", resource.as_bytes().to_vec()),
     ])
 }
@@ -30,13 +36,14 @@ fn declare(f: &Fixture, artifact: Option<&[u8]>) {
                 "url": format!("https://downloads.example.test{TOOL_ZIP}"),
                 "sha256": format!("{:x}", Sha256::digest(artifact)),
                 "format": "zip", "rootPrefix": PREFIX,
-                "executables": {"fixture": "bin/fixture.cmd", "fixture-exe": "bin/fixture-exe.exe"}}}}}});
+                "executables": {"fixture": "bin/fixture.cmd", "fixture-exe": "bin/fixture-exe.exe",
+                    "fixture-in-place": "bin/fixture-in-place.exe"}}}}}});
     }
     fs::write(f.owned.root().join("turbo.json"), config.to_string()).unwrap();
 }
 
 fn exports(f: &Fixture) -> Vec<String> {
-    let bin = f.plan().path_prepend().to_path_buf();
+    let bin = f.activation().bin().to_path_buf();
     let mut names: Vec<_> = fs::read_dir(bin)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -59,17 +66,20 @@ fn additional_tools_export_and_find_resources_then_repeat_offline_and_remove() {
         exports(&f),
         [
             "fixture-exe.exe",
+            "fixture-in-place.exe",
             "fixture.cmd",
             "node.exe",
             "pnpm.cmd",
             "pnpx.cmd"
         ]
     );
-    let path = f.plan().path(Some(system32().as_os_str())).unwrap();
+    let path = f.activation().path(Some(system32().as_os_str())).unwrap();
     // The `.cmd` forwarder runs the real launcher, so `%~dp0` is its tree.
     assert_eq!(exit_code(&path, "fixture"), Some(5));
-    // PATHEXT lookup is case-insensitive and reaches the `.exe` hard link.
+    // PATHEXT lookup is case-insensitive and reaches the `.exe` launcher.
     assert_eq!(exit_code(&path, "FIXTURE-EXE /d /c exit 9"), Some(9));
+    // An archive's `.exe` finds the files beside it, as Zig finds its `lib`.
+    assert_eq!(exit_code(&path, "fixture-in-place"), Some(7));
 
     // Frozen, check, and offline repeats neither download nor republish.
     let (manifest, hits) = (f.manifest(), u.hits());
@@ -101,7 +111,7 @@ fn a_running_managed_executable_never_blocks_rollback_or_upgrade() {
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
     // The selected executable stays open in a running process. A builtin
     // `pause` on a held stdin pipe blocks without a child process to leak.
-    let bin = f.plan().path_prepend().to_path_buf();
+    let bin = f.activation().bin().to_path_buf();
     let mut running = Command::new(bin.join("fixture-exe.exe"))
         .args(["/d", "/c", "pause"])
         .stdin(std::process::Stdio::piped())
@@ -117,15 +127,15 @@ fn a_running_managed_executable_never_blocks_rollback_or_upgrade() {
     assert!(f.run(&u, LOCAL).is_err());
     assert_eq!(f.manifest(), manifest);
     // turbo.lock already names the new digest, so run and exec would ask for
-    // setup, but the selected generation still runs intact.
+    // setup, but the selected environment still runs intact.
     let previous = std::env::join_paths([bin.clone(), system32()]).unwrap();
     assert_eq!(exit_code(&previous, "fixture"), Some(5));
 
-    // A verified upgrade publishes a new generation beside the locked one.
+    // A verified upgrade publishes a new environment beside the locked one.
     let v = f.upstream_with([(TOOL_ZIP.into(), second)]);
     assert_eq!(f.run(&v, LOCAL).unwrap(), 0);
     assert_ne!(f.manifest(), manifest);
-    let path = f.plan().path(Some(system32().as_os_str())).unwrap();
+    let path = f.activation().path(Some(system32().as_os_str())).unwrap();
     assert_eq!(exit_code(&path, "fixture"), Some(1));
     assert!(running.try_wait().unwrap().is_none());
     running.kill().unwrap();

@@ -28,12 +28,14 @@ use crate::{
     package_json::PackageJson,
     package_manager::PackageManager,
     relationships::RelationshipTarget,
+    toolchain::RootDependencyInputs,
 };
 
 pub mod builder;
 mod dep_splitter;
 mod javascript;
 pub mod lockfile_closure;
+mod lockfile_snapshot;
 mod projections;
 
 pub use builder::{Error, LazyPackageGraph, LazyPlan, PackageGraphBuilder};
@@ -399,6 +401,13 @@ impl<'a> PackageTaskContext<'a> {
 
     pub fn toolchain(&self) -> Option<&'a crate::toolchain::ToolchainId> {
         self.toolchain
+    }
+
+    pub fn root_dependency_inputs(&self) -> RootDependencyInputs {
+        RootDependencyInputs::for_namespace(
+            self.kind == PackageTaskContextKind::Root,
+            self.toolchain,
+        )
     }
 }
 
@@ -1616,9 +1625,9 @@ impl PackageGraph {
             self.node_lookup.get(node).cloned(),
             petgraph::Direction::Outgoing,
         );
-        // Add in all root dependencies as they're implied dependencies for every
-        // package in the graph.
-        dependencies.extend(self.root_internal_dependencies());
+        if self.node_root_dependency_inputs(node) == RootDependencyInputs::Inherited {
+            dependencies.extend(self.root_internal_dependencies());
+        }
         dependencies.remove(node);
         dependencies
     }
@@ -1635,9 +1644,8 @@ impl PackageGraph {
     /// If the package graph contains cycles, the returned set will include
     /// all members of any cycle reachable from `node`.
     pub fn ancestors(&self, node: &PackageNode) -> HashSet<&PackageNode> {
-        // If node is a root dep, then *every* package is an ancestor of this one
         let mut dependents = if self.root_internal_dependencies().contains(node) {
-            return self.graph.node_weights().collect();
+            return self.inheriting_nodes_and_dependents(&self.inheriting_node_indices(), [node]);
         } else {
             turborepo_graph_utils::transitive_closure(
                 &self.graph,
@@ -1664,6 +1672,84 @@ impl PackageGraph {
                 PackageNode::Root => None,
             })
             .collect()
+    }
+
+    /// Whether `package` inherits the root JavaScript package's dependency
+    /// closure. Unknown names inherit.
+    pub fn root_dependency_inputs(&self, package: &PackageName) -> RootDependencyInputs {
+        self.package_task_context(package)
+            .map_or(RootDependencyInputs::Inherited, |context| {
+                context.root_dependency_inputs()
+            })
+    }
+
+    fn node_root_dependency_inputs(&self, node: &PackageNode) -> RootDependencyInputs {
+        match node {
+            PackageNode::Root => RootDependencyInputs::Inherited,
+            PackageNode::Workspace(package) => self.root_dependency_inputs(package),
+        }
+    }
+
+    /// Every task namespace that inherits root dependency inputs, root first.
+    pub fn packages_with_root_dependency_inputs(&self) -> impl Iterator<Item = PackageName> + '_ {
+        self.package_task_contexts()
+            .filter(|context| context.root_dependency_inputs() == RootDependencyInputs::Inherited)
+            .map(|context| context.package().clone())
+    }
+
+    pub fn every_package_inherits_root_dependencies(&self) -> bool {
+        self.package_task_contexts()
+            .all(|context| context.root_dependency_inputs() == RootDependencyInputs::Inherited)
+    }
+
+    /// Marks every inheriting namespace changed by `root_internal_dep`,
+    /// replacing any existing reason.
+    pub fn mark_root_dependency_change(
+        &self,
+        changed: &mut HashMap<WorkspacePackage, crate::change_mapper::PackageInclusionReason>,
+        root_internal_dep: &PackageName,
+    ) {
+        for context in self.package_task_contexts() {
+            if context.root_dependency_inputs() == RootDependencyInputs::Inherited {
+                changed.insert(
+                    WorkspacePackage {
+                        name: context.package().clone(),
+                        path: context.directory().to_owned(),
+                    },
+                    crate::change_mapper::PackageInclusionReason::RootInternalDepChanged {
+                        root_internal_dep: root_internal_dep.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn inheriting_node_indices(&self) -> Vec<petgraph::graph::NodeIndex> {
+        self.graph
+            .node_indices()
+            .filter(|index| {
+                self.node_root_dependency_inputs(&self.graph[*index])
+                    == RootDependencyInputs::Inherited
+            })
+            .collect()
+    }
+
+    fn inheriting_nodes_and_dependents<'b>(
+        &self,
+        inheriting: &[petgraph::graph::NodeIndex],
+        seeds: impl IntoIterator<Item = &'b PackageNode>,
+    ) -> HashSet<&PackageNode> {
+        if inheriting.len() == self.graph.node_count() {
+            return self.graph.node_weights().collect();
+        }
+        let seeds = seeds
+            .into_iter()
+            .filter_map(|node| self.node_lookup.get(node).copied());
+        turborepo_graph_utils::transitive_closure(
+            &self.graph,
+            inheriting.iter().copied().chain(seeds),
+            petgraph::Direction::Incoming,
+        )
     }
 
     pub fn root_internal_package_dependencies_paths(&self) -> Vec<&AnchoredSystemPath> {
@@ -2033,11 +2119,13 @@ impl PackageGraph {
         identity_order.sort();
 
         let root_internal_dependencies = self.root_internal_dependencies();
+        let inheriting = self.inheriting_node_indices();
         for (external_pkg, rdeps) in dependents.iter_mut() {
             if root_external_dependencies.contains(external_pkg)
                 || !root_internal_dependencies.is_disjoint(rdeps)
             {
-                rdeps.extend(self.graph.node_weights().cloned());
+                let dependents = self.inheriting_nodes_and_dependents(&inheriting, rdeps.iter());
+                rdeps.extend(dependents.into_iter().cloned());
             } else {
                 let transitive_rdeps = turborepo_graph_utils::transitive_closure(
                     &self.graph,
@@ -2397,6 +2485,267 @@ mod test {
                     && root_changed_names.contains(&PackageName::from("b")),
                 "{pm_name}: root lockfile change should affect all workspaces: \
                  {root_changed_names:?}"
+            );
+        }
+    }
+
+    fn pnpm_v9_lockfile(patch: Option<(&str, &str)>) -> String {
+        let suffix = |name: &str| match patch {
+            Some((patched, hash)) if patched == name => format!("(patch_hash={hash})"),
+            _ => String::new(),
+        };
+        let patched_dependencies = patch.map_or_else(String::new, |(name, hash)| {
+            let version = if name == "function-bind" {
+                "1.1.1"
+            } else {
+                "1.0.0"
+            };
+            format!("patchedDependencies:\n  {name}@{version}: {hash}\n\n")
+        });
+        let function_bind = suffix("function-bind");
+        let inner = suffix("inner");
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{patched_dependencies}importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1{function_bind}
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@1.0.0:
+    resolution: {{integrity: sha512-inner}}
+
+snapshots:
+
+  function-bind@1.1.1{function_bind}: {{}}
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: 1.0.0{inner}
+
+  inner@1.0.0{inner}: {{}}
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_patched_dependencies_only_affect_consumers() {
+        // (patch, expected changed workspaces): a direct patch affects only
+        // its direct consumer, a transitive patch affects only the workspace
+        // that reaches it, and editing a patch keeps the same scope.
+        let cases = [
+            (None, Some(("function-bind", "aaaa")), vec!["b"]),
+            (None, Some(("inner", "aaaa")), vec!["a"]),
+            (Some(("function-bind", "aaaa")), None, vec!["b"]),
+            (
+                Some(("function-bind", "aaaa")),
+                Some(("function-bind", "bbbb")),
+                vec!["b"],
+            ),
+        ];
+
+        for (before, after, expected) in cases {
+            let tempdir = tempfile::tempdir().unwrap();
+            setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
+            fs::write(
+                tempdir.path().join("package.json"),
+                r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
+            )
+            .unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+            let root_package_json =
+                PackageJson::load(&root.join_component("package.json")).unwrap();
+
+            fs::write(
+                tempdir.path().join("pnpm-lock.yaml"),
+                pnpm_v9_lockfile(before),
+            )
+            .unwrap();
+            let previous = PackageManager::Pnpm9
+                .read_lockfile(&root, &root_package_json)
+                .unwrap();
+
+            fs::write(
+                tempdir.path().join("pnpm-lock.yaml"),
+                pnpm_v9_lockfile(after),
+            )
+            .unwrap();
+            let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
+            assert!(
+                !graph.lockfile().unwrap().global_change(previous.as_ref()),
+                "{before:?} -> {after:?}: patch changes must not be global"
+            );
+            let mut changed = graph
+                .changed_packages_from_lockfile(previous.as_ref())
+                .unwrap()
+                .into_iter()
+                .map(|change| change.package.name)
+                .collect::<Vec<_>>();
+            changed.sort();
+
+            assert_eq!(
+                changed,
+                expected
+                    .into_iter()
+                    .map(PackageName::from)
+                    .collect::<Vec<_>>(),
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    // `overrides` is the lockfile's override map. `function_bind` and `inner`
+    // are the versions pnpm resolved after applying it.
+    fn pnpm_v9_lockfile_with_overrides(
+        overrides: &[(&str, &str)],
+        function_bind: &str,
+        inner: &str,
+    ) -> String {
+        let overrides = if overrides.is_empty() {
+            String::new()
+        } else {
+            let entries = overrides
+                .iter()
+                .map(|(selector, version)| format!("  {selector}: {version}\n"))
+                .collect::<String>();
+            format!("overrides:\n{entries}\n")
+        };
+        let function_bind_specifier = if function_bind == "1.1.1" {
+            "^1.1.1"
+        } else {
+            function_bind
+        };
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{overrides}importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: {function_bind_specifier}
+        version: {function_bind}
+
+packages:
+
+  function-bind@{function_bind}:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@{inner}:
+    resolution: {{integrity: sha512-inner}}
+
+snapshots:
+
+  function-bind@{function_bind}: {{}}
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: {inner}
+
+  inner@{inner}: {{}}
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_overrides_only_affect_consumers() {
+        let base = pnpm_v9_lockfile_with_overrides(&[], "1.1.1", "1.0.0");
+        // (lockfile after the override change, expected changed workspaces): a
+        // scoped override of a direct dependency affects only that workspace,
+        // an override of a transitive dependency affects only the workspace
+        // that reaches it, and an override that changes no resolution affects
+        // nothing.
+        let cases = [
+            (
+                pnpm_v9_lockfile_with_overrides(&[("b>function-bind", "1.1.2")], "1.1.2", "1.0.0"),
+                vec!["b"],
+            ),
+            (
+                pnpm_v9_lockfile_with_overrides(&[("inner", "1.0.1")], "1.1.1", "1.0.1"),
+                vec!["a"],
+            ),
+            (
+                pnpm_v9_lockfile_with_overrides(&[("left-pad", "1.3.0")], "1.1.1", "1.0.0"),
+                vec![],
+            ),
+        ];
+
+        for (after, expected) in cases {
+            let tempdir = tempfile::tempdir().unwrap();
+            setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
+            fs::write(
+                tempdir.path().join("package.json"),
+                r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
+            )
+            .unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+            let root_package_json =
+                PackageJson::load(&root.join_component("package.json")).unwrap();
+
+            fs::write(tempdir.path().join("pnpm-lock.yaml"), &base).unwrap();
+            let previous = PackageManager::Pnpm9
+                .read_lockfile(&root, &root_package_json)
+                .unwrap();
+
+            fs::write(tempdir.path().join("pnpm-lock.yaml"), &after).unwrap();
+            let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
+            assert!(
+                !graph.lockfile().unwrap().global_change(previous.as_ref()),
+                "override changes must not be global:\n{after}"
+            );
+            let mut changed = graph
+                .changed_packages_from_lockfile(previous.as_ref())
+                .unwrap()
+                .into_iter()
+                .map(|change| change.package.name)
+                .collect::<Vec<_>>();
+            changed.sort();
+
+            assert_eq!(
+                changed,
+                expected
+                    .into_iter()
+                    .map(PackageName::from)
+                    .collect::<Vec<_>>(),
+                "{after}"
             );
         }
     }

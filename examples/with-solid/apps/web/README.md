@@ -1,32 +1,29 @@
-# SolidStart
+# Solid web app
 
-Everything you need to build a Solid project, powered by [SolidStart](https://docs.solidjs.com/solid-start);
+A [Solid 2](https://www.solidjs.com/) single-page application built with Vite and shared `@repo/ui` components.
 
-## Creating a project
+## Setup
 
-```bash
-# create a new project in the current directory
-npm init solid@latest
+Use the Node.js and pnpm versions documented in the [example README](../../README.md). Install dependencies with `pnpm install` from the example root, not this app directory.
 
-# create a new project in my-app
-npm init solid@latest my-app
-```
+Run the following commands from the example root.
 
 ## Developing
 
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
+```sh
+pnpm --filter web dev
 
-```bash
-npm run dev
-
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
+# Open the app in a browser
+pnpm --filter web dev --open
 ```
 
 ## Building
 
-SolidStart v2 apps are built with [Vite](https://vite.dev/) and deployed with [Nitro](https://nitro.build/) presets, which optimise your project for deployment to different environments.
+```sh
+pnpm --filter web build
+pnpm --filter web preview
+```
 
-By default, `npm run build` will generate a Node app that you can run with `npm start`. To use a different preset, configure the `nitro` plugin in your `vite.config.ts`.
+This app uses `@solidjs/vite-plugin` and `@solidjs/web` instead of SolidStart and Nitro because the current SolidStart release does not support Solid 2. Existing route URLs are preserved through client-side routing with `@solidjs/router`.
 
-## This project was created with the [Solid CLI](https://solid-cli.netlify.app)
+The production build writes static files to `apps/web/dist/`. Deploy that directory to a static host with an `index.html` fallback for application routes, including direct visits and browser refreshes. There is no generated Node server or server-side rendering. Use `preview` instead of the removed `start` command to inspect the build locally; Vite preview is not a production server.

@@ -14,6 +14,7 @@ test-support = ["turborepo-download/test-support"]
 
 [dependencies]
 base64 = "0.22.1"
+futures = { workspace = true }
 hex = { workspace = true }
 jsonc-parser = "0.23.0"
 same-file = "1.0.6"
@@ -29,6 +30,7 @@ turborepo-archive = { workspace = true }
 turborepo-download = { workspace = true }
 turborepo-package-manager = { workspace = true }
 turborepo-platform = { workspace = true }
+turborepo-stdio = { workspace = true }
 turborepo-tool-install = { workspace = true }
 turborepo-turbo-json = { workspace = true }
 turborepo-types = { workspace = true }
