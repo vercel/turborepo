@@ -136,6 +136,80 @@ fn test_login_test_run() {
     );
 }
 
+/// Runs `turbo login --sso-team my-team` with a stored token, in a repository
+/// whose `turbo.json` points at a self-hosted Remote Cache that accepts that
+/// token for `my-team`, and returns what it printed. `remote_cache` holds any
+/// further `remoteCache` fields.
+fn self_hosted_sso_login(remote_cache: &str) -> String {
+    let server = httpmock::MockServer::start();
+    server.mock(|when, then| {
+        when.path("/v5/user/tokens/current");
+        then.status(200)
+            .json_body(serde_json::json!({"token": {"scopes": [], "activeAt": 0}}));
+    });
+    server.mock(|when, then| {
+        when.path("/v2/user");
+        then.status(200).json_body(serde_json::json!({
+            "user": {"id": "id", "username": "username", "email": "user@example.com"}
+        }));
+    });
+    server.mock(|when, then| {
+        when.path("/v2/teams/my-team");
+        then.status(200).json_body(serde_json::json!({
+            "id": "team_123",
+            "slug": "my-team",
+            "name": "My Team",
+            "createdAt": 0,
+            "created": "2024-01-01T00:00:00Z",
+            "membership": {"role": "MEMBER"}
+        }));
+    });
+
+    // `loginUrl` is what makes this a self-hosted login. Setting it in
+    // `turbo.json` also means a rejected token ends in an error: a login URL
+    // from there is never opened in a browser.
+    let url = server.base_url();
+    let repo = tempfile::tempdir().unwrap();
+    fs::write(
+        repo.path().join("turbo.json"),
+        format!(r#"{{"remoteCache": {{"apiUrl": "{url}", "loginUrl": "{url}"{remote_cache}}}}}"#),
+    )
+    .unwrap();
+    fs::write(repo.path().join("package.json"), "{}").unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    common::mock_turbo_config(config_dir.path());
+
+    let output = common::turbo_command(repo.path())
+        .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+        .args(["login", "--sso-team", "my-team"])
+        .output()
+        .expect("failed to execute turbo");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "expected login to reuse the stored token, got: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+#[test]
+fn test_self_hosted_sso_login_reports_a_configured_team_as_connected() {
+    let connected = self_hosted_sso_login(r#", "teamSlug": "my-team""#);
+    assert!(connected.contains("already connected"), "{connected}");
+    assert!(!connected.contains("remoteCache.teamSlug"), "{connected}");
+
+    let unconfigured = self_hosted_sso_login("");
+    assert!(
+        unconfigured.contains("remoteCache.teamSlug"),
+        "{unconfigured}"
+    );
+    assert!(
+        !unconfigured.contains("already connected"),
+        "{unconfigured}"
+    );
+}
+
 #[test]
 fn test_unlink_test_run() {
     let tempdir = tempfile::tempdir().unwrap();
