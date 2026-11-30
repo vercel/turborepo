@@ -670,7 +670,8 @@ fn the_summary_ranks_the_constructs_by_the_tests_they_select() {
     let load = rows.iter().find(|r| r["link"] == "bounded load").unwrap();
     assert_eq!(
         load["construct"],
-        "a bounded load can reach packages/util/ (packages/util/other.js changed)",
+        "a bounded load at packages/framework/normalize.js:4 can reach packages/util/ \
+         (packages/util/other.js changed)",
         "{v}"
     );
     assert_eq!(load["example"], A, "{v}");
@@ -693,6 +694,13 @@ fn the_summary_ranks_the_constructs_by_the_tests_they_select() {
         "{text}"
     );
     assert!(text.contains("  tests   also  construct\n"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "for example: turbo trace why {} --changed \"packages/util/other.js\"",
+            load["example"].as_str().unwrap()
+        )),
+        "{text}"
+    );
 }
 
 #[test]

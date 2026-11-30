@@ -107,7 +107,14 @@ impl Input<'_> {
                 // Whatever the load site: the package the loads reach, and why.
                 (Some(b), _) => {
                     let reached = b.split_once("can reach ").map_or(b.as_str(), |x| x.1);
-                    (format!("a bounded load can reach {reached}"), place)
+                    let site = place
+                        .as_ref()
+                        .map(|(file, line)| format!("{file}:{line}"))
+                        .unwrap_or_else(|| g.path(u.node).to_owned());
+                    (
+                        format!("a bounded load at {site} can reach {reached}"),
+                        place,
+                    )
                 }
                 (None, Some((kind, 0, detail))) if config_place(detail).is_some() => (
                     format!("{detail} ({})", kind.as_str()),
@@ -206,6 +213,13 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
     } else {
         opts.top.min(rows.len())
     };
+    // The change the summary explained, so the suggested `why` explains the
+    // same one.
+    let changes: String = i
+        .changes
+        .iter()
+        .map(|c| format!(" --changed {:?}", c.path))
+        .collect();
     // The lint cost and the source line of the constructs that are listed.
     let lint = (i.lint)();
     for r in rows.iter_mut().take(shown) {
@@ -267,8 +281,8 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
         }
         writeln!(
             out,
-            "                for example: turbo trace why {}",
-            r.example
+            "                for example: turbo trace why {}{}",
+            r.example, changes
         )?;
     }
     let rest = &s.constructs[shown..];
