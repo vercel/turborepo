@@ -667,7 +667,8 @@ pub struct WhyRequest {
     pub test: Option<String>,
     /// `<file>`: the change is this file alone, whatever
     /// [`AffectedRequest::changes`] says. When it does not select the test and
-    /// changes were given, the whole change is explained after it.
+    /// changes were given, the whole change is explained after it, or instead
+    /// of it with `--json` (one document).
     pub file: Option<String>,
     /// The changes (without a `file`), `--tests` and `--strict`, as for
     /// [`affected`].
@@ -713,7 +714,9 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
     let Some(file) = &req.file else {
         return run(given, out);
     };
-    let code = run(&Changes::Files(vec![file.clone()]), out)?;
+    let mut first = Vec::new();
+    let first_out: &mut dyn Write = if req.json { &mut first } else { &mut *out };
+    let code = run(&Changes::Files(vec![file.clone()]), first_out)?;
     // Not by this file: by what else of the change, if a change was given.
     let whole = !matches!(
         given,
@@ -722,9 +725,17 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
             head: None
         }
     );
-    if code != 0 && whole && !req.json {
+    if code != 0 && whole {
+        if req.json {
+            // One JSON document: the whole change is the explanation when the
+            // file alone does not select the test.
+            return run(given, out);
+        }
         writeln!(out, "the whole change:").map_err(Error::Io)?;
         run(given, out)?;
+    }
+    if req.json {
+        out.write_all(&first).map_err(Error::Io)?;
     }
     Ok(code)
 }

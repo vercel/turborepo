@@ -1496,6 +1496,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
                 &aopts,
                 r,
                 None,
+                &cmd.tests,
             );
         }
         format!(
