@@ -92,7 +92,7 @@ factory image: a Turborepo checkout plus everything `cargo build` and
 truth for it — pinned versions, the shell that installs them, and the
 fingerprint that decides when a rebuild is required. It installs the
 system build toolchain (`build-essential`, `pkg-config`, `lld`, OpenSSL
-headers, `jq`, `zstd`, `gh`), Cap'n Proto, `protoc`, Zig, Node.js, pnpm, fx, the
+headers, `jq`, `zstd`, `gh`), `protoc`, Zig, Node.js, pnpm, fx, the
 `rust-toolchain.toml` nightly with `rustfmt` and `clippy`, the workspace
 `node_modules`, a warm Cargo registry, and the `hyperfine`,
 `cargo-bloat`, and `twiggy` tools the performance skill reaches for. The
