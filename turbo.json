@@ -85,9 +85,15 @@
       "command": ["cargo", "fmt", "--check"],
       "tags": ["ci", "ci:cpus:8"]
     },
-    // Match the stricter cargo alias used by the Rust lint CI job.
+    // `cargo lint` is the stricter clippy alias in `.cargo/config.toml`.
+    // The automatic crate inputs leave out `clippy.toml` and `Cargo.lock`.
     "turborepo-crates#lint": {
-      "cache": false,
+      "cache": true,
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/clippy.toml",
+        "$TURBO_ROOT$/Cargo.lock"
+      ],
       "command": ["cargo", "lint"],
       "tags": ["ci", "ci:cpus:16"]
     },

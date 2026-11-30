@@ -27,9 +27,7 @@ function results({ release = false, eventName = "pull_request" } = {}) {
     }
   }
   if (eventName === "push") {
-    for (const job of ["quality", "js_tests"]) {
-      needs[job].result = "skipped";
-    }
+    needs.js_tests.result = "skipped";
   } else {
     needs["check-examples"].result = "skipped";
   }
@@ -56,7 +54,7 @@ for (const eventName of ["pull_request"]) {
     validateSummary(results({ release: true }), eventName);
   });
   test(`release skips cannot hide mandatory gate failures on ${eventName}`, () => {
-    for (const job of ["release-pr", "quality"]) {
+    for (const job of ["release-pr"]) {
       for (const result of ["failure", "cancelled", "skipped"]) {
         const needs = results({ release: true });
         needs[job].result = result;
@@ -169,7 +167,7 @@ test("code checks and cleanup never run for review events", () => {
   for (const job of [...JOBS, "code_checks", "cleanup"]) {
     const condition = workflowJobs[job].match(/^ {4}if: (.+)$/m)?.[1];
     assert.ok(condition, `Missing condition for ${job}`);
-    if (["quality", "js_tests"].includes(job)) {
+    if (job === "js_tests") {
       assert.match(condition, /github\.event_name == 'pull_request'/);
     } else if (job === "check-examples") {
       assert.match(condition, /github\.event_name == 'push'/);
@@ -479,7 +477,7 @@ test("CLI passes green CI and exits nonzero for a failed dependency", () => {
   for (const failed of [false, true]) {
     const needs = results();
     if (failed) {
-      needs.quality.result = "failure";
+      needs.rust_test.result = "failure";
     }
     const output = spawnSync(
       process.execPath,
@@ -497,7 +495,7 @@ test("CLI passes green CI and exits nonzero for a failed dependency", () => {
     assert.equal(output.status, failed ? 1 : 0);
     assert.match(
       failed ? output.stderr : output.stdout,
-      failed ? /quality: failure/ : /All required CI jobs passed/
+      failed ? /rust_test: failure/ : /All required CI jobs passed/
     );
   }
 });

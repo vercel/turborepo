@@ -94,14 +94,6 @@ jobs:
           echo "is-release-pr=true" >> "$GITHUB_OUTPUT"
           echo "Release PR content validation passed - only generated release files changed"
 
-  quality:
-    if: github.event_name == 'pull_request'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/lint.yml
-    secrets: inherit
-
   js_tests:
     needs: release-pr
     if: github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true'
@@ -493,7 +485,6 @@ jobs:
     if: always() && github.event_name != 'pull_request_review'
     needs:
       - release-pr
-      - quality
       - js_tests
       - turbo_types_check
       - rust_test
