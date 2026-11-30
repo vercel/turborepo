@@ -78,7 +78,8 @@
         "--exclude",
         "turborepo-napi",
         "--no-fail-fast"
-      ]
+      ],
+      "tags": ["ci", "ci:cpus:32"]
     },
     "turborepo-crates#format": {
       "command": ["cargo", "fmt", "--check"],
