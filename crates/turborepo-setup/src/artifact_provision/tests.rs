@@ -307,6 +307,34 @@ async fn removed_tools_leave_the_next_generation() {
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
 }
 
+/// The exports of a `platform` artifact in `format` whose paths are `paths`.
+fn exports(platform: Platform, format: &str, paths: &[&str]) -> Vec<Export> {
+    let mut tool = entry("1.2.3", "fixture", b"", format);
+    let artifacts = &mut tool["installation"]["artifacts"];
+    let mut parts = artifacts["linux-x64-gnu"].take();
+    parts[PART]["executables"] = paths.iter().map(|path| (path.to_string(), *path)).collect();
+    *artifacts = json!({serde_json::to_value(platform).unwrap().as_str().unwrap(): parts});
+    let lock = json!({"schemaVersion": 0, "tools": {"fixture": tool}});
+    let lock = Lock::parse(&serde_json::to_vec(&lock).unwrap()).unwrap();
+    let plan = ArtifactPlan::from_lock(&lock, platform).unwrap().remove(0);
+    (plan.inventory_tool().executables.values().cloned()).collect()
+}
+
+#[test]
+fn only_an_exe_from_a_windows_archive_runs_in_place() {
+    let in_place = |path: &str| Export::InPlace {
+        in_place: path.into(),
+    };
+    for windows in [Platform::WindowsX64, Platform::WindowsArm64] {
+        assert_eq!(
+            exports(windows, "zip", &["a.EXE", "b.cmd"]),
+            [in_place("a.EXE"), "b.cmd".into()]
+        );
+        assert_eq!(exports(windows, "binary", &["a.exe"]), ["a.exe".into()]);
+    }
+    assert_eq!(exports(PLATFORM, "tar-gz", &["a.exe"]), ["a.exe".into()]);
+}
+
 #[tokio::test]
 async fn plans_require_the_exact_locked_platform_and_shape() {
     let bytes = archive();

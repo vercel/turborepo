@@ -42,6 +42,9 @@ turborepo-repository = { path = "../turborepo-repository", features = [
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
+turborepo-tool-install = { path = "../turborepo-tool-install", features = [
+  "test-support",
+] }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
