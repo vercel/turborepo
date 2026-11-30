@@ -341,6 +341,7 @@ pub mod affected {
                 no_refresh: c.no_refresh,
                 stats: c.stats,
                 change_source: None,
+                cache_dirs: Vec::new(),
             }
         }
     }
@@ -887,6 +888,7 @@ fn floor(
     Ok(turborepo_trace::ExitCode::SUCCESS)
 }
 
+#[allow(clippy::disallowed_methods, clippy::print_stderr)]
 fn main() -> std::process::ExitCode {
     use std::io::Write;
 

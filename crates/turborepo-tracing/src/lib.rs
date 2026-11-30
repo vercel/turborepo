@@ -58,7 +58,7 @@ pub struct SwitchableOutput {
 impl Write for SwitchableOutput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match &self.target {
-            WriterTarget::Stderr => io::stderr().write(buf),
+            WriterTarget::Stderr => turborepo_stdio::stderr().write(buf),
             WriterTarget::File(f) => f
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -69,7 +69,7 @@ impl Write for SwitchableOutput {
 
     fn flush(&mut self) -> io::Result<()> {
         match &self.target {
-            WriterTarget::Stderr => io::stderr().flush(),
+            WriterTarget::Stderr => turborepo_stdio::stderr().flush(),
             WriterTarget::File(f) => f
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

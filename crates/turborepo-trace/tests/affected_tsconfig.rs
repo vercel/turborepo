@@ -15,7 +15,7 @@
 //! list of references to sibling packages, and gains one more reference. Argued
 //! from the tools' sources, not from a runtime oracle.
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 mod support;
 
