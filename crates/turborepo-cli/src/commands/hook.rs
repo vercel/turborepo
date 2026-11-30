@@ -307,7 +307,7 @@ pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
             return 0;
         }
         let _ = writeln!(
-            std::io::stderr(),
+            turborepo_stdio::stderr(),
             "turbo: `turbo hook {}` is not supported on native Windows. Use `turbo hook \
              powershell` in PowerShell, or `turbo exec -- <command>` in other shells.",
             name(shell)
@@ -333,7 +333,7 @@ pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
         let vars = |name: &str| std::env::var(name).ok();
         let changes = changes(previous, &path, cwd.as_deref(), None, &host, musl, vars);
         if let Some(notice) = &changes.notice {
-            let _ = writeln!(std::io::stderr(), "turbo: {notice}");
+            let _ = writeln!(turborepo_stdio::stderr(), "turbo: {notice}");
         }
         render(shell, &changes)
     } else {
@@ -343,7 +343,7 @@ pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
             .and_then(|exe| exe.into_os_string().into_string().ok())
         else {
             let _ = writeln!(
-                std::io::stderr(),
+                turborepo_stdio::stderr(),
                 "turbo: cannot locate this turbo executable for the shell hook"
             );
             return 1;
@@ -356,7 +356,7 @@ pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
         };
         template.replace("@EXE@", &quote(shell, &exe))
     };
-    match std::io::stdout().lock().write_all(output.as_bytes()) {
+    match turborepo_stdio::deliver(output.as_bytes()) {
         Ok(()) => 0,
         Err(_) => 1,
     }

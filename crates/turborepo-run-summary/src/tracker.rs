@@ -493,7 +493,7 @@ impl<'a> RunSummary<'a> {
         if matches!(self.run_type, RunType::DryJson) {
             self.normalize();
 
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut writer = io::BufWriter::new(stdout.lock());
             if self.monorepo {
                 write_pretty_json(&mut writer, &*self)?;
@@ -518,7 +518,7 @@ impl<'a> RunSummary<'a> {
 
         // Render everything into one buffered handle on stdout. Writing
         // through `io::stdout()` directly made every line its own write.
-        let stdout = io::stdout();
+        let stdout = turborepo_stdio::stdout();
         let mut out = io::BufWriter::with_capacity(TEXT_OUTPUT_BUFFER_BYTES, stdout.lock());
 
         if self.monorepo {

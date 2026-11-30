@@ -52,10 +52,10 @@ pub async fn run(
                     "automatically added by `turbo boundaries --ignore=all`".to_string()
                 })),
                 BoundariesIgnore::Prompt => {
-                    print!("{esc}c", esc = 27 as char);
-                    println!();
-                    println!();
-                    println!("{:?}", Report::new(diagnostic.clone()));
+                    turborepo_stdio::stdout!("{esc}c", esc = 27 as char);
+                    turborepo_stdio::stdoutln!();
+                    turborepo_stdio::stdoutln!();
+                    turborepo_stdio::stdoutln!("{:?}", Report::new(diagnostic.clone()));
                     let prompt = format!(
                         "Ignore this error by adding a {} comment?",
                         color!(run.color_config(), BOLD_GREEN, "@boundaries-ignore"),
@@ -90,7 +90,7 @@ pub async fn run(
                 Ok(path) => path.to_string(),
                 Err(_) => path.to_string(),
             };
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} {}",
                 color!(run.color_config(), BOLD_GREEN, "patching"),
                 short_path

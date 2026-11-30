@@ -7,10 +7,11 @@ use capnp::{
     traits::{Owned, SetterInput},
 };
 
+// `scripts/generate-capnp.sh` writes `proto_capnp.rs` from `proto.capnp`.
 // Generated Cap'n Proto setters use infallible unwraps.
 #[allow(dead_code, clippy::unwrap_used)]
 mod proto_capnp {
-    include!(concat!(env!("OUT_DIR"), "/src/proto_capnp.rs"));
+    include!("proto_capnp.rs");
 }
 
 /// Failures while constructing the canonical Cap'n Proto message.

@@ -28,7 +28,7 @@ pub async fn run(base: &CommandBase) -> Result<(), Error> {
     let port = get_port_for_current_package(base).await?;
 
     // Output just the port number
-    println!("{}", port);
+    turborepo_stdio::stdoutln!("{}", port);
 
     Ok(())
 }

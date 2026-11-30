@@ -1,6 +1,6 @@
 //! The typed API of `turbo trace`: a request in, a report out.
 
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
 
 use serde::Serialize;
 use turbopath::AbsoluteSystemPath;
@@ -34,6 +34,12 @@ pub struct Repo<'a> {
     /// `affected` selects every test ([`Reason::AllTestsChanged`]), and `why`
     /// and `lint` fail.
     pub root_turbo_json: &'a AbsoluteSystemPath,
+    /// turbo's local cache directory (`run.opts().cache_opts.cache_dir`,
+    /// resolved against the root). The command writes there itself (the
+    /// graph's transport), so when it is inside the repository, the cache
+    /// entries in it are no changes of the repository, as the graph
+    /// directory's files are not.
+    pub cache_dir: &'a AbsoluteSystemPath,
 }
 
 /// Why the trace cannot read the repository's task configuration as turbo
@@ -96,6 +102,17 @@ pub struct AffectedTests {
     /// does not cover, a command it cannot read): each must run whole, sorted
     /// by task.
     pub uncovered_tasks: Vec<UncoveredTask>,
+    /// Whether every test is selected (each item is
+    /// [`Reason::AllTestsChanged`]).
+    pub run_all: bool,
+    /// The directories of the packages of `uncovered_tasks`, as prefixes of
+    /// paths relative to the repository root (`packages/legacy/`; empty: the
+    /// root package, so every path), sorted.
+    pub run_whole: Vec<String>,
+    /// The test files the trace knows and did not select, sorted. Not part of
+    /// `--json`; a file that is neither here nor in `items` is one the trace
+    /// knows nothing about.
+    pub unselected: Vec<String>,
 }
 
 impl AffectedTests {
@@ -104,6 +121,42 @@ impl AffectedTests {
     pub fn exit_code(&self) -> i32 {
         i32::from(!self.items.is_empty() || !self.uncovered_tasks.is_empty())
     }
+
+    /// The selection as a test runner's plugin reads it (`--for-runners`):
+    /// the same answer as `items` and `uncovered_tasks`, by path only.
+    pub fn for_runners(&self) -> RunnerSelection {
+        RunnerSelection {
+            version: 1,
+            run_all: self.run_all,
+            run_whole: self.run_whole.clone(),
+            files: self.items.iter().map(|t| t.path.clone()).collect(),
+            unselected: self.unselected.clone(),
+            total: self.items.len() + self.unselected.len(),
+        }
+    }
+}
+
+/// What `turbo trace affected --for-runners` prints. A runner's plugin
+/// (`@turbo/trace`) drops a test file only when it is in `unselected` and
+/// below no `run_whole` prefix, and nothing when `run_all` is set: a file
+/// the trace does not know always runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerSelection {
+    /// The version of this shape: a plugin runs everything on another one.
+    pub version: u32,
+    /// Every test must run.
+    pub run_all: bool,
+    /// Directory prefixes (relative to the repository root, ending in `/`;
+    /// empty: everything) whose tests all run: a task there starts tests the
+    /// trace cannot map to files.
+    pub run_whole: Vec<String>,
+    /// The selected test files, relative to the repository root.
+    pub files: Vec<String>,
+    /// The known test files that are not selected.
+    pub unselected: Vec<String>,
+    /// The number of test files the trace knows: `files` plus `unselected`.
+    pub total: usize,
 }
 
 /// A task whose tests the trace cannot map to files: it runs whole.
@@ -211,7 +264,7 @@ pub(crate) fn machine_cache_dir() -> PathBuf {
 /// per-machine directory, not below `.turbo/trace` (some are keyed by this
 /// machine's file stamps, and `.turbo` travels: CI caches it with
 /// `actions/cache`).
-fn host_defaults() {
+pub(crate) fn host_defaults() {
     turborepo_trace_store::set_machine_cache(Some(machine_cache_dir()));
 }
 
@@ -258,6 +311,7 @@ fn command(repo: &Repo<'_>, req: &AffectedRequest) -> AffectedCmd {
             graph: None,
             members: members(repo.packages),
         },
+        cache_dirs: vec![repo.cache_dir.as_std_path().to_path_buf()],
         ..AffectedCmd::default()
     }
 }
@@ -386,33 +440,69 @@ fn report(
 ) -> AffectedTests {
     let mut items = Vec::new();
     let mut uncovered = Vec::new();
-    for pkg in &doc.packages {
-        let package = package_name(repo.packages, &pkg.dir).unwrap_or_else(|| pkg.name.clone());
-        if req
-            .packages
-            .as_ref()
-            .is_some_and(|keep| !keep.contains(&package))
+    let mut unselected = Vec::new();
+    let mut run_whole = Vec::new();
+    // The scripts that start tests, by the directory of their package.
+    let mut scripts: BTreeMap<&str, Vec<&crate::selection::Task>> = BTreeMap::new();
+    for t in doc.packages.iter().flat_map(|pkg| &pkg.tasks) {
+        if let Some((dir, _)) =
+            t.id.strip_prefix("task:")
+                .and_then(|rest| rest.rsplit_once('#'))
         {
-            continue;
+            let dir = if dir.is_empty() { "." } else { dir };
+            scripts.entry(dir).or_default().push(t);
         }
+    }
+    for tasks in scripts.values_mut() {
+        tasks.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    let has_go_mod = crate::workflows::go_mod_dirs(repo.root.as_std_path());
+    let kept = |package: &str| {
+        req.packages
+            .as_ref()
+            .is_none_or(|keep| keep.iter().any(|k| k == package))
+    };
+    for pkg in &doc.packages {
+        // The scripts of the graph's package of the tests below, as the selection
+        // lists them.
         let mut tasks: Vec<&crate::selection::Task> = pkg.tasks.iter().collect();
         tasks.sort_by(|a, b| a.id.cmp(&b.id));
-        let task_of = |path: &str, frameworks: &[String]| {
-            tasks
-                .iter()
-                .find(|t| {
-                    t.runs.iter().any(|l| {
-                        (frameworks.is_empty() || frameworks.contains(&l.framework))
-                            && under(&l.dir, path)
-                    })
-                })
-                .map(|t| format!("{package}#{}", t.name))
-        };
+        // turbo's package of a test: the nearest one around the file. The graph's
+        // package of a file can be another (a Go module, a crate, a `package.json`
+        // that is no workspace member), below or above turbo's.
         let mut push = |path: &str, frameworks: &[String], reason: Reason| {
+            let (dir, package) = containing_package(repo.packages, path);
+            if !kept(&package) {
+                return;
+            }
+            let covers = |l: &crate::selection::Launch| {
+                (frameworks.is_empty() || frameworks.contains(&l.framework))
+                    && under(&l.dir, path)
+                    && (l.framework != "gotest"
+                        || crate::workflows::go_test_runs(&l.dir, path, &has_go_mod))
+            };
+            let task = if dir == pkg.dir {
+                // The graph's package is turbo's: one of its scripts, by what the
+                // script and the scripts it runs start.
+                tasks.iter().find(|t| t.runs.iter().any(covers))
+            } else {
+                // Another package of turbo's holds the file: one of that package's
+                // scripts, by what it starts itself. What the scripts of other
+                // packages start is not counted: the root's `turbo run test` runs
+                // them all, and a launch that the text of one of them names
+                // without a directory would make the root script the task of
+                // every test.
+                scripts
+                    .get(dir.as_str())
+                    .into_iter()
+                    .flatten()
+                    .find(|t| t.own_runs.iter().any(covers))
+            }
+            .map(|t| format!("{package}#{}", t.name));
             items.push(AffectedTest {
                 path: path.to_owned(),
-                package: package.clone(),
-                task: task_of(path, frameworks),
+                package,
+                task,
                 reason,
             });
         };
@@ -434,7 +524,17 @@ fn report(
                 for p in &pkg.unknown {
                     push(p, &[], Reason::UnknownTest);
                 }
+                unselected.extend(
+                    pkg.unselected
+                        .iter()
+                        .filter(|p| kept(&containing_package(repo.packages, p).1))
+                        .cloned(),
+                );
             }
+        }
+        let package = package_name(repo.packages, &pkg.dir).unwrap_or_else(|| pkg.name.clone());
+        if !kept(&package) {
+            continue;
         }
         for t in &pkg.tasks {
             if let Some(why) = &t.unmapped {
@@ -443,6 +543,10 @@ fn report(
                     package: package.clone(),
                     description: why.clone(),
                 });
+                run_whole.push(match pkg.dir.as_str() {
+                    "." | "" => String::new(),
+                    dir => format!("{dir}/"),
+                });
             }
         }
     }
@@ -450,9 +554,18 @@ fn report(
     items.dedup_by(|a, b| a.path == b.path);
     uncovered.sort_by(|a, b| a.task.cmp(&b.task));
     uncovered.dedup();
+    run_whole.sort();
+    run_whole.dedup();
+    // A file selected for one package and not for another is selected.
+    unselected.retain(|p| items.binary_search_by(|i| i.path.as_str().cmp(p)).is_err());
+    unselected.sort();
+    unselected.dedup();
     AffectedTests {
         items,
         uncovered_tasks: uncovered,
+        run_all: all.is_some(),
+        run_whole,
+        unselected,
     }
 }
 
@@ -460,6 +573,19 @@ fn everything_reason(why: &str) -> Reason {
     Reason::AllTestsChanged {
         description: why.to_owned(),
     }
+}
+
+/// turbo's package that holds the file at `path` (root-relative): its
+/// directory (`.`: the root) and its name (`//`: the root).
+fn containing_package(packages: &Packages, path: &str) -> (String, String) {
+    let mut dir = path;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        if let Some(name) = package_name(packages, parent) {
+            return (parent.to_owned(), name);
+        }
+        dir = parent;
+    }
+    (".".to_owned(), "//".to_owned())
 }
 
 /// `path` (root-relative) is `dir` or below it (`.`: the root).
