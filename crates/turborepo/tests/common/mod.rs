@@ -272,6 +272,32 @@ pub fn setup_lockfile_test(dir: &Path, pm_name: &str) {
     git(dir, &["commit", "-m", "Initial", "--quiet"]);
 }
 
+/// Applies a lockfile-aware-caching fixture patch (copied into `dir` by
+/// [`setup_lockfile_test`]) to `target`. The fixture patches name scratch
+/// files as their destination, so the `+++` header is rewritten to `target`.
+pub fn apply_lockfile_patch(dir: &Path, target: &str, patch_file: &str) {
+    let patch = fs::read_to_string(dir.join(patch_file))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            line.strip_prefix("+++ ")
+                .map_or_else(|| line.to_string(), |_| format!("+++ {target}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let rewritten = tempfile::NamedTempFile::new().unwrap();
+    fs::write(rewritten.path(), patch).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["apply", "--unsafe-paths"])
+        .arg(rewritten.path())
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git apply {patch_file} failed");
+}
+
 /// Set up a find-turbo test fixture. Copies the fixture directory, makes
 /// scripts executable on Unix, and places echo_args as turbo.exe on Windows.
 pub fn setup_find_turbo(dir: &Path, fixture_name: &str) {
@@ -528,4 +554,63 @@ macro_rules! check_json_output {
     ($fixture:expr, $package_manager:expr, $command:expr, $($name:expr => [$($query:expr),*$(,)?] $(; $status:expr)?,)*) => {
         $crate::check_json_output!(@with_install false, $fixture, $package_manager, $command, $($name => [$($query),*] $(; $status)?,)*)
     }
+}
+
+/// Run turbo with stdout connected to a pipe whose reader has already gone
+/// away, like `turbo ls | true`. Returns the exit status and stderr.
+#[cfg(unix)]
+pub fn run_turbo_with_closed_stdout(
+    dir: &Path,
+    args: &[&str],
+) -> (std::process::ExitStatus, String) {
+    run_turbo_with_closed_pipe(dir, args, true)
+}
+
+/// Run turbo with stderr connected to a pipe whose reader has already gone
+/// away, like `turbo ... 2>&1 | head -1` after `head` exits. Returns the exit
+/// status and stdout.
+#[cfg(unix)]
+pub fn run_turbo_with_closed_stderr(
+    dir: &Path,
+    args: &[&str],
+) -> (std::process::ExitStatus, String) {
+    run_turbo_with_closed_pipe(dir, args, false)
+}
+
+#[cfg(unix)]
+fn run_turbo_with_closed_pipe(
+    dir: &Path,
+    args: &[&str],
+    close_stdout: bool,
+) -> (std::process::ExitStatus, String) {
+    use std::{io::Read, process::Stdio};
+
+    // Drop the read end before turbo starts, so every write gets EPIPE.
+    let (reader, closed) = std::io::pipe().unwrap();
+    drop(reader);
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("turbo"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+        .env("TURBO_TELEMETRY_DISABLED", "1")
+        .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
+        .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
+        .env("DO_NOT_TRACK", "1");
+    if close_stdout {
+        cmd.stdout(closed).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(closed);
+    }
+    let mut child = cmd.spawn().unwrap();
+    // `cmd` holds the other copy of the closed pipe's write end; close it too.
+    drop(cmd);
+    let mut open: Box<dyn Read> = match (child.stdout.take(), child.stderr.take()) {
+        (Some(stdout), None) => Box::new(stdout),
+        (None, Some(stderr)) => Box::new(stderr),
+        _ => unreachable!("exactly one stream is piped"),
+    };
+    let mut output = String::new();
+    open.read_to_string(&mut output).unwrap();
+    (child.wait().unwrap(), output)
 }

@@ -110,7 +110,7 @@ pub fn print_env(
         return Err(Error::ManagedSetupRequired.into());
     };
     let (overrides, bin) = tools.activation().map_err(Error::Stale)?;
-    print!("{}", render(format, &overrides, &bin)?);
+    turborepo_stdio::stdout!("{}", render(format, &overrides, &bin)?);
     Ok(0)
 }
 
@@ -170,7 +170,7 @@ pub(crate) fn render(
 /// The program runs in `--cwd`, else where the user invoked turbo. Global
 /// turbo consumes `--cwd` and starts a local CLI (`--skip-infer`) at the
 /// repository root, passing both directories through the environment.
-fn invocation_cwd(
+pub(crate) fn invocation_cwd(
     args: &Args,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<AbsoluteSystemPathBuf, Error> {

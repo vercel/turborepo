@@ -25,9 +25,6 @@ RUN apt-get update && apt-get install -y \
     pkg-config \
     # LLD linker (.cargo/config.toml links with -fuse-ld=lld on Linux)
     lld \
-    # Cap'n Proto
-    capnproto \
-    libcapnp-dev \
     # Testing utilities (optional but useful)
     jq \
     zstd \
@@ -109,7 +106,6 @@ RUN node --version \
     && rustc --version \
     && cargo --version \
     && protoc --version \
-    && capnp --version \
     && zig version \
     && jq --version \
     && zstd --version \

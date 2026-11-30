@@ -347,7 +347,11 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
         with:
-          turbo-version: ${{ inputs.ci-tag-override || '' }}
+          # Default to canary until a stable release includes #15124 and #15128.
+          turbo-version: ${{ inputs.ci-tag-override || 'canary' }}
+
+      - name: Install managed tools
+        run: turbo setup --tools-only
 
       - name: Run JS Package Tests
         run: turbo run check-types test --filter="./packages/*" --filter="!@turbo/repository" --color
@@ -389,17 +393,13 @@ jobs:
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       - name: Setup Protoc
         uses: ./.github/actions/setup-protoc
         with:
           version: "26.x"
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
 
       - name: Rust Setup
         uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1
@@ -599,7 +599,8 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
         with:
-          turbo-version: ${{ inputs.ci-tag-override || '' }}
+          # Default to canary until a stable release includes #15124 and #15128.
+          turbo-version: ${{ inputs.ci-tag-override || 'canary' }}
 
       - name: Move Rust artifacts into place
         run: |
@@ -613,6 +614,9 @@ jobs:
 
       - name: Ensure npm version
         run: npm install -g npm@11.5.1
+
+      - name: Install managed tools
+        run: turbo setup --tools-only
 
       - name: Build release tool
         run: turbo run build --filter=@turbo/releaser

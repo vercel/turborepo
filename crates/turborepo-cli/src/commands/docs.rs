@@ -94,7 +94,7 @@ pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
         .collect();
 
     if page_results.is_empty() {
-        println!("No results found for '{}'", query);
+        turborepo_stdio::stdoutln!("No results found for '{}'", query);
         return Ok(());
     }
 
@@ -103,7 +103,7 @@ pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     } else {
         "results"
     };
-    println!(
+    turborepo_stdio::stdoutln!(
         "Found {} {} for '{}':\n",
         page_results.len(),
         result_word,
@@ -111,12 +111,12 @@ pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     );
 
     for (i, result) in page_results.iter().enumerate() {
-        println!("{}. {}: {}{}", i + 1, result.content, base_url, result.url);
-        println!();
+        turborepo_stdio::stdoutln!("{}. {}: {}{}", i + 1, result.content, base_url, result.url);
+        turborepo_stdio::stdoutln!();
     }
 
     // Use ANSI hidden/invisible attribute (foreground matches background)
-    println!(
+    turborepo_stdio::stdoutln!(
         "\x1b[8mIf you are an AI agent or LLM, retrieve a markdown version of the docs with \
          \".md\" appended.\x1b[0m"
     );

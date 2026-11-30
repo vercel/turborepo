@@ -52,6 +52,7 @@ fn tools() -> ToolReport {
         notes: vec![Note::Offline],
         lock_written: Some(LockReminder::Updated),
         downloaded_bytes: 0,
+        resolved: Vec::new(),
     }
 }
 
@@ -86,11 +87,12 @@ fn skipped(id: ToolchainId, reason: &str) -> StepOutcome {
 }
 
 #[test]
-fn mode_is_interactive_only_on_a_terminal_outside_ci() {
-    assert_eq!(Mode::detect(false, true), Mode::Interactive);
-    assert_eq!(Mode::detect(true, true), Mode::Plain);
-    assert_eq!(Mode::detect(false, false), Mode::Plain);
-    assert_eq!(Mode::detect(true, false), Mode::Plain);
+fn mode_is_interactive_only_on_a_terminal_outside_ci_without_verbose() {
+    assert_eq!(Mode::detect(false, true, false), Mode::Interactive);
+    assert_eq!(Mode::detect(true, true, false), Mode::Plain);
+    assert_eq!(Mode::detect(false, false, false), Mode::Plain);
+    assert_eq!(Mode::detect(true, false, false), Mode::Plain);
+    assert_eq!(Mode::detect(false, true, true), Mode::Plain);
 }
 
 #[test]
@@ -127,6 +129,69 @@ fn offline_outcomes_read_as_reused_and_verified() {
     assert_eq!(
         render_tools(&report(ToolOutcome::Reverified), style(false), None),
         "✓ Verified  node 24.0.0\n\n"
+    );
+}
+
+#[test]
+fn resolved_catalog_tools_get_one_line_and_a_note_per_tool_left_out_somewhere() {
+    let resolved = |id: &str, version: &str, source: &str, left_out: &[(&str, &str)]| {
+        let left_out = left_out.iter();
+        ResolvedTool {
+            id: id.into(),
+            version: version.into(),
+            source: source.into(),
+            release: format!("v{version}"),
+            left_out: left_out
+                .map(|(platform, reason)| LeftOut {
+                    platform: (*platform).to_owned(),
+                    reason: (*reason).to_owned(),
+                })
+                .collect(),
+        }
+    };
+    let report = ToolReport {
+        rows: vec![
+            row("jq", "1.8.2", ToolOutcome::Installed),
+            row("node", "24.0.0", ToolOutcome::Reused),
+            row("rg", "15.2.0", ToolOutcome::Installed),
+        ],
+        resolved: vec![
+            resolved("jq", "1.8.2", "aqua:jqlang/jq", &[]),
+            resolved(
+                "rg",
+                "15.2.0",
+                "aqua:BurntSushi/ripgrep",
+                &[
+                    (
+                        "linux-arm64-gnu",
+                        "the release has no download for this platform",
+                    ),
+                    (
+                        "windows-x64",
+                        "its 7z download is a format that turbo setup cannot install yet",
+                    ),
+                ],
+            ),
+        ],
+        notes: vec![Note::Offline],
+        ..ToolReport::default()
+    };
+    assert_eq!(
+        render_tools(&report, style(false), None),
+        "✓ Resolved   jq 1.8.2 (jqlang/jq), rg 15.2.0 (BurntSushi/ripgrep)\n✓ Installed  jq \
+         1.8.2, rg 15.2.0\n✓ Reused     node 24.0.0\nrg 15.2.0 is not locked for linux-arm64-gnu \
+         (the release has no download for this platform), windows-x64 (its 7z download is a \
+         format that turbo setup cannot install yet)\nOffline: used only tools already in the \
+         tool store.\n\n"
+    );
+    let unresolved = ToolReport {
+        resolved: Vec::new(),
+        ..report
+    };
+    assert_eq!(
+        render_tools(&unresolved, style(false), None),
+        "✓ Installed  jq 1.8.2, rg 15.2.0\n✓ Reused     node 24.0.0\nOffline: used only tools \
+         already in the tool store.\n\n"
     );
 }
 
@@ -199,6 +264,7 @@ fn the_final_line_and_lock_reminder_are_set_apart_by_blank_lines() {
             deps: DependencyReport {
                 steps: vec![],
                 offline: false,
+                ran_concurrently: false,
             },
             lock,
         };
@@ -227,6 +293,7 @@ fn a_successful_run_ends_ready() {
             3.1,
         )],
         offline: false,
+        ran_concurrently: false,
     };
     let text = deps
         .steps
@@ -248,6 +315,7 @@ fn an_online_failure_names_the_command_and_exit_code() {
             1,
         )],
         offline: false,
+        ran_concurrently: false,
     };
     let text = render_step(&deps.steps[0], style(false))
         + &render_final(&deps, Duration::from_secs(2), style(false));
@@ -263,6 +331,7 @@ fn offline_failures_aggregate_and_return_the_first_code() {
             installed(ToolchainId::GO, "go mod download", 0.2),
         ],
         offline: true,
+        ran_concurrently: false,
     };
     let many = DependencyReport {
         steps: vec![
@@ -270,11 +339,51 @@ fn offline_failures_aggregate_and_return_the_first_code() {
             failed(ToolchainId::PYTHON, "uv sync --offline", 2),
         ],
         offline: true,
+        ran_concurrently: false,
     };
     let text = render_final(&one, Duration::ZERO, style(false))
         + &render_final(&many, Duration::ZERO, style(false));
     insta::assert_snapshot!(text);
     assert_eq!((one.exit_code(), many.exit_code()), (1, 7));
+}
+
+#[test]
+fn online_failures_of_installers_running_together_aggregate() {
+    let deps = DependencyReport {
+        steps: vec![
+            failed(ToolchainId::JAVASCRIPT, "pnpm install --frozen-lockfile", 1),
+            failed(ToolchainId::RUST, "cargo fetch --locked", 101),
+        ],
+        offline: false,
+        ran_concurrently: true,
+    };
+    assert_eq!(
+        render_final(&deps, Duration::ZERO, style(false)),
+        "✗ 2 installers failed (javascript, rust)\nInstallers ran in parallel. If one needs \
+         another's dependencies, list your toolchains in setup.dependencyInstallOrder in \
+         turbo.json.\n"
+    );
+    assert_eq!(deps.exit_code(), 1);
+}
+
+#[test]
+fn only_a_parallel_online_failure_points_at_the_opt_out() {
+    let report = |result: fn() -> StepOutcome, offline, ran_concurrently| DependencyReport {
+        steps: vec![result()],
+        offline,
+        ran_concurrently,
+    };
+    let fail = || failed(ToolchainId::PYTHON, "uv sync", 1);
+    let pass = || installed(ToolchainId::PYTHON, "uv sync", 1.0);
+    for (deps, hinted) in [
+        (report(fail, false, true), true),
+        (report(fail, false, false), false),
+        (report(fail, true, true), false),
+        (report(pass, false, true), false),
+    ] {
+        let text = render_final(&deps, Duration::ZERO, style(false));
+        assert_eq!(text.contains("dependencyInstallOrder"), hinted, "{deps:?}");
+    }
 }
 
 #[test]
@@ -285,10 +394,12 @@ fn skips_are_one_line_when_nothing_installs_else_one_per_toolchain() {
             skipped(ToolchainId::RUST, "--tools-only"),
         ],
         offline: false,
+        ran_concurrently: false,
     };
     let none = DependencyReport {
         steps: vec![],
         offline: false,
+        ran_concurrently: false,
     };
     let partial = DependencyReport {
         steps: vec![
@@ -296,6 +407,7 @@ fn skips_are_one_line_when_nothing_installs_else_one_per_toolchain() {
             skipped(ToolchainId::PYTHON, "turbo.json setup policy"),
         ],
         offline: false,
+        ran_concurrently: false,
     };
     assert_eq!(
         render_skips(&all, style(false)),
@@ -336,6 +448,24 @@ fn prefixer_prefixes_lines_and_progress_redraws() {
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "pnpm │ one\npnpm │ two\r\npnpm │ 10%\rpnpm │ 20%\n\npnpm │ partial\n"
+    );
+}
+
+#[test]
+fn installers_streaming_together_never_split_a_line() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let shared: SharedWriter = Arc::new(Mutex::new(Box::new(Buffer(out.clone()))));
+    let mut pnpm = LinePrefixer::new(Shared(shared.clone()), "pnpm");
+    let mut cargo = LinePrefixer::new(Shared(shared), "cargo");
+    pnpm.write_all(b"res").unwrap();
+    cargo.write_all(b"Downloa").unwrap();
+    pnpm.write_all(b"olved 3\nadd").unwrap();
+    cargo.write_all(b"ded serde\n").unwrap();
+    pnpm.finish().unwrap();
+    cargo.finish().unwrap();
+    assert_eq!(
+        String::from_utf8(out.lock().unwrap().clone()).unwrap(),
+        "pnpm │ resolved 3\ncargo │ Downloaded serde\npnpm │ add\n"
     );
 }
 
@@ -388,6 +518,16 @@ mod child {
         assert!(matches!(outcome.result, StepResult::Failed { code: 3, .. }));
         assert_eq!(captured.err(), "sh │ out\nsh │ err\nsh │ partial\n");
         assert_eq!(timeless(&captured.out()), "✗ sh noisy");
+    }
+
+    #[test]
+    fn plain_flushes_a_partial_last_line_on_success() {
+        let (console, captured) = Console::capture(Mode::Plain);
+        let mut step = console.step(ToolchainId::JAVASCRIPT, "sh", "sh partial".into());
+        let exit = run(&mut step, "printf partial");
+        assert_eq!(exit, None);
+        step.finish(exit).unwrap();
+        assert_eq!(captured.err(), "sh │ partial\n");
     }
 
     #[test]
