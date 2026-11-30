@@ -17,7 +17,6 @@ function results({ release = false, eventName = "pull_request" } = {}) {
   if (release) {
     for (const job of [
       "js_tests",
-      "turbo_types_check",
       "rust_test",
       "check-examples",
       "check-lockfiles",
@@ -74,7 +73,6 @@ for (const eventName of ["pull_request"]) {
 test("main pushes cannot skip tests or examples", () => {
   for (const job of [
     "release-pr",
-    "turbo_types_check",
     "rust_test",
     "check-examples",
     "check-lockfiles",

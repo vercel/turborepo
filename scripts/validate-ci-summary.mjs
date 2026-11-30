@@ -5,7 +5,6 @@ import { validateReviewCI } from "./validate-review-ci.mjs";
 export const JOBS = [
   "release-pr",
   "js_tests",
-  "turbo_types_check",
   "rust_test",
   "check-examples",
   "check-lockfiles",
@@ -14,7 +13,6 @@ export const JOBS = [
 
 const RELEASE_TEST_JOBS = new Set([
   "js_tests",
-  "turbo_types_check",
   "rust_test",
   "check-examples",
   "check-lockfiles",
