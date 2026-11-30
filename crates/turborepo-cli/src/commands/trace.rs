@@ -365,6 +365,9 @@ mod tests {
                 package: "a".into(),
                 description: "runs\rpytest".into(),
             }],
+            run_all: false,
+            run_whole: vec![],
+            unselected: vec![],
             items: vec![],
         };
         assert_eq!(
