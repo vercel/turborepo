@@ -1,7 +1,7 @@
 use turborepo_ui::{BOLD, CYAN, ColorConfig};
 
 pub fn print_cli_authorized(user: &str, color_config: &ColorConfig) {
-    println!(
+    turborepo_stdio::stdoutln!(
         "
 {} Turborepo CLI authorized for {}
 {}

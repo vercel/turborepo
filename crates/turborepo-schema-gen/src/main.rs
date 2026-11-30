@@ -1267,10 +1267,10 @@ fn write_output(content: &str, path: Option<&PathBuf>) -> Result<(), Box<dyn std
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, content)?;
-            eprintln!("Wrote output to {}", path.display());
+            turborepo_stdio::stderrln!("Wrote output to {}", path.display());
         }
         None => {
-            std::io::stdout().write_all(content.as_bytes())?;
+            turborepo_stdio::stdout().write_all(content.as_bytes())?;
         }
     }
     Ok(())
@@ -1286,12 +1286,12 @@ fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
     let generated_value: serde_json::Value = serde_json::from_str(&generated)?;
 
     if existing_value == generated_value {
-        eprintln!("Schema verification passed: {}", path.display());
+        turborepo_stdio::stderrln!("Schema verification passed: {}", path.display());
         Ok(true)
     } else {
-        eprintln!("Schema verification FAILED: {}", path.display());
-        eprintln!("Generated schema differs from existing file.");
-        eprintln!(
+        turborepo_stdio::stderrln!("Schema verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated schema differs from existing file.");
+        turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen schema -o {}` to update.",
             path.display()
         );
@@ -1306,12 +1306,12 @@ fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>>
 
     // Simple string comparison (could be smarter about whitespace)
     if existing.trim() == generated.trim() {
-        eprintln!("TypeScript verification passed: {}", path.display());
+        turborepo_stdio::stderrln!("TypeScript verification passed: {}", path.display());
         Ok(true)
     } else {
-        eprintln!("TypeScript verification FAILED: {}", path.display());
-        eprintln!("Generated types differ from existing file.");
-        eprintln!(
+        turborepo_stdio::stderrln!("TypeScript verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated types differ from existing file.");
+        turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen typescript -o {}` to update.",
             path.display()
         );

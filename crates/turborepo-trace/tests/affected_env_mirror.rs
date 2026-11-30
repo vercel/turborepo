@@ -46,7 +46,7 @@
 //! callers cannot be enumerated (binding leaves the record at the site then),
 //! and for a file read always.
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 #![allow(dead_code)]
 
 mod support;

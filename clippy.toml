@@ -14,9 +14,14 @@ disallowed-methods = [
   "biome_deserialize::json::deserialize_from_json_str",
   "biome_deserialize::json::deserialize_from_str",
   "biome_deserialize::json::deserialize_from_json_ast",
+  { path = "std::io::stdout", reason = "use turborepo_stdio::stdout, which drops the write when the reader has gone away" },
+  { path = "std::io::stderr", reason = "use turborepo_stdio::stderr, which drops the write when the reader has gone away" },
 ]
 
 # Tests can use panic-extraction helpers freely, including when the cargo lint
 # alias checks all targets and #[cfg(test)] modules.
 allow-expect-in-tests = true
 allow-unwrap-in-tests = true
+
+# Tests keep std's print macros, which libtest captures.
+allow-print-in-tests = true

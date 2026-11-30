@@ -355,7 +355,7 @@ fn run(
     if let (Some(t), Some(g)) = (timing, guard) {
         // Debug aid: `flow <total µs> <guard µs> <sites> <bytes> <ok>` per analyzed
         // file.
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "flow {} {} {} {} {}",
             t.elapsed().as_micros(),
             g.as_micros(),
@@ -659,7 +659,7 @@ fn analyze(
             anchors.map(|a| anchors::follow(&mut engine, text, a.uses, a.sites, a.templates));
         if turborepo_trace_core::debug::var_os("FLOW_TIMING").is_some() {
             // Debug aid: `flowparts <semantic µs> <index + evaluation µs> <steps>`.
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "flowparts {} {} {}",
                 (t_sem - t_parse).as_micros(),
                 t_sem.elapsed().as_micros(),

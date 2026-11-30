@@ -715,7 +715,7 @@ pub(crate) fn cmd_affected_for(
     // the full set runs and why.
     let (mode, mode_source, note) = crate::selection::resolve_mode(cmd.mode);
     if let Some(n) = note {
-        eprintln!("turbo trace: {n}");
+        turborepo_stdio::stderrln!("turbo trace: {n}");
     }
     let base = cmd.since.clone().filter(|s| !s.is_empty());
     let frameworks = cmd.tests.clone();
@@ -743,7 +743,9 @@ pub(crate) fn cmd_affected_for(
             );
             emit_selection(doc, sink.as_ref(), out)?;
             if fail_open {
-                eprintln!("turbo trace: the selection failed, the full set runs: {e:#}");
+                turborepo_stdio::stderrln!(
+                    "turbo trace: the selection failed, the full set runs: {e:#}"
+                );
                 Ok(ExitCode::SUCCESS)
             } else {
                 out.flush()?;
@@ -792,7 +794,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
         .as_ref()
         .filter(|g| !g.exact && cmd.change_source.is_none() && host.is_none())
     {
-        eprintln!("turbo trace: {}", g.describe());
+        turborepo_stdio::stderrln!("turbo trace: {}", g.describe());
     }
     // The revision as given, and the commit it resolved to.
     let since_given = since;
@@ -883,7 +885,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                             Err(_) => Default::default(),
                         };
                         if stats {
-                            eprintln!(
+                            turborepo_stdio::stderrln!(
                                 "git diff {} ms, lockfile parse (old and new) {} ms",
                                 t_diff.as_millis(),
                                 (t0.elapsed() - t_diff).as_millis()
@@ -1347,7 +1349,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 .iter()
                 .flat_map(|r| r.entries.iter().copied())
                 .collect();
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "names report: {} file(s) name a changed path and select {} entr(ies) between \
                  them, {} of those not selected by a change; entries selected by each \
                  (inclusive), of those not selected by a change (new), and entries no other name \
@@ -1356,10 +1358,12 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 union.len(),
                 union.iter().filter(|e| !already.contains(e)).count()
             );
-            eprintln!("  inclusive      new  exclusive  file:line  names (a changed path)");
+            turborepo_stdio::stderrln!(
+                "  inclusive      new  exclusive  file:line  names (a changed path)"
+            );
             for r in rows.iter().take(top) {
                 let new = r.entries.iter().filter(|e| !already.contains(e)).count();
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "  {:9} {:8} {:10}  {}:{}  {} ({})",
                     r.inclusive,
                     new,
@@ -1391,7 +1395,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             let mut counts: Vec<u32> = per_entry.values().copied().collect();
             counts.sort_unstable();
             let pct = |p: usize| counts.get(counts.len() * p / 100).copied().unwrap_or(0);
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "names sites: {} file(s) with a named read are paired with a name; files with a \
                  named read per selected entry: min {} median {} p90 {} max {}",
                 rows.len(),
@@ -1400,9 +1404,14 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 pct(90),
                 counts.last().copied().unwrap_or(0)
             );
-            eprintln!("  inclusive  exclusive  file with the named read(s)");
+            turborepo_stdio::stderrln!("  inclusive  exclusive  file with the named read(s)");
             for r in rows.iter().take(top) {
-                eprintln!("  {:9} {:10}  {}", r.inclusive, r.exclusive, g.path(r.node));
+                turborepo_stdio::stderrln!(
+                    "  {:9} {:10}  {}",
+                    r.inclusive,
+                    r.exclusive,
+                    g.path(r.node)
+                );
             }
         }
         // The same for what Next.js configs load (crate::nextconfigdiff), when a read
@@ -1502,7 +1511,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
     };
 
     if cmd.stats {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "affected: {} change(s) ({} dropped as diffed lockfiles), {} changed package link(s); \
              {} entr(ies); {} seed(s), {} reached; changes+graph {} ms, lockfiles+indexes {} ms \
              (lockfiles {} ms | tables {} ms, engine indexes {} ms), entries {} ms, eval {:.1} \
@@ -1523,26 +1532,26 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             t0.elapsed().as_millis()
         );
         for n in &fx.notes {
-            eprintln!("  {n}");
+            turborepo_stdio::stderrln!("  {n}");
         }
         for r in &cfx.reports {
-            eprintln!("  {}", config_note(r));
+            turborepo_stdio::stderrln!("  {}", config_note(r));
         }
         if cfx.env_readers > 0 {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "  version: {} source file(s) name npm_package_version, seeded",
                 cfx.env_readers
             );
         }
         if !fx.importer_deps.is_empty() {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "  lockfile: {} direct dependenc(ies) re-resolved for their importer, {} linking \
                  node(s) seeded",
                 fx.importer_deps.len(),
                 cfx.lock_links
             );
         }
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "steering: {} of {} change(s) are repo steering files (they count only through \
              explicit references; {} node(s) reached{})",
             steering_changes.len(),
@@ -1555,12 +1564,15 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             }
         );
         let u = engine.uncertainty_counts(&aopts);
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "uncertainty: {} open, {} covered (by a scope or, for {} unresolved specifier(s), by \
              resolution probes; not counted), {} ignored by default (--strict counts them)",
-            u.open, u.covered, u.probed, u.ignored
+            u.open,
+            u.covered,
+            u.probed,
+            u.ignored
         );
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "barrels: {} candidate(s), {} modified JS file(s) not skippable, {} deferred, {} \
              entr(ies) skipped, {} shape(s) scanned, {:.1} ms",
             barrel_candidates.len(),
@@ -1571,13 +1583,13 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             barrel_elapsed.as_secs_f64() * 1e3
         );
         if !pruning_stats.is_empty() {
-            eprintln!("{pruning_stats}");
+            turborepo_stdio::stderrln!("{pruning_stats}");
         }
         if !names_stats.is_empty() {
-            eprintln!("{names_stats}");
+            turborepo_stdio::stderrln!("{names_stats}");
         }
         if let Some(l) = &loads_applied {
-            eprintln!("{}", l.stats_line());
+            turborepo_stdio::stderrln!("{}", l.stats_line());
         }
     }
 
@@ -1790,7 +1802,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 if !unknown.is_empty()
                     || (missing_verdict == Some(Verdict::Unknown) && !entries.missing.is_empty())
                 {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "note: {} entr(ies) unknown (uncertain dependencies); see --format json",
                         n_unk
                     );

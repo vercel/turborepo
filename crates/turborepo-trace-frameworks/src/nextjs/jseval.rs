@@ -2924,7 +2924,7 @@ impl<'a, 'r> Eval<'a, 'r> {
     fn ev(&self, f: &Rc<JsFile>, a: usize, b: usize, depth: u32) -> Vec<Tpl> {
         if a >= b || depth > MAX_DEPTH || !self.tick() {
             if a < b && turborepo_trace_core::debug::var_os("EVAL_TRACE").is_some() {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "eval: limit depth {depth} steps {} {}:{}",
                     self.steps.get(),
                     f.path.display(),
@@ -3182,7 +3182,12 @@ impl<'a, 'r> Eval<'a, 'r> {
                 }
                 if self.visiting.borrow().contains(&key) {
                     if turborepo_trace_core::debug::var_os("EVAL_TRACE").is_some() {
-                        eprintln!("eval: cycle {}:{} {}", f.path.display(), f.line(at), full());
+                        turborepo_stdio::stderrln!(
+                            "eval: cycle {}:{} {}",
+                            f.path.display(),
+                            f.line(at),
+                            full()
+                        );
                     }
                     return unknown();
                 }
@@ -3207,7 +3212,12 @@ impl<'a, 'r> Eval<'a, 'r> {
                     }
                     Some(_) => {
                         if turborepo_trace_core::debug::var_os("EVAL_TRACE").is_some() {
-                            eprintln!("eval: self {}:{} {}", f.path.display(), f.line(at), full());
+                            turborepo_stdio::stderrln!(
+                                "eval: self {}:{} {}",
+                                f.path.display(),
+                                f.line(at),
+                                full()
+                            );
                         }
                         return unknown();
                     }
@@ -3257,7 +3267,7 @@ impl<'a, 'r> Eval<'a, 'r> {
                 }
                 if bnd.init.is_none() && v.is_empty() {
                     if turborepo_trace_core::debug::var_os("EVAL_TRACE").is_some() {
-                        eprintln!(
+                        turborepo_stdio::stderrln!(
                             "eval: noinit {}:{} {}",
                             f.path.display(),
                             f.line(at),

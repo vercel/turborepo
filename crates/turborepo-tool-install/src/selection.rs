@@ -30,11 +30,16 @@ impl TreeRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Export {
     /// A file in the owning tool's tree. Unix: a relative symlink. Windows:
     /// an `.exe` hard link or a `.cmd` forwarder.
     File(String),
+    /// A file that finds other files of its tool from its own location, so it
+    /// must run from inside the tool's tree. A Windows hard link runs from
+    /// `bin`, so there an `.exe` gets a launcher that starts it in the tree.
+    /// Every other rendering of [`Export::File`] already runs in place.
+    InPlace { in_place: String },
     /// A generated launcher that runs `program` with leading `args`, which may
     /// name other selected trees. On Unix it also sets the owning tool's
     /// `vars`, so it works without managed activation. Windows renders a
@@ -149,10 +154,10 @@ impl Export {
             .collect()
     }
 
-    /// The path of a file export.
+    /// The path of a file export, in place or not.
     pub fn as_file(&self) -> Option<&str> {
         match self {
-            Export::File(path) => Some(path),
+            Export::File(path) | Export::InPlace { in_place: path } => Some(path),
             Export::Launch(_) => None,
         }
     }
@@ -160,7 +165,9 @@ impl Export {
     /// Each tree file the export runs or passes, as (tool, path, executed).
     pub(crate) fn tree_files<'a>(&'a self, owner: &'a str) -> Vec<(&'a str, &'a str, bool)> {
         match self {
-            Export::File(path) => vec![(owner, path.as_str(), true)],
+            Export::File(path) | Export::InPlace { in_place: path } => {
+                vec![(owner, path.as_str(), true)]
+            }
             Export::Launch(launch) => std::iter::once((
                 launch.program.tool.as_str(),
                 launch.program.path.as_str(),
@@ -180,7 +187,7 @@ impl Export {
 pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
     for export in tool.executables.values() {
         match export {
-            Export::File(path) => relative(path)?,
+            Export::File(path) | Export::InPlace { in_place: path } => relative(path)?,
             Export::Launch(launch) => {
                 for (tool, path, _) in export.tree_files("") {
                     component(tool)?;

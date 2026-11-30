@@ -15,11 +15,13 @@ pub mod tui;
 #[cfg(feature = "tui")]
 mod tui_sink;
 
-use std::{borrow::Cow, env, f64::consts::PI, io::IsTerminal, sync::LazyLock, time::Duration};
+use std::{borrow::Cow, env, f64::consts::PI, sync::LazyLock, time::Duration};
 
 use console::{Style, StyledObject};
 use indicatif::{ProgressBar, ProgressStyle};
 use thiserror::Error;
+#[doc(hidden)]
+pub use turborepo_stdio as __stdio;
 
 pub use crate::{
     color_selector::ColorSelector,
@@ -108,7 +110,7 @@ macro_rules! cprintln {
 
         let colored_str = $color.apply_to(formatted_str);
 
-        println!("{}", $ui.apply(colored_str))
+        $crate::__stdio::stdoutln!("{}", $ui.apply(colored_str))
     }};
 }
 
@@ -119,7 +121,7 @@ macro_rules! cprint {
 
         let colored_str = $color.apply_to(formatted_str);
 
-        print!("{}", $ui.apply(colored_str))
+        $crate::__stdio::stdout!("{}", $ui.apply(colored_str))
     }};
 }
 
@@ -152,7 +154,7 @@ macro_rules! ceprintln {
 
         let colored_str = $color.apply_to(formatted_str);
 
-        eprintln!("{}", $ui.apply(colored_str))
+        $crate::__stdio::stderrln!("{}", $ui.apply(colored_str))
     }};
 }
 
@@ -163,7 +165,7 @@ macro_rules! ceprint {
 
         let colored_str = $color.apply_to(formatted_str);
 
-        eprint!("{}", $ui.apply(colored_str))
+        $crate::__stdio::stderr!("{}", $ui.apply(colored_str))
     }};
 }
 
@@ -216,7 +218,7 @@ impl ColorConfig {
         Self::infer_from(
             std::env::var("FORCE_COLOR").ok().as_deref(),
             env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
-            std::io::stdout().is_terminal(),
+            turborepo_stdio::stdout().is_terminal(),
             supports_ansi,
         )
     }

@@ -950,12 +950,12 @@ impl<'a> DiskSource<'a> {
             _ => false,
         };
         if !covers {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "exports check: UNSOUND {path}: text {want:?}, relation {got:?} for {asked:?} \
                  {members:?}"
             );
         } else if !same {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "exports check: differs {path}: text {want:?}, relation {got:?} for {asked:?} \
                  {members:?}"
             );
@@ -1662,7 +1662,7 @@ pub fn candidates<G: GraphView>(
     // For measurements: how many modified files are on an import cycle
     // (`TURBO_TRACE_DEBUG_CYCLE_STATS=1`, stderr).
     if turborepo_trace_core::debug::var_os("CYCLE_STATS").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "cycles: {} of {} modified JS file(s) are on an import cycle",
             cyclic.iter().filter(|c| **c).count(),
             cyclic.len()
@@ -1864,10 +1864,12 @@ pub fn evaluate<'a, G: GraphView + Sync>(
     let (report, pruned) = engine.affected_with(changes, entries, opts, used.then_some(&input));
     if disk.check {
         let s = disk.symbol_stats();
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "exports checked: {} answer(s) of the relation against the files' text, {} not \
              covered by it, {} that say more",
-            s.checked, s.check_failed, s.check_differs
+            s.checked,
+            s.check_failed,
+            s.check_differs
         );
     }
     Outcome {
