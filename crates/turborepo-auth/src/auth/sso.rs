@@ -78,6 +78,7 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
     sso_team: &str,
     valid_message: &str,
     color_config: &ColorConfig,
+    remote_cache_hint: RemoteCacheHint,
 ) -> Result<ExistingSSOTokenAction, Error> {
     match classify_existing_sso_token(
         token.clone(),
@@ -86,7 +87,7 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
         Some(valid_token_callback(
             valid_message,
             color_config,
-            RemoteCacheHint::RunLink,
+            remote_cache_hint,
         )),
     )
     .await
@@ -106,7 +107,7 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
                 Some(valid_token_callback(
                     valid_message,
                     color_config,
-                    RemoteCacheHint::RunLink,
+                    remote_cache_hint,
                 )),
             )
             .await
@@ -130,7 +131,7 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
                 Some(valid_token_callback(
                     valid_message,
                     color_config,
-                    RemoteCacheHint::RunLink,
+                    remote_cache_hint,
                 )),
             )
             .await
@@ -181,6 +182,8 @@ pub async fn sso_login<T: Client + TokenClient>(
 
     let sso_team = sso_team.ok_or(Error::EmptySSOTeam)?;
     let is_vercel_login = is_vercel(login_url_configuration);
+    let remote_cache_hint =
+        RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
         ensure_trusted_vercel_api(api_client)?;
     }
@@ -213,6 +216,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                                 sso_team,
                                 &format!("Using existing Vercel login for team: {sso_team}"),
                                 color_config,
+                                remote_cache_hint,
                             )
                             .await?
                             {
@@ -236,6 +240,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                         sso_team,
                         "Using existing Vercel login.",
                         color_config,
+                        remote_cache_hint,
                     )
                     .await?
                 } else {
@@ -246,7 +251,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                         Some(valid_token_callback(
                             "Using existing login.",
                             color_config,
-                            RemoteCacheHint::for_login(false, linked_team_id, linked_team_slug),
+                            remote_cache_hint,
                         )),
                     )
                     .await?
@@ -269,6 +274,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                             sso_team,
                             &format!("Using existing Vercel login for team: {sso_team}"),
                             color_config,
+                            remote_cache_hint,
                         )
                         .await?
                         {
@@ -290,7 +296,7 @@ pub async fn sso_login<T: Client + TokenClient>(
             api_client,
             color_config,
             login_url_configuration,
-            RemoteCacheHint::RunLink,
+            remote_cache_hint,
         )
         .await?;
 
@@ -331,11 +337,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         .await
         .map_err(Error::FailedToFetchUser)?;
 
-    ui::print_cli_authorized(
-        &user_response.user.email,
-        color_config,
-        RemoteCacheHint::for_login(false, linked_team_id, linked_team_slug),
-    );
+    ui::print_cli_authorized(&user_response.user.email, color_config, remote_cache_hint);
 
     Ok((Token::New(verified_token), None))
 }
