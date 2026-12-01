@@ -22,6 +22,7 @@
 mod baseline;
 mod config;
 mod cwdpaths;
+mod gocwd;
 mod output;
 mod patterns;
 mod suppress;
@@ -179,6 +180,14 @@ pub const RULES: &[Rule] = &[
         run: patterns::above_root,
     },
     Rule {
+        name: "go-working-directory",
+        default: Severity::Warn,
+        summary: "a Go file that changes the working directory: the relative paths of its package \
+                  are followed, a string of another package and the importers of a package that \
+                  changes it in its init are assumed",
+        run: gocwd::changes,
+    },
+    Rule {
         name: "cwd-path-explained",
         default: Severity::Off,
         summary: "a path relative to the working directory that is not read from the repository \
@@ -296,6 +305,39 @@ impl Ctx<'_, '_> {
             )
         })
     }
+}
+
+/// The cost of every `unconstrained-load` finding for `entries`, by file and
+/// line, as `lint` reports it: the summary of `why` shows it next to the
+/// constructs that are such findings (`crate::witness`).
+pub(crate) fn load_costs<'g>(
+    root: &Path,
+    graph: &'g Graph,
+    derived: &'g Derived<'g>,
+    engine: &Engine<'g, Derived<'g>>,
+    options: &AffectedOptions,
+    entries: &NodeSet,
+) -> std::collections::HashMap<(String, u32), Cost> {
+    let runtime = runtime_entries(graph, root, entries);
+    let ctx = Ctx {
+        root,
+        graph,
+        derived,
+        engine,
+        options,
+        entries,
+        runtime_entries: &runtime,
+        floor: OnceCell::new(),
+        floor_time: Cell::new(Duration::ZERO),
+        floor_open: OnceCell::new(),
+        reach: OnceCell::new(),
+        bounded: OnceCell::new(),
+    };
+    unconstrained::loads(&ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| Some(((f.file, f.line), f.cost?)))
+        .collect()
 }
 
 /// What became of a finding.
