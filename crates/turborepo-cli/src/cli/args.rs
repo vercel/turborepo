@@ -1724,8 +1724,8 @@ pub struct TraceAffectedArgs {
     /// Output the selection as JSON
     #[usage(long)]
     pub json: bool,
-    /// Output the selection as the document the test runner plugins of
-    /// `@turbo/trace` read (`TURBO_TRACE_SELECTION`)
+    /// Output the selection as a JSON document for test runner plugins
+    /// (`TURBO_TRACE_SELECTION`)
     #[usage(long, conflicts = "json")]
     pub for_runners: bool,
     /// Exit with code 1 when a test is selected, 0 when none is, or 2 on
