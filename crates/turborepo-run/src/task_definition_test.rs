@@ -81,6 +81,7 @@ fn raw_input(value: &str) -> RawTaskInput {
           with: None,
           experimental_ci: None,
           command: None,
+          added_args: vec![],
         }
       ; "full"
     )]
@@ -135,6 +136,7 @@ fn raw_input(value: &str) -> RawTaskInput {
             with: None,
             experimental_ci: None,
             command: None,
+            added_args: vec![],
         }
       ; "full (windows)"
     )]

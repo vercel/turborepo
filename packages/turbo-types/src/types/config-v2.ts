@@ -421,19 +421,6 @@ export interface FutureFlags {
   experimentalGoWorkspaces?: boolean;
 
   /**
-   * Run only the tests that a change can affect.
-   *
-   * When enabled, `turbo run` asks `turbo trace` which tests the changes
-   * since the base revision can affect, and narrows the test tasks it knows
-   * how to narrow: a task whose `command` is `cargo test --workspace` gets
-   * `--exclude <crate>` for every crate without a selected test, and does
-   * not run when no crate has one. This feature is experimental.
-   *
-   * @defaultValue `false`
-   */
-  experimentalAffectedTests?: boolean;
-
-  /**
    * Opt into experimental setup features that are still in progress.
    *
    * All future setup surfaces must require this flag. The `turbo.lock`

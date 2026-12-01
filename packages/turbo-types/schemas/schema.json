@@ -429,11 +429,6 @@
           "default": false,
           "type": "boolean"
         },
-        "experimentalAffectedTests": {
-          "description": "Run only the tests that a change can affect.\n\nWhen enabled, `turbo run` asks `turbo trace` which tests the changes since the base revision can affect, and narrows the test tasks it knows how to narrow: a task whose `command` is `cargo test --workspace` (or `cargo nextest run --workspace`) gets `--exclude <crate>` for every crate without a selected test, and does not run when no crate has one. The base revision is the one `turbo trace affected` takes (`TURBO_SCM_BASE`, else the merge base with the default branch). The added arguments are part of the task's hash. Every test runs where `turbo trace` is not supported (Windows) and when the selection fails. This feature is experimental.",
-          "default": false,
-          "type": "boolean"
-        },
         "experimentalCargoWorkspaces": {
           "description": "Treat the crates of a Cargo workspace as Turborepo packages.\n\nWhen enabled, Rust crates are discovered via `cargo metadata` and participate in the package graph: they resolve in `--filter` expressions, propagate `--affected`, and appear in `turbo query`. Filtered builds execute each selected crate. Unfiltered builds prefer entrypoints, falling back to libraries when no entrypoints exist. Entrypoints also expose `run` and `dev`. The `test`, `check`, `lint`, and `format` tasks are selectable per crate with `--filter`. An unfiltered run executes one workspace-wide Cargo verification command; filtered runs use the selected crates, or the workspace command when the workspace package is selected directly.\n\nAll crates implicitly register `build` and the verification tasks; entrypoints with one binary also register `run` and `dev`. The workspace package registers the verification tasks. Normal task definitions configure or override these defaults, and package configuration can exclude them with `extends: false`.\n\nTask caching uses Cargo-derived inputs and caches entrypoint build deliverables. Library builds and formatting default to uncached. This feature is experimental.",
           "default": false,

@@ -473,8 +473,8 @@ pub struct RunBuilder {
     // client checks the changed-file set before sharing it.
     shared_pkg_graph: Option<Arc<PackageGraph>>,
     managed_environment: Option<Arc<crate::ManagedRun>>,
-    // Narrows the test tasks of the run to the tests a change can affect, with
-    // `futureFlags.experimentalAffectedTests`.
+    // Narrows the inferred test tasks of the run to the tests a change can
+    // affect.
     affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
 }
 
@@ -526,8 +526,8 @@ impl RunBuilder {
         })
     }
 
-    /// What narrows the test tasks of the run to the tests a change can
-    /// affect. It is asked only with `futureFlags.experimentalAffectedTests`.
+    /// What narrows the inferred test tasks of the run to the tests a change
+    /// can affect. Without it, every test runs.
     pub fn with_affected_tests(
         mut self,
         affected_tests: Arc<dyn crate::affected_tests::AffectedTests>,
@@ -1489,9 +1489,7 @@ impl RunBuilder {
             ..
         } = settled;
 
-        if self.opts.future_flags.experimental_affected_tests
-            && let Some(affected_tests) = &self.affected_tests
-        {
+        if let Some(affected_tests) = &self.affected_tests {
             let _span = tracing::info_span!("affected_tests").entered();
             let cache_dir = AbsoluteSystemPathBuf::from_unknown(
                 &self.repo_root,
@@ -3108,6 +3106,7 @@ mod task_io_context_tests {
             command_override: &[],
             command_opt_out: false,
             experimental_ci: None,
+            added_args: &[],
         }
         .calculate_task_hash()
         .unwrap()

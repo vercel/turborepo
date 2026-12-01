@@ -23,6 +23,9 @@ struct TaskHashable {
     commandOptOut @13 :Bool;
     # The resolved `experimentalCI` value encoded as JSON when configured.
     experimentalCi @14 :Text;
+    # The arguments the run adds to the command the toolchain resolves (the
+    # `--exclude`s of the affected tests), empty when it adds none.
+    addedArgs @15 :List(Text);
 
     enum EnvMode {
       loose @0;

@@ -152,20 +152,6 @@ pub struct FutureFlags {
     #[serde(default)]
     #[schemars(skip)]
     pub experimental_task_command: bool,
-    /// Run only the tests that a change can affect.
-    ///
-    /// When enabled, `turbo run` asks `turbo trace` which tests the changes
-    /// since the base revision can affect, and narrows the test tasks it
-    /// knows how to narrow: a task whose `command` is `cargo test --workspace`
-    /// (or `cargo nextest run --workspace`) gets `--exclude <crate>` for every
-    /// crate without a selected test, and does not run when no crate has one.
-    /// The base revision is the one `turbo trace affected` takes
-    /// (`TURBO_SCM_BASE`, else the merge base with the default branch). The
-    /// added arguments are part of the task's hash. Every test runs where
-    /// `turbo trace` is not supported (Windows) and when the selection fails.
-    /// This feature is experimental.
-    #[serde(default)]
-    pub experimental_affected_tests: bool,
     /// Opt into experimental setup features that are still in progress.
     ///
     /// Setup invocation requires this flag; help is available without it.
@@ -195,8 +181,7 @@ impl TS for FutureFlags {
          boolean, strictTaskEntrypointSelection?: boolean, globalConfiguration?: boolean, \
          experimentalCargoWorkspaces?: boolean, experimentalPythonWorkspaces?: boolean, \
          experimentalGoWorkspaces?: boolean, experimentalTaskCommand?: boolean, \
-         experimentalAffectedTests?: boolean, experimentalSetup?: boolean, hashFilePermissions?: \
-         boolean }"
+         experimentalSetup?: boolean, hashFilePermissions?: boolean }"
             .to_string()
     }
 
@@ -207,8 +192,7 @@ impl TS for FutureFlags {
          boolean, strictTaskEntrypointSelection?: boolean, globalConfiguration?: boolean, \
          experimentalCargoWorkspaces?: boolean, experimentalPythonWorkspaces?: boolean, \
          experimentalGoWorkspaces?: boolean, experimentalTaskCommand?: boolean, \
-         experimentalAffectedTests?: boolean, experimentalSetup?: boolean, hashFilePermissions?: \
-         boolean }"
+         experimentalSetup?: boolean, hashFilePermissions?: boolean }"
             .to_string()
     }
 
@@ -219,8 +203,8 @@ impl TS for FutureFlags {
          boolean, filterUsingTasks?: boolean, strictTaskEntrypointSelection?: boolean, \
          globalConfiguration?: boolean, experimentalCargoWorkspaces?: boolean, \
          experimentalPythonWorkspaces?: boolean, experimentalGoWorkspaces?: boolean, \
-         experimentalTaskCommand?: boolean, experimentalAffectedTests?: boolean, \
-         experimentalSetup?: boolean, hashFilePermissions?: boolean };"
+         experimentalTaskCommand?: boolean, experimentalSetup?: boolean, hashFilePermissions?: \
+         boolean };"
             .to_string()
     }
 
@@ -231,8 +215,8 @@ impl TS for FutureFlags {
          boolean, filterUsingTasks?: boolean, strictTaskEntrypointSelection?: boolean, \
          globalConfiguration?: boolean, experimentalCargoWorkspaces?: boolean, \
          experimentalPythonWorkspaces?: boolean, experimentalGoWorkspaces?: boolean, \
-         experimentalTaskCommand?: boolean, experimentalAffectedTests?: boolean, \
-         experimentalSetup?: boolean, hashFilePermissions?: boolean };"
+         experimentalTaskCommand?: boolean, experimentalSetup?: boolean, hashFilePermissions?: \
+         boolean };"
             .to_string()
     }
 

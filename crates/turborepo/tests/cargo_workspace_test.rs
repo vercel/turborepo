@@ -182,6 +182,22 @@ fn setup_cargo_monorepo(dir: &Path) {
 /// manager. `setup_integration_test` can't be used because it writes a
 /// `packageManager` field into a package.json that does not exist here, so
 /// the fixture is copied and committed directly.
+/// Commits what the test changed, so that the checkout has no change: the
+/// workspace `test` task then runs every test, not those a change can affect.
+/// The home directory of the runs is in the repository and ignored.
+fn commit_changes(dir: &Path) {
+    let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
+    if !gitignore.lines().any(|line| line == ".test-home/") {
+        fs::write(
+            dir.join(".gitignore"),
+            format!("{gitignore}\n.test-home/\n"),
+        )
+        .unwrap();
+    }
+    common::git(dir, &["add", "."]);
+    common::git(dir, &["commit", "-m", "Test changes", "--quiet"]);
+}
+
 fn setup_cargo_pure_workspace(dir: &Path) {
     setup::copy_fixture("cargo_pure_workspace", dir).unwrap();
     setup::setup_git(dir).unwrap();
@@ -1706,6 +1722,7 @@ fn test_unfiltered_cargo_verification_runs_once_at_workspace_scope() {
         serde_json::to_string_pretty(&turbo_json).unwrap(),
     )
     .unwrap();
+    commit_changes(tempdir.path());
 
     let output = run_turbo(tempdir.path(), &["run", "test", "--dry-run=json"]);
     assert!(output.status.success(), "dry run failed: {output:?}");
@@ -1884,6 +1901,7 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
 }"#,
     )
     .unwrap();
+    commit_changes(tempdir.path());
 
     let output = run_turbo(tempdir.path(), &["ls", "app", "--output", "json"]);
     assert!(output.status.success(), "ls failed: {output:?}");
@@ -2395,13 +2413,13 @@ fn workspace_test_command(dir: &Path) -> String {
     task["command"].as_str().expect("a command").to_owned()
 }
 
-/// `futureFlags.experimentalAffectedTests`: the task that tests the whole
-/// workspace runs the crates whose tests the change can affect, and does not
-/// run when there is none. `turbo trace` selects the tests, so this is Unix
-/// only.
+/// The inferred task that tests the whole workspace runs the crates whose
+/// tests the change can affect, and does not run when there is none. Without
+/// a change it runs every test. `turbo trace` selects the tests, so this is
+/// Unix only.
 #[cfg(unix)]
 #[test]
-fn test_affected_tests_narrow_the_workspace_test_command() {
+fn test_inferred_workspace_test_runs_the_affected_crates() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
     setup_cargo_pure_workspace(dir);
@@ -2416,33 +2434,15 @@ fn test_affected_tests_narrow_the_workspace_test_command() {
     let mut lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
     lock.push_str("\n[[package]]\nname = \"other\"\nversion = \"0.1.0\"\n");
     fs::write(dir.join("Cargo.lock"), lock).unwrap();
-    let write_turbo_json = |affected_tests: bool| {
-        fs::write(
-            dir.join("turbo.json"),
-            format!(
-                r#"{{
-  "futureFlags": {{
-    "experimentalCargoWorkspaces": true,
-    "experimentalTaskCommand": true,
-    "experimentalAffectedTests": {affected_tests}
-  }},
-  "tasks": {{
-    "acme#test": {{
-      "command": ["cargo", "test", "--workspace", "--", "--nocapture"]
-    }}
-  }}
-}}
-"#
-            ),
-        )
-        .unwrap();
-    };
-    write_turbo_json(true);
-    common::git(dir, &["add", "."]);
-    common::git(dir, &["commit", "-m", "Three crates", "--quiet"]);
+    commit_changes(dir);
 
-    // A change of `lib-a` can affect its own tests and those of `app`. The
-    // arguments go before the `--`: what follows is the test binary's.
+    // Without a change there is nothing to select with: every test runs.
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked"
+    );
+
+    // A change of `lib-a` can affect its own tests and those of `app`.
     fs::write(
         dir.join("crates/lib-a/src/lib.rs"),
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
@@ -2450,7 +2450,32 @@ fn test_affected_tests_narrow_the_workspace_test_command() {
     .unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --exclude other -- --nocapture"
+        "cargo test --workspace --locked --exclude other"
+    );
+    // The command that runs is the one displayed: cargo starts the tests of
+    // `lib-a` and `app`, not those of `other`.
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "acme#test", "--", "--nocapture"],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "test failed: {combined}");
+    assert!(
+        combined.contains("affected tests: acme#test runs the tests of 2 of 3 crates"),
+        "the narrowing is reported: {combined}"
+    );
+    assert!(
+        combined.contains("deps/lib_a-") && combined.contains("deps/app-"),
+        "the affected crates are tested: {combined}"
+    );
+    assert!(
+        !combined.contains("deps/other-"),
+        "an unaffected crate is not tested: {combined}"
     );
     common::git(dir, &["checkout", "--", "crates/lib-a/src/lib.rs"]);
 
@@ -2462,17 +2487,30 @@ fn test_affected_tests_narrow_the_workspace_test_command() {
     .unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --exclude lib-a --exclude other -- --nocapture"
+        "cargo test --workspace --locked --exclude lib-a --exclude other"
     );
     common::git(dir, &["checkout", "--", "crates/app/src/main.rs"]);
 
-    // Without a change no test is selected, and the task has no command.
+    // A change that can affect no test: the task has no command.
+    fs::write(dir.join("NOTES.md"), "Notes.\n").unwrap();
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
 
-    // Without the flag the command is the one of turbo.json.
-    write_turbo_json(false);
-    assert_eq!(
-        workspace_test_command(dir),
-        "cargo test --workspace -- --nocapture"
-    );
+    // A `command` of turbo.json runs as it is written.
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+  "futureFlags": {
+    "experimentalCargoWorkspaces": true,
+    "experimentalTaskCommand": true
+  },
+  "tasks": {
+    "acme#test": {
+      "command": ["cargo", "test", "--workspace"]
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(workspace_test_command(dir), "cargo test --workspace");
 }

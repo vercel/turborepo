@@ -349,17 +349,17 @@ fn selection(mut cmd: AffectedCmd) -> Result<Document, Error> {
 /// to `head`, or to the working tree: turbo's `SCM::changed_files` lists
 /// them (from the merge base to `head`, and from `head` to the working tree),
 /// with the status layer of [`ScmChanges`]. An error here, or later in the
-/// diff, selects every test.
+/// diff, selects every test. Returns the number of changed files.
 fn scm_changes(
     repo: &Repo<'_>,
     cmd: &mut AffectedCmd,
     base: Option<&str>,
     head: Option<&str>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let source = ScmChanges::new(repo.root, repo.scm, base, head);
-    source.changes()?;
+    let changed = source.changes()?.changes.len();
     cmd.change_source = Some(Arc::new(source));
-    Ok(())
+    Ok(changed)
 }
 
 /// The `SCM::changed_files` queries [`affected`] and [`explain`] make for
@@ -382,26 +382,70 @@ pub fn prefetch_requests(
 /// Selects the tests a change affects.
 #[tracing::instrument(skip_all)]
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {
+    match select(repo, req, false)? {
+        Selection::Tests(tests) => Ok(tests),
+        Selection::Unknown(why) => everything(repo, req, &why),
+    }
+}
+
+/// [`affected`] for a caller that narrows what it runs to the selection, and
+/// runs everything without one. `None`: there is nothing to narrow with.
+/// That is without a change (a checkout of the base itself with a clean
+/// working tree), and when the changes cannot be read. [`affected`] lists
+/// every test then, which takes the graph; this does not build it.
+#[tracing::instrument(skip_all)]
+pub fn affected_by_changes(
+    repo: &Repo<'_>,
+    req: &AffectedRequest,
+) -> Result<Option<AffectedTests>, Error> {
+    match select(repo, req, true)? {
+        Selection::Tests(tests) => Ok(Some(tests)),
+        Selection::Unknown(why) => {
+            tracing::debug!("no selection: {why}");
+            Ok(None)
+        }
+    }
+}
+
+/// What [`select`] found.
+enum Selection {
+    Tests(AffectedTests),
+    /// No selection could be made, for this reason.
+    Unknown(String),
+}
+
+/// The selection of `req`. With `needs_change`, no change is a reason for no
+/// selection; else it selects no test.
+fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<Selection, Error> {
     supported()?;
     check_tests(req)?;
     check_refs(req)?;
     host_defaults();
     if let Some(why) = unsupported_config(repo) {
-        return everything(repo, req, &why);
+        return Ok(Selection::Unknown(why));
     }
     let mut cmd = command(repo, req);
-    match &req.changes {
+    let changed = match &req.changes {
         Changes::Files(files) => {
             cmd.changed = files
                 .iter()
                 .map(|f| abs(repo, f).to_string_lossy().into_owned())
                 .collect();
+            files.len()
         }
         Changes::Scm { base, head } => {
-            if let Err(e) = scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
-                return everything(repo, req, &format!("the changes cannot be read: {e}"));
+            match scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    return Ok(Selection::Unknown(format!(
+                        "the changes cannot be read: {e}"
+                    )));
+                }
             }
         }
+    };
+    if needs_change && changed == 0 {
+        return Ok(Selection::Unknown("there is no change".to_owned()));
     }
     let doc = selection(cmd)?;
     if doc.run == Run::All {
@@ -410,13 +454,18 @@ pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests,
             // other failure (a bad request, a graph that cannot be built) is an
             // error.
             if doc.reason.code == "diff-unreadable" {
-                return everything(repo, req, &doc.reason.detail);
+                return Ok(Selection::Unknown(doc.reason.detail));
             }
             return Err(Error::Failed(doc.reason.detail));
         }
-        return Ok(report(repo, req, &doc, Some(&doc.reason.detail)));
+        return Ok(Selection::Tests(report(
+            repo,
+            req,
+            &doc,
+            Some(&doc.reason.detail),
+        )));
     }
-    Ok(report(repo, req, &doc, None))
+    Ok(Selection::Tests(report(repo, req, &doc, None)))
 }
 
 /// Every test, each with `AllTestsChanged { description }`.
@@ -688,6 +737,7 @@ fn explained_changes(
             Ok(())
         }
         Changes::Scm { base, head } => scm_changes(repo, cmd, base.as_deref(), head.as_deref())
+            .map(|_| ())
             .map_err(|e| {
                 Error::Failed(format!(
                     "the changes cannot be read: {e} (every test is selected)"

@@ -195,6 +195,27 @@ impl NativeTask {
         self
     }
 
+    /// This task with `arguments` added to its command: after the command's
+    /// own arguments, and before pass-through arguments that follow them.
+    /// The displayed command gets them too, so that it stays the command
+    /// that runs. A task without a command is returned as it is.
+    pub fn with_added_arguments(mut self, arguments: &[String]) -> Self {
+        if arguments.is_empty() {
+            return self;
+        }
+        let NativeTaskExecution::Command(template) = &mut self.execution else {
+            return self;
+        };
+        template.arguments.suffix.extend_from_slice(arguments);
+        if let Some(display) = &mut self.display {
+            for argument in arguments {
+                display.push(' ');
+                display.push_str(argument);
+            }
+        }
+        self
+    }
+
     /// Construct a synthesized native command task (not package-authored).
     pub fn command_task(
         name: impl Into<String>,
@@ -895,6 +916,70 @@ mod tests {
         );
         assert_eq!(command.cwd, root);
         assert_eq!(command.serial_group.as_deref(), Some("tool"));
+    }
+
+    #[test]
+    fn added_arguments_follow_the_commands_own_and_are_displayed() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let binary = std::path::Path::new(if cfg!(windows) {
+            r"C:\bin\cargo.exe"
+        } else {
+            "/bin/cargo"
+        });
+        let pass_through = ["--nocapture".to_string()];
+        let added = ["--exclude".to_string(), "other".to_string()];
+        let task = NativeTask::command_task(
+            "test",
+            "cargo test --workspace --locked".into(),
+            NativeCommandProgram::Tool("cargo".into()),
+            NativeCommandArguments {
+                prefix: vec!["test".into(), "--workspace".into()],
+                pass_through_placement: PassThroughPlacement::AfterSuffix,
+                pass_through_separator: Some(PassThroughSeparator::Fixed("--".into())),
+                suffix: vec!["--locked".into()],
+            },
+            Some("cargo".into()),
+            WorkingDirectoryPolicy::RepositoryRoot,
+        );
+        assert_eq!(task.clone().with_added_arguments(&[]), task);
+        let task = task.with_added_arguments(&added);
+        assert_eq!(
+            task.display(),
+            Some("cargo test --workspace --locked --exclude other")
+        );
+        let directory = turbopath::AnchoredSystemPath::new("").unwrap();
+        let context = PackageTaskContext::new_for_test(
+            PackageName::from("acme"),
+            &root,
+            directory,
+            PackageTaskContextKind::Package,
+            None,
+        );
+        let command = resolve_task_command(
+            &context,
+            &task,
+            None,
+            None,
+            Some(binary),
+            Some(&pass_through),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            command.args,
+            [
+                "test",
+                "--workspace",
+                "--locked",
+                "--exclude",
+                "other",
+                "--",
+                "--nocapture"
+            ]
+            .map(OsString::from)
+        )
     }
 
     #[test]

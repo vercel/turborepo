@@ -591,38 +591,6 @@ When enabled, Turborepo will honor the `experimentalObservability.otel` configur
 
 [Visit the Experimental observability section to learn more](#experimental-observability).
 
-#### `experimentalAffectedTests`
-
-Default: `false`
-
-Run only the tests that a change can affect. When enabled, `turbo run` asks [`turbo trace`](/docs/reference/trace) which tests the changes since the base revision can affect, and narrows the test tasks whose command it knows how to narrow.
-
-```jsonc title="./turbo.json"
-{
-  "futureFlags": {
-    "experimentalCargoWorkspaces": true,
-    "experimentalTaskCommand": true,
-    "experimentalAffectedTests": true,
-  },
-  "tasks": {
-    "acme-rust#test": {
-      "command": ["cargo", "test", "--workspace", "--locked"],
-    },
-  },
-}
-```
-
-| `command` of the task                                      | With the flag                                                                                                      |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `cargo test --workspace`, `cargo nextest run --workspace` | `--exclude <crate>` is added for every crate without a selected test. The task does not run when no crate has one. |
-| Anything else                                              | Unchanged.                                                                                                         |
-
-The changes are those that [`turbo trace affected`](/docs/reference/trace#turbo-trace-affected) reads without flags: from [`TURBO_SCM_BASE`](/docs/reference/system-environment-variables#turbo_scm_base) (else the merge base with `main`) to [`TURBO_SCM_HEAD`](/docs/reference/system-environment-variables#turbo_scm_head) (else the working tree).
-
-The added arguments are part of the task's command, so they are part of its hash and appear in `--dry` output. A crate with one selected test runs all of its tests. Every test runs on Windows, where `turbo trace` is not supported yet, and whenever the selection fails or selects every test.
-
-[Visit the `turbo trace` reference to learn more](/docs/reference/trace#in-turbo-run).
-
 ### `tags` <ExperimentalBadge>Experimental</ExperimentalBadge>
 
 ```jsonc title="./apps/web/turbo.json"
