@@ -542,3 +542,36 @@ fn unterminated_input_reports_parse_incomplete() {
     assert_eq!(sink.refs().len(), 1);
     assert_eq!(sink.diagnostics().len(), 1);
 }
+
+#[test]
+fn deeply_nested_parens_and_path_constructors_emit_overflow_without_stack_overflow() {
+    let options = options();
+    let interner = PathInterner::new();
+    let p = Path::new("/p/src/lib.rs");
+    let cx = ExtractCx {
+        file: interner.intern(p),
+        path: p,
+        options: &options,
+    };
+    for src in [
+        format!(
+            "const _: &str = \"CARGO_MANIFEST_DIR\"; fn f() {{ let _ = {}1{}; }}\n",
+            "(".repeat(10_000),
+            ")".repeat(10_000)
+        ),
+        format!(
+            "fn f() {{ let _ = {}env!(\"CARGO_MANIFEST_DIR\"){}; }}\n",
+            "Path::new(".repeat(2_000),
+            ")".repeat(2_000)
+        ),
+    ] {
+        let mut sink = RefSink::new();
+        RustLanguage::new().extract(src.as_bytes(), &cx, &mut sink);
+        let overflowed = sink
+            .take_facts()
+            .iter()
+            .filter_map(|f| turborepo_trace_core::names::decode(f))
+            .any(|d| d.overflow);
+        assert!(overflowed, "expected overflow fact for deeply nested input");
+    }
+}

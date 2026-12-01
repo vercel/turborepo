@@ -15,7 +15,7 @@
 //! | Fact | Source |
 //! |---|---|
 //! | a name | every string literal (plain, raw, byte and C strings). In a macro call the placeholders of a format string are holes ([`HOLE`]): `format!("configs/{name}.yaml")` names `configs` |
-//! | a bare word | the literal is a direct argument of a function that takes pieces of a path (`.join`, `.push`, `Path::new`, `PathBuf::from`, `fs::read`, `File::open`, ...; by name, on any receiver): `dir.join("fixtures").join(name)`. Consecutive literal arguments and chained literal joins are one literal, joined with `/`: `dir.join("src").join("routes.rs")` is `src/routes.rs`, which names far less than `src` |
+//! | a bare word | the literal is a direct argument of a function that takes pieces of a path (`.join`, `.push`, `Path::new`, `PathBuf::from`, `fs::read`, `File::open`, ...; by name, on any receiver): `dir.join("fixtures").join(name)`. Consecutive literal arguments of a joining call (or its segment list) and chained literal joins are one literal, joined with `/`: `dir.join("src").join("routes.rs")` is `src/routes.rs`, which names far less than `src` |
 //! | [`Names::anchored`] | a use of the crate's own location: `env!("CARGO_MANIFEST_DIR")`, `std::env::var("CARGO_MANIFEST_DIR")` and `file!()`. See "Where the location goes" |
 //! | [`Names::cwd`] | `std::env::current_dir` (not `command.current_dir(dir)`, which sets that of a process it starts), a string that is the working directory (`"."`, `"./"`; not one that is only held against other text or joined onto a path: `name.starts_with("./")`, `"." => …`, `dir.join(".")`), and every file with tests (see "Tests run in the package directory") |
 //! | [`Names::ups`] | the parent steps that are not part of a followed path: `..` segments of the strings (not of one that is only compared: `".." => …`), `.parent()` and `.pop()` (not on a name declared as a collection: `let mut queue = vec![…]`), `Path::parent`, `Component::ParentDir`; `.ancestors()` reaches any directory above |
@@ -382,6 +382,12 @@ struct Use {
     rel: String,
 }
 
+/// Maximum nesting of `(…)`, `concat!(…)` and path constructors in
+/// [`Scan::path`]: matches the expression evaluator in `extract.rs`. Deeper
+/// expressions are not descended further and conservatively overflow the
+/// file's names.
+const MAX_PATH_DEPTH: usize = 16;
+
 /// Where the crate's location goes, and the tokens that are part of a followed
 /// path (their parent steps and strings are the path's, not the file's).
 struct Followed {
@@ -393,6 +399,28 @@ struct Followed {
     functions: Vec<Function>,
     /// `None`: the file does not use its location.
     modules: Option<Modules>,
+    /// Tokens where [`Scan::path`] exhausted [`MAX_PATH_DEPTH`].
+    overflow: Vec<usize>,
+}
+
+/// What [`Scan::path`] found at a token.
+enum PathMatch {
+    /// No followed path starts here.
+    None,
+    /// A followed path: its directory relative to the crate, whether every
+    /// part was followed, and the token after it.
+    Path(String, bool, usize),
+    /// Nesting exceeded [`MAX_PATH_DEPTH`].
+    Overflow,
+}
+
+/// An enclosing wrapper pushed while [`Scan::path`] descends iteratively.
+enum PathFrame {
+    /// `(…)`, `Path::new(…)`, `PathBuf::from(…)`, `String::from(…)`,
+    /// `OsStr::new(…)`, `OsString::from(…)`: opened at `open`.
+    Group(usize),
+    /// `concat!(…)`: opened at `open`.
+    Concat(usize),
 }
 
 /// The module of a token that is in no inline module: the file.
@@ -534,6 +562,7 @@ impl<'a> Scan<'a> {
             .find(|(at, _)| has(*at))
             .map(|(_, line)| *line)
             .or_else(|| tests.then_some(1));
+        names.overflow |= parts.followed.overflow.iter().any(|&at| has(at));
         names
     }
 
@@ -739,12 +768,21 @@ impl<'a> Scan<'a> {
                     ..plain
                 }
             }
-            // A list of segments handed to a path function: `join_components(&["a",
-            // "b"])`.
-            _ if b.is_punct(b'[') && outer.is_some_and(|g| g.role == Role::Path) => Group {
-                role: Role::Path,
-                ..plain
-            },
+            // A list of segments handed to a joining path function:
+            // `join_components(&["a", "b"])`.
+            _ if b.is_punct(b'[')
+                && outer.is_some_and(|g| {
+                    g.role == Role::Path
+                        && self.callee(g.open).is_some_and(|(name, is_macro, _)| {
+                            !is_macro && (JOIN_FNS.contains(&name) || name == "join_components")
+                        })
+                }) =>
+            {
+                Group {
+                    role: Role::Path,
+                    ..plain
+                }
+            }
             _ => plain,
         }
     }
@@ -920,9 +958,11 @@ impl<'a> Scan<'a> {
     }
 
     /// Whether the path argument at `i` (in the group opened at `open`) goes on
-    /// where the literal `last` ends: the next literal argument of the same
-    /// call, or the literal argument of a join called on the result of a
-    /// join (`.join("a").join("b")`).
+    /// where the literal `last` ends: the next literal argument of a joining
+    /// call or its segment list (`join("a", "b")`, `join_components(&["a",
+    /// "b"])`), or the literal argument of a join called on the result of a
+    /// join (`.join("a").join("b")`). Multi-path functions such as `copy(from,
+    /// to)` and `rename(from, to)` take independent paths and are not joined.
     fn continues(&self, last: Option<&Literal>, i: usize, open: usize) -> bool {
         let Some(last) = last else {
             return false;
@@ -931,8 +971,12 @@ impl<'a> Scan<'a> {
             return false;
         }
         if last.group == open {
+            let joins = self.punct(open, b'[')
+                || self.callee(open).is_some_and(|(name, is_macro, _)| {
+                    !is_macro && (JOIN_FNS.contains(&name) || name == "join_components")
+                });
             // Only separators between the two.
-            return (last.tok + 1..i).all(|k| self.punct(k, b',') || self.punct(k, b'&'));
+            return joins && (last.tok + 1..i).all(|k| self.punct(k, b',') || self.punct(k, b'&'));
         }
         // `"a") . join ( "b"`.
         last.joined
@@ -1046,6 +1090,7 @@ impl<'a> Scan<'a> {
             sites: Vec::new(),
             functions: Vec::new(),
             modules: None,
+            overflow: Vec::new(),
         };
         if !ANCHORS
             .iter()
@@ -1061,10 +1106,14 @@ impl<'a> Scan<'a> {
         for i in 0..self.toks.len() {
             if matches!(self.ident(i), Some("const" | "static"))
                 && let Some((name, start)) = self.binding(i)
-                && let Some((rel, true, end)) = self.path(start, &cx, &mut Vec::new())
-                && self.punct(end, b';')
             {
-                cx.items.insert(name, rel);
+                match self.path(start, &cx, &mut Vec::new()) {
+                    PathMatch::Path(rel, true, end) if self.punct(end, b';') => {
+                        cx.items.insert(name, rel);
+                    }
+                    PathMatch::Overflow => out.overflow.push(start),
+                    _ => {}
+                }
             }
         }
         // The functions that return a path: `fn fixtures() -> PathBuf { … }`. A call
@@ -1091,12 +1140,15 @@ impl<'a> Scan<'a> {
         for _ in 0..4 {
             let mut added = false;
             for f in &candidates {
-                if !cx.returns.contains_key(&f.name)
-                    && let Some((rel, true, end)) = self.path(f.open + 1, &cx, &mut Vec::new())
-                    && end == f.close
-                {
-                    cx.returns.insert(f.name.clone(), rel);
-                    added = true;
+                if !cx.returns.contains_key(&f.name) {
+                    match self.path(f.open + 1, &cx, &mut Vec::new()) {
+                        PathMatch::Path(rel, true, end) if end == f.close => {
+                            cx.returns.insert(f.name.clone(), rel);
+                            added = true;
+                        }
+                        PathMatch::Overflow => out.overflow.push(f.open + 1),
+                        _ => {}
+                    }
                 }
             }
             if !added {
@@ -1159,9 +1211,17 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let mut used = Vec::new();
-            let Some((mut rel, exact, end)) = self.path(start, &cx, &mut used) else {
-                i += 1;
-                continue;
+            let (mut rel, exact, end) = match self.path(start, &cx, &mut used) {
+                PathMatch::Path(rel, exact, end) => (rel, exact, end),
+                PathMatch::Overflow => {
+                    out.overflow.push(start);
+                    i += 1;
+                    continue;
+                }
+                PathMatch::None => {
+                    i += 1;
+                    continue;
+                }
             };
             for k in used {
                 if let Some(u) = out.used.get_mut(k) {
@@ -1743,45 +1803,157 @@ impl<'a> Scan<'a> {
     /// when it leaves what is followed (relative to the crate's directory),
     /// whether every part of it was a literal, and the token after it.
     /// `used` gets the tokens that are part of the path.
-    fn path(
-        &self,
-        i: usize,
-        cx: &Bindings,
-        used: &mut Vec<usize>,
-    ) -> Option<(String, bool, usize)> {
+    ///
+    /// Uses an explicit stack bounded by [`MAX_PATH_DEPTH`] instead of
+    /// recursion so deeply nested parentheses, `concat!(…)` calls, or path
+    /// constructors cannot overflow the call stack.
+    fn path(&self, i: usize, cx: &Bindings, used: &mut Vec<usize>) -> PathMatch {
+        let mut frames: Vec<PathFrame> = Vec::new();
         let mut at = i;
-        while self.punct(at, b'&') {
-            at += 1;
-        }
-        let (mut rel, mut exact, mut at) = self.primary(at, cx, used)?;
-        // The methods called on it, while every part of it is known.
-        while exact {
-            if self.punct(at, b'?') {
+        let (mut rel, mut exact, mut end) = loop {
+            while self.punct(at, b'&') {
+                at += 1;
+            }
+            // `(…)`.
+            if self.punct(at, b'(') {
+                if frames.len() >= MAX_PATH_DEPTH {
+                    return PathMatch::Overflow;
+                }
+                frames.push(PathFrame::Group(at));
                 at += 1;
                 continue;
             }
-            if !self.punct(at, b'.') {
+            // The last segment of a path of identifiers: `std::env::var`, `Path::new`.
+            let mut last = at;
+            if self.ident(last).is_none() {
+                return PathMatch::None;
+            }
+            while self.punct(last + 1, b':')
+                && self.punct(last + 2, b':')
+                && self.ident(last + 3).is_some()
+            {
+                last += 3;
+            }
+            let Some(name) = self.ident(last) else {
+                return PathMatch::None;
+            };
+            let qualifier = (last > at).then(|| self.ident(last - 3)).flatten();
+            // `env!("CARGO_MANIFEST_DIR")`, `file!()`, `concat!(…)`.
+            if self.punct(last + 1, b'!') {
+                let open = last + 2;
+                match name {
+                    "env" if self.text(open + 1).as_deref() == Some(MANIFEST_DIR) => {
+                        break (String::new(), true, self.matching(open) + 1);
+                    }
+                    // The file itself, taken as the crate's directory: not followed, so that
+                    // its parent steps count for the file (they lead up from there).
+                    "file" if self.punct(open + 1, b')') => {
+                        break (String::new(), false, open + 2);
+                    }
+                    "concat"
+                        if matches!(
+                            self.toks.get(open).map(|t| t.kind),
+                            Some(TokKind::Punct(b'(' | b'[' | b'{'))
+                        ) =>
+                    {
+                        if frames.len() >= MAX_PATH_DEPTH {
+                            return PathMatch::Overflow;
+                        }
+                        frames.push(PathFrame::Concat(open));
+                        at = open + 1;
+                        continue;
+                    }
+                    _ => return PathMatch::None,
+                }
+            }
+            if self.punct(last + 1, b'(') {
+                let open = last + 1;
+                match name {
+                    // `std::env::var("CARGO_MANIFEST_DIR")`: what cargo sets when it runs
+                    // the test.
+                    "var" | "var_os" if self.text(open + 1).as_deref() == Some(MANIFEST_DIR) => {
+                        break (String::new(), true, self.matching(open) + 1);
+                    }
+                    // `Path::new(…)`, `PathBuf::from(…)`, `String::from(…)`.
+                    "new" | "from"
+                        if qualifier.is_some_and(|q| {
+                            q.contains("Path") || matches!(q, "String" | "OsStr" | "OsString")
+                        }) =>
+                    {
+                        if frames.len() >= MAX_PATH_DEPTH {
+                            return PathMatch::Overflow;
+                        }
+                        frames.push(PathFrame::Group(open));
+                        at = open + 1;
+                        continue;
+                    }
+                    // A function of this file that returns a followed path.
+                    _ if last == at && self.punct(open + 1, b')') && !self.declared(at) => {
+                        let Some(rel) = cx.returns.get(name) else {
+                            return PathMatch::None;
+                        };
+                        break (rel.clone(), true, open + 2);
+                    }
+                    _ => return PathMatch::None,
+                }
+            }
+            // A name that holds a followed path.
+            if last == at && !self.punct(at + 1, b':') && !self.declared(at) {
+                let Some(rel) = cx.get(name) else {
+                    return PathMatch::None;
+                };
+                break (rel.clone(), true, at + 1);
+            }
+            return PathMatch::None;
+        };
+
+        loop {
+            self.methods(&mut rel, &mut exact, &mut end, used);
+            match frames.pop() {
+                None => return PathMatch::Path(rel, exact, end),
+                Some(PathFrame::Group(open)) => {
+                    (rel, exact, end) = self.closed(rel, exact, end, self.matching(open));
+                }
+                Some(PathFrame::Concat(open)) => {
+                    let Some(next) = self.concat_tail(rel, exact, end, open, used) else {
+                        return PathMatch::None;
+                    };
+                    (rel, exact, end) = next;
+                }
+            }
+        }
+    }
+
+    /// Follows chained methods called on a path while every part of it is
+    /// known.
+    fn methods(&self, rel: &mut String, exact: &mut bool, at: &mut usize, used: &mut Vec<usize>) {
+        while *exact {
+            if self.punct(*at, b'?') {
+                *at += 1;
+                continue;
+            }
+            if !self.punct(*at, b'.') {
                 break;
             }
-            let Some(method) = self.ident(at + 1) else {
+            let Some(method) = self.ident(*at + 1) else {
                 break;
             };
-            if !self.punct(at + 2, b'(') {
+            if !self.punct(*at + 2, b'(') {
                 break;
             }
-            let close = self.matching(at + 2);
-            let argument = at + 3;
+            let close = self.matching(*at + 2);
+            let argument = *at + 3;
             let literal = (close == argument + 1 && self.is_str(argument))
                 .then(|| self.text(argument))
                 .flatten();
             match (method, literal) {
                 (name, Some(segment)) if JOIN_FNS.contains(&name) && !segment.starts_with('/') => {
-                    rel = join(&rel, &segment);
+                    *rel = join(rel, &segment);
                     used.push(argument);
                 }
                 ("parent", None) if close == argument => {
-                    rel = join(&rel, "..");
-                    used.push(at + 1);
+                    *rel = join(rel, "..");
+                    used.push(*at + 1);
                 }
                 // `.and_then(Path::parent)`.
                 ("and_then" | "map", None)
@@ -1790,7 +1962,7 @@ impl<'a> Scan<'a> {
                         && self.punct(argument + 2, b':')
                         && self.ident(argument + 3) == Some("parent") =>
                 {
-                    rel = join(&rel, "..");
+                    *rel = join(rel, "..");
                     used.push(argument + 3);
                 }
                 (name, _) if SAME_PATH.contains(&name) => {}
@@ -1799,19 +1971,54 @@ impl<'a> Scan<'a> {
                 // still where it goes: `.join(format!("fixtures/{name}.json"))`.
                 (name, None) if JOIN_FNS.contains(&name) => {
                     if let Some(prefix) = self.format_prefix(argument) {
-                        rel = join(&rel, &prefix);
+                        *rel = join(rel, &prefix);
                     }
-                    exact = false;
+                    *exact = false;
                     break;
                 }
                 _ => {
-                    exact = false;
+                    *exact = false;
                     break;
                 }
             }
-            at = close + 1;
+            *at = close + 1;
         }
-        Some((rel, exact, at))
+    }
+
+    /// Finishes `concat!(<path>, "literal", …)` opened at `open` once its first
+    /// argument has been followed to `(rel, exact, at)`.
+    fn concat_tail(
+        &self,
+        rel: String,
+        exact: bool,
+        mut at: usize,
+        open: usize,
+        used: &mut Vec<usize>,
+    ) -> Option<(String, bool, usize)> {
+        let close = self.matching(open);
+        // The literals that follow are the rest of the path.
+        let mut rest = String::new();
+        let mut literals = Vec::new();
+        while exact && self.punct(at, b',') && self.is_str(at + 1) {
+            rest.push_str(&self.text(at + 1)?);
+            literals.push(at + 1);
+            at += 2;
+        }
+        if self.punct(at, b',') {
+            at += 1;
+        }
+        if at != close || !rest.starts_with('/') {
+            // Text that is not followed, or that goes on in the last segment:
+            // the path is somewhere below the directory around it.
+            let around = if rest.is_empty() || rest.starts_with('/') {
+                rel
+            } else {
+                join(&rel, "..")
+            };
+            return Some((around, false, if at == close { close + 1 } else { at }));
+        }
+        used.extend(literals);
+        Some((join(&rel, rest.trim_start_matches('/')), true, close + 1))
     }
 
     /// The directories that the format string of `format!(…)` at token `i`
@@ -1829,102 +2036,6 @@ impl<'a> Scan<'a> {
         let (dirs, _) = literal.rsplit_once('/')?;
         (!dirs.is_empty() && !dirs.starts_with('/') && !dirs.split('/').any(|s| s == ".."))
             .then(|| dirs.to_owned())
-    }
-
-    /// The start of a path from the crate's location at token `i`.
-    fn primary(
-        &self,
-        i: usize,
-        cx: &Bindings,
-        used: &mut Vec<usize>,
-    ) -> Option<(String, bool, usize)> {
-        // `(…)`.
-        if self.punct(i, b'(') {
-            let (rel, exact, end) = self.path(i + 1, cx, used)?;
-            return Some(self.closed(rel, exact, end, self.matching(i)));
-        }
-        // The last segment of a path of identifiers: `std::env::var`, `Path::new`.
-        let mut last = i;
-        self.ident(last)?;
-        while self.punct(last + 1, b':')
-            && self.punct(last + 2, b':')
-            && self.ident(last + 3).is_some()
-        {
-            last += 3;
-        }
-        let name = self.ident(last)?;
-        let qualifier = (last > i).then(|| self.ident(last - 3)).flatten();
-        // `env!("CARGO_MANIFEST_DIR")`, `file!()`, `concat!(…)`.
-        if self.punct(last + 1, b'!') {
-            let open = last + 2;
-            return match name {
-                "env" if self.text(open + 1).as_deref() == Some(MANIFEST_DIR) => {
-                    Some((String::new(), true, self.matching(open) + 1))
-                }
-                // The file itself, taken as the crate's directory: not followed, so that
-                // its parent steps count for the file (they lead up from there).
-                "file" if self.punct(open + 1, b')') => Some((String::new(), false, open + 2)),
-                "concat" => {
-                    let (rel, exact, mut at) = self.path(open + 1, cx, used)?;
-                    let close = self.matching(open);
-                    // The literals that follow are the rest of the path.
-                    let mut rest = String::new();
-                    let mut literals = Vec::new();
-                    while exact && self.punct(at, b',') && self.is_str(at + 1) {
-                        rest.push_str(&self.text(at + 1)?);
-                        literals.push(at + 1);
-                        at += 2;
-                    }
-                    if self.punct(at, b',') {
-                        at += 1;
-                    }
-                    if at != close || !rest.starts_with('/') {
-                        // Text that is not followed, or that goes on in the last segment:
-                        // the path is somewhere below the directory around it.
-                        let around = if rest.is_empty() || rest.starts_with('/') {
-                            rel
-                        } else {
-                            join(&rel, "..")
-                        };
-                        return Some((around, false, if at == close { close + 1 } else { at }));
-                    }
-                    used.extend(literals);
-                    Some((join(&rel, rest.trim_start_matches('/')), true, close + 1))
-                }
-                _ => None,
-            };
-        }
-        if self.punct(last + 1, b'(') {
-            let open = last + 1;
-            return match name {
-                // `std::env::var("CARGO_MANIFEST_DIR")`: what cargo sets when it runs
-                // the test.
-                "var" | "var_os" if self.text(open + 1).as_deref() == Some(MANIFEST_DIR) => {
-                    Some((String::new(), true, self.matching(open) + 1))
-                }
-                // `Path::new(…)`, `PathBuf::from(…)`, `String::from(…)`.
-                "new" | "from"
-                    if qualifier.is_some_and(|q| {
-                        q.contains("Path") || matches!(q, "String" | "OsStr" | "OsString")
-                    }) =>
-                {
-                    let (rel, exact, end) = self.path(open + 1, cx, used)?;
-                    Some(self.closed(rel, exact, end, self.matching(open)))
-                }
-                // A function of this file that returns a followed path.
-                _ if last == i && self.punct(open + 1, b')') && !self.declared(i) => {
-                    let rel = cx.returns.get(name)?;
-                    Some((rel.clone(), true, open + 2))
-                }
-                _ => None,
-            };
-        }
-        // A name that holds a followed path.
-        if last == i && !self.punct(i + 1, b':') && !self.declared(i) {
-            let rel = cx.get(name)?;
-            return Some((rel.clone(), true, i + 1));
-        }
-        None
     }
 
     /// A path that was followed inside a group up to the token `end`: the
@@ -2645,5 +2756,83 @@ fn walk(dir: &Path) {
         assert_eq!(join("", "../.."), "../..");
         assert_eq!(join("..", "../x/./y/"), "../../x/y");
         assert_eq!(join("a", "../../b"), "../b");
+    }
+
+    #[test]
+    fn independent_path_arguments_are_not_merged() {
+        assert_eq!(
+            shapes(r#"fn f() { copy("schemas/input.json", "cache/output.json"); }"#),
+            ["schemas/input.json", "cache/output.json"]
+        );
+        assert_eq!(
+            shapes(r#"fn f() { std::fs::copy("schemas/input.json", "cache/output.json"); }"#),
+            ["schemas/input.json", "cache/output.json"]
+        );
+        assert_eq!(
+            shapes(r#"fn f() { std::fs::rename("old/a.txt", "new/b.txt"); }"#),
+            ["old/a.txt", "new/b.txt"]
+        );
+        assert_eq!(
+            shapes(r#"fn f() { copy("fixtures", "out"); }"#),
+            ["fixtures", "out"]
+        );
+        assert_eq!(
+            shapes(r#"fn f() { join("src", "routes.rs"); }"#),
+            ["src/routes.rs"]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_path_expressions_do_not_overflow_stack() {
+        // Parentheses beyond the nesting limit trigger conservative overflow
+        // without overflowing the call stack.
+        let depth = 10_000;
+        let parens = format!(
+            "// CARGO_MANIFEST_DIR\nfn f() {{ let _ = {}1{}; }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let n = names(parens.as_bytes(), false);
+        assert!(n.overflow);
+
+        // Deeply nested path constructors.
+        let constructors = format!(
+            "fn f() {{ let _ = {}env!(\"CARGO_MANIFEST_DIR\"){}; }}\n",
+            "Path::new(".repeat(2_000),
+            ")".repeat(2_000)
+        );
+        let n = names(constructors.as_bytes(), false);
+        assert!(n.overflow);
+
+        // Deeply nested `concat!`.
+        let concats = format!(
+            "fn f() {{ let _ = {}env!(\"CARGO_MANIFEST_DIR\"){}; }}\n",
+            "concat!(".repeat(2_000),
+            ", \"/a\")".repeat(2_000)
+        );
+        let n = names(concats.as_bytes(), false);
+        assert!(n.overflow);
+
+        // Overflow inside `#[cfg(test)]` only marks the test build's names.
+        let in_test = format!(
+            "fn prod() {{ let _ = \"schemas/job.json\"; }}\n#[cfg(test)]\nmod tests {{\nfn t() {{ \
+             let _ = {}env!(\"CARGO_MANIFEST_DIR\"){}; }}\n}}\n",
+            "(".repeat(100),
+            ")".repeat(100)
+        );
+        let (always, tests) = names_by_build(in_test.as_bytes(), false);
+        assert!(!always.overflow);
+        assert!(tests.overflow);
+
+        // Normal nesting within the limit still follows the path cleanly.
+        let normal = r#"
+fn f() {
+    let p = (PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures"))).join("a");
+    read(p);
+}
+"#;
+        let n = names(normal.as_bytes(), false);
+        assert!(!n.overflow);
+        assert_eq!(anchored(normal), ["fixtures/a"]);
     }
 }

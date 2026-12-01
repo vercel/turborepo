@@ -87,6 +87,15 @@ impl Repo {
         .map(str::to_owned)
         .collect()
     }
+
+    /// The tasks matching `glob` that a change of `path` selects, default
+    /// policy.
+    fn affected_tasks(&self, glob: &str, path: &str) -> Vec<String> {
+        self.run(&["affected", "--tasks", glob, "--changed", path], &[])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 #[test]
@@ -158,4 +167,129 @@ fn the_tests_of_a_crate_run_in_its_directory() {
         r.affected("crates/report/tests/samples/report.txt"),
         [REPORT, RENDER]
     );
+}
+
+#[test]
+fn tasks_running_cargo_tests_receive_their_scoped_names() {
+    // 1. Native Cargo workspace tasks (`experimentalCargoWorkspaces`), where each
+    //    crate has its own `test` and `build` tasks.
+    let r = repo();
+    r.write(
+        "turbo.json",
+        r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": { "experimentalCargoWorkspaces": true },
+  "tasks": { "test": {}, "build": {} }
+}
+"#,
+    );
+    r.write(
+        "crates/loader/src/lib.rs",
+        r#"use std::path::Path;
+
+pub fn load(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn extra() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra")
+    }
+
+    #[test]
+    fn loads_outside_conventional_dirs() {
+        assert_eq!(load(&extra().join("one.txt")), "one\n");
+    }
+}
+"#,
+    );
+    r.write("extra/one.txt", "one\n");
+    r.write("crates/report/templates/other.txt", "other\n");
+    r.run(&["graph", "build"], &[]);
+    // `crates/report/templates/other.txt` is outside Cargo's conventional data
+    // directories and is only named by `report`'s `#[cfg(test)]` code.
+    assert_eq!(
+        r.affected_tasks("**#test", "crates/report/templates/other.txt"),
+        ["task:crates/report#test"]
+    );
+    assert_eq!(
+        r.affected_tasks("**#build", "crates/report/templates/other.txt"),
+        [""; 0]
+    );
+    // `extra/one.txt` is outside both the crate and Cargo's conventional data
+    // directories, reached only via `loader`'s test-only `CARGO_MANIFEST_DIR`.
+    assert_eq!(
+        r.affected_tasks("**#test", "extra/one.txt"),
+        ["task:crates/loader#test"]
+    );
+    assert_eq!(r.affected_tasks("**#build", "extra/one.txt"), [""; 0]);
+    // `crates/loader/notes.txt` is below `loader`'s package directory (where its
+    // tests run), not `report`'s.
+    assert_eq!(
+        r.affected_tasks("**#test", "crates/loader/notes.txt"),
+        ["task:crates/loader#test"]
+    );
+    assert_eq!(
+        r.affected_tasks("**#build", "crates/loader/notes.txt"),
+        [""; 0]
+    );
+    // Unrelated edits select no task.
+    assert_eq!(r.affected_tasks("**#test", "docs/notes.md"), [""; 0]);
+
+    // 2. A root package script running `cargo test` for the whole workspace.
+    let r = repo();
+    r.write(
+        "package.json",
+        r#"{
+  "name": "root",
+  "scripts": {
+    "test": "cargo test",
+    "build": "cargo build"
+  }
+}
+"#,
+    );
+    r.write("crates/report/templates/other.txt", "other\n");
+    r.write(
+        "crates/loader/src/lib.rs",
+        r#"use std::path::Path;
+
+pub fn load(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn extra() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra")
+    }
+
+    #[test]
+    fn loads_outside_conventional_dirs() {
+        assert_eq!(load(&extra().join("one.txt")), "one\n");
+    }
+}
+"#,
+    );
+    r.write("extra/one.txt", "one\n");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(
+        r.affected_tasks(".#*", "crates/report/templates/other.txt"),
+        ["task:.#test"]
+    );
+    assert_eq!(r.affected_tasks(".#*", "extra/one.txt"), ["task:.#test"]);
+    assert_eq!(
+        r.affected_tasks(".#*", "crates/loader/notes.txt"),
+        ["task:.#test"]
+    );
+    assert_eq!(r.affected_tasks(".#*", "docs/notes.md"), [""; 0]);
 }

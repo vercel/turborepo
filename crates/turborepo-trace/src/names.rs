@@ -1111,11 +1111,26 @@ pub(crate) fn apply<V: GraphView>(
         return added;
     }
     // The code that only a crate's own tests load: its names count for the
-    // entries of that crate, in a pass of their own with those names added.
+    // entries of that crate (its Rust tests, and any `--tasks` entry that runs
+    // its Cargo tests), in a pass of their own with those names added.
     let crates: Vec<(NodeId, String)> = entries
         .iter()
         .filter_map(|n| Some((n, crate::rustnames::crate_dir(g, n)?)))
         .collect();
+    const CARGO_TEST: &str = "cargo-test";
+    let task_nodes: Vec<NodeId> = entries.iter().filter(|&n| g.task(n).is_some()).collect();
+    let task_runs: Vec<(NodeId, crate::workflows::JobRuns)> = if task_nodes.is_empty() {
+        Vec::new()
+    } else {
+        let runs = crate::workflows::Runs::new(g);
+        task_nodes
+            .into_iter()
+            .map(|n| (n, runs.of(n)))
+            .filter(|(_, r)| {
+                r.every_test().is_some() || r.launches().any(|(fw, _)| fw == CARGO_TEST)
+            })
+            .collect()
+    };
     let mut scoped_added = 0;
     for (dir, files) in &layer.scoped {
         let of_crate = |set: &NodeSet| {
@@ -1127,19 +1142,54 @@ pub(crate) fn apply<V: GraphView>(
                     .map(|(n, _)| *n),
             )
         };
+        let tasks_of_crate = |set: &NodeSet| {
+            NodeSet::from_iter_in(
+                g.node_count(),
+                task_runs
+                    .iter()
+                    .filter(|(n, r)| {
+                        set.contains(*n)
+                            && (r.every_test().is_some()
+                                || r.launches().any(|(fw, launch_dir)| {
+                                    fw == CARGO_TEST
+                                        && crate::workflows::launch_matches(fw, launch_dir, dir)
+                                }))
+                    })
+                    .map(|(n, _)| *n),
+            )
+        };
         let mine = of_crate(entries);
-        if mine.iter().next().is_none() {
+        let task_mine = tasks_of_crate(entries);
+        if mine.iter().next().is_none() && task_mine.iter().next().is_none() {
             continue;
         }
         let mut index = layer.index.clone();
         for f in files {
             add_names(&mut index, f, false, &|_| true);
         }
-        scoped_added += merge(
-            g,
-            pass_with(&index, &mine, &of_crate(runtime_entries)),
-            report,
-        );
+        if mine.iter().next().is_some() {
+            scoped_added += merge(
+                g,
+                pass_with(&index, &mine, &of_crate(runtime_entries)),
+                report,
+            );
+        }
+        if task_mine.iter().next().is_some() {
+            // `cargo test` runs each crate's tests in the crate's directory, even
+            // when the task invoking cargo lives in another package (such as the
+            // workspace root). Anchor the crate's test-only working-directory uses
+            // at `dir` so task entries outside `dir` receive them too.
+            for f in files {
+                if let Some(line) = f.cwd {
+                    index.add_location(f.node, dir, line);
+                }
+            }
+            scoped_added += merge(
+                g,
+                pass_with(&index, &task_mine, &tasks_of_crate(runtime_entries)),
+                report,
+            );
+        }
     }
     added + scoped_added
 }
