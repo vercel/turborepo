@@ -119,8 +119,9 @@ pub const APIS: &[ApiEntry] = &[
 /// Version of what the cargo project model records, part of the
 /// language's `config_key`: a graph stored by an older model is not reused.
 /// (1: a crate's target directories are recorded for every file of the crate,
-/// also when the workspace's crate graph was the first to read the crate.)
-const MODEL_VERSION: u32 = 1;
+/// also when the workspace's crate graph was the first to read the crate. 2:
+/// the toolchain file is an input of every file of a first-party crate.)
+const MODEL_VERSION: u32 = 2;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.
@@ -132,9 +133,10 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     ..AssetRules::new(BOUNDARY)
 };
 
-/// Version of what the Rust extractor records about a file beyond its
-/// references (the names fact, [`names::names`]). Part of
-/// [`Language::config_key`], so a change to it extracts every file again.
+/// Version of what the Rust extractor records about a file: the names fact
+/// ([`names::names`]) and the test mark of its references
+/// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
+/// extracts every file again.
 const FACTS_VERSION: u32 = 1;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for

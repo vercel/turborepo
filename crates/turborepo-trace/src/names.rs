@@ -13,7 +13,9 @@
 //! (`turborepo_trace_core::names::TEST_TAG`; the Rust plugin does, for
 //! `#[cfg(test)]` items and test files). A package that depends on that package
 //! is built without the code, so those names are kept out of the index and
-//! added, per package, in a pass over that package's entries ([`apply`]).
+//! added, per package, in a pass over that package's entries ([`apply`]). So
+//! are all the names of a Rust file that is a module only behind
+//! `#[cfg(test)]` ([`crate::rustnames::test_modules`]).
 //!
 //! Data files (JSON, YAML, TOML) that source files read through an edge have
 //! names too. Their contents are not part of the graph, so their names are kept
@@ -877,10 +879,26 @@ pub(crate) fn build<V: GraphView>(
     settle(g, root, &mut per_file);
     let files = per_file.len();
     let mut names = 0;
-    for f in &per_file {
+    let mut scoped: std::collections::BTreeMap<String, Vec<FileNames>> =
+        std::collections::BTreeMap::new();
+    // A Rust file that is a module only behind `#[cfg(test)]` is code of its
+    // crate's own tests as a whole.
+    let test_modules = crate::rustnames::test_modules(engine);
+    for mut f in per_file {
         names += f.seen;
         let node = f.node;
-        add_names(&mut index, f, false, &|line| {
+        if test_modules.contains(node)
+            && let Some(dir) = crate::rustnames::crate_dir(g, node)
+        {
+            if !keys.dirs.contains(dir.as_str()) {
+                f.cwd = None;
+            }
+            if f.names_something() {
+                scoped.entry(dir).or_default().push(f);
+            }
+            continue;
+        }
+        add_names(&mut index, &f, false, &|line| {
             engine
                 .graph()
                 .uncertainties(node)
@@ -909,8 +927,6 @@ pub(crate) fn build<V: GraphView>(
         }
         Some((dir, f))
     });
-    let mut scoped: std::collections::BTreeMap<String, Vec<FileNames>> =
-        std::collections::BTreeMap::new();
     for (dir, f) in tests {
         names += f.seen;
         if f.names_something() {

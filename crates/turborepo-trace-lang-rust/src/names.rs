@@ -17,7 +17,7 @@
 //! | a name | every string literal (plain, raw, byte and C strings). In a macro call the placeholders of a format string are holes ([`HOLE`]): `format!("configs/{name}.yaml")` names `configs` |
 //! | a bare word | the literal is a direct argument of a function that takes pieces of a path (`.join`, `.push`, `Path::new`, `PathBuf::from`, `fs::read`, `File::open`, ...; by name, on any receiver): `dir.join("fixtures").join(name)`. Consecutive literal arguments and chained literal joins are one literal, joined with `/`: `dir.join("src").join("routes.rs")` is `src/routes.rs`, which names far less than `src` |
 //! | [`Names::anchored`] | a use of the crate's own location: `env!("CARGO_MANIFEST_DIR")`, `std::env::var("CARGO_MANIFEST_DIR")` and `file!()`. See "Where the location goes" |
-//! | [`Names::cwd`] | `std::env::current_dir`, a string that is the working directory (`"."`), and every file with tests (see "Tests run in the package directory") |
+//! | [`Names::cwd`] | `std::env::current_dir` (not `command.current_dir(dir)`, which sets that of a process it starts), a string that is the working directory (`"."`, `"./"`; not one that is only held against other text or joined onto a path: `name.starts_with("./")`, `"." => …`, `dir.join(".")`), and every file with tests (see "Tests run in the package directory") |
 //! | [`Names::ups`] | the parent steps that are not part of a followed path: `..` segments of the strings (not of one that is only compared: `".." => …`), `.parent()` and `.pop()` (not on a name declared as a collection: `let mut queue = vec![…]`), `Path::parent`, `Component::ParentDir`; `.ancestors()` reaches any directory above |
 //!
 //! # Where the location goes
@@ -40,7 +40,9 @@
 //!   is assigned again); `name.pop()` and `name.push("literal")` move the path
 //!   a `let` holds, and a loop that pops it reaches any directory above;
 //! - through a function without parameters whose body is such a path (`fn
-//!   fixtures() -> PathBuf { … }`), to its calls.
+//!   fixtures() -> PathBuf { … }`), or that only chooses between spellings of
+//!   the location (the variable as cargo sets it when the test runs, else as it
+//!   was when the test was built), to its calls.
 //!
 //! Where the path leaves what is followed (it is handed to a function, joined
 //! with a segment that is not a literal, returned) it names everything at or
@@ -54,8 +56,9 @@
 //! Code the path is handed to can raise it. The entry is raised by the parent
 //! steps of the functions it can be handed to (`Scan::reach`): the one it is
 //! used in, those that call that one for its result, those that one calls with
-//! arguments, and so on, by name, inside the inline module the use is in (the
-//! file, for a use outside one); and by the steps outside any function. The
+//! the path among the arguments (`Scan::hands_on`), and so on, by name, inside
+//! the inline module the use is in (the file, for a use outside one); and by
+//! the steps outside any function. The
 //! entry then says where it is ([`Anchored::raised`]): the query does not
 //! raise it by every parent step of the file, as it does for a language whose
 //! tests are files of their own.
@@ -75,8 +78,10 @@
 //! the tests of everything that links the library.
 //!
 //! A module in a file of its own that the crate only declares for tests
-//! (`#[cfg(test)] mod tests;`) does not say so itself: its names count for
-//! every crate that reaches the file.
+//! (`#[cfg(test)] mod tests;`) does not say so itself. Its declaration does:
+//! the extractor marks the reference (`RefFlags::TEST`), and the query takes
+//! all the names of a file that only such declarations reach as names of the
+//! crate's own tests.
 //!
 //! # Tests run in the package directory
 //!
@@ -215,6 +220,62 @@ const SAME_PATH: &[&str] = &[
     "borrow",
     "display",
     "canonicalize",
+];
+
+/// What a function that only spells the crate's location calls
+/// ([`Scan::only_the_location`]): the variable, and conversions of what it
+/// holds.
+const LOCATION_ONLY: &[&str] = &[
+    "std",
+    "env",
+    "var",
+    "var_os",
+    "path",
+    "ffi",
+    "Path",
+    "PathBuf",
+    "String",
+    "OsString",
+    "new",
+    "from",
+    "into",
+    "map",
+    "map_err",
+    "ok",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_else",
+    "to_path_buf",
+    "to_owned",
+    "to_string",
+    "Ok",
+    "Err",
+    "Some",
+];
+
+/// Methods that hold a string against other text without making a path of it.
+const TEXT_TESTS: &[&str] = &[
+    "starts_with",
+    "ends_with",
+    "strip_prefix",
+    "strip_suffix",
+    "trim_start_matches",
+    "trim_end_matches",
+    "contains",
+    "eq",
+    "ne",
+];
+
+/// How often the functions that hold the path are looked at before every
+/// call is taken to hand it on ([`Scan::hands_on`]).
+const HANDED_LOOKS: u8 = 3;
+
+/// Words that are no name of a value.
+const NO_VALUES: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "move", "mut", "pub", "ref", "return",
+    "static", "super", "true", "unsafe", "use", "where", "while", "bool", "char", "str", "u8",
+    "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
 ];
 
 /// What marks a file with tests ([`has_tests`]).
@@ -372,8 +433,10 @@ impl Modules {
 /// A function with a body.
 struct Function {
     name: String,
-    /// The `fn` keyword, the `{` and the `}` of the body.
+    /// The `fn` keyword, the `(` of the parameters, the `{` and the `}` of the
+    /// body.
     at: usize,
+    parameters: usize,
     open: usize,
     close: usize,
     /// `fn name()`.
@@ -710,7 +773,17 @@ impl<'a> Scan<'a> {
                         && self.punct(i + 2, b')'))
                         || (i > 1 && self.punct(i - 1, b':') && self.punct(i - 2, b':'));
                     match name {
-                        "current_dir" => out.cwd.push((i, self.line(t.start))),
+                        // `std::env::current_dir()`. Not the method that sets the
+                        // directory of a process that is started:
+                        // `command.current_dir(dir)`.
+                        "current_dir"
+                            if !(i > 0
+                                && self.punct(i - 1, b'.')
+                                && self.punct(i + 1, b'(')
+                                && !self.punct(i + 2, b')')) =>
+                        {
+                            out.cwd.push((i, self.line(t.start)))
+                        }
                         "parent" if called => out.steps.push((i, 1)),
                         "pop" if called && !self.pops_a_collection(i) => out.steps.push((i, 1)),
                         "ancestors" if called => out.steps.push((i, MAX_UPS)),
@@ -733,8 +806,19 @@ impl<'a> Scan<'a> {
                     } else {
                         text.into_owned()
                     };
-                    // The working directory itself.
-                    if matches!(value.as_str(), "." | "./") {
+                    // The working directory itself, unless the string is only held
+                    // against other text (`name.starts_with("./")`) or is a segment.
+                    if matches!(value.as_str(), "." | "./")
+                        && !self.compared(i)
+                        && !group.is_some_and(|g| {
+                            // Joined onto a path it adds nothing: `dir.join(".")`.
+                            self.callee(g.open).is_some_and(|(name, _, _)| {
+                                TEXT_TESTS.contains(&name)
+                                    || JOIN_FNS.contains(&name)
+                                    || name == "push"
+                            })
+                        })
+                    {
                         out.cwd.push((i, self.line(t.start)));
                     }
                     // A string that is only compared builds no path: `".." => …`.
@@ -943,6 +1027,7 @@ impl<'a> Scan<'a> {
                 out.push(Function {
                     name: name.to_owned(),
                     at: i,
+                    parameters,
                     open,
                     close: self.matching(open),
                     no_parameters: end == parameters + 1,
@@ -994,6 +1079,15 @@ impl<'a> Scan<'a> {
             .iter()
             .filter(|f| f.no_parameters && named.get(f.name.as_str()) == Some(&1))
             .collect();
+        // The functions that choose between two spellings of the location: the
+        // variable as cargo sets it for the test, else as it was for the build.
+        let mut spelled: HashMap<usize, &Function> = HashMap::new();
+        for f in &candidates {
+            if f.returns && !cx.returns.contains_key(&f.name) && self.only_the_location(f) {
+                cx.returns.insert(f.name.clone(), String::new());
+                spelled.insert(f.close, f);
+            }
+        }
         for _ in 0..4 {
             let mut added = false;
             for f in &candidates {
@@ -1102,6 +1196,10 @@ impl<'a> Scan<'a> {
                 && cx.returns.contains_key(&f.name)
             {
                 leaves = !self.private(f, &modules, occurrences.get(f.name.as_str()));
+            } else if let Some(f) = ends.last().and_then(|close| spelled.get(close)) {
+                // Every use in the body is the same directory, and one entry is
+                // kept for each: the first says it for a function others can call.
+                leaves = !self.private(f, &modules, occurrences.get(f.name.as_str()));
             }
             if leaves {
                 out.uses.push(Use { tok: start, rel });
@@ -1110,10 +1208,54 @@ impl<'a> Scan<'a> {
         }
         drop(bodies);
         drop(occurrences);
+        drop(spelled);
         drop(candidates);
         out.functions = functions;
         out.modules = Some(modules);
         out
+    }
+
+    /// Whether the body of `f` is the crate's location and nothing else, in
+    /// more than one expression:
+    ///
+    /// ```ignore
+    /// match std::env::var("CARGO_MANIFEST_DIR") {
+    ///     Ok(dir) => PathBuf::from(dir),
+    ///     Err(_) => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+    /// }
+    /// ```
+    ///
+    /// The body names the variable, and every other thing in it is one that
+    /// cannot make another path of it: a string is the name of the variable,
+    /// and what is called is a conversion ([`LOCATION_ONLY`]). The names it
+    /// binds (`dir`) hold the location or an error.
+    fn only_the_location(&self, f: &Function) -> bool {
+        let mut located = false;
+        for k in f.open + 1..f.close {
+            match self.toks[k].kind {
+                TokKind::Str(_) => {
+                    if self.text(k).as_deref() != Some(MANIFEST_DIR) {
+                        return false;
+                    }
+                    located = true;
+                }
+                TokKind::Ident => {
+                    let Some(word) = self.ident(k) else {
+                        return false;
+                    };
+                    // A name the body binds or reads is no call.
+                    let called = self.punct(k + 1, b'(')
+                        || self.punct(k + 1, b'!')
+                        || (self.punct(k + 1, b':') && self.punct(k + 2, b':'))
+                        || (k > 0 && self.punct(k - 1, b'.'));
+                    if called && !LOCATION_ONLY.contains(&word) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        located
     }
 
     /// `name.pop();` or `name.push("literal");` at token `i`, for a local that
@@ -1231,7 +1373,8 @@ impl<'a> Scan<'a> {
     /// - the function it is used in;
     /// - a function that calls one of those for its result (it has a return
     ///   type), and so on;
-    /// - a function that one of those calls with arguments, and so on.
+    /// - a function that one of those calls with the path among the arguments
+    ///   ([`Scan::hands_on`]), and so on.
     ///
     /// By name, among the functions of the module. A path that code outside
     /// the module raises is not seen, like one that another file raises: the
@@ -1243,15 +1386,13 @@ impl<'a> Scan<'a> {
         let lo = followed.functions.partition_point(|f| f.at < from);
         let hi = followed.functions.partition_point(|f| f.at <= to);
         let inside = &followed.functions[lo..hi];
-        // The calls of each function: the name, and whether it has arguments.
-        let calls: Vec<Vec<(&str, bool)>> = inside
+        // The calls of each function: the token of the name.
+        let calls: Vec<Vec<usize>> = inside
             .iter()
             .map(|f| {
                 (f.open + 1..f.close)
-                    .filter_map(|k| {
-                        let name = self.ident(k)?;
-                        (self.punct(k + 1, b'(') && !self.declared(k))
-                            .then(|| (name, !self.punct(k + 2, b')')))
+                    .filter(|&k| {
+                        self.ident(k).is_some() && self.punct(k + 1, b'(') && !self.declared(k)
                     })
                     .collect()
             })
@@ -1260,7 +1401,7 @@ impl<'a> Scan<'a> {
         let mut callers: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, f) in inside.iter().enumerate() {
             by_name.entry(f.name.as_str()).or_default().push(i);
-            for (name, _) in &calls[i] {
+            for name in calls[i].iter().filter_map(|&k| self.ident(k)) {
                 callers.entry(name).or_default().push(i);
             }
         }
@@ -1270,27 +1411,43 @@ impl<'a> Scan<'a> {
             followed.sites.get(next).is_some_and(|&s| s < f.close)
         };
         let mut handed: Vec<bool> = inside.iter().map(has_site).collect();
+        // The functions that get the path as an argument: their parameters hold it.
+        let mut argument = vec![false; inside.len()];
+        // How often a function was looked at: what it holds grows with what the
+        // functions it calls return, and past a few times every call hands on.
+        let mut looked = vec![0u8; inside.len()];
         let mut work: Vec<usize> = (0..inside.len()).filter(|&i| handed[i]).collect();
-        // A name is handed on once, to all of its functions.
-        let mut called = std::collections::HashSet::new();
+        // The functions that have the path and a return type, by name.
         let mut returned = std::collections::HashSet::new();
         while let Some(i) = work.pop() {
-            let mut hand = |js: Option<&Vec<usize>>, work: &mut Vec<usize>| {
-                for &j in js.into_iter().flatten() {
-                    if !handed[j] {
+            if looked[i] > HANDED_LOOKS {
+                continue;
+            }
+            looked[i] += 1;
+            let all = looked[i] > HANDED_LOOKS;
+            let name = inside[i].name.as_str();
+            if inside[i].returns && returned.insert(name) {
+                for &j in callers.get(name).into_iter().flatten() {
+                    handed[j] = true;
+                    work.push(j);
+                }
+            }
+            let on = self.hands_on(
+                &inside[i],
+                &calls[i],
+                argument[i],
+                &returned,
+                &followed.sites,
+                all,
+            );
+            for name in on {
+                for &j in by_name.get(name).into_iter().flatten() {
+                    if !argument[j] {
+                        argument[j] = true;
                         handed[j] = true;
                         work.push(j);
                     }
                 }
-            };
-            for (name, arguments) in &calls[i] {
-                if *arguments && called.insert(*name) {
-                    hand(by_name.get(name), &mut work);
-                }
-            }
-            let name = inside[i].name.as_str();
-            if inside[i].returns && returned.insert(name) {
-                hand(callers.get(name), &mut work);
             }
         }
         // What each token of the module is in: no function (0), a function that is
@@ -1313,6 +1470,192 @@ impl<'a> Scan<'a> {
             .filter(|(at, _)| within.get(at - from).copied().unwrap_or(0) != 1)
             .fold(0u32, |sum, (_, n)| sum.saturating_add(*n))
             .min(MAX_UPS)
+    }
+
+    /// The functions that `f`, which has the path, calls with it: the names of
+    /// the calls whose arguments, or whose receiver, can hold it. `calls`: the
+    /// tokens of the names `f` calls. `argument`: `f` got the path as an
+    /// argument, so its parameters hold it. `returned`: the functions that
+    /// return it. `all`: every call with arguments hands it on.
+    ///
+    /// What holds the path in `f`, by name and for the whole body:
+    ///
+    /// - a followed path (`sites`) and a call of a function that returns it;
+    /// - a `let` whose value has one of these in it, a name that is assigned
+    ///   one (`name = …`), and the receiver of a method that is called with one
+    ///   (`list.push(path)`);
+    /// - a name that the body binds some other way (a pattern, a closure
+    ///   parameter, a loop variable): what it is bound to is not looked for.
+    ///
+    /// A parameter and a `let` without any of this do not hold it:
+    /// `place(dir, &exe)` next to a use of the location does not hand the
+    /// location to `place`.
+    fn hands_on(
+        &self,
+        f: &Function,
+        calls: &[usize],
+        argument: bool,
+        returned: &std::collections::HashSet<&str>,
+        sites: &[usize],
+        all: bool,
+    ) -> Vec<&str> {
+        let with_arguments = |k: &usize| !self.punct(k + 2, b')');
+        let every = || {
+            calls
+                .iter()
+                .filter(|k| with_arguments(k))
+                .filter_map(|&k| self.ident(k))
+                .collect()
+        };
+        if all {
+            return every();
+        }
+        let (from, to) = (f.open + 1, f.close);
+        // The token that closes each group of the body.
+        let mut closes: Vec<usize> = (from..=to).collect();
+        let mut open: Vec<usize> = Vec::new();
+        for k in from..to {
+            match self.toks[k].kind {
+                TokKind::Punct(b'(' | b'[' | b'{') => open.push(k),
+                TokKind::Punct(b')' | b']' | b'}') => {
+                    if let Some(o) = open.pop() {
+                        closes[o - from] = k;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for o in open {
+            closes[o - from] = to;
+        }
+        let close = |k: usize| closes.get(k.wrapping_sub(from)).copied().unwrap_or(to);
+        // The `;` that ends the statement whose value starts at `start`.
+        let statement_end = |start: usize| {
+            let mut k = start;
+            while k < to {
+                match self.toks[k].kind {
+                    TokKind::Punct(b';' | b')' | b']' | b'}') => return k,
+                    TokKind::Punct(b'(' | b'[' | b'{') => k = close(k),
+                    _ => {}
+                }
+                k += 1;
+            }
+            to
+        };
+        // The names the function declares, with what each is given: the
+        // parameters, and the `let`s with the tokens of their value.
+        let mut holds: HashMap<&str, bool> = HashMap::new();
+        let parameters = (f.parameters + 1..f.open)
+            .take_while(|&k| !self.punct(k, b'{') && !self.punct(k, b';'));
+        for k in parameters {
+            if let Some(name) = self.ident(k)
+                && (name == "self" || (self.punct(k + 1, b':') && !self.punct(k + 2, b':')))
+            {
+                holds.insert(name, argument);
+            }
+        }
+        // What gives a name a value: the name, and the tokens of the value.
+        let mut given: Vec<(&str, usize, usize)> = Vec::new();
+        for k in from..to {
+            let Some(name) = self.ident(k) else {
+                continue;
+            };
+            if name == "let" {
+                if let Some((_, start)) = self.binding(k) {
+                    let at = if self.ident(k + 1) == Some("mut") {
+                        k + 2
+                    } else {
+                        k + 1
+                    };
+                    if let Some(name) = self.ident(at) {
+                        holds.entry(name).or_insert(false);
+                        given.push((name, start, statement_end(start)));
+                    }
+                }
+                continue;
+            }
+            if self.qualified(k) || self.declared(k) || (k > 0 && self.punct(k - 1, b'.')) {
+                continue;
+            }
+            // `name = …;`
+            if self.punct(k + 1, b'=') && !self.punct(k + 2, b'=') && !self.punct(k + 2, b'>') {
+                given.push((name, k + 2, statement_end(k + 2)));
+            }
+            // `name.method(…)`
+            if self.punct(k + 1, b'.') && self.ident(k + 2).is_some() && self.punct(k + 3, b'(') {
+                given.push((name, k + 4, close(k + 3)));
+            }
+        }
+        // A token that can hold the path. Until nothing more does.
+        let source = |k: usize, holds: &HashMap<&str, bool>| -> bool {
+            if sites.binary_search(&k).is_ok() {
+                return true;
+            }
+            let Some(name) = self.ident(k) else {
+                return false;
+            };
+            if self.punct(k + 1, b'(') {
+                return returned.contains(name);
+            }
+            // A macro, a segment of a path, a field, the name of a field or of
+            // a parameter (`name: …`).
+            if self.punct(k + 1, b'!')
+                || (k > 0 && self.punct(k - 1, b'.'))
+                || (k > 1 && self.punct(k - 1, b':') && self.punct(k - 2, b':'))
+                || self.punct(k + 1, b':')
+                || NO_VALUES.contains(&name)
+                || name.starts_with(|c: char| c.is_ascii_uppercase())
+            {
+                return false;
+            }
+            // A name the body binds in a way that is not read holds it.
+            holds.get(name).copied().unwrap_or(true)
+        };
+        let mut before: Vec<u32> = Vec::new();
+        for _ in 0..HANDED_LOOKS {
+            before.clear();
+            before.push(0);
+            for k in from..to {
+                before.push(before[k - from] + u32::from(source(k, &holds)));
+            }
+            let has = |a: usize, b: usize| {
+                let (a, b) = (a.clamp(from, to), b.clamp(from, to));
+                a < b && before[b - from] > before[a - from]
+            };
+            let mut more = false;
+            for &(name, a, b) in &given {
+                if holds.get(name) != Some(&true) && has(a, b) {
+                    holds.insert(name, true);
+                    more = true;
+                }
+            }
+            if more {
+                continue;
+            }
+            return calls
+                .iter()
+                .filter(|&&k| {
+                    // A path that starts the arguments is found at their `(`.
+                    if has(k + 1, close(k + 1)) {
+                        return true;
+                    }
+                    // The receiver: the name its fields are of, or anything else.
+                    let mut root = k;
+                    while root >= 2 && self.punct(root - 1, b'.') && self.ident(root - 2).is_some()
+                    {
+                        root -= 2;
+                    }
+                    root < k
+                        && if root >= 1 && self.punct(root - 1, b'.') {
+                            true
+                        } else {
+                            source(root, &holds)
+                        }
+                })
+                .filter_map(|&k| self.ident(k))
+                .collect();
+        }
+        every()
     }
 
     /// Whether a string between the tokens `from` and `to` takes `name` as a
@@ -1951,6 +2294,25 @@ pub fn helper() {
             names(b"fn f() {\n\n  read_dir(\".\");\n}", false).cwd,
             Some(3)
         );
+        // The directory a started process is given is not this one's.
+        assert_eq!(
+            names(
+                b"fn f(dir: &Path) { Command::new(\"git\").current_dir(dir); }",
+                false
+            )
+            .cwd,
+            None
+        );
+        // Held against other text, it is no directory.
+        for src in [
+            "fn f(s: &str) -> bool { s.starts_with(\"./\") }",
+            "fn f(dir: &Path) -> PathBuf { dir.join(\".\") }",
+            "fn f(s: &str) -> &str { s.strip_prefix(\"./\").unwrap_or(s) }",
+            "fn f(s: &str) -> bool { s == \".\" }",
+            "fn f(s: &str) -> bool { match s { \".\" => true, _ => false } }",
+        ] {
+            assert_eq!(names(src.as_bytes(), false).cwd, None, "{src}");
+        }
     }
 
     #[test]
@@ -2160,7 +2522,8 @@ fn fixture(name: &str) -> PathBuf {
     }
 
     #[test]
-    fn a_location_that_is_not_followed_keeps_the_parent_steps_of_the_file() {
+    fn a_function_that_only_spells_the_location_is_followed() {
+        // The variable as cargo sets it for the test, else as it was for the build.
         let src = r#"
 fn manifest_dir() -> PathBuf {
     match std::env::var("CARGO_MANIFEST_DIR") {
@@ -2169,15 +2532,98 @@ fn manifest_dir() -> PathBuf {
     }
 }
 fn workspace_root() -> PathBuf {
-    manifest_dir().join("../..")
+    manifest_dir().join("../..").canonicalize().expect("the workspace root")
+}
+fn copy_fixture(name: &str) {
+    copy(workspace_root().join("tests/fixtures").join(name));
 }
 "#;
         let n = names(src.as_bytes(), false);
-        assert_eq!(
-            n.anchored.iter().map(|a| &*a.rel).collect::<Vec<_>>(),
-            ["../.."]
-        );
+        assert_eq!(anchored(src), ["../../tests/fixtures"]);
+        assert_eq!(n.ups, 0);
+        // A function others can call says where it is itself.
+        let src = r#"
+pub fn manifest_dir() -> PathBuf {
+    std::env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+pub fn configs() -> PathBuf {
+    manifest_dir().join("../../fixtures/configs")
+}
+"#;
+        assert_eq!(anchored(src), ["", "../../fixtures/configs"]);
+        // One that does more with it is not: the path leaves in it, and what
+        // calls it for the path raises that.
+        let src = r#"
+fn root() -> PathBuf {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    find_root(dir)
+}
+fn fixtures() -> PathBuf {
+    root().join("../..")
+}
+"#;
+        let n = names(src.as_bytes(), false);
+        assert_eq!(anchored(src), ["../.."]);
         assert_eq!(n.ups, 2);
+    }
+
+    #[test]
+    fn only_a_function_that_is_called_with_the_path_raises_it() {
+        // `place` is called next to a use of the location, with other things.
+        let src = r#"
+fn setup(dir: &Path, name: &str) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = root.join(format!("fixtures/find/{name}"));
+    copy(&fixture, dir);
+    let exe = cargo_bin("echo");
+    place(dir, &exe);
+}
+fn place(dir: &Path, exe: &Path) {
+    dir.parent().and_then(|p| p.parent());
+}
+"#;
+        assert_eq!(anchored(src), ["../../fixtures/find"]);
+        // Called with a name that was given the path.
+        let src = r#"
+fn setup(dir: &Path, name: &str) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = root.join(format!("fixtures/find/{name}"));
+    let mut all = Vec::new();
+    all.push(fixture);
+    place(dir, &all);
+}
+fn place(dir: &Path, all: &[PathBuf]) {
+    all[0].parent();
+}
+"#;
+        assert_eq!(anchored(src), ["../../fixtures"]);
+        // A name that a pattern binds can be the path.
+        let src = r#"
+fn setup(name: &str) {
+    for dir in [PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/find").join(name)] {
+        place(&dir);
+    }
+}
+fn place(dir: &Path) {
+    dir.parent();
+}
+"#;
+        assert_eq!(anchored(src), ["fixtures"]);
+        // The parameters of a function that got the path hold it.
+        let src = r#"
+fn setup(name: &str) {
+    check(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/find").join(name), 1);
+}
+fn check(dir: &Path, depth: usize) {
+    walk(dir);
+}
+fn walk(dir: &Path) {
+    dir.parent();
+}
+"#;
+        assert_eq!(anchored(src), ["fixtures"]);
     }
 
     #[test]

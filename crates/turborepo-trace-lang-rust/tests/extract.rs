@@ -340,6 +340,77 @@ fn tests_and_build_scripts_run_in_the_crate_root() {
     );
 }
 
+/// The references of `src` that only a test build has (`RefFlags::TEST`), and
+/// the others.
+fn by_build(src: &str) -> (Vec<String>, Vec<String>) {
+    let options = options();
+    let interner = PathInterner::new();
+    let p = Path::new("/r/src/lib.rs");
+    let cx = ExtractCx {
+        file: interner.intern(p),
+        path: p,
+        options: &options,
+    };
+    let mut sink = RefSink::new();
+    RustLanguage::new().extract(src.as_bytes(), &cx, &mut sink);
+    let of = |test: bool| {
+        sink.refs()
+            .iter()
+            .filter(|r| r.flags.contains(turborepo_trace_core::RefFlags::TEST) == test)
+            .map(|r| r.spec.to_string())
+            .collect::<Vec<_>>()
+    };
+    (of(true), of(false))
+}
+
+#[test]
+fn references_that_only_a_test_build_has() {
+    let (tests, always) = by_build(
+        r#"
+mod parse;
+const SCHEMA: &str = include_str!("schema.json");
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod inline {
+    const ONE: &str = include_str!("fixtures/one.json");
+    mod deeper;
+}
+#[test]
+fn reads() { let _ = include_str!("fixtures/two.json"); }
+#[cfg(all(test, unix))]
+mod unix_tests;
+"#,
+    );
+    assert_eq!(
+        tests,
+        [
+            "tests",
+            "fixtures/one.json",
+            "inline::deeper",
+            "fixtures/two.json",
+            "unix_tests"
+        ]
+    );
+    assert_eq!(always, ["parse", "schema.json"]);
+    // A predicate that holds without `test` is not one of a test build alone.
+    let (tests, always) = by_build(
+        r#"
+#[cfg(not(test))]
+mod real;
+#[cfg(any(test, feature = "testing"))]
+mod support;
+#[cfg(feature = "extra")]
+mod extra;
+"#,
+    );
+    assert_eq!(tests, [] as [&str; 0]);
+    assert_eq!(always, ["real", "support", "extra"]);
+    // `#![cfg(test)]`: the whole file.
+    let (tests, always) = by_build("#![cfg(test)]\nmod cases;\n");
+    assert_eq!((tests, always), (vec!["cases".to_owned()], vec![]));
+}
+
 #[test]
 fn build_script_inputs() {
     let src = r#"

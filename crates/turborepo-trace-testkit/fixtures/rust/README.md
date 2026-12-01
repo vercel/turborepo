@@ -41,6 +41,13 @@ reads its `path` parameter, and its unit tests name a fixture outside the crate
 (`CARGO_MANIFEST_DIR`) and a file below the package directory; `report` depends on `loader` and
 has a unit test and an integration test.
 
+## `testcode/`: what only the tests of a crate have
+
+A workspace of three crates for `crates/turborepo-trace/tests/affected_rusttests.rs`: `parser`
+embeds a file in every build and, behind `#[cfg(test)]`, embeds test cases from an inline module
+and from a module in a file of its own; `testkit` is its dev-dependency; `app` depends on
+`parser`. `.config/nextest.toml` configures the runner.
+
 ## `xlang/`
 
 Cross-language parity scenarios, each a standalone crate, also run by turbotrace's runtime

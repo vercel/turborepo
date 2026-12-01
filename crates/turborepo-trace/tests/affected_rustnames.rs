@@ -155,7 +155,7 @@ fn the_tests_of_a_crate_run_in_its_directory() {
         [REPORT, RENDER]
     );
     assert_eq!(
-        r.affected("crates/report/tests/data/report.txt"),
+        r.affected("crates/report/tests/samples/report.txt"),
         [REPORT, RENDER]
     );
 }

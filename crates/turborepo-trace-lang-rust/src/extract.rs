@@ -136,6 +136,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 pending: None,
                 file_cfg: Tri::True,
                 file_test: false,
+                file_only_test: false,
                 consts: HashMap::new(),
                 fs_alias: HashMap::new(),
                 qual_alias: HashMap::new(),
@@ -164,6 +165,8 @@ struct Scope {
     close: u8,
     cfg: Tri,
     test: bool,
+    /// Only a test build has what is inside ([`AttrInfo::only_test`]).
+    only_test: bool,
     /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
     /// For a branch of a `cfg_if!`-style chain (`if #[cfg(a)] { … } else …`):
@@ -177,6 +180,7 @@ struct Pending {
     depth: usize,
     cfg: Option<Tri>,
     test: bool,
+    only_test: bool,
     /// `#[path]` values, with the condition of a `cfg_attr` (true for plain
     /// `#[path]`).
     paths: Vec<(String, Tri)>,
@@ -190,6 +194,10 @@ struct Pending {
 struct AttrInfo {
     cfg: Option<Tri>,
     test: bool,
+    /// The item is compiled for a test build only: `#[cfg(…)]` with a
+    /// predicate that cannot hold without `test`, or a `#[test]` function.
+    /// `#[cfg(not(test))]` mentions `test` and is the opposite.
+    only_test: bool,
     paths: Vec<(String, Tri)>,
     /// `#[doc = include_str!("…")]` embeds, with the condition of a `cfg_attr`.
     embeds: Vec<(Ev, Span, Tri)>,
@@ -299,6 +307,8 @@ struct Rec<'a> {
     pending: Option<Pending>,
     file_cfg: Tri,
     file_test: bool,
+    /// `#![cfg(test)]`: only a test build has the file.
+    file_only_test: bool,
     consts: HashMap<String, Ev>,
     /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
     /// `read_to_string`).
@@ -442,12 +452,26 @@ impl<'a> Rec<'a> {
         (c, t)
     }
 
+    /// Whether only a test build has the code at the current position: it is
+    /// inside an item behind `#[cfg(test)]` or a `#[test]` function. A file
+    /// below `tests/` is not marked: every build of it is a test.
+    fn only_test(&self) -> bool {
+        self.file_only_test
+            || self.scopes.last().is_some_and(|s| s.only_test)
+            || self.pending_active().is_some_and(|p| p.only_test)
+    }
+
     /// Flags for a reference at the current position, or `None` if cfg'd out.
     fn flags(&self) -> Option<RefFlags> {
+        let test = if self.only_test() {
+            RefFlags::TEST
+        } else {
+            RefFlags::empty()
+        };
         match self.state().0 {
             Tri::False => None,
-            Tri::Unknown => Some(RefFlags::CONDITIONAL),
-            Tri::True => Some(RefFlags::empty()),
+            Tri::Unknown => Some(RefFlags::CONDITIONAL | test),
+            Tri::True => Some(test),
         }
     }
 
@@ -552,9 +576,9 @@ impl<'a> Rec<'a> {
             b'(' => b')',
             _ => b']',
         };
-        let (mut cfg, mut test) = match self.scopes.last() {
-            Some(s) => (s.cfg, s.test),
-            None => (Tri::True, false),
+        let (mut cfg, mut test, mut only_test) = match self.scopes.last() {
+            Some(s) => (s.cfg, s.test, s.only_test),
+            None => (Tri::True, false, false),
         };
         let mut chain = None;
         if c == b'{'
@@ -567,11 +591,13 @@ impl<'a> Rec<'a> {
             }
             cfg = cfg.and(pc);
             test |= p.test;
+            only_test |= p.only_test;
         }
         self.scopes.push(Scope {
             close,
             cfg,
             test,
+            only_test,
             mod_seg,
             chain,
         });
@@ -655,6 +681,7 @@ impl<'a> Rec<'a> {
             p.cfg = Some(p.cfg.map_or(c, |pc| pc.and(c)));
         }
         p.test |= info.test;
+        p.only_test |= info.only_test;
         p.paths.extend(info.paths);
         close + 1
     }
@@ -669,12 +696,14 @@ impl<'a> Rec<'a> {
                     s.cfg = s.cfg.and(c);
                 }
                 s.test |= info.test;
+                s.only_test |= info.only_test;
             }
             None => {
                 if let Some(c) = info.cfg {
                     self.file_cfg = self.file_cfg.and(c);
                 }
                 self.file_test |= info.test;
+                self.file_only_test |= info.only_test;
             }
         }
         close + 1
@@ -733,6 +762,7 @@ impl<'a> Rec<'a> {
                 let pred = cfg::parse(self.toks, self.src, &mut k, end);
                 info.cfg = Some(pred.eval(&self.env));
                 info.test = pred.mentions("test");
+                info.only_test = pred.needs("test", &self.env);
             }
             "cfg_attr" if self.punct(j, b'(') => {
                 let close = self.attr_close(j).min(end);
@@ -765,7 +795,10 @@ impl<'a> Rec<'a> {
                     info.paths.push((s.into_owned(), Tri::True));
                 }
             }
-            "test" | "bench" => info.test = true,
+            "test" | "bench" => {
+                info.test = true;
+                info.only_test = true;
+            }
             "doc" if self.punct(j, b'=') => {
                 // `include_str!`/`include_bytes!` anywhere in the value, also nested in
                 // `concat!("```\n", include_str!("../examples/x.rs"), "```")`.
