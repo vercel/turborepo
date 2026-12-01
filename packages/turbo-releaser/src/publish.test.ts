@@ -50,8 +50,7 @@ describe("publishRelease", () => {
         "--filter=@turbo/gen",
         "--filter=eslint-plugin-turbo",
         "--filter=eslint-config-turbo",
-        "--filter=@turbo/types",
-        "--filter=@turbo/trace"
+        "--filter=@turbo/types"
       ]
     ]);
     assert.equal(pack.mock.callCount(), 1);

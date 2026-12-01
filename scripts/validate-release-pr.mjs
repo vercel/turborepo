@@ -7,7 +7,6 @@ export const CLI_PACKAGE_PATHS = [
   "packages/turbo-codemod/package.json",
   "packages/turbo-gen/package.json",
   "packages/turbo-ignore/package.json",
-  "packages/turbo-trace/package.json",
   "packages/turbo-types/package.json",
   "packages/turbo-workspaces/package.json",
   "packages/turbo/package.json",
