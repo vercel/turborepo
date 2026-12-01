@@ -52,6 +52,27 @@ With [`cacheMaxAge`](/docs/reference/configuration#cachemaxage) or [`cacheMaxSiz
 
 **Through Turborepo's cache.** In CI, `turbo trace affected` puts the graph it built into Turborepo's cache, under a key made of the commit SHA, the `turbo` version, the operating system and the architecture. A checkout without a graph fetches one before its first build: the graph of `HEAD`, else of the merge base with the base ref, else of one of the merge base's 20 nearest first-parent ancestors. The fetched graph is refreshed against the working tree, so it only saves time: the selection is the same as with a graph built from scratch. The graph goes wherever task outputs go: the local cache, [Remote Caching](/docs/core-concepts/remote-caching) (with signatures when enabled), `--cache-dir` and `--cache`. A machine outside CI fetches graphs and never puts one.
 
+## In `turbo run`
+
+With [`futureFlags.experimentalAffectedTests`](/docs/reference/configuration#experimentalaffectedtests), `turbo run` uses the selection itself: it runs only the tests that the change can affect, with no script between `turbo trace affected` and your test runner. The flag does not need `TURBO_EXPERIMENTAL_TRACE`.
+
+```bash title="Terminal"
+turbo run acme-rust#test
+```
+
+```txt title="Output (stderr)"
+affected tests: acme-rust#test runs the tests of 2 of 14 crates
+```
+
+The run narrows a task whose [`command`](/docs/guides/tools/rust#create-your-own-tasks) is `cargo test --workspace` or `cargo nextest run --workspace`: it adds `--exclude <crate>` for every crate without a selected test, before a `--` if the command has one. The command's own `--exclude` arguments stay. When no crate has a selected test, the task does not run.
+
+What the flag does not do yet:
+
+- **By crate, not by test.** A crate with one selected test runs all of its tests.
+- **Workspace commands only.** The built-in Cargo `test` tasks and the commands of other test runners run as they are.
+- **No graph from the cache.** `turbo run` builds or refreshes the graph in `.turbo/trace`. It does not fetch one [through Turborepo's cache](#storage-and-caching).
+- **Every test on Windows**, and whenever the selection fails or selects every test.
+
 ## `turbo trace affected`
 
 List the test files that the changes between two git refs, or the given files, can affect.

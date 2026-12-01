@@ -2374,3 +2374,105 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
         );
     }
 }
+
+/// The command of `acme#test` in a dry run, with `HEAD` as the base revision
+/// of the change.
+#[cfg(unix)]
+fn workspace_test_command(dir: &Path) -> String {
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "acme#test", "--dry-run=json"],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    let tasks = json["tasks"].as_array().expect("tasks array");
+    let task = tasks
+        .iter()
+        .find(|task| task["taskId"] == "acme#test")
+        .expect("acme#test in graph");
+    task["command"].as_str().expect("a command").to_owned()
+}
+
+/// `futureFlags.experimentalAffectedTests`: the task that tests the whole
+/// workspace runs the crates whose tests the change can affect, and does not
+/// run when there is none. `turbo trace` selects the tests, so this is Unix
+/// only.
+#[cfg(unix)]
+#[test]
+fn test_affected_tests_narrow_the_workspace_test_command() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    // `app` depends on `lib-a`. Nothing depends on `other`.
+    fs::create_dir_all(dir.join("crates/other/src")).unwrap();
+    fs::write(
+        dir.join("crates/other/Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("crates/other/src/lib.rs"), "pub fn other() {}\n").unwrap();
+    let mut lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+    lock.push_str("\n[[package]]\nname = \"other\"\nversion = \"0.1.0\"\n");
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+    let write_turbo_json = |affected_tests: bool| {
+        fs::write(
+            dir.join("turbo.json"),
+            format!(
+                r#"{{
+  "futureFlags": {{
+    "experimentalCargoWorkspaces": true,
+    "experimentalTaskCommand": true,
+    "experimentalAffectedTests": {affected_tests}
+  }},
+  "tasks": {{
+    "acme#test": {{
+      "command": ["cargo", "test", "--workspace", "--", "--nocapture"]
+    }}
+  }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write_turbo_json(true);
+    common::git(dir, &["add", "."]);
+    common::git(dir, &["commit", "-m", "Three crates", "--quiet"]);
+
+    // A change of `lib-a` can affect its own tests and those of `app`. The
+    // arguments go before the `--`: what follows is the test binary's.
+    fs::write(
+        dir.join("crates/lib-a/src/lib.rs"),
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --exclude other -- --nocapture"
+    );
+    common::git(dir, &["checkout", "--", "crates/lib-a/src/lib.rs"]);
+
+    // A change of `app` can affect its tests only.
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        "fn main() {\n    println!(\"{}!\", lib_a::greeting());\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --exclude lib-a --exclude other -- --nocapture"
+    );
+    common::git(dir, &["checkout", "--", "crates/app/src/main.rs"]);
+
+    // Without a change no test is selected, and the task has no command.
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+
+    // Without the flag the command is the one of turbo.json.
+    write_turbo_json(false);
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace -- --nocapture"
+    );
+}

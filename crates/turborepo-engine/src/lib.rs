@@ -825,6 +825,13 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
         self.task_definitions.get(task_id)
     }
 
+    /// The definition of a task, to change before the engine is shared. The
+    /// graph is not derived from it again: only what a task runs may change,
+    /// not what it depends on.
+    pub fn task_definition_mut(&mut self, task_id: &TaskId<'static>) -> Option<&mut T> {
+        self.task_definitions.get_mut(task_id)
+    }
+
     pub fn tasks(&self) -> impl Iterator<Item = &TaskNode> {
         self.task_graph.node_weights()
     }

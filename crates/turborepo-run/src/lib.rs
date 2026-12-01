@@ -3,6 +3,7 @@
 // layout separately before changing its size or introducing allocations.
 #![allow(clippy::result_large_err)]
 
+pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
 pub mod engine_loader;
