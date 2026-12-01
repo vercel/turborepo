@@ -680,12 +680,13 @@ impl AssetRules {
     /// that is listed (`readdirSync('/app')`): a read of the root with a
     /// computed name, which gets what such a read gets inside the
     /// repository (the record of a directory that is not expanded, which
-    /// the names of the code bound in JS/TS and Go). Not for a pattern with
-    /// more to it: its reading at the deepest directory it spells would be a
-    /// glob over the whole repository (on one of the measured repositories
-    /// it tied a file to a root task's outputs and through them to every
-    /// file of the root package). `shown`: the path or pattern in the
-    /// sentence. `None` under the conditions of [`AssetRules::readings`].
+    /// the names of the code bound in JS/TS, Go and Rust). Not for a pattern
+    /// with more to it: its reading at the deepest directory it spells
+    /// would be a glob over the whole repository (on one of the measured
+    /// repositories it tied a file to a root task's outputs and through
+    /// them to every file of the root package). `shown`: the path or
+    /// pattern in the sentence. `None` under the conditions of
+    /// [`AssetRules::readings`].
     pub fn root_reading(&self, spelled: &str, shown: &str, cx: &ResolveCx<'_>) -> Option<Reading> {
         if !cx.fs.confined()
             || self

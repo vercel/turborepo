@@ -21,8 +21,9 @@
 //! [`Names::anchor`], [`Names::cwd`] and [`Names::test_path`] for the
 //! language's ways to name the file's own location, the working directory and
 //! the running test, and emit `sink.fact(names.encode())` when
-//! [`Names::is_empty`] is false. A language whose records should then be
-//! bounded by names is listed by the caller of
+//! [`Names::is_empty`] is false. The names of code that only the tests of the
+//! file's own package load go into a second fact ([`TEST_TAG`]). A language
+//! whose records should then be bounded by names is listed by the caller of
 //! `turborepo_trace_graph::AffectedOptions::named`.
 //!
 //! # What is a name
@@ -92,17 +93,24 @@
 //! for a directory handed to a function known to read only those).
 //! [`Names::anchor`] and [`Names::cwd`] are then `None`: the entries say all
 //! there is. In the fact an entry is a line
-//! `\n@<L|C><?>\t<line>\t<rel>\t<pattern>`: `L` for the file's directory, `C`
-//! for the working directory; `?` marks an entry that only counts
+//! `\n@<L|C><?><!>\t<line>\t<rel>\t<pattern>`: `L` for the file's directory,
+//! `C` for the working directory; `?` marks an entry that only counts
 //! while the file has a counted record at that line
-//! ([`Anchored::conditional`]); `<rel>` is a normalized relative path (`` for
-//! the base itself, `../..`, `../fixtures`); `<pattern>` is `**` or a file-name
-//! glob with `*`.
+//! ([`Anchored::conditional`]); `!` marks an entry whose directory the parent
+//! steps of the file are applied to already ([`Anchored::raised`]); `<rel>` is
+//! a normalized relative path (`` for the base itself, `../..`, `../fixtures`);
+//! `<pattern>` is `**` or a file-name glob with `*`.
 
 use std::collections::{HashMap, hash_map::Entry};
 
 /// The tag of a names fact.
 pub const TAG: &str = "names:";
+/// The tag of the names fact of the code of a file that only the tests of its
+/// own package load (a Rust `#[cfg(test)]` item, a `#[test]` function, a file
+/// below `tests/`): a package that depends on the file's package is built
+/// without it. Same format ([`Names::encode_as`], [`decode_as`]). A consumer
+/// counts these names for the entries of the file's package only.
+pub const TEST_TAG: &str = "names-test:";
 /// Maximum length of a word considered.
 pub const MAX_LEN: usize = 300;
 /// Maximum length of a string or template piece considered.
@@ -184,6 +192,11 @@ pub struct Anchored {
     /// environment), and that layer's verdict on the record at the same place
     /// decides.
     pub conditional: bool,
+    /// The plugin applied the parent steps that can reach the path itself, the
+    /// ones of the code around the use: a consumer does not raise the
+    /// directory by the parent steps of the whole file ([`Names::ups`]). Only
+    /// for an entry at the file's location.
+    pub raised: bool,
 }
 
 /// The pattern of an [`Anchored`] entry that names everything at or below its
@@ -243,8 +256,13 @@ impl Names {
 
     /// The fact for [`RefSink::fact`](crate::RefSink::fact).
     pub fn encode(&self) -> String {
-        let mut out = String::with_capacity(TAG.len() + 16 + self.names.len() * 24);
-        out.push_str(TAG);
+        self.encode_as(TAG)
+    }
+
+    /// The fact with the tag `tag` ([`TAG`], [`TEST_TAG`]).
+    pub fn encode_as(&self, tag: &str) -> String {
+        let mut out = String::with_capacity(tag.len() + 16 + self.names.len() * 24);
+        out.push_str(tag);
         out.push_str(&format!(
             "{},{},{},{},{}",
             self.anchor.unwrap_or(0),
@@ -284,9 +302,10 @@ impl Names {
         }
         for a in &self.anchored {
             out.push_str(&format!(
-                "\n@{}{}\t{}\t{}\t{}",
+                "\n@{}{}{}\t{}\t{}\t{}",
                 if a.cwd { 'C' } else { 'L' },
                 if a.conditional { "?" } else { "" },
+                if a.raised { "!" } else { "" },
                 a.line,
                 a.rel,
                 a.pattern
@@ -350,7 +369,8 @@ impl<'a> Encoded<'a> {
                 line,
                 rel: rel.into(),
                 pattern: pattern.into(),
-                conditional: head.ends_with('?'),
+                conditional: head.contains('?'),
+                raised: head.contains('!'),
             })
         })
     }
@@ -439,7 +459,12 @@ pub fn line_and_span(field: &str) -> (u32, Option<(u32, u32)>) {
 
 /// Reads a fact; `None` when it is not a names fact.
 pub fn decode(fact: &str) -> Option<Encoded<'_>> {
-    let rest = fact.strip_prefix(TAG)?;
+    decode_as(fact, TAG)
+}
+
+/// Reads a names fact with the tag `tag` ([`TAG`], [`TEST_TAG`]).
+pub fn decode_as<'a>(fact: &'a str, tag: &str) -> Option<Encoded<'a>> {
+    let rest = fact.strip_prefix(tag)?;
     let (head, body) = rest.split_once('\n').unwrap_or((rest, ""));
     let mut it = head.split(',').map(|x| x.parse::<u32>().unwrap_or(0));
     let line = |x: u32| (x > 0).then_some(x);
@@ -1045,6 +1070,7 @@ mod tests {
                 rel: "../..".into(),
                 pattern: ".env*".into(),
                 conditional: false,
+                raised: false,
             },
             Anchored {
                 cwd: true,
@@ -1052,12 +1078,22 @@ mod tests {
                 rel: "".into(),
                 pattern: EVERYTHING_BELOW.into(),
                 conditional: true,
+                raised: false,
+            },
+            Anchored {
+                cwd: false,
+                line: 6,
+                rel: "../fixtures".into(),
+                pattern: EVERYTHING_BELOW.into(),
+                conditional: false,
+                raised: true,
             },
         ];
         let fact = n.encode();
         assert_eq!(
             fact,
-            "names:0,0,0,0,0\n3\tfixtures/a.json\n@L\t4\t../..\t.env*\n@C?\t5\t\t**"
+            "names:0,0,0,0,0\n3\tfixtures/a.json\n@L\t4\t../..\t.env*\n@C?\t5\t\t**\n@L!\t6\t../\
+             fixtures\t**"
         );
         let d = decode(&fact).unwrap();
         assert_eq!(
@@ -1065,6 +1101,16 @@ mod tests {
             [(3, "fixtures/a.json", None)]
         );
         assert_eq!(d.anchored().collect::<Vec<_>>(), n.anchored);
+        // The same names under the other tag.
+        let tests = n.encode_as(TEST_TAG);
+        assert!(decode(&tests).is_none());
+        assert_eq!(
+            decode_as(&tests, TEST_TAG)
+                .unwrap()
+                .anchored()
+                .collect::<Vec<_>>(),
+            n.anchored
+        );
         // Entries alone are not nothing.
         let only = Names {
             anchored: n.anchored.clone(),

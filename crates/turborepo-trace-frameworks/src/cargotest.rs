@@ -7,7 +7,7 @@
 //! |---|---|
 //! | unit tests (a lib/bin crate root with `test = true`) | the crate's module tree (traced from the root), plus its dev-dependencies, which `cargo test` links into the test harness |
 //! | integration tests (`tests/*.rs`, `tests/*/main.rs`, `[[test]]`) | the test file's module tree; the package library and normal + dev dependencies (attached by the Rust resolver to test crate roots) |
-//! | every test | `Cargo.toml` (and the workspace root `Cargo.toml`), `Cargo.lock`, `.cargo/config.toml`, the build script and its `rerun-if-changed` inputs |
+//! | every test | `Cargo.toml` (and the workspace root `Cargo.toml`), `Cargo.lock`, `.cargo/config.toml`, the workspace's `.config/nextest.toml` and `.config/insta.yaml`, the build script and its `rerun-if-changed` inputs. The toolchain file (`rust-toolchain.toml`) is an input of every Rust file (the Rust resolver) |
 //!
 //! Build-script inputs: each `cargo:rerun-if-changed=<path>` literal becomes a
 //! config file (a file), a membership (a directory, `**`) or a probe (missing).
@@ -47,6 +47,10 @@ use crate::{
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CargoTest;
 
+/// Files in the workspace root that configure how every test of the workspace
+/// runs: `cargo nextest` and `insta`.
+const RUN_CONFIG_FILES: &[&str] = &[".config/nextest.toml", ".config/insta.yaml"];
+
 /// Everything the adapter knows about one package's tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrateInputs {
@@ -57,7 +61,8 @@ pub struct CrateInputs {
     /// Package version, if declared.
     pub version: Option<String>,
     /// `Cargo.toml`, workspace `Cargo.toml`, `Cargo.lock`,
-    /// `.cargo/config.toml`.
+    /// `.cargo/config.toml`, and the workspace's nextest and insta
+    /// configuration.
     pub config_files: Vec<PathBuf>,
     /// The library crate root.
     pub lib: Option<PathBuf>,
@@ -147,6 +152,15 @@ impl CargoTest {
                 .filter(|f| !f.starts_with(model.cargo_home()))
                 .cloned(),
         );
+        // What configures the run itself and not the build: nextest's
+        // configuration and that of insta's snapshot assertions, which both
+        // look for it in the workspace root.
+        for name in RUN_CONFIG_FILES {
+            let f = ws.root.join(name);
+            if f.fx_is_file() {
+                out.config_files.push(f);
+            }
+        }
         out.lib = pkg.lib().map(|t| t.root.clone());
         out.explicit_tests = !pkg.manifest.autotests;
         out.tests = pkg

@@ -37,8 +37,9 @@
 //!
 //! The index ([`NameIndex`]) holds facts about files, collected by the language
 //! plugin (JS/TS: `turborepo_trace_lang_js::names`; Go:
-//! `turborepo_trace_lang_go::names` through the same predicate): *shapes* (runs
-//! of literal path segments such as `fixtures/a.json`, `snapshots`,
+//! `turborepo_trace_lang_go::names` and Rust:
+//! `turborepo_trace_lang_rust::names` through the same predicate): *shapes*
+//! (runs of literal path segments such as `fixtures/a.json`, `snapshots`,
 //! `schema.sql`) and *locations* (a file that uses `__dirname` or
 //! `import.meta.url` names everything below its own directory). A path is named
 //! by a shape when the path or one of its ancestor directories ends with the

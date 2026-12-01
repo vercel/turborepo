@@ -1428,6 +1428,7 @@ pub fn follow(src: &[u8]) -> Option<Followed> {
             rel: rel.as_str().into(),
             pattern: EVERYTHING_BELOW.into(),
             conditional: false,
+            raised: false,
         })
         .collect();
     entries.sort_by_key(|e| e.line);

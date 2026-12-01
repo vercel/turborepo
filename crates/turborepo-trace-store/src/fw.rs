@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-20";
+pub const INTEGRATION_VERSION: &str = "frameworks-21";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -1980,15 +1980,15 @@ impl<'a> Fw<'a> {
                         .map_or(Target::Unresolved, |&f| Target::File(f)),
                     kind: e.kind,
                     phase: e.phase,
-                    // `<framework>:config <path>`: loaded by the runner, not by the test.
-                    flags: if e
-                        .spec
-                        .split_once(' ')
-                        .is_some_and(|(label, _)| label.ends_with(":config"))
-                    {
-                        RefFlags::CONFIG
-                    } else {
-                        RefFlags::empty()
+                    flags: match e.spec.split_once(' ').map(|(label, _)| label) {
+                        // `<framework>:config <path>`: loaded by the runner, not by the
+                        // test.
+                        Some(label) if label.ends_with(":config") => RefFlags::CONFIG,
+                        // A crate that cargo links into the tests of the file's crate (a
+                        // dev-dependency of its unit tests): a crate that depends on the
+                        // file's crate is built without it.
+                        Some("cargo-test:linked_crate") => RefFlags::TEST,
+                        _ => RefFlags::empty(),
                     },
                     span: Span::DUMMY,
                     spec: e.spec.into(),

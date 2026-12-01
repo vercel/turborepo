@@ -32,6 +32,8 @@
 //! - [`extract`]: the recognizer and partial evaluator.
 //! - [`manifest`]: `Cargo.toml` with target auto-discovery and workspace
 //!   inheritance.
+//! - [`names`]: the path-like strings of a file and where its crate's location
+//!   goes, for the bound on reads with a computed path.
 //! - [`project`]: workspaces, `Cargo.lock`, crate locations, feature
 //!   resolution, identities.
 //! - [`resolve`]: the [`Resolver`].
@@ -55,6 +57,7 @@ pub mod cfg;
 pub mod extract;
 pub mod lexer;
 pub mod manifest;
+pub mod names;
 pub mod project;
 pub mod resolve;
 
@@ -116,8 +119,9 @@ pub const APIS: &[ApiEntry] = &[
 /// Version of what the cargo project model records, part of the
 /// language's `config_key`: a graph stored by an older model is not reused.
 /// (1: a crate's target directories are recorded for every file of the crate,
-/// also when the workspace's crate graph was the first to read the crate.)
-const MODEL_VERSION: u32 = 1;
+/// also when the workspace's crate graph was the first to read the crate. 2:
+/// the toolchain file is an input of every file of a first-party crate.)
+const MODEL_VERSION: u32 = 2;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.
@@ -128,6 +132,12 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     skip_dirs: &["target", ".git"],
     ..AssetRules::new(BOUNDARY)
 };
+
+/// Version of what the Rust extractor records about a file: the names fact
+/// ([`names::names`]) and the test mark of its references
+/// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
+/// extracts every file again.
+const FACTS_VERSION: u32 = 1;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
@@ -198,7 +208,10 @@ impl Language for RustLanguage {
     }
 
     fn config_key(&self) -> String {
-        format!("model-{MODEL_VERSION}/{:?}", self.opts)
+        format!(
+            "model-{MODEL_VERSION}/facts-{FACTS_VERSION}/{:?}",
+            self.opts
+        )
     }
 
     fn resolver(&self, project: &ProjectCx<'_>) -> Box<dyn Resolver> {

@@ -77,12 +77,14 @@ pub fn edge_attr(kind: RefKind, phase: Phase, flags: RefFlags) -> u16 {
     if flags.contains(RefFlags::LOCATED) {
         f |= q::RefFlags::LOCATED;
     }
-    let attr = q::EdgeAttr::new(k, p, f);
+    let mut attr = q::EdgeAttr::new(k, p, f);
     if flags.contains(RefFlags::CONFIG) {
-        attr.config().0
-    } else {
-        attr.0
+        attr = attr.config();
     }
+    if flags.contains(RefFlags::TEST) {
+        attr = attr.test();
+    }
+    attr.0
 }
 
 /// An uncertainty record with a line.

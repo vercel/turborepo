@@ -367,10 +367,11 @@ pub fn corepack_dir_for_test_dir(target_dir: &Path) -> PathBuf {
     ))
 }
 
+/// One Corepack home per checkout, named by where the checkout's fixtures are.
 pub fn corepack_home() -> PathBuf {
     std::env::temp_dir().join(format!(
         "turborepo-test-corepack-{:x}",
-        stable_hash(workspace_root().as_os_str().as_encoded_bytes())
+        stable_hash(fixtures_dir().as_os_str().as_encoded_bytes())
     ))
 }
 
