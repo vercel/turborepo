@@ -14,7 +14,6 @@
     },
     "additionalTools": {
       "cargo-deny": "0.19.2",
-      "cargo-nextest": "0.9.152",
       "protoc": "26.1",
       "zig": "0.17.0"
     }
@@ -52,24 +51,22 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests run through nextest with per-test process
-    // isolation. Some tests read root-level config and integration fixtures
-    // outside the Cargo workspace, so declare them explicitly.
-    // Excludes mirror the CI invocations: turborepo-lsp, schema-gen, and
-    // napi need extra build environments.
+    // The Rust workspace tests. Some tests read root-level config and
+    // integration fixtures outside the Cargo workspace, so declare them
+    // explicitly. turborepo-lsp, schema-gen, and napi need extra build
+    // environments. CI appends the packages and targets that
+    // `turbo trace affected` selects (scripts/select-rust-tests.mjs).
     "turborepo-crates#test": {
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/nextest.toml",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "command": [
         "cargo",
-        "nextest",
-        "run",
+        "test",
         "--workspace",
         "--exclude",
         "turborepo-lsp",

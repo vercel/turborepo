@@ -264,8 +264,7 @@ See: `packages/turbo-releaser/src/stage.ts` and `scripts/create-github-api-commi
 
 1. Checkout the staged commit
 2. Setup Turborepo environment (Rust toolchain only, skips Node.js setup)
-3. Install `cargo-nextest` for running tests
-4. Run: `cargo nextest run --workspace`
+3. Run: `cargo test --workspace`
 
 This runs all Rust unit tests to ensure the code builds and tests pass before publishing.
 

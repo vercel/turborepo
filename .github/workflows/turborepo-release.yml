@@ -282,14 +282,9 @@ jobs:
   #         github-token: ${{ secrets.GITHUB_TOKEN }}
   #         node: "false"
   #
-  #     - name: Install cargo-nextest
-  #       uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
-  #       with:
-  #         tool: nextest
-  #
   #     - name: Run tests
   #       timeout-minutes: 30
-  #       run: cargo nextest run --workspace
+  #       run: cargo test --workspace
 
   js-smoke-test:
     name: JS Package Tests

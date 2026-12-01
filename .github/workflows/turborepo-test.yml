@@ -108,7 +108,8 @@ jobs:
     runs-on: ${{ matrix.os.runner }}
     # Padded beyond the usual 15: the first push-to-main run populates the
     # compile cache, and artifact writes make it slower than a plain build.
-    timeout-minutes: 25
+    # `cargo test` runs one test binary at a time.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -163,6 +164,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          # `turbo trace affected` compares with the base revision.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Homebrew dependencies
@@ -215,14 +218,31 @@ jobs:
       - name: Install managed tools
         run: turbo setup --tools-only
 
-      # The nextest invocation (and its excludes) lives in turbo.json as
-      # the turborepo-crates#test command; dogfooding the task command
-      # override keeps CI and local runs identical.
+      # `turbo trace affected` selects the tests that the change can affect,
+      # and the script turns the selection into `cargo test` arguments: an
+      # `--exclude` for every crate without a selected test. Shard 1 is the
+      # `turbo` crate, shard 2 every other crate. Without a base revision, on
+      # an error, and on Windows (which `turbo trace` does not support yet)
+      # every crate runs.
+      - name: Select tests
+        id: select
+        env:
+          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --test scripts/select-rust-tests.test.mjs
+          echo "args=$(node scripts/select-rust-tests.mjs --shard ${{ matrix.shard }}/2)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      # The cargo invocation (and its excludes) lives in turbo.json as the
+      # turborepo-crates#test command; dogfooding the task command override
+      # keeps CI and local runs identical.
       - name: Run tests
-        timeout-minutes: 20
+        if: steps.select.outputs.args != 'skip'
+        timeout-minutes: 60
         env:
           FORCE_ARG: ${{ github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-matched-key == '' && '--force' || '' }}
-        run: turbo run test --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- --partition hash:${{ matrix.shard }}/2
+          TEST_ARGS: ${{ steps.select.outputs.args }}
+        run: turbo run test --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- $TEST_ARGS
         shell: bash
 
       - name: Save Cargo target
