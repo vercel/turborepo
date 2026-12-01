@@ -497,13 +497,13 @@ fn group_dependencies(
             if let Some(name) = dependency_name(dependency) {
                 out.push(name);
             }
-        } else if let Some(name) = entry.get("include-group").and_then(toml::Value::as_str) {
-            if visiting.insert(name.to_string()) {
-                if let Some(included) = groups.get(name) {
-                    group_dependencies(included, groups, out, visiting);
-                }
-                visiting.remove(name);
+        } else if let Some(name) = entry.get("include-group").and_then(toml::Value::as_str)
+            && visiting.insert(name.to_string())
+        {
+            if let Some(included) = groups.get(name) {
+                group_dependencies(included, groups, out, visiting);
             }
+            visiting.remove(name);
         }
     }
 }
@@ -524,9 +524,7 @@ fn pytest_group(m: &toml::Table) -> Option<String> {
     if dependency_names(dev).iter().any(|d| d == "pytest") {
         return (!default.contains("dev")).then(|| "dev".to_string());
     }
-    let Some(groups) = m.get("dependency-groups").and_then(|g| g.as_table()) else {
-        return None;
-    };
+    let groups = m.get("dependency-groups").and_then(|g| g.as_table())?;
     let mut best: Option<(u8, String)> = None;
     for (name, value) in groups {
         let mut names = Vec::new();
