@@ -350,7 +350,7 @@ const OUTPUT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
 
 /// The repository of `dir`: the nearest ancestor with a `.git` entry, else the
 /// outermost ancestor with a `package.json`.
-fn repo_root(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn repo_root(dir: &Path) -> Option<PathBuf> {
     let mut outermost = None;
     for d in dir.ancestors() {
         if d.join(".git").fx_exists() {
