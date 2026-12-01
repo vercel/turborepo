@@ -9,6 +9,8 @@ export const supportedPlatforms: Array<Platform> = [
   { os: "windows", arch: "arm64" }
 ];
 
+export const nativePackagePrefix = "@turbo";
+
 export const releasePackages = [
   {
     name: "create-turbo",
