@@ -43,6 +43,7 @@ mod loads;
 mod lockdiff;
 mod names;
 mod nextconfigdiff;
+mod rustnames;
 mod selection;
 mod services;
 mod steering;

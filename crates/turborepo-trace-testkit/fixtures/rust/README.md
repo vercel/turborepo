@@ -34,6 +34,13 @@ checkout `git/checkouts/gitws-*/abcdef0/` (a git workspace with the package in
 (`renamed = { package = "dep-b" }`), a Windows-only `[target.'cfg(windows)'.dependencies]`
 entry (skipped for Linux), a dev-dependency, a bench and an example.
 
+## `names/`: reads with a computed path
+
+A workspace of two crates for `crates/turborepo-trace/tests/affected_rustnames.rs`: `loader`
+reads its `path` parameter, and its unit tests name a fixture outside the crate
+(`CARGO_MANIFEST_DIR`) and a file below the package directory; `report` depends on `loader` and
+has a unit test and an integration test.
+
 ## `xlang/`
 
 Cross-language parity scenarios, each a standalone crate, also run by turbotrace's runtime

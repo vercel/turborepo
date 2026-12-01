@@ -32,6 +32,8 @@
 //! - [`extract`]: the recognizer and partial evaluator.
 //! - [`manifest`]: `Cargo.toml` with target auto-discovery and workspace
 //!   inheritance.
+//! - [`names`]: the path-like strings of a file and where its crate's location
+//!   goes, for the bound on reads with a computed path.
 //! - [`project`]: workspaces, `Cargo.lock`, crate locations, feature
 //!   resolution, identities.
 //! - [`resolve`]: the [`Resolver`].
@@ -55,6 +57,7 @@ pub mod cfg;
 pub mod extract;
 pub mod lexer;
 pub mod manifest;
+pub mod names;
 pub mod project;
 pub mod resolve;
 
@@ -122,6 +125,11 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     skip_dirs: &["target", ".git"],
     ..AssetRules::new(BOUNDARY)
 };
+
+/// Version of what the Rust extractor records about a file beyond its
+/// references (the names fact, [`names::names`]). Part of
+/// [`Language::config_key`], so a change to it extracts every file again.
+const FACTS_VERSION: u32 = 1;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
@@ -192,7 +200,7 @@ impl Language for RustLanguage {
     }
 
     fn config_key(&self) -> String {
-        format!("{:?}", self.opts)
+        format!("facts-{FACTS_VERSION}/{:?}", self.opts)
     }
 
     fn resolver(&self, project: &ProjectCx<'_>) -> Box<dyn Resolver> {

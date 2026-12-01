@@ -89,12 +89,22 @@ thread_local! {
     static SCRATCH: RefCell<(Vec<Tok>, Vec<LexIssue>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// Extracts references from `src`. Linear; never panics.
+/// Extracts references from `src`, and its path names
+/// ([`crate::names`]). Linear; never panics.
 pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
-    if !TRIGGERS
+    let references = TRIGGERS
         .iter()
-        .any(|w| memchr::memmem::find(src, w).is_some())
-    {
+        .any(|w| memchr::memmem::find(src, w).is_some());
+    // By the path below the repository root: a checkout below a directory called
+    // `tests` holds more than tests.
+    let in_test_dir = cx.options.local(cx.path).components().any(|c| {
+        let c = c.as_os_str();
+        c == "tests" || c == "benches"
+    });
+    let test_file = in_test_dir || crate::names::has_tests(src);
+    // Without a string a file names nothing, unless it has tests: those run in
+    // the package directory, whatever they spell.
+    if !references && !test_file && memchr::memchr(b'"', src).is_none() {
         return;
     }
     SCRATCH.with(|s| {
@@ -102,43 +112,49 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         let (toks, issues) = &mut *s;
         issues.clear();
         tokenize(src, toks, issues);
-        for i in issues.iter() {
-            out.diagnostic(Uncertainty::new(
-                UncertaintyKind::ParseIncomplete,
-                i.span,
-                i.what,
-            ));
+        if references {
+            for i in issues.iter() {
+                out.diagnostic(Uncertainty::new(
+                    UncertaintyKind::ParseIncomplete,
+                    i.span,
+                    i.what,
+                ));
+            }
+            let file_name = cx
+                .path
+                .file_name()
+                .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
+                .unwrap_or_default();
+            let mut rec = Rec {
+                src,
+                toks,
+                env: CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets),
+                build_script: file_name == "build.rs",
+                test_file: in_test_dir,
+                file_name,
+                scopes: Vec::new(),
+                pending: None,
+                file_cfg: Tri::True,
+                file_test: false,
+                consts: HashMap::new(),
+                fs_alias: HashMap::new(),
+                qual_alias: HashMap::new(),
+                insta: None,
+                attr_refs: Vec::new(),
+                last_closed: None,
+            };
+            rec.run(out);
         }
-        let file_name = cx
-            .path
-            .file_name()
-            .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
-            .unwrap_or_default();
-        // By the path below the repository root: a checkout below a directory called
-        // `tests` holds more than tests.
-        let in_test_dir = cx.options.local(cx.path).components().any(|c| {
-            let c = c.as_os_str();
-            c == "tests" || c == "benches"
-        });
-        let mut rec = Rec {
-            src,
-            toks,
-            env: CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets),
-            build_script: file_name == "build.rs",
-            test_file: in_test_dir,
-            file_name,
-            scopes: Vec::new(),
-            pending: None,
-            file_cfg: Tri::True,
-            file_test: false,
-            consts: HashMap::new(),
-            fs_alias: HashMap::new(),
-            qual_alias: HashMap::new(),
-            insta: None,
-            attr_refs: Vec::new(),
-            last_closed: None,
-        };
-        rec.run(out);
+        // The file's path names, for reads of other files whose path cannot be
+        // evaluated (`turborepo_trace_core::names`): those of the code every build
+        // of the crate has, and those of the code only its own tests have.
+        let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
+        if !always.is_empty() {
+            out.fact(always.encode());
+        }
+        if !tests.is_empty() {
+            out.fact(tests.encode_as(turborepo_trace_core::names::TEST_TAG));
+        }
     });
 }
 
