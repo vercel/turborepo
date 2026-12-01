@@ -29,12 +29,18 @@ jobs:
           - 22
           - 24
           - 26
+        # Vercel CI runs these tasks on Linux with Node 24.
+        exclude:
+          - os:
+              name: ubuntu
+              runner: ubuntu-latest
+            node-version: 24
     env:
       TURBO_CACHE: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'remote:rw' || 'local:rw' }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -57,6 +63,16 @@ jobs:
 
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
+
+      # turbo.lock pins one Node.js version for every task that turbo runs.
+      # This job tests the Node.js version from the matrix, so it removes
+      # turbo.lock, and its tasks use the tools on PATH. `--skip-worktree`
+      # hides the removal from Git. Without it, `--affected` selects every
+      # package.
+      - name: Run tasks without managed tools
+        run: |
+          git update-index --skip-worktree turbo.lock
+          rm turbo.lock
 
       - name: Run tests
         # We manually set TURBO_API to an empty string to override Hetzner env

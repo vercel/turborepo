@@ -6,6 +6,6 @@
 
 <button onclick={() => _counter.decrement()}>-</button>
 
-Current count: {_counter.count}
+<span>Current count: {_counter.count}</span>
 
 <button onclick={() => _counter.increment()}>+</button>

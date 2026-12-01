@@ -69,7 +69,7 @@ impl TurboRunner for TurboCliRunner<'_> {
         // to managed selection to report.
         let lock = std::fs::symlink_metadata(root.join_component("turbo.lock").as_std_path());
         if lock.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && turborepo_tool_install::Store::selects_record(root.as_std_path())
+            && crate::commands::setup::trust::records_clone_local(root.as_std_path(), None)
                 .is_ok_and(|selected| !selected)
         {
             return Ok(None);
@@ -100,8 +100,12 @@ impl TurboRunner for TurboCliRunner<'_> {
 }
 
 /// Preserve Args::new's informational exits before inspecting managed setup.
-/// A forwarded task argument after `--` is not a CLI help request.
+/// A forwarded task argument after `--` is not a CLI help request. The words
+/// are classified as `Args::new` classifies them: with the `turbo trace` gate
+/// off, `turbo trace ...` is `turbo run trace ...` and needs a managed run's
+/// authorization like any run.
 fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>, String> {
+    let words = cli::Args::trace_is_a_task_without_the_gate(words);
     if words.len() <= 1
         || words
             .iter()
@@ -122,17 +126,21 @@ fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>,
 }
 
 /// Commands that discover the repository, which may probe its toolchains,
-/// without running tasks.
+/// without running tasks. `turbo trace` discovers only while its gate is on,
+/// exactly like `turbo query`; off, [`managed_run_args`] sees `turbo run
+/// trace`, and a `trace` command that is left (no command word after the
+/// leading flags) refuses before reading the repository.
 fn discovers_only(command: Option<&cli::Command>) -> bool {
-    matches!(
-        command,
+    match command {
         Some(
             cli::Command::Ls { .. }
-                | cli::Command::Query { .. }
-                | cli::Command::Boundaries { .. }
-                | cli::Command::Devtools { .. }
-        )
-    )
+            | cli::Command::Query { .. }
+            | cli::Command::Boundaries { .. }
+            | cli::Command::Devtools { .. },
+        ) => true,
+        Some(cli::Command::Trace { .. }) => crate::commands::trace::enabled(),
+        _ => false,
+    }
 }
 
 /// Implementation of `ConfigProvider` that uses `turborepo-cli`'s configuration
@@ -310,7 +318,9 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     #[cfg(not(feature = "heap-dhat"))]
     if !is_setup && args.heap_profile_file().is_some() {
-        eprintln!("turbo: --heap requires a binary built with the heap-dhat feature");
+        turborepo_stdio::stderrln!(
+            "turbo: --heap requires a binary built with the heap-dhat feature"
+        );
     }
 
     let color_config = args.color_config();

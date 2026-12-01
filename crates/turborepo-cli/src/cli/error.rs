@@ -29,6 +29,9 @@ pub enum Error {
     #[error(transparent)]
     Boundaries(#[from] turborepo_boundaries::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
+    Trace(#[from] turborepo_trace::Error),
+    #[error(transparent)]
     Path(#[from] turbopath::PathError),
     #[error(transparent)]
     #[diagnostic(transparent)]
@@ -105,7 +108,7 @@ pub async fn print_potential_tasks(
     let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
     let potential_tasks = run.get_potential_tasks()?;
 
-    println!("No tasks provided, here are some potential ones\n",);
+    turborepo_stdio::stdoutln!("No tasks provided, here are some potential ones\n",);
 
     for (task, packages) in potential_tasks
         .into_iter()
@@ -133,7 +136,7 @@ pub async fn print_potential_tasks(
 
         let packages = color!(color_config, GREY, "{}", packages_str);
 
-        println!("  {task}\n    {packages}")
+        turborepo_stdio::stdoutln!("  {task}\n    {packages}")
     }
 
     Ok(())

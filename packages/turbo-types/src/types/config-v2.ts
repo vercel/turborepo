@@ -17,7 +17,7 @@ export type ArtifactPlatform =
   | "linux-arm64-musl"
   | "windows-x64"
   | "windows-arm64";
-export type ArtifactFormat = "binary" | "tar" | "tar-gz" | "zip";
+export type ArtifactFormat = "binary" | "tar" | "tar-gz" | "tar-xz" | "zip";
 /**
  * This is a relative Unix-style path (e.g. `./src/index.ts` or `src/index.ts`).  Absolute paths (e.g. `/tmp/foo`) are not valid.
  */
@@ -595,6 +595,17 @@ export interface SetupPolicy {
    * official URLs, and environment variables override these values.
    */
   mirrors?: SetupMirrors;
+
+  /**
+   * Toolchain IDs in the order `turbo setup` installs their dependencies,
+   * one at a time. Without it, every toolchain's installer runs at the same
+   * time. Set it when one ecosystem's install needs another's dependencies,
+   * such as a Python build hook that runs npm.
+   *
+   * It must list each of the repository's toolchains exactly once; a
+   * missing, unknown, or repeated toolchain is an error.
+   */
+  dependencyInstallOrder?: string[];
 }
 
 export interface SetupMirrors {
@@ -620,12 +631,29 @@ export interface SetupMirrors {
   rust?: string;
 }
 
-export interface AdditionalTool {
+/**
+ * A tool that `turbo setup` installs. A string is the exact version of a tool
+ * in the bundled catalog, looked up by its tool ID.
+ */
+export type AdditionalTool = string | AdditionalToolDeclaration;
+
+export interface AdditionalToolDeclaration {
   /** The exact version of the tool. Ranges and channels are not allowed. */
   version: string;
 
-  /** Artifacts keyed by platform. Platforms without an artifact are unsupported. */
-  artifacts: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
+  /**
+   * The bundled catalog entry that provides the downloads, as `aqua:` followed
+   * by a package ID, such as `aqua:jj-vcs/jj`. Without `from` and `artifacts`,
+   * the tool ID is looked up in the catalog's name list. Not allowed with
+   * `artifacts`.
+   */
+  from?: string;
+
+  /**
+   * Artifacts keyed by platform. Platforms without an artifact are
+   * unsupported. Not allowed with `from`.
+   */
+  artifacts?: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
 }
 
 export interface AdditionalToolArtifact {

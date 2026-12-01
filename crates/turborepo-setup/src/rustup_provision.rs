@@ -12,7 +12,7 @@ use std::{
 };
 
 use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256, Limits};
-use turborepo_tool_install::{Store, Tool};
+use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
     lock::{self, Artifact, Declaration, Format, Installation, Lock, Platform},
@@ -21,6 +21,8 @@ use crate::{
 
 const PART: &str = "rustup-init";
 const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
+/// Bump when this adapter stages different bytes for the same staging inputs.
+const STAGING_REVISION: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -135,7 +137,8 @@ impl RustupTransport {
                     PART.into(),
                     Artifact {
                         url,
-                        sha256,
+                        sha256: Some(sha256),
+                        sha512: None,
                         format: Format::Binary,
                         alternates: BTreeMap::new(),
                         root_prefix: None,
@@ -204,8 +207,11 @@ impl RustupPlan {
                 id: "rustup".into(),
                 version: version.to_string(),
                 platform: spelling.into(),
-                artifact_sha256: artifact.sha256.clone(),
-                executables,
+                artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
+                // The one binary, written at its executable path.
+                staging: Staging::new("rustup", STAGING_REVISION, &executables)?,
+                executables: Export::files(&executables),
+                vars: BTreeMap::new(),
             },
             artifact: artifact.clone(),
         })
@@ -215,11 +221,11 @@ impl RustupPlan {
         &self.tool
     }
 
-    /// The caller supplies ALL desired tools and reconciles that same set while
-    /// holding this Store lock. A healthy identical tool needs no download.
+    /// The caller supplies ALL desired tools and ensures that same set in
+    /// the same setup session. A healthy identical tool needs no download.
     pub async fn prepare(
         &self,
-        store: &Store,
+        store: &SetupSession<'_>,
         desired: &[Tool],
         transport: &RustupTransport,
         preparation: crate::Preparation,
@@ -244,7 +250,7 @@ impl RustupPlan {
             .client
             .download_verified(
                 &format!("{}{path}", transport.origin),
-                ExpectedSha256::from_hex(&self.artifact.sha256)?,
+                ExpectedSha256::from_hex(self.artifact.sha256_or(Error::InvalidLock)?)?,
                 Limits::new(MAX_INSTALLER_BYTES, Duration::from_secs(120))?,
             )
             .await?;
@@ -260,8 +266,7 @@ impl RustupPlan {
     /// bytes staged into the empty `scratch`, or the healthy selected tree.
     pub fn executable(
         &self,
-        store: &Store,
-        desired: &[Tool],
+        store: &SetupSession<'_>,
         prepared: Option<&PreparedRustup>,
         scratch: &Path,
     ) -> Result<PathBuf, Error> {
@@ -270,13 +275,11 @@ impl RustupPlan {
                 prepared.stage(&self.tool, scratch)?;
                 scratch.to_owned()
             }
-            None => store
-                .reusable_tree(&self.tool, desired)?
-                .ok_or(Error::InventoryMismatch)?,
+            None => store.tree(&self.tool)?.ok_or(Error::InventoryMismatch)?,
         };
         // Split components: Windows images must not carry a lock path's `/`
         // (a `cmd.exe` image there cannot even run its own commands).
-        let path = self.tool.executables["rustup"].split('/');
+        let path = self.artifact.executables["rustup"].split('/');
         Ok(path.fold(tree, |tree, part| tree.join(part)))
     }
 }
@@ -293,8 +296,9 @@ impl PreparedRustup {
         self.bytes.len() as u64
     }
 
-    /// Callback for Store::reconcile: write the one owner-executable multicall
-    /// binary. Toolchains, proxies and homes are never created here.
+    /// Staging callback for `SetupSession::ensure`: write the one
+    /// owner-executable multicall binary. Toolchains, proxies and homes are
+    /// never created here.
     pub fn stage(
         &self,
         tool: &Tool,
@@ -307,7 +311,11 @@ impl PreparedRustup {
         {
             return Err(invalid);
         }
-        let path = destination.join(self.tool.executables.get("rustup").ok_or(invalid)?);
+        let path = destination.join(
+            (self.tool.executables.get("rustup"))
+                .and_then(Export::as_file)
+                .ok_or(invalid)?,
+        );
         fs::create_dir(
             path.parent()
                 .ok_or(turborepo_tool_install::Error::UnsafePath)?,

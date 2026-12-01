@@ -354,7 +354,7 @@ impl BoundariesResult {
             // stderr costs one write syscall per fragment. Render each report
             // first and write it with a single call instead.
             let rendered = format!("{:?}\n", Report::new(diagnostic.clone()));
-            eprint!("{rendered}");
+            turborepo_stdio::stderr!("{rendered}");
         }
         let result_message = match self.diagnostics.len() {
             0 => color!(color_config, BOLD_GREEN, "no issues found"),
@@ -375,12 +375,14 @@ impl BoundariesResult {
             .emit();
         }
         if !self.warnings.is_empty() {
-            eprintln!();
+            turborepo_stdio::stderrln!();
         }
 
-        println!(
+        turborepo_stdio::stdoutln!(
             "Checked {} files in {} packages, {}",
-            self.files_checked, self.packages_checked, result_message
+            self.files_checked,
+            self.packages_checked,
+            result_message
         );
     }
 }
@@ -399,7 +401,7 @@ fn find_dynamic_imports(module_record: &ModuleRecord, source: &str) -> Vec<Impor
             let literal = &parsed.program.directives.first()?.expression;
 
             Some(ImportResult {
-                specifier: literal.value.to_string(),
+                specifier: literal.value.display().to_string(),
                 span: Span::new(
                     request_span.start + literal.span.start,
                     request_span.start + literal.span.end,
@@ -428,12 +430,12 @@ fn parse_with_comments(
         source_type = source_type.with_jsx(true);
     }
     let ret = oxc_parser::Parser::new(&allocator, source, source_type).parse();
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut imports = find_imports(&ret.module_record, &ret.program.body, ImportTraceType::All);
     imports.extend(find_dynamic_imports(&ret.module_record, source));
-    let comments: Vec<Comment> = ret.program.comments.iter().copied().collect();
+    let comments: Vec<Comment> = ret.program.comments.iter().cloned().collect();
     Some((imports, comments))
 }
 
@@ -596,7 +598,7 @@ impl BoundariesChecker {
             .collect();
 
         let progress = if show_progress {
-            println!("Checking packages...");
+            turborepo_stdio::stdoutln!("Checking packages...");
             ProgressBar::new(packages_to_check.len() as u64)
         } else {
             ProgressBar::hidden()

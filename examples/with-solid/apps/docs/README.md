@@ -1,6 +1,6 @@
-# SolidStart docs app
+# Solid docs app
 
-A [SolidStart v2](https://docs.solidjs.com/solid-start/v2) application with Vitest component tests and shared `@repo/ui` components.
+A [Solid 2](https://www.solidjs.com/) single-page application built with Vite, with Vitest component tests and shared `@repo/ui` components.
 
 ## Setup
 
@@ -21,14 +21,16 @@ pnpm --filter docs dev --open
 
 ```sh
 pnpm --filter docs build
-pnpm --filter docs start
+pnpm --filter docs preview
 ```
 
-SolidStart uses Vite and the Nitro Vite plugin. The default build produces a Node server at `.output/server/index.mjs`. To deploy elsewhere, configure a Nitro preset in `vite.config.ts`.
+This app uses `@solidjs/vite-plugin` and `@solidjs/web` instead of SolidStart and Nitro because the current SolidStart release does not support Solid 2. Existing route URLs are preserved through client-side routing with `@solidjs/router`.
+
+The production build writes static files to `apps/docs/dist/`. Deploy that directory to a static host with an `index.html` fallback for application routes, including direct visits and browser refreshes. There is no generated Node server or server-side rendering. Use `preview` instead of the removed `start` command to inspect the build locally; Vite preview is not a production server.
 
 ## Testing
 
-Tests use Vitest, `@solidjs/testing-library`, and `@testing-library/jest-dom`.
+Tests use Vitest and Solid 2's native `render` from `@solidjs/web`, with DOM queries such as `getByRole` and asynchronous assertions using `waitFor` from `@testing-library/dom`. User interactions use `@testing-library/user-event`, and assertions use `@testing-library/jest-dom`. The Solid 1 `@solidjs/testing-library` adapter is no longer used.
 
 ```sh
 pnpm --filter docs test

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    io::{ErrorKind, IsTerminal},
+    io::ErrorKind,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -30,7 +30,7 @@ use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{ScmStatePrefetch, observability};
 use turborepo_scm::SCM;
 use turborepo_scope::{
-    ChangedFilesDetector, GitChangeDetector, TargetSelector, filter::ResolutionError,
+    ChangedFilesDetector, GitChangeDetector, GitRange, TargetSelector, filter::ResolutionError,
 };
 use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
@@ -186,6 +186,19 @@ struct SelectionModes {
 type RemoteCachePreflight =
     tokio::task::JoinHandle<turborepo_api_client::Result<CachingStatusResponse>>;
 
+/// The change-set query `--affected` uses: uncommitted changes included, diffed
+/// from the merge base of the base ref and head. Lockfile scoping reads the
+/// same range, so both compare against the same base revision.
+fn affected_git_range(from_ref: Option<&str>, to_ref: Option<&str>) -> GitRange {
+    GitRange {
+        from_ref: from_ref.map(str::to_owned),
+        to_ref: to_ref.map(str::to_owned),
+        include_uncommitted: true,
+        allow_unknown_objects: true,
+        merge_base: true,
+    }
+}
+
 pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     detector: &D,
     repo_root: &AbsoluteSystemPath,
@@ -195,7 +208,15 @@ pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
     turborepo_scm::Error,
 > {
-    detector.task_input_changes(repo_root, from_ref, to_ref, true, true, true)
+    let range = affected_git_range(from_ref, to_ref);
+    detector.task_input_changes(
+        repo_root,
+        range.from_ref.as_deref(),
+        range.to_ref.as_deref(),
+        range.include_uncommitted,
+        range.allow_unknown_objects,
+        range.merge_base,
+    )
 }
 
 trait CacheStatusProbe: Send + Sync + 'static {
@@ -441,6 +462,9 @@ pub struct RunBuilder {
     // cache provenance. Skip the repository-wide work that only serves those consumers.
     skip_repo_index_and_scm_state: bool,
     skip_external_dependencies: bool,
+    // Change-detection queries a command makes through `Run::scm` itself after the build
+    // (`turbo trace`), started with the scope's own queries. They do not narrow the scope.
+    change_prefetch: Vec<turborepo_scm::git::ChangedFilesRequest>,
     // In watch mode, partial reruns may reuse the package graph built by the
     // previous full run instead of rediscovering the workspace, re-reading
     // every manifest, and re-parsing the lockfile. Only sound when the caller
@@ -461,7 +485,7 @@ impl RunBuilder {
         let processes = ProcessManager::new(
             // We currently only use a pty if the following are met:
             // - we're attached to a tty
-            std::io::stdout().is_terminal() &&
+            turborepo_stdio::stdout().is_terminal() &&
             // - if we're on windows, we're using the UI
             (!cfg!(windows) || matches!(input.opts.run_opts.ui_mode, UIMode::Tui)),
         );
@@ -492,6 +516,7 @@ impl RunBuilder {
             changed_files_for_watch: None,
             skip_repo_index_and_scm_state: false,
             skip_external_dependencies: false,
+            change_prefetch: Vec::new(),
             shared_pkg_graph: None,
             managed_environment,
         })
@@ -499,6 +524,19 @@ impl RunBuilder {
 
     pub fn skip_repo_index_and_scm_state(mut self) -> Self {
         self.skip_repo_index_and_scm_state = true;
+        self
+    }
+
+    /// Starts `requests` on the SCM as soon as it exists, overlapping package
+    /// graph construction, as the queries of `--affected` are. For a command
+    /// that makes the same `SCM::changed_files` calls itself through
+    /// [`crate::Run::scm`] once the run is built; unlike `--affected`, they do
+    /// not narrow the packages of the run.
+    pub fn prefetch_changed_files(
+        mut self,
+        requests: Vec<turborepo_scm::git::ChangedFilesRequest>,
+    ) -> Self {
+        self.change_prefetch.extend(requests);
         self
     }
 
@@ -943,7 +981,8 @@ impl RunBuilder {
 
     /// The change-detection queries scope resolution will make for
     /// `--affected` and git-range `--filter`s, with the same arguments, so
-    /// they can start before the package graph exists.
+    /// they can start before the package graph exists, and those of
+    /// [`Self::prefetch_changed_files`].
     fn change_prefetch_requests(&self) -> Vec<turborepo_scm::git::ChangedFilesRequest> {
         let scope_opts = &self.opts.scope_opts;
         let affected = scope_opts
@@ -959,6 +998,7 @@ impl RunBuilder {
                 range.merge_base,
             ))
         });
+        let requested = self.change_prefetch.iter().cloned();
         affected
             .chain(filters)
             .map(
@@ -972,6 +1012,7 @@ impl RunBuilder {
                     }
                 },
             )
+            .chain(requested)
             .collect()
     }
 
@@ -2464,6 +2505,7 @@ impl RunBuilder {
                     query_server: self.query_server,
                     shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
+                hash_inputs: Arc::new(tokio::sync::OnceCell::new()),
             },
             analytics_handle,
         ))
@@ -2511,6 +2553,14 @@ impl RunBuilder {
                     &changed_files,
                     &root_turbo_json.global_deps,
                     managed_setup,
+                    || {
+                        change_detector.lockfile_contents(
+                            &self.repo_root,
+                            pkg_dep_graph,
+                            &affected_git_range(from_ref.as_deref(), to_ref.as_deref()),
+                            &changed_files.files,
+                        )
+                    },
                 );
                 tracing::info!(
                     total_tasks,

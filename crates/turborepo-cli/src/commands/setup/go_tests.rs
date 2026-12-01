@@ -60,8 +60,8 @@ fn go_only() -> Fixture {
 fn go_version(f: &Fixture) -> String {
     selected(f).tools()["go"].version.clone()
 }
-fn current(f: &Fixture) -> turborepo_tool_install::Current {
-    let store = turborepo_tool_install::Store::open(f.owned.root()).unwrap();
+fn current(f: &Fixture) -> Current {
+    let store = Installed::open(&f.owned);
     store.current().unwrap().unwrap()
 }
 
@@ -158,7 +158,7 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
             &dependencies::Dependencies::tools_only(),
             Some(provision::Transports {
                 bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
-                trust_base: Some(f.owned.home().to_owned()),
+                tool_store: Some(f.owned.home().to_owned()),
                 node: turborepo_setup::node_provision::NodeTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 pnpm: turborepo_setup::pnpm_provision::PnpmTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 registry: turborepo_setup::registry_resolution::RegistryTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
@@ -166,9 +166,11 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
                 go: turborepo_setup::go_resolution::GoTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 rustup: turborepo_setup::rustup_provision::RustupTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
                 python: turborepo_setup::python_resolution::PythonTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
+                catalog: None,
                 artifact: None,
             }),
             || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
+            &|_| {},
         )?);
         Ok(0)
     })
@@ -187,6 +189,15 @@ fn go_plan_proposes_the_same_selection_without_publication_or_installation() {
     assert!(!root.join("turbo.lock").exists() && !root.join(".turbo").exists());
     assert_eq!(f.run(&upstream, LOCAL).unwrap(), 0);
     assert_eq!(go_version(&f), "1.22.12");
+    let report = proposed(&f, &upstream, &["--plan", "--tools-only", "--no-frozen"]).unwrap();
+    let go = current(&f).tree("go").join("bin/go");
+    assert!(
+        report.contains(&format!(
+            "go 1.22.12: reuse\n    Installed: {}\n",
+            go.display()
+        )),
+        "{report}"
+    );
     untouched(&f);
 }
 
@@ -304,11 +315,11 @@ fn check_reports_go_readiness_and_fails_closed_without_the_flag_or_on_damage() {
         Err(Error::Activation(Activation::DeclarationDrift))
     ));
     fs::write(root.join("turbo.json"), GO).unwrap();
-    fs::write(current(&f).bin.join("../tools/go/src/go.mod"), "damage").unwrap();
+    turborepo_setup::test_support::damage(&current(&f).tree("go").join("src/go.mod"), "damage");
     let result = f.check(CHECK);
     assert!(matches!(
         result,
-        Err(Error::Activation(Activation::DamagedInventory(_)))
+        Err(Error::Install(turborepo_tool_install::Error::Damaged(_)))
     ));
     assert_eq!(u.hits(), hits);
     untouched(&f);

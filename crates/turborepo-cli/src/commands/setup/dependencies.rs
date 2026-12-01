@@ -25,7 +25,11 @@ use turborepo_setup::{
 };
 use turborepo_turbo_json::{DependencyPolicy, ToolPolicy};
 
-use super::{SetupRequest, effective, root::Discovery};
+use super::{
+    SetupRequest, effective,
+    output::{Console, DependencyReport, InstallStep, StepOutcome, StepResult},
+    root::Discovery,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -49,6 +53,11 @@ pub enum Error {
          tools offline, or set setup.<toolchain>.dependencies to \"skip\" in turbo.json"
     )]
     OfflineUnsupported(String),
+    #[error(
+        "setup.dependencyInstallOrder in turbo.json must list each of this repository's \
+         toolchains exactly once: {expected}\n{problems}"
+    )]
+    InstallOrder { expected: String, problems: String },
     #[error(transparent)]
     Install(#[from] js_install::Error),
     #[error(transparent)]
@@ -170,7 +179,13 @@ impl Adapter {
     }
 
     /// `None` when the installer succeeded, else its exit status.
-    fn execute(&self, run: &Run, root: &Path, env: &Environment) -> Result<Option<i32>, Error> {
+    fn execute(
+        &self,
+        run: &Run,
+        root: &Path,
+        env: &Environment,
+        step: &mut InstallStep,
+    ) -> Result<Option<i32>, Error> {
         let mut vars = env.vars.clone();
         vars.extend(
             run.env
@@ -181,24 +196,22 @@ impl Adapter {
         match self {
             Self::Javascript { frozen, .. } => {
                 let program = env.program(frozen.program())?;
-                let status = frozen.run(
-                    &program,
-                    &run.command[1..],
-                    root,
-                    vars,
-                    super::installer::status,
-                )?;
+                let stdio = step.stdio()?;
+                let status = frozen.run(&program, &run.command[1..], root, vars, |command| {
+                    super::installer::status(stdio.apply(command))
+                })?;
                 Ok((!status.success()).then(|| crate::commands::exec::exit_code(status)))
             }
             Self::Uv => {
                 let uv = env.program("uv")?;
+                let stdio = step.stdio()?;
                 match (UvSync {
                     uv: &uv,
                     root,
                     offline,
                     env: vars,
                 })
-                .run()
+                .run_with(|command| super::installer::status(stdio.apply(command)))
                 {
                     Ok(()) => Ok(None),
                     Err(uv_sync::Error::Failed(code)) => Ok(Some(code)),
@@ -208,8 +221,19 @@ impl Adapter {
             Self::Cargo => {
                 let cargo = env.program("cargo")?;
                 // Activation exposes this same home to tasks as CARGO_HOME.
-                let home = cargo_prefetch::cargo_home(root)?;
-                match cargo_prefetch::prefetch(root, &cargo, &home, offline, vars) {
+                let home = cargo_prefetch::cargo_home(&env.cargo_home)?;
+                step.spin();
+                let mut diagnostics = Vec::new();
+                let fetched = cargo_prefetch::prefetch_to(
+                    root,
+                    &cargo,
+                    &home,
+                    offline,
+                    vars,
+                    &mut diagnostics,
+                );
+                step.output(&diagnostics);
+                match fetched {
                     Ok(()) => Ok(None),
                     Err(cargo_prefetch::Error::Fetch(code)) => Ok(Some(code.parse().unwrap_or(1))),
                     Err(error) => Err(error.into()),
@@ -223,6 +247,7 @@ impl Adapter {
                     offline,
                     env: vars,
                 };
+                step.spin();
                 match prefetch.run() {
                     Ok(()) => Ok(None),
                     // go's output is captured; show its diagnostic tail.
@@ -230,7 +255,7 @@ impl Adapter {
                         error @ (go_prefetch::Error::Failed { code, .. }
                         | go_prefetch::Error::Offline { code, .. }),
                     ) => {
-                        eprintln!("{error}");
+                        step.output(format!("{error}\n").as_bytes());
                         Ok(Some(code))
                     }
                     Err(error) => Err(error.into()),
@@ -247,6 +272,7 @@ pub(super) struct Dependencies {
     /// `--offline` setup and plans use each manager's native offline mode.
     /// Checks run no installer, so they describe the usual commands.
     offline: bool,
+    schedule: Schedule,
 }
 
 impl Dependencies {
@@ -260,6 +286,15 @@ impl Dependencies {
         request: &SetupRequest,
     ) -> Result<Self, super::Error> {
         let root = discovery.snapshot_root()?.as_std_path();
+        let order = discovery.policy().dependency_install_order();
+        let found: Vec<_> = plan
+            .toolchains()
+            .iter()
+            .map(|toolchain| &toolchain.id)
+            .collect();
+        let places = order
+            .map(|order| install_places(&found, order))
+            .transpose()?;
         let mut steps = Vec::new();
         for toolchain in plan.toolchains() {
             let (dependencies, source) = toolchain.dependencies;
@@ -280,9 +315,16 @@ impl Dependencies {
             };
             steps.push((id.clone(), step));
         }
+        if let Some(places) = &places {
+            steps.sort_by_key(|(id, _)| places[id]);
+        }
         let dependencies = Self {
             steps,
             offline: request.offline && request.mode != super::Mode::Check,
+            schedule: match places {
+                Some(_) => Schedule::InOrder,
+                None => Schedule::Parallel,
+            },
         };
         // Offline setup needs the committed lock anyway; without one, or with
         // a stale one, the offline tool path reports that instead.
@@ -316,43 +358,41 @@ impl Dependencies {
     }
 
     fn reasons(&self) -> String {
-        let reasons: BTreeSet<_> = self
-            .steps
-            .iter()
-            .filter_map(|(_, step)| match step {
-                Step::Skip(reason) => Some(reason.as_str()),
-                Step::Install(_) => None,
-            })
-            .collect();
-        if reasons.is_empty() {
-            return "no toolchain has dependencies".into();
-        }
-        reasons.into_iter().collect::<Vec<_>>().join("; ")
+        skip_reasons(self.steps.iter().filter_map(|(_, step)| match step {
+            Step::Skip(reason) => Some(reason.as_str()),
+            Step::Install(_) => None,
+        }))
     }
 
     /// `--tools-only` for a JavaScript repository, for direct plan tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn tools_only() -> Self {
         Self {
-            steps: vec![(ToolchainId::JAVASCRIPT, Step::Skip("--tools-only".into()))],
+            steps: vec![(
+                ToolchainId::JAVASCRIPT,
+                Step::Skip(effective::TOOLS_ONLY.into()),
+            )],
             offline: false,
+            schedule: Schedule::Parallel,
         }
     }
 
-    /// `--plan` lines for the locked or proposed tool versions.
     pub fn plan(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
         if self.skipped() {
-            return Ok(vec![format!(
-                "Dependencies skipped ({}); dependency readiness was not checked.",
-                self.reasons()
-            )]);
+            let requested = self.steps.iter().all(
+                |(_, step)| matches!(step, Step::Skip(reason) if reason == effective::TOOLS_ONLY),
+            );
+            return Ok(match requested {
+                true => Vec::new(),
+                false => vec![format!("skipped ({})", self.reasons())],
+            });
         }
-        self.describe(root, lock, |run, lockfile| {
-            format!(
-                "{} from {lockfile} with managed tools ({lockfile} stays unchanged)",
-                run.display()
-            )
-        })
+        let steps = self.describe(root, lock, |run, _| run.display())?;
+        let width = steps.iter().map(|(id, _)| id.len() + 1).max().unwrap_or(0);
+        Ok(steps
+            .into_iter()
+            .map(|(id, text)| format!("{:width$} {text}", format!("{id}:")))
+            .collect())
     }
 
     /// `--check` lines. The initial adapters keep no readiness evidence, so
@@ -364,61 +404,74 @@ impl Dependencies {
                 self.reasons()
             )]);
         }
-        self.describe(root, lock, |run, lockfile| {
+        let steps = self.describe(root, lock, |run, lockfile| {
             format!(
                 "not checked; turbo setup reruns {} from {lockfile}, because dependency readiness \
                  is not tracked",
                 run.display()
             )
-        })
+        })?;
+        Ok(steps
+            .into_iter()
+            .map(|(id, text)| format!("{id} dependencies: {text}"))
+            .collect())
     }
 
-    fn describe(
-        &self,
+    fn describe<'a>(
+        &'a self,
         root: &Path,
         lock: &Lock,
         action: impl Fn(&Run, &str) -> String,
-    ) -> Result<Vec<String>, Error> {
-        let mut lines = Vec::new();
+    ) -> Result<Vec<(&'a str, String)>, Error> {
+        let mut steps = Vec::new();
         for (id, step) in &self.steps {
             let id = id.as_str();
-            match step {
-                Step::Skip(reason) => lines.push(format!("{id} dependencies: skipped ({reason})")),
+            let text = match step {
+                Step::Skip(reason) => format!("skipped ({reason})"),
                 Step::Install(adapter) => {
                     let run = adapter.run(root, lock, self.offline)?;
-                    if let Some(reason) = &run.blocked {
-                        lines.push(format!(
-                            "{id} dependencies: cannot install offline: {reason}"
-                        ));
-                        continue;
+                    match &run.blocked {
+                        Some(reason) => format!("cannot install offline: {reason}"),
+                        None => action(&run, adapter.lockfile()),
                     }
-                    let action = action(&run, adapter.lockfile());
-                    lines.push(format!("{id} dependencies: {action}"));
                 }
-            }
+            };
+            steps.push((id, text));
         }
-        Ok(lines)
+        Ok(steps)
     }
 
-    /// After provisioning: every enabled installer in order, each with the
-    /// managed environment that setup just recorded. The first failing
-    /// installer's exit status becomes setup's, after it is reported.
-    /// Offline, every installer still runs from its cache, so one report
-    /// lists each one that could not, and nothing is reported ready.
-    /// `trust_base` overrides the user state directory for fixtures.
     pub fn install(
         &self,
         root: &Path,
         ecosystems: Ecosystems,
-        trust_base: Option<PathBuf>,
-    ) -> Result<i32, Error> {
+        tool_store: Option<PathBuf>,
+        console: &Console,
+    ) -> Result<DependencyReport, Error> {
+        let skipped = |id: &ToolchainId, reason: &str| StepOutcome {
+            toolchain: id.clone(),
+            result: StepResult::Skipped {
+                reason: reason.into(),
+            },
+        };
+        let mut report = DependencyReport {
+            steps: Vec::new(),
+            offline: self.offline,
+            ran_concurrently: false,
+        };
         if self.skipped() {
-            println!("Dependencies skipped ({}).", self.reasons());
-            return Ok(0);
+            report.steps = self
+                .steps
+                .iter()
+                .filter_map(|(id, step)| match step {
+                    Step::Skip(reason) => Some(skipped(id, reason)),
+                    Step::Install(_) => None,
+                })
+                .collect();
+            return Ok(report);
         }
-        let trust_base = trust_base
-            .or_else(dirs_next::data_local_dir)
-            .ok_or_else(|| std::io::Error::other("cannot locate setup user state directory"))?;
+        let store =
+            super::trust::user_store(tool_store.as_deref(), root).map_err(std::io::Error::other)?;
         // The lock and installation that provisioning just published.
         let sources = Snapshot::capture_with(root, ecosystems)?;
         let lock = sources
@@ -429,56 +482,132 @@ impl Dependencies {
         if let Some(blocked) = blocked.filter(|blocked| !blocked.is_empty()) {
             return Err(Error::OfflineUnsupported(blocked.join("\n")));
         }
-        let (mut summary, mut missing) = (Vec::new(), Vec::new());
-        let offline = if self.offline { " offline" } else { "" };
+        let env = Environment::recorded(root, &sources, &store)?;
+        let mut installs = Vec::new();
         for (id, step) in &self.steps {
-            let id = id.as_str();
-            let adapter = match step {
-                Step::Skip(reason) => {
-                    summary.push(format!("{id} skipped ({reason})"));
-                    continue;
-                }
-                Step::Install(adapter) => adapter,
-            };
-            let (run, lockfile) = (adapter.run(root, lock, self.offline)?, adapter.lockfile());
-            let command = run.display();
-            println!(
-                "Installing {id} dependencies{offline} from {lockfile} with managed tools: \
-                 {command} (dependency installation, not a Turborepo task)"
-            );
-            let env = Environment::recorded(root, &sources, &trust_base)?;
-            if let Some(code) = adapter.execute(&run, root, &env)? {
-                if self.offline {
-                    // Independent of the other installers: report them too.
-                    missing.push((
-                        code,
-                        format!("  {id}: `{command}` exited with status {code}"),
-                    ));
-                    continue;
-                }
-                eprintln!(
-                    "{id} dependency setup failed: `{command}` exited with status {code}. \
-                     {lockfile} is unchanged; fix the reported problem and rerun turbo setup."
-                );
-                return Ok(code);
+            if let Step::Install(adapter) = step {
+                installs.push((id, adapter, adapter.run(root, lock, self.offline)?));
             }
-            println!("{id} dependencies: installed{offline}; {lockfile} unchanged");
-            summary.push(format!("{id} installed"));
         }
-        if let Some((code, _)) = missing.first() {
-            let lines = missing.iter().map(|(_, line)| line.as_str());
-            eprintln!(
-                "Offline dependency setup failed, so dependencies are not ready. These installers \
-                 could not finish from their local caches; the output above names what each one \
-                 is missing:\n{}\nRun turbo setup without --offline to download them, then \
-                 offline setup can reuse them. Committed lockfiles are unchanged.",
-                lines.collect::<Vec<_>>().join("\n")
-            );
-            return Ok(*code);
+        report.ran_concurrently = self.schedule == Schedule::Parallel && installs.len() > 1;
+        let outcomes = self.schedule.run(
+            &installs,
+            |(id, adapter, run)| {
+                let mut step = console.step((*id).clone(), run.command[0], run.display());
+                let exit = adapter.execute(run, root, &env, &mut step)?;
+                Ok::<_, Error>(step.finish(exit)?)
+            },
+            |outcome| match outcome {
+                Ok(step) => matches!(step.result, StepResult::Failed { .. }) && !self.offline,
+                Err(_) => true,
+            },
+        );
+        let mut outcomes = outcomes.into_iter();
+        for (id, step) in &self.steps {
+            match step {
+                Step::Skip(reason) => report.steps.push(skipped(id, reason)),
+                Step::Install(_) => {
+                    if let Some(outcome) = outcomes.next() {
+                        report.steps.push(outcome?);
+                    }
+                }
+            }
         }
-        println!("Dependencies: {}.", summary.join("; "));
-        Ok(0)
+        Ok(report)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Schedule {
+    Parallel,
+    InOrder,
+}
+
+impl Schedule {
+    fn run<J: Sync, O: Send>(
+        self,
+        jobs: &[J],
+        run: impl Fn(&J) -> O + Sync,
+        stops: impl Fn(&O) -> bool,
+    ) -> Vec<O> {
+        match self {
+            Self::Parallel => std::thread::scope(|scope| {
+                let run = &run;
+                let handles: Vec<_> = jobs
+                    .iter()
+                    .map(|job| scope.spawn(move || run(job)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            }),
+            Self::InOrder => {
+                let mut results = Vec::new();
+                for job in jobs {
+                    let result = run(job);
+                    let stop = stops(&result);
+                    results.push(result);
+                    if stop {
+                        break;
+                    }
+                }
+                results
+            }
+        }
+    }
+}
+
+fn install_places(
+    found: &[&ToolchainId],
+    order: &[ToolchainId],
+) -> Result<BTreeMap<ToolchainId, usize>, Error> {
+    let mut places = BTreeMap::new();
+    let mut repeated = BTreeSet::new();
+    for (place, id) in order.iter().enumerate() {
+        if places.insert(id.clone(), place).is_some() {
+            repeated.insert(id.as_str());
+        }
+    }
+    let missing: Vec<_> = (found.iter())
+        .filter(|id| !places.contains_key(**id))
+        .map(|id| id.as_str())
+        .collect();
+    let unknown: Vec<_> = (order.iter())
+        .filter(|id| !found.contains(id))
+        .map(ToolchainId::as_str)
+        .collect();
+    let repeated: Vec<_> = repeated.into_iter().collect();
+    let problems: Vec<_> = [
+        ("missing", missing),
+        ("not a toolchain in this repository", unknown),
+        ("listed more than once", repeated),
+    ]
+    .into_iter()
+    .filter(|(_, ids)| !ids.is_empty())
+    .map(|(problem, ids)| format!("  {problem}: {}", ids.join(", ")))
+    .collect();
+    if problems.is_empty() {
+        return Ok(places);
+    }
+    let expected: Vec<_> = found.iter().map(|id| id.as_str()).collect();
+    Err(Error::InstallOrder {
+        expected: expected.join(", "),
+        problems: problems.join("\n"),
+    })
+}
+
+/// Distinct skip reasons, as the dependency lines report them.
+pub(super) fn skip_reasons<'a>(reasons: impl Iterator<Item = &'a str>) -> String {
+    let reasons: BTreeSet<_> = reasons.collect();
+    if reasons.is_empty() {
+        return "no toolchain has dependencies".into();
+    }
+    reasons.into_iter().collect::<Vec<_>>().join("; ")
 }
 
 fn javascript(root: &Path, snapshot: &Snapshot) -> Result<Step, Error> {
@@ -538,23 +667,36 @@ fn go(snapshot: &Snapshot) -> Step {
 struct Environment {
     bin: PathBuf,
     vars: BTreeMap<String, OsString>,
+    cargo_home: PathBuf,
 }
 
 impl Environment {
     /// Authorized as strictly as `turbo run`: the activation plan must match
     /// the trusted setup record that provisioning just published.
-    fn recorded(root: &Path, sources: &Snapshot, trust_base: &Path) -> Result<Self, Error> {
+    fn recorded(
+        root: &Path,
+        sources: &Snapshot,
+        store: &turborepo_tool_install::UserStore,
+    ) -> Result<Self, Error> {
         let context = crate::commands::managed::context().map_err(Error::Host)?;
-        let plan = ActivationPlan::inspect_captured(sources, context)?;
-        let trust = super::trust::TrustStore::new(trust_base, root)?;
-        if !trust.authorizes(&plan)? {
-            return Err(Error::Untrusted);
-        }
-        let mut vars = plan.runtime_env().clone();
-        let path = plan.path(std::env::var_os("PATH").as_deref())?;
+        let plan = ActivationPlan::captured(sources, context)?;
+        let trust = super::trust::TrustStore::new(store, root)?;
+        let activation = match trust.authorize(&plan) {
+            Ok(Some(activation)) => activation,
+            Ok(None) => return Err(Error::Untrusted),
+            Err(error) => return Err(Error::Io(std::io::Error::other(error))),
+        };
+        let cargo_home = trust.cargo_home();
+        let mut vars = activation.vars().clone();
+        let path = activation
+            .path(std::env::var_os("PATH").as_deref())
+            .map_err(std::io::Error::other)?;
         vars.insert("PATH".into(), path);
-        let bin = plan.path_prepend().to_owned();
-        Ok(Self { bin, vars })
+        Ok(Self {
+            bin: activation.bin().to_owned(),
+            vars,
+            cargo_home,
+        })
     }
 
     /// The managed executable only, never a lookup on the caller's PATH.
@@ -569,5 +711,117 @@ impl Environment {
             .ok_or(Error::NotInstalled(name));
         #[cfg(not(windows))]
         which::which_in(name, Some(&self.bin), &self.bin).map_err(|_| Error::NotInstalled(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+
+    use turborepo_repository::toolchain::ToolchainId;
+
+    use super::{Schedule, install_places};
+
+    const FOUND: [&ToolchainId; 3] = [
+        &ToolchainId::JAVASCRIPT,
+        &ToolchainId::PYTHON,
+        &ToolchainId::RUST,
+    ];
+
+    #[test]
+    fn an_install_order_naming_every_toolchain_once_sets_each_place() {
+        let order = [
+            ToolchainId::RUST,
+            ToolchainId::PYTHON,
+            ToolchainId::JAVASCRIPT,
+        ];
+        let places = install_places(&FOUND, &order).unwrap();
+        let places: Vec<_> = FOUND.iter().map(|id| places[*id]).collect();
+        assert_eq!(places, [2, 1, 0]);
+    }
+
+    #[test]
+    fn an_install_order_that_differs_from_the_toolchains_names_every_problem() {
+        let order = [
+            ToolchainId::PYTHON,
+            ToolchainId::GO,
+            ToolchainId::JAVASCRIPT,
+            ToolchainId::PYTHON,
+        ];
+        let error = install_places(&FOUND, &order).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "setup.dependencyInstallOrder in turbo.json must list each of this repository's \
+             toolchains exactly once: javascript, python, rust\n  missing: rust\n  not a \
+             toolchain in this repository: go\n  listed more than once: python"
+        );
+        for order in [&[][..], &[ToolchainId::JAVASCRIPT, ToolchainId::PYTHON]] {
+            assert!(install_places(&FOUND, order).is_err(), "{order:?}");
+        }
+    }
+
+    struct Meeting {
+        arrived: Mutex<usize>,
+        everyone_here: Condvar,
+        expected: usize,
+    }
+
+    impl Meeting {
+        fn new(expected: usize) -> Self {
+            Self {
+                arrived: Mutex::new(0),
+                everyone_here: Condvar::new(),
+                expected,
+            }
+        }
+
+        fn wait(&self) {
+            let mut arrived = self.arrived.lock().unwrap();
+            *arrived += 1;
+            self.everyone_here.notify_all();
+            let (arrived, timeout) = self
+                .everyone_here
+                .wait_timeout_while(arrived, Duration::from_secs(10), |arrived| {
+                    *arrived < self.expected
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "only {} jobs overlapped", *arrived);
+        }
+    }
+
+    #[test]
+    fn parallel_jobs_all_run_at_once_and_report_in_job_order() {
+        let jobs = ["js", "cargo", "uv", "go"];
+        let meeting = Meeting::new(jobs.len());
+        let results = Schedule::Parallel.run(
+            &jobs,
+            |job| {
+                meeting.wait();
+                *job
+            },
+            |_| true,
+        );
+        assert_eq!(results, jobs);
+    }
+
+    #[test]
+    fn in_order_jobs_never_overlap_and_stop_after_a_failure() {
+        let running = Mutex::new(0);
+        let jobs = ["js", "uv", "cargo"];
+        let results = Schedule::InOrder.run(
+            &jobs,
+            |job| {
+                *running.lock().unwrap() += 1;
+                assert_eq!(*running.lock().unwrap(), 1, "jobs overlapped");
+                std::thread::sleep(Duration::from_millis(20));
+                *running.lock().unwrap() -= 1;
+                (*job, *job == "uv")
+            },
+            |(_, failed)| *failed,
+        );
+        assert_eq!(results, [("js", false), ("uv", true)]);
     }
 }

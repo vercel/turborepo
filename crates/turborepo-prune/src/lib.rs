@@ -277,7 +277,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     let prune = Prune::new(&input, telemetry).await?;
     managed_setup.copy(&prune)?;
 
-    println!(
+    turborepo_stdio::stdoutln!(
         "Generating pruned monorepo for {} in {}",
         input
             .color_config
@@ -422,7 +422,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                         continue;
                     }
                     prune.copy_package_dir(context.directory(), definition_path)?;
-                    println!(" - Added {workspace}");
+                    turborepo_stdio::stdoutln!(" - Added {workspace}");
                     // Non-JS packages participate in turbo.json task pruning,
                     // but not in the JS lockfile subgraph or package.json
                     // workspaces.
@@ -436,7 +436,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                     &excluded_dev_workspaces,
                 )?;
 
-                println!(" - Added {workspace}");
+                turborepo_stdio::stdoutln!(" - Added {workspace}");
                 workspace_names.push(workspace);
             }
         }
@@ -451,7 +451,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                 let context = prune.package_context(&name)?;
                 let definition_path = prune.package_definition_path(&context)?;
                 prune.copy_package_dir(context.directory(), definition_path)?;
-                println!(" - Added {extra} (required by kept packages)");
+                turborepo_stdio::stdoutln!(" - Added {extra} (required by kept packages)");
                 workspace_names.push(extra);
             }
             for (path, contents) in plan.root_files {

@@ -84,7 +84,7 @@ fn main() -> Result<()> {
 
     if let Some(command) = internal_lsp_command(std::env::args_os()) {
         if command == InternalLspCommand::Probe {
-            println!("turbo-lsp");
+            turborepo_stdio::stdoutln!("turbo-lsp");
             return Ok(());
         }
 
@@ -96,7 +96,7 @@ fn main() -> Result<()> {
 
     let query_server: Arc<dyn turborepo_cli::QueryServer> = Arc::new(TurboQueryServer);
     let exit_code = turborepo_cli::main(Some(query_server)).unwrap_or_else(|err| {
-        eprintln!("{:?}", Report::new(err));
+        turborepo_stdio::stderrln!("{:?}", Report::new(err));
         1
     });
 

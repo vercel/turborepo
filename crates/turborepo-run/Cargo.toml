@@ -18,6 +18,7 @@ futures = { workspace = true }
 human_format = "1.1.0"
 itertools = { workspace = true }
 miette = { workspace = true }
+petgraph = { workspace = true }
 rayon = "1.7.0"
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 shared_child = "1.0.0"
@@ -54,6 +55,7 @@ turborepo-scope = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup" }
 turborepo-shim = { workspace = true }
 turborepo-signals = { workspace = true }
+turborepo-stdio = { workspace = true }
 turborepo-task-access = { workspace = true }
 turborepo-task-filter = { workspace = true }
 turborepo-task-graph = { workspace = true }

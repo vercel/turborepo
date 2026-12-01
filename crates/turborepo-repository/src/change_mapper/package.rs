@@ -187,27 +187,25 @@ impl<'a> GlobalDepsPackageChangeMapper<'a> {
 
 impl PackageChangeMapper for GlobalDepsPackageChangeMapper<'_> {
     fn detect_package(&self, path: &AnchoredSystemPath) -> PackageMapping {
-        match self.base.detect_package(path) {
-            // Since `DefaultPackageChangeMapper` is overly conservative, we can check here if
-            // the path is actually in globalDeps and if not, return it as
-            // PackageDetection::Package(WorkspacePackage::root()).
-            PackageMapping::All(_) => {
-                let cleaned_path = path.clean();
-                let in_global_deps = self.global_deps_matcher.is_match(cleaned_path.as_str());
+        // Configured global dependencies are part of every task's hash, so they
+        // take precedence over package ownership and lockfile handling: a global
+        // file inside a package, or a lockfile listed as global, still changes
+        // every package.
+        if self.global_deps_matcher.is_match(path.clean().as_str()) {
+            return PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged {
+                file: path.to_owned(),
+            });
+        }
 
-                if in_global_deps {
-                    PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged {
-                        file: path.to_owned(),
-                    })
-                } else {
-                    PackageMapping::Packages(vec![(
-                        WorkspacePackage::root(),
-                        PackageInclusionReason::FileChanged {
-                            file: path.to_owned(),
-                        },
-                    )])
-                }
-            }
+        match self.base.detect_package(path) {
+            // `DefaultPackageChangeMapper` treats every file outside a package as
+            // global. The path is not in globalDeps, so attribute it to the root.
+            PackageMapping::All(_) => PackageMapping::Packages(vec![(
+                WorkspacePackage::root(),
+                PackageInclusionReason::FileChanged {
+                    file: path.to_owned(),
+                },
+            )]),
             result => result,
         }
     }
@@ -577,12 +575,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn colocated_root_dependency_still_invalidates_all_packages() -> Result<(), anyhow::Error>
-    {
+    async fn colocated_root_dependency_invalidates_only_javascript_packages()
+    -> Result<(), anyhow::Error> {
         use crate::{package_graph::PackageName, toolchain::ToolchainId};
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let root_package_json = || PackageJson {
+            dependencies: Some([("aaa-js".to_string(), "*".to_string())].into()),
+            ..Default::default()
+        };
+        let file = AnchoredSystemPathBuf::from_raw("packages/shared/src/file.txt")?;
+        let root_dependency_changed = PackageInclusionReason::RootInternalDepChanged {
+            root_internal_dep: PackageName::from("aaa-js"),
+        };
+
         let graph = colocated_graph(
             root,
             "aaa-js",
@@ -590,19 +597,43 @@ mod tests {
                 (ToolchainId::GO, "go.mod"),
                 (ToolchainId::RUST, "Cargo.toml"),
             ],
-            PackageJson {
-                dependencies: Some([("aaa-js".to_string(), "*".to_string())].into()),
-                ..Default::default()
-            },
+            root_package_json(),
         )
         .await?;
         let mapper = ChangeMapper::new(&graph, vec![], DefaultPackageChangeMapper::new(&graph));
-        let file = AnchoredSystemPathBuf::from_raw("packages/shared/src/file.txt")?;
+        let PackageChanges::Some(packages) =
+            mapper.changed_packages([file.clone()].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("a mixed repository must not invalidate every package");
+        };
+        let reasons = packages
+            .into_iter()
+            .map(|(package, reason)| (package.name.to_string(), reason))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let file_changed = PackageInclusionReason::FileChanged { file: file.clone() };
+        assert_eq!(
+            reasons,
+            std::collections::BTreeMap::from([
+                ("//".to_string(), root_dependency_changed.clone()),
+                ("aaa-js".to_string(), root_dependency_changed.clone()),
+                ("child-js".to_string(), root_dependency_changed.clone()),
+                ("parent".to_string(), root_dependency_changed.clone()),
+                ("unrelated".to_string(), root_dependency_changed.clone()),
+                ("go".to_string(), file_changed.clone()),
+                ("rust".to_string(), file_changed),
+            ])
+        );
+
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let graph = colocated_graph(root, "aaa-js", &[], root_package_json()).await?;
+        let mapper = ChangeMapper::new(&graph, vec![], DefaultPackageChangeMapper::new(&graph));
         assert_eq!(
             mapper.changed_packages([file].into(), LockfileContents::Unchanged)?,
             PackageChanges::All(AllPackageChangeReason::RootInternalDepChanged {
                 root_internal_dep: PackageName::from("aaa-js")
-            })
+            }),
+            "a JavaScript-only repository keeps the all-packages reason"
         );
         Ok(())
     }
@@ -794,6 +825,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_gitattributes_is_global() -> Result<(), anyhow::Error> {
+        let repo_root = tempdir()?;
+        let pkg_graph = PackageGraphBuilder::new(
+            AbsoluteSystemPath::from_std_path(repo_root.path())?,
+            PackageJson::default(),
+        )
+        .with_package_discovery(MockDiscovery)
+        .build()
+        .await?;
+
+        let detector = GlobalDepsPackageChangeMapper::new(&pkg_graph, std::iter::empty::<&str>())?;
+        let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
+
+        let result = change_mapper.changed_packages(
+            [AnchoredSystemPathBuf::from_raw(".gitattributes")?]
+                .into_iter()
+                .collect(),
+            LockfileContents::Unchanged,
+        )?;
+
+        assert_eq!(
+            result,
+            PackageChanges::All(AllPackageChangeReason::DefaultGlobalFileChanged {
+                file: AnchoredSystemPathBuf::from_raw(".gitattributes")?,
+            })
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn negated_global_deps_do_not_affect_all_packages() -> Result<(), anyhow::Error> {
         let repo_root = tempdir()?;
         let pkg_graph = PackageGraphBuilder::new(
@@ -854,6 +916,71 @@ mod tests {
                 file: AnchoredSystemPathBuf::from_raw("package.json")?,
             })
         );
+
+        Ok(())
+    }
+
+    /// Configured global dependencies are part of every task hash, so they must
+    /// invalidate every package even when the file is a lockfile or lives
+    /// inside a package.
+    #[tokio::test]
+    async fn global_deps_take_precedence_over_lockfile_and_package_owner()
+    -> Result<(), anyhow::Error> {
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let manifest = root.join_components(&["packages", "a", "package.json"]);
+        manifest.ensure_dir()?;
+        manifest.create_with_contents(r#"{"name":"a"}"#)?;
+
+        struct D(AbsoluteSystemPathBuf);
+        impl PackageDiscovery for D {
+            async fn discover_packages(
+                &self,
+            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
+                Ok(discovery::DiscoveryResponse {
+                    package_manager: PackageManager::Npm,
+                    workspaces: vec![discovery::WorkspaceData::new(self.0.clone(), None)?],
+                })
+            }
+            async fn discover_packages_blocking(
+                &self,
+            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
+                self.discover_packages().await
+            }
+        }
+        let pkg_graph = PackageGraphBuilder::new(root, PackageJson::default())
+            .with_package_discovery(D(manifest))
+            .build()
+            .await?;
+
+        let shared = ["packages", "a", "shared.json"].join(std::path::MAIN_SEPARATOR_STR);
+        let detector = GlobalDepsPackageChangeMapper::new(
+            &pkg_graph,
+            ["package-lock.json", "packages/a/shared.json"].into_iter(),
+        )?;
+        let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
+
+        for file in ["package-lock.json", shared.as_str()] {
+            let file = AnchoredSystemPathBuf::from_raw(file)?;
+            let result = change_mapper
+                .changed_packages([file.clone()].into(), LockfileContents::Unchanged)?;
+            assert_eq!(
+                result,
+                PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged { file })
+            );
+        }
+
+        // A non-global file in the same package stays scoped to it.
+        let other = AnchoredSystemPathBuf::from_raw(
+            ["packages", "a", "index.js"].join(std::path::MAIN_SEPARATOR_STR),
+        )?;
+        let PackageChanges::Some(packages) =
+            change_mapper.changed_packages([other].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("expected a scoped change");
+        };
+        let names: Vec<&str> = packages.keys().map(|p| p.name.as_ref()).collect();
+        assert_eq!(names, vec!["a"]);
 
         Ok(())
     }
