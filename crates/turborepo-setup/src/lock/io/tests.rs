@@ -376,6 +376,14 @@ fn presence_integrity_policy_and_invalid_sources_do_not_fall_back() {
 }
 
 #[test]
+fn a_manifest_that_is_not_utf8_is_named_in_the_error() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("package.json"), [b'{', 0xff, b'}']).unwrap();
+    let error = probe_native(root.path()).unwrap_err().to_string();
+    assert!(error.contains("package.json"), "{error}");
+}
+
+#[test]
 fn own_inputs_are_bounded_and_no_partial_probe_or_write_succeeds() {
     let root = writer_root();
     fs::write(root.path().join(".nvmrc"), "lts/*").unwrap();

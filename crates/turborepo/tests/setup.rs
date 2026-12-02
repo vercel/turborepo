@@ -1834,6 +1834,11 @@ fn native_local_tools_only_rejects_unsupported_inputs_before_writers() {
     for (node, package, expected) in [
         (None, "{}", "a native Node declaration is required"),
         (
+            Some("stable"),
+            "{}",
+            "invalid .nvmrc: malformed or unsupported npm version request",
+        ),
+        (
             Some("24.x"),
             r#"{"packageManager":"pnpm@10.0.0","devEngines":{"packageManager":{"name":"npm","version":"11.6.1","onFail":"error"}}}"#,
             "invalid native setup declarations",
