@@ -19,6 +19,10 @@
 //! add roots or override proxy discovery without changing the download safety
 //! limits.
 //!
+//! A download whose answer a new request can clear, such as a gateway timeout
+//! or a redirect that expired, starts again from its first URL. It does so at
+//! most twice, after a short pause, and inside the same time limit.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //! use turborepo_download::{ApprovedOrigin, DownloadClient, Error, ExpectedSha256, Limits};
@@ -39,7 +43,7 @@
 use std::{error::Error as StdError, sync::OnceLock, time::Duration};
 
 use reqwest::{
-    Client, ClientBuilder,
+    Client, ClientBuilder, StatusCode,
     header::{ACCEPT_ENCODING, LOCATION},
     redirect::Policy,
 };
@@ -131,7 +135,8 @@ impl ApprovedOrigin {
     }
 }
 
-/// Nonzero body-byte limit and a total request/body/verification time budget.
+/// Nonzero body-byte limit and a total time budget for every request, retry,
+/// body, and verification of one download.
 /// Payload length is bounded, not total allocator/protocol overhead. Bytes are
 /// buffered in memory, never written to disk; timeouts are not CPU preemption.
 #[derive(Clone, Copy)]
@@ -301,6 +306,23 @@ impl UnpinnedArtifact {
 
 /// Redirect hops a client with approved redirect targets will follow.
 const MAX_REDIRECTS: usize = 3;
+
+/// The pauses before the second and the third attempt at a download whose
+/// status is [`transient`].
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// Whether a new request, starting again from the first URL, can get a
+/// different answer than this status.
+///
+/// 618 is the answer of GitHub's release CDN to a signed redirect that has
+/// expired. `github.com` caches those redirects, and can hand out one that is
+/// already past its five minutes before it issues the next. The other statuses
+/// are a request or a gateway that timed out, and a server that failed or is
+/// briefly unavailable. A rate limit (429) is not here: it asks for fewer
+/// requests, and these retries do not wait as long as it asks.
+fn transient(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504 | 618)
+}
 
 /// Reusable HTTP transport. Intentionally no `Debug` that could expose URLs.
 #[derive(Clone)]
@@ -525,32 +547,34 @@ impl DownloadClient {
             .checked_add(limits.timeout)
             .ok_or(Error::InvalidLimits)?;
         tokio::time::timeout_at(deadline, async {
-            let (mut url, mut hops) = (url, 0);
             let client = match &self.client {
                 Some(client) => client,
                 None => default_client()?,
             };
+            let mut delays = RETRY_DELAYS.into_iter();
             let mut response = loop {
-                let response = client
-                    .get(url.clone())
-                    .header(ACCEPT_ENCODING, "identity")
-                    .timeout(limits.timeout)
-                    .send()
-                    .await
-                    .map_err(http_error)?;
-                if !response.status().is_redirection() {
+                let response = self.request(client, &url, limits, payload).await?;
+                let status = response.status();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(Error::ProxyAuthenticationRequired);
+                }
+                if status.is_success() {
                     break response;
                 }
-                hops += 1;
-                url = self.redirect(&url, &response, hops, payload)?;
+                // A retry that cannot start inside the time limit would only
+                // replace the status with a timeout, which says less.
+                let delay = delays.next().filter(|delay| {
+                    transient(status)
+                        && tokio::time::Instant::now()
+                            .checked_add(*delay)
+                            .is_some_and(|retry_at| retry_at < deadline)
+                });
+                let Some(delay) = delay else {
+                    return Err(Error::HttpStatus(status.as_u16()));
+                };
+                drop(response);
+                tokio::time::sleep(delay).await;
             };
-            let status = response.status();
-            if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                return Err(Error::ProxyAuthenticationRequired);
-            }
-            if !status.is_success() {
-                return Err(Error::HttpStatus(status.as_u16()));
-            }
             if response
                 .content_length()
                 .is_some_and(|n| n > limits.max_bytes as u64)
@@ -579,6 +603,33 @@ impl DownloadClient {
         })
         .await
         .map_err(|_| Error::TimedOut)?
+    }
+
+    /// Request `url`, and follow redirects from it to the first response that
+    /// is not one. Every call starts at `url`, so a retry is given new
+    /// redirects and never reuses a target from an earlier attempt.
+    async fn request(
+        &self,
+        client: &Client,
+        url: &Url,
+        limits: Limits,
+        payload: Payload,
+    ) -> Result<reqwest::Response, Error> {
+        let (mut url, mut hops) = (url.clone(), 0);
+        loop {
+            let response = client
+                .get(url.clone())
+                .header(ACCEPT_ENCODING, "identity")
+                .timeout(limits.timeout)
+                .send()
+                .await
+                .map_err(http_error)?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            hops += 1;
+            url = self.redirect(&url, &response, hops, payload)?;
+        }
     }
 
     fn redirect(

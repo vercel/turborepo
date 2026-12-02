@@ -18,10 +18,48 @@ describe("updateVersion", () => {
       increment: "prerelease"
     });
 
-    assert.deepEqual(result, { version: "1.2.3-canary.1", npmTag: "canary" });
+    assert.deepEqual(result, {
+      version: "1.2.3-canary.1",
+      npmTag: "canary",
+      skippedVersions: []
+    });
     assert.equal(
       await readFile(versionPath, "utf8"),
       "1.2.3-canary.1\ncanary\n"
+    );
+  });
+
+  it("moves past a canary version that is already on npm", async () => {
+    const directory = path.join(tmpdir(), "turbo-version-skip-test");
+    const versionPath = path.join(directory, "version.txt");
+    await rm(directory, { recursive: true, force: true });
+    await mkdir(directory, { recursive: true });
+    await writeFile(versionPath, "1.2.3-canary.0\ncanary\n");
+
+    const result = await updateVersion({
+      versionPath,
+      increment: "prerelease",
+      checkRegistry: true,
+      dependencies: {
+        spawn: (_command, args) => ({
+          status: 0,
+          stdout: JSON.stringify(
+            args[1] === "create-turbo" ? ["1.2.3-canary.1"] : ["1.2.2"]
+          ),
+          stderr: ""
+        }),
+        tagExists: () => false
+      }
+    });
+
+    assert.deepEqual(result, {
+      version: "1.2.3-canary.2",
+      npmTag: "canary",
+      skippedVersions: ["1.2.3-canary.1"]
+    });
+    assert.equal(
+      await readFile(versionPath, "utf8"),
+      "1.2.3-canary.2\ncanary\n"
     );
   });
 
@@ -38,6 +76,10 @@ describe("updateVersion", () => {
       tagOverride: "backport"
     });
 
-    assert.deepEqual(result, { version: "1.2.4", npmTag: "backport" });
+    assert.deepEqual(result, {
+      version: "1.2.4",
+      npmTag: "backport",
+      skippedVersions: []
+    });
   });
 });

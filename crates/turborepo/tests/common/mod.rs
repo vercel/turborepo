@@ -39,19 +39,14 @@ pub fn manifest_dir() -> PathBuf {
 /// Keep native toolchain caches outside fixture workspaces and their task
 /// inputs. Nextest starts a separate process for each test, so a process-local
 /// TempDir would still force every test to recompile. These caches live under
-/// Cargo's target directory and can be removed with the build artifacts.
+/// Cargo's target directory and can be removed with the build artifacts. A
+/// relative `CARGO_TARGET_DIR` is relative to wherever cargo was started, which
+/// a test cannot know, so the caches then live under the workspace's `target`.
 pub fn integration_toolchain_cache_dir(name: &str) -> PathBuf {
-    let workspace = manifest_dir().join("../..");
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                workspace.join(path)
-            }
-        })
-        .unwrap_or_else(|| workspace.join("target"));
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| manifest_dir().join("../../target"));
     let cache = target.join("integration-toolchain-caches").join(name);
     fs::create_dir_all(&cache).expect("create integration toolchain cache directory");
     cache
@@ -323,7 +318,7 @@ pub fn setup_find_turbo(dir: &Path, fixture_name: &str) {
         if !echo_args_exe.exists() {
             std::process::Command::new("cargo")
                 .args(["build", "--bin", "echo_args", "-p", "turbo"])
-                .current_dir(&repo_root)
+                .current_dir(manifest_dir())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()

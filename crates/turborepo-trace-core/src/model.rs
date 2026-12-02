@@ -239,6 +239,13 @@ bitflags! {
         /// strings of one are not path names for the reads of the other
         /// (`turborepo_trace_graph::names`).
         const CONFIG      = 1 << 7;
+        /// The reference is in code that only the tests of the source's own package are
+        /// built with: a Rust item behind `#[cfg(test)]`, a `#[test]` function, a
+        /// dev-dependency of a unit test. A package that depends on the source's package is
+        /// built without it, so the target is an input of the tests whose crate the source
+        /// is a module of, and of nothing that reaches the source another way
+        /// (`turborepo_trace_graph::EdgeAttr::is_test`). Not a named flag.
+        const TEST        = 1 << 8;
     }
 }
 
