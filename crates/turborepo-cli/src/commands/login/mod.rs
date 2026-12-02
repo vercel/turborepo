@@ -66,6 +66,8 @@ async fn sso_login(base: &mut CommandBase, sso_team: &str, force: bool) -> Resul
     let options = LoginOptions {
         existing_token: base.opts.api_client_opts.token.as_ref(),
         sso_team: Some(sso_team),
+        linked_team_id: base.opts.api_client_opts.team_id.as_deref(),
+        linked_team_slug: base.opts.api_client_opts.team_slug.as_deref(),
         force,
         login_url_source,
         api_url_source,
