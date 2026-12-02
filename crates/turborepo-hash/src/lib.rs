@@ -82,6 +82,11 @@ pub struct TaskHashable<'a> {
     // The resolved `experimentalCI` configuration. Changing CI execution
     // requirements must invalidate cached task results.
     pub experimental_ci: Option<&'a turborepo_types::ExperimentalCIConfig>,
+
+    // The arguments the run adds to the command the toolchain resolves. A
+    // task narrowed to the tests a change can affect must not share a hash
+    // with the task that runs every test.
+    pub added_args: &'a [String],
 }
 
 impl TaskHashable<'_> {
@@ -408,6 +413,14 @@ impl HashableMessage for TaskHashable<'_> {
                 serde_json::to_string(experimental_ci).map_err(Error::SerializeExperimentalCi)?;
             builder.set_experimental_ci(experimental_ci);
         }
+        if !task_hashable.added_args.is_empty() {
+            let mut added_args_builder = builder
+                .reborrow()
+                .init_added_args(task_hashable.added_args.len() as u32);
+            for (i, arg) in task_hashable.added_args.iter().enumerate() {
+                added_args_builder.set(i as u32, arg);
+            }
+        }
 
         canonical_builder::<proto_capnp::task_hashable::Owned>(
             builder.total_size(),
@@ -544,6 +557,7 @@ mod test {
             command_override: &[],
             command_opt_out: false,
             experimental_ci: None,
+            added_args: &[],
         };
 
         assert_eq!(task_hashable.hash(), "1f8b13161f57fca1");
@@ -568,6 +582,7 @@ mod test {
                 command_override: &[],
                 command_opt_out: false,
                 experimental_ci,
+                added_args: &[],
             }
             .calculate_task_hash()
             .unwrap()
@@ -578,6 +593,58 @@ mod test {
 
         assert_ne!(calculate(None), calculate(Some(&enabled)));
         assert_ne!(calculate(Some(&enabled)), calculate(Some(&disabled)));
+    }
+
+    #[test]
+    fn added_args_contribute_to_task_hash() {
+        let calculate = |added_args: &[String]| {
+            TaskHashable {
+                global_hash: "global_hash",
+                task_dependency_hashes: vec![],
+                package_dir: None,
+                hash_of_files: "hash_of_files",
+                external_deps_hash: None,
+                task: "task",
+                outputs: TaskOutputs::default(),
+                pass_through_args: &[],
+                env: &[],
+                resolved_env_vars: vec![],
+                pass_through_env: &[],
+                env_mode: EnvMode::Strict,
+                command_override: &[],
+                command_opt_out: false,
+                experimental_ci: None,
+                added_args,
+            }
+            .calculate_task_hash()
+            .unwrap()
+        };
+
+        let one = ["--exclude".to_string(), "a".to_string()];
+        let other = ["--exclude".to_string(), "b".to_string()];
+        assert_ne!(calculate(&[]), calculate(&one));
+        assert_ne!(calculate(&one), calculate(&other));
+        // Not the hash of a `command` with the same arguments, nor that of
+        // the same pass-through arguments.
+        let command = TaskHashable {
+            global_hash: "global_hash",
+            task_dependency_hashes: vec![],
+            package_dir: None,
+            hash_of_files: "hash_of_files",
+            external_deps_hash: None,
+            task: "task",
+            outputs: TaskOutputs::default(),
+            pass_through_args: &[],
+            env: &[],
+            resolved_env_vars: vec![],
+            pass_through_env: &[],
+            env_mode: EnvMode::Strict,
+            command_override: &one,
+            command_opt_out: false,
+            experimental_ci: None,
+            added_args: &[],
+        };
+        assert_ne!(calculate(&one), command.calculate_task_hash().unwrap());
     }
 
     #[test]
@@ -605,6 +672,7 @@ mod test {
             command_override: &[],
             command_opt_out: false,
             experimental_ci: None,
+            added_args: &[],
         };
 
         let hash = task_hashable.hash();
@@ -632,6 +700,7 @@ mod test {
                 command_override: &[],
                 command_opt_out: false,
                 experimental_ci: None,
+                added_args: &[],
             }
             .calculate_task_hash()
             .unwrap()

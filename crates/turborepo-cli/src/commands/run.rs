@@ -112,6 +112,10 @@ pub async fn run(
     if let Some(qs) = query_server {
         run_builder = run_builder.with_query_server(qs);
     }
+    // The inferred test tasks run the tests the change can affect.
+    run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
+        crate::commands::affected_tests::TraceAffectedTests::new(repo_root.clone()),
+    ));
 
     let result = execute_run(run_builder, &handler, telemetry, sinks, subscriber).await;
 

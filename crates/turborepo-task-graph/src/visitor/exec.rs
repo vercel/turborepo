@@ -62,12 +62,21 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
                 Some((task_id.clone(), command))
             })
             .collect();
+        // So do the arguments the run adds to a native command.
+        let added_args = engine
+            .task_ids()
+            .filter_map(|task_id| {
+                let added_args = &engine.task_definition(task_id)?.added_args;
+                (!added_args.is_empty()).then(|| (task_id.clone(), added_args.clone()))
+            })
+            .collect();
         let pkg_graph_provider = ToolchainCommandProvider::new(
             &visitor.repo.pkg_dep_graph,
             visitor.run_opts.task_args(),
             visitor.micro_frontends_configs,
             command_overrides,
-        );
+        )
+        .with_added_args(added_args);
         let pkg_graph_provider = if visitor.managed_environment.is_some() {
             pkg_graph_provider.with_managed_path()
         } else {
