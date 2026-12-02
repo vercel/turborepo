@@ -34,8 +34,8 @@ inputs?: Array<string>,
  */
 env?: Array<string>, 
 /**
- * An allowlist of environment variables that should be made available to all tasks,
- * but should not contribute to the task's cache key.
+ * An allowlist of environment variables that should be made available to
+ * all tasks, but should not contribute to the task's cache key.
  */
 passThroughEnv?: Array<string>, 
 /**
