@@ -1,34 +1,30 @@
-const { resolve } = require("node:path");
+import js from "@eslint/js";
+import { defineConfig } from "eslint/config";
+import eslintConfigPrettier from "eslint-config-prettier/flat";
+import turboConfig from "eslint-config-turbo/flat";
+import onlyWarn from "eslint-plugin-only-warn";
+import globals from "globals";
+import tseslint from "typescript-eslint";
 
-const project = resolve(process.cwd(), "tsconfig.json");
-
-/** @type {import("eslint").Linter.Config} */
-module.exports = {
-  extends: ["eslint:recommended", "prettier", "turbo"],
-  plugins: ["only-warn"],
-  globals: {
-    React: true,
-    JSX: true,
-  },
-  env: {
-    node: true,
-  },
-  settings: {
-    "import/resolver": {
-      typescript: {
-        project,
-      },
+/**
+ * A shared ESLint configuration for TypeScript libraries.
+ */
+export const config = defineConfig([
+  js.configs.recommended,
+  eslintConfigPrettier,
+  turboConfig,
+  tseslint.configs.recommended,
+  {
+    languageOptions: {
+      globals: globals.node,
     },
   },
-  ignorePatterns: [
-    // Ignore dotfiles
-    ".*.js",
-    "node_modules/",
-    "dist/",
-  ],
-  overrides: [
-    {
-      files: ["*.js?(x)", "*.ts?(x)"],
+  {
+    plugins: {
+      onlyWarn,
     },
-  ],
-};
+  },
+  {
+    ignores: ["dist/**"],
+  },
+]);
