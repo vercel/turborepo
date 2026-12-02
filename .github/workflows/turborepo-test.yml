@@ -104,7 +104,7 @@ jobs:
     secrets: inherit
 
   rust_test:
-    name: Rust testing on ${{ matrix.os.name }} (shard ${{ matrix.shard }}/2)
+    name: Rust testing on ${{ matrix.os.name }}
     runs-on: ${{ matrix.os.runner }}
     # Padded beyond the usual 15: the first push-to-main run populates the
     # compile cache, and artifact writes make it slower than a plain build.
@@ -120,7 +120,6 @@ jobs:
             runner: ubuntu-latest-8-core-oss
           - name: windows
             runner: windows-latest-8-core-oss
-        shard: [1, 2]
     permissions:
       contents: read
       # For the OIDC token exchanged for a Remote Cache access token.
@@ -218,35 +217,22 @@ jobs:
       - name: Install managed tools
         run: turbo setup --tools-only
 
-      # `turbo trace affected` selects the tests that the change can affect,
-      # and the script turns the selection into `cargo test` arguments: an
-      # `--exclude` for every crate without a selected test. Shard 1 is the
-      # `turbo` crate, shard 2 every other crate. Without a base revision, on
-      # an error, and on Windows (which `turbo trace` does not support yet)
-      # every crate runs.
-      - name: Select tests
-        id: select
-        env:
-          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          node --test scripts/select-rust-tests.test.mjs
-          echo "args=$(node scripts/select-rust-tests.mjs --shard ${{ matrix.shard }}/2)" >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      # The cargo invocation (and its excludes) lives in turbo.json as the
-      # turborepo-crates#test command; dogfooding the task command override
-      # keeps CI and local runs identical.
+      # On macOS and Ubuntu, `turborepo-crates#test` uses the inferred
+      # `cargo test --workspace --locked` task so `turbo run` narrows it to
+      # the crates a change can affect. On Windows, `turbo trace` is not
+      # supported yet and its crates' tests assume Unix, so `test:windows`
+      # excludes them.
       - name: Run tests
-        if: steps.select.outputs.args != 'skip'
         timeout-minutes: 60
         env:
           FORCE_ARG: ${{ github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-matched-key == '' && '--force' || '' }}
-          TEST_ARGS: ${{ steps.select.outputs.args }}
-        run: turbo run test --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- $TEST_ARGS
+          TASK: ${{ runner.os == 'Windows' && 'test:windows' || 'test' }}
+          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: turbo run "$TASK" --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG
         shell: bash
 
       - name: Save Cargo target
-        if: matrix.shard == 1 && github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: target

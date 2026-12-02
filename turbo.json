@@ -51,12 +51,23 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests. Some tests read root-level config and
-    // integration fixtures outside the Cargo workspace, so declare them
-    // explicitly. turborepo-lsp, schema-gen, and napi need extra build
-    // environments. CI appends the packages and targets that
-    // `turbo trace affected` selects (scripts/select-rust-tests.mjs).
+    // The Rust workspace tests use the inferred `cargo test --workspace --locked`
+    // task so `turbo run` narrows them to the crates a change can affect. Some
+    // tests read root-level config and integration fixtures outside the Cargo
+    // workspace, so declare them explicitly.
     "turborepo-crates#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/turborepo-tests/integration/**"
+      ]
+    },
+    // `turbo trace` does not support Windows yet, and its crates' tests assume
+    // Unix (symbolic links, file modes, `/` paths). Windows CI runs this task
+    // until `turbo trace` supports Windows.
+    "turborepo-crates#test:windows": {
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
@@ -68,12 +79,29 @@
         "cargo",
         "test",
         "--workspace",
+        "--locked",
         "--exclude",
-        "turborepo-lsp",
+        "turborepo-trace",
         "--exclude",
-        "turborepo-schema-gen",
+        "turborepo-trace-core",
         "--exclude",
-        "turborepo-napi",
+        "turborepo-trace-frameworks",
+        "--exclude",
+        "turborepo-trace-graph",
+        "--exclude",
+        "turborepo-trace-lang-go",
+        "--exclude",
+        "turborepo-trace-lang-js",
+        "--exclude",
+        "turborepo-trace-lang-rust",
+        "--exclude",
+        "turborepo-trace-lockfile",
+        "--exclude",
+        "turborepo-trace-store",
+        "--exclude",
+        "turborepo-trace-tasks",
+        "--exclude",
+        "turborepo-trace-testkit",
         "--no-fail-fast"
       ]
     },
