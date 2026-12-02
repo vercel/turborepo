@@ -493,26 +493,35 @@ mod tests {
                 kill(Pid::from_raw(child_pid), None).is_err(),
                 "PTY child survived cleanup"
             );
-            // A killed orphan may briefly remain a zombie until init reaps it.
-            let state = {
-                #[cfg(target_os = "linux")]
+            // A killed orphan may take a moment for the kernel to terminate,
+            // and may briefly remain a zombie until init reaps it.
+            let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+            let state = loop {
+                let state = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                            .ok()
+                            .and_then(|stat| {
+                                stat.rsplit_once(')')
+                                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let output = std::process::Command::new("/bin/ps")
+                            .args(["-o", "stat=", "-p", &pid.to_string()])
+                            .output()?;
+                        String::from_utf8_lossy(&output.stdout).trim().to_string()
+                    }
+                };
+                if state.is_empty() || state.starts_with('Z') || Instant::now() >= cleanup_deadline
                 {
-                    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                        .ok()
-                        .and_then(|stat| {
-                            stat.rsplit_once(')')
-                                .and_then(|(_, rest)| rest.split_whitespace().next())
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_default()
+                    break state;
                 }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let output = std::process::Command::new("/bin/ps")
-                        .args(["-o", "stat=", "-p", &pid.to_string()])
-                        .output()?;
-                    String::from_utf8_lossy(&output.stdout).trim().to_string()
-                }
+                thread::sleep(Duration::from_millis(5));
             };
             assert!(
                 state.is_empty() || state.starts_with('Z'),
