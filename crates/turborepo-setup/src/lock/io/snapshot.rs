@@ -288,7 +288,7 @@ impl Snapshot {
                 })
                 .map_err(|error| crate::NodeDiscoveryError::Read(file, error))
         })
-        .map_err(|_| StorageError::Declarations)
+        .map_err(StorageError::Node)
     }
 
     /// Version-manager files at this root, with Volta read from the captured
