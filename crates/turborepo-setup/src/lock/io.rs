@@ -41,6 +41,8 @@ pub enum StorageError {
     #[error("invalid native setup declarations")]
     Declarations,
     #[error(transparent)]
+    Node(#[from] NodeDiscoveryError),
+    #[error(transparent)]
     Uv(#[from] crate::uv_discovery::UvDiscoveryError),
     #[error(transparent)]
     Python(#[from] crate::python_discovery::PythonDiscoveryError),
@@ -234,7 +236,7 @@ pub(crate) fn probe_native_with(
     let manifest = read("package.json", crate::node_discovery::MAX_MANIFEST_BYTES)?
         .map(String::from_utf8)
         .transpose()
-        .map_err(|_| StorageError::Declarations)?;
+        .map_err(|error| NodeDiscoveryError::Read("package.json", io::Error::other(error)))?;
     let node = NodeRequirements::read_with(|file, limit| {
         if file == "package.json" {
             return Ok(manifest.clone());
@@ -247,8 +249,7 @@ pub(crate) fn probe_native_with(
                     .map_err(io::Error::other)
             })
             .map_err(|error| NodeDiscoveryError::Read(file, error))
-    })
-    .map_err(|_| StorageError::Declarations)?;
+    })?;
     let mut result = DeclarationMap::new();
     let sources: Vec<_> = node
         .sources()
