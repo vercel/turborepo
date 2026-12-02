@@ -120,14 +120,19 @@ fn assert_root_project_dependency_rejected(dir: &Path) {
         "unsupported root dependency must fail"
     );
     assert_ne!(output.status.code(), Some(101), "discovery must not panic");
-    // Error rendering can wrap the message with diagnostic gutters.
+    // Diagnostic wrapping can split a hyphenated directory name as well as
+    // insert gutters between words.
     let diagnostic = common::combined_output(&output)
         .split_whitespace()
         .filter(|word| *word != "|")
         .collect::<Vec<_>>()
         .join(" ");
+    let compact_path = diagnostic.replace(' ', "").replace('\\', "/");
+    assert!(
+        compact_path.contains("child-plugin/pyproject.toml"),
+        "{diagnostic}"
+    );
     for expected in [
-        "child-plugin",
         "core-lib",
         "Dependencies on the root project are not supported by Turborepo",
         "into a workspace member directory",
