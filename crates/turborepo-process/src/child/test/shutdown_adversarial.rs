@@ -313,11 +313,9 @@ async fn wait_for_worker_ack(state_dir: &Path, limit: Duration) -> bool {
     }
 }
 
-/// True once no process remains in the group. `kill(-pgid, 0)` only probes the
-/// group; it never delivers a signal.
+/// True once no live process remains in the group.
 fn process_group_gone(pgid: libc::pid_t) -> bool {
-    let result = unsafe { libc::kill(-pgid, 0) };
-    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    !crate::child::handle::has_live_member_in_process_group(pgid)
 }
 
 fn fixture_args(spec: FixtureSpec, state_dir: &Path) -> Vec<OsString> {

@@ -479,8 +479,7 @@ mod test {
 
     #[cfg(unix)]
     fn process_exists(pid: libc::pid_t) -> bool {
-        let result = unsafe { libc::kill(pid, 0) };
-        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        crate::child::handle::is_pid_alive(pid)
     }
 
     #[cfg(unix)]
