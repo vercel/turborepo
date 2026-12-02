@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used)]
+// `turborepo-lsp daemon start` spawns a detached daemon whose stdio inheritance
+// hangs `Command::output()` on Windows.
+#![cfg(unix)]
 
 use std::{
     path::{Path, PathBuf},

@@ -1467,18 +1467,55 @@ done
             guards: Vec<TaskTreeGuard>,
         }
 
+        #[cfg(target_os = "linux")]
+        fn child_pids(parent: i32) -> Vec<i32> {
+            let Ok(entries) = std::fs::read_dir("/proc") else {
+                return Vec::new();
+            };
+            let mut children = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                // Format: `<pid> (<comm>) <state> <ppid> ...`; `<comm>` may contain
+                // spaces or `)`, so split after the last `)`.
+                let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                    continue;
+                };
+                if rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|ppid| ppid.parse::<i32>().ok())
+                    == Some(parent)
+                {
+                    children.push(pid);
+                }
+            }
+            children
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn child_pids(parent: i32) -> Vec<i32> {
+            let output = Command::new("pgrep")
+                .arg("-P")
+                .arg(parent.to_string())
+                .output()
+                .expect("failed to run pgrep");
+            String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect()
+        }
+
         impl Tree {
             fn capture(root: i32, leaf: i32) -> Self {
                 let mut pids = Vec::new();
                 let mut parents = vec![root];
                 while let Some(parent) = parents.pop() {
-                    let output = Command::new("pgrep")
-                        .arg("-P")
-                        .arg(parent.to_string())
-                        .output()
-                        .expect("failed to run pgrep");
-                    for pid in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-                        let pid = pid.parse().unwrap();
+                    for pid in child_pids(parent) {
                         pids.push(pid);
                         parents.push(pid);
                     }

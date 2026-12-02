@@ -62,7 +62,8 @@
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
-      ]
+      ],
+      "tags": ["ci", "ci:cpus:16"]
     },
     // CI partitions the crates that `turborepo-crates#test` selects across
     // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
