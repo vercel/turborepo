@@ -21,7 +21,7 @@ description?: string,
  * inherited tags by default; an empty array clears them. Include
  * `$TURBO_EXTENDS$` to append labels to inherited tags.
  */
-tags?: Array<string>, 
+tags?: Array<string>,
 /**
  * Whether or not to cache the outputs of the task.
  *
