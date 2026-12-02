@@ -261,6 +261,7 @@ pub(super) fn follow<'a>(
             rel: e.rel.as_str().into(),
             pattern: e.pattern.as_str().into(),
             conditional: e.conditional,
+            raised: false,
         };
         // An unconditional entry says more than a conditional one for the same place.
         if !entries.iter().any(|x| {

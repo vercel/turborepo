@@ -39,19 +39,14 @@ pub fn manifest_dir() -> PathBuf {
 /// Keep native toolchain caches outside fixture workspaces and their task
 /// inputs. Nextest starts a separate process for each test, so a process-local
 /// TempDir would still force every test to recompile. These caches live under
-/// Cargo's target directory and can be removed with the build artifacts.
+/// Cargo's target directory and can be removed with the build artifacts. A
+/// relative `CARGO_TARGET_DIR` is relative to wherever cargo was started, which
+/// a test cannot know, so the caches then live under the workspace's `target`.
 pub fn integration_toolchain_cache_dir(name: &str) -> PathBuf {
-    let workspace = manifest_dir().join("../..");
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                workspace.join(path)
-            }
-        })
-        .unwrap_or_else(|| workspace.join("target"));
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| manifest_dir().join("../../target"));
     let cache = target.join("integration-toolchain-caches").join(name);
     fs::create_dir_all(&cache).expect("create integration toolchain cache directory");
     cache
@@ -323,7 +318,7 @@ pub fn setup_find_turbo(dir: &Path, fixture_name: &str) {
         if !echo_args_exe.exists() {
             std::process::Command::new("cargo")
                 .args(["build", "--bin", "echo_args", "-p", "turbo"])
-                .current_dir(&repo_root)
+                .current_dir(manifest_dir())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -554,4 +549,63 @@ macro_rules! check_json_output {
     ($fixture:expr, $package_manager:expr, $command:expr, $($name:expr => [$($query:expr),*$(,)?] $(; $status:expr)?,)*) => {
         $crate::check_json_output!(@with_install false, $fixture, $package_manager, $command, $($name => [$($query),*] $(; $status)?,)*)
     }
+}
+
+/// Run turbo with stdout connected to a pipe whose reader has already gone
+/// away, like `turbo ls | true`. Returns the exit status and stderr.
+#[cfg(unix)]
+pub fn run_turbo_with_closed_stdout(
+    dir: &Path,
+    args: &[&str],
+) -> (std::process::ExitStatus, String) {
+    run_turbo_with_closed_pipe(dir, args, true)
+}
+
+/// Run turbo with stderr connected to a pipe whose reader has already gone
+/// away, like `turbo ... 2>&1 | head -1` after `head` exits. Returns the exit
+/// status and stdout.
+#[cfg(unix)]
+pub fn run_turbo_with_closed_stderr(
+    dir: &Path,
+    args: &[&str],
+) -> (std::process::ExitStatus, String) {
+    run_turbo_with_closed_pipe(dir, args, false)
+}
+
+#[cfg(unix)]
+fn run_turbo_with_closed_pipe(
+    dir: &Path,
+    args: &[&str],
+    close_stdout: bool,
+) -> (std::process::ExitStatus, String) {
+    use std::{io::Read, process::Stdio};
+
+    // Drop the read end before turbo starts, so every write gets EPIPE.
+    let (reader, closed) = std::io::pipe().unwrap();
+    drop(reader);
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("turbo"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+        .env("TURBO_TELEMETRY_DISABLED", "1")
+        .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
+        .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
+        .env("DO_NOT_TRACK", "1");
+    if close_stdout {
+        cmd.stdout(closed).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(closed);
+    }
+    let mut child = cmd.spawn().unwrap();
+    // `cmd` holds the other copy of the closed pipe's write end; close it too.
+    drop(cmd);
+    let mut open: Box<dyn Read> = match (child.stdout.take(), child.stderr.take()) {
+        (Some(stdout), None) => Box::new(stdout),
+        (None, Some(stderr)) => Box::new(stderr),
+        _ => unreachable!("exactly one stream is piped"),
+    };
+    let mut output = String::new();
+    open.read_to_string(&mut output).unwrap();
+    (child.wait().unwrap(), output)
 }

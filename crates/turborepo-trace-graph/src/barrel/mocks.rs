@@ -323,7 +323,7 @@ pub(crate) fn apply<G: GraphView>(
         turborepo_trace_core::debug::var_os("MOCKS_TIMING").map(|_| std::time::Instant::now());
     let lap = |what: &str| {
         if let Some(t) = timing {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "mocks pass: {what} at {:.1} ms",
                 t.elapsed().as_secs_f64() * 1e3
             );

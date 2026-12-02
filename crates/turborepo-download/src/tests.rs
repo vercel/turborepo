@@ -15,6 +15,7 @@ use tokio::{
 use super::*;
 
 mod redirects;
+mod retries;
 mod sha512;
 mod transport;
 
@@ -36,14 +37,28 @@ impl Fixture {
     }
 
     async fn parts(parts: &[(&str, Duration)]) -> std::io::Result<Self> {
+        let parts = parts
+            .iter()
+            .map(|&(part, pause)| (part.to_owned(), pause))
+            .collect();
+        Self::serve(vec![parts]).await
+    }
+
+    /// Answers each request with the next of `responses`, and every request
+    /// after those with the last one.
+    async fn sequence(responses: &[&str]) -> std::io::Result<Self> {
+        let responses = responses
+            .iter()
+            .map(|&response| vec![(response.to_owned(), Duration::ZERO)])
+            .collect();
+        Self::serve(responses).await
+    }
+
+    async fn serve(responses: Vec<Vec<(String, Duration)>>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
         let hits = Arc::new(AtomicUsize::new(0));
         let count = hits.clone();
-        let parts: Vec<_> = parts
-            .iter()
-            .map(|&(part, pause)| (part.to_owned(), pause))
-            .collect();
         let task = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await?;
@@ -56,8 +71,9 @@ impl Fixture {
                     }
                     request.extend_from_slice(&buffer[..n]);
                 }
-                count.fetch_add(1, Ordering::SeqCst);
-                for (part, pause) in &parts {
+                let hit = count.fetch_add(1, Ordering::SeqCst);
+                let parts = responses.get(hit).or(responses.last());
+                for (part, pause) in parts.into_iter().flatten() {
                     tokio::time::sleep(*pause).await;
                     if stream.write_all(part.as_bytes()).await.is_err() {
                         break;

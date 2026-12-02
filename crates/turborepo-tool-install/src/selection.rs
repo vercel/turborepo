@@ -30,11 +30,16 @@ impl TreeRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Export {
     /// A file in the owning tool's tree. Unix: a relative symlink. Windows:
     /// an `.exe` hard link or a `.cmd` forwarder.
     File(String),
+    /// A file that finds other files of its tool from its own location, so it
+    /// must run from inside the tool's tree. A Windows hard link runs from
+    /// `bin`, so there an `.exe` gets a launcher that starts it in the tree.
+    /// Every other rendering of [`Export::File`] already runs in place.
+    InPlace { in_place: String },
     /// A generated launcher that runs `program` with leading `args`, which may
     /// name other selected trees. On Unix it also sets the owning tool's
     /// `vars`, so it works without managed activation. Windows renders a
@@ -60,6 +65,13 @@ pub struct Launch {
     pub program: TreeRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<LaunchArg>,
+    /// A directory in the program's tree that a Unix launcher puts first in
+    /// `DYLD_FALLBACK_LIBRARY_PATH`, which only macOS reads, unless the store's
+    /// path has a colon. Never a managed
+    /// variable: activation would give it to every task, and macOS removes
+    /// `DYLD_*` variables whenever a system program such as `/bin/sh` starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dyld_fallback: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,10 +154,10 @@ impl Export {
             .collect()
     }
 
-    /// The path of a file export.
+    /// The path of a file export, in place or not.
     pub fn as_file(&self) -> Option<&str> {
         match self {
-            Export::File(path) => Some(path),
+            Export::File(path) | Export::InPlace { in_place: path } => Some(path),
             Export::Launch(_) => None,
         }
     }
@@ -153,7 +165,9 @@ impl Export {
     /// Each tree file the export runs or passes, as (tool, path, executed).
     pub(crate) fn tree_files<'a>(&'a self, owner: &'a str) -> Vec<(&'a str, &'a str, bool)> {
         match self {
-            Export::File(path) => vec![(owner, path.as_str(), true)],
+            Export::File(path) | Export::InPlace { in_place: path } => {
+                vec![(owner, path.as_str(), true)]
+            }
             Export::Launch(launch) => std::iter::once((
                 launch.program.tool.as_str(),
                 launch.program.path.as_str(),
@@ -173,7 +187,7 @@ impl Export {
 pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
     for export in tool.executables.values() {
         match export {
-            Export::File(path) => relative(path)?,
+            Export::File(path) | Export::InPlace { in_place: path } => relative(path)?,
             Export::Launch(launch) => {
                 for (tool, path, _) in export.tree_files("") {
                     component(tool)?;
@@ -183,6 +197,9 @@ pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
                     if let LaunchArg::Word(word) = arg {
                         script_word(word)?;
                     }
+                }
+                if let Some(directory) = &launch.dyld_fallback {
+                    script_path(directory)?;
                 }
             }
         }
@@ -260,6 +277,24 @@ pub(crate) fn unix_launcher(
     if !names.is_empty() {
         let _ = writeln!(script, "export {}", names.join(" "));
     }
+    if let Some(directory) = &launch.dyld_fallback {
+        // dyld searches its default directories only while the variable is
+        // unset, so the launcher names them too, like the rustup proxy. The
+        // value is a `:`-separated list: a store or home with a colon would
+        // name a directory that neither is, so the launcher leaves it out.
+        let directory = TreeRef::new(launch.program.tool.clone(), directory.clone());
+        let _ = write!(
+            script,
+            concat!(
+                "case \"$store\" in *:*) ;; *)\n",
+                "case \"${{HOME:-}}\" in ''|*:*) fallback=/usr/local/lib:/usr/lib;; *) \
+                 fallback=\"$HOME/lib:/usr/local/lib:/usr/lib\";; esac\n",
+                "DYLD_FALLBACK_LIBRARY_PATH={}\":${{DYLD_FALLBACK_LIBRARY_PATH:-$fallback}}\"\n",
+                "export DYLD_FALLBACK_LIBRARY_PATH;; esac\n",
+            ),
+            path(&directory)
+        );
+    }
     script.push_str("exec ");
     script.push_str(&path(&launch.program));
     for arg in &launch.args {
@@ -276,6 +311,7 @@ pub(crate) fn unix_launcher(
 }
 
 /// Transfers control to `program`, preserving `%*` and its exit status.
+/// Windows has no `DYLD_FALLBACK_LIBRARY_PATH`, so `dyld_fallback` is unused.
 /// `tree` names a selected tool's absolute tree root: `%~dp0` would be the
 /// stable junction's path, not the environment's, so paths are absolute.
 #[cfg(windows)]

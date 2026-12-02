@@ -116,6 +116,8 @@ concurrency:
 
 This ensures only one release runs at a time. If a manual release is triggered while a scheduled run is in progress, it waits for the current run to finish.
 
+The `stage` job depends on this when it replaces a staging branch. It treats the branch of a version with no release tag and nothing on npm as left over from a release that stopped, not as another run's work in progress. If two runs ever did overlap, npm still accepts only one set of contents per version, and publishing stops when the contents differ.
+
 ---
 
 ### Version Management
@@ -135,8 +137,9 @@ When a release is triggered, the `@turbo/releaser` `version` command:
 
 1. Reads the current version from `version.txt`
 2. Applies the specified SemVer increment (using the `semver` npm package)
-3. Determines the npm dist-tag based on whether it's a pre-release
-4. Writes the new version and tag back to `version.txt`
+3. Checks that version against npm and the release tags (the release passes `--check-registry`, see below)
+4. Determines the npm dist-tag based on whether it's a pre-release
+5. Writes the new version and tag back to `version.txt`
 
 **Increment Types:**
 
@@ -151,6 +154,17 @@ When a release is triggered, the `@turbo/releaser` `version` command:
 | `major`        | Stable major release              | `2.6.1` → `3.0.0`                   | `latest` |
 
 **Note**: Pre-release versions always use `canary` as the SemVer identifier. The `tag-override` input changes only the npm dist-tag.
+
+#### Registry Check
+
+npm versions are immutable, so the release checks npm before it builds anything:
+
+- **Every package must already exist on npm.** Trusted publishing cannot create a package. A new package would fail with `ENEEDAUTH` after the packages before it were published, so the run fails here instead. Publish a new package once by hand and configure its trusted publisher first.
+- **A version with a release tag was released.** `version.txt` is behind, so the run fails and asks for that version's release PR to be merged.
+- **A prerelease version with no tag that is on npm was left by a release that stopped.** The run skips it and takes the next prerelease number. It skips at most 3 versions in a row, because more than that means publishing keeps failing.
+- **A stable version in that state is never skipped.** Finish it by re-running the failed jobs of the run that published it.
+
+See: `packages/turbo-releaser/src/release-state.ts`
 
 #### Version Synchronization
 
@@ -198,7 +212,7 @@ The release workflow consists of 7 sequential and parallel stages:
                        ▼
            ┌────────────────────────┐
            │ Stage 5: NPM Publish   │
-           │ - Pack native packages │
+           │ - Pack every tarball   │
            │ - Publish native pkgs  │
            │ - Publish JS packages  │
            └───────────┬────────────┘
@@ -223,20 +237,22 @@ The release workflow consists of 7 sequential and parallel stages:
 
 1. Checkout repository at the specified SHA (defaults to latest commit on `main`)
 2. Setup Node.js environment
-3. Run `turboreleaser version` to calculate the new version
+3. Run `turboreleaser version --check-registry` to pick the version (see [Registry Check](#registry-check))
 4. Execute `turboreleaser prepare-stage`, which:
    - Verifies `version.txt` was updated
-   - Verifies the release tag and staging branch do not already exist
    - Updates all published packages with the new version
    - Updates the Turborepo skill version and schema URLs
    - Creates staging branch: `staging-$(VERSION)` (e.g., `staging-2.6.2`)
-5. Create the staging commit through `scripts/create-github-api-commit.mjs`
+5. Delete the staging branches that stopped releases left for this version and for any version skipped to reach it
+6. Create the staging commit through `scripts/create-github-api-commit.mjs`
 
-**Output**: `stage-branch` (e.g., `staging-2.6.2`)
+**Outputs**: `stage-branch` (e.g., `staging-2.6.2`) and `stage-sha`, the staging commit. Later jobs check out `stage-sha`, so every job and every re-run builds the same commit. The release PR job is the exception: it commits to the staging branch, so it checks out the branch.
 
-**Safety Checks**: The workflow verifies that the selected SHA belongs to protected `main`. The releaser verifies that `version.txt` was updated and the target release tag and staging branch are not already present before proceeding. The commit helper creates the remote branch from local `HEAD`, uploads selected file changes through GitHub's `createCommitOnBranch` API, waits for GitHub commit verification, and then updates the local branch ref.
+**Safety Checks**: The workflow verifies that the selected SHA belongs to protected `main`. The `version` command is the one place that decides a version can be released: it verifies that the release tag is absent and that nothing from the version is on npm. `prepare-stage` verifies that `version.txt` was updated. The commit helper creates the remote branch from local `HEAD`, uploads selected file changes through GitHub's `createCommitOnBranch` API, waits for GitHub commit verification, and then updates the local branch ref.
 
-If the API commit is created but verification does not complete, the helper leaves the remote branch in place and exits with the commit SHA in the logs. Use the logged SHA and branch name to inspect recovery state before retrying or clearing the staging branch.
+**Stale staging branches**: A release that stops before publishing leaves its staging branch behind so its failed jobs can be re-run. The next release run replaces that branch. It does so only for a version the `version` command accepted, which has no release tag and nothing on npm. Once a branch is replaced or deleted, the run that created it refuses to publish or tag: those two jobs check that the staging branch still points at their `stage-sha` (`.github/actions/verify-release-stage`).
+
+If the API commit is created but verification does not complete, the helper leaves the remote branch in place and exits with the commit SHA in the logs. Re-running the job replaces the branch.
 
 See: `packages/turbo-releaser/src/stage.ts` and `scripts/create-github-api-commit.mjs`
 
@@ -246,7 +262,7 @@ See: `packages/turbo-releaser/src/stage.ts` and `scripts/create-github-api-commi
 
 **Steps**:
 
-1. Checkout the staging branch
+1. Checkout the staged commit
 2. Setup Turborepo environment (Rust toolchain only, skips Node.js setup)
 3. Install `cargo-nextest` for running tests
 4. Run: `cargo nextest run --workspace`
@@ -259,7 +275,7 @@ This runs all Rust unit tests to ensure the code builds and tests pass before pu
 
 **Steps**:
 
-1. Checkout the staging branch
+1. Checkout the staged commit
 2. Setup Node.js and install project dependencies
 3. Install global Turbo from npm (using `ci-tag-override` if provided)
 4. Run: `turbo run check-types test --filter="./packages/*" --color`
@@ -293,17 +309,15 @@ See: `Cargo.toml` (release-turborepo profile) and `.github/workflows/turborepo-r
 **Build Steps**:
 
 1. Install system dependencies (clang, musl-tools for Linux cross-compilation)
-2. Install Protoc (v26.x) and Cap'n Proto (code generation tools)
+2. Install Protoc (v26.x), which generates code during the build
 3. Run: `cargo build --profile release-turborepo -p turbo --target <target>`
 4. Upload binary artifact from `target/<target>/release-turborepo/turbo*`
 
 #### Stage 5: NPM Publish
 
-**Job**: `npm-publish` (depends on all previous stages)
+Publishing is split into two jobs. `pack` builds every tarball and saves them as one artifact. `npm-publish` downloads that artifact and publishes it. Because publishing never builds anything, re-running it sends the same bytes as the first attempt.
 
-This is the most complex stage with multiple sub-steps:
-
-##### 5a. Prepare Rust Artifacts
+##### 5a. Pack (`pack` job, depends on `stage` and `build-rust`)
 
 1. Download all platform-specific binary artifacts from Stage 4
 2. Move binaries to platform-specific directories:
@@ -314,55 +328,48 @@ This is the most complex stage with multiple sub-steps:
    rust-artifacts/turbo-x86_64-unknown-linux-musl  → release-artifacts/dist-linux-x64/turbo
    rust-artifacts/turbo-x86_64-pc-windows-msvc  → release-artifacts/dist-windows-x64/turbo.exe
    ```
+3. Run `turboreleaser pack`, which:
+   - Runs `turbo run build copy-schema` with filters for all released JavaScript/TypeScript packages
+   - **For each platform** (6 total), generates a native package:
+     - Platform-specific metadata (name, os, cpu, etc.), plus `LICENSE` and `README.md` from the template
+     - For Windows: a `bin/turbo` Node.js wrapper script (to work around npm `.exe` stripping)
+     - The prebuilt binary from `release-artifacts/dist-<os>-<arch>/`, made executable
+     - A `.tar.gz` archive
+   - Packs every JavaScript package with `pnpm pack`
+   - Copies all 15 tarballs into `release-tarballs/` and writes `release-tarballs/manifest.json`, which lists them in publish order with the version, dist-tag, and each tarball's integrity
+4. Upload `release-tarballs/` as the `npm-tarballs` artifact
 
-##### 5b. Build JavaScript Packages
+The artifact is never overwritten. Replacing tarballs that are partly published would make the rest of the release impossible to finish.
 
-The `@turbo/releaser` tool runs `turbo run build copy-schema` with filters for all released JavaScript/TypeScript packages. This builds all TypeScript packages and copies the JSON schema to the appropriate locations.
+See: `packages/turbo-releaser/src/publish.ts` and `packages/turbo-releaser/` for native package generation logic
 
-See: `packages/turbo-releaser/src/publish.ts`
+##### 5b. Publish (`npm-publish` job, depends on all previous stages)
 
-##### 5c. Pack and Publish Native Packages
+1. Check that the staging branch still points at this run's staging commit
+2. Download the `npm-tarballs` artifact
+3. Run `turboreleaser publish`, which:
+   - Reads the version, dist-tag, and publish order from the manifest
+   - Verifies every tarball against the integrity recorded when it was packed, before publishing any
+   - Publishes each tarball in manifest order with the dist-tag: `npm publish <tarball> --tag <npm-tag>`
 
-The workflow invokes the `@turbo/releaser` tool directly.
+This job installs dependencies and builds the release tool, but it does not install `turbo`, download managed tools, or build packages. Those steps live in `pack`, where a failure costs nothing.
 
-**The `@turbo/releaser` tool** (`packages/turbo-releaser/`):
+**Published native packages** (published first, with `--access public`):
 
-1. **Reads version and tag** from `version.txt`
-2. **For each platform** (6 total):
-   - Generates a native package structure with platform-specific metadata (name, os, cpu, etc.)
-   - Copies `LICENSE` and `README.md` from template
-   - For Windows: includes a `bin/turbo` Node.js wrapper script (to work around npm `.exe` stripping)
-   - Copies the prebuilt binary from `release-artifacts/dist-<os>-<arch>/`
-   - Makes the binary executable (`chmod +x` on Unix)
-   - Creates a `.tar.gz` archive
-   - Publishes to npm: `npm publish @turbo/<os>-<arch>.tar.gz --tag <npm-tag> --access public`
-
-See: `packages/turbo-releaser/` for native package generation logic
-
-**Published native packages**:
-
-- `turbo-darwin-64`
-- `turbo-darwin-arm64`
-- `turbo-linux-64`
-- `turbo-linux-arm64`
-- `turbo-windows-64`
-- `turbo-windows-arm64` (package structure only, binary not yet built)
-
-##### 5d. Pack and Publish JavaScript Packages
-
-The `@turbo/releaser` tool:
-
-1. **Packs all packages** to tarballs using `pnpm pack`
-2. **Publishes in fixed order** to npm with the appropriate dist-tag (if not `--skip-publish`)
-
-See: `packages/turbo-releaser/src/publish.ts`
+- `@turbo/darwin-64`
+- `@turbo/darwin-arm64`
+- `@turbo/linux-64`
+- `@turbo/linux-arm64`
+- `@turbo/windows-64`
+- `@turbo/windows-arm64` (package structure only, binary not yet built)
 
 **Why fixed order?**
 
 - Prevents race conditions where dependent packages are published before their dependencies
 - Ensures packages are published consistently in the configured order.
+- `turbo` is last, so an interrupted release is never exposed through the main package.
 
-**Dry Run**: If the workflow was triggered with `dry_run: true` or the releaser is called with `--skip-publish`, the publish commands are skipped, allowing you to test the entire pipeline without publishing.
+**Dry Run**: If the workflow was triggered with `dry_run: true`, `pack` still builds and uploads every tarball, and `npm-publish` verifies them with `--skip-publish` instead of publishing.
 
 #### Stage 6: Alias Versioned Docs
 
@@ -372,7 +379,7 @@ This stage creates a versioned subdomain alias for the documentation site, makin
 
 **Steps**:
 
-1. Checkout the staging branch with full git history and tags
+1. Checkout the staged commit
 2. Read version from `version.txt` and transform to subdomain format:
    - `2.5.4` → `v2-5-4`
    - `2.7.5-canary.0` → `v2-7-5-canary-0`
@@ -407,6 +414,10 @@ This stage creates a versioned subdomain alias for the documentation site, makin
 #### Stage 7: Release PR
 
 For stable, custom, and canary releases, the release workflow uses its ephemeral `GITHUB_TOKEN` to create a PR as `github-actions[bot]` with the title `chore: Release Turborepo <version>`. After validating the exact generated manifest, skill, and version changes, it approves only the held release review, Turborepo test, and JavaScript package test workflows for the pinned staging head. Those workflows validate the generated file set but skip their test matrices for release PRs. The release workflow waits for their required summary checks, revalidates the PR metadata and immutable SHAs, and squash-merges the pinned head.
+
+Re-running this job continues with the PR an earlier attempt opened.
+
+If the merge is refused because branch policy requires a review, the job ends with a warning and a link to the PR instead of failing: the release itself is already published. A maintainer must merge the PR. Until it is merged, `version.txt` is behind and the next release fails with `Tag v<version> already exists`.
 
 The PR includes:
 
@@ -507,7 +518,8 @@ See: `packages/turbo-releaser/` for the Windows wrapper generation
 | `turboreleaser prepare-stage`                      | `packages/turbo-releaser/` | Update package versions and create staging branch |
 | `node scripts/create-github-api-commit.mjs`        | `scripts/`                 | Create a GitHub-verified API commit on a branch   |
 | `cargo build --profile release-turborepo -p turbo` | `Cargo.toml`               | Build Rust binary for release                     |
-| `turboreleaser publish`                            | `packages/turbo-releaser/` | Build, pack, and publish all npm packages         |
+| `turboreleaser pack`                               | `packages/turbo-releaser/` | Build and pack all npm tarballs with a manifest   |
+| `turboreleaser publish`                            | `packages/turbo-releaser/` | Verify and publish the packed tarballs            |
 | `turboreleaser tag`                                | `packages/turbo-releaser/` | Create and push the release tag                   |
 | `pnpm version <version> --allow-same-version`      | package.json               | Update package version                            |
 
@@ -515,9 +527,10 @@ The workflow builds and invokes the private release tool directly:
 
 ```bash
 pnpm --filter @turbo/releaser build
-packages/turbo-releaser/dist/index.js version --version-path version.txt --increment prerelease
+packages/turbo-releaser/dist/index.js version --version-path version.txt --increment prerelease --check-registry
 packages/turbo-releaser/dist/index.js prepare-stage --repo-root . --version-path version.txt
-packages/turbo-releaser/dist/index.js publish --repo-root . --artifacts-dir release-artifacts --version-path version.txt
+packages/turbo-releaser/dist/index.js pack --repo-root . --artifacts-dir release-artifacts --version-path version.txt --out-dir release-tarballs
+packages/turbo-releaser/dist/index.js publish --tarballs-dir release-tarballs
 packages/turbo-releaser/dist/index.js tag --repo-root . --version-path version.txt
 ```
 
@@ -537,7 +550,7 @@ The main branch ruleset exempts exact generated release paths from the native te
 
 Use explicit `--path` values when possible. `--all-tracked` includes all tracked changes compared to `HEAD`, and `--include-untracked` also includes unignored untracked files. The helper refuses sensitive-looking files, unsupported non-regular files, and oversized payloads before creating or updating the remote branch.
 
-By default, an existing remote branch must point at local `HEAD`; otherwise the helper fails to preserve release lock semantics. Use `--if-exists update` only for idempotent workflows, such as the examples update PR, where reruns should commit onto an existing branch.
+By default the helper fails when the remote branch already exists. The release workflow deletes a stale staging branch before calling it. Use `--if-exists update` only for idempotent workflows, such as the examples update PR, where reruns should commit onto an existing branch.
 
 #### Rust Build Profile
 
@@ -604,7 +617,7 @@ This is because the Rust binary is never published to crates.io; it's only publi
    # ... etc
    ```
 
-6. **Handle failed releases carefully**: If a release fails mid-publish (some packages published, others not), document which packages were published and manually publish the rest if needed.
+6. **Re-run failed jobs instead of starting over**: A failed release keeps everything a re-run needs. Use "Re-run failed jobs" on the failed run. See [Troubleshooting & Recovery](#troubleshooting--recovery).
 
 7. **Backporting**: Use `tag-override` when backporting fixes to older major versions. For example, releasing `2.5.3` when `main` is on `3.0.0`.
 
@@ -614,66 +627,61 @@ This is because the Rust binary is never published to crates.io; it's only publi
 
 This section covers common failure scenarios and how to recover from them.
 
-#### Release Failed During or After npm Publish
+#### A Release Failed: Re-run the Failed Jobs
 
-The workflow preserves the staging branch and any release tag once npm publishing starts. If publishing or a downstream job fails, re-run the failed jobs. The releaser checks each package version against the public npm registry: missing packages are published, while existing packages are skipped only when tarball integrity and the requested dist-tag match and a provenance attestation is present. Packages with different contents stop the release because npm versions are immutable. The primary `turbo` package is published last so it does not expose an incomplete release through the main package entry point.
+For any failure, the first move is **"Re-run failed jobs" on the failed run**. A failed run keeps its staging branch, its binaries, and its npm tarballs, and every job is safe to repeat:
 
-After `npm publish` reports an error, the releaser polls npm before retrying. If the registry accepted the package despite the CLI error, matching integrity confirms the publish and the release continues.
+- Every job checks out the staging commit by SHA, so a re-run builds the same source.
+- `npm-publish` publishes the tarballs that `pack` saved. For each package it asks the public npm registry what exists: missing packages are published, and existing packages are skipped only when tarball integrity and the requested dist-tag match and a provenance attestation is present. The primary `turbo` package is published last so it does not expose an incomplete release through the main package entry point.
+- After `npm publish` reports an error, the releaser polls npm before retrying. If the registry accepted the package despite the CLI error, matching integrity confirms the publish and the release continues.
+- The tag job skips a tag that already points at the staging commit, and the GitHub release step skips a release that exists.
+- The release PR job continues with the PR an earlier attempt opened.
 
 The GitHub release step waits for the pushed tag to become visible through the GitHub API before creating the release. If that wait times out, verify that the tag points to the staging commit before re-running the failed jobs.
 
-#### Canary Release Failed Mid-Publish
+Use "Re-run failed jobs", not "Re-run all jobs". Re-running all jobs stages the release again, which is the same as starting a new run.
 
-If a canary release fails after some packages were published but before others:
+#### A Release Failed and Needs a Code Change
 
-1. **Re-run the failed jobs**: The preserved staging branch and registry integrity checks allow the publisher to skip packages that completed and resume with missing packages.
+If the failure needs a fix on `main`, a re-run cannot help, because it builds the old staging commit. Merge the fix and start a new run. What happens depends on how far the failed run got:
 
-2. **If recovery reports different contents, identify what was published**:
+| The failed run stopped              | A new run                                                                                    |
+| ----------------------------------- | -------------------------------------------------------------------------------------------- |
+| Before anything reached npm         | Uses the same version and replaces the stale staging branch                                  |
+| Partway through publishing a canary | Skips that version and releases the next canary number (at most 3 skipped versions in a row) |
+| Partway through publishing a stable | Fails. A stable version is never skipped                                                     |
+| After the tag was created           | Fails with `Tag v<version> already exists` until that version's release PR is merged         |
 
-   ```bash
-   VERSION="2.6.1-canary.5"  # The failed version
-   for pkg in turbo @turbo/darwin-64 @turbo/darwin-arm64 @turbo/linux-64 @turbo/linux-arm64 @turbo/windows-64 @turbo/windows-arm64 create-turbo @turbo/codemod turbo-ignore @turbo/workspaces @turbo/gen eslint-plugin-turbo eslint-config-turbo @turbo/types; do
-     npm view "$pkg@$VERSION" version 2>/dev/null && echo "✓ $pkg published" || echo "✗ $pkg NOT published"
-   done
-   ```
+A skipped canary stays partly published. Deprecate what it published so nobody installs a mix of versions:
 
-3. **Deprecate and re-release**: If a published package has different integrity, that version cannot be resumed safely. Deprecate the partial release and trigger a new canary:
+```bash
+VERSION="2.6.1-canary.5"  # The skipped version
+for pkg in turbo @turbo/darwin-64 @turbo/darwin-arm64 @turbo/linux-64 @turbo/linux-arm64 @turbo/windows-64 @turbo/windows-arm64 create-turbo @turbo/codemod turbo-ignore @turbo/workspaces @turbo/gen eslint-plugin-turbo eslint-config-turbo @turbo/types; do
+  npm view "$pkg@$VERSION" version >/dev/null 2>&1 && npm deprecate "$pkg@$VERSION" "Partial release, use a later canary"
+done
+```
 
-   ```bash
-   # Deprecate the partial release
-   npm deprecate turbo@2.6.1-canary.5 "Partial release, use 2.6.1-canary.6"
-    npm deprecate @turbo/darwin-64@2.6.1-canary.5 "Partial release, use 2.6.1-canary.6"
-    # ... repeat for each published package
+Once a new run has replaced or moved past a version, the run that staged it can no longer be resumed. Its publish and tag jobs fail at "Verify staging commit".
 
-   # Merge any PR to main to trigger a new canary release
-   ```
+A stable version that is partly published can only be finished from its own tarballs. Fix what stopped it (for example a package's trusted publisher configuration on npm) and re-run the failed jobs. If the cause is in the code, that version cannot be completed: deprecate what it published, set `version.txt` to that version in a reviewed PR, and release the next patch.
 
-4. **Manual completion**: If automated recovery is unavailable, publish the missing packages from the preserved staging branch:
+#### A Package Does Not Exist on npm
 
-   ```bash
-   # Ensure you're on the staging branch
-   git checkout staging-2.6.1-canary.5
-   # Publish missing packages manually
-   npm publish ./path/to/package --tag canary
-   ```
+`stage` fails with `Not on npm yet: <package>` when the release would publish a package that has never been published. Trusted publishing cannot create a package. Publish it once by hand, configure its trusted publisher on npm, then start the release again. Nothing was built or published, so there is nothing to clean up.
 
-#### Canary PR Won't Merge Automatically
+#### Release PR Won't Merge Automatically
 
-If a canary release PR is created but fails to merge automatically:
+If the release PR job ends with the warning "Release PR needs a maintainer", validation and required checks passed and only branch policy stands in the way. Merge the PR.
+
+If the job failed instead:
 
 1. **Check semantic validation**: Inspect the `Release review gate` workflow for unexpected files or manifest fields.
 2. **Check branch protection**: Ensure `Release Semantic Validation`, `Test Summary`, and `JS Test Summary` are passing.
-3. **Check workflow approval**: Ensure the release job found and approved the three allowlisted workflow runs for the release head SHA.
+3. **Check workflow approval**: Ensure the release job found and approved the allowlisted workflow run for the release head SHA.
 4. **Check the PR head**: A new commit invalidates the validated head SHA and requires validation to restart.
 5. **Check for conflicts**: The staging branch may have diverged from `main`.
-6. **Manual merge**: If checks pass, manually merge the PR via GitHub UI.
-7. **Cleanup if abandoned**: If you need to abandon the release:
-
-   ```bash
-   # Delete the staging branch
-   git push origin --delete staging-2.6.1-canary.5
-   # Close the PR via GitHub UI
-   ```
+6. **Re-run the job**: It continues with the open PR.
+7. **Manual merge**: If checks pass, manually merge the PR via GitHub UI.
 
 #### Unexpected Repeated Releases
 
@@ -713,26 +721,19 @@ If a canary release contains a critical bug:
 
 #### Staging Branch Cleanup
 
-Staging branches (`staging-X.Y.Z`) are normally deleted when the PR merges. If orphaned branches accumulate:
+Staging branches (`staging-X.Y.Z`) are normally deleted when the PR merges. A release that fails keeps its branch so its jobs can be re-run, and the next release run deletes it when it replaces or skips that version. Branches of dry runs and of abandoned versions can still be left over:
 
 ```bash
-# List orphaned staging branches
-git fetch --prune
-git branch -r | grep 'origin/staging-' | while read branch; do
-  echo "Orphaned: $branch"
-done
+# List staging branches
+git ls-remote --heads origin 'refs/heads/staging-*'
 
-# Delete a specific orphaned branch
+# Delete one. Only do this for a version you will not resume: its run can no longer publish or tag.
 git push origin --delete staging-2.6.1-canary.5
 ```
 
 #### Version Conflict
 
-If two releases attempted to use the same version:
-
-1. The second publish will fail with "cannot publish over existing version"
-2. Check which release succeeded: `npm view turbo@X.Y.Z`
-3. If needed, manually bump `version.txt` and re-trigger
+Two release runs cannot use the same version at the same time, because only one runs at a time. If a publish reports that a package `already exists on npm with different contents`, the tarballs being published are not the ones a previous attempt published. Do not rebuild: re-run the failed jobs of the run that published first, or start a new run so a canary moves to the next version.
 
 #### Vercel Docs Aliasing Failed
 

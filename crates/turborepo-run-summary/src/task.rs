@@ -374,6 +374,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             // Surfaced through the summary's `command` display string
             // instead (see the task factory).
             command: _,
+            added_args: _,
         } = value;
 
         let mut outputs = inclusions;

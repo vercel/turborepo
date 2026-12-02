@@ -1,10 +1,4 @@
-use std::{
-    env,
-    ffi::OsString,
-    fmt,
-    io::{self, Write},
-    str::FromStr,
-};
+use std::{env, ffi::OsString, fmt, io::Write, str::FromStr};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
@@ -620,19 +614,13 @@ fn duplicate_argument(os_args: &[OsString], error_text: &str) -> Option<Duplicat
 }
 
 fn print_help(help: &str) {
-    let result = io::stdout().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stdout().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
 
 fn eprint_help(help: &str) {
-    let result = io::stderr().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stderr().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
@@ -764,7 +752,7 @@ impl Args {
             Ok(args) => args,
             Err(error_text) => {
                 if let Some(error) = duplicate_argument(&os_args, &error_text) {
-                    eprintln!("{:?}", Report::new(error));
+                    turborepo_stdio::stderrln!("{:?}", Report::new(error));
                 } else {
                     error!(
                         "{}",
@@ -777,7 +765,7 @@ impl Args {
         // We have to override the --version flag because we use `get_version`
         // instead of a hard-coded version or the crate version
         if parsed_args.version {
-            println!("{}", get_version());
+            turborepo_stdio::stdoutln!("{}", get_version());
             exit_with_heap_profile(0);
         }
 
@@ -1657,13 +1645,9 @@ pub enum TraceCommand {
     /// List the tests that the changes between two git refs, or the given
     /// files, can affect
     Affected(TraceAffectedArgs),
-    /// Show the chain of references from a test to a file
-    Why {
-        /// The test file
-        test: String,
-        /// The file the test may depend on
-        file: String,
-    },
+    /// Explain why a change selects a test: what changed, the code that
+    /// makes it matter and each step to the test
+    Why(TraceWhyArgs),
     /// Report the code the trace cannot analyze statically, and the
     /// assumptions it makes
     Lint {
@@ -1671,6 +1655,41 @@ pub enum TraceCommand {
         #[usage(long)]
         json: bool,
     },
+}
+
+#[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
+pub struct TraceWhyArgs {
+    /// The test file
+    pub test: Option<String>,
+    /// A file to take as the only change (default: the changes that
+    /// `turbo trace affected` reads)
+    pub file: Option<String>,
+    /// Base git ref for comparison, as for `turbo trace affected`
+    #[usage(long, conflicts = "changed")]
+    pub base: Option<String>,
+    /// Head git ref for comparison, as for `turbo trace affected`
+    #[usage(long, conflicts = "changed")]
+    pub head: Option<String>,
+    /// Use these files as the changes instead of reading them from git
+    #[usage(long, value_name = "FILE", num_args = 1..)]
+    pub changed: Vec<String>,
+    /// Only tests of these frameworks: jest, vitest, gotest, cargo-test or
+    /// all (default: all)
+    #[usage(long, value_name = "FRAMEWORK", num_args = 1..)]
+    pub tests: Vec<String>,
+    /// Make no assumptions: every uncertainty selects
+    #[usage(long)]
+    pub strict: bool,
+    /// Instead of one test, rank the code constructs that select the tests
+    /// of the change by the number of tests each selects
+    #[usage(long)]
+    pub summary: bool,
+    /// With --summary: list this many constructs (0: all)
+    #[usage(long, value_name = "N", default_value_t = 20, default = "20")]
+    pub top: usize,
+    /// Output the explanation as JSON
+    #[usage(long)]
+    pub json: bool,
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
@@ -1691,8 +1710,8 @@ pub struct TraceAffectedArgs {
     /// A file that exists counts as modified, one that does not as deleted
     #[usage(long, value_name = "FILE", num_args = 1..)]
     pub changed: Vec<String>,
-    /// Only tests of these frameworks: jest, vitest, gotest, cargo-test or
-    /// all (default: all)
+    /// Only tests of these frameworks: jest, vitest, node-test, gotest,
+    /// cargo-test or all (default: all)
     #[usage(long, value_name = "FRAMEWORK", num_args = 1..)]
     pub tests: Vec<String>,
     /// Make no assumptions: every uncertainty selects
@@ -1700,11 +1719,15 @@ pub struct TraceAffectedArgs {
     pub strict: bool,
     /// Explain why each of these tests is or is not selected, instead of
     /// listing the selection
-    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "exit_code"))]
+    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "for_runners", "exit_code"))]
     pub explain: Vec<String>,
     /// Output the selection as JSON
     #[usage(long)]
     pub json: bool,
+    /// Output the selection as a JSON document for test runner plugins
+    /// (`TURBO_TRACE_SELECTION`)
+    #[usage(long, conflicts = "json")]
+    pub for_runners: bool,
     /// Exit with code 1 when a test is selected, 0 when none is, or 2 on
     /// errors. Useful for CI gating
     #[usage(long)]

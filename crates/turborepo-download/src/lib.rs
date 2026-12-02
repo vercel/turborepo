@@ -19,6 +19,10 @@
 //! add roots or override proxy discovery without changing the download safety
 //! limits.
 //!
+//! A download whose answer a new request can clear, such as a gateway timeout
+//! or a redirect that expired, starts again from its first URL. It does so at
+//! most twice, after a short pause, and inside the same time limit.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //! use turborepo_download::{ApprovedOrigin, DownloadClient, Error, ExpectedSha256, Limits};
@@ -39,7 +43,7 @@
 use std::{error::Error as StdError, sync::OnceLock, time::Duration};
 
 use reqwest::{
-    Client, ClientBuilder,
+    Client, ClientBuilder, StatusCode,
     header::{ACCEPT_ENCODING, LOCATION},
     redirect::Policy,
 };
@@ -131,7 +135,8 @@ impl ApprovedOrigin {
     }
 }
 
-/// Nonzero body-byte limit and a total request/body/verification time budget.
+/// Nonzero body-byte limit and a total time budget for every request, retry,
+/// body, and verification of one download.
 /// Payload length is bounded, not total allocator/protocol overhead. Bytes are
 /// buffered in memory, never written to disk; timeouts are not CPU preemption.
 #[derive(Clone, Copy)]
@@ -262,7 +267,8 @@ impl VerifiedArtifact {
         Ok(Self(bytes))
     }
 
-    // Only verified bytes can produce this lock-ready artifact identity.
+    // Only verified or pinned bytes can produce this lock-ready artifact
+    // identity.
     pub fn sha256_hex(&self) -> String {
         hex::encode(Sha256::digest(&self.0))
     }
@@ -276,8 +282,47 @@ impl VerifiedArtifact {
     }
 }
 
+/// Bytes downloaded for the first time, before any digest exists to check
+/// them against. They are not verified and not metadata: the only thing to do
+/// with them is [`pin`](Self::pin) them. The pinned bytes may decide one
+/// thing, whether their own artifact is recorded: a caller may refuse to
+/// record an archive that does not unpack. They never decide a version, a
+/// URL, or another artifact's digest.
+pub struct UnpinnedArtifact(Vec<u8>);
+
+impl UnpinnedArtifact {
+    /// Binds exactly these bytes to their own SHA-256, and returns that
+    /// digest as lowercase hex with them. The caller must record the digest
+    /// where it is reviewed and enforced from then on, such as a committed
+    /// lock, or record nothing about the artifact. Pinning establishes what
+    /// the bytes are for every later download, not that their publisher is
+    /// trustworthy.
+    pub fn pin(self) -> (VerifiedArtifact, String) {
+        let artifact = VerifiedArtifact(self.0);
+        let sha256 = artifact.sha256_hex();
+        (artifact, sha256)
+    }
+}
+
 /// Redirect hops a client with approved redirect targets will follow.
 const MAX_REDIRECTS: usize = 3;
+
+/// The pauses before the second and the third attempt at a download whose
+/// status is [`transient`].
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// Whether a new request, starting again from the first URL, can get a
+/// different answer than this status.
+///
+/// 618 is the answer of GitHub's release CDN to a signed redirect that has
+/// expired. `github.com` caches those redirects, and can hand out one that is
+/// already past its five minutes before it issues the next. The other statuses
+/// are a request or a gateway that timed out, and a server that failed or is
+/// briefly unavailable. A rate limit (429) is not here: it asks for fewer
+/// requests, and these retries do not wait as long as it asks.
+fn transient(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504 | 618)
+}
 
 /// Reusable HTTP transport. Intentionally no `Debug` that could expose URLs.
 #[derive(Clone)]
@@ -294,6 +339,12 @@ enum Redirects {
     Approved(Vec<ApprovedOrigin>),
     /// Verified downloads only, to any HTTPS origin.
     Https,
+}
+
+#[derive(Clone, Copy)]
+enum Payload {
+    Metadata,
+    Artifact,
 }
 
 /// Redirects, retries, and automatic decoding are always overridden.
@@ -398,7 +449,9 @@ impl DownloadClient {
     /// Because the caller's digest pins the bytes, the final host is never
     /// trusted for anything else. A redirect never downgrades to HTTP, and
     /// each hop is a fresh request without credentials, cookies, or a referer.
-    /// Unverified metadata reads still follow no redirects.
+    /// First-use downloads ([`Self::download_unpinned`]) follow the same
+    /// redirects, because their caller pins the bytes it receives. Unverified
+    /// metadata reads still follow no redirects.
     #[must_use]
     pub fn with_https_redirects(mut self) -> Self {
         self.redirects = Redirects::Https;
@@ -409,7 +462,39 @@ impl DownloadClient {
     /// this operation does not turn metadata-provided digests into trusted
     /// ones.
     pub async fn read_metadata(&self, url: &str, limits: Limits) -> Result<Vec<u8>, Error> {
-        self.fetch(url, limits, None).await
+        self.fetch(url, limits, None, Payload::Metadata).await
+    }
+
+    /// Buffer an artifact that has no digest yet, for a caller that pins the
+    /// bytes it receives: it hashes exactly these bytes and records the digest
+    /// where it is reviewed and enforced from then on, such as a committed
+    /// lock. Every later download of the artifact must use
+    /// [`Self::download_verified`] with that digest.
+    ///
+    /// The request goes only to an approved origin. With
+    /// [`Self::with_https_redirects`] it follows the redirects a
+    /// digest-verified download follows, under the same rules: HTTPS only, the
+    /// same hop limit, and no credentials, cookies, or referer between hops.
+    /// That is acceptable here and not for [`Self::read_metadata`] because of
+    /// how little the response may decide. The bytes may decide only whether
+    /// their own artifact is recorded, as when an archive that does not
+    /// unpack is left out. They never select a version, a URL, or another
+    /// artifact's digest, and whatever host served them, the recorded digest
+    /// is what gets reviewed. Never parse the result as resolver metadata.
+    ///
+    /// A missing artifact is [`Error::HttpStatus`] with status 404, also when
+    /// a redirect target answers it. A caller may take that status as "this
+    /// name does not exist" and ask for the artifact under another name it
+    /// already knew. That is the one decision the response makes beyond its
+    /// own artifact, and it can only choose among the caller's candidates.
+    pub async fn download_unpinned(
+        &self,
+        url: &str,
+        limits: Limits,
+    ) -> Result<UnpinnedArtifact, Error> {
+        self.fetch(url, limits, None, Payload::Artifact)
+            .await
+            .map(UnpinnedArtifact)
     }
 
     /// Buffer an artifact and release it only if its SHA-256 matches. A digest
@@ -424,6 +509,7 @@ impl DownloadClient {
             url,
             limits,
             Some(Verification::Sha256(digest, Sha256::new())),
+            Payload::Artifact,
         )
         .await
         .map(VerifiedArtifact)
@@ -440,6 +526,7 @@ impl DownloadClient {
             url,
             limits,
             Some(Verification::Sha512(digest, Sha512::new(), sha256)),
+            Payload::Artifact,
         )
         .await
         .map(VerifiedArtifact)
@@ -450,6 +537,7 @@ impl DownloadClient {
         input: &str,
         limits: Limits,
         mut verification: Option<Verification>,
+        payload: Payload,
     ) -> Result<Vec<u8>, Error> {
         let url = parse_url(input)?;
         if !self.origins.iter().any(|origin| origin.0 == url.origin()) {
@@ -459,32 +547,34 @@ impl DownloadClient {
             .checked_add(limits.timeout)
             .ok_or(Error::InvalidLimits)?;
         tokio::time::timeout_at(deadline, async {
-            let (mut url, mut hops) = (url, 0);
             let client = match &self.client {
                 Some(client) => client,
                 None => default_client()?,
             };
+            let mut delays = RETRY_DELAYS.into_iter();
             let mut response = loop {
-                let response = client
-                    .get(url.clone())
-                    .header(ACCEPT_ENCODING, "identity")
-                    .timeout(limits.timeout)
-                    .send()
-                    .await
-                    .map_err(http_error)?;
-                if !response.status().is_redirection() {
+                let response = self.request(client, &url, limits, payload).await?;
+                let status = response.status();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(Error::ProxyAuthenticationRequired);
+                }
+                if status.is_success() {
                     break response;
                 }
-                hops += 1;
-                url = self.redirect(&url, &response, hops, verification.is_some())?;
+                // A retry that cannot start inside the time limit would only
+                // replace the status with a timeout, which says less.
+                let delay = delays.next().filter(|delay| {
+                    transient(status)
+                        && tokio::time::Instant::now()
+                            .checked_add(*delay)
+                            .is_some_and(|retry_at| retry_at < deadline)
+                });
+                let Some(delay) = delay else {
+                    return Err(Error::HttpStatus(status.as_u16()));
+                };
+                drop(response);
+                tokio::time::sleep(delay).await;
             };
-            let status = response.status();
-            if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                return Err(Error::ProxyAuthenticationRequired);
-            }
-            if !status.is_success() {
-                return Err(Error::HttpStatus(status.as_u16()));
-            }
             if response
                 .content_length()
                 .is_some_and(|n| n > limits.max_bytes as u64)
@@ -515,12 +605,39 @@ impl DownloadClient {
         .map_err(|_| Error::TimedOut)?
     }
 
+    /// Request `url`, and follow redirects from it to the first response that
+    /// is not one. Every call starts at `url`, so a retry is given new
+    /// redirects and never reuses a target from an earlier attempt.
+    async fn request(
+        &self,
+        client: &Client,
+        url: &Url,
+        limits: Limits,
+        payload: Payload,
+    ) -> Result<reqwest::Response, Error> {
+        let (mut url, mut hops) = (url.clone(), 0);
+        loop {
+            let response = client
+                .get(url.clone())
+                .header(ACCEPT_ENCODING, "identity")
+                .timeout(limits.timeout)
+                .send()
+                .await
+                .map_err(http_error)?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            hops += 1;
+            url = self.redirect(&url, &response, hops, payload)?;
+        }
+    }
+
     fn redirect(
         &self,
         from: &Url,
         response: &reqwest::Response,
         hops: usize,
-        verified: bool,
+        payload: Payload,
     ) -> Result<Url, Error> {
         let next = response
             .headers()
@@ -534,10 +651,12 @@ impl DownloadClient {
             Redirects::Approved(origins) => origins.iter().any(|o| o.0 == next.origin()),
             // Only a loopback fixture request starts on HTTP, and it may only
             // stay on loopback; everything else must be HTTPS.
-            Redirects::Https => {
-                verified
-                    && (next.scheme() == "https" || (from.scheme() == "http" && loopback(&next)))
-            }
+            Redirects::Https => match payload {
+                Payload::Metadata => false,
+                Payload::Artifact => {
+                    next.scheme() == "https" || (from.scheme() == "http" && loopback(&next))
+                }
+            },
         };
         if hops > MAX_REDIRECTS || !allowed {
             return Err(Error::RedirectRejected);

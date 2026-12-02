@@ -87,6 +87,33 @@ fn a_second_repository_with_the_same_selection_stages_nothing_and_shares_the_env
     assert_ne!(three.env, one.env);
 }
 
+/// On Windows, `link.exe` cannot open a file whose path has more than 259
+/// characters. Rust's MSVC targets link with it by default, and it opens the
+/// standard library in the toolchain's tree.
+#[test]
+fn a_tree_leaves_room_for_the_rust_standard_library_on_windows() {
+    // The longest file that `link.exe` opens in a nightly toolchain.
+    const LIBRARY: &str = "toolchains/nightly-2026-07-03-x86_64-pc-windows-msvc/lib/rustlib/\
+                           x86_64-pc-windows-msvc/lib/\
+                           librustc_std_workspace_alloc-2d73472aa3fb9785.rlib";
+    let f = fixture();
+    let (repo, rust) = (repo(), tool("rust"));
+    ensure(
+        &f.store,
+        repo.path(),
+        std::slice::from_ref(&rust),
+        &Cell::new(0),
+    );
+    let tree = f.store.sealed_tree(&rust).unwrap().unwrap();
+    // The default store for the longest local Windows user name, 20
+    // characters. Only the lengths matter, so this runs on Unix.
+    let library = Path::new("C:/Users/aaaaaaaaaaaaaaaaaaaa/AppData/Local/turborepo/tools")
+        .join(tree.strip_prefix(f.store.root()).unwrap())
+        .join(LIBRARY);
+    let length = library.as_os_str().len();
+    assert!(length <= 259, "the path has {length} characters");
+}
+
 #[test]
 fn tools_that_stage_the_same_artifact_differently_never_share_a_tree() {
     let f = fixture();
@@ -352,6 +379,15 @@ fn check_reports_an_environment_that_was_never_installed() {
 }
 
 #[test]
+fn an_environment_without_a_launcher_is_sealed_as_it_always_was() {
+    let (f, repo, tools) = (fixture(), repo(), [tool("alpha")]);
+    let ensured = ensure(&f.store, repo.path(), &tools, &Cell::new(0));
+    let seal = fs::read_to_string(f.store.env_dir(&ensured.env).join("seal.json")).unwrap();
+    let tools = serde_json::to_string(&tools).unwrap();
+    assert_eq!(seal, format!(r#"{{"schema":1,"tools":{tools}}}"#));
+}
+
+#[test]
 fn setups_racing_on_the_same_missing_tree_both_succeed_and_leave_one_tree() {
     let f = fixture();
     let repos = [repo(), repo()];
@@ -397,6 +433,79 @@ fn setups_racing_on_the_same_missing_tree_both_succeed_and_leave_one_tree() {
     }
 }
 
+/// What a launcher sets `DYLD_FALLBACK_LIBRARY_PATH` to. macOS removes
+/// `DYLD_*` variables when a system program such as `/bin/sh` starts, so a
+/// fixture program cannot report it. This evaluates everything but the
+/// launcher's final `exec` in one shell instead.
+fn dyld_fallback(launcher: &Path, home: &str) -> String {
+    let script = r#"eval "$(sed '$d' "$0")"; printf %s "${DYLD_FALLBACK_LIBRARY_PATH-unset}""#;
+    let output = Command::new("/bin/sh")
+        .args(["-c", script])
+        .arg(launcher)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn a_launcher_puts_its_fallback_directory_before_the_dyld_defaults() {
+    let f = fixture();
+    let repo = repo();
+    let launch = |dyld_fallback: Option<&str>| {
+        Export::Launch(Launch {
+            program: TreeRef::new("runner", "bin/tool"),
+            args: Vec::new(),
+            dyld_fallback: dyld_fallback.map(Into::into),
+        })
+    };
+    let mut runner = tool("runner");
+    runner.executables = BTreeMap::from([("run".into(), launch(Some("lib")))]);
+    ensure(&f.store, repo.path(), &[runner.clone()], &Cell::new(0));
+    let launcher = fs::canonicalize(repo.path().join(".turbo/bin/run")).unwrap();
+    let lib = f
+        .store
+        .root()
+        .join("trees")
+        .join(TreeSpecKey::of(&runner))
+        .join("root/lib");
+    let lib = lib.display();
+    // dyld uses its default directories only while the variable is unset, so
+    // the launcher names them after its own.
+    assert_eq!(
+        dyld_fallback(&launcher, "/home/me"),
+        format!("{lib}:/home/me/lib:/usr/local/lib:/usr/lib")
+    );
+    // The value is a `:`-separated list. A home or a store with a colon would
+    // name directories that neither is.
+    assert_eq!(
+        dyld_fallback(&launcher, "/home/a:b"),
+        format!("{lib}:/usr/local/lib:/usr/lib")
+    );
+    let colon = tempfile::tempdir().unwrap();
+    let bin = colon.path().join("a:b/envs/key/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(&launcher, bin.join("run")).unwrap();
+    assert_eq!(dyld_fallback(&bin.join("run"), "/home/me"), "unset");
+
+    // A launcher without one serializes as before, so its environment keeps
+    // its key and needs no new setup.
+    assert!(
+        !serde_json::to_string(&launch(None))
+            .unwrap()
+            .contains("dyld_fallback")
+    );
+    // The directory goes into a script, so it needs the script-safe spelling.
+    runner.executables = BTreeMap::from([("run".into(), launch(Some("li'b")))]);
+    assert!(matches!(
+        Selection::new(vec![runner]),
+        Err(Error::UnsafePath)
+    ));
+}
+
 #[test]
 fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_home_to_activation() {
     let f = fixture();
@@ -410,6 +519,7 @@ fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_ho
                 LaunchArg::Tree(TreeRef::new("runner", "resource")),
                 LaunchArg::Word("--flag".into()),
             ],
+            dyld_fallback: None,
         }),
     )]);
     runner.vars = BTreeMap::from([

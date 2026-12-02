@@ -476,7 +476,7 @@ pub(crate) fn plan(
     // stderr.
     let why = |what: &str| {
         if debug() {
-            eprintln!("reuse {:?}: nothing kept: {what}", def.root);
+            turborepo_stdio::stderrln!("reuse {:?}: nothing kept: {what}", def.root);
         }
     };
     // A shard without states (none were computed for it), or other framework
@@ -680,7 +680,7 @@ pub(crate) fn plan(
             }
         }
         let count = |c: &[bool]| c.iter().filter(|x| **x).count();
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "reuse {:?}: {} of {} entries kept; changed: {} probes, {} listings, {} configs, {} \
              reached files, {} links; traced again: {:?}",
             def.root,

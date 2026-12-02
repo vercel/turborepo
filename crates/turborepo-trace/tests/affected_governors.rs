@@ -15,7 +15,7 @@
 //! ignore`, the default policy and `--strict`, on the repository's graph
 //! (refreshed) and on a new one, which must select the same.
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 mod support;
 

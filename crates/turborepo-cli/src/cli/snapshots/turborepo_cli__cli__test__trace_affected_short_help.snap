@@ -22,11 +22,14 @@ Flags:
                                   counts as modified, one that does not as
                                   deleted
       --tests <FRAMEWORK>…        Only tests of these frameworks: jest, vitest,
-                                  gotest, cargo-test or all (default: all)
+                                  node-test, gotest, cargo-test or all (default:
+                                  all)
       --strict                    Make no assumptions: every uncertainty selects
       --explain <TEST>…           Explain why each of these tests is or is not
                                   selected, instead of listing the selection
       --json                      Output the selection as JSON
+      --for-runners               Output the selection as a JSON document for
+                                  test runner plugins (`TURBO_TRACE_SELECTION`)
       --exit-code                 Exit with code 1 when a test is selected, 0
                                   when none is, or 2 on errors. Useful for CI
                                   gating
