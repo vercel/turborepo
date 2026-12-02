@@ -64,10 +64,10 @@
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ]
     },
-    // `turbo trace` does not support Windows yet, and its crates' tests assume
-    // Unix (symbolic links, file modes, `/` paths). Windows CI runs this task
-    // until `turbo trace` supports Windows.
-    "turborepo-crates#test:windows": {
+    // CI partitions the crates that `turborepo-crates#test` selects across
+    // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
+    // arguments here so each shard uses managed Rust and Remote Cache.
+    "turborepo-crates#test:shard": {
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
@@ -75,35 +75,7 @@
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
-      "command": [
-        "cargo",
-        "test",
-        "--workspace",
-        "--locked",
-        "--exclude",
-        "turborepo-trace",
-        "--exclude",
-        "turborepo-trace-core",
-        "--exclude",
-        "turborepo-trace-frameworks",
-        "--exclude",
-        "turborepo-trace-graph",
-        "--exclude",
-        "turborepo-trace-lang-go",
-        "--exclude",
-        "turborepo-trace-lang-js",
-        "--exclude",
-        "turborepo-trace-lang-rust",
-        "--exclude",
-        "turborepo-trace-lockfile",
-        "--exclude",
-        "turborepo-trace-store",
-        "--exclude",
-        "turborepo-trace-tasks",
-        "--exclude",
-        "turborepo-trace-testkit",
-        "--no-fail-fast"
-      ]
+      "command": ["cargo", "test", "--locked", "--no-fail-fast"]
     },
     "turborepo-crates#format": {
       "command": ["cargo", "fmt", "--check"],
