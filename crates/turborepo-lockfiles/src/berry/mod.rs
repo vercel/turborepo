@@ -13,6 +13,7 @@ use std::{
 
 use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
+use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
 use rustc_hash::FxHashMap;
 use semver::Version;
@@ -155,6 +156,12 @@ pub struct BerryLockfile {
     // those dependencies without, so an edge resolved from a manifest only
     // matches an entry through this map. None marks ambiguous stripped ranges.
     without_params: Map<Descriptor<'static>, Option<Descriptor<'static>>>,
+    // Yarn qualifies link locators by the package that declared the link. The
+    // dependency descriptor omits that qualifier, so keep a scoped alias for
+    // dependency lookup without changing the lockfile descriptor we serialize.
+    // Unlike `without_params`, this resolves a stripped range that is shared by
+    // several parents, since the declaring package identifies the entry.
+    link_resolutions: HashMap<(Descriptor<'static>, Locator<'static>), Descriptor<'static>>,
     // A mapping from descriptors without protocols to a range with a protocol
     resolver: DescriptorResolver,
     locator_package: Map<Locator<'static>, BerryPackage>,
@@ -240,6 +247,33 @@ fn builtin_dependency_extension_is_needed(
         && package_names.contains("@babel/parser")
 }
 
+fn link_descriptor_alias(descriptor: &Descriptor<'static>) -> Option<Descriptor<'static>> {
+    if descriptor.protocol() != Some("link") {
+        return None;
+    }
+
+    let range = descriptor
+        .range
+        .split_once("::locator=")
+        .map_or(descriptor.range.as_ref(), |(range, _)| range);
+    Some(Descriptor {
+        ident: descriptor.ident.clone(),
+        range: range.to_string().into(),
+    })
+}
+
+fn link_parent_locator(locator: &Locator<'static>) -> Option<Locator<'static>> {
+    if !locator.reference.starts_with("link:") {
+        return None;
+    }
+
+    let (_, encoded_parent) = locator.reference.rsplit_once("::locator=")?;
+    let decoded_parent = percent_decode_str(encoded_parent).decode_utf8().ok()?;
+    Locator::try_from(decoded_parent.as_ref())
+        .ok()
+        .map(|locator| locator.as_owned())
+}
+
 impl BerryLockfile {
     pub fn load(contents: &[u8], manifest: Option<BerryManifest>) -> Result<Self, super::Error> {
         let data = LockfileData::from_bytes(contents)?;
@@ -252,6 +286,7 @@ impl BerryLockfile {
         let mut locator_package = Map::new();
         let mut descriptor_locator = Map::new();
         let mut without_params = Map::new();
+        let mut link_resolutions = HashMap::new();
         let mut resolver = DescriptorResolver::default();
         let mut workspace_path_to_locator = HashMap::new();
         // Packages move into `locator_package`, the only place they are read
@@ -260,6 +295,7 @@ impl BerryLockfile {
         let LockfileData { metadata, packages } = lockfile;
         for (key, package) in packages {
             let locator = Locator::try_from(package.resolution.as_str())?.as_owned();
+            let link_parent = link_parent_locator(&locator);
 
             if locator.patch_file().is_some() {
                 let original_locator = locator
@@ -289,6 +325,11 @@ impl BerryLockfile {
                         .and_modify(|entry| *entry = None)
                         .or_insert_with(|| Some(descriptor.clone()));
                 }
+                if let (Some(parent), Some(alias)) =
+                    (link_parent.as_ref(), link_descriptor_alias(&descriptor))
+                {
+                    link_resolutions.insert((alias, parent.clone()), descriptor.clone());
+                }
                 descriptor_locator.insert(descriptor, locator.clone());
             }
 
@@ -308,6 +349,7 @@ impl BerryLockfile {
             },
             resolutions: descriptor_locator,
             without_params,
+            link_resolutions,
             locator_package,
             resolver,
             patches,
@@ -401,6 +443,27 @@ impl BerryLockfile {
         self.resolutions.get_key_value(resolved)
     }
 
+    /// Like [`Self::lockfile_entry`], but uses the declaring package to pick a
+    /// `link:` entry when several parents share the same stripped descriptor.
+    fn lockfile_entry_from<'a>(
+        &'a self,
+        descriptor: &Descriptor<'static>,
+        parent: &Locator,
+    ) -> Option<(&'a Descriptor<'static>, &'a Locator<'static>)> {
+        if let Some(entry) = self.resolutions.get_key_value(descriptor) {
+            return Some(entry);
+        }
+
+        if let Some(alias) = link_descriptor_alias(descriptor)
+            && let Some(scoped) = self.link_resolutions.get(&(alias, parent.as_owned()))
+            && let Some(entry) = self.resolutions.get_key_value(scoped)
+        {
+            return Some(entry);
+        }
+
+        self.lockfile_entry(descriptor)
+    }
+
     fn add_extension_descriptor(
         &self,
         descriptor: &Descriptor<'static>,
@@ -417,7 +480,7 @@ impl BerryLockfile {
                 for (name, range) in package.dependencies.iter().flatten() {
                     if let Ok(dependency) = self.resolve_dependency(&locator, name, range)
                         && let Some((dependency, dependency_locator)) =
-                            self.lockfile_entry(&dependency)
+                            self.lockfile_entry_from(&dependency, &locator)
                         && !resolutions.contains_key(dependency)
                     {
                         resolutions.insert(dependency.clone(), dependency_locator.clone());
@@ -503,7 +566,7 @@ impl BerryLockfile {
                 for (name, range) in package.dependencies.iter().flatten() {
                     let dependency = self.resolve_dependency(locator, name, range.as_ref())?;
                     let (descriptor, dep_locator) = self
-                        .lockfile_entry(&dependency)
+                        .lockfile_entry_from(&dependency, locator)
                         .ok_or_else(|| Error::MissingLocator(dependency.clone().into_owned()))?;
                     resolutions.insert(descriptor.clone(), dep_locator.clone());
                 }
@@ -527,7 +590,7 @@ impl BerryLockfile {
             for (name, range) in package.dependencies.iter().flatten() {
                 let dependency = self.resolve_dependency(&locator, name, range.as_ref())?;
                 let (descriptor, dep_locator) = self
-                    .lockfile_entry(&dependency)
+                    .lockfile_entry_from(&dependency, &locator)
                     .ok_or_else(|| Error::MissingLocator(dependency.clone().into_owned()))?;
                 resolutions.insert(descriptor.clone(), dep_locator.clone());
             }
@@ -678,6 +741,7 @@ impl BerryLockfile {
             data: self.data.clone(),
             resolutions,
             without_params: self.without_params.clone(),
+            link_resolutions: self.link_resolutions.clone(),
             patches,
             // We clone the following structures without any alterations and
             // rely on resolutions being correctly pruned.
@@ -755,7 +819,7 @@ impl BerryLockfile {
     ) -> Result<Option<crate::Package>, crate::Error> {
         let dependency = self.resolve_dependency(locator, name, version)?;
 
-        let Some((_, resolved)) = self.lockfile_entry(&dependency) else {
+        let Some((_, resolved)) = self.lockfile_entry_from(&dependency, locator) else {
             return Ok(None);
         };
 
@@ -1220,6 +1284,76 @@ mod test {
             encoded.contains("buffer@npm:buffer@6.0.3"),
             "pruned lockfile should contain the npm alias entry"
         );
+    }
+
+    #[test]
+    fn test_prune_with_ambiguous_link_dependency() {
+        // Two workspaces link the same relative path. Their params-free
+        // descriptors are identical, so pruning has to use the declaring
+        // package to select the entry Yarn recorded for it.
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  dependencies:
+    local-lib: "link:./vendor/local-lib"
+  languageName: unknown
+  linkType: soft
+
+"b@workspace:packages/b":
+  version: 0.0.0-use.local
+  resolution: "b@workspace:packages/b"
+  dependencies:
+    local-lib: "link:./vendor/local-lib"
+  languageName: unknown
+  linkType: soft
+
+"local-lib@link:./vendor/local-lib::locator=a%40workspace%3Apackages%2Fa":
+  version: 0.0.0-use.local
+  resolution: "local-lib@link:./vendor/local-lib::locator=a%40workspace%3Apackages%2Fa"
+  languageName: node
+  linkType: soft
+
+"local-lib@link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb":
+  version: 0.0.0-use.local
+  resolution: "local-lib@link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb"
+  languageName: node
+  linkType: soft
+"#;
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), None).unwrap();
+
+        for (workspace, own, other) in [
+            (
+                "packages/a",
+                "a%40workspace%3Apackages%2Fa",
+                "b%40workspace%3Apackages%2Fb",
+            ),
+            (
+                "packages/b",
+                "b%40workspace%3Apackages%2Fb",
+                "a%40workspace%3Apackages%2Fa",
+            ),
+        ] {
+            let pruned = lockfile
+                .subgraph(&[workspace.to_string()], &[])
+                .unwrap_or_else(|err| panic!("{workspace} should prune: {err}"));
+            let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+
+            assert!(
+                encoded.contains(&format!(
+                    "\"local-lib@link:./vendor/local-lib::locator={own}\""
+                )),
+                "{workspace} should keep the link entry it declared: {encoded}"
+            );
+            assert!(
+                !encoded.contains(other),
+                "{workspace} should not keep another package's link entry: {encoded}"
+            );
+        }
     }
 
     #[test]
