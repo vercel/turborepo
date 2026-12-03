@@ -1,7 +1,6 @@
 services:
   mysql:
-    platform: linux/amd64
-    image: mysql:8.0.32
+    image: mysql:26.10.0
     container_name: turborepo_mysql
     restart: always
     ports:
