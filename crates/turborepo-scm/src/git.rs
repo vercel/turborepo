@@ -4,7 +4,6 @@ use std::{
     env::{self, VarError},
     fs,
     path::PathBuf,
-    process::Command,
 };
 
 use serde::Deserialize;
@@ -536,7 +535,8 @@ impl GitRepo {
         Ok(output.trim().to_owned())
     }
 
-    fn validate_git_ref(git_ref: &str) -> Result<(), Error> {
+    /// Rejects a ref that git would read as an option (`-...`).
+    pub fn validate_git_ref(git_ref: &str) -> Result<(), Error> {
         if git_ref.starts_with('-') {
             return Err(Error::InvalidGitRef(git_ref.to_string()));
         }
@@ -740,10 +740,9 @@ impl GitRepo {
 
         use sha2::Digest;
 
-        let mut child = match Command::new(self.bin.as_std_path())
+        let mut child = match crate::git_command(self.bin.as_std_path())
             .args(args)
             .current_dir(&self.root)
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -824,7 +823,10 @@ impl GitRepo {
         None
     }
 
-    fn resolve_base(&self, base_override: Option<&str>, env: CIEnv) -> Result<String, Error> {
+    /// The base ref of a change comparison: `base_override` (validated), else
+    /// the GitHub Actions base (with the `origin/` fallback when that future
+    /// flag is on), else `main`, else `master`.
+    pub fn resolve_base(&self, base_override: Option<&str>, env: CIEnv) -> Result<String, Error> {
         if let Some(valid_from) = base_override {
             Self::validate_git_ref(valid_from)?;
             return Ok(valid_from.to_string());
@@ -840,7 +842,9 @@ impl GitRepo {
                 self.execute_git_command(&["rev-parse", "--end-of-options", &github_base_ref], "");
             match local_result {
                 Ok(_) => {
-                    eprintln!("Resolved base ref from GitHub Actions event: {github_base_ref}");
+                    turborepo_stdio::stderrln!(
+                        "Resolved base ref from GitHub Actions event: {github_base_ref}"
+                    );
                     return Ok(github_base_ref);
                 }
                 Err(local_error) if self.github_actions_remote_base_ref_fallback => {
@@ -849,17 +853,19 @@ impl GitRepo {
                         .execute_git_command(&["rev-parse", "--end-of-options", &remote_ref], "")
                     {
                         Ok(_) => {
-                            eprintln!("Resolved base ref from GitHub Actions event: {remote_ref}");
+                            turborepo_stdio::stderrln!(
+                                "Resolved base ref from GitHub Actions event: {remote_ref}"
+                            );
                             return Ok(remote_ref);
                         }
-                        Err(remote_error) => eprintln!(
+                        Err(remote_error) => turborepo_stdio::stderrln!(
                             "Failed to resolve base ref '{github_base_ref}' ({local_error}) or \
                              '{remote_ref}' ({remote_error}) from GitHub Actions event"
                         ),
                     }
                 }
                 Err(error) => {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "Failed to resolve base ref '{github_base_ref}' from GitHub Actions \
                          event: {error}"
                     );
@@ -954,11 +960,8 @@ impl GitRepo {
     }
 
     pub fn execute_git_command(&self, args: &[&str], pathspec: &str) -> Result<Vec<u8>, Error> {
-        let mut command = Command::new(self.bin.as_std_path());
-        command
-            .args(args)
-            .current_dir(&self.root)
-            .env("GIT_OPTIONAL_LOCKS", "0");
+        let mut command = crate::git_command(self.bin.as_std_path());
+        command.args(args).current_dir(&self.root);
 
         if !pathspec.is_empty() {
             command.arg("--").arg(pathspec);

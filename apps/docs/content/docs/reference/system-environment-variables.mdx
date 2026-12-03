@@ -27,6 +27,19 @@ System environment variables are always overridden by flag values provided direc
       </td>
       <td>Forces color to be shown in terminal logs</td>
     </tr>
+    <tr id="no_color">
+      <td>
+        <code>NO_COLOR</code>
+      </td>
+      <td>
+        When set to any non-empty value, suppresses color in terminal logs,
+        including task output, like{" "}
+        <a href="/docs/reference#--no-color">
+          <code>--no-color</code>
+        </a>
+        . <code>FORCE_COLOR</code> takes precedence.
+      </td>
+    </tr>
     <tr id="turbo_api">
       <td>
         <code>TURBO_API</code>
@@ -130,6 +143,19 @@ System environment variables are always overridden by flag values provided direc
         <span>Sets the environment mode, similar to using the</span>{" "}
         <code>[--env-mode](/docs/reference/run#--env-mode-option)</code>
         <span> flag.</span>
+      </td>
+    </tr>
+    <tr id="turbo_experimental_trace">
+      <td>
+        <code>TURBO_EXPERIMENTAL_TRACE</code>
+      </td>
+      <td>
+        Set to <code>1</code> or <code>true</code> to enable the experimental{" "}
+        <a href="/docs/reference/trace">
+          <code>turbo trace</code>
+        </a>{" "}
+        command. Only read from the environment: it is not a{" "}
+        <code>turbo.json</code> key and not an input to task hashes.
       </td>
     </tr>
     <tr id="turbo_force">

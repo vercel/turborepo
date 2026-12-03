@@ -1,10 +1,8 @@
 import path from "node:path";
 import fs from "node:fs/promises";
-import { execFileSync } from "node:child_process";
 import * as tar from "tar";
 import native from "./native";
 import type { NpmPackageArtifact, Platform } from "./types";
-import { publishWithRetries } from "./npm";
 
 export interface PackOptions {
   platform: Platform;
@@ -29,7 +27,7 @@ function validateVersion(version: string) {
   }
 }
 
-function validateNpmTag(npmTag: string) {
+export function validateNpmTag(npmTag: string) {
   if (!/^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$/.test(npmTag)) {
     throw new Error(`Invalid npm tag: ${npmTag}`);
   }
@@ -122,23 +120,4 @@ async function packPlatform({
   };
 }
 
-async function publishArtifacts(
-  artifacts: Array<NpmPackageArtifact>,
-  npmTag: string
-) {
-  validateNpmTag(npmTag);
-
-  for (const artifact of artifacts) {
-    const npmVersion = execFileSync("npm", ["--version"], {
-      encoding: "utf8"
-    }).trim();
-    console.log(`npm version: ${npmVersion}`);
-    await publishWithRetries({
-      ...artifact,
-      npmTag,
-      accessPublic: true
-    });
-  }
-}
-
-export default { packPlatform, publishArtifacts };
+export default { packPlatform };

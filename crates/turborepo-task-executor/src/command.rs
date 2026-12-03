@@ -183,6 +183,9 @@ pub struct ToolchainCommandProvider<'a, M = crate::NoMfeConfig> {
     /// definitions. An argv replaces the native catalog resolution; an
     /// opt-out makes the task an explicit no-op.
     command_overrides: HashMap<TaskId<'static>, TaskCommandOverride>,
+    /// The arguments the run adds to the native command of a task, from the
+    /// engine's task definitions (`TaskDefinition::added_args`).
+    added_args: HashMap<TaskId<'static>, Vec<String>>,
     /// Lazily resolved package-manager binary path for JS framing.
     package_manager_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
     managed_path: bool,
@@ -206,12 +209,20 @@ impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
             task_args,
             mfe_configs,
             command_overrides,
+            added_args: HashMap::new(),
             package_manager_binary: std::sync::OnceLock::new(),
             managed_path: false,
             cargo_binary: std::sync::OnceLock::new(),
             uv_binary: std::sync::OnceLock::new(),
             go_binary: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The arguments to add to the native commands of these tasks. A task
+    /// with a `command` override runs the override as it is.
+    pub fn with_added_args(mut self, added_args: HashMap<TaskId<'static>, Vec<String>>) -> Self {
+        self.added_args = added_args;
+        self
     }
 
     /// Use the caller's freshly authorized task PATH for managed dispatch only.
@@ -337,9 +348,19 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
                     Some(NativeCommandProgram::Tool(_)) | None => (None, None),
                 }
             };
+            // What the run adds narrows the native command only.
+            let added_args = match (override_command, self.added_args.get(task_id)) {
+                (None, Some(added_args)) => added_args.as_slice(),
+                _ => &[],
+            };
+            let native_task = if added_args.is_empty() {
+                std::borrow::Cow::Borrowed(native_task)
+            } else {
+                std::borrow::Cow::Owned(native_task.clone().with_added_arguments(added_args))
+            };
             turborepo_repository::native_tasks::resolve_task_command(
                 &package_context,
-                native_task,
+                &native_task,
                 self.package_graph.package_manager(),
                 package_manager_binary,
                 tool_binary,

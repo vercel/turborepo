@@ -13,6 +13,7 @@ use std::{
 
 use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
+use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
 use rustc_hash::FxHashMap;
 use semver::Version;
@@ -149,6 +150,18 @@ pub struct BerryLockfile {
     // Lockfile metadata only: packages are moved into `locator_package`.
     data: LockfileData,
     resolutions: Map<Descriptor<'static>, Locator<'static>>,
+    // Descriptors whose reference carries a `::` params section, keyed by the
+    // same descriptor with the params dropped. Yarn appends them to `link:`,
+    // `portal:`, `file:` and patched resolutions while a manifest declares
+    // those dependencies without, so an edge resolved from a manifest only
+    // matches an entry through this map. None marks ambiguous stripped ranges.
+    without_params: Map<Descriptor<'static>, Option<Descriptor<'static>>>,
+    // Yarn qualifies link locators by the package that declared the link. The
+    // dependency descriptor omits that qualifier, so keep a scoped alias for
+    // dependency lookup without changing the lockfile descriptor we serialize.
+    // Unlike `without_params`, this resolves a stripped range that is shared by
+    // several parents, since the declaring package identifies the entry.
+    link_resolutions: HashMap<(Descriptor<'static>, Locator<'static>), Descriptor<'static>>,
     // A mapping from descriptors without protocols to a range with a protocol
     resolver: DescriptorResolver,
     locator_package: Map<Locator<'static>, BerryPackage>,
@@ -234,6 +247,33 @@ fn builtin_dependency_extension_is_needed(
         && package_names.contains("@babel/parser")
 }
 
+fn link_descriptor_alias(descriptor: &Descriptor<'static>) -> Option<Descriptor<'static>> {
+    if descriptor.protocol() != Some("link") {
+        return None;
+    }
+
+    let range = descriptor
+        .range
+        .split_once("::locator=")
+        .map_or(descriptor.range.as_ref(), |(range, _)| range);
+    Some(Descriptor {
+        ident: descriptor.ident.clone(),
+        range: range.to_string().into(),
+    })
+}
+
+fn link_parent_locator(locator: &Locator<'static>) -> Option<Locator<'static>> {
+    if !locator.reference.starts_with("link:") {
+        return None;
+    }
+
+    let (_, encoded_parent) = locator.reference.rsplit_once("::locator=")?;
+    let decoded_parent = percent_decode_str(encoded_parent).decode_utf8().ok()?;
+    Locator::try_from(decoded_parent.as_ref())
+        .ok()
+        .map(|locator| locator.as_owned())
+}
+
 impl BerryLockfile {
     pub fn load(contents: &[u8], manifest: Option<BerryManifest>) -> Result<Self, super::Error> {
         let data = LockfileData::from_bytes(contents)?;
@@ -245,6 +285,8 @@ impl BerryLockfile {
         let mut patches = Map::new();
         let mut locator_package = Map::new();
         let mut descriptor_locator = Map::new();
+        let mut without_params = Map::new();
+        let mut link_resolutions = HashMap::new();
         let mut resolver = DescriptorResolver::default();
         let mut workspace_path_to_locator = HashMap::new();
         // Packages move into `locator_package`, the only place they are read
@@ -253,6 +295,7 @@ impl BerryLockfile {
         let LockfileData { metadata, packages } = lockfile;
         for (key, package) in packages {
             let locator = Locator::try_from(package.resolution.as_str())?.as_owned();
+            let link_parent = link_parent_locator(&locator);
 
             if locator.patch_file().is_some() {
                 let original_locator = locator
@@ -273,7 +316,21 @@ impl BerryLockfile {
                         other,
                     })?;
                 }
-                descriptor_locator.insert(descriptor.into_owned(), locator.clone());
+                let descriptor = descriptor.into_owned();
+                if let Some(stripped) = descriptor.without_params() {
+                    // Params can bind relative paths to different parents. Do not
+                    // select an arbitrary package when the stripped range is ambiguous.
+                    without_params
+                        .entry(stripped)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert_with(|| Some(descriptor.clone()));
+                }
+                if let (Some(parent), Some(alias)) =
+                    (link_parent.as_ref(), link_descriptor_alias(&descriptor))
+                {
+                    link_resolutions.insert((alias, parent.clone()), descriptor.clone());
+                }
+                descriptor_locator.insert(descriptor, locator.clone());
             }
 
             locator_package.insert(locator, package);
@@ -291,6 +348,8 @@ impl BerryLockfile {
                 packages: Map::new(),
             },
             resolutions: descriptor_locator,
+            without_params,
+            link_resolutions,
             locator_package,
             resolver,
             patches,
@@ -366,14 +425,52 @@ impl BerryLockfile {
         Ok(())
     }
 
+    /// The lockfile entry a descriptor resolved from a manifest points at.
+    ///
+    /// Yarn appends a `::` params section to some resolutions (`link:`,
+    /// `portal:` and `file:` entries carry `::locator=<workspace locator>`,
+    /// patched ones add `::version=..&hash=..`), which a manifest never
+    /// declares, so a dependency edge matches the entry with the params
+    /// dropped when no entry carries its exact reference.
+    fn lockfile_entry(
+        &self,
+        descriptor: &Descriptor<'static>,
+    ) -> Option<(&Descriptor<'static>, &Locator<'static>)> {
+        if let Some(entry) = self.resolutions.get_key_value(descriptor) {
+            return Some(entry);
+        }
+        let resolved = self.without_params.get(descriptor)?.as_ref()?;
+        self.resolutions.get_key_value(resolved)
+    }
+
+    /// Like [`Self::lockfile_entry`], but uses the declaring package to pick a
+    /// `link:` entry when several parents share the same stripped descriptor.
+    fn lockfile_entry_from<'a>(
+        &'a self,
+        descriptor: &Descriptor<'static>,
+        parent: &Locator,
+    ) -> Option<(&'a Descriptor<'static>, &'a Locator<'static>)> {
+        if let Some(entry) = self.resolutions.get_key_value(descriptor) {
+            return Some(entry);
+        }
+
+        if let Some(alias) = link_descriptor_alias(descriptor)
+            && let Some(scoped) = self.link_resolutions.get(&(alias, parent.as_owned()))
+            && let Some(entry) = self.resolutions.get_key_value(scoped)
+        {
+            return Some(entry);
+        }
+
+        self.lockfile_entry(descriptor)
+    }
+
     fn add_extension_descriptor(
         &self,
         descriptor: &Descriptor<'static>,
         resolutions: &mut Map<Descriptor<'static>, Locator<'static>>,
     ) -> Result<(), Error> {
-        let locator = self
-            .resolutions
-            .get(descriptor)
+        let (descriptor, locator) = self
+            .lockfile_entry(descriptor)
             .ok_or_else(|| Error::MissingLocator(descriptor.to_owned()))?;
         resolutions.insert(descriptor.clone(), locator.clone());
 
@@ -382,10 +479,11 @@ impl BerryLockfile {
             if let Some(package) = self.locator_package.get(&locator) {
                 for (name, range) in package.dependencies.iter().flatten() {
                     if let Ok(dependency) = self.resolve_dependency(&locator, name, range)
-                        && let Some(dependency_locator) = self.resolutions.get(&dependency)
-                        && !resolutions.contains_key(&dependency)
+                        && let Some((dependency, dependency_locator)) =
+                            self.lockfile_entry_from(&dependency, &locator)
+                        && !resolutions.contains_key(dependency)
                     {
-                        resolutions.insert(dependency, dependency_locator.clone());
+                        resolutions.insert(dependency.clone(), dependency_locator.clone());
                         queue.push(dependency_locator.clone());
                     }
                 }
@@ -467,11 +565,10 @@ impl BerryLockfile {
                 //  We need to track all of the descriptors coming out the workspace
                 for (name, range) in package.dependencies.iter().flatten() {
                     let dependency = self.resolve_dependency(locator, name, range.as_ref())?;
-                    let dep_locator = self
-                        .resolutions
-                        .get(&dependency)
+                    let (descriptor, dep_locator) = self
+                        .lockfile_entry_from(&dependency, locator)
                         .ok_or_else(|| Error::MissingLocator(dependency.clone().into_owned()))?;
-                    resolutions.insert(dependency, dep_locator.clone());
+                    resolutions.insert(descriptor.clone(), dep_locator.clone());
                 }
 
                 // Included workspaces will always have their locator listed as a descriptor.
@@ -492,11 +589,10 @@ impl BerryLockfile {
 
             for (name, range) in package.dependencies.iter().flatten() {
                 let dependency = self.resolve_dependency(&locator, name, range.as_ref())?;
-                let dep_locator = self
-                    .resolutions
-                    .get(&dependency)
+                let (descriptor, dep_locator) = self
+                    .lockfile_entry_from(&dependency, &locator)
                     .ok_or_else(|| Error::MissingLocator(dependency.clone().into_owned()))?;
-                resolutions.insert(dependency, dep_locator.clone());
+                resolutions.insert(descriptor.clone(), dep_locator.clone());
             }
 
             // If the package has an associated patch we include it in the subgraph
@@ -644,6 +740,8 @@ impl BerryLockfile {
         Ok(Self {
             data: self.data.clone(),
             resolutions,
+            without_params: self.without_params.clone(),
+            link_resolutions: self.link_resolutions.clone(),
             patches,
             // We clone the following structures without any alterations and
             // rely on resolutions being correctly pruned.
@@ -721,7 +819,7 @@ impl BerryLockfile {
     ) -> Result<Option<crate::Package>, crate::Error> {
         let dependency = self.resolve_dependency(locator, name, version)?;
 
-        let Some(resolved) = self.resolutions.get(&dependency) else {
+        let Some((_, resolved)) = self.lockfile_entry_from(&dependency, locator) else {
             return Ok(None);
         };
 
@@ -1189,6 +1287,76 @@ mod test {
     }
 
     #[test]
+    fn test_prune_with_ambiguous_link_dependency() {
+        // Two workspaces link the same relative path. Their params-free
+        // descriptors are identical, so pruning has to use the declaring
+        // package to select the entry Yarn recorded for it.
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  dependencies:
+    local-lib: "link:./vendor/local-lib"
+  languageName: unknown
+  linkType: soft
+
+"b@workspace:packages/b":
+  version: 0.0.0-use.local
+  resolution: "b@workspace:packages/b"
+  dependencies:
+    local-lib: "link:./vendor/local-lib"
+  languageName: unknown
+  linkType: soft
+
+"local-lib@link:./vendor/local-lib::locator=a%40workspace%3Apackages%2Fa":
+  version: 0.0.0-use.local
+  resolution: "local-lib@link:./vendor/local-lib::locator=a%40workspace%3Apackages%2Fa"
+  languageName: node
+  linkType: soft
+
+"local-lib@link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb":
+  version: 0.0.0-use.local
+  resolution: "local-lib@link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb"
+  languageName: node
+  linkType: soft
+"#;
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), None).unwrap();
+
+        for (workspace, own, other) in [
+            (
+                "packages/a",
+                "a%40workspace%3Apackages%2Fa",
+                "b%40workspace%3Apackages%2Fb",
+            ),
+            (
+                "packages/b",
+                "b%40workspace%3Apackages%2Fb",
+                "a%40workspace%3Apackages%2Fa",
+            ),
+        ] {
+            let pruned = lockfile
+                .subgraph(&[workspace.to_string()], &[])
+                .unwrap_or_else(|err| panic!("{workspace} should prune: {err}"));
+            let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+
+            assert!(
+                encoded.contains(&format!(
+                    "\"local-lib@link:./vendor/local-lib::locator={own}\""
+                )),
+                "{workspace} should keep the link entry it declared: {encoded}"
+            );
+            assert!(
+                !encoded.contains(other),
+                "{workspace} should not keep another package's link entry: {encoded}"
+            );
+        }
+    }
+
+    #[test]
     fn test_resolution_declaration_order_is_preserved() {
         // Regression test for https://github.com/vercel/turborepo/issues/14040
         let yaml = r#"__metadata:
@@ -1325,6 +1493,90 @@ mod test {
     }
 
     #[test]
+    fn test_ambiguous_parameterless_dependency() {
+        let yaml = r#"__metadata:
+  version: 8
+
+"local-lib@link:./vendor/local-lib::locator=a%40workspace%3Apackages%2Fa":
+  version: 0.0.0-use.local
+  resolution: "local-lib@link:./vendor/local-lib::locator=a%40workspace%3Apackages%2Fa"
+  linkType: soft
+
+"local-lib@link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb":
+  version: 0.0.0-use.local
+  resolution: "local-lib@link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb"
+  linkType: soft
+"#;
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), None).unwrap();
+        let unbound = Descriptor::new("local-lib", "link:./vendor/local-lib")
+            .unwrap()
+            .into_owned();
+        assert!(lockfile.lockfile_entry(&unbound).is_none());
+
+        let bound = Descriptor::new(
+            "local-lib",
+            "link:./vendor/local-lib::locator=b%40workspace%3Apackages%2Fb",
+        )
+        .unwrap()
+        .into_owned();
+        assert!(lockfile.lockfile_entry(&bound).is_some());
+    }
+
+    #[test]
+    fn test_prune_with_link_dependency() {
+        // Regression test for https://github.com/vercel/turborepo/issues/15094
+        // Yarn records a `link:` dependency as
+        // `repo-utils@link:./scripts/repo-utils::locator=repro%40workspace%3A.`
+        // while the workspace declares it without the params, so pruning used
+        // to fail with "Unable to find any locator".
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  languageName: unknown
+  linkType: soft
+
+"repo-utils@link:./scripts/repo-utils::locator=repro%40workspace%3A.":
+  version: 0.0.0-use.local
+  resolution: "repo-utils@link:./scripts/repo-utils::locator=repro%40workspace%3A."
+  languageName: node
+  linkType: soft
+
+"repro@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "repro@workspace:."
+  dependencies:
+    repo-utils: "link:./scripts/repo-utils"
+  languageName: unknown
+  linkType: soft
+"#;
+
+        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
+        let lockfile = BerryLockfile::new(data, None).unwrap();
+
+        let pruned = lockfile
+            .subgraph(
+                &["packages/a".to_string()],
+                &[
+                    "repo-utils@link:./scripts/repo-utils::locator=repro%40workspace%3A."
+                        .to_string(),
+                ],
+            )
+            .expect("the workspace's link dependency should resolve");
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        assert!(
+            encoded.contains(
+                "\"repo-utils@link:./scripts/repo-utils::locator=repro%40workspace%3A.\""
+            ),
+            "the pruned lockfile should keep the link entry's params: {encoded}"
+        );
+    }
+
+    #[test]
     fn test_prune_with_patch_resolution() {
         // Regression test for https://github.com/vercel/turborepo/issues/3273
         // Berry lockfiles with patched dependencies via resolutions should
@@ -1393,6 +1645,86 @@ mod test {
     }
 
     #[test]
+    fn test_prune_with_patch_of_non_npm_source() {
+        // Regression test for https://github.com/vercel/turborepo/issues/15147
+        // Yarn escapes `%`, `:` and `#` when it splices a descriptor into a
+        // patch reference, so patching a remote tarball records its source as
+        // `https%3A//...`. Pruning used to take that for an npm reference and
+        // fail with "Unable to find entry for is-odd@npm:https%3A//...".
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    is-odd: "patch:is-odd@https%3A//registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#~/.yarn/patches/is-odd-https-9fc078a7d2.patch"
+  languageName: unknown
+  linkType: soft
+
+"repro@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "repro@workspace:."
+  languageName: unknown
+  linkType: soft
+
+"is-number@npm:6.0.0":
+  version: 6.0.0
+  resolution: "is-number@npm:6.0.0"
+  checksum: 10c0/5da4c68401529675c575878d2760d66f18eaef4b014858577f6003daf66488d7fe4eae684b1e8574e3fa1bb447c6c6c56b8491d2b4b3239da2d32e5f6f218008
+  languageName: node
+  linkType: hard
+
+"is-odd@https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz":
+  version: 3.0.1
+  resolution: "is-odd@https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz"
+  dependencies:
+    is-number: "npm:6.0.0"
+  checksum: 10c0/89ee2e353c5a3f3bd400c79db1c307a5b3506198ee8169d521e533a9b1d8a08fc95f21a919c084e98845b4286d7ffe309778da03744dfe66c3c1763ab1a030c6
+  languageName: node
+  linkType: hard
+
+"is-odd@patch:is-odd@https%3A//registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#~/.yarn/patches/is-odd-https-9fc078a7d2.patch":
+  version: 3.0.1
+  resolution: "is-odd@patch:is-odd@https%3A//registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#~/.yarn/patches/is-odd-https-9fc078a7d2.patch::version=3.0.1&hash=8dfc6b"
+  dependencies:
+    is-number: "npm:6.0.0"
+  checksum: 10c0/3202d60aa4e539044e945c44d7a9306b8cbfd9e6dacb7294f62b9eb6cbc93e74405b1280c8dd3e5ac046a84278ed1549716abab7d0d652877aff8d0d6749014e
+  languageName: node
+  linkType: hard
+"#;
+
+        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
+        let lockfile = BerryLockfile::new(data, None).unwrap();
+
+        let pruned = lockfile
+            .subgraph(
+                &["packages/app".to_string()],
+                &[
+                    "is-odd@patch:is-odd@https%3A//registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#~/\
+                     .yarn/patches/is-odd-https-9fc078a7d2.patch::version=3.0.1&hash=8dfc6b"
+                        .to_string(),
+                    "is-number@npm:6.0.0".to_string(),
+                ],
+            )
+            .expect("patching a remote tarball should prune");
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        assert!(
+            encoded.contains(
+                "\"is-odd@patch:is-odd@https%3A//registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#~/.\
+                 yarn/patches/is-odd-https-9fc078a7d2.patch\""
+            ),
+            "pruned lockfile should keep the patch entry: {encoded}"
+        );
+        assert!(
+            encoded.contains("\"is-odd@https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz\""),
+            "pruned lockfile should keep the patched package's source entry: {encoded}"
+        );
+    }
+
+    #[test]
     fn test_prune_with_scoped_patch_resolution() {
         // Regression test for https://github.com/vercel/turborepo/issues/3273
         // Scoped packages with patches (e.g. @google-cloud/datastore) should
@@ -1449,6 +1781,104 @@ mod test {
             "subgraph should not panic or error: {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn test_prune_with_semver_range_resolution() {
+        // Regression test for https://github.com/vercel/turborepo/issues/15144
+        // A `resolutions` entry may be any npm SemVer range. Yarn records such
+        // an entry under the npm protocol (`braces@npm:>=3.0.3`), so resolving
+        // the override must produce the same descriptor instead of
+        // `braces@>=3.0.3`, which matches no lockfile entry.
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"braces@npm:>=3.0.3":
+  version: 3.0.3
+  resolution: "braces@npm:3.0.3"
+  dependencies:
+    fill-range: "npm:^7.1.1"
+  checksum: 10c0/7c6dfd30c338d2997ba77500539227b9d1f85e388a5f43220865201e407e076783d0881f2d297b9f80951b4c957fcf0b51c1d2d24227631643c3f7c284b0aa04
+  languageName: node
+  linkType: hard
+
+"fill-range@npm:^7.1.1":
+  version: 7.1.1
+  resolution: "fill-range@npm:7.1.1"
+  dependencies:
+    to-regex-range: "npm:^5.0.1"
+  checksum: 10c0/b75b691bbe065472f38824f694c2f7449d7f5004aa950426a2c28f0306c60db9b880c0b0e4ed819997ffb882d1da02cfcfc819bddc94d71627f5269682edf018
+  languageName: node
+  linkType: hard
+
+"to-regex-range@npm:^5.0.1":
+  version: 5.0.1
+  resolution: "to-regex-range@npm:5.0.1"
+  dependencies:
+    is-number: "npm:^7.0.0"
+  checksum: 10c0/487988b0a19c654ff3e1961b87f471702e708fa8a8dd02a298ef16da7206692e8552a0250e8b3e8759270f62e9d8314616f6da274734d3b558b1fc7b7724e892
+  languageName: node
+  linkType: hard
+
+"is-number@npm:^7.0.0":
+  version: 7.0.0
+  resolution: "is-number@npm:7.0.0"
+  checksum: 10c0/b4686d0d3053146095ccd45346461bc8e53b80aeb7671cc52a4de02dbbf7dc0d1d2a986e2fe4ae206984b4d34ef37e8b795ebc4f4295c978373e6575e295d811
+  languageName: node
+  linkType: hard
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+
+"web@workspace:apps/web":
+  version: 0.0.0-use.local
+  resolution: "web@workspace:apps/web"
+  dependencies:
+    braces: "npm:^3.0.2"
+  languageName: unknown
+  linkType: soft
+"#;
+
+        let resolutions: HashMap<String, String> =
+            HashMap::from([("braces".to_string(), ">=3.0.3".to_string())]);
+        let manifest = BerryManifest::with_resolutions(resolutions);
+        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
+        let lockfile = BerryLockfile::new(data, Some(manifest)).unwrap();
+
+        let resolved = lockfile
+            .resolve_package("apps/web", "braces", "npm:^3.0.2")
+            .unwrap()
+            .expect("braces should resolve through the range resolution");
+        assert_eq!(resolved.key, "braces@npm:3.0.3");
+        assert_eq!(resolved.version, "3.0.3");
+
+        let subgraph = lockfile
+            .subgraph(
+                &["apps/web".to_string()],
+                &[
+                    "braces@npm:3.0.3".to_string(),
+                    "fill-range@npm:7.1.1".to_string(),
+                    "to-regex-range@npm:5.0.1".to_string(),
+                    "is-number@npm:7.0.0".to_string(),
+                ],
+            )
+            .expect("pruning a workspace with a range resolution should succeed");
+        let encoded = String::from_utf8(subgraph.encode().unwrap()).unwrap();
+        for expected in [
+            "braces@npm:>=3.0.3",
+            "fill-range@npm:^7.1.1",
+            "to-regex-range@npm:^5.0.1",
+            "is-number@npm:^7.0.0",
+        ] {
+            assert!(
+                encoded.contains(expected),
+                "pruned lockfile should contain {expected}: {encoded}"
+            );
+        }
     }
 
     #[test]

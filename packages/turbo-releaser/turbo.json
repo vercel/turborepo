@@ -3,7 +3,8 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist"]
+      "outputs": ["dist"],
+      "tags": ["ci"]
     },
     "test": {
       "command": [
@@ -15,13 +16,14 @@
         "src/native.test.ts",
         "src/npm.test.ts",
         "src/operations.test.ts",
-        "src/packager.test.ts",
         "src/publish.test.ts",
+        "src/release-state.test.ts",
         "src/stage.test.ts",
         "src/tag.test.ts",
         "src/version-command.test.ts",
         "src/version.test.ts"
-      ]
+      ],
+      "tags": ["ci"]
     },
     "lint:prettier": {
       "command": [
@@ -33,6 +35,9 @@
         "--cache",
         "--ignore-path=../../.prettierignore"
       ]
+    },
+    "check-types": {
+      "tags": ["ci"]
     }
   }
 }

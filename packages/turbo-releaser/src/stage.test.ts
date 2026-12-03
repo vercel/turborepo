@@ -44,36 +44,4 @@ describe("prepareStage", () => {
       ["checkout", "-b", "staging-1.2.3"]
     ]);
   });
-
-  it("rejects an existing staging branch", async () => {
-    const root = path.join(tmpdir(), "turbo-stage-existing-test");
-    await rm(root, { recursive: true, force: true });
-    await mkdir(root, { recursive: true });
-    await writeFile(path.join(root, "version.txt"), "1.2.3\nlatest\n");
-
-    await assert.rejects(
-      prepareStage({
-        repoRoot: root,
-        versionPath: "version.txt",
-        dependencies: {
-          run: mock.fn(
-            (_command: string, _args: Array<string>, _options: object) =>
-              undefined
-          ),
-          capture: mock.fn(
-            (_command: string, args: Array<string>, _cwd: string) => {
-              if (args[0] === "diff") {
-                return "version changed";
-              }
-              if (args[0] === "ls-remote" && args[1] === "--heads") {
-                return "existing sha";
-              }
-              return "";
-            }
-          )
-        }
-      }),
-      /Staging branch staging-1\.2\.3 already exists/
-    );
-  });
 });

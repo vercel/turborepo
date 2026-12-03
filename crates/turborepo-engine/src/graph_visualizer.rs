@@ -114,7 +114,7 @@ pub fn write_graph<T: TaskDefinitionInfo + Clone, S: ChildSpawner>(
     on_file_written: Option<&dyn Fn(&AbsoluteSystemPath)>,
 ) -> Result<(), Error> {
     match graph_opts {
-        GraphOpts::Stdout => render_dot_graph(std::io::stdout(), engine, single_package)?,
+        GraphOpts::Stdout => render_dot_graph(turborepo_stdio::stdout(), engine, single_package)?,
         GraphOpts::File(raw_filename) => {
             let (filename, extension) = filename_and_extension(cwd, raw_filename)?;
             if extension == "mermaid" {
@@ -145,7 +145,7 @@ pub fn write_graph<T: TaskDefinitionInfo + Clone, S: ChildSpawner>(
                 if let Some(warning_fn) = graphviz_warning {
                     warning_fn().map_err(Error::GraphOutput)?;
                 }
-                render_dot_graph(std::io::stdout(), engine, single_package)?;
+                render_dot_graph(turborepo_stdio::stdout(), engine, single_package)?;
             }
             if let Some(callback) = on_file_written {
                 callback(&filename);

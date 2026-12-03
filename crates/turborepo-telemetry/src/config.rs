@@ -144,7 +144,7 @@ impl TelemetryConfig {
             && Self::is_telemetry_warning_enabled()
             && turborepo_ci::Vendor::get_constant() != Some("VERCEL")
         {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "\n{}\n{}\n{}\n{}\n{}\n",
                 color!(color_config, BOLD, "{}", "Attention:"),
                 color!(

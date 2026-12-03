@@ -13,6 +13,7 @@ use crate::{
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
 };
 
+pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
 pub(crate) mod config;
@@ -34,6 +35,7 @@ pub(crate) mod query;
 pub(crate) mod run;
 pub(crate) mod setup;
 pub(crate) mod telemetry;
+pub(crate) mod trace;
 pub(crate) mod unlink;
 
 #[derive(Debug, Clone)]

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    io::{ErrorKind, IsTerminal},
+    io::ErrorKind,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -48,7 +48,7 @@ use turborepo_ui::ColorConfig;
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 
-type RunEngine = Engine<Built, TaskDefinition>;
+pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
 
 /// Root lockfiles whose base-revision content change detection may read.
 /// Prefetching one that the package manager does not use only costs an
@@ -462,6 +462,9 @@ pub struct RunBuilder {
     // cache provenance. Skip the repository-wide work that only serves those consumers.
     skip_repo_index_and_scm_state: bool,
     skip_external_dependencies: bool,
+    // Change-detection queries a command makes through `Run::scm` itself after the build
+    // (`turbo trace`), started with the scope's own queries. They do not narrow the scope.
+    change_prefetch: Vec<turborepo_scm::git::ChangedFilesRequest>,
     // In watch mode, partial reruns may reuse the package graph built by the
     // previous full run instead of rediscovering the workspace, re-reading
     // every manifest, and re-parsing the lockfile. Only sound when the caller
@@ -470,6 +473,9 @@ pub struct RunBuilder {
     // client checks the changed-file set before sharing it.
     shared_pkg_graph: Option<Arc<PackageGraph>>,
     managed_environment: Option<Arc<crate::ManagedRun>>,
+    // Narrows the inferred test tasks of the run to the tests a change can
+    // affect.
+    affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
 }
 
 impl RunBuilder {
@@ -482,7 +488,7 @@ impl RunBuilder {
         let processes = ProcessManager::new(
             // We currently only use a pty if the following are met:
             // - we're attached to a tty
-            std::io::stdout().is_terminal() &&
+            turborepo_stdio::stdout().is_terminal() &&
             // - if we're on windows, we're using the UI
             (!cfg!(windows) || matches!(input.opts.run_opts.ui_mode, UIMode::Tui)),
         );
@@ -513,13 +519,38 @@ impl RunBuilder {
             changed_files_for_watch: None,
             skip_repo_index_and_scm_state: false,
             skip_external_dependencies: false,
+            change_prefetch: Vec::new(),
             shared_pkg_graph: None,
             managed_environment,
+            affected_tests: None,
         })
+    }
+
+    /// What narrows the inferred test tasks of the run to the tests a change
+    /// can affect. Without it, every test runs.
+    pub fn with_affected_tests(
+        mut self,
+        affected_tests: Arc<dyn crate::affected_tests::AffectedTests>,
+    ) -> Self {
+        self.affected_tests = Some(affected_tests);
+        self
     }
 
     pub fn skip_repo_index_and_scm_state(mut self) -> Self {
         self.skip_repo_index_and_scm_state = true;
+        self
+    }
+
+    /// Starts `requests` on the SCM as soon as it exists, overlapping package
+    /// graph construction, as the queries of `--affected` are. For a command
+    /// that makes the same `SCM::changed_files` calls itself through
+    /// [`crate::Run::scm`] once the run is built; unlike `--affected`, they do
+    /// not narrow the packages of the run.
+    pub fn prefetch_changed_files(
+        mut self,
+        requests: Vec<turborepo_scm::git::ChangedFilesRequest>,
+    ) -> Self {
+        self.change_prefetch.extend(requests);
         self
     }
 
@@ -964,7 +995,8 @@ impl RunBuilder {
 
     /// The change-detection queries scope resolution will make for
     /// `--affected` and git-range `--filter`s, with the same arguments, so
-    /// they can start before the package graph exists.
+    /// they can start before the package graph exists, and those of
+    /// [`Self::prefetch_changed_files`].
     fn change_prefetch_requests(&self) -> Vec<turborepo_scm::git::ChangedFilesRequest> {
         let scope_opts = &self.opts.scope_opts;
         let affected = scope_opts
@@ -980,6 +1012,7 @@ impl RunBuilder {
                 range.merge_base,
             ))
         });
+        let requested = self.change_prefetch.iter().cloned();
         affected
             .chain(filters)
             .map(
@@ -993,6 +1026,7 @@ impl RunBuilder {
                     }
                 },
             )
+            .chain(requested)
             .collect()
     }
 
@@ -1450,10 +1484,29 @@ impl RunBuilder {
         self.finalize_engine(&settled, &root_turbo_json, scm, untracked_scan_scope_tx)?;
         let SettledEngine {
             pkg_dep_graph,
-            engine,
+            mut engine,
             filtered_pkgs,
             ..
         } = settled;
+
+        if let Some(affected_tests) = &self.affected_tests {
+            let _span = tracing::info_span!("affected_tests").entered();
+            let cache_dir = AbsoluteSystemPathBuf::from_unknown(
+                &self.repo_root,
+                self.opts.cache_opts.cache_dir.clone(),
+            );
+            crate::affected_tests::apply(
+                affected_tests.as_ref(),
+                &crate::affected_tests::AffectedTestsContext {
+                    repo_root: &self.repo_root,
+                    package_graph: &pkg_dep_graph,
+                    scm,
+                    root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
+                    cache_dir: &cache_dir,
+                },
+                &mut engine,
+            );
+        }
 
         Ok(BuiltExecutionContext {
             pkg_dep_graph,
@@ -3053,6 +3106,7 @@ mod task_io_context_tests {
             command_override: &[],
             command_opt_out: false,
             experimental_ci: None,
+            added_args: &[],
         }
         .calculate_task_hash()
         .unwrap()

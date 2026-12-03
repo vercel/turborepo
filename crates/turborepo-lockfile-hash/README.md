@@ -15,3 +15,7 @@ Input order is preserved and affects the resulting 16-character lowercase
 hexadecimal hash. Repository generation supplies lexicographic `(key, version)`
 ordering; `turborepo-hash` compatibility wrappers intentionally preserve their
 supplied order.
+
+`src/proto_capnp.rs` is generated from `src/proto.capnp` and committed, so a
+build does not need the `capnp` compiler. After you edit the schema, run
+`scripts/generate-capnp.sh`, which needs `capnp` on your `PATH`.

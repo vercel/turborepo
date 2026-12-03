@@ -128,7 +128,7 @@ jobs:
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
@@ -140,12 +140,6 @@ jobs:
       - name: Setup Node
         uses: ./.github/actions/setup-node
         if: ${{ !matrix.settings.install }}
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
-        with:
-          use-cache: ${{ !matrix.settings.install }}
 
       - name: Setup toolchain
         run: ${{ matrix.settings.setup }}
