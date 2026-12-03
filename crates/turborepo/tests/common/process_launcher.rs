@@ -107,21 +107,28 @@ impl ProcessLauncher {
     /// Shared cwd/env/stdio defaults; callers may override args, env and stdio,
     /// or pass this command to a platform-specific terminal harness.
     pub fn command(&self, entry: Entrypoint, cwd: &Path) -> Command {
-        let mut command = match entry {
-            Entrypoint::Standalone => Command::new(&self.standalone),
-            Entrypoint::NpmWrapper => {
-                let mut command = Command::new(&self.node);
-                command.arg(&self.wrapper);
-                command
-            }
+        match entry {
+            Entrypoint::Standalone => self.prepare(Command::new(&self.standalone), cwd),
+            Entrypoint::NpmWrapper => self.wrapper_command(&self.wrapper, cwd),
             #[cfg(unix)]
             Entrypoint::NpmScript(script) => {
                 let mut command =
                     Command::new(which::which("npm").expect("npm script fixture requires npm"));
                 command.args(["run", "--silent", script, "--"]);
-                command
+                self.prepare(command, cwd)
             }
-        };
+        }
+    }
+
+    /// A launcher installed in another tree, such as one that lacks the host
+    /// platform package, with the same defaults as `command`.
+    pub fn wrapper_command(&self, wrapper: &Path, cwd: &Path) -> Command {
+        let mut command = Command::new(&self.node);
+        command.arg(wrapper);
+        self.prepare(command, cwd)
+    }
+
+    fn prepare(&self, mut command: Command, cwd: &Path) -> Command {
         for key in ambient_turbo_env_keys() {
             command.env_remove(key);
         }

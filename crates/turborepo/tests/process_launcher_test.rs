@@ -237,6 +237,76 @@ fn drains_verbose_output_without_deadlocking_or_unbounded_capture() {
     }
 }
 
+/// The repair command must print for every lockfileVersion. A v1 lockfile
+/// records only `dependencies`, so the declared range has to come from the
+/// package.json beside it.
+#[test]
+fn missing_binary_reads_repair_command_from_any_lockfile_version() {
+    let launcher = ProcessLauncher::new();
+    let cwd = tempfile::tempdir().unwrap();
+    repo(cwd.path());
+    let (wrapper, packaged_binary) =
+        ProcessLauncher::install_package(cwd.path(), &launcher.standalone);
+    // Keep the launcher and its manifest, drop the host platform package.
+    fs::remove_dir_all(packaged_binary.parent().unwrap().parent().unwrap()).unwrap();
+
+    let declared = "9.9.9-fixture";
+    fs::write(
+        cwd.path().join("package.json"),
+        json!({
+            "name": "launcher-fixture",
+            "private": true,
+            "packageManager": "npm@10.5.0",
+            "devDependencies": { "turbo": declared }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let lockfiles = [
+        json!({
+            "name": "launcher-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 1,
+            "requires": true,
+            "dependencies": { "turbo": { "version": declared, "dev": true } }
+        }),
+        json!({
+            "name": "launcher-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "launcher-fixture", "devDependencies": { "turbo": declared } },
+                "node_modules/turbo": { "version": declared, "dev": true }
+            }
+        }),
+    ];
+
+    for lockfile in lockfiles {
+        fs::write(cwd.path().join("package-lock.json"), lockfile.to_string()).unwrap();
+        let mut command = launcher.wrapper_command(&wrapper, cwd.path());
+        command
+            .args(["--version"])
+            // An empty cache keeps the launcher's own install attempt offline.
+            .env("npm_config_cache", cwd.path().join("npm-cache"));
+        let output = CapturedProcess::spawn(&mut command).finish(TIMEOUT);
+        let combined = combined_output(&output);
+        assert_eq!(output.status.code(), Some(1), "{combined}");
+        assert!(
+            combined.contains("does not enumerate all available platforms"),
+            "{combined}"
+        );
+        assert!(
+            combined.contains(&format!(
+                "npm install turbo@{declared} --package-lock-only --save-dev && npm install"
+            )),
+            "lockfileVersion {} printed no repair command:\n{combined}",
+            lockfile["lockfileVersion"]
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_npm_script_uses_installed_bin_link_without_registry() {
