@@ -101,3 +101,7 @@ When deploying on [Vercel](https://vercel.com), `turbo-ignore` can make a more a
 ---
 
 For more information about Turborepo, visit [turborepo.dev](https://turborepo.dev) and follow us on X ([@turborepo](https://x.com/turborepo))!
+
+## Telemetry and data collection
+
+Turborepo collects telemetry regarding usage of Turborepo. This information is used to shape the Turborepo roadmap and prioritize features. You can learn more about the data collected, how it's used, and how to opt out at https://turborepo.dev/docs/telemetry.

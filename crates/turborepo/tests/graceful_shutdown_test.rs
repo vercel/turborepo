@@ -408,7 +408,6 @@ done
         }
         cmd.env("PATH", setup::prepend_to_path(&corepack_dir))
             .env("COREPACK_HOME", setup::corepack_home())
-            .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
             .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
             .env("TURBO_PRINT_VERSION_DISABLED", "1")
             .env("DO_NOT_TRACK", "1")
@@ -436,7 +435,6 @@ done
         cmd.env("PATH", setup::prepend_to_path(&corepack_dir))
             .env("COREPACK_HOME", setup::corepack_home())
             .env("TURBO_BINARY_PATH", turbo_bin())
-            .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
             .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
             .env("TURBO_PRINT_VERSION_DISABLED", "1")
             .env("DO_NOT_TRACK", "1")
@@ -479,7 +477,6 @@ done
         }
         command.env("PATH", setup::prepend_to_path(&corepack_dir));
         command.env("COREPACK_HOME", setup::corepack_home());
-        command.env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1");
         command.env("TURBO_GLOBAL_WARNING_DISABLED", "1");
         command.env("TURBO_PRINT_VERSION_DISABLED", "1");
         command.env("DO_NOT_TRACK", "1");

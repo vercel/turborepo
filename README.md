@@ -49,4 +49,4 @@ https://security.vercel.com/
 
 ## Telemetry and data collection
 
-Turborepo collects telemetry regarding usage of Turborepo. This information is used to shape the Turborepo roadmap and prioritize features. You can learn more about the data collected, how it’s used, and how to opt out at https://turborepo.dev/docs/telemetry.
+Turborepo collects telemetry regarding usage of Turborepo. This information is used to shape the Turborepo roadmap and prioritize features. You can learn more about the data collected, how it's used, and how to opt out at https://turborepo.dev/docs/telemetry.
