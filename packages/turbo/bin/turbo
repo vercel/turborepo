@@ -329,17 +329,27 @@ function getBinaryPath() {
             console.error(`Turborepo detected that your lockfile (${current}) does not enumerate all available platforms.`);
             console.error('This is likely a consequence of an npm issue: https://github.com/npm/cli/issues/4828.');
 
-            // Let's build their repair command:
+            // Let's build their repair command. Lockfile v2 and later record the
+            // declared dependencies of the root package under `packages[""]`. A
+            // v1 lockfile has only `dependencies`, so the package.json beside it
+            // is the only place the declared range is written.
+            let rootPackage = parsedLockfile?.packages?.[""];
+            if (!rootPackage) {
+              try {
+                rootPackage = JSON.parse(fs.readFileSync(path.join(path.dirname(current), 'package.json'), 'utf8'));
+              } catch (e) {}
+            }
+
             let version = '';
             let environment = '';
-            if (parsedLockfile?.packages[""]?.dependencies?.turbo) {
-              version = `@${parsedLockfile.packages[""].dependencies.turbo}`;
+            if (rootPackage?.dependencies?.turbo) {
+              version = `@${rootPackage.dependencies.turbo}`;
               environment = ' --save-prod';
-            } else if (parsedLockfile?.packages[""]?.devDependencies?.turbo) {
-              version = `@${parsedLockfile.packages[""].devDependencies.turbo}`;
+            } else if (rootPackage?.devDependencies?.turbo) {
+              version = `@${rootPackage.devDependencies.turbo}`;
               environment = ' --save-dev';
-            } else if (parsedLockfile?.packages[""]?.optionalDependencies?.turbo) {
-              version = `@${parsedLockfile.packages[""].optionalDependencies.turbo}`;
+            } else if (rootPackage?.optionalDependencies?.turbo) {
+              version = `@${rootPackage.optionalDependencies.turbo}`;
               environment = ' --save-optional';
             }
 
