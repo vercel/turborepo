@@ -867,12 +867,7 @@ async fn run_main(
 
             // Like `turbo run`: activate managed tools before any discovery,
             // and reselect them for every rerun so drift fails with guidance.
-            let managed = managed::select(&base)?;
-            if let Some(tools) = &managed {
-                managed::activate_probes(tools)?;
-            }
-            let mut input = base.run_builder_input()?;
-            input.managed_environment = managed;
+            let input = base.managed_builder_input()?;
             let select_managed: turborepo_watch::ManagedSelector = {
                 let base = base.clone();
                 Box::new(move || managed::select(&base))

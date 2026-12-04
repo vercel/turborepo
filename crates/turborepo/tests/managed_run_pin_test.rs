@@ -306,11 +306,6 @@ fn gate_off_trace_runs_the_tasks_trace_and_build_in_a_managed_repository() {
     }
 }
 
-/// A repository-local turbo is executed only after the managed setup of the
-/// repository is authorized, whichever way `trace` is spelled: with the gate
-/// off, `turbo trace ...` is `turbo run trace ...` for the managed-run check as
-/// much as for the command that runs. With the gate on, `turbo trace` is
-/// routed exactly like `turbo query`.
 #[cfg(unix)]
 #[test]
 fn a_repository_local_turbo_never_runs_without_managed_authorization() {
@@ -361,20 +356,16 @@ fn a_repository_local_turbo_never_runs_without_managed_authorization() {
             &["trace"],
             &["--filter", "web", "trace"],
             &["trace", "build"],
+            &["query", "affected"],
         ] {
             refused(args, &[], setup);
         }
-        // Gate on: `turbo trace` is a discovery command, routed like `turbo query`.
         let routed = |args: &[&str]| {
             let (code, text) = repo.turbo_with_env(args, &[("TURBO_EXPERIMENTAL_TRACE", "1")]);
             assert!(!text.contains("panicked"), "{setup} {args:?}: {text}");
             (code == 0, ran())
         };
-        assert_eq!(
-            routed(&["trace", "affected"]),
-            routed(&["query", "affected"]),
-            "{setup}"
-        );
+        assert_eq!(routed(&["trace", "affected"]), routed(&["ls"]), "{setup}");
     }
 }
 

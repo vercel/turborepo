@@ -58,9 +58,6 @@ pub(crate) fn discovery_probes_tools(flags: &FutureFlags) -> bool {
             || flags.experimental_go_workspaces)
 }
 
-/// [`select`] for a command that discovers the repository without running
-/// tasks (`turbo ls`, `turbo query`, `turbo boundaries`, `turbo devtools` and
-/// the task listing): `None` unless its discovery may probe a tool.
 pub(crate) fn select_for_discovery(
     base: &crate::commands::CommandBase,
 ) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
@@ -71,17 +68,27 @@ pub(crate) fn select_for_discovery(
     }
 }
 
+pub(crate) fn activate(
+    base: &crate::commands::CommandBase,
+) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
+    let managed = select(base)?;
+    if let Some(tools) = &managed {
+        activate_probes(tools)?;
+    }
+    Ok(managed)
+}
+
 /// [`select_for_discovery`], activated for turbo's own probes before any
 /// discovery exactly like `turbo run`. Missing, stale or damaged setup fails
 /// with `turbo setup` guidance instead of probing tools from the host PATH.
 pub(crate) fn activate_for_discovery(
     base: &crate::commands::CommandBase,
 ) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
-    let managed = select_for_discovery(base)?;
-    if let Some(tools) = &managed {
-        activate_probes(tools)?;
+    if discovery_probes_tools(&base.opts.future_flags) {
+        activate(base)
+    } else {
+        Ok(None)
     }
-    Ok(managed)
 }
 
 pub(crate) fn select(
