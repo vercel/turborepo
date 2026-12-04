@@ -449,6 +449,27 @@ impl Journey {
         }
     }
 
+    fn turbo_json(&self, cwd: &Path, args: &[&str]) -> serde_json::Value {
+        let seen = self.upstream.connects().len();
+        let output = self.command(cwd, args, &[]).output().unwrap();
+        assert!(
+            !self.sentinel.exists(),
+            "host tool ran: {}",
+            fs::read_to_string(&self.sentinel).unwrap_or_default()
+        );
+        assert!(
+            self.upstream.connects()[seen..].is_empty(),
+            "unexpected network: {:?}",
+            &self.upstream.connects()[seen..]
+        );
+        assert!(
+            output.status.success(),
+            "{args:?} failed:\n{}",
+            common::combined_output(&output)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     /// `turbo watch` from the root, its combined output in a file.
     fn watch(&self, args: &[&str]) -> Watch {
         let (file, log) = tempfile::NamedTempFile::new_in(self.temp.path())
@@ -790,12 +811,20 @@ fn repository_local_cli_pins_after_global_setup() {
     executable(&binary, &old);
     fs::write(pin.join("package.json"), r#"{"version":"2.5.0"}"#).unwrap();
     for cwd in [&j.root, &j.web] {
-        let outcome = j.turbo(cwd, &["run", "build"], &[]);
-        outcome
-            .fails("repository-local turbo 2.5.0")
-            .fails("does not report managed-run support")
-            .fails("upgrade")
-            .offline();
+        for args in [
+            &["run", "build"][..],
+            &[
+                "query",
+                "query { packages { items { tasks { items { fullName hash } } } } }",
+            ][..],
+        ] {
+            let outcome = j.turbo(cwd, args, &[]);
+            outcome
+                .fails("repository-local turbo 2.5.0")
+                .fails("does not report managed-run support")
+                .fails("upgrade")
+                .offline();
+        }
     }
     let queried = fs::read_to_string(&calls).unwrap();
     assert!(
@@ -931,4 +960,66 @@ fn invalid_policy_mirrors_fail_before_traffic_without_echo() {
         assert!(!outcome.text.contains("s3cret"), "{}", outcome.text);
     }
     assert!(!j.root.join("turbo.lock").exists() && !j.root.join(".turbo").exists());
+}
+
+#[test]
+fn query_task_hashes_match_managed_run_and_track_tool_upgrades() {
+    const HASH_QUERY: &str = "query { packages { items { tasks { items { fullName hash } } } } }";
+    let dry_hash = |j: &Journey| {
+        let dry = j.turbo_json(&j.root, &["run", "build", "--dry=json"]);
+        let cache_key = dry["globalCacheInputs"]["rootKey"]
+            .as_str()
+            .expect("globalCacheInputs.rootKey");
+        assert!(
+            cache_key.contains(":turborepo.setup.execution.v1:"),
+            "{cache_key}"
+        );
+        dry["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["taskId"] == "web#build")
+            .and_then(|task| task["hash"].as_str())
+            .expect("web#build dry hash")
+            .to_owned()
+    };
+    let query_hash = |j: &Journey| {
+        let result = j.turbo_json(&j.root, &["query", HASH_QUERY]);
+        result["data"]["packages"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|pkg| pkg["tasks"]["items"].as_array().unwrap())
+            .find(|task| task["fullName"] == "web#build")
+            .and_then(|task| task["hash"].as_str())
+            .expect("web#build query hash")
+            .to_owned()
+    };
+
+    let j = Journey::new();
+    j.turbo(&j.root, TOOLS_ONLY, &[]).succeeds();
+
+    let run_24_0 = dry_hash(&j);
+    let query_24_0 = query_hash(&j);
+    assert_eq!(query_24_0, run_24_0);
+
+    fs::write(j.root.join(".nvmrc"), "24.1.0\n").unwrap();
+    j.turbo(&j.root, &["query", HASH_QUERY], &[])
+        .fails("turbo setup")
+        .offline();
+    j.turbo(&j.root, &["ls"], &[]).succeeds().offline();
+    j.turbo(&j.root, &["query", "ls"], &[]).succeeds().offline();
+
+    j.turbo(&j.root, TOOLS_ONLY, &[]).succeeds();
+    let run_24_1 = dry_hash(&j);
+    let query_24_1 = query_hash(&j);
+    assert_eq!(query_24_1, run_24_1);
+    assert_ne!(query_24_1, query_24_0);
+
+    let current = common::setup::installed(&j.root, &j.store()).unwrap();
+    fs::remove_file(current.bin.join("pnpm")).unwrap();
+    j.turbo(&j.root, &["query", HASH_QUERY], &[])
+        .fails("run turbo setup")
+        .offline();
+    j.turbo(&j.root, &["query", "ls"], &[]).succeeds().offline();
 }

@@ -56,10 +56,7 @@ pub async fn run(
     subscriber: &TurboSubscriber,
     verbosity: u8,
 ) -> Result<i32, run::Error> {
-    let managed = managed::select(&base)?;
-    if let Some(tools) = &managed {
-        managed::activate_probes(tools)?;
-    }
+    let managed = managed::activate(&base)?;
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
