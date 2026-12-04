@@ -14,7 +14,6 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [dependencies]
-chrono = { workspace = true, features = ["serde"] }
 config = { version = "0.13.4", default-features = false, features = ["json"] }
 futures = { workspace = true }
 hex = "0.4.3"

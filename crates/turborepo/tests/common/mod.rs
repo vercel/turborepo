@@ -99,8 +99,7 @@ pub fn turbo_command(test_dir: &Path) -> assert_cmd::Command {
     for key in ambient_turbo_env_keys() {
         cmd.env_remove(&key);
     }
-    cmd.env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
-        .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
+    cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
         .env("TURBO_PRINT_VERSION_DISABLED", "1")
         .env("DO_NOT_TRACK", "1")
         .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
@@ -590,7 +589,6 @@ fn run_turbo_with_closed_pipe(
         .current_dir(dir)
         .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
         .env("TURBO_TELEMETRY_DISABLED", "1")
-        .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
         .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
         .env("DO_NOT_TRACK", "1");
     if close_stdout {

@@ -242,7 +242,6 @@ impl GoWatchGuard {
             .env("GOMODCACHE", dir.join(".cache/go-mod"))
             .env("GOENV", "off")
             .env("GOTOOLCHAIN", "local")
-            .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
             .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
             .env("TURBO_PRINT_VERSION_DISABLED", "1")
             .env("DO_NOT_TRACK", "1")

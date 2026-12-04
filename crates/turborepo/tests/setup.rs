@@ -1955,11 +1955,10 @@ fn setup_telemetry_is_standard_opt_out_redacted_and_never_changes_the_result() {
         assert!(diagnostic_contains(stderr, diagnostic), "{stderr}");
     };
 
-    // On by default: the one-time notice, then aggregate events only.
     let config = temp.path().join("config");
     let (code, stdout, stderr, _) = invoke_with_telemetry(&root, &config, &words, None);
     unchanged(code, &stderr);
-    assert!(stderr.contains(NOTICE), "{stderr}");
+    assert!(!stderr.contains(NOTICE), "{stderr}");
     let events = telemetry_events(&stdout);
     let mut setup: Vec<String> = events
         .iter()

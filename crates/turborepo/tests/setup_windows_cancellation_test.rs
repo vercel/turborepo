@@ -173,7 +173,6 @@ fn command(launcher: &ProcessLauncher, launch: Launch, root: &Path, proxy: &str)
     for key in [
         "TURBO_NO_UPDATE_NOTIFIER",
         "TURBO_TELEMETRY_DISABLED",
-        "TURBO_TELEMETRY_MESSAGE_DISABLED",
         "TURBO_GLOBAL_WARNING_DISABLED",
         "TURBO_PRINT_VERSION_DISABLED",
         "DO_NOT_TRACK",

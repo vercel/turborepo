@@ -644,8 +644,7 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
     for key in common::ambient_turbo_env_keys() {
         cmd.env_remove(&key);
     }
-    cmd.env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
-        .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
+    cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
         .env("TURBO_PRINT_VERSION_DISABLED", "1")
         .env("DO_NOT_TRACK", "1")
         .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")

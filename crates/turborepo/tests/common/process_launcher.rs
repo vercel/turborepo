@@ -147,7 +147,6 @@ impl ProcessLauncher {
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
             .env("TURBO_CONFIG_DIR_PATH", self.install.path().join("config"))
-            .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
             .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
             .env("TURBO_PRINT_VERSION_DISABLED", "1")
             .env("TURBO_NO_UPDATE_NOTIFIER", "1")
