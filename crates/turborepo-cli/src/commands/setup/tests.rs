@@ -354,6 +354,8 @@ impl Upstream {
 }
 #[path = "check_tests.rs"]
 mod checks;
+#[path = "cleanup_tests.rs"]
+mod cleanup;
 #[path = "plan_tests.rs"]
 mod plans;
 #[path = "shared_store_tests.rs"]

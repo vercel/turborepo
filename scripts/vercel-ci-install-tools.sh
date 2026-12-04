@@ -6,6 +6,8 @@
 set -euo pipefail
 
 runtime="$(dirname "$(pwd)")/.vercel-ci-runtime"
-npm install --prefix "$runtime" --no-audit --no-fund turbo@canary
+# `bun`, `yarn`, and `corepack` are used by `turborepo-crates#test` integration
+# fixtures and are not preinstalled in the Vercel CI image.
+npm install --prefix "$runtime" --no-audit --no-fund turbo@canary bun yarn corepack
 
 "$runtime/node_modules/.bin/turbo" setup --frozen

@@ -14,7 +14,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use turborepo_tool_install::{Activation, EnvKey, UserStore};
+use turborepo_tool_install::{Activation, EnvKey, Live, UserStore};
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -242,6 +242,38 @@ fn private_directory(path: &Path) -> io::Result<()> {
         let _ = path;
         Err(unsafe_state())
     }
+}
+
+/// Every environment a repository record still binds, or `None` when a record
+/// cannot be judged and removal must not run on a partial view.
+pub(crate) fn live(store: &UserStore) -> Option<Live> {
+    let entries = match fs::read_dir(store.repos()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Live::of([])),
+        Err(_) => return None,
+    };
+    let mut envs = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        let directory = entry.path();
+        let Some(bytes) = read(&directory.join("record.json"), true).ok()? else {
+            continue;
+        };
+        let record: Record = serde_json::from_slice(&bytes).ok()?;
+        if record.schema != SCHEMA || directory != store.repo(&record.root) {
+            return None;
+        }
+        match identity(&record.root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+            Ok((_, inode)) if inode != record.inode => {}
+            Ok(_) => envs.push(record.env),
+        }
+    }
+    Some(Live::of(envs))
 }
 
 impl TrustStore {

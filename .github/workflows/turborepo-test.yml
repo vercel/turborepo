@@ -104,11 +104,11 @@ jobs:
     secrets: inherit
 
   rust_test:
-    name: Rust testing on ${{ matrix.os.name }} (shard ${{ matrix.shard }}/2)
+    name: Rust testing on ${{ matrix.os.name }} (shard ${{ matrix.shard }}/3)
     runs-on: ${{ matrix.os.runner }}
     # Padded beyond the usual 15: the first push-to-main run populates the
     # compile cache, and artifact writes make it slower than a plain build.
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +119,7 @@ jobs:
             runner: ubuntu-latest-8-core-oss
           - name: windows
             runner: windows-latest-8-core-oss
-        shard: [1, 2]
+        shard: [1, 2, 3]
     permissions:
       contents: read
       # For the OIDC token exchanged for a Remote Cache access token.
@@ -163,6 +163,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          # `turbo trace affected` compares with the base revision.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Homebrew dependencies
@@ -215,14 +217,26 @@ jobs:
       - name: Install managed tools
         run: turbo setup --tools-only
 
-      # The nextest invocation (and its excludes) lives in turbo.json as
-      # the turborepo-crates#test command; dogfooding the task command
-      # override keeps CI and local runs identical.
+      # Ask the inferred `turborepo-crates#test` task (`--dry=json`) which
+      # crates the change can affect, then partition those crates across 3
+      # balanced shards without `cargo-nextest`. On Windows, `turbo trace` is
+      # not supported yet, so all non-trace crates are partitioned.
+      - name: Partition tests
+        id: partition
+        env:
+          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --test scripts/partition-rust-tests.test.mjs
+          echo "args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/3)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
       - name: Run tests
-        timeout-minutes: 20
+        if: steps.partition.outputs.args != 'skip'
+        timeout-minutes: 35
         env:
           FORCE_ARG: ${{ github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-matched-key == '' && '--force' || '' }}
-        run: turbo run test --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- --partition hash:${{ matrix.shard }}/2
+          TEST_ARGS: ${{ steps.partition.outputs.args }}
+        run: turbo run test:shard --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- $TEST_ARGS
         shell: bash
 
       - name: Save Cargo target

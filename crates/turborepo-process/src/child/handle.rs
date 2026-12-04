@@ -211,6 +211,65 @@ fn target_identity(target_pid: libc::pid_t) -> io::Result<TargetIdentity> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| matches!(state, "Z" | "X" | "x"))
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn has_live_member_in_process_group(pgid: libc::pid_t) -> bool {
+    let result = unsafe { libc::kill(-pgid, 0) };
+    let exists = result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !exists {
+        return false;
+    }
+
+    // In containers whose PID 1 does not promptly reap orphaned descendants,
+    // `kill(-pgid, 0)` still succeeds while only zombies remain in the group.
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !name.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next() else {
+                continue;
+            };
+            // Fields after `)`: state (0), ppid (1), pgrp (2).
+            let Some(pgrp) = fields.nth(1).and_then(|s| s.parse::<libc::pid_t>().ok()) else {
+                continue;
+            };
+            if pgrp == pgid && !matches!(state, "Z" | "X" | "x") {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn process_group_matches_identity(
     target_pid: libc::pid_t,
@@ -223,11 +282,19 @@ pub(super) fn process_group_matches_identity(
         }
 
         let session_id = unsafe { libc::getsid(target_pid) };
-        return session_id != -1 && session_id == identity.session_id;
+        if session_id == -1 || session_id != identity.session_id {
+            return false;
+        }
+
+        #[cfg(target_os = "linux")]
+        if is_zombie(target_pid) {
+            return has_live_member_in_process_group(identity.process_group_id);
+        }
+
+        return true;
     }
 
-    let result = unsafe { libc::kill(-identity.process_group_id, 0) };
-    result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    has_live_member_in_process_group(identity.process_group_id)
 }
 
 #[cfg(unix)]
@@ -295,9 +362,17 @@ fn descendant_pids(root_pid: libc::pid_t) -> Vec<libc::pid_t> {
 }
 
 #[cfg(unix)]
-fn is_pid_alive(pid: libc::pid_t) -> bool {
+pub(crate) fn is_pid_alive(pid: libc::pid_t) -> bool {
     let result = unsafe { libc::kill(pid, 0) };
-    result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let exists = result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !exists {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if is_zombie(pid) {
+        return false;
+    }
+    true
 }
 
 impl ChildHandle {
@@ -773,8 +848,7 @@ impl ChildHandle {
 
         let process_group_id = self.process_group_id().unwrap_or(pid);
 
-        let result = unsafe { libc::kill(-process_group_id, 0) };
-        result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        has_live_member_in_process_group(process_group_id)
     }
 
     #[cfg(unix)]

@@ -1126,8 +1126,8 @@ mod test {
     /// configuration — TURBO_CACHE in CI, an OIDC-minted TURBO_TOKEN, a
     /// developer's local settings. None of it may leak into tests that
     /// assert against resolution defaults. temp-env serializes
-    /// env-mutating tests behind a mutex, so this is safe under both
-    /// `cargo test` (threads) and nextest (processes).
+    /// env-mutating tests behind a mutex, so this is safe under `cargo test`
+    /// (threads).
     fn with_clean_turbo_env<R>(f: impl FnOnce() -> R) -> R {
         const TURBO_ENV: &[&str] = &[
             "TURBO_API",

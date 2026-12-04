@@ -68,8 +68,7 @@
 //! create a [`Logger`] directly and use [`Logger::handle()`]:
 //!
 //! ```
-//! use std::sync::Arc;
-//! use turborepo_log::{Logger, Source};
+//! use turborepo_log::{Source, Subsystem};
 //! use turborepo_log::sinks::collector::CollectorSink;
 //!
 //! let (collector, logger) = CollectorSink::with_logger();

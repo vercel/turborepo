@@ -564,7 +564,6 @@ mod tests {
 
     use reqwest::{RequestBuilder, Response};
     use tempfile::tempdir;
-    use tokio::sync::Mutex;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_vercel_api::{
         CachingStatus, CachingStatusResponse, Membership, Role, Team, TeamsResponse, User,
@@ -573,8 +572,9 @@ mod tests {
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
-
-    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+    // One lock for the crate: the tests of `auth` and `logout` set the same
+    // variables.
+    use crate::auth::tests::ENV_LOCK;
 
     fn create_mock_config_dir() -> AbsoluteSystemPathBuf {
         let tmp_dir = tempdir().expect("Failed to create temp dir");

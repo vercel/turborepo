@@ -37,11 +37,12 @@ pub fn manifest_dir() -> PathBuf {
 }
 
 /// Keep native toolchain caches outside fixture workspaces and their task
-/// inputs. Nextest starts a separate process for each test, so a process-local
-/// TempDir would still force every test to recompile. These caches live under
-/// Cargo's target directory and can be removed with the build artifacts. A
-/// relative `CARGO_TARGET_DIR` is relative to wherever cargo was started, which
-/// a test cannot know, so the caches then live under the workspace's `target`.
+/// inputs. cargo starts a separate process for each test binary, so a
+/// process-local TempDir would still force every binary to recompile. These
+/// caches live under Cargo's target directory and can be removed with the build
+/// artifacts. A relative `CARGO_TARGET_DIR` is relative to wherever cargo was
+/// started, which a test cannot know, so the caches then live under the
+/// workspace's `target`.
 pub fn integration_toolchain_cache_dir(name: &str) -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)

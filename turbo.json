@@ -14,7 +14,6 @@
     },
     "additionalTools": {
       "cargo-deny": "0.19.2",
-      "cargo-nextest": "0.9.152",
       "protoc": "26.1",
       "zig": "0.17.0"
     }
@@ -52,33 +51,32 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests run through nextest with per-test process
-    // isolation. Some tests read root-level config and integration fixtures
-    // outside the Cargo workspace, so declare them explicitly.
-    // Excludes mirror the CI invocations: turborepo-lsp, schema-gen, and
-    // napi need extra build environments.
+    // The Rust workspace tests use the inferred `cargo test --workspace --locked`
+    // task so `turbo run` narrows them to the crates a change can affect. Some
+    // tests read root-level config and integration fixtures outside the Cargo
+    // workspace, so declare them explicitly.
     "turborepo-crates#test": {
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/nextest.toml",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
-      "command": [
-        "cargo",
-        "nextest",
-        "run",
-        "--workspace",
-        "--exclude",
-        "turborepo-lsp",
-        "--exclude",
-        "turborepo-schema-gen",
-        "--exclude",
-        "turborepo-napi",
-        "--no-fail-fast"
-      ]
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    // CI partitions the crates that `turborepo-crates#test` selects across
+    // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
+    // arguments here so each shard uses managed Rust and Remote Cache.
+    "turborepo-crates#test:shard": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/turborepo-tests/integration/**"
+      ],
+      "command": ["cargo", "test", "--locked", "--no-fail-fast"]
     },
     "turborepo-crates#format": {
       "command": ["cargo", "fmt", "--check"],

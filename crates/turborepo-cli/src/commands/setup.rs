@@ -21,6 +21,7 @@ mod acl;
 pub(crate) mod authorization;
 mod catalog;
 mod check;
+mod cleanup;
 #[cfg(windows)]
 mod dacl;
 mod dependencies;
