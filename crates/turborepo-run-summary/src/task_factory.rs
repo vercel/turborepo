@@ -275,6 +275,8 @@ fn summary_command(
                     "<AGGREGATE>".to_string()
                 }
                 _ => native_task
+                    .clone()
+                    .with_added_arguments(&task_definition.added_args)
                     .display()
                     .map(str::to_string)
                     .unwrap_or_else(|| "<NONEXISTENT>".to_string()),

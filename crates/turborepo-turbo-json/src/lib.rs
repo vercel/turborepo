@@ -52,9 +52,11 @@ pub use raw::{
     RawTaskDefinition, RawTurboJson,
 };
 pub use setup::{
-    ArtifactFormat, ArtifactPlatform, DependencyPolicy, RawAdditionalTool,
-    RawAdditionalToolArtifact, RawSetupMirrors, RawSetupPolicy, RawToolchainSetupPolicy,
-    SetupMirrors, SetupPolicy, ToolPolicy, ToolchainSetupPolicy,
+    AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
+    BuiltinRegistry, DependencyPolicy, RawAdditionalTool, RawAdditionalToolArtifact,
+    RawAdditionalToolDeclaration, RawSetupMirrors, RawSetupPolicy, RawSetupRegistry,
+    RawSetupRegistryDeclaration, RawToolchainSetupPolicy, SetupMirrors, SetupPolicy, SetupRegistry,
+    ToolPolicy, ToolchainSetupPolicy, command_name, derived_artifact_violation, registry_package,
 };
 pub use validator::{TOPOLOGICAL_PIPELINE_DELIMITER, Validator};
 

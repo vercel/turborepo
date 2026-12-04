@@ -8,7 +8,7 @@
 //!
 //! Correctness strategy: this parser is deliberately conservative. Anything
 //! outside the regular, machine-generated subset of YAML that pnpm emits —
-//! anchors, aliases, tags, multiple documents, block scalars, duplicate
+//! anchors, aliases, tags, block scalars, duplicate
 //! keys, exotic numeric forms — aborts the fast path by returning `None`,
 //! and the caller falls back to the serde path. Both paths must produce
 //! equal (`==`) lockfiles for any input the fast path accepts; tests
@@ -61,6 +61,27 @@ type FResult<T> = Result<T, Unsupported>;
 /// path, which either parses it or reports a proper error.
 pub(super) fn parse(bytes: &[u8]) -> Option<PnpmLockfile> {
     let text = std::str::from_utf8(bytes).ok()?;
+    // pnpm's environment lockfile precedes the main lockfile in a separate
+    // document. Only recognize explicit, bare document markers; other stream
+    // framing still falls back to serde. Validate the entire prefix as one
+    // YAML Value, including its final newline (significant to block scalars).
+    if (text.starts_with("---\n") || text.starts_with("---\r\n"))
+        && let Some((leading, main)) = text.match_indices("\n---").find_map(|(offset, _)| {
+            let rest = &text[offset + 4..];
+            let main = rest
+                .strip_prefix('\n')
+                .or_else(|| rest.strip_prefix("\r\n"))?;
+            Some((&text[..offset + 1], main))
+        })
+    {
+        let leading = serde_yaml_ng::from_str(leading).ok()?;
+        // The scanner requires exactly one document. Do not restart a general
+        // YAML parser after stripping the marker: that could change how
+        // directives or subsequent document markers are interpreted.
+        let mut lockfile = parse_with_scanner(main)?;
+        lockfile.leading_documents.push(leading);
+        return Some(lockfile);
+    }
     parse_with_scanner(text).or_else(|| parse_with_saphyr(text))
 }
 
@@ -1253,6 +1274,7 @@ impl TopLevelFields {
             snapshots: self.snapshots,
             dependency_index: rustc_hash::FxHashMap::default(),
             time: self.time,
+            format: super::Format::Suffixed,
         })
     }
 }
@@ -1348,6 +1370,12 @@ mod tests {
             "structural scanner must accept this input"
         );
         assert_fast_matches_serde(yaml);
+        // A checkout's line endings must not change parser selection or YAML
+        // semantics, including block-scalar newline normalization.
+        let crlf = yaml.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert!(parse_with_scanner(&crlf).is_some());
+        assert_fast_matches_serde(&crlf);
+        assert_eq!(parse(yaml.as_bytes()), parse(crlf.as_bytes()));
     }
 
     fn assert_falls_back(yaml: &str) {
@@ -1678,8 +1706,66 @@ snapshots:
     }
 
     #[test]
-    fn test_multi_document_falls_back() {
-        assert_falls_back("---\nleading: doc\n---\nlockfileVersion: '9.0'\nimporters:\n  .: {}\n");
+    fn test_two_document_stream_matches_serde() {
+        let main = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n";
+        for leading in [
+            "leading: doc\n---suffix: not-a-marker\n",
+            "leading: |\n  text\n  ---\n",
+            "leading: |+\n  text\n\n",
+            "leading: >\n  folded\n  text\n",
+            "leading: 'quoted\n  ---\n  text'\n",
+            "leading: &a [one, two]\ncopy: *a\n",
+            "leading: null\n...\n",
+        ] {
+            let yaml = format!("---\n{leading}---\n{main}");
+            assert_fast_matches_serde(&yaml);
+            assert_fast_matches_serde(&yaml.replace('\n', "\r\n"));
+        }
+    }
+
+    #[test]
+    fn test_unsupported_document_framing_falls_back() {
+        let main = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n";
+        for yaml in [
+            format!("---\nfirst: doc\n---\nsecond: doc\n---\n{main}"),
+            format!("---\nleading: doc\n--- # comment\n{main}"),
+            format!("\u{feff}---\nleading: doc\n---\n{main}"),
+            format!("leading: doc\n---\n{main}"),
+            format!("---\nleading: doc\n---\n{main}extra: &a value\ncopy: *a\n"),
+        ] {
+            assert_falls_back(&yaml);
+            let fast = PnpmLockfile::from_bytes(yaml.as_bytes()).map_err(|e| e.to_string());
+            let serde =
+                PnpmLockfile::from_bytes_via_serde(yaml.as_bytes()).map_err(|e| e.to_string());
+            assert_eq!(fast, serde);
+        }
+    }
+
+    #[test]
+    fn test_malformed_leading_document_is_not_accepted() {
+        for leading in [
+            "leading: [unclosed\n",
+            "leading: 'unclosed\n",
+            "leading: \"unclosed\n",
+            "leading: *undefined\n",
+            "leading: one\nleading: two\n",
+        ] {
+            let yaml =
+                format!("---\n{leading}---\nlockfileVersion: '9.0'\nimporters:\n  .: {{}}\n");
+            assert_falls_back(&yaml);
+            assert!(PnpmLockfile::from_bytes(yaml.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn test_directive_framing_uses_serde() {
+        let yaml =
+            "---\nleading: doc\n---\n%YAML 1.2\n---\nlockfileVersion: '9.0'\nimporters:\n  .: {}\n";
+        assert_falls_back(yaml);
+        assert_eq!(
+            PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap(),
+            PnpmLockfile::from_bytes_via_serde(yaml.as_bytes()).unwrap()
+        );
     }
 
     #[test]
@@ -1789,26 +1875,36 @@ snapshots:
     fn test_scanner_comment_and_crlf_handling() {
         // Full-line comments are meaning-preserving to skip.
         assert_scanner_matches_serde("lockfileVersion: '9.0'\n# a comment\nimporters:\n  .: {}\n");
-        // Inline comments and CRLF are outside the scanner subset but fine
-        // for the later tiers.
+        // Inline comments are outside the scanner subset but fine for later tiers.
         let inline_comment = "lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: y # trailing\n";
         assert!(parse_with_scanner(inline_comment).is_none());
         assert_fast_matches_serde(inline_comment);
         let crlf = "lockfileVersion: '9.0'\r\nimporters:\r\n  .: {}\r\n";
-        assert!(parse_with_scanner(crlf).is_none());
-        assert_fast_matches_serde(crlf);
+        assert_scanner_matches_serde(crlf);
+
+        // Mixed LF/CRLF and no final newline are also ordinary YAML.
+        assert_scanner_matches_serde("lockfileVersion: '9.0'\r\nimporters:\n  .: {}");
+        // Do not strip a bare CR, embedded or at EOF, as if it were CRLF.
+        for yaml in [
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\r",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\r\r\n",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: 'a\rb'\n",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: |-\n  a\rb\n",
+        ] {
+            assert!(parse_with_scanner(yaml).is_none());
+        }
     }
 
     #[test]
-    fn test_repo_own_multi_document_lockfile_uses_serde() {
+    fn test_repo_own_multi_document_lockfile_uses_fast_path() {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let lockfile_path = std::path::Path::new(manifest_dir)
             .join("../..")
             .join("pnpm-lock.yaml");
         let bytes = std::fs::read(&lockfile_path).expect("repo lockfile readable");
         assert!(
-            parse(&bytes).is_none(),
-            "pnpm 12 multi-document lockfiles must use the serde path"
+            parse(&bytes).is_some(),
+            "pnpm environment documents must not disable the main lockfile fast path"
         );
         let parsed = PnpmLockfile::from_bytes(&bytes).expect("repo lockfile parses");
         let serde = PnpmLockfile::from_bytes_via_serde(&bytes).expect("serde path parses");

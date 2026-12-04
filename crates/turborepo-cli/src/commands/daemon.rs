@@ -53,7 +53,7 @@ pub async fn daemon_client(
             )
             .await?;
 
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} restarted daemon",
                 color!(base.color_config, BOLD_GREEN, "✓")
             );
@@ -65,7 +65,7 @@ pub async fn daemon_client(
                 custom_turbo_json_path.clone(),
             )
             .await?;
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} daemon is running",
                 color!(base.color_config, BOLD_GREEN, "✓")
             );
@@ -77,7 +77,7 @@ pub async fn daemon_client(
                 custom_turbo_json_path.clone(),
             )
             .await?;
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} stopped daemon",
                 color!(base.color_config, BOLD_GREEN, "✓")
             );
@@ -95,11 +95,14 @@ pub async fn daemon_client(
             let status = match status {
                 Some(status) => status,
                 None if *json => {
-                    println!("{}", json!({ "error": DAEMON_NOT_RUNNING_MESSAGE }));
+                    turborepo_stdio::stdoutln!(
+                        "{}",
+                        json!({ "error": DAEMON_NOT_RUNNING_MESSAGE })
+                    );
                     return Ok(());
                 }
                 None => {
-                    println!(
+                    turborepo_stdio::stdoutln!(
                         "{} {}",
                         color!(base.color_config, BOLD_RED, "x"),
                         DAEMON_NOT_RUNNING_MESSAGE
@@ -109,17 +112,17 @@ pub async fn daemon_client(
             };
 
             if *json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                turborepo_stdio::stdoutln!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                println!(
+                turborepo_stdio::stdoutln!(
                     "{} daemon is running",
                     color!(base.color_config, BOLD_GREEN, "✓")
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "log file: {}",
                     color!(base.color_config, GREY, "{}", status.log_file)
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "uptime: {}",
                     color!(
                         base.color_config,
@@ -128,11 +131,11 @@ pub async fn daemon_client(
                         humantime::format_duration(Duration::from_millis(status.uptime_ms))
                     )
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "pid file: {}",
                     color!(base.color_config, GREY, "{}", status.pid_file)
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "socket file: {}",
                     color!(base.color_config, GREY, "{}", status.sock_file)
                 );
@@ -150,7 +153,7 @@ pub async fn daemon_client(
                 *should_clean_logs,
             )
             .await?;
-            println!("Done");
+            turborepo_stdio::stdoutln!("Done");
         }
     };
 

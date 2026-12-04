@@ -74,13 +74,8 @@ pub fn main(
         _ => &words,
     };
     if let Some(answer) = Args::completion_request(completion_words) {
-        use std::io::Write;
-
         return Ok(i32::from(
-            std::io::stdout()
-                .lock()
-                .write_all(answer.as_bytes())
-                .is_err(),
+            turborepo_stdio::deliver(answer.as_bytes()).is_err(),
         ));
     }
     raise_open_file_limit();

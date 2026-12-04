@@ -235,27 +235,15 @@
   "allowTrailingCommas": true,
   "definitions": {
     "AdditionalTool": {
-      "description": "A tool that `turbo setup` downloads, verifies, and installs from explicit artifacts. The full installation tree is kept; no tool-provided scripts run.",
-      "type": "object",
-      "required": ["artifacts", "version"],
-      "properties": {
-        "artifacts": {
-          "description": "Artifacts keyed by platform, such as `linux-x64-gnu` or `macos-arm64`. Platforms without an artifact are unsupported for this tool.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/Map_of_AdditionalToolArtifact"
-            }
-          ]
+      "description": "A tool that `turbo setup` downloads, verifies, and installs. The full installation tree is kept; no tool-provided scripts run.\n\nA string is the exact version of a tool that a registry knows by its tool ID. An object can name the registry entry with `from`, or declare explicit `artifacts`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/String"
         },
-        "version": {
-          "description": "The exact version of the tool. Ranges and channels are not allowed.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/String"
-            }
-          ]
+        {
+          "$ref": "#/definitions/AdditionalToolDeclaration"
         }
-      }
+      ]
     },
     "AdditionalToolArtifact": {
       "description": "One platform's artifact for an additional tool.",
@@ -306,6 +294,43 @@
         }
       }
     },
+    "AdditionalToolDeclaration": {
+      "description": "The object form of an additional tool.",
+      "type": "object",
+      "required": ["version"],
+      "properties": {
+        "artifacts": {
+          "description": "Artifacts keyed by platform, such as `linux-x64-gnu` or `macos-arm64`. Platforms without an artifact are unsupported for this tool. Not allowed with `from`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Map_of_AdditionalToolArtifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from": {
+          "description": "The registry entry that provides the downloads, as a registry from `setup.registries`, `:`, and a package ID, such as `aqua:jj-vcs/jj`. Without `from` and `artifacts`, the registries are asked for the tool ID in order. Not allowed with `artifacts`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/String"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "description": "The exact version of the tool, as the tool itself reports it, such as `1.8.2`. Ranges and channels are not allowed.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/String"
+            }
+          ]
+        }
+      }
+    },
     "Array_of_String": {
       "type": "array",
       "items": {
@@ -315,7 +340,7 @@
     "ArtifactFormat": {
       "description": "How an artifact is packaged. `binary` is a single executable file.",
       "type": "string",
-      "enum": ["binary", "tar", "tar-gz", "zip"]
+      "enum": ["binary", "tar", "tar-gz", "tar-xz", "zip"]
     },
     "Boolean": {
       "type": "boolean"
@@ -369,6 +394,11 @@
           ]
         }
       }
+    },
+    "BuiltinRegistry": {
+      "description": "The registry built into `turbo`.",
+      "type": "string",
+      "enum": ["aqua"]
     },
     "DependencyPolicy": {
       "description": "How `turbo setup` prepares a toolchain's dependencies. `locked` installs them from the committed ecosystem lockfile without changing it. `skip` does not install them.",
@@ -996,7 +1026,7 @@
       "type": "object",
       "properties": {
         "additionalTools": {
-          "description": "Tools that no built-in adapter manages, keyed by tool ID. Each declares an exact version and explicit per-platform artifacts. `turbo setup` locks, verifies, and installs them without running tool-provided scripts.",
+          "description": "Tools that no built-in adapter manages, keyed by tool ID. Each declares an exact version. `turbo setup` finds the downloads in the registries, or uses the explicit per-platform artifacts a tool declares. It locks, verifies, and installs them without running tool-provided scripts.",
           "type": ["object", "null"],
           "additionalProperties": {
             "$ref": "#/definitions/AdditionalTool"
@@ -1012,6 +1042,13 @@
               "type": "null"
             }
           ]
+        },
+        "dependencyInstallOrder": {
+          "description": "Toolchain IDs in the order `turbo setup` installs their dependencies, one at a time. Without it, every toolchain's installer runs at the same time. Set it when one ecosystem's install needs another's dependencies, such as a Python build hook that runs npm. It must list each of the repository's toolchains exactly once.",
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
         },
         "go": {
           "description": "Setup policy for the Go toolchain. Requires `futureFlags.experimentalGoWorkspaces`.",
@@ -1057,6 +1094,13 @@
             }
           ]
         },
+        "registries": {
+          "description": "The registries that `turbo setup` asks where an additional tool comes from, in order. `\"aqua\"` is the registry built into `turbo`, and an object names a registry file in this repository. Without `registries`, only `\"aqua\"` is asked. Leave `\"aqua\"` out to block it.",
+          "type": ["array", "null"],
+          "items": {
+            "$ref": "#/definitions/SetupRegistry"
+          }
+        },
         "rust": {
           "description": "Setup policy for the Rust toolchain. Requires `futureFlags.experimentalCargoWorkspaces`.",
           "anyOf": [
@@ -1076,6 +1120,40 @@
             },
             {
               "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SetupRegistry": {
+      "description": "A registry that `turbo setup` asks where an additional tool comes from. The string `\"aqua\"` is the registry built into `turbo`. An object is a registry file in the repository.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/BuiltinRegistry"
+        },
+        {
+          "$ref": "#/definitions/SetupRegistryDeclaration"
+        }
+      ]
+    },
+    "SetupRegistryDeclaration": {
+      "description": "The object form of a registry.",
+      "type": "object",
+      "required": ["name", "path"],
+      "properties": {
+        "name": {
+          "description": "The name that `from` and `turbo.lock` use for this registry: a lowercase letter, then lowercase letters, digits, `-`, or `_`. It cannot be `aqua`.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/String"
+            }
+          ]
+        },
+        "path": {
+          "description": "The registry file, as a path relative to the repository root that ends in `.yaml` or `.yml`.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/String"
             }
           ]
         }

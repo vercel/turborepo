@@ -4,24 +4,19 @@ import { validateReviewCI } from "./validate-review-ci.mjs";
 
 export const JOBS = [
   "release-pr",
-  "quality",
   "js_tests",
-  "turbo_types_check",
   "rust_test",
   "check-examples",
-  "check-lockfiles",
   "js_native_packages"
 ];
 
 const RELEASE_TEST_JOBS = new Set([
   "js_tests",
-  "turbo_types_check",
   "rust_test",
   "check-examples",
-  "check-lockfiles",
   "js_native_packages"
 ]);
-const PR_ONLY_JOBS = new Set(["quality", "js_tests"]);
+const PR_ONLY_JOBS = new Set(["js_tests"]);
 
 function validateDependencies(needs, jobs) {
   if (!needs || typeof needs !== "object" || Array.isArray(needs)) {

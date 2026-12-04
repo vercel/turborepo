@@ -17,7 +17,7 @@ export type ArtifactPlatform =
   | "linux-arm64-musl"
   | "windows-x64"
   | "windows-arm64";
-export type ArtifactFormat = "binary" | "tar" | "tar-gz" | "zip";
+export type ArtifactFormat = "binary" | "tar" | "tar-gz" | "tar-xz" | "zip";
 /**
  * This is a relative Unix-style path (e.g. `./src/index.ts` or `src/index.ts`).  Absolute paths (e.g. `/tmp/foo`) are not valid.
  */
@@ -587,6 +587,13 @@ export interface SetupPolicy {
   /** Setup policy for the Go toolchain. Requires `futureFlags.experimentalGoWorkspaces`. */
   go?: ToolchainSetupPolicy;
 
+  /**
+   * The registries that `turbo setup` asks where an additional tool comes
+   * from, in order. Without it, only `"aqua"` is asked. Leave `"aqua"` out to
+   * block it.
+   */
+  registries?: SetupRegistry[];
+
   /** Tools that no built-in adapter manages, keyed by tool ID. */
   additionalTools?: Record<string, AdditionalTool>;
 
@@ -595,6 +602,17 @@ export interface SetupPolicy {
    * official URLs, and environment variables override these values.
    */
   mirrors?: SetupMirrors;
+
+  /**
+   * Toolchain IDs in the order `turbo setup` installs their dependencies,
+   * one at a time. Without it, every toolchain's installer runs at the same
+   * time. Set it when one ecosystem's install needs another's dependencies,
+   * such as a Python build hook that runs npm.
+   *
+   * It must list each of the repository's toolchains exactly once; a
+   * missing, unknown, or repeated toolchain is an error.
+   */
+  dependencyInstallOrder?: string[];
 }
 
 export interface SetupMirrors {
@@ -620,12 +638,50 @@ export interface SetupMirrors {
   rust?: string;
 }
 
-export interface AdditionalTool {
+/**
+ * A registry that `turbo setup` asks where an additional tool comes from.
+ * `"aqua"` is the registry built into `turbo`. An object is a registry file
+ * in the repository.
+ */
+export type SetupRegistry = "aqua" | SetupRegistryDeclaration;
+
+export interface SetupRegistryDeclaration {
+  /**
+   * The name that `from` and `turbo.lock` use for this registry: a lowercase
+   * letter, then lowercase letters, digits, `-`, or `_`. It cannot be `aqua`.
+   */
+  name: string;
+
+  /**
+   * The registry file, as a path relative to the repository root that ends in
+   * `.yaml` or `.yml`.
+   */
+  path: string;
+}
+
+/**
+ * A tool that `turbo setup` installs. A string is the exact version of a tool
+ * that a registry knows by its tool ID.
+ */
+export type AdditionalTool = string | AdditionalToolDeclaration;
+
+export interface AdditionalToolDeclaration {
   /** The exact version of the tool. Ranges and channels are not allowed. */
   version: string;
 
-  /** Artifacts keyed by platform. Platforms without an artifact are unsupported. */
-  artifacts: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
+  /**
+   * The registry entry that provides the downloads, as a registry from
+   * `setup.registries`, `:`, and a package ID, such as `aqua:jj-vcs/jj`.
+   * Without `from` and `artifacts`, the registries are asked for the tool ID
+   * in order. Not allowed with `artifacts`.
+   */
+  from?: string;
+
+  /**
+   * Artifacts keyed by platform. Platforms without an artifact are
+   * unsupported. Not allowed with `from`.
+   */
+  artifacts?: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
 }
 
 export interface AdditionalToolArtifact {
