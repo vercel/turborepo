@@ -1465,8 +1465,7 @@ async fn test_child_is_not_session_leader() {
 fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) checks if process exists without sending a signal
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        crate::child::handle::is_pid_alive(pid as libc::pid_t)
     }
     #[cfg(windows)]
     {

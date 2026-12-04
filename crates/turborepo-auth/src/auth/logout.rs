@@ -253,6 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_store_logout_routes_revocations_and_continues_after_failure() {
+        let _lock = crate::auth::tests::ENV_LOCK.lock().await;
         for (fail, duplicate_generic) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
@@ -439,6 +440,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remove_tokens_clears_legacy_and_turbo_auth_files() {
+        let _lock = crate::auth::tests::ENV_LOCK.lock().await;
         let turbo_dir = tempdir().expect("Failed to create turbo dir");
         let vercel_dir = tempdir().expect("Failed to create vercel dir");
         let turbo_path =

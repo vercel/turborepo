@@ -470,6 +470,14 @@ esac
         });
     }
 
+    #[cfg(target_os = "linux")]
+    fn parent(pid: i32) -> i32 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let rest = stat.rsplit_once(')').unwrap().1;
+        rest.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn parent(pid: i32) -> i32 {
         let ps = Command::new("ps")
             .args(["-o", "ppid=", "-p", &pid.to_string()])

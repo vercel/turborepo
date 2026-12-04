@@ -108,15 +108,27 @@ mod tests {
         }
     }
 
+    /// The tests of this binary run as threads of one process and set the
+    /// same variables: each holds this lock while it does.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_agent_env() -> std::sync::MutexGuard<'static, ()> {
+        let guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_agent_env();
+        guard
+    }
+
     #[test]
     fn test_no_agent() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         assert_eq!(detect(), None);
     }
 
     #[test]
     fn test_ai_agent_explicit() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("AI_AGENT", "custom-agent") };
         assert_eq!(detect(), Some("custom-agent"));
         clear_agent_env();
@@ -124,7 +136,7 @@ mod tests {
 
     #[test]
     fn test_ai_agent_whitespace_only() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("AI_AGENT", "   ") };
         assert_eq!(detect(), None);
         clear_agent_env();
@@ -132,7 +144,7 @@ mod tests {
 
     #[test]
     fn test_ai_agent_trimmed() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("AI_AGENT", "  my-agent  ") };
         assert_eq!(detect(), Some("my-agent"));
         clear_agent_env();
@@ -140,7 +152,7 @@ mod tests {
 
     #[test]
     fn test_cursor() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("CURSOR_TRACE_ID", "some-uuid") };
         assert_eq!(detect(), Some("cursor"));
         clear_agent_env();
@@ -148,7 +160,7 @@ mod tests {
 
     #[test]
     fn test_cursor_cli() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("CURSOR_AGENT", "1") };
         assert_eq!(detect(), Some("cursor-cli"));
         clear_agent_env();
@@ -156,7 +168,7 @@ mod tests {
 
     #[test]
     fn test_gemini() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("GEMINI_CLI", "1") };
         assert_eq!(detect(), Some("gemini"));
         clear_agent_env();
@@ -164,7 +176,7 @@ mod tests {
 
     #[test]
     fn test_codex() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("CODEX_SANDBOX", "seatbelt") };
         assert_eq!(detect(), Some("codex"));
         clear_agent_env();
@@ -172,7 +184,7 @@ mod tests {
 
     #[test]
     fn test_augment() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("AUGMENT_AGENT", "1") };
         assert_eq!(detect(), Some("augment-cli"));
         clear_agent_env();
@@ -180,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_opencode_client() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("OPENCODE_CLIENT", "opencode") };
         assert_eq!(detect(), Some("opencode"));
         clear_agent_env();
@@ -188,7 +200,7 @@ mod tests {
 
     #[test]
     fn test_opencode() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("OPENCODE", "1") };
         assert_eq!(detect(), Some("opencode"));
         clear_agent_env();
@@ -196,7 +208,7 @@ mod tests {
 
     #[test]
     fn test_claude_code() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("CLAUDE_CODE", "1") };
         assert_eq!(detect(), Some("claude"));
         clear_agent_env();
@@ -204,7 +216,7 @@ mod tests {
 
     #[test]
     fn test_claudecode() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("CLAUDECODE", "1") };
         assert_eq!(detect(), Some("claude"));
         clear_agent_env();
@@ -212,7 +224,7 @@ mod tests {
 
     #[test]
     fn test_replit() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("REPL_ID", "1") };
         assert_eq!(detect(), Some("replit"));
         clear_agent_env();
@@ -220,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_empty_env_var_ignored() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe { env::set_var("CURSOR_TRACE_ID", "") };
         assert_eq!(detect(), None);
         clear_agent_env();
@@ -228,7 +240,7 @@ mod tests {
 
     #[test]
     fn test_ai_agent_takes_priority() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe {
             env::set_var("AI_AGENT", "custom-priority");
             env::set_var("CURSOR_TRACE_ID", "some-uuid");
@@ -240,7 +252,7 @@ mod tests {
 
     #[test]
     fn test_cursor_takes_priority_over_claude() {
-        clear_agent_env();
+        let _env = lock_agent_env();
         unsafe {
             env::set_var("CURSOR_TRACE_ID", "some-uuid");
             env::set_var("CLAUDE_CODE", "1");

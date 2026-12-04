@@ -1634,24 +1634,29 @@ mod tests {
 
     #[test]
     fn task_index_deduplicates_identities_and_is_built_once() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let root = AbsoluteSystemPathBuf::new(temp_dir.path().to_str().expect("UTF-8 temp dir"))
+            .expect("absolute temp dir");
+        let pkg_a = root.join_components(&["a", "package.json"]);
+        let pkg_b = root.join_components(&["b", "package.json"]);
         let sources = HashMap::from([
             (
-                AbsoluteSystemPathBuf::new("/repo/a/package.json").unwrap(),
+                pkg_a.clone(),
                 PackageSource {
                     text: r#"{"scripts":{"build":"a","test":"a"}}"#.to_string(),
                     package_json: parse_package_json(
                         r#"{"scripts":{"build":"a","test":"a"}}"#,
-                        &AbsoluteSystemPathBuf::new("/repo/a/package.json").unwrap(),
+                        &pkg_a,
                     ),
                 },
             ),
             (
-                AbsoluteSystemPathBuf::new("/repo/b/package.json").unwrap(),
+                pkg_b.clone(),
                 PackageSource {
                     text: r#"{"scripts":{"build":"b","test":"b"}}"#.to_string(),
                     package_json: parse_package_json(
                         r#"{"scripts":{"build":"b","test":"b"}}"#,
-                        &AbsoluteSystemPathBuf::new("/repo/b/package.json").unwrap(),
+                        &pkg_b,
                     ),
                 },
             ),

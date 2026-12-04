@@ -2243,8 +2243,44 @@ mod test {
         assert_eq!(api_auth.token.expose(), "replacement-token");
     }
 
+    /// Serializes tests in this binary that mutate
+    /// `TURBO_REMOTE_CACHE_SIGNATURE_KEY` so they do not race under `cargo
+    /// test`'s in-process threads.
+    static SIGNATURE_KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct SignatureKeyEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SignatureKeyEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let lock = SIGNATURE_KEY_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: serialized by SIGNATURE_KEY_ENV_LOCK across all tests that
+            // touch TURBO_REMOTE_CACHE_SIGNATURE_KEY.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY", v),
+                    None => std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY"),
+                }
+            }
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for SignatureKeyEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: lock is still held until Self is dropped.
+            unsafe {
+                std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
+            }
+        }
+    }
+
     #[test]
     fn test_short_signature_key_rejected_when_enforced() {
+        let _env = SignatureKeyEnvGuard::set(Some("short"));
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2272,10 +2308,6 @@ mod test {
             team_slug: None,
         };
 
-        // SAFETY: test-only, no other thread reads this env var concurrently
-        unsafe {
-            std::env::set_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY", "short");
-        }
         let result = HTTPCache::new(
             api_client,
             &opts,
@@ -2283,9 +2315,6 @@ mod test {
             None,
             LazyScmState::resolved(None),
         );
-        unsafe {
-            std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
-        }
 
         let err = result.err().expect("expected an error for short key");
         assert_snapshot!(err.to_string(), @"artifact signature error");
@@ -2300,6 +2329,7 @@ mod test {
 
     #[test]
     fn test_short_signature_key_accepted_without_enforcement() {
+        let _env = SignatureKeyEnvGuard::set(Some("short"));
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2327,10 +2357,6 @@ mod test {
             team_slug: None,
         };
 
-        // SAFETY: test-only, no other thread reads this env var concurrently
-        unsafe {
-            std::env::set_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY", "short");
-        }
         let result = HTTPCache::new(
             api_client,
             &opts,
@@ -2338,15 +2364,15 @@ mod test {
             None,
             LazyScmState::resolved(None),
         );
-        unsafe {
-            std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
-        }
 
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_valid_signature_key_accepted_when_enforced() {
+        let _env = SignatureKeyEnvGuard::set(Some(
+            "this-key-is-at-least-32-bytes-!!", // exactly 32 bytes
+        ));
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2374,13 +2400,6 @@ mod test {
             team_slug: None,
         };
 
-        // SAFETY: test-only, no other thread reads this env var concurrently
-        unsafe {
-            std::env::set_var(
-                "TURBO_REMOTE_CACHE_SIGNATURE_KEY",
-                "this-key-is-at-least-32-bytes-!!", // exactly 32 bytes
-            );
-        }
         let result = HTTPCache::new(
             api_client,
             &opts,
@@ -2388,15 +2407,13 @@ mod test {
             None,
             LazyScmState::resolved(None),
         );
-        unsafe {
-            std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
-        }
 
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_missing_signature_key_not_rejected_when_enforced() {
+        let _env = SignatureKeyEnvGuard::set(None);
         let api_client = APIClient::new(
             "http://localhost:8000",
             Some(Duration::from_secs(200)),
@@ -2424,10 +2441,6 @@ mod test {
             team_slug: None,
         };
 
-        // SAFETY: test-only, ensure env var is NOT set
-        unsafe {
-            std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
-        }
         let result = HTTPCache::new(
             api_client,
             &opts,

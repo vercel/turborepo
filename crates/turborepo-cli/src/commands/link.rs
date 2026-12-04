@@ -557,13 +557,17 @@ mod test {
 
         let override_global_config_path =
             AbsoluteSystemPathBuf::try_from(user_config_file.path().to_path_buf())?;
+        let file_inputs = turborepo_config::ConfigurationFileInputs {
+            global_config_path: override_global_config_path.clone(),
+            global_auth_path: override_global_config_path,
+            legacy_auth_path: None,
+        };
 
         let config = TurborepoConfigBuilder::new(&repo_root)
-            .with_global_config_path(override_global_config_path.clone())
             .with_api_url(Some(format!("http://localhost:{}", port)))
             .with_login_url(Some(format!("http://localhost:{}", port)))
             .with_token(Some("token".to_string()))
-            .build()?;
+            .build_with_inputs(std::collections::HashMap::new(), file_inputs.clone())?;
 
         let mut base = CommandBase::from_opts(
             Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
@@ -583,8 +587,7 @@ mod test {
 
         // read the config
         let updated_config = TurborepoConfigBuilder::new(&base.repo_root)
-            .with_global_config_path(override_global_config_path)
-            .build()?;
+            .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
         let team_id = updated_config.team_id();
 
         assert_eq!(team_id, Some(turborepo_vercel_api_mock::EXPECTED_TEAM_ID));

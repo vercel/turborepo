@@ -328,15 +328,31 @@ impl Session {
                 unsafe { libc::getsid(candidate as i32) == pid as i32 }
             };
             // Do not scan under a root PID known to have been reused after reap.
-            if (running || kill(root, None) == Err(nix::errno::Errno::ESRCH))
-                && let Ok(output) = std::process::Command::new("/bin/ps")
-                    .args(["-axo", "pid="])
-                    .output()
-            {
-                let pids = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| line.trim().parse::<u32>().ok())
-                    .collect::<BTreeSet<_>>();
+            if running || kill(root, None) == Err(nix::errno::Errno::ESRCH) {
+                let pids: BTreeSet<u32> = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        std::fs::read_dir("/proc")
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+                            .collect()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        std::process::Command::new("/bin/ps")
+                            .args(["-axo", "pid="])
+                            .output()
+                            .map(|output| {
+                                String::from_utf8_lossy(&output.stdout)
+                                    .lines()
+                                    .filter_map(|line| line.trim().parse::<u32>().ok())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    }
+                };
                 // A set avoids duplicates; no parent traversal means no cycles.
                 for candidate in pids.into_iter().rev() {
                     if candidate != pid && owned(candidate) {
@@ -477,13 +493,38 @@ mod tests {
                 kill(Pid::from_raw(child_pid), None).is_err(),
                 "PTY child survived cleanup"
             );
-            // A killed orphan may briefly remain a zombie until init reaps it.
-            let output = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()?;
-            let state = String::from_utf8_lossy(&output.stdout);
+            // A killed orphan may take a moment for the kernel to terminate,
+            // and may briefly remain a zombie until init reaps it.
+            let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+            let state = loop {
+                let state = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                            .ok()
+                            .and_then(|stat| {
+                                stat.rsplit_once(')')
+                                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let output = std::process::Command::new("/bin/ps")
+                            .args(["-o", "stat=", "-p", &pid.to_string()])
+                            .output()?;
+                        String::from_utf8_lossy(&output.stdout).trim().to_string()
+                    }
+                };
+                if state.is_empty() || state.starts_with('Z') || Instant::now() >= cleanup_deadline
+                {
+                    break state;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
             assert!(
-                state.trim().is_empty() || state.trim().starts_with('Z'),
+                state.is_empty() || state.starts_with('Z'),
                 "descendant survived cleanup: {state}"
             );
             std::fs::remove_file(&pid_file)?;

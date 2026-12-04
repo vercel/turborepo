@@ -563,7 +563,9 @@ mod tests {
         current_unix_time_secs,
     };
 
-    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+    /// Held by every test of this crate that sets the config directory
+    /// variables: the tests of one binary run as threads of one process.
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     // Mock the turborepo_dirs functions for testing
     fn create_mock_vercel_config_dir() -> AbsoluteSystemPathBuf {

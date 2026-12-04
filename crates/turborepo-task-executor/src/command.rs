@@ -821,12 +821,18 @@ mod tests {
     }
 
     fn inherited_env_name() -> &'static str {
-        let name = if cfg!(windows) { "USERNAME" } else { "USER" };
-        assert!(
-            std::env::var_os(name).is_some(),
-            "{name} must be set for this environment filtering regression test"
-        );
-        name
+        let candidates: &[&str] = if cfg!(windows) {
+            &["USERNAME", "CARGO_MANIFEST_DIR"]
+        } else {
+            &["USER", "CARGO_MANIFEST_DIR"]
+        };
+        candidates
+            .iter()
+            .copied()
+            .find(|name| std::env::var_os(name).is_some())
+            .expect(
+                "an inherited env var must be set for this environment filtering regression test",
+            )
     }
 
     fn filtered_environment() -> EnvironmentVariableMap {

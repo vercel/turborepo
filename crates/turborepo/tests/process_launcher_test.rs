@@ -350,7 +350,7 @@ fn held(process: &mut CapturedProcess, cwd: &Path) -> [i32; 2] {
 #[cfg(unix)]
 #[test]
 fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
-    use std::{os::unix::process::ExitStatusExt, process::Command};
+    use std::os::unix::process::ExitStatusExt;
 
     use common::process::unix::TaskTreeGuard;
     use nix::{
@@ -373,13 +373,33 @@ fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
         let entrypoint = process.child.id() as i32;
         let (mut pid, mut turbos) = (task, vec![]);
         loop {
-            let ps = Command::new("ps")
-                .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
-                .output()
-                .unwrap();
-            let ps = String::from_utf8(ps.stdout).unwrap();
-            let (ppid, name) = ps.trim().split_once(' ').unwrap();
-            if Path::new(name.trim())
+            let (ppid, name) = {
+                #[cfg(target_os = "linux")]
+                {
+                    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                    let open = stat.find('(').unwrap();
+                    let close = stat.rfind(')').unwrap();
+                    let comm = stat[open + 1..close].to_string();
+                    let ppid: i32 = stat[close + 1..]
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    (ppid, comm)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let ps = std::process::Command::new("ps")
+                        .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
+                        .output()
+                        .unwrap();
+                    let ps = String::from_utf8(ps.stdout).unwrap();
+                    let (ppid, name) = ps.trim().split_once(' ').unwrap();
+                    (ppid.parse::<i32>().unwrap(), name.trim().to_string())
+                }
+            };
+            if Path::new(&name)
                 .file_name()
                 .is_some_and(|name| name == "turbo")
             {
@@ -388,7 +408,7 @@ fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
             if pid == entrypoint {
                 break;
             }
-            pid = ppid.parse().unwrap();
+            pid = ppid;
             assert!(pid > 1, "{entry:?}: the task is not below {entrypoint}");
         }
         assert_eq!(turbos.len(), 1, "{entry:?}: one turbo runs the task");
