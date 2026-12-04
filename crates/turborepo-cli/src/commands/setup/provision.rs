@@ -30,7 +30,7 @@ use turborepo_tool_install::{Reuse, Selection};
 use turborepo_turbo_json::SetupMirrors;
 
 use super::{
-    Error,
+    Error, cleanup,
     output::{LockReminder, Note, ToolOutcome, ToolReport, ToolRow},
 };
 
@@ -1021,6 +1021,12 @@ pub(super) fn run(
         snapshot.check_guard(&guard).map_err(io::Error::other)?;
         Ok(trust.publish(env, None)?)
     })?;
+    cleanup::after_growth(
+        trust.store(),
+        &ensured.installed,
+        offline,
+        std::time::SystemTime::now(),
+    );
     // Every adapter that transfers verified bytes itself. A Rust toolchain is
     // fetched by the private rustup, so only its installer is counted.
     let mut report = ToolReport {

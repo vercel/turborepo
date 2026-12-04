@@ -9,6 +9,7 @@ use std::{
 use super::*;
 
 mod publish;
+mod reclaim;
 mod user_store;
 
 fn tool(id: &str) -> Tool {

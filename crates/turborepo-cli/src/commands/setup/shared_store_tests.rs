@@ -30,7 +30,7 @@ pub(super) fn change_node(f: &mut Fixture) {
 }
 
 /// The environment `f`'s record names in the tool store at `store`.
-fn env(store: &Path, f: &Fixture) -> Option<String> {
+pub(super) fn env(store: &Path, f: &Fixture) -> Option<String> {
     let store = trust::user_store(Some(store), f.owned.root()).unwrap();
     trust::TrustStore::new(&store, f.owned.root())
         .unwrap()
