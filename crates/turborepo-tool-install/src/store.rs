@@ -110,6 +110,10 @@ impl Selection {
         self.trees.get(id).map(String::as_str)
     }
 
+    pub(crate) fn tree_keys(&self) -> impl Iterator<Item = &str> {
+        self.trees.values().map(String::as_str)
+    }
+
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
@@ -389,6 +393,23 @@ impl UserStore {
     pub fn sealed_tree(&self, tool: &Tool) -> Result<Option<PathBuf>, Error> {
         let (id, state) = self.tree_state(tool)?;
         Ok(matches!(state, TreeState::Usable(_)).then(|| self.tree_root(&id.key)))
+    }
+
+    /// The trees a sealed environment names. `None` when the environment is
+    /// gone. An error when its seal exists but cannot be trusted: removal must
+    /// never run on a partial view of what a live environment needs.
+    pub(crate) fn sealed_trees(&self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error> {
+        let bytes = match read_bounded(&self.env_dir(env).join("seal.json")) {
+            Ok(bytes) => bytes,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let seal: EnvSeal = serde_json::from_slice(&bytes)?;
+        let selection = Selection::new(seal.tools)?;
+        if seal.schema != SEAL_SCHEMA || selection.key() != env {
+            return Err(Error::UnsafePath);
+        }
+        Ok(Some(selection.tree_keys().map(str::to_owned).collect()))
     }
 
     /// What activation and plain setup can tell about `tool`'s tree without

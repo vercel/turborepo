@@ -20,11 +20,13 @@ use std::{
 #[cfg(windows)]
 pub mod dacl;
 mod launcher;
+mod reclaim;
 mod repo_turbo;
 mod selection;
 mod store;
 mod user_store;
 
+pub use reclaim::{Live, Reclaimed};
 pub use selection::{Export, Launch, LaunchArg, ManagedVar, TreeRef, VarValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -116,13 +118,6 @@ impl Tool {
             .map(|(name, export)| shim_name(name, export))
             .collect()
     }
-}
-
-/// Entry count and apparent bytes, for reporting disk use.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DiskUse {
-    pub entries: usize,
-    pub bytes: u64,
 }
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
