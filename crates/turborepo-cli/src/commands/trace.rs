@@ -421,6 +421,7 @@ mod tests {
                     path: "packages/a/a.test.ts".into(),
                     package: "a".into(),
                     task: Some("a#test".into()),
+                    tasks: vec!["a#test".into(), "a#test:one".into()],
                     framework: Some("vitest".into()),
                     reason: Reason::TestChanged,
                 },
@@ -428,6 +429,7 @@ mod tests {
                     path: "packages/b/b.test.ts".into(),
                     package: "b".into(),
                     task: None,
+                    tasks: vec![],
                     framework: None,
                     reason: Reason::FileChanged {
                         file_path: "packages/a/src/index.ts".into(),
@@ -449,6 +451,10 @@ mod tests {
         "path": "packages/a/a.test.ts",
         "package": "a",
         "task": "a#test",
+        "tasks": [
+          "a#test",
+          "a#test:one"
+        ],
         "framework": "vitest",
         "reason": {
           "__typename": "TestChanged"
@@ -458,6 +464,7 @@ mod tests {
         "path": "packages/b/b.test.ts",
         "package": "b",
         "task": null,
+        "tasks": [],
         "framework": null,
         "reason": {
           "__typename": "FileChanged",

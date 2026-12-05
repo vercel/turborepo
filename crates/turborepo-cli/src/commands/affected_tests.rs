@@ -242,6 +242,7 @@ mod tests {
             path: path.to_owned(),
             package: package.to_owned(),
             task: None,
+            tasks: Vec::new(),
             framework: framework.map(str::to_owned),
             reason: Reason::FileChanged {
                 file_path: path.to_owned(),
@@ -301,6 +302,29 @@ mod tests {
         // A Rust test of a crate that is not in the workspace.
         let elsewhere = selection(vec![test("other/src/lib.rs", "other", Some(CARGO_TEST))]);
         assert_eq!(selected_crates(&elsewhere, &crates), None);
+    }
+
+    /// The crates are told by the package and the framework of an item: which
+    /// tasks it names, and which of them is first, changes nothing.
+    #[test]
+    fn the_tasks_of_an_item_do_not_change_the_crates() {
+        let crates = set(&["a", "b"]);
+        let mut selection = selection(vec![
+            test("crates/a/src/lib.rs", "a", Some(CARGO_TEST)),
+            test("crates/b/b.test.ts", "b", Some("vitest")),
+        ]);
+        let plain = selected_crates(&selection, &crates);
+        assert_eq!(plain, Some(set(&["a"])));
+        for item in &mut selection.items {
+            item.task = Some("root#check".to_owned());
+            item.tasks = vec!["root#check".to_owned(), "root#test".to_owned()];
+        }
+        assert_eq!(selected_crates(&selection, &crates), plain);
+        for item in &mut selection.items {
+            item.tasks.reverse();
+            item.task = item.tasks.first().cloned();
+        }
+        assert_eq!(selected_crates(&selection, &crates), plain);
     }
 
     #[test]
