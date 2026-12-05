@@ -295,15 +295,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             .apply(BOLD.apply_to(&prune.out_directory)),
     );
 
-    if let Some(package_manager) = prune.package_graph.package_manager() {
-        for workspace_config_path in package_manager.workspace_configuration_paths(&prune.root)? {
-            prune.copy_file(
-                &AnchoredSystemPathBuf::from_raw(workspace_config_path)?,
-                Some(CopyDestination::All),
-            )?;
-        }
-    }
-
     let mut workspace_names = Vec::new();
     // A lockfile can link workspaces that no manifest of the selection names.
     // They join the seeds until the selection holds everything it links.
@@ -522,11 +513,27 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         // Distinct JavaScript rendering + materialization: core already selected
         // closures and laid out packages. Format rewriting lives entirely in
         // `render_javascript_prune`; orchestration only writes the artifacts.
+        let mut rendered_workspace_config_path: Option<&'static str> = None;
         if let Some((root_definition, handle)) = render {
             let rendered = handle
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            rendered_workspace_config_path = rendered.workspace_config.as_ref().map(|cfg| cfg.path);
             prune.materialize_javascript_render(root_definition, &rendered)?;
+        }
+
+        if let Some(package_manager) = prune.package_graph.package_manager() {
+            for workspace_config_path in
+                package_manager.workspace_configuration_paths(&prune.root)?
+            {
+                if rendered_workspace_config_path == Some(workspace_config_path) {
+                    continue;
+                }
+                prune.copy_file(
+                    &AnchoredSystemPathBuf::from_raw(workspace_config_path)?,
+                    Some(CopyDestination::All),
+                )?;
+            }
         }
         Ok(planned_domains)
     })?;
@@ -1010,7 +1017,9 @@ impl<'a> Prune<'a> {
         }
         let full_to = self.full_directory.resolve(path);
         copy_output_file(&self.full_directory, &from_path, &full_to)?;
-        if matches!(destination, Some(CopyDestination::All)) {
+        if matches!(destination, Some(CopyDestination::All))
+            && self.out_directory != self.full_directory
+        {
             let out_to = self.out_directory.resolve(path);
             copy_output_file(&self.out_directory, &from_path, &out_to)?;
         }
@@ -1158,13 +1167,15 @@ impl<'a> Prune<'a> {
                 workspace_config.contents.as_bytes(),
                 source_perms.as_ref(),
             )?;
-            let full_ws = self.full_directory.resolve(&ws_path);
-            write_output_file(
-                &self.full_directory,
-                &full_ws,
-                workspace_config.contents.as_bytes(),
-                source_perms.as_ref(),
-            )?;
+            if self.full_directory != self.out_directory {
+                let full_ws = self.full_directory.resolve(&ws_path);
+                write_output_file(
+                    &self.full_directory,
+                    &full_ws,
+                    workspace_config.contents.as_bytes(),
+                    source_perms.as_ref(),
+                )?;
+            }
             if self.docker {
                 let docker_dir = self.docker_directory();
                 let docker_ws = docker_dir.resolve(&ws_path);
@@ -3132,5 +3143,120 @@ mod tests {
                 assert_eq!(json_mode & 0o022, 0);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_without_docker_copies_symlinked_pnpm_workspace_yaml_once() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "root", "packageManager": "pnpm@9.0.0"}"#)
+            .unwrap();
+        repo_root
+            .join_component("real-workspace.yaml")
+            .create_with_contents("packages:\n  - \"apps/*\"\n")
+            .unwrap();
+        std::os::unix::fs::symlink(
+            "real-workspace.yaml",
+            repo_dir.path().join("pnpm-workspace.yaml"),
+        )
+        .unwrap();
+        repo_root
+            .join_component("pnpm-lock.yaml")
+            .create_with_contents(
+                "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    {}\n  apps/web:\n    {}\n",
+            )
+            .unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"tasks": {"build": {}}}"#)
+            .unwrap();
+        let app_dir = repo_root.join_components(&["apps", "web"]);
+        app_dir.create_dir_all().unwrap();
+        app_dir
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "web", "version": "1.0.0"}"#)
+            .unwrap();
+
+        let input = PruneInput {
+            repo_root: repo_root.clone(),
+            scope: vec!["web".to_string()],
+            docker: false,
+            output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+            use_gitignore: false,
+            production: false,
+            allow_missing_package_manager: false,
+            future_flags: FutureFlags::default(),
+            color_config: ColorConfig::new(true),
+            root_turbo_json_path: repo_root.join_component("turbo.json"),
+        };
+        crate::prune(input, CommandEventBuilder::new("prune"))
+            .await
+            .unwrap();
+
+        let out_ws = repo_root.join_components(&["out", "pnpm-workspace.yaml"]);
+        assert!(out_ws.symlink_metadata().unwrap().file_type().is_file());
+
+        // Also verify a vlt repo falling back to a symlinked pnpm-workspace.yaml
+        // (copied directly by `Prune::copy_file`) succeeds without `--docker`.
+        let vlt_dir = tempfile::tempdir().unwrap();
+        let vlt_root = AbsoluteSystemPathBuf::try_from(vlt_dir.path()).unwrap();
+        vlt_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "root", "packageManager": "vlt@1.9.0"}"#)
+            .unwrap();
+        vlt_root
+            .join_component("real-workspace.yaml")
+            .create_with_contents("packages:\n  - \"apps/*\"\n")
+            .unwrap();
+        std::os::unix::fs::symlink(
+            "real-workspace.yaml",
+            vlt_dir.path().join("pnpm-workspace.yaml"),
+        )
+        .unwrap();
+        vlt_root
+            .join_component("vlt-lock.json")
+            .create_with_contents(
+                r#"{"lockfileVersion": 1, "options": {}, "nodes": {}, "edges": {}}"#,
+            )
+            .unwrap();
+        vlt_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"tasks": {"build": {}}}"#)
+            .unwrap();
+        let vlt_app = vlt_root.join_components(&["apps", "web"]);
+        vlt_app.create_dir_all().unwrap();
+        vlt_app
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "web", "version": "1.0.0"}"#)
+            .unwrap();
+
+        let vlt_input = PruneInput {
+            repo_root: vlt_root.clone(),
+            scope: vec!["web".to_string()],
+            docker: false,
+            output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+            use_gitignore: false,
+            production: false,
+            allow_missing_package_manager: false,
+            future_flags: FutureFlags::default(),
+            color_config: ColorConfig::new(true),
+            root_turbo_json_path: vlt_root.join_component("turbo.json"),
+        };
+        crate::prune(vlt_input, CommandEventBuilder::new("prune"))
+            .await
+            .unwrap();
+
+        let vlt_out_ws = vlt_root.join_components(&["out", "pnpm-workspace.yaml"]);
+        assert!(
+            vlt_out_ws
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }
