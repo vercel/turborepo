@@ -708,6 +708,86 @@ describe("turbo-trace-has-work", () => {
         });
       });
 
+      // Probes: each fails today. `TURBO_TRACE_PROBES=1` runs them.
+      const probe = process.env.TURBO_TRACE_PROBES ? it : it.skip;
+
+      // Jest fails a shard that holds no test file. The plugin sets
+      // `passWithNoTests`, and its sequencer sees an empty list only when
+      // the run collected none.
+      probe("fails as jest does when the shard of the run is empty", () => {
+        if ((jestVersion?.[0] ?? 0) < 28) {
+          return;
+        }
+        expect(run("jest", ["--shard=9/9"], {}).status).toBe(1);
+        expect(run("jest", ["--shard=9/9"], env).status).toBe(1);
+      });
+
+      // A sequencer on the command line replaces the plugin's, and the
+      // `passWithNoTests` that `withTurboTrace` set stays.
+      probe("fails as jest does when the command names a sequencer and the run finds no test file", () => {
+        const args = [
+          "no-such-directory",
+          "--testSequencer",
+          "<rootDir>/own-sequencer.js"
+        ];
+        expect(run("jest", args, {}).status).toBe(1);
+        expect(run("jest", args, env).status).toBe(1);
+      });
+
+      /** Jest, started by a program of its own with `args`. */
+      const started = (args: string[], set: Record<string, string>) => {
+        const cwd = join(repo, "jest");
+        rmSync(join(repo, "ran"), { force: true });
+        // A file, not `node -e`: jest's workers inherit the options of node.
+        const program = join(repo, "start-jest.js");
+        writeFileSync(
+          program,
+          `require(${JSON.stringify(
+            join(runners, "node_modules/jest")
+          )}).run(${JSON.stringify(args)});\n`
+        );
+        const result = spawnSync(process.execPath, [program], {
+          cwd,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME,
+            CI: "1",
+            RAN: join(repo, "ran"),
+            ...Object.fromEntries(
+              Object.entries(set).map(([key, value]) => [key, join(repo, value)])
+            )
+          },
+          timeout: 60_000
+        });
+        const ran = existsSync(join(repo, "ran"))
+          ? readFileSync(join(repo, "ran"), "utf8").trim().split("\n")
+          : [];
+        return {
+          output: result.stdout + result.stderr,
+          ran: ran.map((file) => file.slice(cwd.length + 1)).sort(),
+          status: result.status
+        };
+      };
+
+      // A program that starts jest itself (`require("jest").run([...])`)
+      // hands it options that are not on the command line of the process.
+      // Before jest 30 the plugin does not see them.
+      probe("keeps every file when a program starts jest with coverage and a threshold", () => {
+        const args = [
+          "--coverage",
+          "--coverageThreshold",
+          JSON.stringify({ global: { statements: 1 } })
+        ];
+        expect(started(args, env)).toMatchObject({ ran: every, status: 0 });
+      });
+
+      probe("passes as jest does when a program starts jest with `--passWithNoTests` and the run finds no test file", () => {
+        const args = ["no-such-directory", "--passWithNoTests"];
+        expect(started(args, {}).status).toBe(0);
+        expect(started(args, env).status).toBe(0);
+      });
+
       it("keeps every file when the document says nothing of a run of jest", () => {
         expect(
           run("jest", [], { TURBO_TRACE_SELECTION: "run-other.json" })
