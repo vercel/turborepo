@@ -3107,6 +3107,7 @@ mod task_io_context_tests {
             command_opt_out: false,
             experimental_ci: None,
             added_args: &[],
+            test_selection: None,
         }
         .calculate_task_hash()
         .unwrap()

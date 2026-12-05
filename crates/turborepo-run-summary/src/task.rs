@@ -375,6 +375,8 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             // instead (see the task factory).
             command: _,
             added_args: _,
+            // Not part of the definition a user wrote: it shows in the hash.
+            test_selection: _,
         } = value;
 
         let mut outputs = inclusions;

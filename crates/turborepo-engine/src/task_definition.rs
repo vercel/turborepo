@@ -126,6 +126,7 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
             command: None,
             // Never from turbo.json: the run adds them to an inferred command.
             added_args: Vec::new(),
+            test_selection: None,
         })
     }
 

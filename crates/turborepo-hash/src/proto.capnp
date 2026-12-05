@@ -26,6 +26,9 @@ struct TaskHashable {
     # The arguments the run adds to the command the toolchain resolves (the
     # `--exclude`s of the affected tests), empty when it adds none.
     addedArgs @15 :List(Text);
+    # The digest of the selection of test files the run hands the task's test
+    # runner, unset when it hands over none.
+    testSelection @16 :Text;
 
     enum EnvMode {
       loose @0;
