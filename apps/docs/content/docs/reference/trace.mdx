@@ -74,7 +74,8 @@ affected tests: acme-rust#test runs the tests of 2 of 14 crates
 | ----------------------------------- | ------------------------------------------------------------------------- |
 | Can affect the tests of some crates | `cargo test --workspace --locked --exclude <crate>` for every other crate |
 | Can affect no test                  | Nothing. The task has no command.                                         |
-| There are none, or they are unknown | `cargo test --workspace --locked`: every test                             |
+| There are none because the base is the commit that is checked out, or they are unknown | `cargo test --workspace --locked`: every test |
+| There are none although the base is another commit | Nothing: no file differs from the base, so no test is affected |
 
 The changes are those that [`turbo trace affected`](#turbo-trace-affected) reads without flags. They start at [`TURBO_SCM_BASE`](/docs/reference/system-environment-variables#turbo_scm_base), else at the base of the pull request or push in GitHub Actions, else at the merge base with `main`. They end at [`TURBO_SCM_HEAD`](/docs/reference/system-environment-variables#turbo_scm_head), else at the working tree. The changes are unknown when the base is not in the checkout, as in a shallow clone, and outside a git repository.
 
@@ -115,7 +116,14 @@ affected tests: docs#test runs 0 of 3 test files
 | Can affect some test files of the package | Its script. The runner drops the other test files.                         |
 | Can affect no test file of the package    | Its script. The runner drops every test file that `turbo trace` knows.     |
 | Can affect every test file of the package | Its script, as without the plugin                                          |
-| There are none, or they are unknown       | Its script, as without the plugin                                          |
+| There are none because the base is the commit that is checked out, or they are unknown | Its script, as without the plugin |
+| There are none although the base is another commit | Its script. The runner drops every test file that `turbo trace` knows. |
+
+A run on your default branch compares the commit that is checked out with itself: there is nothing to select with, and every test runs. When the base is another commit and no file differs from it (a merge that brings nothing, a change and the commit that takes it back), the comparison was made and no test is affected. `turbo run` says which it was:
+
+```txt title="Output (stderr)"
+affected tests: no file differs from the base of the changes, so no test is affected by them
+```
 
 A script always runs, and runs as you wrote it. The runner keeps every test file that the selection does not list: test files outside the package's directory, type tests, files that git ignores. Whatever else the script does still happens: `pretest` and `posttest` scripts, other commands, a wrapper that checks something before it starts the runner.
 
@@ -132,10 +140,9 @@ A task is handed a selection when all of these hold:
 | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The directory the runner was started in                  | It is not the package's directory.                                                                                                                                         |
 | The configuration the runner resolved                    | It differs from what the package's configuration file alone resolves to, in any value that can change what a test loads or which files are tests: setup files, roots, transforms, aliases, the test environment, the patterns of test files, the configuration file itself. |
-| What the resolved configuration names                    | A value names a file or a directory of the repository that `turbo trace` did not read from the configuration: a setup file whose path is computed, a directory that modules are found in (`modulePaths`, `moduleDirectories`, `NODE_PATH`), a reporter of the repository, code in a string that imports a file (`esbuild.jsxInject`). |
+| What the resolved configuration names                    | A value names a file or a directory of the repository that `turbo trace` did not read from the configuration: a setup file whose path is computed, a directory that modules are found in (`modulePaths`, `moduleDirectories`, `NODE_PATH`), a reporter whose path is computed, code in a string that imports a file (`esbuild.jsxInject`). |
 | The options of `node` (`NODE_OPTIONS`, `process.execArgv`) | A module is preloaded (`--require`, `--import`) that `turbo trace` does not know and that you did not vouch for, or an option is not one of a short list that loads nothing, such as `--max-old-space-size`. A loader (`--loader`) and `--conditions` always keep every test file. |
 | Coverage                                                 | Coverage is measured and a threshold is set (see below).                                                                                                                   |
-| The conditions of `exports`                              | The run resolves with a condition that a `package.json` of your workspace names and `turbo trace` does not resolve with, or the other way round (see below).               |
 | How test files are compiled                              | ts-jest checks types (see below).                                                                                                                                          |
 
 Options that cannot change what a test loads are not compared: reporters, coverage, workers, timeouts, `--ci`, `--silent`, `--bail`, and what only leaves test files out (a path on the command line, a shard). A value the plugin does not know counts as one that can.
@@ -170,13 +177,17 @@ export default defineConfig({
 
 The plugin goes by what the preloaded module resolves to, however the run names it: `some-agent/register`, or the absolute path that a wrapper of another package resolved it to. Its real path, after links, must be inside `node_modules/some-agent` (in any layout, also pnpm's store).
 
-A package you vouch for is still refused when your lockfile does not show it as installed from a registry. A package manager can copy a directory of your repository into `node_modules`: a `file:`, `link:` or `workspace:` dependency, `overrides` and `resolutions`, the `overrides` of `pnpm-workspace.yaml`, a hook of `.pnpmfile.cjs`. Each of them ends up in the lockfile, so the plugin reads that (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`) and no manifest. Without a lockfile, no package is accepted. A patch that an install applies without a change of the lockfile (`patch-package`) changes installed code too, so a changed file in a `patches` directory runs every test of every jest and vitest task.
+A package you vouch for is still refused when your lockfile does not show it as installed from a registry. A package manager can copy a directory of your repository into `node_modules`: a `file:`, `link:` or `workspace:` dependency, `overrides` and `resolutions`, the `overrides` of `pnpm-workspace.yaml`, a hook of `.pnpmfile.cjs`. Each of them ends up in the lockfile, so the plugin reads that (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`) and no manifest. Without a lockfile, no package is accepted. In a `pnpm-lock.yaml` of two YAML documents, which pnpm 12 writes, the package is looked up in the second one, the lockfile of your workspace; the first is the lockfile of pnpm's own tooling. A patch that an install applies without a change of the lockfile (`patch-package`) changes installed code too, so a changed file in a `patches` directory runs every test of every jest and vitest task.
 
 **Coverage.** With fewer test files, less code is covered. When coverage is measured and a threshold is set (`coverageThreshold` of jest; `coverage.thresholds` of vitest, also `perFile`, `autoUpdate` and `100`), the plugin keeps every test file, so a threshold is met or missed as in a full run. Coverage without a threshold is narrowed: the report then covers the tests that ran, and coverage files that the task declares as `outputs` are cached under the hash of the narrowed task. With jest before 30, the plugin sees the configuration file and the words of jest's own command line. A program that starts jest itself (`require("jest").run([...])`) can measure coverage unseen, so before jest 30 every test file of such a run is kept.
 
 **A run that finds no test file.** A run fails for having no test file exactly when it does without the plugin: `jest test/integration` when no file matches, an empty shard, with your `passWithNoTests` or without. The plugin does not set that option for jest. When jest found test files and the plugin drops every one (`running 0 of 3 test files`), jest runs one test file of the plugin in their place, which passes and says `no test file of this run is affected by the change`. Vitest gets `passWithNoTests` only for the run in which the plugin dropped a file and vitest had collected enough files to pass by itself.
 
-**Conditions of `exports`.** `turbo trace` resolves `exports` and `imports` with the conditions `node`, `import`, `require` and `default`. A run can resolve with others: jsdom adds `browser`, vite adds `module` and `development`, `testEnvironmentOptions.customExportConditions` and vite's `resolve.conditions` add any. That gives another file of your repository only through a condition that a `package.json` of your workspace's packages names. When such a condition is in force in the run and not for `turbo trace`, or the other way round, the plugin keeps every test file. With a test environment whose conditions it cannot tell, or a `@jest-environment` comment in a test file, it does so whenever a manifest names a condition other than `default`, `import`, `require` and `types`. Jest 27 does not read `exports`; nothing is checked there.
+**Conditions of `exports`.** A run can resolve `exports` and `imports` with conditions of its own: jsdom adds `browser`, vite adds `module` and `development`, `testEnvironmentOptions.customExportConditions` and vite's `resolve.conditions` add any. `turbo trace` follows the file behind every condition branch of the `exports` and `imports` of your workspace's packages, so a change behind any branch selects the tests that import the package, and the plugin has no conditions to compare. The conditions of installed packages do not matter: their files change with the lockfile.
+
+**The options of a transformer.** A jest configuration built through a framework's factory (`next/jest`) can hand a transformer of your repository the framework's options, which name directories of the project (`pagesDir`). When `turbo trace` read the transformer file itself, so that every test of the run depends on it and on what it imports, the plugin does not look at the directories its options name: what that code reads is what `turbo trace` says of the file, as for any module. A transformer that reads the files of a directory which only its options name does so by a computed path, which `turbo trace` bounds by the package of the file. A file that the options name must be one `turbo trace` read. The root of the repository, the project's `rootDir` or the working directory in `testEnvironmentOptions` is not looked at either: it names no file.
+
+**A binary of your workspace that starts the runner.** `turbo trace` reads the source of a binary of a workspace package that a script runs. A change to it, to a file of its package that it imports, or to one it names by a path from its own location (`path.join(__dirname, "..", "reporter.js")`) selects every test the script starts. So a reporter of its package that the binary adds to every run (`--reporters=<file>`) is accounted for, and the run is narrowed. A reporter whose path the binary computes in another way keeps every test file.
 
 **ts-jest.** ts-jest reports the type errors of every file it compiles. Whether a file has one depends on every file your `tsconfig.json` includes, also a declaration file that nothing imports, and `turbo trace` follows imports. So the plugin keeps every test file under ts-jest, unless it only transpiles: `diagnostics: false`, `isolatedModules: true`, or `isolatedModules` in the tsconfig (ts-jest 29.1 and later). Check types in a task of its own.
 
@@ -197,7 +208,7 @@ The file that `turbo run` writes for a task lists the test files whose nearest p
 
 | Among your changes                                                                                                                        | Tasks that run every test  |
 | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| A file directly in the root directory that no file loads, such as `.npmrc` or `babel.config.js`                                           | Every jest and vitest task |
+| A file directly in the root directory that no file loads and that a tool of a test run finds by its name (see below), such as `.npmrc`, `babel.config.js` or `tsconfig.base.json` | Every jest and vitest task |
 | A file that no file loads, directly in a package's directory (`babel.config.js`, `.swcrc`, `.env`), or anywhere in the package when it is a data file (`config/values.json`) or is named like a tool's configuration: a dotfile, `*.config.*`, `*rc`, `*rc.*` (`src/.babelrc.js`) | The tasks of that package  |
 | A file of a package that the task's package depends on, when the task depends on tasks of its dependencies (`"dependsOn": ["^build"]`)    | That task                  |
 | A file in a `patches` directory                                                                                                           | Every jest and vitest task |
@@ -205,6 +216,14 @@ The file that `turbo run` writes for a task lists the test files whose nearest p
 ```txt title="Output (stderr)"
 affected tests: web#test runs every test: apps/web/babel.config.js changed, and nothing says what reads it
 affected tests: web#test runs every test: it depends on a task of packages/ui, which has changes
+```
+
+At the root, the names that count are those the tools of a JavaScript test run look for: the configuration of jest, vitest and vite, babel, swc, postcss and tailwind, `tsconfig*.json` and `jsconfig*.json`, browserslist, `.env*`, the files that pin the version of the runtime (`.nvmrc`, `.node-version`, `.tool-versions`), the files of the package managers, and any other dotfile, `*.config.*` or `*rc` file that is not on the list below. Other files at the root that nothing loads (data, a script) keep no test of a package: a test reads other directories through imports and paths that `turbo trace` follows.
+
+The files of tools that take no part in a test run keep no test anywhere, at the root or in a package: eslint, oxlint, biome, prettier, stylelint, markdownlint, cspell, knip, syncpack, lint-staged, husky, commitlint, renovate, `.github`, `.vscode`, `.idea`, `.devcontainer`, `.changeset`, `.dockerignore`. That list is an assumption: a test that reads such a file by a computed path is not selected for a change of it. When the assumption, or the rule for files at the root, decides for one of your changes, one line says so:
+
+```txt title="Output (stderr)"
+affected tests: knip.json and 1 more changed and nothing reads it: taken as read by no test (the files of tools outside a test run, and files at the root that no test tool finds by name)
 ```
 
 Documentation (`.md`, `.mdx`, `.txt`), a `LICENSE` and `.gitignore` do not count, and neither does a source file in a directory of the package that no file loads and that is not named like a tool's configuration (a script, an entry point). The last row means that with `"dependsOn": ["^build"]` on a test task, a change of a package runs every test of the packages that depend on it: a test can load what `build` writes, and `turbo trace` follows source files, not build outputs.
