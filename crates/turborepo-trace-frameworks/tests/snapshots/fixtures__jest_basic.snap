@@ -90,6 +90,8 @@ expression: r.json()
           ],
           "edges": [],
           "probes": [
+            "<fixture>/.browserslistrc",
+            "<fixture>/browserslist",
             "<fixture>/jest.config.ts",
             "<fixture>/jest.config.mjs",
             "<fixture>/jest.config.cjs",
@@ -98,6 +100,11 @@ expression: r.json()
             "<fixture>/jest.config.json"
           ],
           "memberships": [
+            {
+              "dir": "<fixture>",
+              "pattern": "**/.swcrc",
+              "reason": "SWC configuration"
+            },
             {
               "dir": "<fixture>",
               "pattern": "**/__mocks__/**",

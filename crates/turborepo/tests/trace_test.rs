@@ -4733,3 +4733,123 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// Configuration a jest transformer finds by itself: `babel.config.*`,
+// `.babelrc*`, `.swcrc` and the browserslist files are inputs of the tests the
+// transformer compiles, though no configuration names them.
+
+/// `trace_jest` with `math` on jest's default transformer (`babel-jest`) and
+/// `app` on `@swc/jest`, and the configuration files of both compilers.
+#[cfg(unix)]
+fn transformer_config_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    for (path, text) in [
+        ("babel.config.js", "module.exports = { presets: [] };\n"),
+        ("packages/math/.babelrc", "{ \"presets\": [] }\n"),
+        ("packages/math/src/.babelrc.json", "{ \"presets\": [] }\n"),
+        (".browserslistrc", "defaults\n"),
+        ("packages/app/.swcrc", "{ \"jsc\": {} }\n"),
+        (
+            "packages/app/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  transform: { \"^.+\\\\.js$\": \"@swc/jest\" \
+             },\n};\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_babel_configuration_selects_the_tests_babel_jest_compiles() {
+    let dir = transformer_config_fixture();
+    for changed in [
+        "babel.config.js",
+        "packages/math/.babelrc",
+        "packages/math/src/.babelrc.json",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+    }
+    // A configuration that appears is one too.
+    fs::write(dir.path().join("packages/math/test/.babelrc"), "{}\n").unwrap();
+    let selected = affected(dir.path(), &["--changed", "packages/math/test/.babelrc"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+    fs::write(dir.path().join("packages/math/babel.config.json"), "{}\n").unwrap();
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/babel.config.json"],
+    );
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_swc_configuration_selects_the_tests_swc_jest_compiles() {
+    let dir = transformer_config_fixture();
+    let selected = affected(dir.path(), &["--changed", "packages/app/.swcrc"]);
+    assert_selects(&selected, &[JEST_GREET, JEST_TOTAL], &[JEST_ADD, JEST_MUL]);
+    // Babel's files are none of its inputs.
+    let selected = affected(dir.path(), &["--changed", "babel.config.js"]);
+    assert_selects(&selected, &[], &[JEST_GREET]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_browserslist_file_selects_the_tests_of_both_compilers() {
+    let dir = transformer_config_fixture();
+    let selected = affected(dir.path(), &["--changed", ".browserslistrc"]);
+    assert_selects(
+        &selected,
+        &[JEST_ADD, JEST_MUL, JEST_GREET, JEST_TOTAL],
+        &[],
+    );
+}
+
+/// A vitest project that processes style sheets (`test.css`) hands them to
+/// PostCSS, which finds its configuration by itself: the configuration is an
+/// input of that project's tests. Without the option a style sheet is an empty
+/// module and the configuration is not read.
+#[cfg(unix)]
+#[test]
+fn a_postcss_configuration_selects_the_tests_of_a_project_that_processes_css() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_vitest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "packages/web/vitest.config.ts",
+            "import { defineConfig } from \"vitest/config\";\n\nexport default defineConfig({\n  \
+             test: {\n    include: [\"test/**/*.test.ts\"],\n    css: true,\n  },\n});\n",
+        ),
+        (
+            "packages/web/postcss.config.cjs",
+            "module.exports = { plugins: [] };\n",
+        ),
+        (
+            "packages/core/postcss.config.cjs",
+            "module.exports = { plugins: [] };\n",
+        ),
+        ("tailwind.config.js", "module.exports = { content: [] };\n"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    for changed in ["packages/web/postcss.config.cjs", "tailwind.config.js"] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[VITEST_FORMAT], &[VITEST_SLUG, VITEST_CLAMP]);
+    }
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/core/postcss.config.cjs"],
+    );
+    assert_selects(&selected, &[], &[VITEST_SLUG, VITEST_CLAMP, VITEST_FORMAT]);
+}
