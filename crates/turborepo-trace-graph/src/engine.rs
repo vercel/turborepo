@@ -59,6 +59,11 @@ enum Extra {
     Affected(AffectedReport),
 }
 
+struct CoveredScopes {
+    scopes: Vec<(NodeId, String, String, Option<Glob>)>,
+    by_dir: HashMap<String, Vec<usize>>,
+}
+
 /// Evaluates queries against a [`GraphView`].
 ///
 /// Indexes are built on first use and kept for later queries: the forward
@@ -77,8 +82,7 @@ pub struct Engine<'g, G: GraphView> {
     uncertain: OnceLock<Vec<NodeId>>,
     /// Scopes of covered first-party uncertainties (see
     /// [`Engine::covered_scopes`]).
-    #[allow(clippy::type_complexity)]
-    covered: OnceLock<Vec<(NodeId, String, String, Option<Glob>)>>,
+    covered: OnceLock<CoveredScopes>,
     queues: Mutex<Vec<Vec<u32>>>,
     parents: Mutex<Vec<Vec<u32>>>,
     bindings: HashMap<String, Value>,
@@ -204,12 +208,14 @@ impl<'g, G: GraphView> Engine<'g, G> {
         })
     }
 
-    /// The scopes of covered first-party uncertainties: `(node, dir, pattern,
-    /// glob)`, with `None` for an invalid pattern (it then covers
-    /// everything below `dir`, conservative).
-    fn covered_scopes(&self) -> &[(NodeId, String, String, Option<Glob>)] {
+    /// The scopes of covered first-party uncertainties indexed by normalized
+    /// directory: `(node, dir, pattern, glob)`, with `None` for an invalid
+    /// pattern (it then covers everything below `dir`, conservative).
+    fn covered_scopes(&self) -> &CoveredScopes {
         self.covered.get_or_init(|| {
-            let mut out = Vec::new();
+            let mut scopes = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut by_dir: HashMap<String, Vec<usize>> = HashMap::new();
             for &n in self.uncertain_nodes() {
                 if self.g.is_external(n) {
                     continue;
@@ -218,35 +224,65 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     if let Some(sc) = u.scope {
                         let dir = crate::mem::normalize(sc.dir).to_owned();
                         let pattern = sc.pattern.to_owned();
-                        if !out
-                            .iter()
-                            .any(|(m, d, p, _): &(NodeId, String, String, _)| {
-                                *m == n && *d == dir && *p == pattern
-                            })
-                        {
+                        if seen.insert((n, dir.clone(), pattern.clone())) {
+                            let idx = scopes.len();
                             let glob = Glob::new(&pattern).ok();
-                            out.push((n, dir, pattern, glob));
+                            by_dir.entry(dir.clone()).or_default().push(idx);
+                            scopes.push((n, dir, pattern, glob));
                         }
                     }
                 }
             }
-            out
+            CoveredScopes { scopes, by_dir }
         })
     }
 
     /// Calls `f(node, dir, pattern)` for every covered scope that contains
     /// `path`.
     pub fn match_scopes(&self, path: &str, f: &mut dyn FnMut(NodeId, &str, &str)) {
-        for (n, dir, pattern, glob) in self.covered_scopes() {
-            let rest = if dir.is_empty() {
-                Some(path)
-            } else {
-                path.strip_prefix(dir.as_str())
-                    .and_then(|r| r.strip_prefix('/'))
-            };
-            if let Some(rest) = rest
-                && glob.as_ref().is_none_or(|g| g.matches(rest))
+        let covered = self.covered_scopes();
+        if covered.scopes.is_empty() {
+            return;
+        }
+        // Check root-scoped entries (`dir == ""`) and every strict ancestor
+        // directory of `path` (`O(depth)` hash lookups instead of scanning all
+        // scopes linearly).
+        let mut matched_dirs: Vec<(&[usize], &str)> = Vec::new();
+        if let Some(indices) = covered.by_dir.get("") {
+            matched_dirs.push((indices.as_slice(), path));
+        }
+        for (slash, byte) in path.bytes().enumerate() {
+            if byte == b'/'
+                && let Some(indices) = covered.by_dir.get(&path[..slash])
             {
+                matched_dirs.push((indices.as_slice(), &path[slash + 1..]));
+            }
+        }
+        if matched_dirs.is_empty() {
+            return;
+        }
+        if matched_dirs.len() == 1 {
+            let (indices, rest) = matched_dirs[0];
+            for &idx in indices {
+                let (n, dir, pattern, glob) = &covered.scopes[idx];
+                if glob.as_ref().is_none_or(|g| g.matches(rest)) {
+                    f(*n, dir, pattern);
+                }
+            }
+            return;
+        }
+        // Preserve exact registration order when multiple ancestor directories
+        // declare scopes matching `path`.
+        let mut ordered: Vec<(usize, &str)> = Vec::new();
+        for (indices, rest) in matched_dirs {
+            for &idx in indices {
+                ordered.push((idx, rest));
+            }
+        }
+        ordered.sort_unstable_by_key(|&(idx, _)| idx);
+        for (idx, rest) in ordered {
+            let (n, dir, pattern, glob) = &covered.scopes[idx];
+            if glob.as_ref().is_none_or(|g| g.matches(rest)) {
                 f(*n, dir, pattern);
             }
         }

@@ -271,49 +271,118 @@ fn compile(p: &str) -> Result<Vec<Tok>, GlobError> {
 }
 
 fn match_toks(t: &[Tok], s: &[u8]) -> bool {
-    let Some((first, rest)) = t.split_first() else {
+    let Some(first) = t.first() else {
         return s.is_empty();
     };
-    match first {
-        Tok::Lit(l) => s.starts_with(l) && match_toks(rest, &s[l.len()..]),
-        Tok::Any => s.first().is_some_and(|&c| c != b'/') && match_toks(rest, &s[1..]),
-        Tok::Class { negated, ranges } => {
-            s.first().is_some_and(|&c| {
-                c != b'/' && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
-            }) && match_toks(rest, &s[1..])
-        }
-        Tok::Star => {
-            if rest.is_empty() {
-                return !s.contains(&b'/');
-            }
-            for i in 0..=s.len() {
-                if match_toks(rest, &s[i..]) {
-                    return true;
-                }
-                if i < s.len() && s[i] == b'/' {
-                    break;
-                }
-            }
-            false
-        }
-        Tok::DirStar => {
-            if match_toks(rest, s) {
-                return true;
-            }
-            for (i, &c) in s.iter().enumerate() {
-                if c == b'/' && match_toks(rest, &s[i + 1..]) {
-                    return true;
-                }
-            }
-            false
-        }
-        Tok::AnyAll => {
-            if rest.is_empty() {
-                return true;
-            }
-            (0..=s.len()).any(|i| match_toks(rest, &s[i..]))
-        }
+    // Fast rejection on leading literal prefix before initializing DP state.
+    if let Tok::Lit(l) = first
+        && !s.starts_with(l)
+    {
+        return false;
     }
+
+    let n = s.len() + 1;
+    // Use stack buffers for typical paths (< 256 bytes) to avoid heap
+    // allocation on every match, falling back to Vec for longer paths.
+    let mut stack_cur = [false; 256];
+    let mut stack_next = [false; 256];
+    let mut heap_cur;
+    let mut heap_next;
+    let (mut cur, mut next): (&mut [bool], &mut [bool]) = if n <= stack_cur.len() {
+        (&mut stack_cur[..n], &mut stack_next[..n])
+    } else {
+        heap_cur = vec![false; n];
+        heap_next = vec![false; n];
+        (&mut heap_cur[..], &mut heap_next[..])
+    };
+
+    cur[0] = true;
+
+    for (ti, tok) in t.iter().enumerate() {
+        if matches!(tok, Tok::AnyAll) && ti + 1 == t.len() {
+            return cur.iter().any(|&v| v);
+        }
+        next.fill(false);
+        let mut any = false;
+
+        match tok {
+            Tok::Lit(l) => {
+                let len = l.len();
+                if len <= s.len() {
+                    let limit = s.len() - len;
+                    for i in 0..=limit {
+                        if cur[i] && s[i..i + len] == l[..] {
+                            next[i + len] = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            Tok::Any => {
+                for i in 0..s.len() {
+                    if cur[i] && s[i] != b'/' {
+                        next[i + 1] = true;
+                        any = true;
+                    }
+                }
+            }
+            Tok::Class { negated, ranges } => {
+                for i in 0..s.len() {
+                    if cur[i] {
+                        let c = s[i];
+                        if c != b'/'
+                            && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
+                        {
+                            next[i + 1] = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            Tok::Star => {
+                let mut active = false;
+                for i in 0..n {
+                    if cur[i] {
+                        active = true;
+                    }
+                    if active {
+                        next[i] = true;
+                        any = true;
+                        if i < s.len() && s[i] == b'/' {
+                            active = false;
+                        }
+                    }
+                }
+            }
+            Tok::DirStar => {
+                let mut active = false;
+                for i in 0..n {
+                    if cur[i] {
+                        next[i] = true;
+                        any = true;
+                        active = true;
+                    }
+                    if active && i > 0 && s[i - 1] == b'/' {
+                        next[i] = true;
+                        any = true;
+                    }
+                }
+            }
+            Tok::AnyAll => {
+                if let Some(first_active) = cur.iter().position(|&v| v) {
+                    next[first_active..].fill(true);
+                    any = true;
+                }
+            }
+        }
+
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    cur[s.len()]
 }
 
 #[cfg(test)]

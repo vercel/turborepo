@@ -577,8 +577,30 @@ pub(crate) fn automaton_text(p: &TestPattern) -> String {
 }
 
 /// Matches a glob against a path (convenience for tests and callers).
+///
+/// Compiled regexes are cached per thread so hot per-file loops (such as
+/// Tailwind source scanning and Vitest config matching) do not recompile the
+/// same glob pattern on every candidate path.
 pub fn glob_matches(glob: &str, path: &str) -> bool {
-    Regex::new(&glob_to_regex(glob).0).is_ok_and(|r| r.is_match(path))
+    const CACHE_LIMIT: usize = 2048;
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<Regex>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(compiled) = cache.get(glob) {
+            return compiled.as_ref().is_some_and(|r| r.is_match(path));
+        }
+        let compiled = Regex::new(&glob_to_regex(glob).0).ok();
+        let matched = compiled.as_ref().is_some_and(|r| r.is_match(path));
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(glob.to_owned(), compiled);
+        matched
+    })
 }
 
 #[cfg(test)]
