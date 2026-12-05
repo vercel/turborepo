@@ -376,6 +376,20 @@ pub(crate) fn narrow(
         }
         planned.push((task, document));
     }
+    // The changed files that count for no test by an assumption of the
+    // guards: said once, so that the assumption is seen where it decides.
+    if let [first, rest @ ..] = affected_test_gaps::counted_for_no_test(selection).as_slice() {
+        let more = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" and {} more", rest.len())
+        };
+        note(format!(
+            "affected tests: {first}{more} changed and nothing reads it: taken as read by no test \
+             (the files of tools outside a test run, and files at the root that no test tool \
+             finds by name)"
+        ));
+    }
     read_runs(cx.repo_root.as_std_path(), &packages, &mut planned);
     for (task, document) in &planned {
         match write_document(&directory, document) {

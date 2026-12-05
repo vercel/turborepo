@@ -31,18 +31,32 @@ pub(crate) fn trace_gaps(
 }
 
 /// A changed file that no file of the graph reads keeps every test of the
-/// task when a tool the trace does not model can read it:
+/// task when a tool the trace does not model can read it.
+///
+/// In the task's own package:
 ///
 /// - a file the graph has no node for (data, a dotfile, the configuration of a
-///   tool in a format the trace does not parse), anywhere in the task's package
-///   or at the top of the repository;
-/// - a source file without an importer at the top of the package or of the
-///   repository (`babel.config.js`), or anywhere in the package when its name
-///   is that of a tool's configuration ([`tool_configuration`]:
-///   `src/.babelrc.js`, which babel reads for the files of `src`);
+///   tool in a format the trace does not parse), anywhere in the package;
+/// - a source file without an importer at the top of the package
+///   (`babel.config.js`), or anywhere in the package when its name is that of a
+///   tool's configuration ([`tool_configuration`]: `src/.babelrc.js`, which
+///   babel reads for the files of `src`);
 /// - a file without a reader that is no source code ([`source_code`]:
 ///   `config/values.json`, which a program can read by its path), anywhere in
 ///   the package.
+///
+/// At the top of the repository, for the task of another package: a file
+/// that the tools of a JavaScript test run find by its name
+/// ([`TEST_TOOLCHAIN`]), and a file named like the configuration of a tool
+/// ([`tool_configuration`]) that is not known to stay out of a test run. A
+/// test reads the files of other directories through imports and paths the
+/// trace follows, and by computed paths inside its own package: any other
+/// file at the top (data, a script nothing imports) is not found by a name.
+///
+/// Nowhere: a file of a tool that takes no part in a test run
+/// ([`not_in_a_test_run`]: a linter, a formatter, an editor, CI,
+/// documentation). That list is an assumption, and
+/// [`counted_for_no_test`] says when it decides.
 ///
 /// Any other source file without an importer in a directory of the package
 /// (a script, an entry point) is not read by a test: code runs when it is
@@ -54,19 +68,25 @@ fn gap<'p>(
     nearest: &dyn Fn(&'p str) -> &'p str,
     upstream: &BTreeSet<&str>,
 ) -> Option<String> {
-    let at_the_top = |path: &str| match path.rsplit_once('/') {
-        None => true,
+    let at_the_top_of_the_package = |path: &str| match path.rsplit_once('/') {
+        None => dir.is_empty(),
         Some((directory, _)) => directory == dir,
     };
+    let own = |path: &'p str| at_the_top_of_the_package(path) || nearest(path) == dir;
+    let at_the_root = |path: &str| !path.contains('/');
+    let found_by_name = |path: &str| test_toolchain(path) || tool_configuration(path);
     let unread = selection
         .unmatched_changes
         .iter()
-        .filter(|path| at_the_top(path) || nearest(path) == dir)
+        .filter(|path| own(path) || (at_the_root(path) && found_by_name(path)))
         .chain(selection.unread_changes.iter().filter(|path| {
-            at_the_top(path)
-                || (nearest(path) == dir && (tool_configuration(path) || !source_code(path)))
+            if own(path) {
+                at_the_top_of_the_package(path) || tool_configuration(path) || !source_code(path)
+            } else {
+                at_the_root(path) && found_by_name(path)
+            }
         }))
-        .find(|path| unmodelled(path));
+        .find(|path| !not_in_a_test_run(path));
     if let Some(path) = unread {
         return Some(format!("{path} changed, and nothing says what reads it"));
     }
@@ -87,18 +107,198 @@ fn gap<'p>(
         .map(|directory| format!("it depends on a task of {directory}, which has changes"))
 }
 
-const NOT_READ_BY_TESTS: &[&str] = &[
-    ".md",
-    ".mdx",
-    ".txt",
-    ".rst",
-    "LICENSE",
-    "NOTICE",
-    "CODEOWNERS",
-    ".gitignore",
-    ".gitattributes",
-    ".editorconfig",
+/// The changed files without a reader that the assumptions of [`gap`] count
+/// for no test, although a file of their kind kept every test before: the
+/// configuration of a tool that takes no part in a test run
+/// ([`TOOLS_OUTSIDE_TEST_RUNS`]), and a file at the top of the repository
+/// that no test tool finds by its name. Documentation and the files of
+/// git are not among them: nobody asks what reads those.
+pub(crate) fn counted_for_no_test(selection: &turborepo_trace::AffectedTests) -> Vec<&str> {
+    selection
+        .unmatched_changes
+        .iter()
+        .chain(&selection.unread_changes)
+        .map(String::as_str)
+        .filter(|path| {
+            if not_in_a_test_run(path) {
+                outside_test_runs(path, TOOLS_OUTSIDE_TEST_RUNS, TOOL_DIRECTORIES)
+            } else {
+                !path.contains('/') && !test_toolchain(path) && !tool_configuration(path)
+            }
+        })
+        .collect()
+}
+
+/// File names that the tools of a JavaScript test run look for by
+/// themselves, besides the names of [`tool_configuration`] (`*.config.*`,
+/// dotfiles, `*rc`), each with the tool that finds it. `*` stands for any
+/// characters.
+const TEST_TOOLCHAIN: &[(&str, &str)] = &[
+    // The runners, and what compiles the files of a test.
+    ("jest.config.*", "jest"),
+    ("jest.preset.*", "jest"),
+    ("vitest.config.*", "vitest"),
+    ("vitest.workspace.*", "vitest"),
+    ("vite.config.*", "vite"),
+    ("babel.config.*", "babel"),
+    (".babelrc", "babel"),
+    (".babelrc.*", "babel"),
+    (".swcrc", "swc"),
+    ("postcss.config.*", "postcss"),
+    (".postcssrc", "postcss"),
+    (".postcssrc.*", "postcss"),
+    ("tailwind.config.*", "tailwind"),
+    ("tsconfig.json", "typescript"),
+    ("tsconfig.*.json", "typescript"),
+    ("jsconfig.json", "typescript"),
+    ("jsconfig.*.json", "typescript"),
+    ("browserslist", "browserslist"),
+    (".browserslistrc", "browserslist"),
+    // What node and the runners take from the environment.
+    (".env", "node"),
+    (".env.*", "node"),
+    // The version of the runtime.
+    (".node-version", "node"),
+    (".nvmrc", "node"),
+    (".tool-versions", "node"),
+    // The package managers: what is installed, and how scripts run.
+    ("package.json", "package manager"),
+    (".npmrc", "package manager"),
+    (".yarnrc", "package manager"),
+    (".yarnrc.yml", "package manager"),
+    (".pnpmfile.cjs", "package manager"),
+    ("pnpm-workspace.yaml", "package manager"),
+    ("pnpm-lock.yaml", "package manager"),
+    ("package-lock.json", "package manager"),
+    ("npm-shrinkwrap.json", "package manager"),
+    ("yarn.lock", "package manager"),
+    ("bun.lock", "package manager"),
+    ("bun.lockb", "package manager"),
+    ("bunfig.toml", "package manager"),
 ];
+
+/// File names of tools that take no part in a test run, each with its
+/// tool: linters, formatters, checks of the repository's shape, hooks of
+/// git, bots. An assumption: a test that reads such a file by a computed
+/// path is not selected for a change of it.
+const TOOLS_OUTSIDE_TEST_RUNS: &[(&str, &str)] = &[
+    (".eslintrc", "eslint"),
+    (".eslintrc.*", "eslint"),
+    ("eslint.config.*", "eslint"),
+    (".eslintignore", "eslint"),
+    ("eslint-suppressions.json", "eslint"),
+    (".oxlintrc.json", "oxlint"),
+    ("oxlint.config.*", "oxlint"),
+    (".oxfmtrc.json", "oxfmt"),
+    (".oxfmtrc.jsonc", "oxfmt"),
+    ("biome.json", "biome"),
+    ("biome.jsonc", "biome"),
+    (".prettierrc", "prettier"),
+    (".prettierrc.*", "prettier"),
+    ("prettier.config.*", "prettier"),
+    (".prettierignore", "prettier"),
+    (".stylelintrc", "stylelint"),
+    (".stylelintrc.*", "stylelint"),
+    ("stylelint.config.*", "stylelint"),
+    (".stylelintignore", "stylelint"),
+    (".markdownlint.*", "markdownlint"),
+    (".markdownlintignore", "markdownlint"),
+    ("cspell.json", "cspell"),
+    (".cspell.json", "cspell"),
+    ("cspell.config.*", "cspell"),
+    ("knip.json", "knip"),
+    ("knip.jsonc", "knip"),
+    (".knip.json", "knip"),
+    (".knip.jsonc", "knip"),
+    ("knip.ts", "knip"),
+    ("knip.js", "knip"),
+    ("knip.config.*", "knip"),
+    (".syncpackrc", "syncpack"),
+    (".syncpackrc.*", "syncpack"),
+    ("syncpack.config.*", "syncpack"),
+    (".lintstagedrc", "lint-staged"),
+    (".lintstagedrc.*", "lint-staged"),
+    ("lint-staged.config.*", "lint-staged"),
+    (".commitlintrc", "commitlint"),
+    (".commitlintrc.*", "commitlint"),
+    ("commitlint.config.*", "commitlint"),
+    ("renovate.json", "renovate"),
+    ("renovate.json5", "renovate"),
+    (".renovaterc", "renovate"),
+    (".renovaterc.*", "renovate"),
+    (".dockerignore", "docker"),
+    (".vercelignore", "deployment"),
+];
+
+/// Directories of tools that take no part in a test run, anywhere on a
+/// path: editors, CI and bots, hooks of git, change notes.
+const TOOL_DIRECTORIES: &[&str] = &[
+    ".github",
+    ".vscode",
+    ".idea",
+    ".zed",
+    ".devcontainer",
+    ".husky",
+    ".changeset",
+];
+
+/// File names of what describes the repository to people and to git:
+/// documentation, licenses, owners, the files of git and of editors.
+const REPOSITORY_META: &[(&str, &str)] = &[
+    ("*.md", "documentation"),
+    ("*.mdx", "documentation"),
+    ("*.txt", "documentation"),
+    ("*.rst", "documentation"),
+    ("LICENSE", "license"),
+    ("LICENSE.*", "license"),
+    ("LICENSE-*", "license"),
+    ("LICENCE", "license"),
+    ("LICENCE.*", "license"),
+    ("COPYING", "license"),
+    ("NOTICE", "license"),
+    ("CODEOWNERS", "owners"),
+    (".gitignore", "git"),
+    (".gitattributes", "git"),
+    (".gitkeep", "git"),
+    (".git-blame-ignore-revs", "git"),
+    (".mailmap", "git"),
+    (".editorconfig", "editor"),
+];
+
+/// Whether `name` is `pattern`, in which one `*` stands for any characters.
+fn named_like(name: &str, pattern: &str) -> bool {
+    match pattern.split_once('*') {
+        None => name == pattern,
+        Some((start, end)) => {
+            name.len() >= start.len() + end.len() && name.starts_with(start) && name.ends_with(end)
+        }
+    }
+}
+
+/// Whether the file name of `path` is one of [`TEST_TOOLCHAIN`].
+fn test_toolchain(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    TEST_TOOLCHAIN
+        .iter()
+        .any(|(pattern, _)| named_like(name, pattern))
+}
+
+/// Whether `path` is a file of `names`, or in a directory of `directories`.
+fn outside_test_runs(path: &str, names: &[(&str, &str)], directories: &[&str]) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or(path);
+    names.iter().any(|(pattern, _)| named_like(name, pattern))
+        || parts.any(|directory| directories.contains(&directory))
+}
+
+/// Whether `path` is a file that takes no part in a test run: of a tool of
+/// [`TOOLS_OUTSIDE_TEST_RUNS`] or [`TOOL_DIRECTORIES`], or of
+/// [`REPOSITORY_META`]. A name of [`TEST_TOOLCHAIN`] never is.
+fn not_in_a_test_run(path: &str) -> bool {
+    !test_toolchain(path)
+        && (outside_test_runs(path, TOOLS_OUTSIDE_TEST_RUNS, TOOL_DIRECTORIES)
+            || outside_test_runs(path, REPOSITORY_META, &[]))
+}
 
 /// Whether the file name of `path` is one that tools look for as their
 /// configuration: a dotfile, `*.config.*`, `*rc` and `*rc.*`.
@@ -121,13 +321,6 @@ fn source_code(path: &str) -> bool {
         ]
         .contains(&extension)
     })
-}
-
-fn unmodelled(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    !NOT_READ_BY_TESTS
-        .iter()
-        .any(|known| name == *known || (known.starts_with('.') && name.ends_with(known)))
 }
 
 fn upstream<'d>(
@@ -217,7 +410,6 @@ mod tests {
             // A tool's configuration in a directory of the package.
             "packages/math/src/.babelrc.js",
             "packages/math/src/deep/.babelrc.cjs",
-            "packages/math/test/.eslintrc.js",
             "packages/math/src/postcss.config.mjs",
             "packages/math/src/toolrc.ts",
             "packages/math/src/.hidden.js",
@@ -227,6 +419,171 @@ mod tests {
         ] {
             assert!(math(&changes(&[], &[path], &[path]), &[]), "{path}");
         }
+    }
+
+    /// At the top of the repository, for the task of a package: what the
+    /// tools of a test run find by name, one of each kind of
+    /// [`TEST_TOOLCHAIN`], and a name of configuration that no list knows.
+    #[test]
+    fn a_changed_file_at_the_root_that_a_test_tool_finds_by_name_runs_every_test() {
+        for path in [
+            "jest.config.ts",
+            "jest.preset.js",
+            "vitest.workspace.ts",
+            "vitest.config.mts",
+            "vite.config.ts",
+            "babel.config.json",
+            ".babelrc",
+            ".babelrc.json",
+            ".swcrc",
+            "postcss.config.cjs",
+            ".postcssrc.json",
+            "tailwind.config.ts",
+            "tsconfig.json",
+            "tsconfig.base.json",
+            "jsconfig.json",
+            "browserslist",
+            ".browserslistrc",
+            ".env",
+            ".env.test",
+            ".node-version",
+            ".nvmrc",
+            ".tool-versions",
+            ".npmrc",
+            ".yarnrc.yml",
+            ".pnpmfile.cjs",
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+            "bunfig.toml",
+            // Names no list has: a dotfile, `*.config.*`, `*rc`.
+            ".toolrc",
+            "tool.config.json",
+            ".hidden",
+            "newtool.config.yaml",
+        ] {
+            assert!(math(&changes(&[path], &[], &[path]), &[]), "{path}");
+            assert!(math(&changes(&[], &[path], &[path]), &[]), "{path}");
+            assert!(
+                counted_for_no_test(&changes(&[path], &[], &[path])).is_empty(),
+                "{path}"
+            );
+        }
+        // Every pattern of the list is a name the guard takes.
+        for (pattern, tool) in TEST_TOOLCHAIN {
+            let name = pattern.replace('*', "x");
+            assert!(test_toolchain(&name), "{name} ({tool})");
+            assert!(!not_in_a_test_run(&name), "{name} ({tool})");
+            assert!(math(&changes(&[&name], &[], &[&name]), &[]), "{name}");
+        }
+    }
+
+    /// The files of tools that take no part in a test run keep no test,
+    /// at the root, in the package and below it: one of each tool, and
+    /// every pattern of the lists.
+    #[test]
+    fn a_changed_file_of_a_tool_outside_test_runs_does_not() {
+        for path in [
+            ".eslintrc.json",
+            "eslint.config.mjs",
+            "eslint-suppressions.json",
+            ".oxlintrc.json",
+            "biome.jsonc",
+            ".prettierrc",
+            "prettier.config.js",
+            ".prettierignore",
+            "knip.json",
+            "knip.config.ts",
+            ".syncpackrc.json",
+            ".lintstagedrc.json",
+            "lint-staged.config.js",
+            ".husky/pre-commit",
+            "commitlint.config.js",
+            "renovate.json",
+            ".github/dependabot.yml",
+            ".github/workflows/test.yml",
+            ".editorconfig",
+            ".gitattributes",
+            "CODEOWNERS",
+            ".changeset/config.json",
+            ".changeset/odd-cats-run.md",
+            ".vscode/settings.json",
+            "LICENSE",
+            "LICENSE.md",
+            "packages/math/.eslintrc.js",
+            "packages/math/test/.eslintrc.js",
+            "packages/math/.prettierrc.json",
+            "packages/math/knip.json",
+            "packages/math/.vscode/launch.json",
+        ] {
+            assert!(!math(&changes(&[path], &[], &[path]), &[]), "{path}");
+            assert!(!math(&changes(&[], &[path], &[path]), &[]), "{path}");
+        }
+        for (pattern, tool) in TOOLS_OUTSIDE_TEST_RUNS.iter().chain(REPOSITORY_META) {
+            let name = pattern.replace('*', "x");
+            assert!(not_in_a_test_run(&name), "{name} ({tool})");
+            for path in [name.clone(), format!("packages/math/{name}")] {
+                assert!(!math(&changes(&[&path], &[], &[&path]), &[]), "{path}");
+            }
+        }
+        for directory in TOOL_DIRECTORIES {
+            let path = format!("{directory}/file.json");
+            assert!(!math(&changes(&[&path], &[], &[&path]), &[]), "{path}");
+        }
+        // No name is on both lists.
+        for (pattern, _) in TEST_TOOLCHAIN {
+            let name = pattern.replace('*', "x");
+            assert!(
+                !outside_test_runs(&name, TOOLS_OUTSIDE_TEST_RUNS, TOOL_DIRECTORIES)
+                    && !outside_test_runs(&name, REPOSITORY_META, &[]),
+                "{name}"
+            );
+        }
+    }
+
+    /// At the top of the repository, a file that no test tool finds by its
+    /// name keeps no test of a package: data, a script nothing imports. In
+    /// the task's own package, and for the task of the root package, it
+    /// does as before.
+    #[test]
+    fn a_changed_file_at_the_root_without_a_name_tools_look_for_does_not() {
+        for path in ["suppressions.json", "values.yaml", "Makefile", "Dockerfile"] {
+            let changed = changes(&[path], &[], &[path]);
+            assert!(!math(&changed, &[]), "{path}");
+            assert_eq!(counted_for_no_test(&changed), [path]);
+            // The task of the root package: the file is in its package.
+            assert!(
+                gap(&changed, "", &nearest, &BTreeSet::new()).is_some(),
+                "{path}"
+            );
+        }
+        for path in ["check.js", "release.mjs"] {
+            let changed = changes(&[], &[path], &[path]);
+            assert!(!math(&changed, &[]), "{path}");
+            assert!(
+                gap(&changed, "", &nearest, &BTreeSet::new()).is_some(),
+                "{path}"
+            );
+        }
+        // Said once for the run: the files of tools on the list, and not
+        // documentation.
+        let changed = changes(
+            &[
+                "knip.json",
+                "README.md",
+                ".gitignore",
+                "packages/math/.eslintrc.json",
+            ],
+            &["eslint.config.mjs", "packages/math/src/unused.ts"],
+            &[],
+        );
+        assert_eq!(
+            counted_for_no_test(&changed),
+            [
+                "knip.json",
+                "packages/math/.eslintrc.json",
+                "eslint.config.mjs"
+            ]
+        );
     }
 
     #[test]

@@ -822,6 +822,27 @@ fn a_changed_file_without_a_reader_narrows_nothing_in_its_package() {
         assert!(planned.selections.contains_key(task), "{task}");
     }
 
+    // At the top of the repository: the configuration of a tool that takes
+    // no part in a test run, and data that no test tool finds by a name,
+    // leave the tasks narrowed, and one line says what was assumed.
+    write(dir, "knip.json", "{}\n");
+    write(dir, "lint-suppressions.json", "{}\n");
+    let planned = plan(dir, &[]);
+    for task in ["math#test", "web#test", "shapes#test"] {
+        assert!(planned.selections.contains_key(task), "{task}");
+    }
+    assert!(
+        planned.stderr.contains(
+            "affected tests: knip.json and 1 more changed and nothing reads it: taken as read by \
+             no test"
+        ),
+        "{}",
+        planned.stderr
+    );
+    fs::remove_file(dir.join("knip.json")).unwrap();
+    fs::remove_file(dir.join("lint-suppressions.json")).unwrap();
+
+    // The configuration of a tool of the test run does not.
     write(dir, ".swcrc", "{ \"jsc\": {} }\n");
     let full = full_plan(dir);
     let planned = plan(dir, &[]);
