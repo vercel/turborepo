@@ -145,6 +145,7 @@ mod overlay;
 mod tsconfig;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -304,6 +305,9 @@ pub struct JsResolver {
     /// The condition sets that reach each branch of the `exports` and of the
     /// `imports` of a first-party manifest ([`JsResolver::every_branch`]).
     branch_sets: DashMap<PathBuf, Arc<[Vec<Vec<String>>; 2]>>,
+    /// What each first-party manifest says of entry files besides `exports`
+    /// ([`JsResolver::every_main_field`]).
+    entry_fields: DashMap<PathBuf, Arc<EntryFields>>,
     /// `browser` is one of the conditions: apply `package.json` `browser`
     /// remappings.
     browser: bool,
@@ -413,6 +417,7 @@ impl JsResolver {
             cond_variants: DashMap::new(),
             first_party_branches: trace.first_party_branches,
             branch_sets: DashMap::new(),
+            entry_fields: DashMap::new(),
             browser,
         }
     }
@@ -1090,6 +1095,9 @@ impl JsResolver {
         {
             self.every_branch(spec, system, cx, &mut res);
         }
+        if self.first_party_branches && matches!(r.base, Base::FileDir) {
+            self.every_main_field(spec, cx, &mut res);
+        }
         if (is_package_spec(spec) || spec.starts_with('#'))
             && res.targets.iter().any(|t| matches!(t, Target::File(_)))
             && self.mentions_module_sync(spec, &res, cx)
@@ -1262,6 +1270,158 @@ impl JsResolver {
             let Ok(found) = found else { continue };
             self.add_file_target(&normalize(found.path()), cx, res);
         }
+    }
+
+    /// A first-party package without `exports` is entered through a field of
+    /// its manifest, and which field a run takes is decided by the runner:
+    /// node and jest take `main`, a bundler takes the first of a list of its
+    /// configuration that the manifest has (vite's `resolve.mainFields`:
+    /// `browser`, `module`, `jsnext:main`, `jsnext`). A reference to the name
+    /// of such a package, or to its directory by a path, therefore depends on
+    /// the file behind **each** of [`FIRST_PARTY_MAIN_FIELDS`] that the
+    /// manifest has.
+    ///
+    /// A `browser` field that is an object replaces files and modules of the
+    /// package for a run that takes that field: a reference from a first-party
+    /// file also depends on what the object puts in the place of the file it
+    /// resolves to, and of the module it names. An installed package is not
+    /// expanded: its files change with the lockfile.
+    fn every_main_field(&self, spec: &str, cx: &ResolveCx<'_>, res: &mut Resolution) {
+        let fs = cx.fs;
+        if record::pause(|| in_node_modules(fs, cx.from_path)) {
+            return;
+        }
+        // The entry of a package, by each field: of the package that a link of
+        // the package manager leads to, and of a directory with a manifest that
+        // a path names (a workspace that is not installed is entered that way,
+        // from a file of the package the lockfile links).
+        let entered = record::pause(|| {
+            if is_package_spec(spec) {
+                if package_name(spec) != spec {
+                    return None;
+                }
+                let dir = assets::find_package_dir(cx, cx.from_dir, spec)?;
+                let manifest = dir.join("package.json");
+                // The files of the package by their real paths.
+                (!self.is_third_party(&manifest, cx))
+                    .then(|| fs.canonicalize(&manifest).path.to_path_buf())
+            } else if spec.starts_with('.') {
+                let manifest = normalize(&cx.from_dir.join(spec)).join("package.json");
+                fs.is_file(&manifest).then_some(manifest)
+            } else {
+                None
+            }
+        });
+        if let Some(manifest) = entered {
+            let fields = self.entry_fields_of(fs, &manifest);
+            let dir = manifest.parent().unwrap_or(Path::new(""));
+            for value in &fields.main {
+                // As a bundler finds the file a field names: the path, with
+                // an extension, or the index of a directory.
+                let named = normalize(&dir.join(value));
+                let found = std::iter::once(named.clone())
+                    .chain(MAIN_FIELD_EXTENSIONS.iter().flat_map(|extension| {
+                        let mut with = named.clone().into_os_string();
+                        with.push(extension);
+                        [PathBuf::from(with), named.join(format!("index{extension}"))]
+                    }))
+                    .find(|candidate| fs.is_file(candidate));
+                if let Some(found) = found {
+                    self.add_file_target(&found, cx, res);
+                }
+            }
+        }
+        if is_package_spec(spec) {
+            // The module that the importing package's `browser` object replaces.
+            let own = record::pause(|| self.nearest_package_json_memo(fs, cx.from_dir));
+            if let Some(own) = own {
+                let fields = self.entry_fields_of(fs, &own);
+                if let (Some(to), Some(dir)) = (fields.browser.get(spec), own.parent()) {
+                    let target = normalize(&dir.join(to));
+                    if fs.is_file(&target) {
+                        self.add_file_target(&target, cx, res);
+                    }
+                }
+            }
+        }
+        // The files that the `browser` object of a target's package replaces.
+        let files: Vec<PathBuf> = res
+            .targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::File(id) => cx.interner.try_path(*id).map(|p| p.to_path_buf()),
+                _ => None,
+            })
+            .collect();
+        for file in files {
+            let manifest = record::pause(|| {
+                if in_node_modules(fs, &file) {
+                    return None;
+                }
+                self.nearest_package_json_memo(fs, file.parent()?)
+            });
+            let Some(manifest) = manifest else { continue };
+            let fields = self.entry_fields_of(fs, &manifest);
+            if fields.browser.is_empty() {
+                continue;
+            }
+            let Some(dir) = manifest.parent() else {
+                continue;
+            };
+            let Ok(rel) = file.strip_prefix(dir) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy();
+            // As it is written, and without the extension.
+            let stem = rel.rsplit_once('.').map_or(&*rel, |(stem, _)| stem);
+            let keys = [
+                format!("./{rel}"),
+                rel.to_string(),
+                format!("./{stem}"),
+                stem.to_owned(),
+            ];
+            if let Some(to) = keys.iter().find_map(|k| fields.browser.get(k.as_str())) {
+                let target = normalize(&dir.join(to));
+                if fs.is_file(&target) {
+                    self.add_file_target(&target, cx, res);
+                }
+            }
+        }
+    }
+
+    /// The entry fields of the manifest at `manifest`, read once.
+    fn entry_fields_of(&self, fs: &DirCache, manifest: &Path) -> Arc<EntryFields> {
+        if let Some(found) = self.entry_fields.get(manifest) {
+            return found.clone();
+        }
+        let json = record::pause(|| fs.read_manifest(manifest))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let mut fields = EntryFields::default();
+        if let Some(json) = &json {
+            let main = json.get("main").and_then(|v| v.as_str());
+            // `exports` decide the entry of a package that has them.
+            if json.get("exports").is_none() {
+                for field in FIRST_PARTY_MAIN_FIELDS {
+                    let value = json.get(*field).and_then(|v| v.as_str());
+                    if let Some(value) =
+                        value.filter(|value| *field != "main" && Some(*value) != main)
+                    {
+                        fields.main.push(value.to_owned());
+                    }
+                }
+            }
+            if let Some(map) = json.get("browser").and_then(|v| v.as_object()) {
+                fields.browser = map
+                    .iter()
+                    .filter_map(|(from, to)| Some((from.clone(), to.as_str()?.to_owned())))
+                    .collect();
+            }
+        }
+        let fields = Arc::new(fields);
+        self.entry_fields
+            .insert(manifest.to_path_buf(), fields.clone());
+        fields
     }
 
     /// Whether the manifest that maps `spec` (the package root's for a bare
@@ -2172,6 +2332,27 @@ fn collect_conditions(v: &serde_json::Value, out: &mut Vec<String>) {
         serde_json::Value::Array(a) => a.iter().for_each(|v| collect_conditions(v, out)),
         _ => {}
     }
+}
+
+/// The manifest fields that name the entry file of a package without
+/// `exports`, each of which a reference to a first-party package follows
+/// ([`JsResolver::every_main_field`]): node's and jest's `main`, and the
+/// fields that bundlers put in front of it.
+pub const FIRST_PARTY_MAIN_FIELDS: &[&str] =
+    &["browser", "module", "jsnext:main", "jsnext", "main"];
+
+/// The extensions a file that a main field names can be written without.
+const MAIN_FIELD_EXTENSIONS: &[&str] =
+    &[".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"];
+
+/// What a manifest says of entry files besides `exports`.
+#[derive(Default)]
+struct EntryFields {
+    /// What the fields of [`FIRST_PARTY_MAIN_FIELDS`] other than `main` name,
+    /// when it is not what `main` names. Empty with `exports`.
+    main: Vec<String>,
+    /// The `browser` object: what replaces a file or a module, by its key.
+    browser: HashMap<String, String>,
 }
 
 /// The chains of condition names that lead to a target in an `exports` or

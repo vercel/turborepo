@@ -5992,6 +5992,121 @@ fn a_file_behind_an_import_condition_of_a_package_selects_its_importers() {
 }
 
 // ---------------------------------------------------------------------------
+// A workspace package without `exports` is entered through a field of its
+// manifest: node and jest take `main`, a bundler the first field of a list of
+// its configuration (vite's `resolve.mainFields`). An import of the package
+// depends on the file behind each of these fields, and on what a `browser`
+// object puts in the place of a file.
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_a_main_field_of_a_workspace_package_selects_its_importers() {
+    for linked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        setup::copy_fixture("trace_jest", dir.path()).unwrap();
+        let manifest = dir.path().join("packages/math/package.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        json["module"] = "./src/module.mjs".into();
+        json["browser"] = "./src/browser.js".into();
+        json["jsnext:main"] = "./src/next.js".into();
+        json["jsnext"] = "./src/old.js".into();
+        fs::write(&manifest, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        for (path, text) in [
+            (
+                "packages/math/src/module.mjs",
+                "export * from \"./index.js\";\n",
+            ),
+            (
+                "packages/math/src/browser.js",
+                "module.exports = require(\"./index.js\");\n",
+            ),
+            (
+                "packages/math/src/next.js",
+                "module.exports = require(\"./index.js\");\n",
+            ),
+            (
+                "packages/math/src/old.js",
+                "module.exports = require(\"./index.js\");\n",
+            ),
+            // No field names it.
+            ("packages/math/src/other.js", "module.exports = 1;\n"),
+        ] {
+            fs::write(dir.path().join(path), text).unwrap();
+        }
+        if linked {
+            fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+            std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math"))
+                .unwrap();
+        }
+        setup::setup_git(dir.path()).unwrap();
+        for changed in [
+            "packages/math/src/module.mjs",
+            "packages/math/src/browser.js",
+            "packages/math/src/next.js",
+            "packages/math/src/old.js",
+            "packages/math/src/index.js",
+        ] {
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(
+                selected.contains(JEST_TOTAL),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+            assert!(
+                !selected.contains(JEST_GREET),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+        }
+        let selected = affected(dir.path(), &["--changed", "packages/math/src/other.js"]);
+        assert!(
+            !selected.contains(JEST_TOTAL),
+            "linked {linked}: {selected:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_browser_field_puts_in_the_place_of_another_selects_its_importers() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let manifest = dir.path().join("packages/math/package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    json["browser"] = serde_json::json!({
+        "./src/index.js": "./src/index.browser.js",
+        "./src/mul": "./src/mul.browser.js",
+        "./src/none.js": false
+    });
+    fs::write(&manifest, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    for (path, text) in [
+        (
+            "packages/math/src/index.browser.js",
+            "module.exports = require(\"./add.js\");\n",
+        ),
+        ("packages/math/src/mul.browser.js", "module.exports = 1;\n"),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    // The entry of the package, for the test of another package.
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/src/index.browser.js"],
+    );
+    assert!(selected.contains(JEST_TOTAL), "{selected:?}");
+    assert!(!selected.contains(JEST_GREET), "{selected:?}");
+    // A file of the package, for the package's own test that imports the
+    // file it replaces by a path.
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/src/mul.browser.js"],
+    );
+    assert!(selected.contains(JEST_MUL), "{selected:?}");
+    assert!(!selected.contains(JEST_ADD), "{selected:?}");
+}
+
+// ---------------------------------------------------------------------------
 // A reporter that is a file of the repository runs in the runner with every
 // test of the project, and one that throws fails the run: the file and what it
 // imports are inputs of the project's tests.

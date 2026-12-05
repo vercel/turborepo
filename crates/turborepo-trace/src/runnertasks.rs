@@ -395,6 +395,12 @@ fn exported(value: &serde_json::Value, depth: usize) -> Option<&str> {
 /// package are no inputs of a selection: its conditions do not matter.
 pub const FOLLOWS_EVERY_CONDITION_BRANCH: bool = true;
 
+/// The manifest fields by which the selection enters a package of the
+/// workspace that has no `exports`: a reference to it depends on the file
+/// behind each of them. A run that resolves by another field (a bundler's
+/// list of main fields) can take a file the selection did not follow.
+pub const FOLLOWED_MAIN_FIELDS: &[&str] = turborepo_trace_lang_js::resolve::FIRST_PARTY_MAIN_FIELDS;
+
 /// The conditions that the selection resolves `exports` and `imports` of
 /// packages with, and every condition that `exports` or `imports` of a
 /// manifest of the workspace's packages (`members`, directories relative to

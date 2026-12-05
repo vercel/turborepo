@@ -67,8 +67,8 @@ pub use api::{
 pub use error::Error;
 pub use graph::evict_graph;
 pub use runnertasks::{
-    FOLLOWS_EVERY_CONDITION_BRANCH, RunReading, RunnerRun, Script, ScriptRuns,
-    repository_conditions, run_reading, selection_runs,
+    FOLLOWED_MAIN_FIELDS, FOLLOWS_EVERY_CONDITION_BRANCH, RunReading, RunnerRun, Script,
+    ScriptRuns, repository_conditions, run_reading, selection_runs,
 };
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
