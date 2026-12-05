@@ -417,11 +417,11 @@ describe("a preloaded module of an installed package", () => {
     expect(verdict()).toBeUndefined();
   });
 
-  // Probe: pnpm applies a patch of the repository to the package
+  // pnpm applies a patch of the repository to the package
   // (`patchedDependencies`). The entry under `packages` stays a registry
   // one, the directory of the store is `<name>@<version>_patch_hash=...`,
   // and the code that is preloaded is the patched one.
-  it.skip("is refused when a patch of the repository changes the package", () => {
+  it("is refused when a patch of the repository changes the package", () => {
     const store =
       "node_modules/.pnpm/linked@1.0.0_patch_hash=abc/node_modules/linked";
     install(store, "linked");
@@ -434,6 +434,149 @@ describe("a preloaded module of an installed package", () => {
     expect(
       nodeOptions(["-r", "linked/register"], [], repo, cwd(), vouched)
     ).toContain(refused);
+  });
+
+  it("is refused for every way a patch is named", () => {
+    const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
+    install(store, "linked");
+    symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
+    mkdirSync(cwd(), { recursive: true });
+    const plain =
+      "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      linked:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  linked@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  linked@1.0.0: {}\n";
+    const verdict = () =>
+      nodeOptions(["-r", "linked/register"], [], repo, cwd(), vouched);
+    const lock = (text: string) =>
+      writeFileSync(join(repo, "pnpm-lock.yaml"), text);
+    lock(plain);
+    expect(verdict()).toBeUndefined();
+    // The patch of another package refuses nothing.
+    lock(
+      `patchedDependencies:\n  other@1.0.0:\n    hash: abc\n    path: tools/other.patch\n\n${plain}`
+    );
+    expect(verdict()).toBeUndefined();
+
+    // The lockfile: the list of patches (with a version, a range, or the
+    // name alone), and a snapshot of the package with the patch's hash.
+    for (const key of ["linked@1.0.0", "'linked@^1.0.0'", "linked"]) {
+      lock(
+        `patchedDependencies:\n  ${key}:\n    hash: abc\n    path: tools/linked.patch\n\n${plain}`
+      );
+      expect(verdict()).toContain(refused);
+      lock(`patchedDependencies:\n  ${key}: abc\n\n${plain}`);
+      expect(verdict()).toContain(refused);
+    }
+    lock(
+      plain.replace("  linked@1.0.0: {}", "  linked@1.0.0(patch_hash=abc): {}")
+    );
+    expect(verdict()).toContain(refused);
+    lock(plain);
+
+    // The places pnpm reads the list from before the lockfile has it.
+    const workspace = join(repo, "pnpm-workspace.yaml");
+    writeFileSync(
+      workspace,
+      "packages:\n  - packages/*\n\npatchedDependencies:\n  # the patch\n  linked@1.0.0: tools/linked.patch\n"
+    );
+    expect(verdict()).toContain(refused);
+    writeFileSync(
+      workspace,
+      "patchedDependencies: { 'linked@1.0.0': tools/linked.patch }\n"
+    );
+    expect(verdict()).toContain(refused);
+    writeFileSync(
+      workspace,
+      "packages:\n  - packages/*\npatchedDependencies:\n  other: tools/other.patch\noverrides:\n  linked: 1.0.0\n"
+    );
+    expect(verdict()).toBeUndefined();
+    rmSync(workspace);
+    const manifest = join(repo, "package.json");
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        pnpm: { patchedDependencies: { "linked@1.0.0": "tools/linked.patch" } }
+      })
+    );
+    expect(verdict()).toContain(refused);
+    writeFileSync(manifest, JSON.stringify({ pnpm: {} }));
+    expect(verdict()).toBeUndefined();
+
+    // `patch-package`: a file named after the package, at the root or in
+    // the package of the run.
+    for (const [dir, name] of [
+      ["patches", "linked+1.0.0.patch"],
+      ["patches", "linked+1.0.0.dev.patch"],
+      ["patches", "holder++linked+1.0.0.patch"],
+      ["packages/a/patches", "linked+1.0.0.patch"],
+      ["packages/patches", "linked+1.0.0.patch"]
+    ]) {
+      mkdirSync(join(repo, dir), { recursive: true });
+      writeFileSync(join(repo, dir, name), "");
+      expect(verdict()).toContain(refused);
+      rmSync(join(repo, dir), { recursive: true });
+    }
+    // The patch of a package whose name starts the same way.
+    mkdirSync(join(repo, "patches"));
+    writeFileSync(join(repo, "patches/linked-more+1.0.0.patch"), "");
+    writeFileSync(join(repo, "patches/linked+more++other+1.0.0.patch"), "");
+    expect(verdict()).toBeUndefined();
+  });
+
+  it("is refused for a patch of patch-package with npm, and for yarn's patch protocol", () => {
+    install("node_modules/observe", "observe");
+    install("node_modules/@scope/observe", "@scope/observe");
+    mkdirSync(cwd(), { recursive: true });
+    const entry = {
+      version: "1.0.0",
+      resolved: "https://registry.npmjs.org/observe/-/observe-1.0.0.tgz",
+      integrity: "sha512-x"
+    };
+    writeFileSync(
+      join(repo, "package-lock.json"),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          "node_modules/observe": entry,
+          "node_modules/@scope/observe": entry
+        }
+      })
+    );
+    const verdict = (name: string) =>
+      nodeOptions(["-r", `${name}/register`], [], repo, cwd(), [name]);
+    expect(verdict("observe")).toBeUndefined();
+    expect(verdict("@scope/observe")).toBeUndefined();
+    mkdirSync(join(repo, "patches"));
+    writeFileSync(join(repo, "patches/@scope+observe+1.0.0.patch"), "");
+    expect(verdict("observe")).toBeUndefined();
+    expect(verdict("@scope/observe")).toContain(refused);
+    writeFileSync(join(repo, "patches/observe+1.0.0.patch"), "");
+    expect(verdict("observe")).toContain(refused);
+    rmSync(join(repo, "patches"), { recursive: true });
+    rmSync(join(repo, "package-lock.json"));
+
+    const registry =
+      '"observe@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "observe@npm:1.0.0"\n  checksum: abc\n  languageName: node\n  linkType: hard\n';
+    const lock = (text: string) =>
+      writeFileSync(
+        join(repo, "yarn.lock"),
+        `__metadata:\n  version: 8\n\n${text}`
+      );
+    lock(registry);
+    expect(verdict("observe")).toBeUndefined();
+    // Yarn keeps the registry's entry and adds one of the patched package.
+    lock(
+      `${registry}\n"observe@patch:observe@npm%3A^1.0.0#./tools/observe.patch::locator=root%40workspace%3A.":\n  version: 1.0.0\n  resolution: "observe@patch:observe@npm%3A1.0.0#./tools/observe.patch::version=1.0.0&hash=abc&locator=root%40workspace%3A."\n  checksum: abc\n  languageName: node\n  linkType: hard\n`
+    );
+    expect(verdict("observe")).toContain(refused);
+    // Yarn 1 has no patches of its own: `patch-package` is what is used.
+    lock("");
+    writeFileSync(
+      join(repo, "yarn.lock"),
+      '# yarn lockfile v1\n\n\nobserve@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/observe/-/observe-1.0.0.tgz#abc"\n  integrity sha512-x\n'
+    );
+    expect(verdict("observe")).toBeUndefined();
+    mkdirSync(join(repo, "packages/a/patches"), { recursive: true });
+    writeFileSync(join(repo, "packages/a/patches/observe+1.0.0.patch"), "");
+    expect(verdict("observe")).toContain(refused);
   });
 
   it("is accepted by yarn's lockfile", () => {

@@ -4,6 +4,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   realpathSync,
   statSync
 } from "node:fs";
@@ -254,6 +255,159 @@ export function yarnLocked(text: string, name: string): Locked[] {
 }
 
 /**
+ * The keys of the top-level block `key:` of a YAML file as pnpm writes and
+ * reads it (`patchedDependencies` of a lockfile or of
+ * `pnpm-workspace.yaml`): the names at the first level of the block.
+ */
+function yamlBlockKeys(text: string, key: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((line) =>
+    new RegExp(`^(['"]?)${key}\\1:`).test(line)
+  );
+  const keys: string[] = [];
+  if (start === -1) {
+    return keys;
+  }
+  // A block written in one line (`{ name@1.0.0: file.patch }`).
+  for (const match of lines[start].matchAll(
+    /[{,]\s*(['"]?)([^'",:{}]+)\1\s*:/g
+  )) {
+    keys.push(match[2].trim());
+  }
+  let indent: number | undefined;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "" || /^\s*#/.test(line)) {
+      continue;
+    }
+    const width = /^ */.exec(line)?.[0].length ?? 0;
+    if (width === 0) {
+      break;
+    }
+    indent ??= width;
+    const entry = /^ +(?:(['"])(.+?)\1|([^\s'"][^:]*?))\s*:(\s|$)/.exec(line);
+    if (width === indent && entry) {
+      keys.push(entry[2] ?? entry[3]);
+    }
+  }
+  return keys;
+}
+
+/** Whether `key` of a `patchedDependencies` names the package `name`: alone, or with a version or a range. */
+const patchKeyOf = (key: string, name: string): boolean =>
+  key === name || key.startsWith(`${name}@`);
+
+/**
+ * Whether the package manager, or `patch-package`, changes the installed
+ * package `names` with a patch: a file of the repository that the lockfile's
+ * entry of the package does not show. The code that runs is then the
+ * registry's with the patch applied, and it changes when the patch does.
+ *
+ * - pnpm: `patchedDependencies` in each place pnpm reads it (the lockfile,
+ *   `pnpm-workspace.yaml`, `pnpm` of the root `package.json`), a directory of
+ *   the store or a key of the lockfile with a `patch_hash`;
+ * - `patch-package`: a file `patches/<name>+<version>.patch` (also
+ *   `<parent>++<name>+<version>.patch`) in a directory `patches` of the
+ *   lockfile's directory, of `from`, or of a directory between them.
+ *
+ * Yarn writes a patched package as an entry of the protocol `patch:`, which
+ * is no registry entry ([`yarnLocked`]).
+ */
+export function patched(
+  installed: Installed,
+  names: string[],
+  dir: string,
+  from: string[]
+): boolean {
+  const read = (file: string): string | undefined => {
+    try {
+      return readFileSync(join(dir, file), "utf8");
+    } catch {
+      return undefined;
+    }
+  };
+  if (installed.store?.includes("patch_hash")) {
+    return true;
+  }
+  const lock = read("pnpm-lock.yaml");
+  if (lock !== undefined) {
+    // `name@1.0.0(patch_hash=...)` among the snapshots, `/name@1.0.0_patch_hash=...`.
+    const mentioned = lock.split(/\r?\n/).some((line) => {
+      const key = unquoted(line.trim().replace(/:.*$/, "")).replace(/^\//, "");
+      return (
+        line.includes("patch_hash") &&
+        names.some(
+          (name) => key.startsWith(`${name}@`) || key.startsWith(`${name}/`)
+        )
+      );
+    });
+    if (
+      mentioned ||
+      yamlBlockKeys(lock, "patchedDependencies").some((key) =>
+        names.some((name) => patchKeyOf(key, name))
+      )
+    ) {
+      return true;
+    }
+  }
+  const workspace = read("pnpm-workspace.yaml");
+  if (
+    workspace !== undefined &&
+    yamlBlockKeys(workspace, "patchedDependencies").some((key) =>
+      names.some((name) => patchKeyOf(key, name))
+    )
+  ) {
+    return true;
+  }
+  const manifest = read("package.json");
+  if (manifest !== undefined) {
+    let keys: string[] = [];
+    try {
+      const parsed = JSON.parse(manifest);
+      keys = Object.keys({
+        ...parsed?.pnpm?.patchedDependencies,
+        ...parsed?.patchedDependencies
+      });
+    } catch {
+      // Not a manifest a package manager reads.
+    }
+    if (keys.some((key) => names.some((name) => patchKeyOf(key, name)))) {
+      return true;
+    }
+  }
+  // `patch-package` names a patch after the package and its version, with
+  // `+` for the `/` of a scope and `++` between a package and one inside it.
+  const places = new Set<string>([dir]);
+  for (const start of from) {
+    for (
+      let at = resolve(start);
+      at !== dir && at.startsWith(dir) && dirname(at) !== at;
+      at = dirname(at)
+    ) {
+      places.add(at);
+    }
+  }
+  for (const place of places) {
+    let files: string[];
+    try {
+      files = readdirSync(join(place, "patches"));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".patch")) {
+        continue;
+      }
+      const last = file.split("++").pop() ?? file;
+      if (names.some((name) => last.startsWith(`${name.replace("/", "+")}+`))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Whether the lockfile of the installation that `installed` is part of says
  * that this copy of the package came from a registry.
  *
@@ -265,8 +419,15 @@ export function yarnLocked(text: string, name: string): Locked[] {
  * registry entry. The lockfile is the one next to the outermost
  * `node_modules` directory of the package's path, or above it. Without a
  * lockfile of pnpm, npm or yarn the answer is `false`.
+ *
+ * A package that is patched from a file of the repository ([`patched`]) is
+ * refused too, with any package manager: its lockfile entry stays a
+ * registry one. `from` are the directories the run is made in.
  */
-export function lockedFromRegistry(installed: Installed): boolean {
+export function lockedFromRegistry(
+  installed: Installed,
+  from: string[] = []
+): boolean {
   let manifest: { name?: unknown; version?: unknown };
   try {
     manifest = JSON.parse(
@@ -298,6 +459,15 @@ export function lockedFromRegistry(installed: Installed): boolean {
         return undefined;
       }
     };
+    const lockfile = [
+      "pnpm-lock.yaml",
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      "yarn.lock"
+    ].some((file) => existsSync(join(dir, file)));
+    if (lockfile && patched(installed, names, dir, [installed.top, ...from])) {
+      return false;
+    }
     const pnpm = read("pnpm-lock.yaml");
     if (pnpm !== undefined) {
       // A directory of the store is named by what it holds.
@@ -459,7 +629,7 @@ export function preloadDiffers(
     if (!vouched.includes(found.name)) {
       return `${unknown} (the \`preloads\` option of the plugin can vouch for the installed package ${found.name})`;
     }
-    if (!lockedFromRegistry(found)) {
+    if (!lockedFromRegistry(found, [cwd])) {
       return `node preloads ${value}, which is not a package installed from a registry`;
     }
   }
