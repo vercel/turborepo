@@ -83,8 +83,8 @@ fn affected_json(tests: &AffectedTests) -> Result<String, serde_json::Error> {
     Ok(json)
 }
 
-/// The `--for-runners` document: what test runner plugins read through
-/// `TURBO_TRACE_SELECTION`.
+/// The `--for-runners` document: what the runner plugins of `@turbo/trace`
+/// read through `TURBO_TRACE_SELECTION`.
 fn runners_json(tests: &AffectedTests) -> Result<String, serde_json::Error> {
     let mut json = serde_json::to_string(&tests.for_runners())?;
     json.push('\n');
