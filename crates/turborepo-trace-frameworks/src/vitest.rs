@@ -682,6 +682,8 @@ fn build_project(
             }
         }
     }
+    // Reporters that are files of the repository.
+    crate::common::add_reporters(r.get("test.reporters").as_ref(), &root, &mut global);
     if let Some(env) = r.string("test.environment")
         && let Some(req) = env_request(&env)
         && let Some(t) = module_target(&Item::Str(req), &root, &root)
