@@ -306,6 +306,11 @@ expression: "render(&set, &root, &[\"taskfile\"])"
     ],
     "memberships": [
       {
+        "dir": ".",
+        "pattern": "**",
+        "reason": "outputs written by a script"
+      },
+      {
         "dir": "schema",
         "pattern": "*.json",
         "exclude": [

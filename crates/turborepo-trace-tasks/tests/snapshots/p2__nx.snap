@@ -677,6 +677,13 @@ expression: "render(&set, &root, &[\"nx\", \"task\"])"
         "lang": "js"
       }
     ],
+    "memberships": [
+      {
+        "dir": "apps/web",
+        "pattern": "**",
+        "reason": "outputs written by a script"
+      }
+    ],
     "task_deps": [
       {
         "target": {

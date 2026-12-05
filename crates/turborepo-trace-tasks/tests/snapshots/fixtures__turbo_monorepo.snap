@@ -739,6 +739,13 @@ expression: out
         "lang": "js"
       }
     ],
+    "memberships": [
+      {
+        "dir": "packages/db",
+        "pattern": "**",
+        "reason": "outputs written by a script"
+      }
+    ],
     "env": [
       "CI"
     ],
