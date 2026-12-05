@@ -403,8 +403,9 @@ pub(crate) fn narrow(
         };
         note(format!(
             "affected tests: {first}{more} changed and nothing reads it: taken as read by no test \
-             (the files of tools outside a test run, and files at the root that no test tool \
-             finds by name)"
+             (assumed: no test reads the files of linters, formatters and other tools outside a \
+             test run or starts such a tool, and no test tool finds the other files at the root \
+             by name)"
         ));
     }
     read_runs(cx.repo_root.as_std_path(), &packages, &mut planned);

@@ -113,12 +113,34 @@ fn gap<'p>(
 /// ([`TOOLS_OUTSIDE_TEST_RUNS`]), and a file at the top of the repository
 /// that no test tool finds by its name. Documentation and the files of
 /// git are not among them: nobody asks what reads those.
+///
+/// A file that another rule accounts for is not among them either: no
+/// assumption decides about it. That is every file when every test is
+/// selected, a file that a selected test is selected for (the definition
+/// of its task, a name that refers to it), and the configuration of turbo
+/// itself, which the tasks are read from.
 pub(crate) fn counted_for_no_test(selection: &turborepo_trace::AffectedTests) -> Vec<&str> {
+    use turborepo_trace::Reason;
+    if selection.run_all {
+        return Vec::new();
+    }
+    let selects: HashSet<&str> = selection
+        .items
+        .iter()
+        .filter_map(|item| match &item.reason {
+            Reason::FileChanged { file_path }
+            | Reason::NameReferenced { file_path }
+            | Reason::TaskChanged { file_path }
+            | Reason::Uncertain { file_path } => Some(file_path.as_str()),
+            _ => None,
+        })
+        .collect();
     selection
         .unmatched_changes
         .iter()
         .chain(&selection.unread_changes)
         .map(String::as_str)
+        .filter(|path| !selects.contains(path) && !read_by_turbo(path))
         .filter(|path| {
             if not_in_a_test_run(path) {
                 outside_test_runs(path, TOOLS_OUTSIDE_TEST_RUNS, TOOL_DIRECTORIES)
@@ -127,6 +149,15 @@ pub(crate) fn counted_for_no_test(selection: &turborepo_trace::AffectedTests) ->
             }
         })
         .collect()
+}
+
+/// Whether `path` is a configuration of turbo: the tasks, and what they
+/// run with, are read from it.
+fn read_by_turbo(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next().unwrap_or(path),
+        "turbo.json" | "turbo.jsonc"
+    )
 }
 
 /// File names that the tools of a JavaScript test run look for by
@@ -179,8 +210,10 @@ const TEST_TOOLCHAIN: &[(&str, &str)] = &[
 
 /// File names of tools that take no part in a test run, each with its
 /// tool: linters, formatters, checks of the repository's shape, hooks of
-/// git, bots. An assumption: a test that reads such a file by a computed
-/// path is not selected for a change of it.
+/// git, bots. An assumption: these tools run outside test runs. A test
+/// that reads such a file by a computed path, and a test that starts such
+/// a tool itself (a subprocess that formats or lints), is not selected for
+/// a change of it.
 const TOOLS_OUTSIDE_TEST_RUNS: &[(&str, &str)] = &[
     (".eslintrc", "eslint"),
     (".eslintrc.*", "eslint"),
@@ -197,6 +230,8 @@ const TOOLS_OUTSIDE_TEST_RUNS: &[(&str, &str)] = &[
     (".prettierrc.*", "prettier"),
     ("prettier.config.*", "prettier"),
     (".prettierignore", "prettier"),
+    // What formatters and editors take the shape of a file from.
+    (".editorconfig", "formatters"),
     (".stylelintrc", "stylelint"),
     (".stylelintrc.*", "stylelint"),
     ("stylelint.config.*", "stylelint"),
@@ -262,7 +297,6 @@ const REPOSITORY_META: &[(&str, &str)] = &[
     (".gitkeep", "git"),
     (".git-blame-ignore-revs", "git"),
     (".mailmap", "git"),
-    (".editorconfig", "editor"),
 ];
 
 /// Whether `name` is `pattern`, in which one `*` stands for any characters.
@@ -584,6 +618,37 @@ mod tests {
                 "eslint.config.mjs"
             ]
         );
+    }
+
+    /// A file that another rule accounts for is not said to be read by
+    /// no test: the configuration of turbo, a file that a selected test
+    /// names as its reason, and any file when every test is selected.
+    #[test]
+    fn a_file_that_another_rule_accounts_for_is_not_counted_for_no_test() {
+        for path in ["turbo.json", "turbo.jsonc", "packages/math/turbo.json"] {
+            assert!(
+                counted_for_no_test(&changes(&[path], &[], &[path])).is_empty(),
+                "{path}"
+            );
+        }
+        // What a formatter reads is said, like the formatter's own file.
+        for path in [".editorconfig", "packages/math/.editorconfig"] {
+            assert_eq!(counted_for_no_test(&changes(&[path], &[], &[path])), [path]);
+        }
+        let mut changed = changes(&["Makefile", "values.yaml"], &[], &[]);
+        assert_eq!(counted_for_no_test(&changed), ["Makefile", "values.yaml"]);
+        changed.items.push(turborepo_trace::AffectedTest {
+            path: "packages/math/test/add.test.js".to_owned(),
+            package: "math".to_owned(),
+            task: Some("math#test".to_owned()),
+            framework: Some("jest".to_owned()),
+            reason: turborepo_trace::Reason::TaskChanged {
+                file_path: "Makefile".to_owned(),
+            },
+        });
+        assert_eq!(counted_for_no_test(&changed), ["values.yaml"]);
+        changed.run_all = true;
+        assert!(counted_for_no_test(&changed).is_empty());
     }
 
     #[test]

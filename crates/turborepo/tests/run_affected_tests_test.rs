@@ -634,6 +634,14 @@ fn a_changed_runner_version_or_task_entry_runs_the_tests() {
                 "{file}: {task}"
             );
         }
+        // The file is accounted for: nothing is said about a file that no
+        // test reads.
+        let planned = plan(dir, &[]);
+        assert!(
+            !planned.stderr.contains("taken as read by no test"),
+            "{file}: {}",
+            planned.stderr
+        );
     }
 
     let fixture = fixture();
@@ -2515,8 +2523,7 @@ fn formatter_test(dir: &Path) {
 }
 
 #[test]
-#[ignore = "probe: the stated assumption about tools outside a test run, for a test that starts \
-            the tool itself"]
+#[ignore = "stated assumption: tools outside test runs"]
 fn a_changed_formatter_configuration_runs_the_test_that_starts_the_formatter() {
     for file in ["packages/math/.prettierrc", ".prettierrc"] {
         let fixture = fixture();
@@ -2530,11 +2537,10 @@ fn a_changed_formatter_configuration_runs_the_test_that_starts_the_formatter() {
     }
 }
 
-/// The formatter also reads `.editorconfig`, which no line of the run and
-/// no list of the reference names.
+/// The formatter also reads `.editorconfig`, which the reference lists with
+/// the formatters: the line of the run names it.
 #[test]
-#[ignore = "probe: a new .editorconfig changes what a formatter that a test starts accepts, and \
-            narrows silently"]
+#[ignore = "stated assumption: tools outside test runs"]
 fn a_changed_editorconfig_runs_the_test_that_starts_the_formatter() {
     let fixture = fixture();
     let dir = fixture.path();
