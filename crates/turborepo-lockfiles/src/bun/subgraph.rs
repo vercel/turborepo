@@ -211,12 +211,17 @@ impl BunLockfile {
             }
         };
 
+        let pruned_workspace_names: HashSet<&str> = pruned_data
+            .workspaces
+            .values()
+            .map(|ws| ws.name.as_str())
+            .collect();
+
         // When idents map to multiple lockfile keys, only include workspace-specific
         // entries for target workspaces to avoid pulling in unrelated workspace
         // versions
         for pkg in packages {
-            if self.data.packages.contains_key(pkg)
-                || pruned_data.workspaces.values().any(|ws| &ws.name == pkg)
+            if self.data.packages.contains_key(pkg) || pruned_workspace_names.contains(pkg.as_str())
             {
                 keys_to_include.insert(pkg.clone());
             } else if let Some((name, _)) = split_ident(pkg) {
@@ -840,14 +845,23 @@ impl BunLockfile {
         // `@repo/app/pkg` into `pkg`. Its nested resolutions need to remain
         // addressable from the new key, otherwise bun treats required deps as
         // missing during frozen installs.
+        //
+        // Use a worklist (starting with all pruned keys, then only newly added
+        // keys on subsequent iterations) and look up sibling source packages
+        // via `keys_by_ident` instead of scanning every entry in
+        // `self.data.packages` on every uninstalled optional dependency.
+        // First pass scans `&pruned_data.packages` directly without cloning
+        // keys; subsequent passes (if any) only inspect newly added keys.
+        let mut pending_keys: Option<Vec<String>> = None;
         loop {
             // Additions are applied after the pass, so the pass can read the
             // current packages in place instead of from a snapshot copy.
             let mut additions = Vec::new();
+            let mut queued_keys: HashSet<String> = HashSet::new();
 
-            for (key, entry) in &pruned_data.packages {
+            let mut visit_entry = |key: &String, entry: &PackageEntry| {
                 let Some(info) = &entry.info else {
-                    continue;
+                    return;
                 };
 
                 for (dep_name, dep_version) in info
@@ -892,15 +906,17 @@ impl BunLockfile {
                                 .map(|(dep_key, dep_entry)| (dep_key, dep_entry, source_key))
                         });
 
+                    // `keys_by_ident` was populated in `BTreeMap` key order,
+                    // preserving deterministic first-match selection in O(1)
+                    // instead of scanning all lockfile packages.
                     let ident_source = || {
-                        self.data
-                            .packages
-                            .iter()
-                            .filter(|(source_key, source_entry)| {
-                                source_key.as_str() != key.as_str()
-                                    && source_entry.ident == entry.ident
-                            })
-                            .find_map(|(source_key, _)| {
+                        keys_by_ident
+                            .get(entry.ident.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|source_key| source_key.as_str() != key.as_str())
+                            .find_map(|source_key| {
                                 self.nested_dependency_entry(source_key, dep_name, dep_version)
                                     .map(|(dep_key, dep_entry)| (dep_key, dep_entry, source_key))
                             })
@@ -930,11 +946,28 @@ impl BunLockfile {
                             format!("{key}/{dep_name}")
                         };
 
-                    if pruned_data.packages.contains_key(&pruned_dep_key) {
+                    if pruned_data.packages.contains_key(&pruned_dep_key)
+                        || !queued_keys.insert(pruned_dep_key.clone())
+                    {
                         continue;
                     }
 
                     additions.push((pruned_dep_key, source_dep_entry.clone()));
+                }
+            };
+
+            match &pending_keys {
+                None => {
+                    for (key, entry) in &pruned_data.packages {
+                        visit_entry(key, entry);
+                    }
+                }
+                Some(keys) => {
+                    for key in keys {
+                        if let Some(entry) = pruned_data.packages.get(key) {
+                            visit_entry(key, entry);
+                        }
+                    }
                 }
             }
 
@@ -942,9 +975,12 @@ impl BunLockfile {
                 break;
             }
 
+            let mut next_pending = Vec::with_capacity(additions.len());
             for (key, entry) in additions {
+                next_pending.push(key.clone());
                 pruned_data.packages.insert(key, entry);
             }
+            pending_keys = Some(next_pending);
         }
 
         // Alias keys can share the same package ident, e.g. `string-width` and
@@ -1041,20 +1077,17 @@ impl BunLockfile {
                 }
                 let suffix = format!("/{name}");
                 let parent_scope = key.strip_suffix(&suffix)?;
-                // Find the nearest ancestor scope (longest strict prefix-scope
-                // of parent_scope) that also provides `name`.
-                let nearest = pruned_data
-                    .packages
-                    .iter()
-                    .filter_map(|(other_key, other_entry)| {
-                        let anc = other_key.strip_suffix(&suffix)?;
-                        let descends =
-                            parent_scope == anc || parent_scope.starts_with(&format!("{anc}/"));
-                        (anc.len() < parent_scope.len() && descends)
-                            .then_some((anc.len(), &other_entry.ident))
-                    })
-                    .max_by_key(|(len, _)| *len)
-                    .map(|(_, ident)| ident);
+                // Walk ancestor scopes from nearest to shallowest instead of
+                // scanning all `pruned_data.packages` entries.
+                let mut nearest = None;
+                let mut scope = PackageKey::parse(parent_scope).parent();
+                while let Some(anc) = scope {
+                    if let Some(other_entry) = pruned_data.packages.get(&format!("{anc}/{name}")) {
+                        nearest = Some(&other_entry.ident);
+                        break;
+                    }
+                    scope = PackageKey::parse(&anc).parent();
+                }
                 // Without this entry, resolution falls to the nearest ancestor
                 // (or the hoisted top-level when none). Redundant only if that
                 // resolves to the same ident.

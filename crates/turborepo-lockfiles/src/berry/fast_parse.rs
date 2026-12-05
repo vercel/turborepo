@@ -263,7 +263,10 @@ impl<'a> Parser<'a> {
                 return Some(None);
             }
             let (line, rest) = match memchr::memchr(b'\n', self.rest.as_bytes()) {
-                Some(i) => (&self.rest[..i], &self.rest[i + 1..]),
+                Some(i) => (
+                    self.rest[..i].strip_suffix('\r').unwrap_or(&self.rest[..i]),
+                    &self.rest[i + 1..],
+                ),
                 None => (self.rest, ""),
             };
             self.rest = rest;
@@ -500,8 +503,23 @@ mod tests {
             "{HEADER}\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"x\"\n  \
              peerDependenciesMeta:\n    react:\n  languageName: node\n"
         ));
-        // CRLF input.
-        assert_falls_back("__metadata:\r\n  version: 8\r\n");
+        // Bare interior CR stays on the serde fallback.
+        assert_falls_back("__metadata:\n  version: 8\r\n  cache\rKey: 10c0\n");
+        assert_falls_back("__metadata:\n  version: 8\r");
+    }
+
+    #[test]
+    fn test_crlf_differential() {
+        let crlf = format!(
+            "{HEADER}\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \"a@npm:1.0.0\"\n  \
+             dependencies:\n    b: \"npm:^2.0.0\"\n"
+        )
+        .replace('\n', "\r\n");
+        assert_fast_matches_serde(&crlf);
+
+        let large_crlf = large_lockfile().replace('\n', "\r\n");
+        assert!(entry_chunks(&large_crlf, 8).len() > 1);
+        assert_fast_matches_serde(&large_crlf);
     }
 
     /// A lockfile large enough for the chunked path, with nested maps and

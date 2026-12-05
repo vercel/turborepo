@@ -165,6 +165,114 @@ struct NpmPackage {
     other: Map<String, Value>,
 }
 
+struct RehoistIndex<'a> {
+    pruned_keys: std::collections::BTreeSet<String>,
+    original_keys: Vec<&'a str>,
+    consumers: Option<HashMap<String, std::collections::HashSet<String>>>,
+}
+
+impl<'a> RehoistIndex<'a> {
+    fn new(
+        pruned: &HashMap<String, NpmPackage>,
+        original: &'a HashMap<String, NpmPackage>,
+    ) -> Self {
+        let pruned_keys = pruned.keys().cloned().collect();
+        let mut original_keys: Vec<&'a str> = original.keys().map(String::as_str).collect();
+        original_keys.sort_unstable();
+        Self {
+            pruned_keys,
+            original_keys,
+            consumers: None,
+        }
+    }
+
+    fn pruned_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.pruned_keys
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|k| k.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    fn original_with_prefix(&self, prefix: &str) -> &[&'a str] {
+        let lo = self.original_keys.partition_point(|k| *k < prefix);
+        let hi = lo
+            + self.original_keys[lo..]
+                .iter()
+                .take_while(|k| k.starts_with(prefix))
+                .count();
+        &self.original_keys[lo..hi]
+    }
+
+    fn insert(&mut self, pruned: &mut HashMap<String, NpmPackage>, key: String, pkg: NpmPackage) {
+        if let Some(consumers) = self.consumers.as_mut() {
+            if let Some(old) = pruned.get(&key) {
+                for dep in old.dep_keys() {
+                    if let Some(set) = consumers.get_mut(dep) {
+                        set.remove(&key);
+                    }
+                }
+            }
+            for dep in pkg.dep_keys() {
+                consumers
+                    .entry(dep.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+        self.pruned_keys.insert(key.clone());
+        pruned.insert(key, pkg);
+    }
+
+    fn remove(
+        &mut self,
+        pruned: &mut HashMap<String, NpmPackage>,
+        key: &str,
+    ) -> Option<NpmPackage> {
+        let removed = pruned.remove(key)?;
+        self.pruned_keys.remove(key);
+        if let Some(consumers) = self.consumers.as_mut() {
+            for dep in removed.dep_keys() {
+                if let Some(set) = consumers.get_mut(dep) {
+                    set.remove(key);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    fn is_resolved_by_any_consumer(
+        &mut self,
+        pruned: &HashMap<String, NpmPackage>,
+        dep_key: &str,
+    ) -> bool {
+        let Some(dep_name) = dep_key.rsplit_once("node_modules/").map(|(_, name)| name) else {
+            return false;
+        };
+        let consumers = self.consumers.get_or_insert_with(|| {
+            let mut map: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+            for (consumer_key, pkg) in pruned {
+                for dep in pkg.dep_keys() {
+                    map.entry(dep.clone())
+                        .or_default()
+                        .insert(consumer_key.clone());
+                }
+            }
+            map
+        });
+        let Some(candidates) = consumers.get(dep_name) else {
+            return false;
+        };
+        candidates.iter().any(|consumer_key| {
+            NpmLockfile::resolve_in_map(pruned, consumer_key, dep_name)
+                .is_some_and(|(resolved_key, _)| resolved_key == dep_key)
+        })
+    }
+}
+
 impl Lockfile for NpmLockfile {
     #[tracing::instrument(skip(self, _version))]
     fn resolve_package(
@@ -476,36 +584,34 @@ impl NpmLockfile {
         // See https://github.com/vercel/turborepo/issues/13321
         to_rehoist.sort();
 
+        if to_rehoist.is_empty() {
+            return;
+        }
+
+        let mut index = RehoistIndex::new(pruned, original_packages);
+
         for (nested_key, hoisted_key) in &to_rehoist {
             // Remove old hoisted entry and its sub-deps.
             let old_prefix = format!("{hoisted_key}/");
-            let old_sub: Vec<String> = pruned
-                .keys()
-                .filter(|k| k.starts_with(&old_prefix))
-                .cloned()
-                .collect();
+            let old_sub = index.pruned_with_prefix(&old_prefix);
             for k in old_sub {
-                pruned.remove(&k);
+                index.remove(pruned, &k);
             }
-            pruned.remove(hoisted_key);
+            index.remove(pruned, hoisted_key);
 
             // Promote nested entry.
-            if let Some(pkg) = pruned.remove(nested_key) {
-                pruned.insert(hoisted_key.clone(), pkg);
+            if let Some(pkg) = index.remove(pruned, nested_key) {
+                index.insert(pruned, hoisted_key.clone(), pkg);
             }
 
             // Relocate sub-deps from nested path to hoisted path.
             let nested_prefix = format!("{nested_key}/");
             let new_prefix = format!("{hoisted_key}/");
-            let sub_keys: Vec<String> = pruned
-                .keys()
-                .filter(|k| k.starts_with(&nested_prefix))
-                .cloned()
-                .collect();
+            let sub_keys = index.pruned_with_prefix(&nested_prefix);
             for sub_key in sub_keys {
-                if let Some(pkg) = pruned.remove(&sub_key) {
+                if let Some(pkg) = index.remove(pruned, &sub_key) {
                     let new_key = format!("{new_prefix}{}", &sub_key[nested_prefix.len()..]);
-                    pruned.insert(new_key, pkg);
+                    index.insert(pruned, new_key, pkg);
                 }
             }
         }
@@ -527,6 +633,7 @@ impl NpmLockfile {
             Self::relocate_stranded_closure(
                 pruned,
                 original_packages,
+                &mut index,
                 nested_key,
                 hoisted_key,
                 &mut visited,
@@ -547,9 +654,10 @@ impl NpmLockfile {
     /// position the promoted package can reach — hoisted to the root slot when
     /// it's free, otherwise nested directly under the promoted package.
     /// See https://github.com/vercel/turborepo/issues/13109
-    fn relocate_stranded_closure(
+    fn relocate_stranded_closure<'a>(
         pruned: &mut HashMap<String, NpmPackage>,
-        original: &HashMap<String, NpmPackage>,
+        original: &'a HashMap<String, NpmPackage>,
+        index: &mut RehoistIndex<'a>,
         original_key: &str,
         new_key: &str,
         visited: &mut std::collections::HashSet<String>,
@@ -584,6 +692,7 @@ impl NpmLockfile {
                 Self::relocate_stranded_closure(
                     pruned,
                     original,
+                    index,
                     &orig_dep_key,
                     &pruned_dep_key,
                     visited,
@@ -604,13 +713,16 @@ impl NpmLockfile {
             // Copy the dependency and its nested subtree from the original
             // lockfile to the new placement.
             if let Some(entry) = original.get(&orig_dep_key) {
-                pruned.insert(placement.clone(), entry.clone());
+                index.insert(pruned, placement.clone(), entry.clone());
             }
             let orig_sub_prefix = format!("{orig_dep_key}/node_modules/");
             let new_sub_prefix = format!("{placement}/node_modules/");
-            for (k, v) in original.iter() {
-                if let Some(rest) = k.strip_prefix(&orig_sub_prefix) {
-                    pruned.insert(format!("{new_sub_prefix}{rest}"), v.clone());
+            let orig_subs: Vec<&'a str> = index.original_with_prefix(&orig_sub_prefix).to_vec();
+            for k in orig_subs {
+                if let Some(rest) = k.strip_prefix(&orig_sub_prefix)
+                    && let Some(v) = original.get(k)
+                {
+                    index.insert(pruned, format!("{new_sub_prefix}{rest}"), v.clone());
                 }
             }
 
@@ -618,37 +730,26 @@ impl NpmLockfile {
             // still resolves to it. Sibling consumers in the same workspace can
             // share that nested copy even after this package is promoted.
             if orig_dep_key != placement
-                && !Self::is_resolved_by_any_consumer(pruned, &orig_dep_key)
+                && !index.is_resolved_by_any_consumer(pruned, &orig_dep_key)
             {
-                pruned.remove(&orig_dep_key);
+                index.remove(pruned, &orig_dep_key);
                 let strand_prefix = format!("{orig_dep_key}/node_modules/");
-                let strays: Vec<String> = pruned
-                    .keys()
-                    .filter(|k| k.starts_with(&strand_prefix))
-                    .cloned()
-                    .collect();
+                let strays = index.pruned_with_prefix(&strand_prefix);
                 for s in strays {
-                    pruned.remove(&s);
+                    index.remove(pruned, &s);
                 }
             }
 
             // Descend into the relocated dependency.
-            Self::relocate_stranded_closure(pruned, original, &orig_dep_key, &placement, visited);
+            Self::relocate_stranded_closure(
+                pruned,
+                original,
+                index,
+                &orig_dep_key,
+                &placement,
+                visited,
+            );
         }
-    }
-
-    fn is_resolved_by_any_consumer(packages: &HashMap<String, NpmPackage>, dep_key: &str) -> bool {
-        let Some(dep_name) = dep_key.rsplit_once("node_modules/").map(|(_, name)| name) else {
-            return false;
-        };
-
-        packages.iter().any(|(consumer_key, pkg)| {
-            pkg.dep_keys().any(|dep| {
-                dep == dep_name
-                    && Self::resolve_in_map(packages, consumer_key, dep)
-                        .is_some_and(|(resolved_key, _)| resolved_key == dep_key)
-            })
-        })
     }
 
     /// Resolve a dependency name within an arbitrary packages map by walking up

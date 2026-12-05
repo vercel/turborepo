@@ -36,22 +36,93 @@ pub(super) fn split(bytes: &[u8]) -> Result<Split, NextFormatError> {
 }
 
 pub(in crate::pnpm::data) fn declares_next_format(bytes: &[u8]) -> bool {
-    let Ok(split) = split(bytes) else {
-        return false;
-    };
-    let main = split.main.trim_start();
-    let version = if main.starts_with('{') {
-        json_lockfile_version(main)
+    // Fast, zero-allocation header probe: avoids copying and `\r\n`-normalizing
+    // multi-megabyte lockfiles just to inspect `lockfileVersion:`.
+    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let main = if let Some(rest) = body
+        .strip_prefix(b"---\n")
+        .or_else(|| body.strip_prefix(b"---\r\n"))
+    {
+        if let Some(at) = find_document_separator(rest) {
+            &rest[at..]
+        } else {
+            rest
+        }
     } else {
-        main.lines().find_map(yaml_version_value)
+        body
     };
-    version.is_some_and(|version| {
-        version
-            .split('.')
-            .next()
-            .and_then(|major| major.parse::<u16>().ok())
-            == Some(13)
-    })
+
+    let main_trimmed = trim_ascii_whitespace_start(main);
+    let is_next = if main_trimmed.starts_with(b"{") {
+        let Ok(main_str) = std::str::from_utf8(main_trimmed) else {
+            return false;
+        };
+        json_lockfile_version(main_str).is_some_and(is_major_13)
+    } else {
+        find_yaml_version_bytes(main_trimmed).is_some_and(is_major_13)
+    };
+
+    // Match `split(bytes)` error handling identically: if a v13 lockfile has
+    // invalid UTF-8 elsewhere in the payload, `declares_next_format` returns
+    // `false` so the normal parse path surfaces the UTF-8 error.
+    is_next && std::str::from_utf8(bytes).is_ok()
+}
+
+fn is_major_13(version: &str) -> bool {
+    version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u16>().ok())
+        == Some(13)
+}
+
+fn trim_ascii_whitespace_start(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if b.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Finds the byte offset immediately after the first `\n---\n` or `\n---\r\n`
+/// document separator in `rest` without allocating or normalizing line endings.
+fn find_document_separator(rest: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(nl) = memchr::memchr(b'\n', &rest[pos..]) {
+        let line_start = pos + nl + 1;
+        let tail = &rest[line_start..];
+        if tail.starts_with(b"---\n") {
+            return Some(line_start + 4);
+        }
+        if tail.starts_with(b"---\r\n") {
+            return Some(line_start + 5);
+        }
+        pos = line_start;
+    }
+    None
+}
+
+fn find_yaml_version_bytes(mut rest: &[u8]) -> Option<&str> {
+    while !rest.is_empty() {
+        let (raw_line, next) = match memchr::memchr(b'\n', rest) {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if (line.starts_with(b"lockfileVersion:")
+            || line.starts_with(b"'lockfileVersion':")
+            || line.starts_with(b"\"lockfileVersion\":"))
+            && let Ok(line_str) = std::str::from_utf8(line)
+            && let Some(version) = yaml_version_value(line_str)
+        {
+            return Some(version);
+        }
+    }
+    None
 }
 
 /// Port of pnpm `json_lockfile_version`.
