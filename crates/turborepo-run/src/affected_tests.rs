@@ -5,15 +5,20 @@
 //! can affect. The run asks it once, after the engine is built, and narrows
 //! the inferred commands to the selected tests.
 //!
-//! Only inferred commands are narrowed: turbo wrote them, so turbo may say
-//! what they run. A `command` in turbo.json runs as it is written.
+//! Inferred commands are narrowed by their arguments: turbo wrote them, so
+//! turbo may say what they run. A script of a package is the package's: its
+//! command stays as it is, and it is narrowed only when its test runner loads
+//! a plugin that applies a selection. Such a task gets a document with its
+//! selected test files ([`TaskDefinition::test_selection`]), named by an
+//! environment variable. A `command` in turbo.json runs as it is written.
 //!
 //! The run does not know `turbo trace`: the command that builds the run hands
-//! it an [`AffectedTests`], which gets the inferred commands and answers with
-//! what each of them is narrowed to. The answer goes into the task's
-//! definition ([`TaskDefinition::added_args`], or an opt-out), so the task's
-//! hash, its execution and `--dry` all see the narrowed command, and a
-//! narrowed run is never a cache hit for a full one.
+//! it an [`AffectedTests`], which gets the inferred commands and the package
+//! scripts and answers with what each of them is narrowed to. The answer goes
+//! into the task's definition ([`TaskDefinition::added_args`],
+//! [`TaskDefinition::test_selection`], or an opt-out), so the task's hash,
+//! its execution and `--dry` all see what the task runs, and a narrowed run
+//! is never a cache hit for a full one.
 
 use std::collections::HashMap;
 
@@ -24,7 +29,7 @@ use turborepo_repository::{
 };
 use turborepo_scm::SCM;
 use turborepo_task_id::TaskId;
-use turborepo_types::{TaskCommandOverride, TaskDefinition};
+use turborepo_types::{TaskCommandOverride, TaskDefinition, TestSelection};
 
 use crate::builder::RunEngine;
 
@@ -47,11 +52,21 @@ pub struct InferredCommand<'a> {
     pub argv: Vec<String>,
 }
 
+/// A task of the run that runs a script of its package.
+pub struct PackageScript<'a> {
+    pub id: &'a TaskId<'static>,
+    /// The text of the script: `jest --ci`.
+    pub script: &'a str,
+}
+
 /// What a test task is narrowed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Narrowed {
     /// These arguments are added to the task's command, after its own.
     Args(Vec<String>),
+    /// The task's command stays as it is, and its test runner is handed this
+    /// selection of test files.
+    Selection(TestSelection),
     /// No test of the task is selected: it does not run.
     Skip,
 }
@@ -65,10 +80,12 @@ pub trait AffectedTests: Send + Sync {
         &self,
         cx: &AffectedTestsContext<'_>,
         tasks: &[InferredCommand<'_>],
+        scripts: &[PackageScript<'_>],
     ) -> HashMap<TaskId<'static>, Narrowed>;
 }
 
-/// Narrows the inferred commands of `engine`'s tasks with `selection`.
+/// Narrows the inferred commands and the package scripts of `engine`'s tasks
+/// with `selection`.
 pub(crate) fn apply(
     selection: &dyn AffectedTests,
     cx: &AffectedTestsContext<'_>,
@@ -83,10 +100,18 @@ pub(crate) fn apply(
                 Some(InferredCommand { id, argv })
             })
             .collect();
-        if tasks.is_empty() {
+        let scripts: Vec<PackageScript<'_>> = engine
+            .task_definitions()
+            .iter()
+            .filter_map(|(id, definition)| {
+                let script = package_script(cx.package_graph, id, definition)?;
+                Some(PackageScript { id, script })
+            })
+            .collect();
+        if tasks.is_empty() && scripts.is_empty() {
             return;
         }
-        selection.narrow(cx, &tasks)
+        selection.narrow(cx, &tasks, &scripts)
     };
     for (id, narrowed) in narrowed {
         if let Some(definition) = engine.task_definition_mut(&id) {
@@ -120,6 +145,24 @@ fn inferred_argv(
     )
 }
 
+/// The script of its package that the task runs: no `command` in turbo.json,
+/// and a script the package wrote.
+fn package_script<'a>(
+    package_graph: &'a PackageGraph,
+    id: &TaskId<'_>,
+    definition: &TaskDefinition,
+) -> Option<&'a str> {
+    if definition.command.is_some() {
+        return None;
+    }
+    let context = package_graph.package_task_context(&PackageName::from(id.package()))?;
+    let task = context.native_tasks().get(id.task())?;
+    let NativeCommandProgram::PackageManager = &task.command()?.program else {
+        return None;
+    };
+    task.script().map(|script| script.as_inner().as_str())
+}
+
 fn narrow_definition(definition: &mut TaskDefinition, narrowed: Narrowed) {
     // A `command` of turbo.json is not narrowed.
     if definition.command.is_some() {
@@ -127,6 +170,7 @@ fn narrow_definition(definition: &mut TaskDefinition, narrowed: Narrowed) {
     }
     match narrowed {
         Narrowed::Args(args) => definition.added_args = args,
+        Narrowed::Selection(selection) => definition.test_selection = Some(selection),
         Narrowed::Skip => definition.command = Some(TaskCommandOverride::OptOut),
     }
 }
@@ -147,6 +191,19 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_is_handed_over_and_the_command_stays() {
+        let selection = TestSelection {
+            digest: "digest".into(),
+            path: "/repo/.turbo/trace/selections/digest.json".into(),
+        };
+        let mut task = TaskDefinition::default();
+        narrow_definition(&mut task, Narrowed::Selection(selection.clone()));
+        assert_eq!(task.command, None);
+        assert!(task.added_args.is_empty());
+        assert_eq!(task.test_selection, Some(selection));
+    }
+
+    #[test]
     fn a_task_without_a_selected_test_does_not_run() {
         let mut task = TaskDefinition::default();
         narrow_definition(&mut task, Narrowed::Skip);
@@ -157,7 +214,15 @@ mod tests {
     #[test]
     fn a_command_of_turbo_json_is_left_alone() {
         let argv = TaskCommandOverride::Argv(vec!["cargo".into(), "test".into()]);
-        for narrowed in [Narrowed::Skip, Narrowed::Args(vec!["--lib".into()])] {
+        let selection = Narrowed::Selection(TestSelection {
+            digest: "digest".into(),
+            path: "/repo/selection.json".into(),
+        });
+        for narrowed in [
+            Narrowed::Skip,
+            Narrowed::Args(vec!["--lib".into()]),
+            selection,
+        ] {
             let mut task = TaskDefinition {
                 command: Some(argv.clone()),
                 ..Default::default()
@@ -165,6 +230,7 @@ mod tests {
             narrow_definition(&mut task, narrowed);
             assert_eq!(task.command, Some(argv.clone()));
             assert!(task.added_args.is_empty());
+            assert_eq!(task.test_selection, None);
         }
         let mut task = TaskDefinition {
             command: Some(TaskCommandOverride::OptOut),

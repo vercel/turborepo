@@ -1,0 +1,15 @@
+{
+  "name": "shapes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "tsc --noEmit && vitest-wrap --run"
+  },
+  "devDependencies": {
+    "@turbo/trace": "1.0.0",
+    "test-tools": "*",
+    "typescript": "5.9.2",
+    "vitest": "3.2.4"
+  }
+}

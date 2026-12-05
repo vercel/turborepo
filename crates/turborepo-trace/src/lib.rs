@@ -44,6 +44,7 @@ mod loads;
 mod lockdiff;
 mod names;
 mod nextconfigdiff;
+mod runnertasks;
 mod rustnames;
 mod selection;
 mod services;
@@ -65,6 +66,7 @@ pub use api::{
 };
 pub use error::Error;
 pub use graph::evict_graph;
+pub use runnertasks::{ScriptRuns, selection_runs};
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
 /// give `1` and `2` their meanings.

@@ -9,10 +9,20 @@
 //! | `cargo test --workspace --locked` | `--exclude <crate>` for every crate of the workspace without a selected test. The task does not run when no crate has one |
 //!
 //! A crate with one selected test runs all of its tests: the selection is by
-//! test file, the narrowing by crate. Every other task runs as it is. So does
-//! every task when there is nothing to select with: on a platform `turbo
-//! trace` does not support, without a change, when the changes cannot be
-//! read, when the selection fails, and when it selects every test.
+//! test file, the narrowing by crate.
+//!
+//! A script of a package keeps its command. When it starts jest or vitest
+//! and the runner loads the plugin of `@turbo/trace`, the task is handed its
+//! selected test files, and it does not run when it has none
+//! ([`super::affected_test_runners`]).
+//!
+//! Every other task runs as it is. So does every task when there is nothing
+//! to select with: on a platform `turbo trace` does not support, without a
+//! change, when the changes cannot be read, when the selection fails, and
+//! when it selects every test.
+//!
+//! The selection is made once for the run, for the frameworks of the tasks
+//! it can narrow.
 //!
 //! The changes are those `turbo trace affected` reads without arguments: from
 //! `TURBO_SCM_BASE` (else the base of the pull request in GitHub Actions,
@@ -27,10 +37,12 @@ use std::{
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::affected_tests::{
-    AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
+    AffectedTests, AffectedTestsContext, InferredCommand, Narrowed, PackageScript,
 };
 use turborepo_task_id::TaskId;
 use turborepo_trace::{AffectedRequest, Changes, Packages, Repo};
+
+use super::affected_test_runners;
 
 /// The framework of `turbo trace` whose tests `cargo test` runs.
 const CARGO_TEST: &str = "cargo-test";
@@ -52,16 +64,16 @@ impl AffectedTests for TraceAffectedTests {
         &self,
         cx: &AffectedTestsContext<'_>,
         tasks: &[InferredCommand<'_>],
+        scripts: &[PackageScript<'_>],
     ) -> HashMap<TaskId<'static>, Narrowed> {
         let mut narrowed = HashMap::new();
+        if turborepo_trace::supported().is_err() {
+            return narrowed;
+        }
         let cargo: Vec<&InferredCommand<'_>> = tasks
             .iter()
             .filter(|task| is_cargo_workspace_test(&task.argv))
             .collect();
-        if cargo.is_empty() || turborepo_trace::supported().is_err() {
-            return narrowed;
-        }
-
         let packages = Packages::new(cx.package_graph);
         let repo = Repo {
             root: cx.repo_root,
@@ -71,13 +83,28 @@ impl AffectedTests for TraceAffectedTests {
             root_turbo_json: cx.root_turbo_json,
             cache_dir: cx.cache_dir,
         };
+        // The scripts whose test runner applies a selection itself.
+        let runners = affected_test_runners::runner_tasks(cx, &repo, scripts);
+        if cargo.is_empty() && runners.is_empty() {
+            return narrowed;
+        }
+        // One selection for the run: the frameworks of the tasks it narrows.
+        let mut tests: Vec<String> = Vec::new();
+        if !cargo.is_empty() {
+            tests.push(CARGO_TEST.to_owned());
+        }
+        for framework in runners.iter().flat_map(|task| &task.frameworks) {
+            if !tests.contains(framework) {
+                tests.push(framework.clone());
+            }
+        }
         let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
         let request = AffectedRequest {
             changes: Changes::Scm {
                 base: env_ref("TURBO_SCM_BASE"),
                 head: env_ref("TURBO_SCM_HEAD"),
             },
-            tests: vec![CARGO_TEST.to_owned()],
+            tests,
             strict: false,
             packages: None,
         };
@@ -121,9 +148,12 @@ impl AffectedTests for TraceAffectedTests {
                     "affected tests: no test of {} is selected; it does not run",
                     task.id
                 )),
+                // An inferred command is narrowed by its arguments.
+                Narrowed::Selection(_) => {}
             }
             narrowed.insert(task.id.clone(), result);
         }
+        affected_test_runners::narrow(cx, &selection, &runners, &mut narrowed, &note);
         narrowed
     }
 }
