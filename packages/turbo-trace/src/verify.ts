@@ -128,9 +128,38 @@ const VERSION = /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/;
 const unquoted = (text: string): string => text.replace(/^(['"])(.*)\1$/, "$2");
 
 /**
- * The entries of the package `name` below `packages:` of a `pnpm-lock.yaml`.
- * An entry is a registry one when its key is the name and a version, and its
- * `resolution` has an `integrity` and names neither a directory nor a file.
+ * The documents of a `pnpm-lock.yaml`, as pnpm itself tells them apart
+ * (`lockfile/fs` of pnpm 11: `extractEnvDocument`, `extractMainDocument`).
+ *
+ * The file is one YAML document, or two: when it starts with a line `---`,
+ * the first document is the lockfile of pnpm's own tooling (the package
+ * manager of `packageManager` and the `configDependencies`, which are not
+ * installed among the packages of the workspace) and what follows the next
+ * line `---` is the lockfile of the workspace. `main` is the lockfile of
+ * the workspace: what `node_modules` was installed from.
+ */
+export function pnpmDocuments(text: string): {
+  main: string;
+  environment?: string;
+} {
+  const content = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  if (!content.startsWith("---\n")) {
+    return { main: content };
+  }
+  const separator = content.indexOf("\n---\n", 3);
+  return separator === -1
+    ? { main: "", environment: content.slice(4) }
+    : {
+        main: content.slice(separator + 5),
+        environment: content.slice(4, separator)
+      };
+}
+
+/**
+ * The entries of the package `name` below `packages:` of one document of a
+ * `pnpm-lock.yaml` ([`pnpmDocuments`]). An entry is a registry one when its
+ * key is the name and a version, and its `resolution` has an `integrity`
+ * and names neither a directory nor a file.
  */
 export function pnpmLocked(text: string, name: string): Locked[] {
   const lines = text.split(/\r?\n/);
@@ -281,7 +310,17 @@ export function lockedFromRegistry(installed: Installed): boolean {
             /^([_(]|$)/.test(installed.store.slice(prefix.length))
           );
         });
-      return stored && all(names.flatMap((name) => pnpmLocked(pnpm, name)));
+      // The copy is one of the workspace's lockfile. An entry of the name
+      // in the lockfile of pnpm's own tooling is no entry of this copy, and
+      // one that is no registry entry there is refused all the same.
+      const { main, environment } = pnpmDocuments(pnpm);
+      return (
+        stored &&
+        all(names.flatMap((name) => pnpmLocked(main, name))) &&
+        names
+          .flatMap((name) => pnpmLocked(environment ?? "", name))
+          .every((entry) => entry.registry)
+      );
     }
     const npm = read("package-lock.json") ?? read("npm-shrinkwrap.json");
     if (npm !== undefined) {

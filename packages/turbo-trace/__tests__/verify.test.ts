@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   symlinkSync,
   writeFileSync,
@@ -31,6 +32,7 @@ import {
   named,
   namedPaths,
   nodeOptions,
+  pnpmDocuments,
   processDiffers,
   readingOf,
   same,
@@ -342,6 +344,77 @@ describe("a preloaded module of an installed package", () => {
       "  /linked/1.0.0_peer@2.0.0:\n    resolution:\n      integrity: sha512-x\n    dev: true\n"
     );
     expect(nodeOptions(options, [], repo, cwd(), vouched)).toBeUndefined();
+  });
+
+  it("is looked up in the workspace's document of a pnpm lockfile with two", () => {
+    const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
+    install(store, "linked");
+    symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
+    mkdirSync(cwd(), { recursive: true });
+    const document = (importers: string, packages: string) =>
+      `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n${importers}\npackages:\n\n${packages}\nsnapshots:\n\n  other@1.0.0: {}\n`;
+    // The first document is the lockfile of pnpm's own tooling.
+    const tooling = (packages: string) =>
+      document(
+        "    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 11.0.0\n        version: 11.0.0\n",
+        packages
+      );
+    const workspace = (packages: string) =>
+      document(
+        "    dependencies:\n      linked:\n        specifier: ^1.0.0\n        version: 1.0.0\n",
+        packages
+      );
+    const lock = (first: string, second: string) =>
+      writeFileSync(
+        join(repo, "pnpm-lock.yaml"),
+        `---\n${tooling(first)}\n---\n${workspace(second)}`
+      );
+    const pnpm = "  pnpm@11.0.0:\n    resolution: {integrity: sha512-p}\n";
+    const registry = "  linked@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+    const directory =
+      "  linked@file:vendor/linked:\n    resolution: {directory: vendor/linked, type: directory}\n";
+    const options = ["-r", "linked/register"];
+    const verdict = () => nodeOptions(options, [], repo, cwd(), vouched);
+
+    lock(pnpm, registry);
+    expect(
+      pnpmDocuments(readFileSync(join(repo, "pnpm-lock.yaml"), "utf8"))
+    ).toEqual({
+      environment: tooling(pnpm),
+      main: workspace(registry)
+    });
+    expect(verdict()).toBeUndefined();
+    // With the line endings of Windows.
+    writeFileSync(
+      join(repo, "pnpm-lock.yaml"),
+      readFileSync(join(repo, "pnpm-lock.yaml"), "utf8").replace(/\n/g, "\r\n")
+    );
+    expect(verdict()).toBeUndefined();
+    // The entry of the tooling's document is not the one of this copy.
+    lock(
+      `${pnpm}\n${registry}`,
+      "  other@1.0.0:\n    resolution: {integrity: sha512-x}\n"
+    );
+    expect(verdict()).toContain(refused);
+    lock(pnpm, directory);
+    expect(verdict()).toContain(refused);
+    lock(pnpm, `${registry}\n${directory}`);
+    expect(verdict()).toContain(refused);
+    // A copy of a directory in the tooling's document: refused as well.
+    lock(`${pnpm}\n${directory}`, registry);
+    expect(verdict()).toContain(refused);
+    // Only the tooling's document: nothing says what the workspace installed.
+    writeFileSync(
+      join(repo, "pnpm-lock.yaml"),
+      `---\n${tooling(`${pnpm}\n${registry}`)}`
+    );
+    expect(verdict()).toContain(refused);
+    // One document, as every lockfile before.
+    writeFileSync(join(repo, "pnpm-lock.yaml"), workspace(registry));
+    expect(pnpmDocuments(workspace(registry))).toEqual({
+      main: workspace(registry)
+    });
+    expect(verdict()).toBeUndefined();
   });
 
   it("is accepted by yarn's lockfile", () => {
@@ -1291,7 +1364,12 @@ describe("what the selection does not follow, in a run", () => {
     conditions: ["node", "import", "require", "default"],
     conditionNames
   });
-  const reading = () => readingOf(select("jest"), assumed([]), [dir()]);
+  const reading = (inputs: string[] = []) =>
+    readingOf(
+      select("jest"),
+      { ...assumed([]), inputs: [...assumed([]).inputs, ...inputs] },
+      [dir()]
+    );
 
   it("is another run with NODE_PATH in the repository", () => {
     const selection = select("jest");
