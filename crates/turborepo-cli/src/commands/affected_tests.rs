@@ -146,9 +146,10 @@ impl AffectedTests for TraceAffectedTests {
         tracing::debug!("affected tests: selection made ({:?})", started.elapsed());
         let selection = match selection {
             Ok(Some(selection)) => selection,
-            // Without a change there is nothing to select with, and asking
-            // for the tests means running them: a checkout of the default
-            // branch, a repository that is not git's, a clone without the
+            // Without a base to compare with there is nothing to select
+            // with, and asking for the tests means running them: a checkout
+            // of the default branch (the base is the commit that is checked
+            // out), a repository that is not git's, a clone without the
             // base.
             Ok(None) => return narrowed,
             Err(error) => {
@@ -157,6 +158,15 @@ impl AffectedTests for TraceAffectedTests {
             }
         };
 
+        // The base is another commit, and no file differs from it: said
+        // apart from the run without a base, which says nothing.
+        if selection.changed_paths.is_empty() && matches!(request.changes, Changes::Scm { .. }) {
+            note(
+                "affected tests: no file differs from the base of the changes, so no test is \
+                 affected by them"
+                    .to_owned(),
+            );
+        }
         for task in cargo {
             // The crates of the task's workspace: the packages with a manifest
             // below the directory of the task's package.

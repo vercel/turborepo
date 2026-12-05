@@ -448,18 +448,54 @@ pub fn prefetch_requests(
     }
 }
 
-/// Whether `changes` may hold a change: `false` only when they are read
-/// and there is none, and then [`affected_by_changes`] makes no selection.
+/// Whether [`affected_by_changes`] can make a selection of `changes`:
+/// `false` only when they are read, there is none, and the base they are
+/// read against is the commit they are read for ([`compares_two_commits`]).
 /// Changes that cannot be read are for [`affected_by_changes`] to report.
 /// The changed files are listed as it lists them, and nothing else is read:
 /// a caller asks this before it prepares what only a selection needs.
 pub(crate) fn has_changes(repo: &Repo<'_>, changes: &Changes) -> bool {
     match changes {
         Changes::Files(files) => !files.is_empty(),
-        Changes::Scm { base, head } => scm_source(repo, base.as_deref(), head.as_deref())
-            .changes()
-            .map_or(true, |list| !list.changes.is_empty()),
+        Changes::Scm { base, head } => {
+            let source = scm_source(repo, base.as_deref(), head.as_deref());
+            source.changes().map_or(true, |list| {
+                !list.changes.is_empty() || compares_two_commits(repo, &source, head.as_deref())
+            })
+        }
     }
+}
+
+/// Whether the base of `source` is another commit than the one its changes
+/// are read for (`head`, else `HEAD`).
+///
+/// Without a changed file there are two cases. The base is the commit that
+/// is checked out (the default branch, a build of the base itself): nothing
+/// was compared, and a caller that narrows what it runs has nothing to
+/// narrow with. Or the base is another commit and no file differs from it
+/// (a merge that brings nothing, a commit that was reverted): the
+/// comparison was made and says that no test is affected. `false` when
+/// either commit cannot be told.
+fn compares_two_commits(repo: &Repo<'_>, source: &ScmChanges, head: Option<&str>) -> bool {
+    let Some(base) = source.base() else {
+        return false;
+    };
+    let commit = |rev: &str| {
+        crate::lockdiff::git(
+            repo.root.as_std_path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ],
+        )
+        .ok()
+        .map(|out| out.trim().to_owned())
+        .filter(|out| !out.is_empty())
+    };
+    matches!((commit(&base), commit(head.unwrap_or("HEAD"))), (Some(base), Some(head)) if base != head)
 }
 
 /// Selects the tests a change affects.
@@ -528,7 +564,21 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
         }
     };
     if needs_change && changed.is_empty() {
-        return Ok(Selection::Unknown("there is no change".to_owned()));
+        // No changed file against another commit is a comparison that was
+        // made: no test is affected, and the selection says so.
+        let compared = match &req.changes {
+            Changes::Files(_) => false,
+            Changes::Scm { base, head } => compares_two_commits(
+                repo,
+                &scm_source(repo, base.as_deref(), head.as_deref()),
+                head.as_deref(),
+            ),
+        };
+        if !compared {
+            return Ok(Selection::Unknown(
+                "there is no change: the base is the commit that is checked out".to_owned(),
+            ));
+        }
     }
     let doc = selection(cmd)?;
     if doc.run == Run::All {

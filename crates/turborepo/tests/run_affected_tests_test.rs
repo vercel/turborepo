@@ -446,6 +446,67 @@ fn without_a_selection_every_test_runs() {
     }
 }
 
+/// A base that is another commit than the one checked out, and no file that
+/// differs from it (a change and the commit that takes it back): the
+/// comparison was made, and no test is affected. That is not the run
+/// without a change against the commit that is checked out, which runs
+/// every test.
+#[test]
+fn no_changed_file_against_another_commit_selects_no_test() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let full = full_plan(dir);
+    let original = fs::read_to_string(dir.join("packages/math/src/add.js")).unwrap();
+    edit(dir, "packages/math/src/add.js");
+    commit(dir);
+    fs::write(dir.join("packages/math/src/add.js"), original).unwrap();
+    commit(dir);
+
+    // Against the commit before both: the same tree.
+    let base = [("TURBO_SCM_BASE", "HEAD~2")];
+    let reverted = plan(dir, &base);
+    assert!(
+        reverted
+            .stderr
+            .contains("affected tests: no file differs from the base of the changes"),
+        "{}",
+        reverted.stderr
+    );
+    for task in ["math#test", "dates#test", "web#test"] {
+        assert_ne!(reverted.hash(task), full.hash(task), "{task} is narrowed");
+    }
+    let output = turbo(dir, &RUN, &base);
+    let log = combined(&output);
+    assert!(output.status.success(), "run failed: {log}");
+    assert!(
+        log.contains("runner=jest dir=math selection={"),
+        "math is handed a document: {log}"
+    );
+    assert!(!log.contains("dir=math selection=none"), "{log}");
+    let document = task_document(dir, "math#test", &base).expect("a document for math");
+    assert_eq!(document["files"], serde_json::json!([]), "{document}");
+    assert_eq!(
+        document["unselected"],
+        serde_json::json!([
+            "packages/math/test/add.test.js",
+            "packages/math/test/mul.test.js"
+        ]),
+        "{document}"
+    );
+
+    // Against the commit that is checked out: nothing to narrow with, and
+    // nothing said.
+    let clean = plan(dir, &[]);
+    assert!(
+        !clean.stderr.contains("affected tests:"),
+        "{}",
+        clean.stderr
+    );
+    for task in TASKS {
+        assert_eq!(clean.hash(task), full.hash(task), "{task}");
+    }
+}
+
 /// The hash of a narrowed task holds the selection of its own package: a
 /// change in another package, which selects other tests there, leaves it.
 #[test]
