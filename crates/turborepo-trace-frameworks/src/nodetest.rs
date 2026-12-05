@@ -490,7 +490,7 @@ pub fn parse(
 
 /// How a command is joined to the one before it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Joint {
+pub(crate) enum Joint {
     /// The first command, `&&`, `;` or a newline.
     Then,
     /// `||`.
@@ -501,8 +501,8 @@ enum Joint {
 
 /// One simple command of a script: its words (text, computed) and how it is
 /// joined to the one before.
-struct Simple {
-    words: Vec<(String, bool)>,
+pub(crate) struct Simple {
+    pub(crate) words: Vec<(String, bool)>,
     joint: Joint,
     /// A construct the reader does not model (a subshell, a substitution in
     /// backticks, a brace group).
@@ -552,7 +552,7 @@ impl Reader {
 }
 
 /// Splits a script's text into simple commands.
-fn commands(text: &str) -> Vec<Simple> {
+pub(crate) fn commands(text: &str) -> Vec<Simple> {
     let b: Vec<char> = text.chars().collect();
     let mut r = Reader {
         out: Vec::new(),
@@ -656,7 +656,7 @@ const OPENERS: &[&str] = &[
     "{", "!", "if", "then", "else", "elif", "while", "until", "do",
 ];
 
-fn base_name(word: &str) -> &str {
+pub(crate) fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -792,7 +792,7 @@ pub fn script_runs(dir: &Path, text: &str) -> Vec<Run> {
 }
 
 /// The name of the variable a word `NAME=value` assigns.
-fn assignment(word: &str) -> Option<&str> {
+pub(crate) fn assignment(word: &str) -> Option<&str> {
     let (name, _) = word.split_once('=')?;
     let ok = !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
@@ -874,7 +874,7 @@ const MAX_PRELOAD_BYTES: u64 = 16 << 20;
 const PRELOAD_EXTENSIONS: &[&str] = &["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"];
 
 /// A file read without a record ([`read_unrecorded`]).
-enum Unrecorded {
+pub(crate) enum Unrecorded {
     /// No file.
     Absent,
     /// The file.
@@ -897,7 +897,7 @@ impl Unrecorded {
 /// runs ([`manifest_scripts`]). Only a regular file of at most [`READ_LIMIT`]
 /// bytes is read: a script names these paths, and a device or a pipe has no
 /// end.
-fn read_unrecorded(path: &Path) -> Unrecorded {
+pub(crate) fn read_unrecorded(path: &Path) -> Unrecorded {
     turborepo_trace_core::record::pause(|| {
         if let Ok(meta) = std::fs::metadata(path)
             && (!meta.is_file() || meta.len() > READ_LIMIT)

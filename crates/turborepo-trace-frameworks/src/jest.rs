@@ -195,7 +195,10 @@ impl Framework for Jest {
     }
 
     fn load(&self, config: &Path) -> FrameworkInputs {
-        load_config(config)
+        let mut inputs = load_config(config);
+        // What the scripts that start this configuration's runs add to them.
+        crate::cmdline::apply(self, config, &load_config, &mut inputs);
+        inputs
     }
 
     fn test_inputs(
