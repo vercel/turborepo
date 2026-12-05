@@ -4813,6 +4813,194 @@ fn a_browserslist_file_selects_the_tests_of_both_compilers() {
     );
 }
 
+/// Writes `files` below `dir`.
+#[cfg(unix)]
+fn write_files(dir: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// A Babel configuration names plugins and presets by strings: a file named
+/// that way compiles every test the configuration governs, and so does what
+/// it imports, though no import statement leads to it.
+#[cfg(unix)]
+#[test]
+fn a_plugin_file_a_babel_configuration_names_selects_the_tests_it_compiles() {
+    let dir = transformer_config_fixture();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "babel.config.js",
+                "module.exports = function (api) {\n  api.cache(true);\n  return {\n    plugins: \
+                 [\"./tools/babel-plugin.js\"],\n    overrides: [{ test: /x/, plugins: \
+                 [[\"./tools/override-plugin\", { loose: true }]] }],\n    env: { test: { \
+                 presets: [\"./tools/preset.js\"] } },\n  };\n};\n",
+            ),
+            (
+                "tools/babel-plugin.js",
+                "const { name } = require(\"./plugin-helper\");\nmodule.exports = () => ({ name, \
+                 visitor: {} });\n",
+            ),
+            (
+                "tools/plugin-helper.js",
+                "module.exports = { name: \"local\" };\n",
+            ),
+            (
+                "tools/override-plugin.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+            (
+                "tools/preset.js",
+                "module.exports = () => ({ plugins: [\"./preset-plugin.js\"] });\n",
+            ),
+            (
+                "tools/preset-plugin.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+            (
+                "packages/math/.babelrc",
+                "{\n  // file-relative\n  \"extends\": \"./babel/base.json\",\n}\n",
+            ),
+            (
+                "packages/math/babel/base.json",
+                "{ \"plugins\": [\"./base-plugin.js\"] }\n",
+            ),
+            (
+                "packages/math/babel/base-plugin.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+        ],
+    );
+    for changed in [
+        "tools/babel-plugin.js",
+        "tools/plugin-helper.js",
+        "tools/override-plugin.js",
+        "tools/preset.js",
+        "tools/preset-plugin.js",
+        "packages/math/babel/base.json",
+        "packages/math/babel/base-plugin.js",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert!(
+            [JEST_ADD, JEST_MUL].iter().all(|t| selected.contains(*t)),
+            "{changed}: {selected:?}"
+        );
+        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
+    }
+}
+
+/// The same for the `babel` field of the package's manifest and for a plugin
+/// that is a workspace package named the way Babel shortens names.
+#[cfg(unix)]
+#[test]
+fn a_plugin_named_by_a_manifest_or_a_workspace_package_selects_the_tests() {
+    let dir = transformer_config_fixture();
+    let manifest = dir.path().join("packages/math/package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    json["babel"] = serde_json::json!({ "plugins": ["./tools/manifest-plugin.js", "@repo/local"] });
+    fs::write(&manifest, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "packages/math/tools/manifest-plugin.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+            (
+                "packages/babel-plugin-local/package.json",
+                "{ \"name\": \"@repo/babel-plugin-local\", \"version\": \"1.0.0\", \"main\": \
+                 \"index.js\" }\n",
+            ),
+            (
+                "packages/babel-plugin-local/index.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+        ],
+    );
+    let scope = dir.path().join("node_modules/@repo");
+    fs::create_dir_all(&scope).unwrap();
+    std::os::unix::fs::symlink(
+        "../../packages/babel-plugin-local",
+        scope.join("babel-plugin-local"),
+    )
+    .unwrap();
+    for changed in [
+        "packages/math/tools/manifest-plugin.js",
+        "packages/babel-plugin-local/index.js",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert!(
+            [JEST_ADD, JEST_MUL].iter().all(|t| selected.contains(*t)),
+            "{changed}: {selected:?}"
+        );
+        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
+    }
+}
+
+/// A plugin file that `.swcrc` names is an input of the tests SWC compiles.
+#[cfg(unix)]
+#[test]
+fn a_plugin_file_an_swc_configuration_names_selects_the_tests_it_compiles() {
+    let dir = transformer_config_fixture();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "packages/app/.swcrc",
+                "{ \"jsc\": { \"experimental\": { \"plugins\": [[\"./tools/plugin.wasm\", {}]] } \
+                 } }\n",
+            ),
+            ("packages/app/tools/plugin.wasm", "wasm\n"),
+        ],
+    );
+    let selected = affected(dir.path(), &["--changed", "packages/app/tools/plugin.wasm"]);
+    assert_selects(&selected, &[JEST_GREET, JEST_TOTAL], &[JEST_ADD, JEST_MUL]);
+}
+
+/// A plugin file that a PostCSS configuration names, as a key of `plugins` or
+/// as an item of the list, is an input of a project that processes CSS.
+#[cfg(unix)]
+#[test]
+fn a_plugin_file_a_postcss_configuration_names_selects_the_tests() {
+    for plugins in [
+        "{ \"./tools/postcss-plugin.cjs\": {} }",
+        "[\"./tools/postcss-plugin.cjs\"]",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        setup::copy_fixture("trace_vitest", dir.path()).unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "packages/web/vitest.config.ts",
+                    "import { defineConfig } from \"vitest/config\";\n\nexport default \
+                     defineConfig({\n  test: {\n    include: [\"test/**/*.test.ts\"],\n    css: \
+                     true,\n  },\n});\n",
+                ),
+                (
+                    "packages/web/postcss.config.cjs",
+                    &format!("module.exports = {{ plugins: {plugins} }};\n"),
+                ),
+                (
+                    "packages/web/tools/postcss-plugin.cjs",
+                    "module.exports = () => ({ postcssPlugin: \"local\" });\n",
+                ),
+            ],
+        );
+        setup::setup_git(dir.path()).unwrap();
+        let selected = affected(
+            dir.path(),
+            &["--changed", "packages/web/tools/postcss-plugin.cjs"],
+        );
+        assert_selects(&selected, &[VITEST_FORMAT], &[VITEST_SLUG, VITEST_CLAMP]);
+    }
+}
+
 /// A vitest project that processes style sheets (`test.css`) hands them to
 /// PostCSS, which finds its configuration by itself: the configuration is an
 /// input of that project's tests. Without the option a style sheet is an empty

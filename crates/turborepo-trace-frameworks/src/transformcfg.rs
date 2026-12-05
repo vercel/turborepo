@@ -30,10 +30,17 @@
 //! probes, and the files below the project root are a listing, so a file that
 //! appears is a change.
 //!
+//! A configuration also names files by strings, which no import statement
+//! shows: Babel's `plugins`, `presets` (at any depth: `overrides`, `env`) and
+//! `extends`, SWC's `jsc.experimental.plugins`, and the `plugins` of a PostCSS
+//! configuration ([`add_named`]). A name that is a path, or that names a
+//! workspace package, is an input like the configuration itself; a preset or
+//! an extended configuration is read for the files it names in turn.
+//!
 //! Not modelled: a `.babelrc` of another workspace package that
-//! `babelrcRoots` admits, files a JSON configuration names with `extends`, and
-//! the `babel` / `browserslist` fields of a `package.json` above the project's
-//! own package.
+//! `babelrcRoots` admits, the `browserslist` field of a `package.json` above
+//! the project's own package, and a plugin whose name the configuration
+//! computes in a way that is not followed.
 
 use std::path::{Path, PathBuf};
 
@@ -240,6 +247,158 @@ fn upward(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The tool whose configuration a file is, for the files it names by strings.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Tool {
+    Babel,
+    Swc,
+    PostCss,
+}
+
+/// How many configurations deep `extends` and local presets are followed.
+const MAX_NAMED_DEPTH: u32 = 6;
+
+/// The names under the keys `keys` anywhere in `v`: a string, the first item
+/// of a `[name, options]` pair, `require.resolve(name)`, and with `map_keys`
+/// the keys of an object (PostCSS's `plugins: { name: options }`). Each with
+/// the directory a relative name is resolved from, when the value carries one.
+fn collect_names(
+    v: &ConfigVal,
+    keys: &[&str],
+    map_keys: bool,
+    out: &mut Vec<(String, Option<PathBuf>)>,
+) {
+    fn names(v: &ConfigVal, pair: bool, map_keys: bool, out: &mut Vec<(String, Option<PathBuf>)>) {
+        match v {
+            ConfigVal::Str(Value::Str(s)) => out.push((s.clone(), None)),
+            ConfigVal::Resolve { spec, from_dir } => {
+                out.push((spec.clone(), Some(PathBuf::from(from_dir))))
+            }
+            ConfigVal::Alts(xs) => xs.iter().for_each(|x| names(x, pair, map_keys, out)),
+            // An item of the list: a name, or `[name, options]`.
+            ConfigVal::Arr(xs) if pair => {
+                if let Some(x) = xs.first() {
+                    names(x, false, false, out)
+                }
+            }
+            ConfigVal::Arr(xs) => xs.iter().for_each(|x| names(x, true, false, out)),
+            ConfigVal::Obj(o) if map_keys => {
+                out.extend(o.entries.iter().map(|(k, _)| (k.clone(), None)))
+            }
+            _ => {}
+        }
+    }
+    match v {
+        ConfigVal::Obj(o) => {
+            for (k, x) in &o.entries {
+                if keys.contains(&k.as_str()) {
+                    names(x, false, map_keys, out);
+                }
+                collect_names(x, keys, map_keys, out);
+            }
+        }
+        ConfigVal::Arr(xs) | ConfigVal::Alts(xs) => xs
+            .iter()
+            .for_each(|x| collect_names(x, keys, map_keys, out)),
+        _ => {}
+    }
+}
+
+/// The package names Babel tries for the plugin or preset `name`: the name
+/// itself (`module:` taken off), and the name with the `babel-plugin-` or
+/// `babel-preset-` prefix that Babel adds to a short name.
+fn babel_candidates(name: &str) -> Vec<String> {
+    let name = name.strip_prefix("module:").unwrap_or(name);
+    let mut out = vec![name.to_string()];
+    for prefix in ["babel-plugin", "babel-preset"] {
+        match name.strip_prefix('@') {
+            Some(scoped) => match scoped.split_once('/') {
+                Some((scope, rest)) => out.push(format!("@{scope}/{prefix}-{rest}")),
+                None => out.push(format!("@{scoped}/{prefix}")),
+            },
+            None => out.push(format!("{prefix}-{name}")),
+        }
+    }
+    out
+}
+
+/// Adds the files that the configuration file `config` of `tool` names by
+/// strings ([`collect_names`]) to the inputs. A path is taken from the
+/// directory of the configuration, as the tools do; a package name is an
+/// input when it names a workspace package (an installed package is pinned by
+/// the lockfile). A file named by Babel may be a preset or an extended
+/// configuration, which names files itself: it is read the same way.
+fn add_named(
+    config: &Path,
+    tool: Tool,
+    json_key: Option<&str>,
+    depth: u32,
+    global: &mut GlobalInputs,
+) {
+    let loaded = crate::jsconfig::load(
+        config,
+        crate::jsconfig::LoadOptions {
+            json_key,
+            ..Default::default()
+        },
+    );
+    let Some(value) = loaded.value else { return };
+    let (keys, map_keys): (&[&str], bool) = match tool {
+        Tool::Babel => (&["plugins", "presets", "extends"], false),
+        Tool::Swc => (&["plugins"], false),
+        Tool::PostCss => (&["plugins"], true),
+    };
+    let mut found = Vec::new();
+    collect_names(&value, keys, map_keys, &mut found);
+    let dir = config.parent().unwrap_or(Path::new("/"));
+    let repo = fsx::base().or_else(|| crate::jsconfig::repo_root(dir));
+    for (name, from) in found {
+        let from = from.as_deref().unwrap_or(dir);
+        let file = if crate::common::is_path_request(&name) {
+            let p = fsx::join(from, &name);
+            Some(if p.fx_is_file() {
+                p
+            } else {
+                crate::jsconfig::resolve_local(&p).unwrap_or(p)
+            })
+        } else {
+            let candidates = match tool {
+                Tool::Babel => babel_candidates(&name),
+                _ => vec![name],
+            };
+            repo.as_deref().and_then(|repo| {
+                candidates.iter().find_map(|c| {
+                    crate::jsconfig::workspace_module(from, c, repo).and_then(Result::ok)
+                })
+            })
+        };
+        let Some(file) = file else { continue };
+        if fsx::in_node_modules(&file) {
+            continue;
+        }
+        let new = !global.probes.contains(&file)
+            && !global.reads.contains(&file)
+            && !global
+                .entries
+                .iter()
+                .any(|e| e.target == Target::Path(file.clone()));
+        add(file.clone(), global);
+        if new && tool == Tool::Babel && depth < MAX_NAMED_DEPTH && file.fx_is_file() {
+            add_named(&file, tool, None, depth + 1, global);
+        }
+    }
+}
+
+/// [`add`] of the configuration file `p` of `tool`, with the files it names
+/// ([`add_named`]).
+fn add_config(p: PathBuf, tool: Tool, global: &mut GlobalInputs) {
+    let read = p.fx_is_file();
+    add(p.clone(), global);
+    if read {
+        add_named(&p, tool, None, 0, global);
+    }
+}
+
 fn is_code(p: &Path) -> bool {
     matches!(
         p.extension().and_then(|e| e.to_str()),
@@ -268,11 +427,11 @@ fn add(p: PathBuf, global: &mut GlobalInputs) {
 }
 
 /// The files below `root` that `pattern` names, with the listing.
-fn below(root: &Path, pattern: &str, reason: &str, global: &mut GlobalInputs) {
+fn below(root: &Path, pattern: &str, reason: &str, tool: Tool, global: &mut GlobalInputs) {
     let mut found = Vec::new();
     fsx::walk_files_matching(root, pattern, &mut |p| found.push(p.to_path_buf()));
     for p in found {
-        add(p, global);
+        add_config(p, tool, global);
     }
     global.memberships.push(MembershipSpec {
         dir: root.to_path_buf(),
@@ -291,17 +450,25 @@ pub fn add_inputs(c: Compilers, root: &Path, global: &mut GlobalInputs) {
     if c.babel {
         for dir in &dirs {
             for n in BABEL_ROOT_NAMES {
-                add(dir.join(n), global);
+                add_config(dir.join(n), Tool::Babel, global);
             }
         }
         // File-relative configuration stops at the package of the file.
         for dir in &dirs {
             if dir != root {
                 for n in BABELRC_NAMES {
-                    add(dir.join(n), global);
+                    add_config(dir.join(n), Tool::Babel, global);
                 }
             }
-            if dir.join("package.json").fx_is_file() {
+            // The `babel` field of the package's manifest is file-relative
+            // configuration too.
+            let manifest = dir.join("package.json");
+            if manifest.fx_is_file() {
+                if fsx::read(&manifest)
+                    .is_ok_and(|b| b.windows(b"\"babel\"".len()).any(|w| w == b"\"babel\""))
+                {
+                    add_named(&manifest, Tool::Babel, Some("babel"), 0, global);
+                }
                 break;
             }
         }
@@ -309,16 +476,17 @@ pub fn add_inputs(c: Compilers, root: &Path, global: &mut GlobalInputs) {
             root,
             "**/.babelrc*",
             "file-relative Babel configuration",
+            Tool::Babel,
             global,
         );
     }
     if c.swc {
         for dir in &dirs {
             if dir != root {
-                add(dir.join(SWCRC), global);
+                add_config(dir.join(SWCRC), Tool::Swc, global);
             }
         }
-        below(root, "**/.swcrc", "SWC configuration", global);
+        below(root, "**/.swcrc", "SWC configuration", Tool::Swc, global);
     }
     for dir in &dirs {
         for n in BROWSERSLIST_NAMES {
@@ -336,11 +504,10 @@ pub fn add_inputs(c: Compilers, root: &Path, global: &mut GlobalInputs) {
 /// files Tailwind scans for class names (`content`) are not modelled.
 pub fn add_css_inputs(root: &Path, global: &mut GlobalInputs) {
     for dir in upward(root) {
-        for n in POSTCSS_NAMES
-            .iter()
-            .chain(TAILWIND_NAMES)
-            .chain(BROWSERSLIST_NAMES)
-        {
+        for n in POSTCSS_NAMES {
+            add_config(dir.join(n), Tool::PostCss, global);
+        }
+        for n in TAILWIND_NAMES.iter().chain(BROWSERSLIST_NAMES) {
             add(dir.join(n), global);
         }
     }
