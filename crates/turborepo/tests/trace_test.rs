@@ -4371,13 +4371,9 @@ fn a_file_that_a_bin_names_by_a_path_selects_the_tests_of_the_script() {
         "packages/jest-ci/support/results.js",
     ] {
         let selection = affected_json(dir.path(), &["--changed", changed]);
-        let selected: Vec<&str> = selection
-            .tests
-            .iter()
-            .map(|(path, _)| path.as_str())
-            .collect();
+        let selected = test_paths(&selection);
         assert!(
-            selected.contains(&JEST_ADD) && selected.contains(&JEST_MUL),
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
             "{changed}: {selected:?}"
         );
     }
@@ -4386,7 +4382,7 @@ fn a_file_that_a_bin_names_by_a_path_selects_the_tests_of_the_script() {
         &["--changed", "packages/jest-ci/support/unused.js"],
     );
     assert!(
-        !selection.tests.iter().any(|(path, _)| path == JEST_ADD),
+        !selection.tests.keys().any(|path| path == JEST_ADD),
         "a file nothing names selects no test"
     );
 }

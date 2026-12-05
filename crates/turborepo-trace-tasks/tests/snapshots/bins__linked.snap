@@ -69,7 +69,8 @@ expression: "dump(&root, &set)"
   ],
   "spec": {
     "inputs": [
-      "packages/app/schema.json"
+      "packages/app/schema.json",
+      "tools/gen/templates/header.txt"
     ],
     "outputs": [
       {
@@ -89,7 +90,8 @@ expression: "dump(&root, &set)"
     ],
     "definition": [
       "tools/gen/bin/gen-client.js",
-      "tools/gen/lib/render.js"
+      "tools/gen/lib/render.js",
+      "tools/gen/templates/header.txt"
     ]
   }
 }
@@ -101,7 +103,8 @@ expression: "dump(&root, &set)"
   ],
   "spec": {
     "inputs": [
-      "packages/app/schema.json"
+      "packages/app/schema.json",
+      "tools/gen/templates/header.txt"
     ],
     "configs": [
       "packages/app/package.json",
@@ -115,7 +118,8 @@ expression: "dump(&root, &set)"
     ],
     "definition": [
       "tools/gen/bin/gen-client.js",
-      "tools/gen/lib/render.js"
+      "tools/gen/lib/render.js",
+      "tools/gen/templates/header.txt"
     ]
   }
 }
@@ -127,7 +131,8 @@ expression: "dump(&root, &set)"
   ],
   "spec": {
     "inputs": [
-      "packages/app/schema.json"
+      "packages/app/schema.json",
+      "tools/gen/templates/header.txt"
     ],
     "configs": [
       "packages/app/package.json",
@@ -141,7 +146,8 @@ expression: "dump(&root, &set)"
     ],
     "definition": [
       "tools/gen/bin/gen-client.js",
-      "tools/gen/lib/render.js"
+      "tools/gen/lib/render.js",
+      "tools/gen/templates/header.txt"
     ]
   }
 }
@@ -153,7 +159,8 @@ expression: "dump(&root, &set)"
   ],
   "spec": {
     "inputs": [
-      "packages/app/schema.json"
+      "packages/app/schema.json",
+      "tools/gen/templates/header.txt"
     ],
     "configs": [
       "packages/app/package.json",
@@ -167,7 +174,8 @@ expression: "dump(&root, &set)"
     ],
     "definition": [
       "tools/gen/bin/gen-client.js",
-      "tools/gen/lib/render.js"
+      "tools/gen/lib/render.js",
+      "tools/gen/templates/header.txt"
     ]
   }
 }
@@ -179,7 +187,8 @@ expression: "dump(&root, &set)"
   ],
   "spec": {
     "inputs": [
-      "packages/app/schema.json"
+      "packages/app/schema.json",
+      "tools/gen/templates/header.txt"
     ],
     "configs": [
       "packages/app/package.json",
@@ -193,7 +202,8 @@ expression: "dump(&root, &set)"
     ],
     "definition": [
       "tools/gen/bin/gen-client.js",
-      "tools/gen/lib/render.js"
+      "tools/gen/lib/render.js",
+      "tools/gen/templates/header.txt"
     ]
   }
 }
