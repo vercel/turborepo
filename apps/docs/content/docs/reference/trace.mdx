@@ -132,7 +132,7 @@ A task is handed a selection when all of these hold:
 | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The directory the runner was started in                  | It is not the package's directory.                                                                                                                                         |
 | The configuration the runner resolved                    | It differs from what the package's configuration file alone resolves to, in any value that can change what a test loads or which files are tests: setup files, roots, transforms, aliases, the test environment, the patterns of test files, the configuration file itself. |
-| The options of `node` (`NODE_OPTIONS`, `process.execArgv`) | A module is preloaded (`--require`, `--import`, `--loader`), or an option is not one of a short list that loads nothing, such as `--max-old-space-size`.                    |
+| The options of `node` (`NODE_OPTIONS`, `process.execArgv`) | A module is preloaded (`--require`, `--import`, `--loader`) that is not of an installed package, or an option is not one of a short list that loads nothing, such as `--max-old-space-size`. |
 
 Options that cannot change what a test loads are not compared: reporters, coverage, workers, timeouts, `--ci`, `--silent`, `--bail`, and what only leaves test files out (a path on the command line, a shard). A value the plugin does not know counts as one that can.
 
@@ -141,6 +141,8 @@ turbo trace: running 2 of 5 test files
 turbo trace: jest resolved another `setupFilesAfterEnv` than packages/web/jest.config.js alone gives: running every test
 turbo trace: node preloads ./instrument.js, which the selection does not account for: running every test
 ```
+
+A preloaded module of an installed package is accepted: `NODE_OPTIONS="--import some-agent/register"`, however a script or a wrapper builds it. The plugin finds the package as `node` does from the runner's directory and takes its real path, after links. A path inside a `node_modules` directory is third-party code, which changes only when the lockfile or a manifest changes, and the selection follows those. A package of your workspace that is linked into `node_modules` resolves to its own directory and is not accepted, and neither is a file of the repository. The argument has one limit: a patch that an install applies without a change of the lockfile (`patch-package`). A changed file in a `patches` directory therefore runs every test of every jest and vitest task. `.pnpmfile.cjs` and the patches of pnpm and yarn change the lockfile.
 
 So `jest --config jest.config.js --coverage`, `TS_NODE_PROJECT=tsconfig.test.json jest` and a wrapper with options of its own run the selected test files, and `jest -c jest.e2e.config.js`, `jest --setupFilesAfterEnv ./setup.js` and `turbo run test -- --config other.js` run every test, with one line that says why.
 
@@ -162,6 +164,7 @@ The file that `turbo run` writes for a task lists the test files whose nearest p
 | A file directly in the root directory that no file loads, such as `.npmrc` or `babel.config.js`                                           | Every jest and vitest task |
 | A file directly in a package's directory that no file loads (`babel.config.js`, `.swcrc`, `.env`), or a data file anywhere in the package | The tasks of that package  |
 | A file of a package that the task's package depends on, when the task depends on tasks of its dependencies (`"dependsOn": ["^build"]`)    | That task                  |
+| A file in a `patches` directory                                                                                                           | Every jest and vitest task |
 
 ```txt title="Output (stderr)"
 affected tests: web#test runs every test: apps/web/babel.config.js changed, and nothing says what reads it

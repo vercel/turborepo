@@ -114,7 +114,7 @@ A script can start another run without saying so in a way anybody could read fro
 
 - the working directory with `cwd`;
 - every value of the resolved configuration that can change what a test file loads with the value the file alone gives: the configuration file itself, root directories, setup files, global setup and teardown, the test environment, transforms, aliases and other resolution settings, and any value the plugin does not know. The patterns that say which files are tests are compared too (`testMatch`, `testRegex`, `testPathIgnorePatterns`, `include`). Reporters, coverage, workers, timeouts, and what only leaves test files out (a path on the command line, a shard, vitest's `exclude`) are not;
-- the options of `node` (`process.execArgv`, `NODE_OPTIONS`): a preloaded module (`--require`, `--import`, `--loader`) must be in `preloads`, and any other option must be one of a short list that loads nothing (`--max-old-space-size`, `--experimental-vm-modules`, `--no-warnings`, ...).
+- the options of `node` (`process.execArgv`, `NODE_OPTIONS`): a preloaded module (`--require`, `--import`, `--loader`) must be of an installed package (its real path, after links, is inside a `node_modules` directory, so it changes only with the lockfile or a manifest, which the selection follows) or be in `preloads`, and any other option must be one of a short list that loads nothing (`--max-old-space-size`, `--experimental-vm-modules`, `--no-warnings`, ...).
 
 When anything differs, or cannot be compared, the plugin keeps every test file and prints one line:
 

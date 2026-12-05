@@ -1,4 +1,10 @@
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +23,7 @@ import type { Selection } from "../src/selection";
 import {
   canonical,
   differingKeys,
+  installed,
   named,
   nodeOptions,
   processDiffers,
@@ -90,6 +97,7 @@ beforeEach(() => {
   jest.spyOn(process, "cwd").mockReturnValue(join(repo, "packages/a"));
   stderr = jest.spyOn(process.stderr, "write").mockReturnValue(true);
   delete process.env.NODE_OPTIONS;
+  delete process.env.NODE_PATH;
 });
 
 afterEach(() => {
@@ -151,6 +159,83 @@ describe("the options node runs with", () => {
     ]);
     expect(words('--require "./my pre.js"')).toBeUndefined();
     expect(words("--require ./my\\ pre.js")).toBeUndefined();
+  });
+});
+
+describe("a preloaded module of an installed package", () => {
+  const cwd = () => join(repo, "packages/a");
+  const file = (path: string) => {
+    mkdirSync(join(repo, path, ".."), { recursive: true });
+    writeFileSync(join(repo, path), "");
+  };
+
+  it("is one whose real path is inside node_modules", () => {
+    file("node_modules/observe/register.js");
+    file("node_modules/@scope/observe/index.js");
+    // As pnpm installs: a link to the package in its store.
+    file("node_modules/.pnpm/linked@1.0.0/node_modules/linked/index.js");
+    symlinkSync(
+      join(repo, "node_modules/.pnpm/linked@1.0.0/node_modules/linked"),
+      join(repo, "node_modules/linked")
+    );
+    for (const value of [
+      "observe/register",
+      "observe",
+      "@scope/observe",
+      "linked",
+      join(repo, "node_modules/observe/register.js"),
+      "../../node_modules/observe/register.js"
+    ]) {
+      expect(installed(value, cwd())).toBe(true);
+    }
+    expect(
+      nodeOptions(
+        ["--import", "observe/register", "-r", "linked"],
+        [],
+        repo,
+        cwd()
+      )
+    ).toBeUndefined();
+  });
+
+  it("is not a package of the workspace, a file of it, or one that is not found", () => {
+    file("packages/tools/pre.js");
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    symlinkSync(join(repo, "packages/tools"), join(repo, "node_modules/tools"));
+    file("packages/a/pre.js");
+    for (const value of [
+      "tools/pre.js",
+      "tools",
+      "./pre.js",
+      join(repo, "packages/tools/pre.js"),
+      "missing",
+      "file:///x.mjs",
+      "data:text/javascript,1"
+    ]) {
+      expect(installed(value, cwd())).toBe(false);
+    }
+    expect(nodeOptions(["-r", "tools/pre.js"], [], repo, cwd())).toContain(
+      "node preloads tools/pre.js"
+    );
+  });
+
+  it("is not one when another directory of its name on node's way is of the workspace", () => {
+    file("node_modules/observe/register.js");
+    file("packages/observe/register.js");
+    mkdirSync(join(repo, "packages/a/node_modules"), { recursive: true });
+    symlinkSync(
+      join(repo, "packages/observe"),
+      join(repo, "packages/a/node_modules/observe")
+    );
+    expect(installed("observe/register", cwd())).toBe(false);
+    expect(installed("observe/register", repo)).toBe(true);
+    // Where node looks last: a directory of installed packages, and one
+    // of the workspace.
+    process.env.NODE_PATH = join(repo, "node_modules/.pnpm/node_modules");
+    expect(installed("observe/register", repo)).toBe(true);
+    process.env.NODE_PATH = join(repo, "packages");
+    expect(installed("observe/register", repo)).toBe(false);
+    delete process.env.NODE_PATH;
   });
 });
 

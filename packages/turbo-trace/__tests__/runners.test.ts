@@ -78,6 +78,8 @@ const files: Record<string, string> = {
   "jest/setup.js": "global.SETUP = true;\n",
   "jest/global.js": "module.exports = async () => {};\n",
   "jest/pre.js": "process.env.PRELOADED = '1';\n",
+  "jest/node_modules/observe/register.js": "process.env.OBSERVED = '1';\n",
+  "vitest/node_modules/observe/register.js": "process.env.OBSERVED = '1';\n",
   "jest/sequencer.config.js": `const { withTurboTrace } = require('@turbo/trace/jest');\nmodule.exports = withTurboTrace({ ${jestConfig}, testSequencer: '<rootDir>/own-sequencer.js' });\n`,
   "jest/own-sequencer.js":
     "module.exports = class { sort(tests) { require('node:fs').appendFileSync(process.env.RAN + '.sorted', tests.length + '\\n'); return [...tests].reverse(); } cacheResults() {} allFailedTests(tests) { return tests; } };\n",
@@ -469,6 +471,13 @@ describe("turbo-trace-has-work", () => {
         expect(
           run("jest", [], { ...env, NODE_OPTIONS: "--max-old-space-size=2048" })
         ).toMatchObject({ ran: narrowed, status: 0 });
+        // A module of an installed package changes with the lockfile only.
+        expect(
+          run("jest", [], {
+            ...env,
+            NODE_OPTIONS: "--require observe/register"
+          })
+        ).toMatchObject({ ran: narrowed, status: 0 });
       });
 
       it("keeps every file when the document says nothing of a run of jest", () => {
@@ -693,6 +702,12 @@ describe("turbo-trace-has-work", () => {
             NODE_OPTIONS: "--require ./pre.cjs"
           })
         ).toMatchObject(kept("node preloads ./pre.cjs"));
+        expect(
+          run("vitest", ["run"], {
+            ...env,
+            NODE_OPTIONS: "--require observe/register"
+          })
+        ).toMatchObject({ ran: narrowed, status: 0 });
       });
 
       it("keeps every file when the document says nothing of a run of vitest", () => {

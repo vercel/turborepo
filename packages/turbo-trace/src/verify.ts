@@ -1,5 +1,13 @@
-import { realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep
+} from "node:path";
 import type { Assumptions, Selection } from "./selection";
 
 /**
@@ -57,10 +65,58 @@ export function inRoot(root: string, path: string): string {
 }
 
 /**
+ * Whether the module `value` that node preloads from `cwd` is code of an
+ * installed third-party package: its real path, after links, is inside a
+ * `node_modules` directory. Such code changes only with a lockfile or a
+ * manifest, and the selection follows those. A package of the workspace
+ * that is linked into `node_modules` has its real path in the workspace,
+ * and is not one.
+ *
+ * A package is looked for as node does, in the `node_modules` of `cwd` and
+ * of the directories above it. Every directory of its name on that way must
+ * be an installed one, and so must those in the directories of `NODE_PATH`,
+ * where node looks last: which of them node takes can depend on the file
+ * that is asked for.
+ */
+export function installed(value: string, cwd: string): boolean {
+  const inside = (path: string): boolean => {
+    try {
+      return realpathSync(path).split(sep).includes("node_modules");
+    } catch {
+      return false;
+    }
+  };
+  if (/^\.{0,2}[\\/]/.test(value) || isAbsolute(value)) {
+    return inside(isAbsolute(value) ? value : join(cwd, value));
+  }
+  if (value.includes(":")) {
+    return false;
+  }
+  const parts = value.split("/");
+  const name = value.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  const found = (process.env.NODE_PATH ?? "")
+    .split(delimiter)
+    .filter((dir) => dir !== "")
+    .map((dir) => join(dir, name))
+    .filter((candidate) => existsSync(candidate));
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    const candidate = join(dir, "node_modules", name);
+    if (existsSync(candidate)) {
+      found.push(candidate);
+    }
+    if (dirname(dir) === dir) {
+      break;
+    }
+  }
+  return found.length > 0 && found.every(inside);
+}
+
+/**
  * Why the options node runs with (`options`: `process.execArgv` and the
  * words of `NODE_OPTIONS`) are not those of the run the selection was made
- * for, if they are not: a preloaded module that `preloads` does not list, or
- * an option that is not known to be harmless.
+ * for, if they are not: a preloaded module that is neither of an installed
+ * package ([`installed`]) nor listed in `preloads`, or an option that is not
+ * known to be harmless.
  */
 export function nodeOptions(
   options: string[],
@@ -81,7 +137,7 @@ export function nodeOptions(
       const module = /^\.{0,2}[\\/]/.test(value)
         ? inRoot(root, isAbsolute(value) ? value : join(cwd, value))
         : value;
-      if (!preloads.includes(module)) {
+      if (!installed(value, cwd) && !preloads.includes(module)) {
         return `node preloads ${value}, which the selection does not account for`;
       }
     } else if (HARMLESS_WITH_VALUE.includes(name)) {

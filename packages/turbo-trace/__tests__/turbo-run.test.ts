@@ -46,6 +46,8 @@ const tools: Record<string, string> = {
   "jest-other": `${spawn}process.exit(spawnSync('jest', ['--config', 'jest.alt.config.js', ...process.argv.slice(2)], ${exit}`,
   // Preloads a module into jest, named through a template string.
   "jest-preload": `${spawn}process.env.NODE_OPTIONS = \`--require \${__dirname}/pre.js\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
+  // Preloads a module of an installed package, named the same way.
+  "jest-observed": `${spawn}const observe = "observe";\nprocess.env.NODE_OPTIONS = \`--require \${observe}/register\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
   // Starts vitest, with options of its own that vitest never sees.
   "vitest-tool": `${spawn}const own = process.argv.slice(2).filter((word) => word.startsWith('--type=') || word === '--service' || word === 'run');\nif (own.length === 0) { process.exit(2); }\nprocess.exit(spawnSync('vitest', ['run'], ${exit}`
 };
@@ -79,6 +81,7 @@ const packages: Record<string, Package> = {
   short: { script: "jest -c=jest.alt.config.js", runner: "jest", files: alt },
   other: { script: "jest-other", runner: "jest", files: alt },
   preload: { script: "jest-preload", runner: "jest" },
+  observed: { script: "jest-observed", runner: "jest" },
   tool: { script: "vitest-tool --type=unit --service run", runner: "vitest" }
 };
 
@@ -181,6 +184,8 @@ const logOf = (output: string, name: string): string =>
       })
     );
     write("packages/tools/bin/pre.js", "process.env.PRELOADED = '1';\n");
+    // An installed package: `node_modules` is no part of the repository.
+    write("node_modules/observe/register.js", "process.env.OBSERVED = '1';\n");
     mkdirSync(join(repo, "node_modules/.bin"), { recursive: true });
     mkdirSync(join(repo, "node_modules/@turbo"), { recursive: true });
     const linked = join(runners, "node_modules/@turbo/trace");
@@ -287,8 +292,10 @@ const logOf = (output: string, name: string): string =>
       // Another configuration: in the script, and in a binary.
       short: every,
       other: every,
-      // A module the binary preloads.
+      // A module of the workspace that the binary preloads, and one of an
+      // installed package.
       preload: every,
+      observed: narrowed,
       // A binary with options of its own around the run of the selection.
       tool: vitestSees ? narrowed : every
     };

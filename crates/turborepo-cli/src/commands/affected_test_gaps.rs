@@ -4,7 +4,8 @@
 //!
 //! This is one function, [`trace_gaps`], and its tests are its contract.
 //! It goes when the selection follows these changes itself: a file a tool
-//! reads without an import, and the build output of a dependency.
+//! reads without an import, the build output of a dependency, and a patch
+//! that an install applies to a package without a change of the lockfile.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -52,6 +53,15 @@ fn gap<'p>(
         .find(|path| unmodelled(path));
     if let Some(path) = unread {
         return Some(format!("{path} changed, and nothing says what reads it"));
+    }
+    let patch = selection
+        .changed_paths
+        .iter()
+        .find(|path| path.split('/').rev().skip(1).any(|dir| dir == "patches"));
+    if let Some(path) = patch {
+        return Some(format!(
+            "{path} changed, and a patch can change an installed package"
+        ));
     }
     selection
         .changed_paths
@@ -192,6 +202,20 @@ mod tests {
             &changes(&[], &[], &["packages/math/src/add.js"]),
             &[]
         ));
+    }
+
+    #[test]
+    fn a_changed_patch_of_an_installed_package_runs_every_test() {
+        for path in [
+            "patches/left-pad+1.3.0.patch",
+            ".yarn/patches/left-pad-npm-1.3.0.patch",
+            "apps/web/patches/react.patch",
+        ] {
+            assert!(math(&changes(&[], &[], &[path]), &[]), "{path}");
+        }
+        for path in ["packages/math/src/patches.js", "docs/patches.md"] {
+            assert!(!math(&changes(&[], &[], &[path]), &[]), "{path}");
+        }
     }
 
     #[test]
