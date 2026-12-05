@@ -1630,4 +1630,114 @@ describe("what the selection does not follow, in a run", () => {
       )
     ).toContain("`transform` names packages/a/pages");
   });
+
+  it("is not a directory in the options of a transformer of the repository that the selection read", () => {
+    mkdirSync(join(dir(), "pages"), { recursive: true });
+    file("packages/a/tools/transformer.js");
+    file("packages/a/tools/plugin.js");
+    const transformer = join(dir(), "tools/transformer.js");
+    const config = (
+      options: Record<string, unknown>,
+      module = transformer
+    ) => ({
+      rootDir: dir(),
+      roots: [dir()],
+      transform: [["\\.tsx?$", module, options]]
+    });
+    const directories = {
+      pagesDir: join(dir(), "pages"),
+      jsConfig: { compilerOptions: { paths: { "@/*": ["./pages/*"] } } },
+      resolvedBaseUrl: { baseUrl: dir(), isImplicit: true }
+    };
+    const read = reading(["packages/a/tools/transformer.js"]);
+    expect(jestReadingDiffers(config(directories), read)).toBeUndefined();
+    // The selection did not read the transformer: its options are looked at
+    // like every string, and it is named itself.
+    expect(jestReadingDiffers(config(directories), reading())).toContain(
+      "`transform` names packages/a/"
+    );
+    expect(jestReadingDiffers(config({}), reading())).toContain(
+      "`transform` names packages/a/tools/transformer.js"
+    );
+    // A file that the options name is read by someone: it must be listed.
+    const plugin = { plugins: [join(dir(), "tools/plugin.js")] };
+    expect(
+      jestReadingDiffers(config({ ...directories, ...plugin }), read)
+    ).toContain("`transform` names packages/a/tools/plugin.js");
+    expect(
+      jestReadingDiffers(
+        config(plugin),
+        reading([
+          "packages/a/tools/transformer.js",
+          "packages/a/tools/plugin.js"
+        ])
+      )
+    ).toBeUndefined();
+    // An installed transformer that is not the one of Next.js, and a
+    // directory that is listed as a file's: looked at as before.
+    file("node_modules/other/index.js");
+    expect(
+      jestReadingDiffers(
+        config(directories, join(repo, "node_modules/other/index.js")),
+        read
+      )
+    ).toContain("`transform` names packages/a/pages");
+    // Another key of the configuration with the same directory.
+    expect(
+      jestReadingDiffers(
+        { ...config(directories), modulePaths: [join(dir(), "pages")] },
+        read
+      )
+    ).toContain("`modulePaths`");
+  });
+
+  it("is not the directory of the run in the options of the test environment", () => {
+    file("packages/a/support/setup.js");
+    file("packages/a/src/index.js");
+    const config = (options: unknown) => ({
+      rootDir: dir(),
+      roots: [dir()],
+      testEnvironmentOptions: options
+    });
+    jest.spyOn(process, "cwd").mockReturnValue(dir());
+    try {
+      for (const options of [
+        { repositoryRoot: realpathSync(repo) },
+        { rootDir: dir(), nested: { cwd: process.cwd() } },
+        { url: "http://localhost", where: "." },
+        { where: `file://${dir()}` }
+      ]) {
+        expect(jestReadingDiffers(config(options), reading())).toBeUndefined();
+      }
+      // Another directory, a file, a directory in front of a template.
+      for (const [options, path] of [
+        [{ fixtures: join(dir(), "support") }, "packages/a/support"],
+        [
+          { setup: join(dir(), "support/setup.js") },
+          "packages/a/support/setup.js"
+        ],
+        [{ sources: `${join(dir(), "src")}/$1` }, "packages/a/src"],
+        [{ other: join(repo, "packages") }, "packages"]
+      ] as const) {
+        expect(jestReadingDiffers(config(options), reading())).toContain(
+          `\`testEnvironmentOptions\` names ${path}`
+        );
+      }
+      // The same directories below a key that modules are found through.
+      expect(
+        jestReadingDiffers(
+          { ...config({}), modulePaths: [realpathSync(repo)] },
+          reading()
+        )
+      ).toContain("`modulePaths`");
+      expect(
+        jestReadingDiffers(
+          { ...config({}), globals: { root: realpathSync(repo) } },
+          reading()
+        )
+      ).toContain("`globals` names .");
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
 });

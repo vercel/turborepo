@@ -1267,6 +1267,56 @@ mod tests {
         );
     }
 
+    /// A configuration built through the factory of `next/jest`, with the
+    /// framework's transformer replaced by a file of the repository that is
+    /// handed the framework's options: the file is an input of the run.
+    #[test]
+    fn the_reading_lists_a_transformer_of_the_repository_behind_a_framework_factory() {
+        let start = "const nextJest = require(\"next/jest\");\nconst { withTurboTrace } = \
+                     require(\"@turbo/trace/jest\");\nconst createJestConfig = nextJest({ dir: \
+                     \"./\" });\nconst custom = { testEnvironment: \"jsdom\", setupFilesAfterEnv: \
+                     [\"<rootDir>/support/setup.js\"] };\n";
+        let files: Files<'_> = &[
+            ("support/setup.js", "global.SETUP = true;\n"),
+            (
+                "tools/jest-transformer.js",
+                "const inner = require(\"next/dist/build/swc/jest-transformer\");\nmodule.exports \
+                 = { createTransformer: (options) => inner.createTransformer(options) };\n",
+            ),
+        ];
+        for body in
+            [
+                // The options of the framework's entry, under a pattern of its own.
+                "module.exports = withTurboTrace(async () => {\n  const config = await \
+                 createJestConfig(custom)();\n  const [, options] = \
+                 Object.values(config.transform)[0];\n  return { ...config, transform: { \
+                 \"^.+\\\\.(t|j)sx?$\": [\"<rootDir>/tools/jest-transformer.js\", options] } \
+                 };\n});\n",
+                // Every entry of the framework rewritten.
+                "module.exports = async () => {\n  const config = await \
+                 createJestConfig(custom)();\n  return withTurboTrace({ ...config, transform: \
+                 Object.fromEntries(Object.entries(config.transform).map(([pattern, entry]) => \
+                 [pattern, [require.resolve(\"./tools/jest-transformer.js\"), entry[1]]])) \
+                 });\n};\n",
+                // The custom configuration names it, and the factory keeps it.
+                "module.exports = withTurboTrace(createJestConfig({ ...custom, transform: { \
+                 \"^.+\\\\.(t|j)sx?$\": [\"<rootDir>/tools/jest-transformer.js\", { pagesDir: \
+                 __dirname + \"/pages\" }] } }));\n",
+            ]
+        {
+            let read = reading(&format!("{start}{body}"), "jest", files);
+            assert_eq!(
+                read.inputs,
+                owned(&[
+                    "packages/math/jest.config.js",
+                    "packages/math/support/setup.js",
+                    "packages/math/tools/jest-transformer.js",
+                ]),
+                "{body}"
+            );
+        }
+    }
+
     /// `require.resolve("<package>")` as the target of an alias: the entry of
     /// a package of the workspace, also when nothing built it yet.
     #[test]

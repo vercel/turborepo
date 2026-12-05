@@ -5,6 +5,7 @@ import type { Assumptions, Selection } from "../selection";
 import {
   conditionsDiffer,
   differingKeys,
+  eachString,
   inRoot,
   named,
   namedPaths,
@@ -126,10 +127,23 @@ const NEXT_TRANSFORMER_NOT_READ = ["jsConfig", "pagesDir", "resolvedBaseUrl"];
 
 /**
  * `config` in the form whose strings are looked at for files the selection
- * did not read: without the options of [`NEXT_TRANSFORMER_NOT_READ`] of
- * the installed transformer of Next.js.
+ * did not read: without what the options of a transformer say and no
+ * module is loaded through.
+ *
+ * - The installed transformer of Next.js: its options of
+ *   [`NEXT_TRANSFORMER_NOT_READ`].
+ * - A transformer that is a file of the repository which the selection
+ *   read (`inputs` of the document): the directories its options name. The
+ *   file is an input of every test of the run, and what its code reads is
+ *   what the selection's analysis of that file says, as for any other
+ *   module: the options are values handed to that code, and jest loads
+ *   nothing through them. A file that the options name is still looked at:
+ *   it is named to be read.
  */
-function walked(config: Record<string, unknown>): Record<string, unknown> {
+function walked(
+  config: Record<string, unknown>,
+  reading: Parameters<typeof unread>[2]
+): Record<string, unknown> {
   if (!Array.isArray(config.transform)) {
     return config;
   }
@@ -141,21 +155,79 @@ function walked(config: Record<string, unknown>): Record<string, unknown> {
       }
       const module = String(entry[1]);
       if (
-        !inNodeModules(module) ||
-        !/[\\/]next[\\/]dist[\\/]build[\\/]swc[\\/]jest-transformer\.js$/.test(
+        inNodeModules(module) &&
+        /[\\/]next[\\/]dist[\\/]build[\\/]swc[\\/]jest-transformer\.js$/.test(
           module
+        )
+      ) {
+        const options = Object.fromEntries(
+          Object.entries(entry[2]).filter(
+            ([key]) => !NEXT_TRANSFORMER_NOT_READ.includes(key)
+          )
+        );
+        return [entry[0], entry[1], options];
+      }
+      const files = namedPaths(module, reading);
+      if (
+        files.length === 0 ||
+        files.some(
+          ({ path, directory }) => directory || !reading.inputs.has(path)
         )
       ) {
         return entry;
       }
-      const options = Object.fromEntries(
-        Object.entries(entry[2]).filter(
-          ([key]) => !NEXT_TRANSFORMER_NOT_READ.includes(key)
-        )
-      );
-      return [entry[0], entry[1], options];
+      // The files its options name, as paths that are not looked for again.
+      const named: string[] = [];
+      eachString(entry[2], (text) => {
+        for (const { path, directory } of namedPaths(text, reading)) {
+          if (!directory) {
+            named.push(join(reading.root, path));
+          }
+        }
+        return undefined;
+      });
+      return [entry[0], entry[1], named];
     })
   };
+}
+
+/**
+ * `config` without the strings of `testEnvironmentOptions` that are the
+ * directory the run is in: the project's root directory, the working
+ * directory, the root of the repository.
+ *
+ * The options are values handed to the test environment, and jest finds no
+ * module through them. Such a directory holds everything and names no file
+ * by itself, and it tells the environment nothing that its code does not
+ * have without the option (`rootDir` of the configuration it is handed,
+ * `process.cwd()`). A program that reports on a run puts it there. Every
+ * other string of the options, a file or another directory, is looked at.
+ */
+function withoutWhereTheRunIs(
+  config: Record<string, unknown>,
+  reading: Parameters<typeof unread>[2]
+): Record<string, unknown> {
+  const options = config.testEnvironmentOptions;
+  if (typeof options !== "object" || options === null) {
+    return config;
+  }
+  const where = new Set(
+    [reading.root, String(config.rootDir ?? ""), process.cwd()]
+      .filter((path) => isAbsolute(path))
+      .map((path) => inRoot(reading.root, path))
+  );
+  const kept: string[] = [];
+  eachString(options, (text) => {
+    const named = namedPaths(text, reading);
+    if (
+      named.length === 0 ||
+      !named.every(({ path, directory }) => directory && where.has(path))
+    ) {
+      kept.push(text);
+    }
+    return undefined;
+  });
+  return { ...config, testEnvironmentOptions: kept };
 }
 
 /** Whether `version` (`29.1.0`) is at least `major.minor`. */
@@ -321,7 +393,11 @@ export function readingDiffers(
       return `jest finds modules in ${inside.path || "."} (\`modulePaths\`), which the selection does not follow`;
     }
   }
-  const missed = unread(walked(config), NOT_READ_KEYS, reading);
+  const missed = unread(
+    withoutWhereTheRunIs(walked(config, reading), reading),
+    NOT_READ_KEYS,
+    reading
+  );
   return missed
     ? `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`
     : undefined;
