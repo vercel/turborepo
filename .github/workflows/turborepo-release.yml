@@ -641,7 +641,10 @@ jobs:
         run: npm install -g npm@11.5.1
 
       # Packages already on npm with matching contents are skipped, so this
-      # step picks up where a failed attempt stopped.
+      # step picks up where a failed attempt stopped. Before it publishes
+      # anything, also in a dry run, it asks npm for a publish token for every
+      # package, and fails if a package does not have this workflow as its
+      # trusted publisher.
       - name: Perform Release
         run: |
           RELEASE_ARGS=()
