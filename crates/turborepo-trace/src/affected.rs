@@ -1106,6 +1106,16 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
             &|p| steer.is_steering(p),
             &mut wf,
         );
+        // Tasks whose definition in a turbo config changed select the tests they
+        // start.
+        crate::workflows::turbo_effects(
+            &g,
+            &root,
+            &kept,
+            git.as_ref(),
+            &|p| steer.is_steering(p),
+            &mut wf,
+        );
         wf
     };
     turborepo_trace_core::timing::mark("affected: workflows");
