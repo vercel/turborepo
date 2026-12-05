@@ -1720,6 +1720,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
     }
 
     let mut why_code = ExitCode::SUCCESS;
+    // The specs of Playwright among the files `--explain` names, each with the
+    // configuration that lists it (crate::selection::PlaywrightSpecs).
+    let mut playwright_specs: BTreeMap<NodeId, String> = BTreeMap::new();
+    // And why an unknown test among them is not taken for one.
+    let mut not_playwright: BTreeMap<NodeId, String> = BTreeMap::new();
     // `--explain` and `why` make the files they name entries. The selection, which
     // runs without them, lists a file that looks like a test and is no entry as
     // an unknown test: it always runs, whatever its trace would say.
@@ -1739,9 +1744,20 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
                 .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
                 .collect::<Result<Vec<_>>>()?;
             let mut unknown = NodeSet::new(g.node_count());
-            for n in crate::selection::unknown_tests(&g, &selection.set, &cmd.tests, &not_tests) {
+            let playwright = crate::selection::PlaywrightSpecs::new(&g, cmd.strict);
+            let (kept, specs) = playwright.split(
+                &g,
+                crate::selection::unknown_tests(&g, &selection.set, &cmd.tests, &not_tests),
+            );
+            for &n in &kept {
+                if let Some(why) = playwright.why_not(g.path(n)) {
+                    not_playwright.insert(n, why);
+                }
+            }
+            for n in kept {
                 unknown.insert(n);
             }
+            playwright_specs.extend(specs);
             (unknown, selection.set)
         };
     if let Some(w) = &cmd.why {
@@ -1798,6 +1814,23 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
                 if let Some(note) = crate::lint::above_root_note(&root, &rel) {
                     writeln!(out, "  assumed: {note}")?;
                 }
+                if let Some(why) = g.node_by_path(&rel).and_then(|n| not_playwright.get(&n)) {
+                    writeln!(out, "  note: {why}")?;
+                }
+                continue;
+            }
+            if let Some(config) = g.node_by_path(&rel).and_then(|n| playwright_specs.get(&n)) {
+                writeln!(
+                    out,
+                    "not listed {rel}: a spec of Playwright ({config} lists it): it runs with the \
+                     tasks that start Playwright, which run whole"
+                )?;
+                writeln!(
+                    out,
+                    "  assumed: no jest or vitest run takes a file that a Playwright \
+                     configuration lists (--strict does not assume it: the file is then an \
+                     unknown test, which always runs)"
+                )?;
                 continue;
             }
             match by_path.get(rel.as_str()) {
@@ -1936,6 +1969,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
                     run_all: &globs(&run_all)?,
                     not_tests: &globs(&cmd.not_tests)?,
                     full_packages: &globs(&cmd.full_package)?,
+                    playwright: &crate::selection::PlaywrightSpecs::new(&g, cmd.strict),
                 });
                 emit_selection(doc, host.and_then(|h| h.sink.as_ref()), out)?;
             }

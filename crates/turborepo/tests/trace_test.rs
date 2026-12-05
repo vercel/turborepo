@@ -4658,6 +4658,238 @@ fn for_runners_runs_everything_for_an_uncovered_task_of_the_root_package() {
     );
 }
 
+/// A spec that a Playwright configuration lists, in a package whose script
+/// starts Playwright: it is a test of that task, which runs whole, and no
+/// unknown test of jest. It is not listed, with or without `--tests`.
+/// `--strict` does not assume it, and `--explain` says what is assumed. A
+/// spec outside the configuration's directory stays an unknown test, and so
+/// does every spec where a jest run with the runner's defaults could take it,
+/// or where no task starts Playwright.
+#[cfg(unix)]
+#[test]
+fn a_spec_of_playwright_is_no_unknown_test() {
+    const SPEC: &str = "packages/app/e2e/home.spec.ts";
+    const STRAY: &str = "packages/app/misc/other.spec.ts";
+    let playwright = |dir: &Path, package: &str| {
+        let write = |rel: &str, text: &str| {
+            let path = dir.join("packages").join(package).join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(
+            "playwright.config.ts",
+            "import { defineConfig } from '@playwright/test';\n\nexport default defineConfig({ \
+             testDir: './e2e' });\n",
+        );
+        let spec = "import { expect, test } from '@playwright/test';\n\ntest('home', async ({ \
+                    page }) => {\n  await page.goto('/');\n  await \
+                    expect(page).toHaveTitle('Home');\n});\n";
+        write("e2e/home.spec.ts", spec);
+        write("misc/other.spec.ts", spec);
+    };
+    let script = |dir: &Path, package: &str, script: &str| {
+        let manifest = dir.join("packages").join(package).join("package.json");
+        let text = fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("\"test\": \"jest\""), "{text}");
+        fs::write(
+            &manifest,
+            text.replace("\"test\": \"jest\"", &format!("\"test\": \"jest\"{script}")),
+        )
+        .unwrap();
+    };
+    let unknown = |dir: &Path, args: &[&str]| -> Vec<String> {
+        let output = trace(
+            dir,
+            &[
+                &[
+                    "affected",
+                    "--json",
+                    "--changed",
+                    "packages/math/src/mul.js",
+                ][..],
+                args,
+            ]
+            .concat(),
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["affectedTests"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["reason"]["__typename"] == "UnknownTest")
+            .map(|item| item["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let dir = fixture("trace_jest");
+    playwright(dir.path(), "app");
+    script(dir.path(), "app", ",\n    \"e2e\": \"playwright test\"");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "playwright"]);
+    // The spec of the configuration is not listed; the one outside its directory
+    // always runs.
+    for args in [
+        &[][..],
+        &["--tests", "jest"][..],
+        &["--tests", "jest", "vitest"][..],
+    ] {
+        assert_eq!(unknown(dir.path(), args), [STRAY], "{args:?}");
+    }
+    let selection = affected_json(dir.path(), &["--changed", "packages/math/src/mul.js"]);
+    assert_eq!(selection.uncovered, ["app#e2e"]);
+    assert!(
+        selection.tests.contains_key(JEST_MUL),
+        "{:?}",
+        selection.tests
+    );
+    // `--strict` assumes nothing.
+    assert_eq!(unknown(dir.path(), &["--strict"]), [SPEC, STRAY]);
+    // `--explain` says what the file is, and what is assumed.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/mul.js",
+            "--explain",
+            SPEC,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("a spec of Playwright"), "{text}");
+    assert!(text.contains("packages/app/playwright.config.ts"), "{text}");
+    assert!(
+        text.contains("assumed: no jest or vitest run takes"),
+        "{text}"
+    );
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/mul.js",
+            "--strict",
+            "--explain",
+            SPEC,
+        ],
+    );
+    assert!(
+        stdout(&output).contains("an unknown test, which always runs"),
+        "{}",
+        stdout(&output)
+    );
+    // The spec outside the configuration's directory: nothing more is said of it.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/mul.js",
+            "--explain",
+            STRAY,
+        ],
+    );
+    assert!(
+        !stdout(&output).contains("Playwright"),
+        "{}",
+        stdout(&output)
+    );
+
+    // A script that starts Playwright is no configuration: the files below it
+    // that look like tests are not Playwright's by it.
+    let dir = fixture("trace_jest");
+    script(dir.path(), "app", ",\n    \"e2e\": \"node run-e2e.mjs\"");
+    fs::write(
+        dir.path().join("packages/app/run-e2e.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('playwright', ['test'], { \
+         stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("packages/app/misc")).unwrap();
+    fs::write(
+        dir.path().join("packages/app/misc/other.spec.ts"),
+        "test('other', () => {});\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a script that starts playwright"],
+    );
+    assert_eq!(unknown(dir.path(), &[]), [STRAY]);
+
+    // No task starts Playwright: nothing says the spec runs at all.
+    let dir = fixture("trace_jest");
+    playwright(dir.path(), "app");
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a configuration alone"],
+    );
+    assert_eq!(unknown(dir.path(), &[]), [SPEC, STRAY]);
+
+    // A jest run without a configuration takes every `*.spec.*` file below it.
+    let dir = fixture("trace_jest");
+    playwright(dir.path(), "math");
+    script(dir.path(), "math", ",\n    \"e2e\": \"playwright test\"");
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "jest with its defaults"],
+    );
+    let files = unknown(dir.path(), &[]);
+    assert!(
+        files.contains(&"packages/math/e2e/home.spec.ts".to_owned()),
+        "{files:?}"
+    );
+    // `--explain` says why the spec stays an unknown test.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/app/src/greet.js",
+            "--explain",
+            "packages/math/e2e/home.spec.ts",
+        ],
+    );
+    let text = stdout(&output);
+    assert!(
+        text.contains("an unknown test, which always runs"),
+        "{text}"
+    );
+    assert!(
+        text.contains("not taken for a spec of Playwright"),
+        "{text}"
+    );
+    assert!(text.contains("packages/math"), "{text}");
+
+    // A script of the package that starts tests of no known runner.
+    let dir = fixture("trace_jest");
+    playwright(dir.path(), "app");
+    script(
+        dir.path(),
+        "app",
+        ",\n    \"e2e\": \"playwright test\",\n    \"check\": \"node scripts/check.mjs\"",
+    );
+    fs::create_dir_all(dir.path().join("packages/app/scripts")).unwrap();
+    fs::write(
+        dir.path().join("packages/app/scripts/check.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test', '--', \
+         process.argv[2]], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "tests of no known runner"],
+    );
+    assert_eq!(unknown(dir.path(), &[]), [SPEC, STRAY]);
+}
+
 /// A test the trace does not know (jest's defaults, no config) always runs:
 /// it is among the files, never among the unselected ones.
 #[cfg(unix)]
