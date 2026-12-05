@@ -4297,6 +4297,100 @@ fn the_source_of_a_bin_a_test_script_runs_selects_the_tests_of_the_script() {
     }
 }
 
+/// A first-party bin that hands the runner a file of its own package by a
+/// path it builds (`--reporters=<file>`, a preloaded module) loads that file
+/// into the run of every test it starts: a change of the file, or of what
+/// the file imports, selects the tests of the scripts that run the bin.
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_bin_names_by_a_path_selects_the_tests_of_the_script() {
+    let dir = fixture("trace_jest");
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "packages/jest-ci/package.json",
+        "{\n  \"name\": \"jest-ci\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"bin\": \
+         { \"jest-ci\": \"./bin/jest-ci.js\" }\n}\n",
+    );
+    write(
+        "packages/jest-ci/bin/jest-ci.js",
+        "#!/usr/bin/env node\nconst { spawnSync } = require('node:child_process');\nconst path = \
+         require('node:path');\n\nconst reporter = path.join(__dirname, '..', 'reporters', \
+         'summary.js');\nprocess.env.NODE_OPTIONS = `--require \
+         ${__dirname}/../support/pre.js`;\nconst result = spawnSync('jest', \
+         [`--reporters=${reporter}`, \
+         `--testResultsProcessor=${require.resolve('../support/results.js')}`, \
+         ...process.argv.slice(2)], { stdio: 'inherit' });\nprocess.exit(result.status ?? 1);\n",
+    );
+    write(
+        "packages/jest-ci/reporters/summary.js",
+        "const { format } = require('./format.js');\nmodule.exports = class { onRunComplete() { \
+         format(); } };\n",
+    );
+    write(
+        "packages/jest-ci/reporters/format.js",
+        "module.exports = { format() {} };\n",
+    );
+    write(
+        "packages/jest-ci/support/pre.js",
+        "process.env.PRE = '1';\n",
+    );
+    write(
+        "packages/jest-ci/support/results.js",
+        "module.exports = (results) => results;\n",
+    );
+    // A file of the package that nothing names.
+    write(
+        "packages/jest-ci/support/unused.js",
+        "module.exports = 1;\n",
+    );
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    fs::write(
+        &math,
+        manifest
+            .replace("\"test\": \"jest\"", "\"test\": \"jest-ci\"")
+            .replace(
+                "\"jest\": \"29.7.0\"",
+                "\"jest\": \"29.7.0\",\n    \"jest-ci\": \"*\"",
+            ),
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a jest wrapper with a reporter"],
+    );
+    for changed in [
+        "packages/jest-ci/reporters/summary.js",
+        "packages/jest-ci/reporters/format.js",
+        "packages/jest-ci/support/pre.js",
+        "packages/jest-ci/support/results.js",
+    ] {
+        let selection = affected_json(dir.path(), &["--changed", changed]);
+        let selected: Vec<&str> = selection
+            .tests
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert!(
+            selected.contains(&JEST_ADD) && selected.contains(&JEST_MUL),
+            "{changed}: {selected:?}"
+        );
+    }
+    let selection = affected_json(
+        dir.path(),
+        &["--changed", "packages/jest-ci/support/unused.js"],
+    );
+    assert!(
+        !selection.tests.iter().any(|(path, _)| path == JEST_ADD),
+        "a file nothing names selects no test"
+    );
+}
+
 /// What can change a `node --test` run from outside its command line: the
 /// environment, env files, an `.npmrc`, a build before the run, files that
 /// share a process, a bin in front of the runner. Each case asks that the
