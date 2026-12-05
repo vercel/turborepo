@@ -349,6 +349,7 @@ See: `packages/turbo-releaser/src/publish.ts` and `packages/turbo-releaser/` for
 3. Run `turboreleaser publish`, which:
    - Reads the version, dist-tag, and publish order from the manifest
    - Verifies every tarball against the integrity recorded when it was packed, before publishing any
+   - Asks npm for a publish token for every package, before publishing any. npm grants one only to a workflow that the package lists as its trusted publisher, so a package that is not set up stops the job while npm is still untouched
    - Publishes each tarball in manifest order with the dist-tag: `npm publish <tarball> --tag <npm-tag>`
 
 This job installs dependencies and builds the release tool, but it does not install `turbo`, download managed tools, or build packages. Those steps live in `pack`, where a failure costs nothing.
@@ -368,7 +369,7 @@ This job installs dependencies and builds the release tool, but it does not inst
 - Ensures packages are published consistently in the configured order.
 - `turbo` is last, so an interrupted release is never exposed through the main package.
 
-**Dry Run**: If the workflow was triggered with `dry_run: true`, `pack` still builds and uploads every tarball, and `npm-publish` verifies them with `--skip-publish` instead of publishing.
+**Dry Run**: If the workflow was triggered with `dry_run: true`, `pack` still builds and uploads every tarball, and `npm-publish` verifies them with `--skip-publish` instead of publishing. It still checks every package's trusted publisher, so a dry run is the way to try a new package's setup.
 
 #### Stage 6: Alias Versioned Docs
 
@@ -667,7 +668,22 @@ A stable version that is partly published can only be finished from its own tarb
 
 #### A Package Does Not Exist on npm
 
-`stage` fails with `Not on npm yet: <package>` when the release would publish a package that has never been published. Trusted publishing cannot create a package. Publish it once by hand, configure its trusted publisher on npm, then start the release again. Nothing was built or published, so there is nothing to clean up.
+`stage` fails with `Not on npm yet: <package>` when the release would publish a package that has never been published. Trusted publishing cannot create a package. Publish it once by hand, configure its trusted publisher on npm, then start the release again. Nothing was built or published, so there is nothing to clean up. See [Adding a Package to the Release](#adding-a-package-to-the-release).
+
+#### npm Does Not Accept the Workflow as a Trusted Publisher
+
+`npm-publish` fails with `npm does not accept this workflow as a trusted publisher of: <package>` when npm refuses the workflow a publish token for a package. The package exists, but its trusted publisher is missing or names another repository, workflow file, or environment. Nothing was published. Correct the package's trusted publisher on npmjs.com and re-run the failed job.
+
+#### Adding a Package to the Release
+
+Trusted publishing cannot create a package, and npm does not say whether a package has a trusted publisher. Do these steps before merging the PR that adds the package to `releasePackages` in `packages/turbo-releaser/src/config.ts`. Until the first step is done, every release fails in `stage`.
+
+1. Publish the package once by hand, from the PR's branch, at the version in `version.txt`. That version has a release tag, so no later release asks for it.
+2. On npmjs.com, open the package's settings and add a trusted publisher: GitHub Actions, organization `vercel`, repository `turborepo`, workflow file `turborepo-release.yml`, no environment.
+3. Add the package's `package.json` to the lists in `scripts/validate-release-pr.mjs`, `.github/actions/check-release-pr/action.yml`, and `.github/workflows/turborepo-test.yml`, so the release PR may change it.
+4. After merging, start the release workflow with `dry_run: true`. Its `npm-publish` job publishes nothing, and fails if npm does not accept the workflow for the new package.
+
+See: `packages/turbo-releaser/src/trusted-publisher.ts`
 
 #### Release PR Won't Merge Automatically
 
