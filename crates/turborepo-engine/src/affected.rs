@@ -7,13 +7,15 @@
 //! considered (e.g. tasks with `$TURBO_ROOT$` inputs in non-affected
 //! packages).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EffectiveTaskInputs, TaskDefinition, TaskInputChanges, TaskInputs, TaskOutputs,
-    task_input_matching::CompiledEffectiveInputs,
+    task_input_matching::{
+        CompiledEffectiveInputs, CompiledPackageLocalInputs, is_plain_package_path,
+    },
 };
 
 use crate::{Built, Engine};
@@ -71,23 +73,73 @@ pub fn match_tasks_against_changed_files(
     pkg_dep_graph: &PackageGraph,
     changed_files: &TaskInputChanges,
 ) -> Result<HashMap<TaskId<'static>, String>, AffectednessError> {
+    struct PackageMatchInfo {
+        pkg_str: String,
+        pkg_prefix_slash: String,
+        plain_path: bool,
+        in_package_range: std::ops::Range<usize>,
+    }
+
     let mut matched = HashMap::new();
 
-    let changed_unix: Vec<_> = changed_files
+    // Sort once by Unix path so every non-root package's changed files form a
+    // contiguous range retrievable in O(log F) via binary search.
+    let mut changed_unix: Vec<(String, bool)> = changed_files
         .files
         .iter()
         .map(|f| (f.to_unix().to_string(), changed_files.tracked.contains(f)))
         .collect();
+    changed_unix.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
-    let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), _> = HashMap::new();
+    let mut pkg_info_cache: HashMap<&str, PackageMatchInfo> = HashMap::new();
+    // Package-local inputs compile once per distinct `EffectiveTaskInputs`
+    // across all packages instead of once per `(package, inputs)` pair.
+    // `None` indicates inputs containing patterns that may reach outside the
+    // package (e.g. `$TURBO_ROOT$` / `../`) and must compile per package.
+    let mut local_compiled_cache: HashMap<
+        EffectiveTaskInputs<'_>,
+        Option<CompiledPackageLocalInputs>,
+    > = HashMap::new();
+    let mut per_pkg_compiled_cache: HashMap<
+        (String, EffectiveTaskInputs<'_>),
+        CompiledEffectiveInputs,
+    > = HashMap::new();
+    let mut upper_bound = String::new();
 
     for task_id in engine.task_ids() {
-        let pkg_name = PackageName::from(task_id.package());
-        let pkg_dir = pkg_dep_graph
-            .package_dir(&pkg_name)
-            .ok_or_else(|| AffectednessError::UnknownTaskPackage(pkg_name.clone()))?;
-        let pkg_unix = pkg_dir.to_unix();
-        let pkg_str = pkg_unix.to_string();
+        let pkg_key = task_id.package();
+        let pkg_info = match pkg_info_cache.entry(pkg_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let pkg_name = PackageName::from(pkg_key);
+                let pkg_dir = pkg_dep_graph
+                    .package_dir(&pkg_name)
+                    .ok_or_else(|| AffectednessError::UnknownTaskPackage(pkg_name.clone()))?;
+                let pkg_str = pkg_dir.to_unix().to_string();
+                let plain_path = is_plain_package_path(&pkg_str);
+                let (pkg_prefix_slash, in_package_range) = if pkg_str.is_empty() {
+                    (String::new(), 0..changed_unix.len())
+                } else {
+                    let prefix = format!("{pkg_str}/");
+                    // `'/'` is 0x2F and `'0'` is 0x30, so every path starting
+                    // with `"{pkg_str}/"` lies in `[prefix, "{pkg_str}0")`.
+                    upper_bound.clear();
+                    upper_bound.push_str(&pkg_str);
+                    upper_bound.push('0');
+                    let start = changed_unix.partition_point(|(f, _)| f.as_str() < prefix.as_str());
+                    let end = changed_unix[start..]
+                        .partition_point(|(f, _)| f.as_str() < upper_bound.as_str())
+                        + start;
+                    (prefix, start..end)
+                };
+                entry.insert(PackageMatchInfo {
+                    pkg_str,
+                    pkg_prefix_slash,
+                    plain_path,
+                    in_package_range,
+                })
+            }
+        };
 
         let inputs = engine
             .task_definition(task_id)
@@ -100,27 +152,64 @@ pub fn match_tasks_against_changed_files(
                 tracked_outputs: &DEFAULT_TASK_OUTPUTS,
             });
 
-        let cache_key = (pkg_str.clone(), inputs);
-        if !compiled_cache.contains_key(&cache_key) {
-            let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_str).map_err(|error| {
-                AffectednessError::InvalidGlob {
-                    task: task_id.clone(),
-                    glob: error.glob,
-                    error: error.error.to_string(),
+        if pkg_info.plain_path {
+            let local_compiled = match local_compiled_cache.entry(inputs) {
+                Entry::Occupied(entry) => entry.into_mut().as_ref(),
+                Entry::Vacant(entry) => {
+                    let compiled =
+                        CompiledPackageLocalInputs::try_compile(inputs).map_err(|error| {
+                            AffectednessError::InvalidGlob {
+                                task: task_id.clone(),
+                                glob: error.glob,
+                                error: error.error.to_string(),
+                            }
+                        })?;
+                    entry.insert(compiled).as_ref()
                 }
-            })?;
-            compiled_cache.insert(cache_key.clone(), compiled);
-        }
-        let compiled = &compiled_cache[&cache_key];
+            };
 
-        let pkg_prefix_slash = if pkg_str.is_empty() {
-            String::new()
-        } else {
-            format!("{pkg_str}/")
+            if let Some(local) = local_compiled {
+                for (file_unix, tracked_change) in &changed_unix[pkg_info.in_package_range.clone()]
+                {
+                    let rel = file_unix
+                        .strip_prefix(pkg_info.pkg_prefix_slash.as_str())
+                        .unwrap_or(file_unix);
+                    if local.matches_relative(rel, *tracked_change) {
+                        matched.insert(task_id.clone(), file_unix.clone());
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        let cache_key = (pkg_info.pkg_str.clone(), inputs);
+        let compiled = match per_pkg_compiled_cache.entry(cache_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_info.pkg_str)
+                    .map_err(|error| AffectednessError::InvalidGlob {
+                        task: task_id.clone(),
+                        glob: error.glob,
+                        error: error.error.to_string(),
+                    })?;
+                entry.insert(compiled)
+            }
         };
 
-        for (file_unix, tracked_change) in &changed_unix {
-            if compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change) {
+        let candidates = if compiled.reaches_outside_package() {
+            &changed_unix[..]
+        } else {
+            &changed_unix[pkg_info.in_package_range.clone()]
+        };
+
+        for (file_unix, tracked_change) in candidates {
+            if compiled.matches(
+                file_unix,
+                &pkg_info.pkg_str,
+                &pkg_info.pkg_prefix_slash,
+                *tracked_change,
+            ) {
                 matched.insert(task_id.clone(), file_unix.clone());
                 break;
             }

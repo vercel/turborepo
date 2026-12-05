@@ -52,6 +52,10 @@ impl CompiledEffectiveInputs {
         })
     }
 
+    pub fn reaches_outside_package(&self) -> bool {
+        self.declared.reaches_outside_package() || self.tracked_outputs.reaches_outside_package
+    }
+
     /// `tracked_change` includes tracked deletions, but not generated outputs.
     pub fn matches(
         &self,
@@ -60,9 +64,125 @@ impl CompiledEffectiveInputs {
         package_prefix: &str,
         tracked_change: bool,
     ) -> bool {
+        let in_package = package.is_empty() || file.starts_with(package_prefix);
         file_matches_compiled_inputs(file, package, package_prefix, &self.declared)
-            || (tracked_change && self.tracked_outputs.walk_matches(file))
+            || (tracked_change
+                && (in_package || self.tracked_outputs.reaches_outside_package)
+                && self.tracked_outputs.walk_matches(file))
     }
+}
+
+/// Package-independent compilation of [`EffectiveTaskInputs`] whose patterns
+/// are all strictly package-local.
+///
+/// Shared across every package with a plain (metacharacter-free) path and
+/// matching [`EffectiveTaskInputs`], avoiding recompiling identical `wax`
+/// globs once per package in large monorepos.
+pub struct CompiledPackageLocalInputs(CompiledEffectiveInputs);
+
+impl CompiledPackageLocalInputs {
+    /// Compiles `inputs` relative to the package root if every pattern stays
+    /// strictly inside the package; returns `Ok(None)` when any pattern may
+    /// traverse outside or otherwise depends on the package directory path.
+    pub fn try_compile(
+        inputs: EffectiveTaskInputs<'_>,
+    ) -> Result<Option<Self>, InvalidTaskInputGlob> {
+        if !is_package_local_effective_inputs(inputs) {
+            return Ok(None);
+        }
+        Ok(Some(Self(CompiledEffectiveInputs::compile(inputs, "")?)))
+    }
+
+    /// Matches a file path **relative to the package directory** (with
+    /// `"{package_unix_path}/"` already stripped).
+    pub fn matches_relative(&self, package_relative_file: &str, tracked_change: bool) -> bool {
+        self.0
+            .matches(package_relative_file, "", "", tracked_change)
+    }
+}
+
+/// Returns whether `package_unix_path` is a normalized path containing no
+/// `wax` glob metacharacters, allowing package-local compiled inputs to match
+/// identically against stripped package-relative file paths.
+pub fn is_plain_package_path(package_unix_path: &str) -> bool {
+    if package_unix_path.is_empty() {
+        return true;
+    }
+    if package_unix_path.starts_with('/')
+        || package_unix_path.ends_with('/')
+        || package_unix_path.contains("//")
+        || package_unix_path.bytes().any(|b| {
+            matches!(
+                b,
+                b'?' | b'*'
+                    | b'$'
+                    | b':'
+                    | b'<'
+                    | b'>'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b','
+                    | b'\\'
+            )
+        })
+    {
+        return false;
+    }
+    !package_unix_path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn is_package_local_effective_inputs(inputs: EffectiveTaskInputs<'_>) -> bool {
+    let declared_local = inputs
+        .declared
+        .all_globs()
+        .chain(inputs.declared.jit_globs.iter().map(String::as_str))
+        .all(|raw| is_package_local_pattern(raw, true, true));
+    if !declared_local {
+        return false;
+    }
+    if inputs.tracked_outputs.inclusions.is_empty() {
+        return true;
+    }
+    inputs
+        .tracked_outputs
+        .inclusions
+        .iter()
+        .chain(&inputs.tracked_outputs.exclusions)
+        .all(|raw| is_package_local_pattern(raw, false, false))
+}
+
+fn is_package_local_pattern(raw: &str, strip_bang: bool, allow_leading_slash: bool) -> bool {
+    let pat = if strip_bang {
+        raw.strip_prefix('!').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if pat.contains('\\') || pat.contains("//") {
+        return false;
+    }
+    if !allow_leading_slash && pat.starts_with('/') {
+        return false;
+    }
+    let trimmed = pat.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_non_dot_segment = false;
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return false;
+        }
+        if !seg.is_empty() && seg != "." {
+            has_non_dot_segment = true;
+        }
+    }
+    has_non_dot_segment
 }
 
 /// Pre-compiled glob patterns for efficient matching against many files.
@@ -81,6 +201,17 @@ pub struct CompiledGlobs {
     /// mode lists globs without its default files. The hashers add these files
     /// to such inputs, and exclusions do not remove them.
     config_inputs: Vec<wax::Glob<'static>>,
+}
+
+impl CompiledGlobs {
+    pub fn reaches_outside_package(&self) -> bool {
+        self.startup.reaches_outside_package
+            || self.jit.reaches_outside_package
+            || self
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.reaches_outside_package)
+    }
 }
 
 #[derive(Default)]
@@ -207,6 +338,8 @@ impl ModeGlobs {
         if outputs.inclusions.is_empty() {
             return Ok(mode);
         }
+        let pkg = package_unix_path.trim_end_matches('/');
+        let plain_pkg = is_plain_package_path(pkg);
         for (patterns, exclusion) in [(&outputs.inclusions, false), (&outputs.exclusions, true)] {
             for raw in patterns {
                 let resolved = if package_unix_path.is_empty() {
@@ -227,6 +360,14 @@ impl ModeGlobs {
                         mode.walk_exclusions.push(compile_glob(raw, &pattern)?);
                     }
                 } else {
+                    if !pkg.is_empty()
+                        && (!plain_pkg
+                            || !resolved
+                                .strip_prefix(pkg)
+                                .is_some_and(|rest| rest.starts_with('/')))
+                    {
+                        mode.reaches_outside_package = true;
+                    }
                     if let Some(tree) = globwalk::directory_inclusion_tree(&resolved) {
                         mode.walked.push(compile_glob(raw, &tree)?);
                     }
@@ -1387,5 +1528,132 @@ mod tests {
             &inputs,
             false,
         );
+    }
+
+    #[test]
+    fn package_local_compilation_matches_per_package_oracle() {
+        let cases: Vec<(TaskInputs, TaskOutputs)> = vec![
+            (TaskInputs::default(), TaskOutputs::default()),
+            (
+                TaskInputs {
+                    globs: vec!["src/**".into(), "!**/*.test.ts".into()],
+                    default: true,
+                    ..TaskInputs::default()
+                },
+                TaskOutputs {
+                    inclusions: vec!["dist/**".into(), ".next/**".into(), "dist/**/**".into()],
+                    exclusions: vec![".next/cache/**".into(), "dist/excluded".into()],
+                },
+            ),
+            (
+                TaskInputs {
+                    globs: vec!["./src/**/*.ts".into(), "!./src/generated.ts".into()],
+                    default: false,
+                    ..TaskInputs::default()
+                },
+                TaskOutputs {
+                    inclusions: vec!["dist".into()],
+                    exclusions: vec!["dist/ignore".into()],
+                },
+            ),
+            (
+                TaskInputs {
+                    globs: vec!["node_modules/data/schema.json".into(), "src/**".into()],
+                    derived_globs: vec!["!node_modules/**".into(), "!dist/**".into()],
+                    jit_globs: vec!["generated/*.json".into()],
+                    ..TaskInputs::default()
+                },
+                TaskOutputs::default(),
+            ),
+            (
+                TaskInputs {
+                    globs: vec!["!**".into()],
+                    default: true,
+                    ..TaskInputs::default()
+                },
+                TaskOutputs::default(),
+            ),
+        ];
+
+        let packages = ["", "packages/app", "apps/nested/deep/pkg"];
+        let rel_files = [
+            "package.json",
+            "turbo.json",
+            "src/index.ts",
+            "src/sub/foo.test.ts",
+            "src/generated.ts",
+            "README.md",
+            "dist/bundle.js",
+            "dist/excluded/nested.txt",
+            "dist/excluded",
+            "dist/ignore/x.js",
+            ".next/server/app.js",
+            ".next/cache/chunk.js",
+            "node_modules/data/schema.json",
+            "node_modules/data/other.json",
+            "generated/out.json",
+        ];
+
+        for (inputs, outputs) in &cases {
+            let eff = EffectiveTaskInputs {
+                declared: inputs,
+                tracked_outputs: outputs,
+            };
+            let local = CompiledPackageLocalInputs::try_compile(eff)
+                .unwrap()
+                .expect("expected package-local compilation");
+
+            for pkg in packages {
+                assert!(is_plain_package_path(pkg));
+                let per_pkg = CompiledEffectiveInputs::compile(eff, pkg).unwrap();
+                assert!(!per_pkg.reaches_outside_package());
+                let prefix = if pkg.is_empty() {
+                    String::new()
+                } else {
+                    format!("{pkg}/")
+                };
+
+                for rel in rel_files {
+                    let full = format!("{prefix}{rel}");
+                    for tracked in [false, true] {
+                        assert_eq!(
+                            local.matches_relative(rel, tracked),
+                            per_pkg.matches(&full, pkg, &prefix, tracked),
+                            "pkg={pkg:?} rel={rel:?} tracked={tracked} inputs={inputs:?}"
+                        );
+                    }
+                }
+
+                // Outside-package files must never match per_pkg either.
+                if !pkg.is_empty() {
+                    for outside in ["other/src/index.ts", "root.ts", pkg] {
+                        for tracked in [false, true] {
+                            assert!(
+                                !per_pkg.matches(outside, pkg, &prefix, tracked),
+                                "outside={outside:?} pkg={pkg:?} tracked={tracked}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-local patterns and metacharacter package paths must opt out cleanly.
+        let outside_inputs = TaskInputs {
+            globs: vec!["../../tsconfig.json".into()],
+            default: true,
+            ..TaskInputs::default()
+        };
+        let eff = EffectiveTaskInputs {
+            declared: &outside_inputs,
+            tracked_outputs: &TaskOutputs::default(),
+        };
+        assert!(
+            CompiledPackageLocalInputs::try_compile(eff)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!is_plain_package_path("packages/$lib"));
+        assert!(!is_plain_package_path("packages/[id]"));
     }
 }
