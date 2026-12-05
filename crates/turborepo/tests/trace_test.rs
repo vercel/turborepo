@@ -4733,3 +4733,194 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// Files that the command of a script makes the runner load.
+
+/// A fixture (`trace_jest`, `trace_vitest`) with the `test` script of one
+/// package replaced and files added to it, committed on `main`.
+#[cfg(unix)]
+fn script_fixture(
+    name: &str,
+    package: &str,
+    script: &str,
+    files: &[(&str, &str)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture(name, dir.path()).unwrap();
+    let root = dir.path().join("packages").join(package);
+    let manifest = root.join("package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    json["scripts"]["test"] = serde_json::Value::String(script.to_owned());
+    fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    for (path, text) in files {
+        fs::write(root.join(path), text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+/// A setup file, a global setup or teardown module, or a module preloaded
+/// through `NODE_OPTIONS`, named by the script that starts jest and not by the
+/// configuration: a change of the file, or of a module it imports, selects
+/// the tests of the package the script runs, and no test of another package.
+#[cfg(unix)]
+#[test]
+fn a_file_named_by_the_jest_command_selects_the_tests_of_its_run() {
+    let files = [
+        (
+            "extra.js",
+            "require(\"./helper\");\nglobal.EXTRA = \"good\";\n",
+        ),
+        ("helper.js", "global.HELPER = 1;\n"),
+    ];
+    for script in [
+        "jest --setupFilesAfterEnv ./extra.js",
+        "jest --setupFiles=./extra.js --ci",
+        "jest --ci --setup-files-after-env extra.js",
+        "jest --globalSetup ./extra.js",
+        "jest --globalTeardown=./extra.js",
+        "NODE_OPTIONS=--require=./extra.js jest",
+        "NODE_OPTIONS='-r ./extra.js --max-old-space-size=4096' jest --ci",
+        "NODE_OPTIONS='--import ./extra.js' jest",
+        "cross-env NODE_OPTIONS=--require=./extra.js jest",
+        "export NODE_OPTIONS=--require=./extra.js && jest",
+    ] {
+        let dir = script_fixture("trace_jest", "math", script, &files);
+        for changed in ["packages/math/extra.js", "packages/math/helper.js"] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+                    "{script}: {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(!selected.contains(JEST_GREET), "{script}: {selected:?}");
+        }
+    }
+}
+
+/// Another configuration named by the script, in every spelling jest reads:
+/// the tests of the package depend on it, on the setup file it names and on
+/// what that file imports.
+#[cfg(unix)]
+#[test]
+fn a_configuration_named_by_the_jest_command_governs_the_tests_of_its_run() {
+    let files = [
+        (
+            "jest.ci.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  setupFilesAfterEnv: \
+             [\"<rootDir>/ci-setup.js\"],\n};\n",
+        ),
+        (
+            "ci-setup.js",
+            "require(\"./helper\");\nglobal.CI_SETUP = \"good\";\n",
+        ),
+        ("helper.js", "global.HELPER = 1;\n"),
+    ];
+    for script in [
+        "jest --config jest.ci.config.js",
+        "jest --config=jest.ci.config.js",
+        "jest -c jest.ci.config.js",
+        "jest -c=jest.ci.config.js",
+        "jest -ic jest.ci.config.js",
+        "jest \"--config\" jest.ci.config.js",
+        "jest '--config=./jest.ci.config.js'",
+        "jest --runInBand --config ./jest.ci.config.js",
+    ] {
+        let dir = script_fixture("trace_jest", "math", script, &files);
+        for changed in [
+            "packages/math/jest.ci.config.js",
+            "packages/math/ci-setup.js",
+            "packages/math/helper.js",
+        ] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+                    "{script}: {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(!selected.contains(JEST_GREET), "{script}: {selected:?}");
+        }
+    }
+}
+
+/// The same for vitest: another configuration, and a module preloaded through
+/// `NODE_OPTIONS`.
+#[cfg(unix)]
+#[test]
+fn a_file_named_by_the_vitest_command_selects_the_tests_of_its_run() {
+    let files = [
+        (
+            "vitest.ci.config.ts",
+            "import { defineConfig } from \"vitest/config\";\n\nexport default defineConfig({\n  \
+             test: {\n    include: [\"test/**/*.test.ts\"],\n    setupFiles: [\"./extra.mjs\"],\n  \
+             },\n});\n",
+        ),
+        (
+            "extra.mjs",
+            "import \"./helper.mjs\";\nglobalThis.EXTRA = \"good\";\n",
+        ),
+        ("helper.mjs", "globalThis.HELPER = 1;\n"),
+    ];
+    for script in [
+        "vitest run --config vitest.ci.config.ts",
+        "vitest run --config=./vitest.ci.config.ts",
+        "vitest run -c vitest.ci.config.ts",
+        "NODE_OPTIONS='--import ./extra.mjs' vitest run",
+        "NODE_OPTIONS=--require=./extra.mjs vitest run",
+    ] {
+        let dir = script_fixture("trace_vitest", "core", script, &files);
+        for changed in ["packages/core/extra.mjs", "packages/core/helper.mjs"] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(VITEST_SLUG) && selected.contains(VITEST_CLAMP),
+                    "{script}: {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(!selected.contains(VITEST_FORMAT), "{script}: {selected:?}");
+        }
+    }
+}
+
+/// A script of the root manifest that runs a package's configuration with
+/// one more setup file: the file is an input of that package's tests.
+#[cfg(unix)]
+#[test]
+fn a_root_script_that_names_a_package_configuration_adds_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let manifest = dir.path().join("package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    json["scripts"] = serde_json::json!({
+        "test:math": "jest --config packages/math/jest.config.js --setupFiles ./packages/math/extra.js"
+    });
+    fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    fs::write(
+        dir.path().join("packages/math/extra.js"),
+        "global.EXTRA = \"good\";\n",
+    )
+    .unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    for args in [&[][..], &["--strict"][..]] {
+        let args = [&["--changed", "packages/math/extra.js"], args].concat();
+        let selected = affected(dir.path(), &args);
+        assert!(
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+            "{args:?}: {selected:?}"
+        );
+    }
+    let selected = affected(dir.path(), &["--changed", "packages/math/extra.js"]);
+    assert!(!selected.contains(JEST_GREET), "{selected:?}");
+}
