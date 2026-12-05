@@ -4,6 +4,12 @@
  * End-to-end validation that turborepo's lockfile pruning produces lockfiles
  * that package managers accept without downloading packages.
  *
+ * vlt is the exception: without an install it takes the edges of a package
+ * from the lockfile as they are, so only a real `vlt install --frozen-lockfile`
+ * (which compares them to the extracted manifests) notices a missing
+ * transitive edge. Keep vlt fixtures tiny; their tarballs are fetched once per
+ * run into a throwaway cache.
+ *
  * Each fixture under lockfile-tests/fixtures/ is a complete monorepo with a
  * meta.json describing the package manager, lockfile, and which
  * workspaces to prune to. This script copies each fixture into a temp
@@ -79,7 +85,8 @@ function parseArgs(): CliArgs {
         "pnpm",
         "yarn",
         "yarn-berry",
-        "bun"
+        "bun",
+        "vlt"
       ];
       if (!valid.includes(next as PackageManagerType)) {
         console.error(

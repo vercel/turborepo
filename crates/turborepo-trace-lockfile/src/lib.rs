@@ -142,8 +142,8 @@ pub fn pep503_name(name: &str) -> String {
 }
 
 /// Detects the lockfile kind from its file name and, for `yarn.lock` (and
-/// unknown names), its contents. Returns an error for `bun.lockb` and
-/// unrecognized files.
+/// unknown names), its contents. Returns an error for `bun.lockb`,
+/// `vlt-lock.json` and unrecognized files.
 pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     match base {
@@ -156,6 +156,12 @@ pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
         "bun.lockb" => {
             return Err(Error::Unsupported(
                 "bun.lockb is binary; run `bun install --save-text-lockfile`".into(),
+            ));
+        }
+        // JSON with a `lockfileVersion`, which would otherwise pass for npm's
+        "vlt-lock.json" => {
+            return Err(Error::Unsupported(
+                "vlt-lock.json is not a supported lockfile format".into(),
             ));
         }
         _ => {}

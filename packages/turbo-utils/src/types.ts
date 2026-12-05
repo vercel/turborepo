@@ -1,6 +1,13 @@
 import type { Schema } from "@turbo/types";
 
-export type PackageManager = "npm" | "yarn" | "pnpm" | "bun" | "nub" | "aube";
+export type PackageManager =
+  | "npm"
+  | "yarn"
+  | "pnpm"
+  | "bun"
+  | "vlt"
+  | "nub"
+  | "aube";
 
 export type ExitCode = 0 | 1;
 
@@ -30,4 +37,9 @@ export interface PackageJson extends DependencyGroups {
 
 export interface PNPMWorkspaceConfig {
   packages?: Array<string>;
+}
+
+export interface VltConfig {
+  // a glob, a list of globs, or named groups of globs
+  workspaces?: string | Array<string> | Record<string, string | Array<string>>;
 }

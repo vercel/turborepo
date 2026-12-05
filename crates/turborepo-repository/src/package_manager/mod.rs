@@ -133,8 +133,9 @@ impl Display for MissingWorkspaceError {
                  defined in the root package.json"
             }
             PackageManager::Vlt => {
-                "vlt.json or package.json: no workspaces found. Turborepo requires vlt workspaces \
-                 to be defined in the root vlt.json or package.json"
+                "vlt.json, package.json or pnpm-workspace.yaml: no workspaces found. Turborepo \
+                 requires vlt workspaces to be defined in the root vlt.json, package.json or \
+                 pnpm-workspace.yaml"
             }
             PackageManager::Nub { .. } => {
                 "package.json: no workspaces found. Turborepo requires workspaces to be defined in \
@@ -411,7 +412,8 @@ impl PackageManager {
                     package_json.workspaces.into()
                 }
             }
-            PackageManager::Vlt => vlt::get_configured_workspace_globs(root_path)
+            PackageManager::Vlt => vlt::get_configured_workspaces(root_path)?
+                .map(|workspaces| workspaces.globs)
                 .filter(|globs| !globs.is_empty())
                 .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?,
             PackageManager::Nub { lockfile } => {
@@ -490,9 +492,58 @@ impl PackageManager {
     }
 
     pub fn workspace_glob_source(&self, root_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
+        let source = match self {
+            // vlt takes its workspaces from the first of three files that
+            // declares them
+            PackageManager::Vlt => vlt::get_configured_workspaces(root_path)
+                .ok()
+                .flatten()
+                .map(|workspaces| workspaces.source),
+            _ => None,
+        };
         root_path.join_component(
-            self.workspace_configuration_path()
+            source
+                .or(self.workspace_configuration_path())
                 .unwrap_or("package.json"),
+        )
+    }
+
+    /// The files of `workspace_membership_paths` that this repository's
+    /// install reads, for a copy of the repository to carry along.
+    pub fn workspace_configuration_paths(
+        &self,
+        root_path: &AbsoluteSystemPath,
+    ) -> Result<Vec<&'static str>, Error> {
+        let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
+        if matches!(self, PackageManager::Vlt)
+            && let Some(workspaces) = vlt::get_configured_workspaces(root_path)?
+            && workspaces.source == pnpm::WORKSPACE_CONFIGURATION_PATH
+        {
+            paths.push(workspaces.source);
+        }
+        Ok(paths)
+    }
+
+    /// Every file besides the package manifests that can change which
+    /// packages the repository has.
+    pub fn workspace_membership_paths(&self) -> Vec<&'static str> {
+        let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
+        if matches!(self, PackageManager::Vlt) {
+            // read when neither vlt.json nor package.json declares workspaces
+            paths.push(pnpm::WORKSPACE_CONFIGURATION_PATH);
+        }
+        paths
+    }
+
+    /// Whether an install needs every workspace a `devDependencies` entry
+    /// names to be part of the project. A frozen install with bun or vlt
+    /// fails on a manifest that names a workspace that is not there, and vlt
+    /// has no install mode that skips `devDependencies` at all, so a copy of
+    /// the repository without those workspaces must not name them.
+    pub fn requires_dev_workspaces_on_install(&self) -> bool {
+        matches!(
+            self.lockfile_manager(),
+            PackageManager::Bun | PackageManager::Vlt
         )
     }
 
@@ -1673,6 +1724,7 @@ mod tests {
             PackageManager::Berry,
             PackageManager::Pnpm,
             PackageManager::Pnpm6,
+            PackageManager::Vlt,
         ] {
             let globs = mgr.get_workspace_globs(&fixtures).unwrap();
             let ignores: HashSet<String> = HashSet::from_iter(globs.raw_exclusions);
@@ -2619,6 +2671,134 @@ mod tests {
 
         assert!(matches!(err, Error::MultiplePackageManagers { .. }));
         Ok(())
+    }
+
+    #[test]
+    fn test_vlt_lockfile_is_detected() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
+
+        assert_eq!(
+            PackageManager::detect_package_manager(&repo_root)?,
+            PackageManager::Vlt
+        );
+
+        // a declaration has to agree with it
+        let package_json = dev_engines_package_manager(json!("npm"), json!("10.5.0"));
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::PackageManagerLockfileMismatch { declared, detected, .. }
+                if declared == "npm" && detected == "vlt"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_vlt_lockfile_next_to_another_lockfile() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
+
+        // Two lockfiles do not say which package manager is in use, whether
+        // the question is asked without a declaration or to check
+        // `devEngines.packageManager`.
+        for declared in ["npm", "vlt"] {
+            let package_json = dev_engines_package_manager(json!(declared), json!("10.5.0"));
+            let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+            assert!(matches!(
+                err,
+                Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
+            ));
+        }
+        let err = PackageManager::detect_package_manager(&repo_root).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
+        ));
+
+        // the `packageManager` field settles it without looking at lockfiles
+        let mut package_json = PackageJson::default();
+        for (declared, expected) in [
+            ("npm@10.5.0", PackageManager::Npm),
+            ("vlt@1.9.0", PackageManager::Vlt),
+        ] {
+            package_json.package_manager = Some(Spanned::new(declared.to_string()));
+            assert_eq!(
+                PackageManager::get_package_manager(&repo_root, &package_json)?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_vlt_workspace_configuration() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        let vlt = PackageManager::Vlt;
+        let write = |file: &str, contents: &str| {
+            std::fs::write(repo_root.join_component(file).as_std_path(), contents)
+        };
+        assert_eq!(
+            vlt.workspace_membership_paths(),
+            ["vlt.json", "pnpm-workspace.yaml"]
+        );
+
+        // a single package: nothing declares workspaces
+        write("package.json", "{}")?;
+        assert!(matches!(
+            vlt.get_workspace_globs(&repo_root),
+            Err(Error::Workspace(_))
+        ));
+        assert_eq!(vlt.workspace_configuration_paths(&repo_root)?, ["vlt.json"]);
+
+        // the fallback of the fallback is carried along while it is in use
+        write("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n")?;
+        assert_eq!(
+            vlt.workspace_configuration_paths(&repo_root)?,
+            ["vlt.json", "pnpm-workspace.yaml"]
+        );
+        assert_eq!(
+            vlt.workspace_glob_source(&repo_root),
+            repo_root.join_component("pnpm-workspace.yaml")
+        );
+        write("package.json", r#"{"workspaces": ["packages/*"]}"#)?;
+        assert_eq!(vlt.workspace_configuration_paths(&repo_root)?, ["vlt.json"]);
+        assert_eq!(
+            vlt.workspace_glob_source(&repo_root),
+            repo_root.join_component("package.json")
+        );
+
+        // vlt refuses a vlt.json it cannot read, so there are no packages
+        // to fall back to
+        write("vlt.json", r#"{"workspaces": ["packages/*"],}"#)?;
+        let err = vlt.get_workspace_globs(&repo_root).unwrap_err();
+        assert!(!matches!(err, Error::Workspace(_)), "{err}");
+        assert!(err.to_string().starts_with("vlt.json: "), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_requires_dev_workspaces_on_install() {
+        for (manager, expected) in [
+            (PackageManager::Bun, true),
+            (PackageManager::Vlt, true),
+            (
+                PackageManager::Nub {
+                    lockfile: Box::new(PackageManager::Bun),
+                },
+                true,
+            ),
+            (PackageManager::Npm, false),
+            (PackageManager::Pnpm9, false),
+            (PackageManager::Berry, false),
+        ] {
+            assert_eq!(
+                manager.requires_dev_workspaces_on_install(),
+                expected,
+                "{manager:?}"
+            );
+        }
     }
 
     #[tokio::test]

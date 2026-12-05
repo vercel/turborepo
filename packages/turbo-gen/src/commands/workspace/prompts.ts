@@ -228,6 +228,12 @@ export async function dependencies({
     ? (fs.readJsonSync(workspaceSource.paths.packageJson) as PackageJson)
     : undefined;
 
+  // pnpm requires "workspace:*", and vlt rewrites "*" to it on install
+  const workspaceDependencyVersion =
+    project.packageManager === "pnpm" || project.packageManager === "vlt"
+      ? "workspace:*"
+      : "*";
+
   for (const group of dependencyGroups) {
     // eslint-disable-next-line no-await-in-loop -- we want to ask this question group by group
     const selected = await checkbox<string>({
@@ -251,8 +257,7 @@ export async function dependencies({
 
       for (const dep of selected) {
         if (!existingDependencyKeys.has(dep)) {
-          newDependencyGroup[dep] =
-            project.packageManager === "pnpm" ? "workspace:*" : "*";
+          newDependencyGroup[dep] = workspaceDependencyVersion;
         }
       }
 
@@ -261,7 +266,7 @@ export async function dependencies({
       selectedDependencies[group] = selected.reduce(
         (acc, dep) => ({
           ...acc,
-          [dep]: project.packageManager === "pnpm" ? "workspace:*" : "*"
+          [dep]: workspaceDependencyVersion
         }),
         {}
       );

@@ -272,6 +272,43 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "yarn add turbo@latest"
   },
+  // vlt - workspaces
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces-dev-install",
+    expected: "vlt install turbo@latest --save-dev"
+  },
+  {
+    version: "1.6.3",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces-dev-install",
+    expected: "vlt install turbo@1.6.3 --save-dev"
+  },
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces",
+    expected: "vlt install turbo@latest"
+  },
+  // vlt - single package
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "single-package-dev-install",
+    expected: "vlt install turbo@latest --save-dev"
+  },
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "single-package",
+    expected: "vlt install turbo@latest"
+  },
   // nub - workspaces
   {
     version: "latest",
@@ -514,6 +551,21 @@ const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package-dev-install",
     expected: "yarn add turbo@latest --dev"
   },
+  // vlt
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces-dev-install",
+    expected: "vlt install turbo@latest --global"
+  },
+  {
+    version: "1.6.3",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "single-package",
+    expected: "vlt install turbo@1.6.3 --global"
+  },
   // nub
   {
     version: "latest",
@@ -570,7 +622,8 @@ describe("get-turbo-upgrade-command", () => {
           yarn: undefined,
           bun: undefined,
           nub: undefined,
-          aube: undefined
+          aube: undefined,
+          vlt: undefined
         });
       const mockGetAvailablePackageManagers = jest
         .spyOn(turboUtils, "getAvailablePackageManagers")
@@ -580,7 +633,8 @@ describe("get-turbo-upgrade-command", () => {
           yarn: packageManager === "yarn" ? packageManagerVersion : undefined,
           bun: packageManager === "bun" ? packageManagerVersion : undefined,
           nub: packageManager === "nub" ? packageManagerVersion : undefined,
-          aube: packageManager === "aube" ? packageManagerVersion : undefined
+          aube: packageManager === "aube" ? packageManagerVersion : undefined,
+          vlt: packageManager === "vlt" ? packageManagerVersion : undefined
         });
 
       const project = getWorkspaceDetailsMockReturnValue({
@@ -636,7 +690,8 @@ describe("get-turbo-upgrade-command", () => {
           yarn: `/global/yarn/bin`,
           bun: `/global/bun/bin`,
           nub: `/global/nub/bin`,
-          aube: `/global/aube/bin`
+          aube: `/global/aube/bin`,
+          vlt: `/global/vlt/bin`
         });
 
       const mockGetAvailablePackageManagers = jest
@@ -647,7 +702,8 @@ describe("get-turbo-upgrade-command", () => {
           yarn: packageManager === "yarn" ? packageManagerVersion : undefined,
           bun: packageManager === "bun" ? packageManagerVersion : undefined,
           nub: packageManager === "nub" ? packageManagerVersion : undefined,
-          aube: packageManager === "aube" ? packageManagerVersion : undefined
+          aube: packageManager === "aube" ? packageManagerVersion : undefined,
+          vlt: packageManager === "vlt" ? packageManagerVersion : undefined
         });
 
       const project = getWorkspaceDetailsMockReturnValue({
@@ -740,6 +796,28 @@ describe("get-turbo-upgrade-command", () => {
       expect(upgradeCommand).toEqual("npm install");
     });
 
+    it("returns vlt install when catalog is used with vlt", async () => {
+      const { root } = useFixture({ fixture: "pnpm-catalog-default" });
+
+      const project = getWorkspaceDetailsMockReturnValue({
+        root,
+        packageManager: "vlt"
+      });
+
+      const catalogInfo: CatalogInfo = {
+        catalogName: null,
+        catalogFile: path.join(root, "pnpm-workspace.yaml"),
+        installType: "devDependencies"
+      };
+
+      const upgradeCommand = await getTurboUpgradeCommand({
+        project,
+        catalogInfo
+      });
+
+      expect(upgradeCommand).toEqual("vlt install");
+    });
+
     it("returns nub install when catalog is used with nub", async () => {
       const { root } = useFixture({ fixture: "pnpm-catalog-default" });
 
@@ -786,7 +864,8 @@ describe("get-turbo-upgrade-command", () => {
           yarn: undefined,
           bun: undefined,
           nub: undefined,
-          aube: undefined
+          aube: undefined,
+          vlt: undefined
         });
 
       const project = getWorkspaceDetailsMockReturnValue({
@@ -846,7 +925,8 @@ describe("get-turbo-upgrade-command", () => {
             yarn: undefined,
             bun: undefined,
             nub: undefined,
-            aube: undefined
+            aube: undefined,
+            vlt: undefined
           });
 
         const project = getWorkspaceDetailsMockReturnValue({

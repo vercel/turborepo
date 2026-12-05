@@ -1,4 +1,10 @@
-export type PackageManagerType = "npm" | "pnpm" | "yarn" | "yarn-berry" | "bun";
+export type PackageManagerType =
+  | "npm"
+  | "pnpm"
+  | "yarn"
+  | "yarn-berry"
+  | "bun"
+  | "vlt";
 
 export interface TestCase {
   fixture: {

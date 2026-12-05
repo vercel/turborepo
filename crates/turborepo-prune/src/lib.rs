@@ -25,7 +25,9 @@ use turbopath::{
 };
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC};
 use turborepo_repository::{
-    package_graph::{self, PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind},
+    package_graph::{
+        self, PackageGraph, PackageName, PackageNode, PackageTaskContext, PackageTaskContextKind,
+    },
     package_json::PackageJson,
     package_manager::{PackageManager, npmrc::NpmRc},
     prune_knowledge::{PruneDomainId, PrunePlan},
@@ -63,6 +65,8 @@ pub enum Error {
     ),
     #[error(transparent)]
     Lockfile(#[from] turborepo_lockfiles::Error),
+    #[error(transparent)]
+    PackageManager(#[from] turborepo_repository::package_manager::Error),
     #[error("`turbo` does not support workspaces at file system root.")]
     WorkspaceAtFilesystemRoot,
     #[error("At least one target must be specified.")]
@@ -287,28 +291,36 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             .apply(BOLD.apply_to(&prune.out_directory)),
     );
 
-    if let Some(workspace_config_path) = prune
-        .package_graph
-        .package_manager()
-        .and_then(|pm| pm.workspace_configuration_path())
-    {
-        prune.copy_file(
-            &AnchoredSystemPathBuf::from_raw(workspace_config_path)?,
-            Some(CopyDestination::All),
-        )?;
+    if let Some(package_manager) = prune.package_graph.package_manager() {
+        for workspace_config_path in package_manager.workspace_configuration_paths(&prune.root)? {
+            prune.copy_file(
+                &AnchoredSystemPathBuf::from_raw(workspace_config_path)?,
+                Some(CopyDestination::All),
+            )?;
+        }
     }
 
     let mut workspace_names = Vec::new();
-    let mut workspaces = prune.internal_dependencies()?;
-    if input.future_flags.affected_using_task_inputs {
-        workspaces = tasks::retain_task_dependencies(
-            &input,
-            &prune.package_graph,
-            workspaces,
-            input.production,
-        )?;
-    }
-    let selection = PruneSelectionPlan::new(&prune.package_graph, workspaces, prune.docker)?;
+    // A lockfile can link workspaces that no manifest of the selection names.
+    // They join the seeds until the selection holds everything it links.
+    let mut linked_workspaces = Vec::new();
+    let selection = loop {
+        let mut workspaces = prune.internal_dependencies(&linked_workspaces)?;
+        if input.future_flags.affected_using_task_inputs {
+            workspaces = tasks::retain_task_dependencies(
+                &input,
+                &prune.package_graph,
+                workspaces,
+                input.production,
+            )?;
+        }
+        let selection = PruneSelectionPlan::new(&prune.package_graph, workspaces, prune.docker)?;
+        let missing = prune.linked_workspaces(&selection, &linked_workspaces)?;
+        if missing.is_empty() {
+            break selection;
+        }
+        linked_workspaces.extend(missing);
+    };
     prune.plan_package_copies(&selection.workspaces)?;
     let workspaces = selection.workspaces.clone();
     let workspace_paths = selection.javascript_paths;
@@ -324,14 +336,8 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         && prune
             .package_graph
             .package_manager()
-            .is_some_and(|package_manager| {
-                // Neither has an install mode that skips devDependencies, so
-                // the pruned manifests must not name workspaces left behind.
-                matches!(
-                    package_manager.lockfile_manager(),
-                    PackageManager::Bun | PackageManager::Vlt
-                )
-            }) {
+            .is_some_and(PackageManager::requires_dev_workspaces_on_install)
+    {
         prune
             .package_graph
             .package_task_contexts()
@@ -373,6 +379,8 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                 let workspace_paths = &workspace_paths;
                 let lockfile_keys = &lockfile_keys;
                 let excluded_dev_workspaces = &excluded_dev_workspaces;
+                let root_workspace_dependencies =
+                    prune.workspace_dependency_names(&PackageName::Root);
                 let repo_root = &prune.root;
                 let uses_per_workspace_lockfiles = prune.uses_per_workspace_lockfiles;
                 let handle = scope.spawn(move || {
@@ -383,6 +391,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                         workspace_paths,
                         lockfile_keys,
                         excluded_dev_workspaces,
+                        root_workspace_dependencies: &root_workspace_dependencies,
                         repo_root,
                         original_root_package_json_contents: &original_root_contents,
                         uses_per_workspace_lockfiles,
@@ -1021,7 +1030,11 @@ impl<'a> Prune<'a> {
         } else {
             let mut value: serde_json::Value =
                 serde_json::from_str(&package_json_path.read_to_string()?)?;
-            if prune_package_json_dev_dependencies(&mut value, excluded_dev_workspaces) {
+            if prune_package_json_dev_dependencies(
+                &mut value,
+                excluded_dev_workspaces,
+                &self.workspace_dependency_names(workspace),
+            ) {
                 let mut contents = serde_json::to_string_pretty(&value)?;
                 contents.push('\n');
                 Some(contents)
@@ -1180,13 +1193,52 @@ impl<'a> Prune<'a> {
         Ok(())
     }
 
-    fn internal_dependencies(&self) -> Result<Vec<PackageName>, Error> {
+    /// Workspaces the lockfile links into the selection that are neither part
+    /// of it nor already known.
+    fn linked_workspaces(
+        &self,
+        selection: &PruneSelectionPlan,
+        known: &[PackageName],
+    ) -> Result<Vec<PackageName>, Error> {
+        let Some(lockfile) = self.package_graph.lockfile() else {
+            return Ok(Vec::new());
+        };
+        let linked = lockfile.linked_workspaces(&selection.javascript_paths)?;
+        if linked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let linked: HashSet<_> = linked.into_iter().collect();
+        Ok(self
+            .package_graph
+            .package_task_contexts()
+            .filter(|context| linked.contains(context.directory().to_unix().as_str()))
+            .map(|context| context.package().clone())
+            .filter(|package| !selection.workspaces.contains(package) && !known.contains(package))
+            .collect())
+    }
+
+    /// Names of the workspaces a package depends on, whatever the specifier
+    /// that made the package graph link them.
+    fn workspace_dependency_names(&self, package: &PackageName) -> HashSet<String> {
+        self.package_graph
+            .immediate_dependencies(&PackageNode::Workspace(package.clone()))
+            .into_iter()
+            .flatten()
+            .filter_map(|dependency| match dependency {
+                PackageNode::Workspace(PackageName::Other(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn internal_dependencies(&self, linked: &[PackageName]) -> Result<Vec<PackageName>, Error> {
         // Install-oriented package closure including required same-name peer
         // workspaces — from relationship knowledge, not PackageJson peer tables.
         let seeds: Vec<PackageName> = self
             .scope
             .iter()
             .map(|workspace| PackageName::Other(workspace.clone()))
+            .chain(linked.iter().cloned())
             .collect();
         let mode = if self.production {
             turborepo_repository::package_graph::PruneDependencyMode::ProductionOnly
@@ -1750,7 +1802,7 @@ mod tests {
             let graph = cargo_prune_graph(&root, false).await;
             let scope = vec!["cargo-app".to_string()];
             let prune = in_memory_prune(&root, graph, &scope, docker);
-            let workspaces = prune.internal_dependencies().unwrap();
+            let workspaces = prune.internal_dependencies(&[]).unwrap();
             let selection =
                 PruneSelectionPlan::new(&prune.package_graph, workspaces, docker).unwrap();
 
@@ -1780,7 +1832,7 @@ mod tests {
             let graph = cargo_prune_graph(&root, true).await;
             let scope = vec!["js-pkg".to_string()];
             let prune = in_memory_prune(&root, graph, &scope, docker);
-            let workspaces = prune.internal_dependencies().unwrap();
+            let workspaces = prune.internal_dependencies(&[]).unwrap();
             let selection =
                 PruneSelectionPlan::new(&prune.package_graph, workspaces, docker).unwrap();
 
@@ -1928,7 +1980,7 @@ mod tests {
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
         };
-        let mut closure = prune.internal_dependencies().unwrap();
+        let mut closure = prune.internal_dependencies(&[]).unwrap();
         let selected = closure.iter().cloned().collect::<HashSet<_>>();
         for name in ["app", "lib", "cargo-app", "go-app", "py-app"] {
             assert!(selected.contains(&PackageName::from(name)), "{selected:?}");
@@ -2087,9 +2139,9 @@ mod tests {
         invalid_config.create_with_contents("not JSON").unwrap();
         // Legacy closure must not load task configuration when task-aware
         // selection is disabled, even if the selected package config is bad.
-        let initial = prune.internal_dependencies().unwrap();
+        let initial = prune.internal_dependencies(&[]).unwrap();
         prune.production = true;
-        let production = prune.internal_dependencies().unwrap();
+        let production = prune.internal_dependencies(&[]).unwrap();
         prune.production = false;
         let production_set = production.into_iter().collect::<HashSet<_>>();
         assert!(production_set.contains(&PackageName::from("install")));
@@ -2245,7 +2297,7 @@ mod tests {
         };
 
         assert_eq!(
-            prune.internal_dependencies().unwrap(),
+            prune.internal_dependencies(&[]).unwrap(),
             vec![
                 PackageName::Root,
                 PackageName::from("pkg-a"),
@@ -2343,7 +2395,7 @@ mod tests {
 
         // Definition-path IO is the fail-closed source for package.json during
         // workspace copy.
-        assert!(prune.internal_dependencies().is_ok());
+        assert!(prune.internal_dependencies(&[]).is_ok());
         let context = prune.package_context(&web).unwrap();
         let definition_path = prune.package_definition_path(&context).unwrap();
         assert!(
@@ -2445,7 +2497,7 @@ mod tests {
         };
 
         assert_eq!(
-            prune.internal_dependencies().unwrap(),
+            prune.internal_dependencies(&[]).unwrap(),
             vec![
                 PackageName::Root,
                 PackageName::from("lib"),
@@ -2524,7 +2576,7 @@ mod tests {
         };
 
         assert_eq!(
-            prune.internal_dependencies().unwrap(),
+            prune.internal_dependencies(&[]).unwrap(),
             vec![
                 PackageName::Root,
                 PackageName::from("pkg-b"),
@@ -2604,7 +2656,7 @@ mod tests {
         };
 
         assert_eq!(
-            prune.internal_dependencies().unwrap(),
+            prune.internal_dependencies(&[]).unwrap(),
             vec![
                 PackageName::Root,
                 PackageName::from("pkg-b"),

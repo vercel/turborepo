@@ -1,9 +1,9 @@
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, io::ErrorKind};
 
 use serde::Deserialize;
 use turbopath::AbsoluteSystemPath;
 
-use crate::package_manager::{Error, PackageJsonWorkspaces, PackageManager, pnpm};
+use crate::package_manager::{Error, PackageManager, pnpm};
 
 pub const LOCKFILE: &str = "vlt-lock.json";
 /// vlt's project configuration. Besides `workspaces` it holds settings an
@@ -40,9 +40,11 @@ impl Iterator for VltDetector<'_> {
     }
 }
 
+/// The one field read from `vlt.json` and from the root `package.json`. Its
+/// shape is checked separately, so a wrong one is reported as such.
 #[derive(Debug, Deserialize)]
-struct VltJson {
-    workspaces: Option<Workspaces>,
+struct Config {
+    workspaces: Option<serde_json::Value>,
 }
 
 /// The `workspaces` field of `vlt.json`: a glob, a list of globs, or globs
@@ -70,30 +72,112 @@ impl From<Globs> for Vec<String> {
     }
 }
 
-/// Workspace globs the way vlt resolves them: the `workspaces` field of
-/// `vlt.json` wins whenever it is set, then comes the one of the root
-/// `package.json`, then the `packages` of a `pnpm-workspace.yaml`.
+/// The `workspaces` field of a root `package.json`, in the shapes vlt takes
+/// from it: a glob, a list of globs, or yarn's `{ packages, nohoist }`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ManifestWorkspaces {
+    Globs(Globs),
+    Yarn(YarnWorkspaces),
+}
+
+// Any other key would be a named group, which vlt only takes from `vlt.json`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YarnWorkspaces {
+    packages: Option<Globs>,
+    // parsed and ignored, so a yarn 1 project stays valid
+    #[serde(rename = "nohoist")]
+    _nohoist: Option<serde_json::Value>,
+}
+
+/// Workspace globs and the file that declared them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfiguredWorkspaces {
+    pub globs: Vec<String>,
+    /// `vlt.json`, `package.json` or `pnpm-workspace.yaml`
+    pub source: &'static str,
+}
+
+fn read(repo_root: &AbsoluteSystemPath, file: &str) -> Result<Option<String>, Error> {
+    match fs::read_to_string(repo_root.join_component(file)) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn invalid(file: &str, reason: impl std::fmt::Display) -> Error {
+    Error::Other(anyhow::anyhow!("{file}: {reason}"))
+}
+
+/// Workspaces the way vlt resolves them: the `workspaces` field of `vlt.json`
+/// wins whenever it is set, then comes the one of the root `package.json`,
+/// then the `packages` of a `pnpm-workspace.yaml`. The order is keyed on the
+/// field, a `vlt.json` that says nothing about workspaces falls through.
 ///
-/// Returns `None` if none of them declares any workspaces.
-pub fn get_configured_workspace_globs(repo_root: &AbsoluteSystemPath) -> Option<Vec<String>> {
-    let read = |file: &str| fs::read_to_string(repo_root.join_component(file)).ok();
+/// Returns `None` if none of them declares any workspaces. A file vlt would
+/// refuse to read is an error here as well, instead of a project that
+/// quietly has no packages.
+///
+/// One difference remains: named groups are merged into a single list, so a
+/// `!` pattern excludes from every group, where vlt applies it to its own
+/// group only.
+pub fn get_configured_workspaces(
+    repo_root: &AbsoluteSystemPath,
+) -> Result<Option<ConfiguredWorkspaces>, Error> {
+    let workspaces = |file: &'static str| -> Result<Option<serde_json::Value>, Error> {
+        let Some(contents) = read(repo_root, file)? else {
+            return Ok(None);
+        };
+        let config: Config =
+            serde_json::from_str(&contents).map_err(|error| invalid(file, error))?;
+        Ok(config.workspaces)
+    };
 
-    let vlt_json = read(WORKSPACE_CONFIGURATION_PATH)
-        .and_then(|contents| serde_json::from_str::<VltJson>(&contents).ok());
-    if let Some(workspaces) = vlt_json.and_then(|vlt_json| vlt_json.workspaces) {
-        return Some(match workspaces {
-            Workspaces::Globs(globs) => globs.into(),
-            Workspaces::Groups(groups) => groups.into_values().flat_map(Vec::from).collect(),
-        });
+    let file = WORKSPACE_CONFIGURATION_PATH;
+    if let Some(workspaces) = workspaces(file)? {
+        let globs = match serde_json::from_value(workspaces) {
+            Ok(Workspaces::Globs(globs)) => globs.into(),
+            Ok(Workspaces::Groups(groups)) => groups.into_values().flat_map(Vec::from).collect(),
+            Err(_) => {
+                return Err(invalid(
+                    file,
+                    "`workspaces` must be a glob, a list of globs, or named groups of them",
+                ));
+            }
+        };
+        return Ok(Some(ConfiguredWorkspaces {
+            globs,
+            source: file,
+        }));
     }
 
-    let package_json = read("package.json")
-        .and_then(|contents| serde_json::from_str::<PackageJsonWorkspaces>(&contents).ok());
-    if let Some(package_json) = package_json {
-        return Some(package_json.workspaces.into());
+    let file = "package.json";
+    if let Some(workspaces) = workspaces(file)? {
+        let globs = match serde_json::from_value(workspaces) {
+            Ok(ManifestWorkspaces::Globs(globs)) => globs.into(),
+            Ok(ManifestWorkspaces::Yarn(yarn)) => yarn.packages.map(Vec::from).unwrap_or_default(),
+            Err(_) => {
+                return Err(invalid(
+                    file,
+                    "`workspaces` must be a glob, a list of globs, or `{ \"packages\": [...] }`. \
+                     Named workspace groups belong in vlt.json",
+                ));
+            }
+        };
+        return Ok(Some(ConfiguredWorkspaces {
+            globs,
+            source: file,
+        }));
     }
 
-    pnpm::get_configured_workspace_globs(repo_root)
+    Ok(
+        pnpm::get_configured_workspace_globs(repo_root).map(|globs| ConfiguredWorkspaces {
+            globs,
+            source: pnpm::WORKSPACE_CONFIGURATION_PATH,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -107,22 +191,22 @@ mod tests {
 
     const PNPM_WORKSPACE: &str = "packages:\n  - \"pnpm/*\"\n";
 
-    fn globs(
-        vlt_json: Option<serde_json::Value>,
-        package_json: serde_json::Value,
+    fn configured(
+        vlt_json: Option<&str>,
+        package_json: &str,
         pnpm_workspace: Option<&str>,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<ConfiguredWorkspaces>, Error> {
         let root = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(root.path()).unwrap();
         if let Some(vlt_json) = vlt_json {
             repo_root
                 .join_component(WORKSPACE_CONFIGURATION_PATH)
-                .create_with_contents(vlt_json.to_string())
+                .create_with_contents(vlt_json)
                 .unwrap();
         }
         repo_root
             .join_component("package.json")
-            .create_with_contents(package_json.to_string())
+            .create_with_contents(package_json)
             .unwrap();
         if let Some(pnpm_workspace) = pnpm_workspace {
             repo_root
@@ -130,56 +214,69 @@ mod tests {
                 .create_with_contents(pnpm_workspace)
                 .unwrap();
         }
-        get_configured_workspace_globs(&repo_root)
+        get_configured_workspaces(&repo_root)
+    }
+
+    fn workspaces(globs: &[&str], source: &'static str) -> Option<ConfiguredWorkspaces> {
+        Some(ConfiguredWorkspaces {
+            globs: globs.iter().map(|glob| glob.to_string()).collect(),
+            source,
+        })
     }
 
     #[test_case(json!("packages/*"), &["packages/*"]; "glob")]
     #[test_case(json!(["packages/*", "!packages/skip"]), &["packages/*", "!packages/skip"]; "list")]
     #[test_case(json!({"apps": "apps/*", "libs": ["libs/*", "tools/*"]}), &["apps/*", "libs/*", "tools/*"]; "groups")]
     #[test_case(json!([]), &[]; "empty")]
-    fn test_vlt_json_workspaces(workspaces: serde_json::Value, expected: &[&str]) {
+    fn test_vlt_json_workspaces(declared: serde_json::Value, expected: &[&str]) {
         // set in vlt.json, so nothing else is read
-        let globs = globs(
-            Some(json!({"workspaces": workspaces})),
-            json!({"workspaces": ["npm/*"]}),
+        let configured = configured(
+            Some(&json!({"workspaces": declared}).to_string()),
+            &json!({"workspaces": ["npm/*"]}).to_string(),
             Some(PNPM_WORKSPACE),
-        );
-        assert_eq!(
-            globs.as_deref(),
-            Some(
-                expected
-                    .iter()
-                    .map(|g| g.to_string())
-                    .collect::<Vec<_>>()
-                    .as_slice()
-            )
-        );
+        )
+        .unwrap();
+        assert_eq!(configured, workspaces(expected, "vlt.json"));
     }
 
-    #[test_case(None; "no vlt.json")]
-    #[test_case(Some(json!({"config": {}})); "vlt.json without workspaces")]
-    fn test_fallbacks(vlt_json: Option<serde_json::Value>) {
-        assert_eq!(
-            globs(
-                vlt_json.clone(),
-                json!({"workspaces": ["npm/*"]}),
-                Some(PNPM_WORKSPACE)
-            ),
-            Some(vec!["npm/*".to_string()])
-        );
-        assert_eq!(
-            globs(
-                vlt_json.clone(),
-                json!({"workspaces": {"packages": ["yarn/*"]}}),
-                None
-            ),
-            Some(vec!["yarn/*".to_string()])
-        );
-        assert_eq!(
-            globs(vlt_json.clone(), json!({}), Some(PNPM_WORKSPACE)),
-            Some(vec!["pnpm/*".to_string()])
-        );
-        assert_eq!(globs(vlt_json, json!({}), None), None);
+    #[test_case(json!(["npm/*"]), &["npm/*"]; "list")]
+    #[test_case(json!("npm/*"), &["npm/*"]; "glob")]
+    #[test_case(json!({"packages": ["yarn/*"], "nohoist": ["**/react"]}), &["yarn/*"]; "yarn")]
+    #[test_case(json!({"nohoist": ["**/react"]}), &[]; "yarn without packages")]
+    // declared, so `pnpm-workspace.yaml` is not read
+    #[test_case(json!([]), &[]; "empty")]
+    fn test_package_json_workspaces(declared: serde_json::Value, expected: &[&str]) {
+        for vlt_json in [None, Some(r#"{"config": {}}"#)] {
+            let configured = configured(
+                vlt_json,
+                &json!({"workspaces": declared}).to_string(),
+                Some(PNPM_WORKSPACE),
+            )
+            .unwrap();
+            assert_eq!(configured, workspaces(expected, "package.json"));
+        }
+    }
+
+    #[test]
+    fn test_pnpm_workspace_fallback() {
+        for vlt_json in [None, Some(r#"{"config": {}}"#)] {
+            assert_eq!(
+                configured(vlt_json, "{}", Some(PNPM_WORKSPACE)).unwrap(),
+                workspaces(&["pnpm/*"], "pnpm-workspace.yaml")
+            );
+            assert_eq!(configured(vlt_json, "{}", None).unwrap(), None);
+        }
+    }
+
+    // vlt refuses each of these, a project without packages would hide it
+    #[test_case(Some(r#"{"workspaces": ["#), "{}", "vlt.json: EOF while parsing a list at line 1 column 16"; "truncated vlt.json")]
+    #[test_case(Some(r#"{"workspaces": ["a"],}"#), "{}", "vlt.json: trailing comma at line 1 column 22"; "trailing comma")]
+    #[test_case(Some(r#"{"workspaces": 1}"#), "{}", "vlt.json: `workspaces` must be a glob, a list of globs, or named groups of them"; "vlt.json type")]
+    #[test_case(Some(r#"{"workspaces": {"apps": [1]}}"#), "{}", "vlt.json: `workspaces` must be a glob, a list of globs, or named groups of them"; "vlt.json group type")]
+    #[test_case(None, r#"{"workspaces": {"apps": ["apps/*"]}}"#, "package.json: `workspaces` must be a glob, a list of globs, or `{ \"packages\": [...] }`. Named workspace groups belong in vlt.json"; "groups in package.json")]
+    fn test_invalid_configuration(vlt_json: Option<&str>, package_json: &str, expected: &str) {
+        let error = configured(vlt_json, package_json, Some(PNPM_WORKSPACE)).unwrap_err();
+        assert_eq!(error.to_string(), expected);
     }
 
     #[test]

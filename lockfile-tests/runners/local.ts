@@ -153,12 +153,50 @@ function lockfileValidationCommand(
         env: { BUN_CONFIG_SKIP_INSTALL_PACKAGES: "1" }
       };
     }
+    case "vlt": {
+      // vlt has no cheaper mode that is still sound. Without an install,
+      // `--frozen-lockfile --lockfile-only` (no network, no node_modules)
+      // takes the edges of each package from vlt-lock.json as they are and
+      // accepts a lockfile that is missing one. The real install compares
+      // them to each extracted manifest and rejects it. `vlt ci` runs the
+      // same checks but ignores package.json `workspaces`.
+      //
+      // A frozen install still exits 0 and rewrites vlt-lock.json when it
+      // holds an unreachable node, wrong node flags, reordered keys, a
+      // missing `resolved` URL or dropped `options`, so the lockfile must
+      // also be byte-identical afterwards.
+      return {
+        command: "vlt install --frozen-lockfile",
+        verifyLockfileUnchanged: true
+      };
+    }
   }
 }
 
-// Cached result of setting up a package manager (corepack or bun) once.
+/**
+ * Keeps everything vlt reads or writes outside the project (user vlt.json,
+ * tarball cache and store, auth, error logs, update-check state) inside the
+ * per-run env dir, and turns off its telemetry and update check.
+ */
+function vltIsolationEnv(envDir: string): Record<string, string> {
+  const xdg = path.join(envDir, "vlt-xdg");
+  return {
+    XDG_CONFIG_HOME: path.join(xdg, "config"),
+    XDG_CACHE_HOME: path.join(xdg, "cache"),
+    XDG_DATA_HOME: path.join(xdg, "data"),
+    XDG_STATE_HOME: path.join(xdg, "state"),
+    XDG_RUNTIME_DIR: path.join(xdg, "runtime"),
+    DO_NOT_TRACK: "1",
+    VLT_TELEMETRY: "0",
+    VLT_UPDATE_NOTIFIER: "0"
+  };
+}
+
+// Cached result of setting up a package manager (corepack, bun or vlt) once.
 interface PmEnvCache {
   pmBinDirs: string[];
+  /** Extra environment for every validation run with this package manager. */
+  env?: Record<string, string>;
 }
 
 export class LocalRunner {
@@ -172,7 +210,7 @@ export class LocalRunner {
   private pmEnvInflight = new Map<string, Promise<PmEnvCache>>();
 
   /**
-   * Gets or creates a cached package manager environment. Runs corepack/bun
+   * Gets or creates a cached package manager environment. Runs corepack/bun/vlt
    * setup once per unique packageManagerVersion, reuses for all subsequent calls.
    */
   private getPmEnv(
@@ -224,6 +262,24 @@ export class LocalRunner {
         );
       }
       pmBinDirs.unshift(`${bunDir}/bin`);
+    } else if (fixture.packageManager === "vlt") {
+      // corepack does not ship vlt, so install the pinned CLI from npm.
+      const vltVersion = fixture.packageManagerVersion.replace("vlt@", "");
+      const vltDir = path.join(envDir, "vlt");
+
+      log(`[pmenv] Installing vlt@${vltVersion} (shared)`);
+      const vltInstall = await exec(
+        `npm install --prefix "${vltDir}" --no-audit --no-fund --ignore-scripts vlt@${vltVersion}`,
+        envDir
+      );
+      if (vltInstall.exitCode !== 0) {
+        throw new Error(
+          `Failed to install vlt@${vltVersion}: ${combinedOutput(vltInstall)}`
+        );
+      }
+      pmBinDirs.unshift(path.join(vltDir, "node_modules", ".bin"));
+
+      return { pmBinDirs, env: vltIsolationEnv(envDir) };
     } else {
       log(`[pmenv] corepack prepare ${fixture.packageManagerVersion} (shared)`);
       const prep = await exec(
@@ -331,6 +387,8 @@ export class LocalRunner {
     const result = await exec(validation.command, cwd, {
       PATH: fullPath,
       COREPACK_ENABLE_STRICT: "0",
+      // Every caller builds `fullPath` first, so the env is already cached.
+      ...this.pmEnvCache.get(fixture.packageManagerVersion)?.env,
       ...validation.env
     });
     const output = combinedOutput(result);

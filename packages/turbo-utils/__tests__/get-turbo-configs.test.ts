@@ -224,6 +224,45 @@ describe("getTurboConfigs", () => {
     ).toBe(true);
   });
 
+  it.each([
+    { format: "a glob", workspaces: "{apps,packages}/*" },
+    { format: "a list of globs", workspaces: ["apps/*", "packages/*"] },
+    {
+      format: "named groups",
+      workspaces: { apps: "apps/*", packages: ["packages/*"] }
+    }
+  ])(
+    "supports vlt repos with workspaces declared in vlt.json as $format",
+    ({ workspaces }) => {
+      const { root, write } = useFixture({ fixture: "workspace-configs" });
+      write(
+        "package.json",
+        JSON.stringify({ private: true, packageManager: "vlt@1.9.0" }, null, 2)
+      );
+      write("vlt.json", JSON.stringify({ workspaces }, null, 2));
+
+      const configs = getTurboConfigs(root, { cache: false });
+      const configPaths = configs.map(({ turboConfigPath }) =>
+        path.relative(root, turboConfigPath)
+      );
+
+      expect(configPaths.sort()).toEqual([
+        "apps/web/turbo.json",
+        "packages/ui/turbo.json",
+        "turbo.json"
+      ]);
+    }
+  );
+
+  it("falls back to package.json workspaces when vlt.json does not declare any", () => {
+    const { root, write } = useFixture({ fixture: "workspace-configs" });
+    write("vlt.json", JSON.stringify({ registries: {} }, null, 2));
+
+    const configs = getTurboConfigs(root, { cache: false });
+
+    expect(configs).toHaveLength(3);
+  });
+
   it("throws when both turbo.json and turbo.jsonc exist", () => {
     const { root } = useFixture({ fixture: "both-configs" });
     expect(() => getTurboConfigs(root)).toThrow(

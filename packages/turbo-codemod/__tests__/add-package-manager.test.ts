@@ -180,7 +180,8 @@ describe("add-package-manager-2", () => {
           yarn: packageManager === "yarn" ? packageManagerVersion : undefined,
           bun: packageManager === "bun" ? packageManagerVersion : undefined,
           nub: packageManager === "nub" ? packageManagerVersion : undefined,
-          aube: packageManager === "aube" ? packageManagerVersion : undefined
+          aube: packageManager === "aube" ? packageManagerVersion : undefined,
+          vlt: packageManager === "vlt" ? packageManagerVersion : undefined
         });
 
       const mockGetWorkspaceDetails = jest
@@ -289,7 +290,8 @@ describe("add-package-manager-2", () => {
           yarn: undefined,
           bun: undefined,
           nub: undefined,
-          aube: undefined
+          aube: undefined,
+          vlt: undefined
         });
 
       const mockGetWorkspaceDetails = jest
@@ -337,7 +339,8 @@ describe("add-package-manager-2", () => {
           yarn: undefined,
           bun: undefined,
           nub: undefined,
-          aube: undefined
+          aube: undefined,
+          vlt: undefined
         });
 
       const mockGetWorkspaceDetails = jest
