@@ -54,7 +54,11 @@ With [`cacheMaxAge`](/docs/reference/configuration#cachemaxage) or [`cacheMaxSiz
 
 ## In `turbo run`
 
-`turbo run` uses the selection for the `test` task that Turborepo infers for a [Cargo workspace](/docs/guides/tools/rust#built-in-tasks). The task runs the tests of the crates that your changes can affect. You do not need `TURBO_EXPERIMENTAL_TRACE`, a flag, or a script between `turbo trace affected` and Cargo.
+`turbo run` uses the selection for two kinds of test tasks: the `test` task that Turborepo infers for a Cargo workspace, and the scripts that start [jest or vitest with the `@turbo/trace` plugin](#jest-and-vitest). It makes the selection once for the run. You do not need `TURBO_EXPERIMENTAL_TRACE`, a flag, or a step in CI between `turbo trace affected` and the test runner.
+
+### Cargo
+
+The `test` task that Turborepo infers for a [Cargo workspace](/docs/guides/tools/rust#built-in-tasks) runs the tests of the crates that your changes can affect.
 
 ```bash title="Terminal"
 turbo run test
@@ -76,10 +80,66 @@ The `--exclude` arguments are part of the task's command, so they are part of it
 
 A task with a [`command`](/docs/guides/tools/rust#create-your-own-tasks) in `turbo.json` runs that command as written. To always run every test, give the task a `command`.
 
-What `turbo run` does not do yet:
+### jest and vitest
 
-- **By crate, not by test.** A crate with one selected test runs all of its tests.
-- **The workspace task only.** The `test` task of one crate (`turbo run test --filter=<crate>`) and the tasks of other test runners run as they are.
+A script of a package is yours, so `turbo run` does not change its command. Add the plugin of `@turbo/trace` to the runner's configuration, and the runner applies the selection itself:
+
+```js title="jest.config.js"
+const { withTurboTrace } = require("@turbo/trace/jest");
+
+module.exports = withTurboTrace({
+  // The configuration you have
+});
+```
+
+```ts title="vitest.config.ts"
+import { turboTrace } from "@turbo/trace/vitest";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [turboTrace()],
+});
+```
+
+```txt title="Output (stderr)"
+affected tests: web#test runs 2 of 5 test files
+affected tests: no test of docs#test is selected; it does not run
+```
+
+`turbo run` writes the test files of the task's package that your changes can and cannot affect to a file in `.turbo/trace/selections`, in the shape of [`--for-runners`](#--for-runners), and sets `TURBO_TRACE_SELECTION` to its path for the task. You do not declare the variable in `env` or `passThroughEnv`.
+
+| Your changes                              | What the task runs                                                                                                                                                            |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Can affect some test files of the package | Its script. The runner drops the other test files.                                                                                                                            |
+| Can affect no test file of the package    | Nothing, when the script is one command that only runs the tests (`jest`, `vitest run`, `vitest-wrap --run`). Else its script, and the runner drops every test file it knows. |
+| Can affect every test file of the package | Its script, as without the plugin                                                                                                                                             |
+| There are none, or they are unknown       | Its script, as without the plugin                                                                                                                                             |
+
+A task is narrowed when all of these hold:
+
+- Everything its script starts is `jest` or `vitest` in the package's own directory. `turbo trace` reads the script as it reads every task: through `pnpm exec`, `npx`, `cross-env` and `NAME=value` words, and through a binary of a package of your workspace that starts the runner (a `vitest-wrap` that adds a reporter and spawns `pnpm exec vitest`). Other commands before or after the runner are fine (`tsc --noEmit && vitest run`). A script that runs another script (`pnpm run test:unit`) or another test runner runs as it is.
+- A package of the repository lists `@turbo/trace` among its dependencies.
+- The runner's configuration loads the plugin: the configuration file in the package's directory (or the one the script names with `--config`), a file it loads, or a package of your workspace it loads names `@turbo/trace/jest` or `@turbo/trace/vitest`. A vitest package without a configuration file has no place for the plugin and runs as it is.
+- The task has no [`command`](/docs/guides/tools/rust#create-your-own-tasks) in `turbo.json`.
+- `TURBO_TRACE_SELECTION` is not set where you run `turbo`. If it is, the runners read your file and `turbo run` adds nothing.
+
+**The cache.** The hash of a narrowed task includes a digest of its file in `.turbo/trace/selections`. That file lists the test files of the task's own package only. So:
+
+- A task that runs some of its tests is never a cache hit for the task that runs all of them, and the other way around.
+- The same changes to the same files are a cache hit.
+- A change in another package that does not change which tests of this package are selected leaves the hash as it is.
+- A task that is not narrowed has the hash it has without the plugin.
+
+A task that does not run has no command, as in the Cargo case: `--dry` shows `<OPT OUT>`, nothing is cached for it, the tasks that depend on it run, and the run succeeds.
+
+To run every test of a task, give the task a `command`, or remove the plugin. Every test also runs when [`runAll`](#--for-runners) is set, and in a package below a `runWhole` directory.
+
+### What `turbo run` does not do yet
+
+- **By crate, not by test, for Cargo.** A crate with one selected test runs all of its tests.
+- **The workspace task only, for Cargo.** The `test` task of one crate (`turbo run test --filter=<crate>`) runs as it is.
+- **Other test runners.** The tasks of runners without a plugin (`node --test`, `go test`, mocha) run as they are.
+- **A full result for a narrowed task.** A cached run of every test is not used for a task that runs some of them.
 - **No graph from the cache.** `turbo run` builds or refreshes the graph in `.turbo/trace`. It does not fetch one [through Turborepo's cache](#storage-and-caching).
 - **Every test on Windows**, and whenever the selection fails or selects every test.
 
