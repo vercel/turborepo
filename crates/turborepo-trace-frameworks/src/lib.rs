@@ -56,6 +56,7 @@
 
 #[cfg(feature = "rust")]
 pub mod cargotest;
+pub mod cmdline;
 pub mod common;
 pub mod fsx;
 #[cfg(feature = "go")]
