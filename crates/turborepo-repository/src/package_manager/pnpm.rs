@@ -314,14 +314,19 @@ pub fn read_catalogs_from_path(
     Some(PnpmCatalogs {
         default: workspace.catalog.clone(),
         named: workspace.catalogs.clone(),
+        alias_default_name: true,
     })
 }
 
-/// Resolved catalog definitions from pnpm-workspace.yaml.
+/// Resolved catalog definitions from `pnpm-workspace.yaml` or `vlt.json`.
 #[derive(Debug, Default)]
 pub struct PnpmCatalogs {
     pub default: HashMap<String, String>,
     pub named: HashMap<String, HashMap<String, String>>,
+    /// Whether `catalog:default` aliases the unnamed `default` catalog.
+    /// pnpm treats `catalog:` and `catalog:default` as aliases; vlt treats
+    /// `catalog` and `catalogs.default` as separate namespaces.
+    pub alias_default_name: bool,
 }
 
 impl PnpmCatalogs {
@@ -330,11 +335,12 @@ impl PnpmCatalogs {
     /// reference or the package isn't found in the catalog.
     pub fn resolve<'a>(&'a self, name: &str, specifier: &str) -> Option<&'a str> {
         let catalog_name = specifier.strip_prefix("catalog:")?;
-        let catalog_map = if catalog_name.is_empty() || catalog_name == "default" {
-            Some(&self.default)
-        } else {
-            self.named.get(catalog_name)
-        };
+        let catalog_map =
+            if catalog_name.is_empty() || (self.alias_default_name && catalog_name == "default") {
+                Some(&self.default)
+            } else {
+                self.named.get(catalog_name)
+            };
         catalog_map.and_then(|m| m.get(name).map(|s| s.as_str()))
     }
 }
@@ -365,6 +371,7 @@ impl TryFrom<&'_ PackageManager> for PnpmVersion {
             | PackageManager::Yarn
             | PackageManager::Npm
             | PackageManager::Bun
+            | PackageManager::Vlt
             | PackageManager::Nub { .. }
             | PackageManager::Aube { .. } => Err(NotPnpmError {
                 package_manager: value.clone(),
@@ -617,6 +624,7 @@ catalogs:
                 .into_iter()
                 .collect(),
             named: HashMap::new(),
+            alias_default_name: true,
         };
         assert_eq!(catalogs.resolve("react", "catalog:"), Some("^18.2.0"));
         assert_eq!(
@@ -638,6 +646,7 @@ catalogs:
             )]
             .into_iter()
             .collect(),
+            alias_default_name: true,
         };
         assert_eq!(
             catalogs.resolve("pkg-b", "catalog:internal"),
@@ -654,6 +663,7 @@ catalogs:
                 .into_iter()
                 .collect(),
             named: HashMap::new(),
+            alias_default_name: true,
         };
         assert_eq!(catalogs.resolve("react", "^18.2.0"), None);
         assert_eq!(catalogs.resolve("react", "workspace:*"), None);

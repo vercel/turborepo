@@ -275,6 +275,11 @@ async function convertLock(args: ConvertArgs): Promise<void> {
       removeLockFile({ project, options });
       break;
     }
+    case "vlt": {
+      // can't convert from vlt to bun - just remove the lock
+      removeLockFile({ project, options });
+      break;
+    }
   }
 }
 

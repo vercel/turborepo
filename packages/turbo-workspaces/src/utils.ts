@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import nodeFs from "node:fs";
 import path from "node:path";
 import execa from "execa";
 import {
@@ -7,6 +9,7 @@ import {
   rmSync,
   writeFile
 } from "fs-extra";
+import { readVltConfigFile } from "@turbo/utils";
 import { sync as globSync } from "fast-glob";
 import yaml from "js-yaml";
 import semver from "semver";
@@ -34,6 +37,12 @@ interface PackageJson {
   optionalDependencies?: Record<string, string>;
 }
 
+interface VltJson {
+  // a glob, a list of globs, or named groups of globs
+  workspaces?: string | Array<string> | Record<string, string | Array<string>>;
+  [key: string]: unknown;
+}
+
 interface DevEnginesPackageManagerDeclaration {
   name: PackageManager;
   version: string;
@@ -46,6 +55,7 @@ const SUPPORTED_PACKAGE_MANAGERS = new Set<PackageManager>([
   "pnpm",
   "yarn",
   "bun",
+  "vlt",
   "nub",
   "aube"
 ]);
@@ -158,7 +168,7 @@ function getWorkspacePackageManager({
 
   if (!isPackageManager(name)) {
     throw invalidDevEnginesPackageManager(
-      "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `nub`, or `aube`"
+      "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `vlt`, `nub`, or `aube`"
     );
   }
 
@@ -379,6 +389,207 @@ function getYamlWorkspaces({
   return [];
 }
 
+function getVltJson({ workspaceRoot }: { workspaceRoot: string }): VltJson {
+  const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+  try {
+    const vltJson = readVltConfigFile(vltJsonPath);
+    if (vltJson === undefined) {
+      return {};
+    }
+    // validate it's the type we expect
+    if (vltJson instanceof Object && !Array.isArray(vltJson)) {
+      return vltJson as VltJson;
+    }
+  } catch (err) {
+    throw new ConvertError(`failed to parse ${vltJsonPath}`, {
+      type: "vlt-workspace_parse_error"
+    });
+  }
+
+  return {};
+}
+
+function assertSafeVltConfigPath({
+  workspaceRoot,
+  targetPath
+}: {
+  workspaceRoot: string;
+  targetPath: string;
+}): void {
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const resolvedTarget = path.resolve(targetPath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  if (
+    relative === "" ||
+    relative.startsWith("..") ||
+    path.isAbsolute(relative)
+  ) {
+    throw new ConvertError(
+      `Refusing to modify vlt.json outside workspace root: ${targetPath}`,
+      { type: "vlt-workspace_parse_error" }
+    );
+  }
+
+  const rootStat = nodeFs.lstatSync(resolvedRoot);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new ConvertError(
+      `Refusing to modify vlt.json under non-directory or symlinked root: ${workspaceRoot}`,
+      { type: "vlt-workspace_parse_error" }
+    );
+  }
+
+  let cursor = resolvedRoot;
+  for (const segment of relative.split(path.sep)) {
+    cursor = path.join(cursor, segment);
+    try {
+      if (nodeFs.lstatSync(cursor).isSymbolicLink()) {
+        throw new ConvertError(`Refusing to follow symlink at ${cursor}`, {
+          type: "vlt-workspace_parse_error"
+        });
+      }
+    } catch (err) {
+      if (
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "ENOENT"
+      ) {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
+function readExistingFileMode(filePath: string): number | undefined {
+  try {
+    const stat = nodeFs.lstatSync(filePath);
+    if (stat.isFile()) {
+      /* eslint-disable no-bitwise -- POSIX mode permission bits */
+      return stat.mode & 0o777;
+      /* eslint-enable no-bitwise */
+    }
+  } catch {
+    // file does not exist or cannot be stat'd
+  }
+  return undefined;
+}
+
+function writeVltJsonSafe({
+  workspaceRoot,
+  vltJson
+}: {
+  workspaceRoot: string;
+  vltJson: VltJson;
+}): void {
+  const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+  assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+
+  const existingMode = readExistingFileMode(vltJsonPath);
+  const fallbackMode = readExistingFileMode(
+    path.join(workspaceRoot, "package.json")
+  );
+  /* eslint-disable no-bitwise -- strip execute bits for newly created JSON */
+  const targetMode =
+    existingMode ?? (fallbackMode !== undefined ? fallbackMode & 0o666 : 0o600);
+  /* eslint-enable no-bitwise */
+
+  const noFollow = nodeFs.constants.O_NOFOLLOW ?? 0;
+  const tmpName = `.vlt.json.turbo-tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const tmpPath = path.join(workspaceRoot, tmpName);
+  const serialized = `${JSON.stringify(vltJson, null, 2)}\n`;
+
+  let fd: number | undefined;
+  try {
+    /* eslint-disable no-bitwise -- POSIX open(2) flags bitmask */
+    const openFlags =
+      nodeFs.constants.O_WRONLY |
+      nodeFs.constants.O_CREAT |
+      nodeFs.constants.O_EXCL |
+      noFollow;
+    /* eslint-enable no-bitwise */
+    // Always stage with owner-only permissions before writing any bytes.
+    fd = nodeFs.openSync(tmpPath, openFlags, 0o600);
+    nodeFs.writeFileSync(fd, serialized, "utf8");
+    if (process.platform !== "win32") {
+      nodeFs.fchmodSync(fd, targetMode);
+    }
+    nodeFs.closeSync(fd);
+    fd = undefined;
+    assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+    nodeFs.renameSync(tmpPath, vltJsonPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        nodeFs.closeSync(fd);
+      } catch {
+        // ignore close failure on error path
+      }
+    }
+    try {
+      nodeFs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+function removeVltJsonSafe({ workspaceRoot }: { workspaceRoot: string }): void {
+  const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+  assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+  rmSync(vltJsonPath, { force: true });
+}
+
+/**
+ * vlt reads workspaces from the first of these that defines them:
+ *  1. The workspaces field in vlt.json (a glob, a list of globs, or named groups of globs)
+ *  2. The workspaces field in package.json
+ *  3. The packages field in pnpm-workspace.yaml
+ *
+ * This function matches the behavior of vlt's workspace resolution: https://github.com/vltpkg/vltpkg/blob/4bb406ee9a5c8279072e556824c6c147334506e3/src/workspaces/src/index.ts#L233
+ */
+function getVltWorkspaces({ workspaceRoot }: { workspaceRoot: string }): {
+  globs: Array<string>;
+  workspaceConfig?: string;
+} {
+  const { workspaces: vltWorkspaces } = getVltJson({ workspaceRoot });
+  if (vltWorkspaces !== undefined) {
+    let globs: Array<string> = [];
+    if (typeof vltWorkspaces === "string") {
+      globs = [vltWorkspaces];
+    } else if (Array.isArray(vltWorkspaces)) {
+      globs = vltWorkspaces;
+    } else if (vltWorkspaces instanceof Object) {
+      // named groups
+      globs = Object.values(vltWorkspaces).flat();
+    }
+    return { globs, workspaceConfig: "vlt.json" };
+  }
+
+  // vlt also accepts a single glob here, which the other package managers do not
+  const { workspaces }: { workspaces?: unknown } = getPackageJson({
+    workspaceRoot
+  });
+  if (workspaces !== undefined) {
+    return {
+      globs:
+        typeof workspaces === "string"
+          ? [workspaces]
+          : parseWorkspacePackages({
+              workspaces: workspaces as PackageJson["workspaces"]
+            })
+    };
+  }
+
+  const pnpmWorkspaces = getPnpmWorkspaces({ workspaceRoot });
+  if (pnpmWorkspaces.length > 0) {
+    return { globs: pnpmWorkspaces, workspaceConfig: "pnpm-workspace.yaml" };
+  }
+
+  return { globs: [] };
+}
+
 function expandPaths({
   root,
   lockFile,
@@ -463,7 +674,7 @@ function expandWorkspaces({
     });
 }
 
-type LockfilePackageManager = Exclude<PackageManager, "nub" | "aube">;
+type LockfilePackageManager = Exclude<PackageManager, "vlt" | "nub" | "aube">;
 
 const FOREIGN_LOCKFILE_PROBE_ORDER: Array<{
   manager: LockfilePackageManager;
@@ -663,6 +874,10 @@ export {
   parseWorkspacePackages,
   getAubeWorkspaces,
   getPnpmWorkspaces,
+  getVltJson,
+  writeVltJsonSafe,
+  removeVltJsonSafe,
+  getVltWorkspaces,
   getUnderlyingLockfileManager,
   getUnderlyingLockfileName,
   directoryInfo,

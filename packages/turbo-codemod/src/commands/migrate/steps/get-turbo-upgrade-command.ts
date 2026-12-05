@@ -41,6 +41,9 @@ function getGlobalUpgradeCommand({
     case "bun": {
       return `bun add turbo@${to} --global`;
     }
+    case "vlt": {
+      return `vlt install turbo@${to} --global`;
+    }
     case "nub": {
       return `nub add turbo@${to} --global`;
     }
@@ -113,6 +116,15 @@ function getLocalUpgradeCommand({
         installType === "devDependencies" && "--dev"
       ]);
     }
+    // vlt installs to the directory it is run from, so the workspace root needs no flag
+    case "vlt": {
+      return renderCommand([
+        "vlt",
+        "install",
+        `turbo@${to}`,
+        installType === "devDependencies" && "--save-dev"
+      ]);
+    }
     case "nub": {
       return renderCommand([
         "nub",
@@ -151,6 +163,9 @@ function getInstallCommand({
     }
     case "bun": {
       return "bun install";
+    }
+    case "vlt": {
+      return "vlt install";
     }
     case "nub": {
       return "nub install";

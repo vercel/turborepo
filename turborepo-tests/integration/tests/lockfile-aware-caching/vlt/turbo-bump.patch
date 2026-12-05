@@ -1,0 +1,15 @@
+--- vlt-lock.json
++++ new
+@@ -4,10 +4,10 @@
+   "nodes": {
+     "~npm~function-bind@1.1.2": [0,"function-bind","sha512-yIovAzMX49sF8Yl58fSCWJ5svSLuaibPxXQJFLmBObTuCr0Mf1KiPopGM9NiFjiYBCbfaa2Fh6breQ6ANVTI0A=="],
+     "~npm~has-symbols@1.0.3": [0,"has-symbols","sha512-l3LCuF6MgDNwTDKkdYGEihYjt5pRPbEg46rtlmnSPlUbgmB8LOIrKJbYYFBSbnPaJexMKtiPO8hmeRjRz2Td+A=="],
+-    "~npm~turbo@1.5.6": [0,"turbo","sha512-xJO/fhiMo4lI62iGR9OgUfJTC9tnnuoMwNC52IfvvBDEPlA8RWGMS8SFpDVG9bNCXvVRrtUTNJXMe6pJWBiOTA=="]
++    "~npm~turbo@1.5.7": [0,"turbo","sha512-xJO/fhiMo4lI62iGR9OgUfJTC9tnnuoMwNC52IfvvBDEPlA8RWGMS8SFpDVG9bNCXvVRrtUTNJXMe6pJWBiOTA=="]
+   },
+   "edges": {
+-    "file~_d turbo": "prod ^1.5.6 ~npm~turbo@1.5.6",
++    "file~_d turbo": "prod ^1.5.6 ~npm~turbo@1.5.7",
+     "workspace~apps+a has-symbols": "prod ^1.0.3 ~npm~has-symbols@1.0.3",
+     "workspace~apps+b function-bind": "prod ^1.1.1 ~npm~function-bind@1.1.2"
+   }

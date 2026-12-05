@@ -54,6 +54,7 @@ export async function packageManager({
       { pm: "pnpm", label: "pnpm" },
       { pm: "yarn", label: "yarn" },
       { pm: "bun", label: "bun" },
+      { pm: "vlt", label: "vlt" },
       { pm: "nub", label: "nub" },
       { pm: "aube", label: "aube" }
     ]

@@ -101,9 +101,10 @@ describe("managers", () => {
         interactive,
         dry
       }) => {
-        const { root, readJson, readYaml, readYamlOptional } = useFixture({
-          fixture: `./${fixtureManager}/${fixtureType}`
-        });
+        const { root, readJson, readJsonOptional, readYaml, readYamlOptional } =
+          useFixture({
+            fixture: `./${fixtureManager}/${fixtureType}`
+          });
         const project = await MANAGERS[fixtureManager].read({
           workspaceRoot: root
         });
@@ -147,6 +148,17 @@ describe("managers", () => {
                   project.workspaceData.globs
                 );
               }
+            } else if (fixtureManager === "vlt") {
+              expect(project.paths.workspaceConfig).toBeDefined();
+              if (project.paths.workspaceConfig) {
+                const workspaceConfig = readJson<{
+                  workspaces: Array<string>;
+                }>(project.paths.workspaceConfig);
+                expect(workspaceConfig?.workspaces).toBeDefined();
+                expect(workspaceConfig?.workspaces).toEqual(
+                  project.workspaceData.globs
+                );
+              }
             } else {
               expect(packageJson?.workspaces).toBeDefined();
               expect(packageJson?.workspaces).toEqual(
@@ -165,6 +177,16 @@ describe("managers", () => {
               if (project.paths.workspaceConfig) {
                 const workspaceConfig = readYamlOptional<{
                   packages: Array<string>;
+                }>(project.paths.workspaceConfig);
+                expect(workspaceConfig).toBeUndefined();
+              }
+            }
+
+            if (fixtureManager === "vlt") {
+              expect(project.paths.workspaceConfig).toBeDefined();
+              if (project.paths.workspaceConfig) {
+                const workspaceConfig = readJsonOptional<{
+                  workspaces: Array<string>;
                 }>(project.paths.workspaceConfig);
                 expect(workspaceConfig).toBeUndefined();
               }
@@ -260,6 +282,8 @@ describe("managers", () => {
             await expect(read).rejects.toThrow("Not a yarn project");
           } else if (toManager === "bun") {
             await expect(read).rejects.toThrow("Not a bun project");
+          } else if (toManager === "vlt") {
+            await expect(read).rejects.toThrow("Not a vlt project");
           } else {
             await expect(read).rejects.toThrow("Not an npm project");
           }
@@ -288,6 +312,8 @@ describe("managers", () => {
           new RegExp(`^.*/${directoryName}/package-lock.json$`);
         } else if (fixtureManager === "bun") {
           new RegExp(`^.*/${directoryName}/bun.lockb$`);
+        } else if (fixtureManager === "vlt") {
+          new RegExp(`^.*/${directoryName}/vlt-lock.json$`);
         } else {
           throw new Error("Invalid fixtureManager");
         }
@@ -342,6 +368,8 @@ describe("managers", () => {
             await expect(read).rejects.toThrow("Not a yarn project");
           } else if (toManager === "bun") {
             await expect(read).rejects.toThrow("Not a bun project");
+          } else if (toManager === "vlt") {
+            await expect(read).rejects.toThrow("Not a vlt project");
           } else {
             await expect(read).rejects.toThrow("Not an npm project");
           }
@@ -370,6 +398,8 @@ describe("managers", () => {
           new RegExp(`^.*/${directoryName}/package-lock.json$`);
         } else if (fixtureManager === "bun") {
           new RegExp(`^.*/${directoryName}/bun.lockb$`);
+        } else if (fixtureManager === "vlt") {
+          new RegExp(`^.*/${directoryName}/vlt-lock.json$`);
         } else {
           throw new Error("Invalid fixtureManager");
         }

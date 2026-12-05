@@ -62,6 +62,7 @@ describe("create-turbo", () => {
     { packageManager: "npm" },
     { packageManager: "pnpm" },
     { packageManager: "bun" },
+    { packageManager: "vlt" },
     { packageManager: "nub" }
   ])(
     "outputs expected console messages when using $packageManager (option)",
@@ -78,7 +79,8 @@ describe("create-turbo", () => {
           pnpm: "7.22.2",
           bun: "1.0.1",
           nub: "0.1.0",
-          aube: "0.1.0"
+          aube: "0.1.0",
+          vlt: "1.9.0"
         });
 
       const mockCreateProject = jest
@@ -162,6 +164,7 @@ describe("create-turbo", () => {
     { packageManager: "npm" },
     { packageManager: "pnpm" },
     { packageManager: "bun" },
+    { packageManager: "vlt" },
     { packageManager: "nub" },
     { packageManager: "aube" }
   ])(
@@ -179,7 +182,8 @@ describe("create-turbo", () => {
           pnpm: "7.22.2",
           bun: "1.0.1",
           nub: "0.1.0",
-          aube: "0.1.0"
+          aube: "0.1.0",
+          vlt: "1.9.0"
         });
 
       const mockCreateProject = jest
@@ -268,7 +272,8 @@ describe("create-turbo", () => {
         pnpm: "7.22.2",
         bun: "1.0.1",
         nub: "0.1.0",
-        aube: "0.1.0"
+        aube: "0.1.0",
+        vlt: "1.9.0"
       });
 
     const mockCreateProject = jest
@@ -333,7 +338,8 @@ describe("create-turbo", () => {
         pnpm: "7.22.2",
         bun: "1.0.1",
         nub: "0.1.0",
-        aube: "0.1.0"
+        aube: "0.1.0",
+        vlt: "1.9.0"
       });
 
     const mockCreateProject = jest
@@ -396,7 +402,8 @@ describe("create-turbo", () => {
         pnpm: "7.22.2",
         bun: "1.0.1",
         nub: "0.1.0",
-        aube: "0.1.0"
+        aube: "0.1.0",
+        vlt: "1.9.0"
       });
 
     const mockCreateProject = jest
