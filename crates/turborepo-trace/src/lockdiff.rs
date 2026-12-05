@@ -32,6 +32,22 @@
 //!   package of that ecosystem is changed for those importers (conservative),
 //!   and the lockfile stays a file change.
 //!
+//! Files the JS package managers read at install time besides the manifests
+//! and the lockfile change what is installed without a lockfile change:
+//!
+//! - a patch of an installed package (`patches/*.patch`, `.yarn/patches`)
+//!   changes that package: it and every package of the lockfile next to the
+//!   patches whose closure holds it are changed for the importers below that
+//!   directory, as a new version of it would be. A patch whose name does not
+//!   say which package it is for, or that the lockfile does not hold, changes
+//!   every package;
+//! - the package manager's configuration (`.npmrc`, `.yarnrc.yml`, `.yarnrc`,
+//!   `bunfig.toml`) and pnpm's hook file (`.pnpmfile.cjs`) decide registries,
+//!   the layout of `node_modules` (what is hoisted, and so what an import of a
+//!   name a package does not declare resolves to), whether install scripts run,
+//!   and the manifests of installed packages: every external package is changed
+//!   for the importers below the file's directory.
+//!
 //! A `package.json` whose dependency ranges changed while no JS lockfile
 //! changed counts as a manifest change of its importer: each dependency whose
 //! range was added, removed or edited is changed for that importer and for the
@@ -690,7 +706,8 @@ pub struct PackageChange {
     /// The file that caused it.
     pub source: String,
     /// `lockfile diff`, `lockfile diff, installed at another version`,
-    /// `lockfile changed, no base`, `package.json range`.
+    /// `lockfile changed, no base`, `package.json range`, `patch of an
+    /// installed package`, `package manager configuration`.
     pub reason: &'static str,
 }
 
@@ -723,6 +740,88 @@ pub struct ImporterDep {
     pub name: String,
     /// The lockfile that says so.
     pub source: String,
+}
+
+/// The JS lockfiles, in the order they are looked for next to a patch.
+const JS_LOCKFILE_NAMES: &[&str] = &[
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "bun.lock",
+];
+
+/// Files a JS package manager reads at install time besides the manifests and
+/// the lockfile: its configuration (registries, hoisting and the layout of
+/// `node_modules`, whether install scripts run) and pnpm's hook file, which
+/// rewrites the manifests of installed packages. They govern the packages
+/// below their directory.
+const INSTALL_CONFIG_NAMES: &[&str] = &[
+    ".npmrc",
+    ".pnpmfile.cjs",
+    ".pnpmfile.mjs",
+    ".yarnrc",
+    ".yarnrc.yml",
+    "bunfig.toml",
+];
+
+/// `(directory the patches belong to, file name)` of a patch of an installed
+/// package: a `.patch` file below a `patches` directory (patch-package, pnpm,
+/// bun) or below `.yarn/patches`.
+fn patch_file(path: &str) -> Option<(&str, &str)> {
+    let (_, file) = split(path);
+    if !file.ends_with(".patch") {
+        return None;
+    }
+    let at = if path.starts_with("patches/") {
+        0
+    } else {
+        path.find("/patches/")? + 1
+    };
+    let scope = path[..at].trim_end_matches('/');
+    let scope = scope
+        .strip_suffix(".yarn")
+        .map_or(scope, |s| s.trim_end_matches('/'));
+    Some((scope, file))
+}
+
+/// The package a patch file is for, by the naming of the tools that apply
+/// them: `name+1.0.0.patch`, `@scope+name+1.0.0.patch` and
+/// `outer++name+1.0.0.patch` (patch-package), `name@1.0.0.patch`, `name.patch`
+/// and `@scope__name@1.0.0.patch` (pnpm, bun), `name-npm-1.0.0-0a1b2c.patch`
+/// (yarn). `None` when the name does not say.
+fn patched_package(file: &str) -> Option<String> {
+    let stem = file.strip_suffix(".patch")?;
+    let stem = stem.strip_suffix(".dev").unwrap_or(stem);
+    let scoped = |scope: &str, name: &str| format!("{scope}/{name}");
+    let name = if let Some((name, _)) = stem.split_once("-npm-") {
+        // yarn writes the scope's slash as a dash.
+        match name.strip_prefix('@').and_then(|n| n.split_once('-')) {
+            Some((scope, name)) => format!("@{scope}/{name}"),
+            None => name.to_owned(),
+        }
+    } else if stem.contains('+') {
+        let last = stem.rsplit("++").next()?;
+        let mut parts = last.split('+');
+        let first = parts.next()?;
+        if first.starts_with('@') {
+            scoped(first, parts.next()?)
+        } else {
+            first.to_owned()
+        }
+    } else {
+        let at = stem
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| *c == '@')
+            .map_or(stem.len(), |(i, _)| i);
+        stem[..at].replace("__", "/")
+    };
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@/._-~".contains(c));
+    valid.then_some(name)
 }
 
 /// Ecosystem of a lockfile name, if it is one.
@@ -1089,6 +1188,79 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
         }
     }
 
+    // Install-time files: what the package manager reads besides the manifests
+    // and the lockfile when it writes `node_modules`.
+    for c in changes {
+        let (dir, name) = split(&c.path);
+        let (scope, patched) = if INSTALL_CONFIG_NAMES.contains(&name) {
+            (dir, None)
+        } else if let Some((scope, file)) = patch_file(&c.path) {
+            if !scope.is_empty() && !first.iter().any(|(r, _)| r == scope) {
+                continue;
+            }
+            (scope, Some(file))
+        } else {
+            continue;
+        };
+        let importers = governed("npm", scope);
+        if importers.is_empty() {
+            continue;
+        }
+        // A patch of a package changes what a new version of it changes: the
+        // package and every package whose closure holds it, by the lockfile
+        // next to the patches. Without a name or a lockfile that holds it, and
+        // for the package manager's configuration, every package may be
+        // installed differently.
+        let names: Option<BTreeSet<String>> = patched.and_then(patched_package).and_then(|pkg| {
+            let lock = JS_LOCKFILE_NAMES.iter().find_map(|n| {
+                let path = if scope.is_empty() {
+                    (*n).to_owned()
+                } else {
+                    format!("{scope}/{n}")
+                };
+                parse(n, read_new(&path).as_deref(), None)
+            })?;
+            let mut names = BTreeSet::new();
+            for lp in lock.packages_named(&pkg) {
+                names.extend(lock.dependents(&lp.id).into_iter().map(|d| d.name.clone()));
+            }
+            (!names.is_empty()).then_some(names)
+        });
+        let reason = if patched.is_some() {
+            "patch of an installed package"
+        } else {
+            "package manager configuration"
+        };
+        let mut n = 0usize;
+        for ((eco, name), list) in &ext {
+            if eco != "npm" || names.as_ref().is_some_and(|ns| !ns.contains(name)) {
+                continue;
+            }
+            for (_, p) in list {
+                n += 1;
+                fx.packages.push(PackageChange {
+                    package: *p,
+                    importers: importers.clone(),
+                    source: c.path.clone(),
+                    reason,
+                });
+            }
+        }
+        fx.notes.push(match &names {
+            Some(ns) => format!(
+                "{}: a patch of an installed package: {} package(s) hold it in their closure, {n} \
+                 in the graph",
+                c.path,
+                ns.len()
+            ),
+            None => format!(
+                "{}: {reason}: all {n} npm package(s) changed for {} importer(s)",
+                c.path,
+                importers.len()
+            ),
+        });
+    }
+
     // package.json dependency ranges.
     if let Some(git) = git
         && !js_lock_changed
@@ -1175,6 +1347,44 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches_name_their_package() {
+        for (file, name) in [
+            ("left-pad+1.3.0.patch", Some("left-pad")),
+            ("@types+node+20.1.0.patch", Some("@types/node")),
+            ("outer++@scope+inner+2.0.0.dev.patch", Some("@scope/inner")),
+            ("left-pad@1.3.0.patch", Some("left-pad")),
+            ("left-pad.patch", Some("left-pad")),
+            ("@scope__inner@2.0.0.patch", Some("@scope/inner")),
+            ("left-pad-npm-1.3.0-0a1b2c3d4e.patch", Some("left-pad")),
+            (
+                "@scope-inner-npm-2.0.0-0a1b2c3d4e.patch",
+                Some("@scope/inner"),
+            ),
+            ("0001 fix the build.patch", None),
+        ] {
+            assert_eq!(patched_package(file).as_deref(), name, "{file}");
+        }
+        assert_eq!(
+            patch_file("patches/left-pad+1.3.0.patch"),
+            Some(("", "left-pad+1.3.0.patch"))
+        );
+        assert_eq!(
+            patch_file("apps/web/patches/left-pad.patch"),
+            Some(("apps/web", "left-pad.patch"))
+        );
+        assert_eq!(
+            patch_file("apps/web/.yarn/patches/left-pad-npm-1.3.0-0a1b.patch"),
+            Some(("apps/web", "left-pad-npm-1.3.0-0a1b.patch"))
+        );
+        assert_eq!(
+            patch_file(".yarn/patches/left-pad-npm-1.3.0-0a1b.patch"),
+            Some(("", "left-pad-npm-1.3.0-0a1b.patch"))
+        );
+        assert_eq!(patch_file("patches/notes.md"), None);
+        assert_eq!(patch_file("db/migrations/0001.patch"), None);
+    }
 
     #[test]
     fn helpers() {

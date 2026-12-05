@@ -2336,6 +2336,87 @@ fn root_jest_lockfile(version: &str) -> String {
 #[cfg(unix)]
 const JEST_ALL: [&str; 4] = [JEST_GREET, JEST_TOTAL, JEST_ADD, JEST_MUL];
 
+/// Files the package manager reads at install time besides the manifests and
+/// the lockfile change what is installed: a patch of an installed package
+/// selects what a new version of that package selects, and the package
+/// manager's configuration selects the tests of the packages below it that
+/// load an installed package (every jest test: the runner is one).
+#[cfg(unix)]
+#[test]
+fn install_time_files_select_the_tests_that_load_what_they_change() {
+    let dir = root_jest_fixture();
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    // An installed package that one module of `math` loads.
+    write(
+        "node_modules/tiny/package.json",
+        "{ \"name\": \"tiny\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n",
+    );
+    write("node_modules/tiny/index.js", "module.exports = 1;\n");
+    write(
+        "package-lock.json",
+        &root_jest_lockfile("29.7.0").replace(
+            "    \"packages/app\": {",
+            "    \"node_modules/tiny\": {\n      \"version\": \"1.0.0\",\n      \"resolved\": \
+             \"https://registry.npmjs.org/tiny/-/tiny-1.0.0.tgz\"\n    },\n    \
+             \"packages/app\": {",
+        ),
+    );
+    let mul = fs::read_to_string(dir.path().join("packages/math/src/mul.js")).unwrap();
+    write(
+        "packages/math/src/mul.js",
+        &format!("require(\"tiny\");\n{mul}"),
+    );
+    write(".gitignore", "node_modules/\n.turbo\n");
+    for file in [
+        "patches/tiny+1.0.0.patch",
+        "patches/jest+29.7.0.patch",
+        "patches/0001-local.patch",
+        ".npmrc",
+        ".pnpmfile.cjs",
+        "packages/math/.npmrc",
+    ] {
+        write(file, "one\n");
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "install-time files"],
+    );
+    let restore = || git(dir.path(), &["checkout", "--quiet", "."]);
+    assert!(selected_with_reasons(dir.path(), &[]).is_empty());
+
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        // The patched package is loaded by `mul.js` alone.
+        (
+            "patches/tiny+1.0.0.patch",
+            &[JEST_MUL],
+            &[JEST_GREET, JEST_ADD],
+        ),
+        // The runner of every test.
+        ("patches/jest+29.7.0.patch", &JEST_ALL, &[]),
+        // A patch that does not name its package.
+        ("patches/0001-local.patch", &JEST_ALL, &[]),
+        (".npmrc", &JEST_ALL, &[]),
+        (".pnpmfile.cjs", &JEST_ALL, &[]),
+        // The configuration of one package governs that package.
+        ("packages/math/.npmrc", &[JEST_ADD, JEST_MUL], &[JEST_GREET]),
+    ];
+    for (file, expected, not_expected) in cases {
+        write(file, "two\n");
+        for args in [&[][..], &["--strict"][..]] {
+            let selected: BTreeSet<String> = selected_with_reasons(dir.path(), args)
+                .into_keys()
+                .collect();
+            assert_selects(&selected, expected, not_expected);
+        }
+        restore();
+    }
+}
+
 /// The selected tests with the kind of their reason, for the working tree
 /// against HEAD.
 #[cfg(unix)]
