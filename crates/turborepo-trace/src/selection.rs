@@ -181,6 +181,53 @@ pub(crate) struct Task {
     /// files: the task always starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unmapped: Option<String>,
+    /// Set when a launch that can't be mapped is one the command starts in
+    /// its own package (itself, or through a script of the same package):
+    /// the runners of those launches, sorted, when each of them is a runner
+    /// the command names (`playwright`, `mocha`, `node-test`, a framework
+    /// that was not asked for). Empty: nothing says which runner it is (a
+    /// task runner with a computed or unreadable test task), so it may be any
+    /// of them. Absent for a task that is `unmapped` only through the scripts
+    /// of other packages that it runs (`turbo run e2e` in the root package):
+    /// those launches are counted for the packages of those scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unmapped_here: Option<Vec<String>>,
+}
+
+/// The runners a run record can name that have no test files in the graph and
+/// that never run with a jest or vitest configuration of the repository: a
+/// launch of one of them is that runner's, and no other's. (The Storybook
+/// test runner brings a jest configuration of its own, for the stories.)
+const OTHER_RUNNERS: &[&str] = &[
+    "playwright",
+    "mocha",
+    "ava",
+    "tap",
+    "uvu",
+    "karma",
+    "cypress",
+    "jasmine",
+    "tape",
+    "lab",
+    "node-tap",
+    "wdio",
+    "test-storybook",
+];
+
+/// The name of the runner of a run record's framework, when the record names
+/// one: a framework of the graph, the Node.js test runner in a run that is
+/// not mapped to files, or one of [`OTHER_RUNNERS`]. `None` for any other
+/// label (a first-party bin that wraps a runner and whose sources are not all
+/// read): nothing says which runner that is.
+fn runner_of(framework: &str) -> Option<&'static str> {
+    if framework == turborepo_trace_frameworks::nodetest::UNMAPPED {
+        return Some(turborepo_trace_frameworks::nodetest::ID);
+    }
+    turborepo_trace_store::fw::GRAPH_FRAMEWORKS
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(OTHER_RUNNERS.iter().copied())
+        .find(|id| *id == framework)
 }
 
 /// The tests of one package.
@@ -682,6 +729,13 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         // --test`, Playwright, or a framework that was not asked for): the task
         // always starts.
         let mut foreign: Option<String> = None;
+        // What the command starts in its own package, and of those launches the
+        // ones that can't be mapped: their runners, `None` once one of them names
+        // no runner.
+        let own = runs.of_own_command(n);
+        let own_launches: BTreeSet<(&str, &str)> = own.launches().collect();
+        let mut foreign_here = false;
+        let mut foreign_runners: Option<BTreeSet<&'static str>> = Some(BTreeSet::new());
         let mut outputs_before: Option<Vec<(String, String)>> = None;
         for (fw, d) in launched.launches() {
             list.push(Launch {
@@ -694,6 +748,15 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             {
                 Some((id, _)) if asked(id) => id,
                 _ => {
+                    if own_launches.contains(&(fw, d)) {
+                        foreign_here = true;
+                        match (runner_of(fw), &mut foreign_runners) {
+                            (Some(runner), Some(runners)) => {
+                                runners.insert(runner);
+                            }
+                            _ => foreign_runners = None,
+                        }
+                    }
                     foreign.get_or_insert_with(|| {
                         if fw == turborepo_trace_frameworks::nodetest::UNMAPPED {
                             "starts the Node.js test runner in a way the trace cannot map to test \
@@ -744,6 +807,12 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
                     .iter()
                     .find(|(_, out)| within(out, searched) || within(searched, out));
                 if let Some((task, out)) = built {
+                    if own_launches.contains(&(fw, d)) {
+                        foreign_here = true;
+                        if let Some(runners) = &mut foreign_runners {
+                            runners.insert(turborepo_trace_frameworks::nodetest::ID);
+                        }
+                    }
                     foreign.get_or_insert_with(|| {
                         format!(
                             "runs the Node.js test runner where {task} writes its outputs \
@@ -759,6 +828,12 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
                 && of_launch.is_empty()
                 && !turborepo_trace_frameworks::nodetest::is_default_glob(d)
             {
+                if own_launches.contains(&(fw, d)) {
+                    foreign_here = true;
+                    if let Some(runners) = &mut foreign_runners {
+                        runners.insert(turborepo_trace_frameworks::nodetest::ID);
+                    }
+                }
                 foreign.get_or_insert_with(|| {
                     format!(
                         "runs the Node.js test runner on {d}, which names no source file the \
@@ -776,8 +851,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
                 }
             }
         }
-        let own_runs = runs
-            .of_own_command(n)
+        let own_runs = own
             .launches()
             .map(|(fw, d)| Launch {
                 framework: fw.to_owned(),
@@ -785,6 +859,23 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             })
             .collect();
         let dir = if dir.is_empty() { "." } else { dir };
+        // A launch of the command's own package that can't be mapped at all (a
+        // computed task name counts when the task is one that runs every test)
+        // may be of any runner.
+        let any_here = own.unknown() || (own.computed() && launched.every_test().is_some());
+        let unmapped_here = if any_here {
+            Some(Vec::new())
+        } else if foreign_here {
+            Some(
+                foreign_runners
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        } else {
+            None
+        };
         tasks.push((
             dir.to_owned(),
             Task {
@@ -796,6 +887,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
                 tests,
                 selected,
                 unmapped: launched.every_test().map(str::to_owned).or(foreign),
+                unmapped_here,
             },
         ));
     }
