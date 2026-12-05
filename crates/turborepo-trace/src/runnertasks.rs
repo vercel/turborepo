@@ -293,7 +293,11 @@ fn selection_runs_in(
         .enumerate()
         .filter_map(|(i, script)| match starts_with_the_runner(script.text) {
             Some(framework) => Some((i, Some(framework))),
-            None => may_start_a_runner(script.text, &binaries).then_some((i, None)),
+            // (A script that hands a binary a word is left alone before anything
+            // of its package is read: a `build` costs what it costs without this.)
+            None => (may_start_a_runner(script.text, &binaries)
+                && !hands_a_binary_a_word(script.text, binaries()))
+            .then_some((i, None)),
         })
         .collect();
     if candidates.is_empty() || !has_changes() {
@@ -324,7 +328,6 @@ fn selection_runs_in(
         };
         match framework {
             Some(framework) => out[i] = script_runs(runs, &[framework.to_owned()]),
-            None if hands_a_binary_a_word(scripts[i].text, binaries()) => {}
             None => analyzed.push(i),
         }
     }
