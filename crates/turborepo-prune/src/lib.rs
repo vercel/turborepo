@@ -474,12 +474,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             }
             for (path, contents) in plan.root_files {
                 let rel = RelativeUnixPath::new(&path)?.to_anchored_system_path_buf();
-                let source_perms = prune
-                    .root
-                    .resolve(&rel)
-                    .symlink_metadata()
-                    .ok()
-                    .map(|meta| meta.permissions());
+                let source_perms = regular_source_permissions(&prune.root.resolve(&rel));
                 let full_path = prune.full_directory.resolve(&rel);
                 write_output_file(
                     &prune.full_directory,
@@ -634,6 +629,27 @@ fn create_staging_file(
     .into())
 }
 
+/// Read permissions from the regular target file at `path` (following symlinks
+/// to the target rather than reading a symlink inode's `0777` mode on Linux).
+/// Returns `None` if `path` does not exist or does not resolve to a regular
+/// file, and strips group/world-write and special mode bits on Unix.
+fn regular_source_permissions(path: &AbsoluteSystemPath) -> Option<std::fs::Permissions> {
+    let meta = std::fs::metadata(path.as_std_path()).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        Some(std::fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o755,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(meta.permissions())
+    }
+}
+
 fn resolve_output_permissions(
     source: Option<&std::fs::Permissions>,
     existing_dest: Option<&std::fs::Permissions>,
@@ -642,10 +658,10 @@ fn resolve_output_permissions(
     {
         match (source, existing_dest) {
             (Some(src), Some(dst)) => Some(std::fs::Permissions::from_mode(
-                (src.mode() & dst.mode()) & 0o7777,
+                (src.mode() & dst.mode()) & 0o755,
             )),
-            (None, Some(dst)) => Some(dst.clone()),
-            (Some(src), None) => Some(src.clone()),
+            (None, Some(dst)) => Some(std::fs::Permissions::from_mode(dst.mode() & 0o755)),
+            (Some(src), None) => Some(std::fs::Permissions::from_mode(src.mode() & 0o755)),
             (None, None) => None,
         }
     }
@@ -1087,12 +1103,8 @@ impl<'a> Prune<'a> {
                 }
             }
             JavaScriptPruneLockfileArtifact::Encoded(lockfile_contents) => {
-                let source_perms = self
-                    .root
-                    .join_component(rendered.lockfile_name)
-                    .symlink_metadata()
-                    .ok()
-                    .map(|meta| meta.permissions());
+                let source_perms =
+                    regular_source_permissions(&self.root.join_component(rendered.lockfile_name));
                 let lockfile_path = self.out_directory.join_component(rendered.lockfile_name);
                 write_output_file(
                     &self.out_directory,
@@ -1115,13 +1127,13 @@ impl<'a> Prune<'a> {
 
         if let Some(pruned_json_contents) = &rendered.root_package_json_contents {
             let original = self.root.resolve(root_definition);
-            let permissions = original.symlink_metadata()?.permissions();
+            let permissions = regular_source_permissions(&original);
             let new_package_json_path = self.full_directory.resolve(root_definition);
             write_output_file(
                 &self.full_directory,
                 &new_package_json_path,
                 pruned_json_contents.as_bytes(),
-                Some(&permissions),
+                permissions.as_ref(),
             )?;
             if self.docker {
                 let docker_dir = self.docker_directory();
@@ -1138,12 +1150,7 @@ impl<'a> Prune<'a> {
 
         if let Some(workspace_config) = &rendered.workspace_config {
             let ws_path = AnchoredSystemPathBuf::from_raw(workspace_config.path)?;
-            let source_perms = self
-                .root
-                .resolve(&ws_path)
-                .symlink_metadata()
-                .ok()
-                .map(|meta| meta.permissions());
+            let source_perms = regular_source_permissions(&self.root.resolve(&ws_path));
             let out_ws = self.out_directory.resolve(&ws_path);
             write_output_file(
                 &self.out_directory,
@@ -3048,5 +3055,82 @@ mod tests {
         write_output_file(&out_dir, &dest_lock, b"{\"v\":1}", Some(&broad_perms)).unwrap();
         let rewritten_mode = dest_lock.symlink_metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(rewritten_mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_symlinked_source_lockfile_uses_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (target_mode, docker) in [(0o644, false), (0o600, true)] {
+            let repo_dir = tempfile::tempdir().unwrap();
+            let target_dir = tempfile::tempdir().unwrap();
+            let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+
+            repo_root
+                .join_component("package.json")
+                .create_with_contents(r#"{"name": "root", "packageManager": "vlt@1.9.0"}"#)
+                .unwrap();
+            repo_root
+                .join_component("vlt.json")
+                .create_with_contents(r#"{"workspaces": ["apps/*"]}"#)
+                .unwrap();
+            repo_root
+                .join_component("turbo.json")
+                .create_with_contents(r#"{"tasks": {"build": {}}}"#)
+                .unwrap();
+
+            let real_lockfile = target_dir.path().join("vlt-lock.json");
+            std::fs::write(
+                &real_lockfile,
+                r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {},
+  "edges": {}
+}
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&real_lockfile, std::fs::Permissions::from_mode(target_mode))
+                .unwrap();
+            std::os::unix::fs::symlink(&real_lockfile, repo_dir.path().join("vlt-lock.json"))
+                .unwrap();
+
+            let app_dir = repo_root.join_components(&["apps", "web"]);
+            app_dir.create_dir_all().unwrap();
+            app_dir
+                .join_component("package.json")
+                .create_with_contents(r#"{"name": "web", "version": "1.0.0"}"#)
+                .unwrap();
+
+            let input = PruneInput {
+                repo_root: repo_root.clone(),
+                scope: vec!["web".to_string()],
+                docker,
+                output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+                use_gitignore: false,
+                production: false,
+                allow_missing_package_manager: false,
+                future_flags: FutureFlags::default(),
+                color_config: ColorConfig::new(true),
+                root_turbo_json_path: repo_root.join_component("turbo.json"),
+            };
+            crate::prune(input, CommandEventBuilder::new("prune"))
+                .await
+                .unwrap();
+
+            let out_lock = repo_root.join_components(&["out", "vlt-lock.json"]);
+            let out_mode = out_lock.symlink_metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(out_mode, target_mode);
+            assert_eq!(out_mode & 0o022, 0);
+
+            if docker {
+                let json_lock = repo_root.join_components(&["out", "json", "vlt-lock.json"]);
+                let json_mode = json_lock.symlink_metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(json_mode, target_mode);
+                assert_eq!(json_mode & 0o022, 0);
+            }
+        }
     }
 }
