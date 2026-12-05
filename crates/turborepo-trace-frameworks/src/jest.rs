@@ -244,6 +244,84 @@ impl Framework for Jest {
 /// Whether the manifest at `path` has a `jest` key: a question for its
 /// resolution view (the key is a part of it), so a dependency entry or a script
 /// that changes in the manifest is no change for whoever asked.
+/// The directories that an assignment `NODE_PATH=...` in the text of a script
+/// names, as written: the entries between `:`, a leading `./`, `$PWD/` or
+/// `$INIT_CWD/` taken off (`""` is the working directory). An entry with any
+/// other expansion is not known and left out.
+fn node_path_entries(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = script;
+    while let Some(i) = rest.find("NODE_PATH=") {
+        let before = rest[..i].chars().next_back();
+        rest = &rest[i + "NODE_PATH=".len()..];
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let value = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+            _ => rest
+                .split(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | '|' | ')'))
+                .next()
+                .unwrap_or(""),
+        };
+        for entry in value.split(':') {
+            let mut e = entry;
+            for prefix in ["${PWD}", "$PWD", "$(pwd)", "${INIT_CWD}", "$INIT_CWD", "."] {
+                if let Some(r) = e.strip_prefix(prefix)
+                    && (r.is_empty() || r.starts_with('/'))
+                {
+                    e = r.trim_start_matches('/');
+                    break;
+                }
+            }
+            if !e.contains(['$', '`', '%', '~']) && !out.iter().any(|x| x == e) {
+                out.push(e.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The directories that the scripts of the project's package put on
+/// `NODE_PATH` ([`node_path_entries`]): the package is the nearest
+/// `package.json` at or above the project root, the manifest whose script
+/// starts the run in the package's directory, and an entry is taken from
+/// there. Which of its scripts starts the run is not asked: a directory is
+/// searched for a module only after `node_modules`, so one too many adds an
+/// edge and takes none away. A script of a package further up that sets the
+/// variable for this project is not seen: reading a manifest above the package
+/// would make its dependency lists an input of every test of the project.
+fn script_node_paths(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let base = fsx::base().filter(|b| root.starts_with(b));
+    for dir in root.ancestors() {
+        let manifest = dir.join("package.json");
+        // (The view of a manifest for resolution keeps the scripts when one of
+        // them assigns the variable, and only then.)
+        if manifest.fx_is_file() {
+            if let Ok(bytes) = fsx::read_manifest(&manifest)
+                && turborepo_trace_core::manifest::assigns_node_path(&bytes)
+                && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(scripts) = json.get("scripts").and_then(|s| s.as_object())
+            {
+                for script in scripts.values().filter_map(|v| v.as_str()) {
+                    for e in node_path_entries(script) {
+                        let p = fsx::join(dir, &e);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if base.as_deref().is_none_or(|b| b == dir) {
+            break;
+        }
+    }
+    out
+}
+
 fn package_json_has_jest(path: &Path) -> bool {
     fsx::read_manifest(path)
         .ok()
@@ -936,6 +1014,13 @@ fn build_project(
         None => vec![true],
     };
     resolution.module_paths = paths(r, "modulePaths").unwrap_or_default();
+    // `NODE_PATH` in a script that starts the run adds directories the same way
+    // (jest's resolver reads the variable).
+    for p in script_node_paths(&root) {
+        if !resolution.module_paths.contains(&p) {
+            resolution.module_paths.push(p);
+        }
+    }
     resolution.module_directories = match r.items("moduleDirectories") {
         Some(items) => items
             .into_iter()

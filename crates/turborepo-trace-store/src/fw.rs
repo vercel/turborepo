@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-21";
+pub const INTEGRATION_VERSION: &str = "frameworks-25";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -1424,7 +1424,33 @@ impl<'a> Fw<'a> {
                 }
             }
         }
-        if hit.is_none() && haste.is_empty() {
+        // The directories jest searches for a module name besides `node_modules`:
+        // `modulePaths` (and `NODE_PATH`), and the other names of
+        // `moduleDirectories` in the importing directory and every one above it.
+        // A mapper that matches decides alone.
+        let mut search: Vec<(&'static str, PathBuf)> = Vec::new();
+        if hit.is_none()
+            && !is_path_request(spec)
+            && !spec.starts_with('#')
+            && !spec.contains([':', '\\'])
+        {
+            for d in &p.resolution.module_paths {
+                search.push(("modulePaths", d.clone()));
+            }
+            for d in &p.resolution.module_directories {
+                if d == "node_modules" {
+                    continue;
+                }
+                if Path::new(d).is_absolute() {
+                    search.push(("moduleDirectories", PathBuf::from(d)));
+                    continue;
+                }
+                for up in dir.ancestors().take_while(|a| a.starts_with(self.repo)) {
+                    search.push(("moduleDirectories", up.join(d)));
+                }
+            }
+        }
+        if hit.is_none() && haste.is_empty() && search.is_empty() {
             return Default::default();
         }
         // Keyed by directory even for absolute replacements: the resolution's
@@ -1434,8 +1460,8 @@ impl<'a> Fw<'a> {
         // timing (nondeterministic shard keys). Haste mocks alone do not depend
         // on the directory.
         let dir_key = match &hit {
-            None => PathBuf::new(),
-            Some(_) => dir.to_path_buf(),
+            None if search.is_empty() => PathBuf::new(),
+            _ => dir.to_path_buf(),
         };
         let key = l.inputs.config_file.clone().unwrap_or_default();
         let cell = memo(&self.alias_memo, &(key, pi, spec.to_owned(), dir_key));
@@ -1464,6 +1490,41 @@ impl<'a> Fw<'a> {
                             uncertainty: None,
                         });
                     }
+                }
+            }
+            // The first segment of the name as an entry of a searched directory (a
+            // directory, or a file with an extension) is what a module there needs;
+            // without it nothing is resolved, and the entry appearing is a change.
+            let first = spec.split('/').next().unwrap_or(spec);
+            for (source, base) in &search {
+                let Some(listing) = self.tracer.fs().list(base) else {
+                    obs.missing.push(base.clone());
+                    continue;
+                };
+                obs.listings.push((base.clone(), format!("{first}*")));
+                let present = listing.iter().any(|e| {
+                    let n = e.name_bytes();
+                    n.strip_prefix(first.as_bytes())
+                        .is_some_and(|rest| rest.is_empty() || rest[0] == b'.')
+                });
+                if !present {
+                    continue;
+                }
+                let req = base.join(spec).to_string_lossy().into_owned();
+                let r = self.resolve("js", &req, dir);
+                obs.extend_from(&r.obs);
+                if !r.succ.is_empty() {
+                    edges.push(FwEdge {
+                        kind: RefKind::Require,
+                        phase: Phase::Runtime,
+                        spec: format!(
+                            "{id}:{source} {spec} -> {}",
+                            turborepo_trace_core::fs::from_base(self.repo, &req)
+                        ),
+                        succ: r.succ,
+                        links: r.links,
+                        uncertainty: None,
+                    });
                 }
             }
             for (name, mock) in &haste {
