@@ -40,6 +40,18 @@ System environment variables are always overridden by flag values provided direc
         . <code>FORCE_COLOR</code> takes precedence.
       </td>
     </tr>
+    <tr id="turbo_affected_tests">
+      <td>
+        <code>TURBO_AFFECTED_TESTS</code>
+      </td>
+      <td>
+        Set to <code>0</code> or <code>false</code> to make{" "}
+        <code>turbo run</code> run every test of every task instead of{" "}
+        <a href="/docs/reference/trace#in-turbo-run">
+          the tests that your changes can affect
+        </a>
+      </td>
+    </tr>
     <tr id="turbo_api">
       <td>
         <code>TURBO_API</code>
