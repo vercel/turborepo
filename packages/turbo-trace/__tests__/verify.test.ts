@@ -1477,6 +1477,16 @@ describe("what the selection does not follow, in a run", () => {
     expect(conditionsDiffer(assumed(["node-addons"]), node)).toContain(
       "`node-addons`"
     );
+    // A selection that followed every branch differs from no run, also
+    // from one whose conditions cannot be told.
+    for (const active of [node, new Set(["browser", "special"]), undefined]) {
+      expect(
+        conditionsDiffer(
+          { ...assumed(["browser", "special"]), conditions: "all" },
+          active
+        )
+      ).toBeUndefined();
+    }
     expect(conditionsDiffer(assumed(["browser"]), undefined)).toContain(
       "the conditions of this run cannot be told"
     );

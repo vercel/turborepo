@@ -140,13 +140,30 @@ pub(crate) struct Assumptions {
     /// The same for the directories the selection takes as directories.
     directories: Vec<String>,
     /// The conditions the selection resolves `exports` and `imports` of
-    /// packages with.
-    conditions: Vec<String>,
+    /// packages with, or that it follows every condition branch of the
+    /// packages of the workspace.
+    conditions: Conditions,
     /// Every condition that a manifest of the workspace's packages names in
     /// `exports` or `imports` (`turborepo_trace::repository_conditions`):
     /// the plugin drops nothing when its run resolves with one of them and
     /// the selection does not, or the other way round.
     condition_names: Vec<String>,
+}
+
+/// What a document says of the conditions of `exports` and `imports`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Conditions {
+    /// `"all"`: the selection follows the file behind every condition
+    /// branch of a package of the workspace
+    /// (`turborepo_trace::FOLLOWS_EVERY_CONDITION_BRANCH`). The plugin
+    /// compares no conditions.
+    All,
+    /// The conditions the selection resolves with: the plugin drops
+    /// nothing when its run resolves with another one that a manifest of
+    /// the workspace names.
+    #[serde(untagged)]
+    These(Vec<String>),
 }
 
 /// The selection of one task, as the plugins of its runners read it.
@@ -448,9 +465,16 @@ fn read_runs(root: &Path, packages: &PackageDirs, planned: &mut [(&RunnerTask<'_
     }
     // The manifests of the workspace's packages, read once for the run.
     let members: Vec<String> = packages.names.keys().cloned().collect();
-    let (conditions, condition_names) = turborepo_rayon_compat::block_in_place(|| {
-        turborepo_trace::repository_conditions(root, &members)
-    });
+    // The selection follows every condition branch of the workspace's
+    // packages: there is nothing to compare, and no manifest is read.
+    let (conditions, condition_names) = if turborepo_trace::FOLLOWS_EVERY_CONDITION_BRANCH {
+        (Conditions::All, Vec::new())
+    } else {
+        let (read, named) = turborepo_rayon_compat::block_in_place(|| {
+            turborepo_trace::repository_conditions(root, &members)
+        });
+        (Conditions::These(read), named)
+    };
     let asked: Vec<(&RunnerTask<'_>, &RunnerRun)> = planned
         .iter()
         .flat_map(|(task, document)| {
@@ -594,7 +618,7 @@ impl<'s> SelectionIndex<'s> {
                             preloads: Vec::new(),
                             inputs: Vec::new(),
                             directories: Vec::new(),
-                            conditions: Vec::new(),
+                            conditions: Conditions::These(Vec::new()),
                             condition_names: Vec::new(),
                         },
                     )
@@ -760,7 +784,7 @@ mod tests {
                     preloads: Vec::new(),
                     inputs: Vec::new(),
                     directories: Vec::new(),
-                    conditions: Vec::new(),
+                    conditions: Conditions::These(Vec::new()),
                     condition_names: Vec::new(),
                 },
             )]
@@ -1001,6 +1025,15 @@ mod tests {
         let document = task_document(&none, "math#test", "packages/math").unwrap();
         assert!(document.files.is_empty());
         assert_eq!(document.total, 1);
+    }
+
+    #[test]
+    fn the_conditions_of_a_document() {
+        assert_eq!(serde_json::to_string(&Conditions::All).unwrap(), "\"all\"");
+        assert_eq!(
+            serde_json::to_string(&Conditions::These(vec!["node".to_owned()])).unwrap(),
+            "[\"node\"]"
+        );
     }
 
     #[test]

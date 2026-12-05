@@ -385,6 +385,16 @@ fn exported(value: &serde_json::Value, depth: usize) -> Option<&str> {
     }
 }
 
+/// Whether the graph that tests are selected from follows the file behind
+/// every condition branch of the `exports` and `imports` of a package of
+/// the workspace (`TraceOptions::first_party_branches`, which the graph
+/// store switches on). A run then takes no file of the repository through
+/// a condition that the selection did not follow, whatever conditions its
+/// runner resolves with, and a caller has no conditions to hand a plugin
+/// to compare ([`repository_conditions`]). The files of an installed
+/// package are no inputs of a selection: its conditions do not matter.
+pub const FOLLOWS_EVERY_CONDITION_BRANCH: bool = true;
+
 /// The conditions that the selection resolves `exports` and `imports` of
 /// packages with, and every condition that `exports` or `imports` of a
 /// manifest of the workspace's packages (`members`, directories relative to

@@ -379,7 +379,7 @@ fn document(runner: &str, dir: &str, config: &str, files: &[&str], unselected: &
         // What the selection read of the configuration: the file, and the
         // package directory as the root of the run.
         format!("\"inputs\":[\"{dir}/{config}\"],\"directories\":[\"{dir}\"],"),
-        "\"conditions\":[\"node\",\"import\",\"require\",\"default\"],".to_owned(),
+        "\"conditions\":\"all\",".to_owned(),
         "\"conditionNames\":[]}}}".to_owned(),
     ]
     .concat()
@@ -2226,45 +2226,39 @@ fn conditional_package(dir: &Path) {
 /// The test environment says which conditions of a package's `exports`
 /// jest takes: `customExportConditions` of the configuration, `browser`
 /// for jsdom, also when a comment of the test file names the environment.
-/// The selection resolves with its own conditions, and the document says
-/// which, and which conditions the manifests of the repository name: the
-/// plugin drops no test file when one of them is in force in its run and
-/// not in the selection.
+/// The selection follows the file behind every condition branch of a
+/// package of the workspace, so a change behind any branch selects the
+/// test, and the document says that every branch was followed: the plugin
+/// has no conditions to compare.
 #[test]
-fn the_document_names_the_conditions_of_the_selection_and_of_the_repository() {
+fn the_document_says_that_every_condition_branch_was_followed() {
     let fixture = fixture();
     let dir = fixture.path();
     conditional_package(dir);
+    // As an install links a package of the workspace.
+    std::os::unix::fs::symlink("../packages/cond", dir.join("node_modules/cond")).unwrap();
     commit(dir);
     write(
         dir,
         "packages/cond/browser.js",
         "module.exports = { v: \"bad\" };\n",
     );
-    write(
-        dir,
-        "packages/math/src/add.js",
-        "module.exports = (a, b) => b + a;\n",
-    );
 
     let document = task_document(dir, "math#test", &[]).expect("a document");
     let read = &document["assumptions"]["jest"];
-    assert_eq!(
-        read["conditions"],
-        serde_json::json!(["node", "import", "require", "default"])
-    );
-    assert_eq!(
-        read["conditionNames"],
-        serde_json::json!(["browser", "default", "special"])
-    );
+    assert_eq!(read["conditions"], serde_json::json!("all"));
+    assert_eq!(read["conditionNames"], serde_json::json!([]));
+    // The file behind `browser`, which the selection's own conditions do
+    // not take, runs the test that requires the package.
+    assert!(!drops_the_flag_test(dir));
 }
 
 /// A reporter of the repository can fail a run for a test's result. The
-/// selection does not take it as an input of the tests, and the document
-/// does not list it: the plugin, which looks at the reporters of the run,
-/// drops no test file.
+/// selection takes one that the configuration names as an input of the
+/// project's tests, and the document lists it: the plugin accepts a run
+/// with a reporter that is listed.
 #[test]
-fn a_reporter_of_the_package_is_no_input_of_the_document() {
+fn a_reporter_of_the_package_is_an_input_of_the_document() {
     let fixture = fixture();
     let dir = fixture.path();
     write(
@@ -2289,7 +2283,7 @@ fn a_reporter_of_the_package_is_no_input_of_the_document() {
         .as_array()
         .unwrap();
     assert!(
-        !inputs
+        inputs
             .iter()
             .any(|file| file == "packages/math/tools/reporter.js"),
         "{inputs:?}"

@@ -130,7 +130,8 @@ const packages: Record<string, Package> = {
   },
   // A directory of the package that node finds modules in by their names.
   nodepath: { script: "NODE_PATH=src jest", runner: "jest" },
-  // A reporter of the package: it can fail the run for a result.
+  // A reporter of the package: it can fail the run for a result, and the
+  // selection reads it from the configuration.
   reporter: {
     script: "jest",
     runner: "jest",
@@ -187,7 +188,7 @@ const packages: Record<string, Package> = {
     config: jestComputed("moduleNameMapper: { '^ui$': require.resolve('ui') }")
   },
   // A condition of \`exports\` that a manifest of the repository names and
-  // only this run resolves with.
+  // only this run resolves with: the selection follows every branch.
   condition: {
     script: "jest",
     runner: "jest",
@@ -561,14 +562,14 @@ const logOf = (output: string, name: string): string =>
       // Preloaded by the path another package resolves it to.
       wrapped: narrowed,
       nodepath: every,
-      reporter: every,
+      reporter: narrowed,
       reported: narrowed,
       unreported: every,
       transformed: narrowed,
       optioned: every,
       rooted: narrowed,
       mapped: narrowed,
-      condition: every,
+      condition: narrowed,
       forwarded: vitestSees ? narrowed : every,
       injected: every,
       // Computed setup files: the selection selects every test.
@@ -633,9 +634,7 @@ const logOf = (output: string, name: string): string =>
       expect(logOf(output, "nodepath")).toContain(
         "turbo trace: NODE_PATH names packages/nodepath/src, a directory of the repository that the selection does not look for modules in: running every test"
       );
-      expect(logOf(output, "reporter")).toContain(
-        "turbo trace: `reporters` names packages/reporter/support/reporter.js, which the selection did not read from the configuration: running every test"
-      );
+      expect(logOf(output, "reporter")).not.toContain("running every test");
       expect(logOf(output, "reported")).not.toContain("running every test");
       expect(logOf(output, "unreported")).toContain(
         "turbo trace: `reporters` names packages/tools/reporters/other.js, which the selection did not read from the configuration: running every test"
@@ -645,9 +644,7 @@ const logOf = (output: string, name: string): string =>
         "turbo trace: `transform` names packages/optioned/support/plugin.js, which the selection did not read from the configuration: running every test"
       );
       expect(logOf(output, "rooted")).not.toContain("running every test");
-      expect(logOf(output, "condition")).toContain(
-        "turbo trace: a package of the repository has the condition `special` in its `exports`, which this run resolves with, unlike the selection: running every test"
-      );
+      expect(logOf(output, "condition")).not.toContain("running every test");
       expect(logOf(output, "directories")).toMatch(
         /turbo trace: jest finds modules in directories named support .*: running every test/
       );

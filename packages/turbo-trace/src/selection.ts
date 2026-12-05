@@ -29,9 +29,12 @@ export interface Assumptions {
   directories: string[];
   /**
    * The conditions the selection resolves `exports` and `imports` of
-   * packages with.
+   * packages with. `"all"`: the selection follows the file behind every
+   * condition branch of a package of the repository, so that no run takes
+   * a file of the repository that it did not follow, whatever conditions
+   * the run resolves with.
    */
-  conditions: string[];
+  conditions: string[] | "all";
   /**
    * Every condition that `exports` or `imports` of a package manifest of
    * the repository names: the only ones with which a run can resolve a
@@ -143,7 +146,7 @@ function assumptionsOf(value: unknown): Assumptions | undefined {
     strings(value.preloads) &&
     strings(value.inputs) &&
     strings(value.directories) &&
-    strings(value.conditions) &&
+    (value.conditions === "all" || strings(value.conditions)) &&
     strings(value.conditionNames)
   ) {
     return {

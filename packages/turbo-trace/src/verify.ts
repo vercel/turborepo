@@ -948,7 +948,8 @@ const AGREED_CONDITIONS = new Set(["default", "import", "require", "types"]);
  * The selection resolves with one set (`conditions` of the document). Only
  * a condition that a manifest of the repository names (`conditionNames`)
  * can make a difference, and of those only the ones that are not taken
- * alike everywhere. Each of them must be in force in the run exactly when
+ * alike everywhere. A selection that followed every condition branch of
+ * the repository's packages (`conditions: "all"`) differs from no run. Each of them must be in force in the run exactly when
  * it is in the selection's set: `active` are the conditions of the run,
  * `undefined` when they cannot be told.
  */
@@ -956,6 +957,10 @@ export function conditionsDiffer(
   assumptions: Assumptions,
   active: ReadonlySet<string> | undefined
 ): string | undefined {
+  // Every branch was followed: no condition gives a file that was not.
+  if (assumptions.conditions === "all") {
+    return undefined;
+  }
   const read = new Set(assumptions.conditions);
   for (const name of assumptions.conditionNames) {
     if (AGREED_CONDITIONS.has(name)) {
