@@ -107,6 +107,16 @@ fn uncovered_text(tests: &AffectedTests) -> String {
         .collect()
 }
 
+/// Why every test is selected, when that is so, for stderr: a selection of
+/// everything looks like any other in the output, and a base that cannot be
+/// read (a shallow clone) selects everything on every run.
+fn all_tests_text(tests: &AffectedTests) -> String {
+    tests
+        .all_tests_reason()
+        .map(|why| format!("turbo trace: every test is selected: {}\n", one_line(why)))
+        .unwrap_or_default()
+}
+
 /// `text` with its control characters escaped: a name from the repository
 /// stays on its line of the output.
 fn one_line(text: &str) -> String {
@@ -327,6 +337,8 @@ async fn run_inner(
                     return Ok(0);
                 }
                 let tests = turborepo_trace::affected(&repo, &request)?;
+                // In every output format: stdout stays the selection.
+                turborepo_stdio::stderr!("{}", all_tests_text(&tests));
                 let rendered = if args.json {
                     affected_json(&tests)?
                 } else if args.for_runners {
@@ -479,6 +491,22 @@ mod tests {
         assert_eq!(
             value["affectedTests"]["items"][1]["reason"]["__typename"],
             "FileChanged"
+        );
+    }
+
+    #[test]
+    fn a_selection_of_every_test_says_why_on_one_line() {
+        let mut tests = sample();
+        assert_eq!(all_tests_text(&tests), "");
+        tests.run_all = true;
+        for item in &mut tests.items {
+            item.reason = Reason::AllTestsChanged {
+                description: "the changes cannot be read:\nfatal".into(),
+            };
+        }
+        assert_eq!(
+            all_tests_text(&tests),
+            "turbo trace: every test is selected: the changes cannot be read:\\nfatal\n"
         );
     }
 
