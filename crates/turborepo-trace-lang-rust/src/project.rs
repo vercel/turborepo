@@ -34,7 +34,7 @@ use turborepo_trace_lockfile::cargo::{CargoLock, CargoPackage, parse_raw};
 use crate::{
     BOUNDARY,
     cfg::{CfgEnv, Tri, target_key_matches},
-    manifest::{CrateTarget, Dep, DepKind, Manifest, TargetKind, member_glob_matches},
+    manifest::{CrateTarget, DepKind, Manifest, TargetKind, member_glob_matches},
 };
 
 /// A package (a directory with a `Cargo.toml` that has `[package]`).
@@ -122,6 +122,9 @@ pub struct Workspace {
     pub lock_path: Option<PathBuf>,
     /// The parsed lockfile.
     pub lock: Option<CargoLock>,
+    /// Indices into `lock.packages` grouped by crate name (preserving original
+    /// lockfile order for deterministic first-match resolution).
+    lock_by_name: HashMap<String, Vec<usize>>,
     /// Source replacement.
     pub config: CargoConfig,
     graph: OnceLock<Graph>,
@@ -136,7 +139,9 @@ struct Graph {
 
 #[derive(Debug)]
 struct Node {
-    pkg: Arc<Package>,
+    dir: PathBuf,
+    manifest: Arc<Manifest>,
+    third_party: bool,
     lock_idx: Option<usize>,
     member: bool,
     /// Per manifest dependency: the resolved node, an error, or `None` if
@@ -174,7 +179,7 @@ pub struct CargoProject {
     all_targets: bool,
     manifests: Memo<PathBuf, Option<Arc<Manifest>>>,
     packages: Memo<PathBuf, Option<Arc<Package>>>,
-    workspaces: Mutex<HashMap<PathBuf, Arc<Workspace>>>,
+    workspaces: Mutex<HashMap<PathBuf, Arc<OnceLock<Arc<Workspace>>>>>,
 }
 
 /// `$CARGO_HOME`, else `$HOME/.cargo`.
@@ -267,28 +272,40 @@ impl CargoProject {
         })
     }
 
+    /// Loads the package manifest in `dir` with workspace inheritance applied
+    /// (without discovering targets on disk). Used by graph construction so
+    /// third-party crates don't scan `src/bin/`, `examples/`, `tests/`, and
+    /// `benches/` unless a caller actually inspects their targets.
+    fn resolved_manifest_at(&self, dir: &Path) -> Option<(Arc<Manifest>, bool)> {
+        let raw = self.raw_manifest(dir)?;
+        if !raw.is_package() {
+            return None;
+        }
+        let third_party =
+            BOUNDARY.contains_from(dir, self.fs.local_offset(dir)) || self.is_vendored(dir);
+        let manifest = if !raw.inherited.is_empty()
+            && !third_party
+            && let Some(root) = self.workspace_root_of(dir, &raw)
+            && let Some(ws) = self.raw_manifest(&root)
+        {
+            let mut m = (*raw).clone();
+            m.inherit(&ws);
+            Arc::new(m)
+        } else {
+            raw
+        };
+        Some((manifest, third_party))
+    }
+
     /// The package whose directory is exactly `dir`.
     pub fn package_at(&self, dir: &Path) -> Option<Arc<Package>> {
         let key = dir.join("Cargo.toml#pkg");
         self.memo(&self.packages, &key, || {
-            let raw = self.raw_manifest(dir)?;
-            if !raw.is_package() {
-                return None;
-            }
-            let third_party =
-                BOUNDARY.contains_from(dir, self.fs.local_offset(dir)) || self.is_vendored(dir);
-            let mut m = (*raw).clone();
-            if !m.inherited.is_empty()
-                && !third_party
-                && let Some(root) = self.workspace_root_of(dir, &raw)
-                && let Some(ws) = self.raw_manifest(&root)
-            {
-                m.inherit(&ws);
-            }
-            let targets = m.targets(&self.fs);
+            let (manifest, third_party) = self.resolved_manifest_at(dir)?;
+            let targets = manifest.targets(&self.fs);
             Some(Arc::new(Package {
                 dir: dir.to_path_buf(),
-                manifest: Arc::new(m),
+                manifest,
                 targets,
                 third_party,
             }))
@@ -381,25 +398,23 @@ impl CargoProject {
         self.workspace(&root)
     }
 
-    /// The workspace rooted at `root` (loaded once).
+    /// The workspace rooted at `root` (loaded once, single-flight across
+    /// concurrent callers).
     pub fn workspace(&self, root: &Path) -> Arc<Workspace> {
-        if let Some(w) = self
-            .workspaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(root)
-        {
-            return Arc::clone(w);
-        }
-        let ws = record::pause(|| self.load_workspace(root));
-        let ws = Arc::new(ws);
-        Arc::clone(
-            self.workspaces
+        let cell = {
+            let mut map = self
+                .workspaces
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(root.to_path_buf())
-                .or_insert(ws),
-        )
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cell) = map.get(root) {
+                Arc::clone(cell)
+            } else {
+                let cell = Arc::new(OnceLock::new());
+                map.insert(root.to_path_buf(), Arc::clone(&cell));
+                cell
+            }
+        };
+        Arc::clone(cell.get_or_init(|| Arc::new(record::pause(|| self.load_workspace(root)))))
     }
 
     fn load_workspace(&self, root: &Path) -> Workspace {
@@ -432,11 +447,19 @@ impl CargoProject {
             let bytes = self.fs.read_cached(p).ok()?;
             parse_raw(std::str::from_utf8(&bytes).ok()?).ok()
         });
+        let mut lock_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        if let Some(l) = &lock {
+            lock_by_name.reserve(l.packages.len());
+            for (idx, pkg) in l.packages.iter().enumerate() {
+                lock_by_name.entry(pkg.name.clone()).or_default().push(idx);
+            }
+        }
         Workspace {
             root: root.to_path_buf(),
             members,
             lock_path,
             lock,
+            lock_by_name,
             config: self.load_config(root),
             graph: OnceLock::new(),
         }
@@ -675,11 +698,23 @@ impl CargoProject {
         let mut g = Graph::default();
         let lock = ws.lock.as_ref();
         let env = CfgEnv::new(self.platform).with_all_targets(self.all_targets);
+        // Memoize resolved locked third-party crates by Cargo.lock index so
+        // widely shared dependencies (serde, tokio, syn, ...) are only located
+        // once per workspace graph instead of once per incoming edge.
+        let mut locked_nodes: HashMap<usize, Result<usize, String>> = HashMap::new();
         // Nodes, discovered breadth-first.
         let mut queue: Vec<usize> = Vec::new();
         for m in &ws.members {
-            if let Some(pkg) = self.package_at(m) {
-                let idx = add_node(&mut g, pkg, lock, true);
+            if let Some((manifest, third_party)) = self.resolved_manifest_at(m) {
+                let idx = add_node(
+                    &mut g,
+                    m.to_path_buf(),
+                    manifest,
+                    third_party,
+                    lock,
+                    &ws.lock_by_name,
+                    true,
+                );
                 queue.push(idx);
             }
         }
@@ -687,12 +722,12 @@ impl CargoProject {
         while qi < queue.len() {
             let n = queue[qi];
             qi += 1;
-            let pkg = Arc::clone(&g.nodes[n].pkg);
+            let manifest = Arc::clone(&g.nodes[n].manifest);
             let member = g.nodes[n].member;
             let lock_idx = g.nodes[n].lock_idx;
-            let mut deps = Vec::with_capacity(pkg.manifest.deps.len());
-            let mut missing = Vec::with_capacity(pkg.manifest.deps.len());
-            for d in &pkg.manifest.deps {
+            let mut deps = Vec::with_capacity(manifest.deps.len());
+            let mut missing = Vec::with_capacity(manifest.deps.len());
+            for d in &manifest.deps {
                 if (d.kind == DepKind::Dev && !member)
                     || d.target
                         .as_deref()
@@ -702,29 +737,71 @@ impl CargoProject {
                     missing.push(None);
                     continue;
                 }
-                let r = self
-                    .resolve_dep(ws, lock, lock_idx, d)
-                    .and_then(|(dir, li)| {
-                        if let Some(&i) = g.by_dir.get(&dir) {
-                            return Ok(i);
-                        }
-                        let pkg = self
-                            .package_at(&dir)
-                            .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
-                        let i = add_node(&mut g, pkg, lock, false);
-                        if g.nodes[i].lock_idx.is_none() {
-                            g.nodes[i].lock_idx = li;
-                        }
-                        queue.push(i);
-                        Ok(i)
+                let (r, missing_lock_idx) = if let Some(p) = &d.path {
+                    let dir = normalize(&d.path_base.join(p));
+                    let li = lock.and_then(|l| {
+                        lock_idx
+                            .and_then(|i| find_dep_entry(l, &ws.lock_by_name, i, &d.package))
+                            .filter(|&j| l.packages[j].source.is_none())
                     });
-                // Locked but not downloaded: the lock entry still says which crate it is.
-                missing.push(match (&r, lock) {
-                    (Err(_), Some(l)) if d.path.is_none() => lock_idx
-                        .and_then(|i| find_dep_entry(l, i, &d.package))
-                        .filter(|&j| l.packages[j].source.is_some()),
-                    _ => None,
-                });
+                    let r = self.ensure_graph_node(
+                        &mut g,
+                        &mut queue,
+                        lock,
+                        &ws.lock_by_name,
+                        &dir,
+                        li,
+                    );
+                    (r, None)
+                } else {
+                    match lock {
+                        None => (
+                            Err(format!(
+                                "dependency {} cannot be located without a Cargo.lock",
+                                d.package
+                            )),
+                            None,
+                        ),
+                        Some(l) => match lock_idx
+                            .and_then(|i| find_dep_entry(l, &ws.lock_by_name, i, &d.package))
+                        {
+                            None => (
+                                Err(format!("dependency {} is not in Cargo.lock", d.package)),
+                                None,
+                            ),
+                            Some(li) => {
+                                let p = &l.packages[li];
+                                if p.source.is_none() {
+                                    (
+                                        Err(format!("path dependency {} has no path", d.package)),
+                                        None,
+                                    )
+                                } else {
+                                    let r = if let Some(cached) = locked_nodes.get(&li) {
+                                        cached.clone()
+                                    } else {
+                                        let resolved = self.locate(ws, p).and_then(|dir| {
+                                            self.ensure_graph_node(
+                                                &mut g,
+                                                &mut queue,
+                                                lock,
+                                                &ws.lock_by_name,
+                                                &dir,
+                                                Some(li),
+                                            )
+                                        });
+                                        locked_nodes.insert(li, resolved.clone());
+                                        resolved
+                                    };
+                                    // Locked but not downloaded: record the lock entry.
+                                    let miss = r.is_err().then_some(li);
+                                    (r, miss)
+                                }
+                            }
+                        },
+                    }
+                };
+                missing.push(missing_lock_idx);
                 deps.push(Some(r));
             }
             g.nodes[n].active = vec![false; deps.len()];
@@ -735,46 +812,47 @@ impl CargoProject {
         g
     }
 
-    /// Locates dependency `d` of the package with lock entry `lock_idx`.
-    fn resolve_dep(
+    fn ensure_graph_node(
         &self,
-        ws: &Workspace,
+        g: &mut Graph,
+        queue: &mut Vec<usize>,
         lock: Option<&CargoLock>,
-        lock_idx: Option<usize>,
-        d: &Dep,
-    ) -> Result<(PathBuf, Option<usize>), String> {
-        if let Some(p) = &d.path {
-            let dir = normalize(&d.path_base.join(p));
-            let li = lock.and_then(|l| {
-                lock_idx
-                    .and_then(|i| find_dep_entry(l, i, &d.package))
-                    .filter(|&j| l.packages[j].source.is_none())
-            });
-            return Ok((dir, li));
+        lock_by_name: &HashMap<String, Vec<usize>>,
+        dir: &Path,
+        li: Option<usize>,
+    ) -> Result<usize, String> {
+        if let Some(&i) = g.by_dir.get(dir) {
+            return Ok(i);
         }
-        let lock = lock.ok_or_else(|| {
-            format!(
-                "dependency {} cannot be located without a Cargo.lock",
-                d.package
-            )
-        })?;
-        let li = lock_idx
-            .and_then(|i| find_dep_entry(lock, i, &d.package))
-            .ok_or_else(|| format!("dependency {} is not in Cargo.lock", d.package))?;
-        let p = &lock.packages[li];
-        if p.source.is_none() {
-            return Err(format!("path dependency {} has no path", d.package));
+        let (manifest, third_party) = self
+            .resolved_manifest_at(dir)
+            .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
+        let i = add_node(
+            g,
+            dir.to_path_buf(),
+            manifest,
+            third_party,
+            lock,
+            lock_by_name,
+            false,
+        );
+        if g.nodes[i].lock_idx.is_none() {
+            g.nodes[i].lock_idx = li;
         }
-        self.locate(ws, p).map(|dir| (dir, Some(li)))
+        queue.push(i);
+        Ok(i)
     }
 
     /// The node of the package in `dir`, searching every loaded workspace graph
     /// (and the workspace of `dir` itself).
     fn node_of(&self, dir: &Path) -> Option<(Arc<Workspace>, usize)> {
-        if let Some(pkg) = self.package_at(dir)
-            && !pkg.third_party
+        if let Some((manifest, third_party)) = self.resolved_manifest_at(dir)
+            && !third_party
         {
-            let ws = self.workspace_of(&pkg);
+            let root = self
+                .workspace_root_of(dir, &manifest)
+                .unwrap_or_else(|| dir.to_path_buf());
+            let ws = self.workspace(&root);
             if let Some(&i) = self.graph(&ws).by_dir.get(dir) {
                 return Some((ws, i));
             }
@@ -784,7 +862,7 @@ impl CargoProject {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .cloned()
+            .filter_map(|cell| cell.get().cloned())
             .collect();
         for ws in all {
             if let Some(&i) = self.graph(&ws).by_dir.get(dir) {
@@ -803,7 +881,7 @@ impl CargoProject {
         let g = self.graph(&ws);
         let node = &g.nodes[n];
         let mut out = Vec::new();
-        for (i, d) in node.pkg.manifest.deps.iter().enumerate() {
+        for (i, d) in node.manifest.deps.iter().enumerate() {
             let wanted = match kind {
                 TargetKind::Build => d.kind == DepKind::Build,
                 k if k.uses_dev_deps() => matches!(d.kind, DepKind::Normal | DepKind::Dev),
@@ -815,11 +893,15 @@ impl CargoProject {
             let Some(Some(r)) = node.deps.get(i) else {
                 continue;
             };
-            let target = r.clone().map(|t| Arc::clone(&g.nodes[t].pkg));
+            let target = r.clone().and_then(|t| {
+                let target_dir = &g.nodes[t].dir;
+                record::pause(|| self.package_at(target_dir))
+                    .ok_or_else(|| format!("no package manifest in {}", target_dir.display()))
+            });
             let identity = match r {
                 Ok(t) => {
                     let tn = &g.nodes[*t];
-                    if tn.pkg.third_party {
+                    if tn.third_party {
                         ws.lock
                             .as_ref()
                             .zip(tn.lock_idx)
@@ -869,18 +951,19 @@ impl CargoProject {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .cloned()
+            .filter_map(|cell| cell.get().cloned())
             .collect();
         let mut found: Vec<(CrateIdentity, PathBuf, PathBuf)> = Vec::new();
         for ws in all {
             let (Some(lock), Some(path)) = (ws.lock.as_ref(), ws.lock_path.as_ref()) else {
                 continue;
             };
-            let Some(j) = lock
-                .packages
-                .iter()
-                .position(|p| p.name == name && p.version == version && p.source.is_some())
-            else {
+            let Some(&j) = ws.lock_by_name.get(name).and_then(|indices| {
+                indices.iter().find(|&&idx| {
+                    let p = &lock.packages[idx];
+                    p.version == version && p.source.is_some()
+                })
+            }) else {
                 continue;
             };
             let Some(id) = identity_of(lock, j) else {
@@ -958,8 +1041,8 @@ impl CargoProject {
             .graph(&ws)
             .nodes
             .iter()
-            .filter(|n| n.pkg.third_party && n.reached)
-            .filter_map(|n| Some((identity_of(lock, n.lock_idx?)?, n.pkg.dir.clone())))
+            .filter(|n| n.third_party && n.reached)
+            .filter_map(|n| Some((identity_of(lock, n.lock_idx?)?, n.dir.clone())))
             .collect();
         out.sort();
         out
@@ -976,29 +1059,43 @@ fn identity_of(lock: &CargoLock, i: usize) -> Option<CrateIdentity> {
     })
 }
 
-fn add_node(g: &mut Graph, pkg: Arc<Package>, lock: Option<&CargoLock>, member: bool) -> usize {
+fn add_node(
+    g: &mut Graph,
+    dir: PathBuf,
+    manifest: Arc<Manifest>,
+    third_party: bool,
+    lock: Option<&CargoLock>,
+    lock_by_name: &HashMap<String, Vec<usize>>,
+    member: bool,
+) -> usize {
     let lock_idx = lock.and_then(|l| {
-        let name = pkg.manifest.name.as_deref()?;
-        let ver = pkg.manifest.version.as_deref();
-        l.packages
+        let name = manifest.name.as_deref()?;
+        let ver = manifest.version.as_deref();
+        let candidates = lock_by_name.get(name)?;
+        candidates
             .iter()
-            .position(|p| {
-                p.name == name && p.source.is_none() && ver.is_none_or(|v| v == p.version)
+            .copied()
+            .find(|&idx| {
+                let p = &l.packages[idx];
+                p.source.is_none() && ver.is_none_or(|v| v == p.version)
             })
             .or_else(|| {
-                pkg.third_party
+                third_party
                     .then(|| {
-                        l.packages
-                            .iter()
-                            .position(|p| p.name == name && ver.is_none_or(|v| v == p.version))
+                        candidates.iter().copied().find(|&idx| {
+                            let p = &l.packages[idx];
+                            ver.is_none_or(|v| v == p.version)
+                        })
                     })
                     .flatten()
             })
     });
     let i = g.nodes.len();
-    g.by_dir.insert(pkg.dir.clone(), i);
+    g.by_dir.insert(dir.clone(), i);
     g.nodes.push(Node {
-        pkg,
+        dir,
+        manifest,
+        third_party,
         lock_idx,
         member,
         deps: Vec::new(),
@@ -1012,8 +1109,14 @@ fn add_node(g: &mut Graph, pkg: Arc<Package>, lock: Option<&CargoLock>, member: 
 
 /// The lock package a `dependencies` entry of package `i` names for package
 /// `name`.
-fn find_dep_entry(lock: &CargoLock, i: usize, name: &str) -> Option<usize> {
+fn find_dep_entry(
+    lock: &CargoLock,
+    lock_by_name: &HashMap<String, Vec<usize>>,
+    i: usize,
+    name: &str,
+) -> Option<usize> {
     let p = lock.packages.get(i)?;
+    let candidates = lock_by_name.get(name)?;
     p.dependencies.iter().find_map(|e| {
         let (head, source) = match e.split_once(" (") {
             Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
@@ -1024,9 +1127,9 @@ fn find_dep_entry(lock: &CargoLock, i: usize, name: &str) -> Option<usize> {
             return None;
         }
         let version = it.next();
-        lock.packages.iter().position(|q| {
-            q.name == name
-                && version.is_none_or(|v| q.version == v)
+        candidates.iter().copied().find(|&idx| {
+            let q = &lock.packages[idx];
+            version.is_none_or(|v| q.version == v)
                 && source.is_none_or(|s| q.source.as_deref() == Some(s))
         })
     })
@@ -1042,21 +1145,44 @@ enum Work {
 /// docs).
 fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
     let mut work: Vec<Work> = Vec::new();
-    // `x/y` and `x?/y` requests: (node, dep key, feature, weak).
-    let mut dep_feats: Vec<(usize, String, String, bool)> = Vec::new();
+    // Indexed `x/y` and `x?/y` requests: `(node, dep_key) -> pending features`,
+    // dispatched immediately when `Work::Dep(n, di)` activates or when a
+    // request arrives for an already-active dependency.
+    let mut dep_feats: HashMap<(usize, String), Vec<String>> = HashMap::new();
     let members: Vec<usize> = (0..g.nodes.len()).filter(|&i| g.nodes[i].member).collect();
     let member_named = |g: &Graph, name: &str| {
         members
             .iter()
             .copied()
-            .find(|&i| g.nodes[i].pkg.manifest.name.as_deref() == Some(name))
+            .find(|&i| g.nodes[i].manifest.name.as_deref() == Some(name))
+    };
+    let enqueue_dep_feat = |g: &Graph,
+                            work: &mut Vec<Work>,
+                            dep_feats: &mut HashMap<(usize, String), Vec<String>>,
+                            n: usize,
+                            key: String,
+                            feat: String| {
+        let node = &g.nodes[n];
+        for (di, d) in node.manifest.deps.iter().enumerate() {
+            if d.key == key
+                && node.active.get(di) == Some(&true)
+                && let Some(Some(Ok(t))) = node.deps.get(di)
+                && !g.nodes[*t].features.contains(&feat)
+            {
+                work.push(Work::Feature(*t, feat.clone()));
+            }
+        }
+        let entry = dep_feats.entry((n, key)).or_default();
+        if !entry.contains(&feat) {
+            entry.push(feat);
+        }
     };
     for &i in &members {
         work.push(Work::Reach(i));
         if !sel.no_default_features {
             work.push(Work::Feature(i, "default".into()));
         }
-        let m = Arc::clone(&g.nodes[i].pkg.manifest);
+        let m = Arc::clone(&g.nodes[i].manifest);
         if sel.all_features {
             work.extend(m.features.keys().map(|f| Work::Feature(i, f.clone())));
             work.extend(
@@ -1077,7 +1203,14 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
                                 work.push(Work::Dep(i, di));
                             }
                         }
-                        dep_feats.push((i, x.to_owned(), y.to_owned(), false));
+                        enqueue_dep_feat(
+                            g,
+                            &mut work,
+                            &mut dep_feats,
+                            i,
+                            x.to_owned(),
+                            y.to_owned(),
+                        );
                     }
                 }
                 None if m.features.contains_key(f) || m.deps.iter().any(|d| d.key == *f) => {
@@ -1088,119 +1221,116 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
         }
     }
     let mut guard = 0usize;
-    loop {
-        while let Some(w) = work.pop() {
-            guard += 1;
-            if guard > 5_000_000 {
-                return;
+    while let Some(w) = work.pop() {
+        guard += 1;
+        if guard > 5_000_000 {
+            return;
+        }
+        match w {
+            Work::Reach(n) => {
+                if g.nodes[n].reached {
+                    continue;
+                }
+                g.nodes[n].reached = true;
+                for (di, d) in g.nodes[n].manifest.deps.iter().enumerate() {
+                    if !d.optional {
+                        work.push(Work::Dep(n, di));
+                    }
+                }
             }
-            match w {
-                Work::Reach(n) => {
-                    if g.nodes[n].reached {
+            Work::Dep(n, di) => {
+                let node = &mut g.nodes[n];
+                let t = match node.deps.get(di).cloned() {
+                    Some(Some(Ok(t))) => t,
+                    // A dependency that cannot be located (locked but not downloaded)
+                    // is still a dependency: it stays in the list with its reason.
+                    Some(Some(Err(_))) => {
+                        node.active[di] = true;
                         continue;
                     }
-                    g.nodes[n].reached = true;
-                    for (di, d) in g.nodes[n].pkg.manifest.deps.iter().enumerate() {
-                        if !d.optional {
-                            work.push(Work::Dep(n, di));
+                    _ => continue,
+                };
+                if node.active[di] {
+                    continue;
+                }
+                node.active[di] = true;
+                let d = &node.manifest.deps[di];
+                let dep_key = d.key.clone();
+                work.push(Work::Reach(t));
+                for f in &d.features {
+                    work.push(Work::Feature(t, f.clone()));
+                }
+                if d.default_features {
+                    work.push(Work::Feature(t, "default".into()));
+                }
+                if let Some(pending) = dep_feats.get(&(n, dep_key)) {
+                    for feat in pending {
+                        if !g.nodes[t].features.contains(feat) {
+                            work.push(Work::Feature(t, feat.clone()));
                         }
                     }
                 }
-                Work::Dep(n, di) => {
-                    let node = &mut g.nodes[n];
-                    let t = match node.deps.get(di).cloned() {
-                        Some(Some(Ok(t))) => t,
-                        // A dependency that cannot be located (locked but not downloaded)
-                        // is still a dependency: it stays in the list with its reason.
-                        Some(Some(Err(_))) => {
-                            node.active[di] = true;
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    if node.active[di] {
-                        continue;
-                    }
-                    node.active[di] = true;
-                    let d = &node.pkg.manifest.deps[di];
-                    work.push(Work::Reach(t));
-                    for f in &d.features {
-                        work.push(Work::Feature(t, f.clone()));
-                    }
-                    if d.default_features {
-                        work.push(Work::Feature(t, "default".into()));
-                    }
+            }
+            Work::Feature(n, f) => {
+                if !g.nodes[n].features.insert(f.clone()) {
+                    continue;
                 }
-                Work::Feature(n, f) => {
-                    if !g.nodes[n].features.insert(f.clone()) {
-                        continue;
-                    }
-                    let m = Arc::clone(&g.nodes[n].pkg.manifest);
-                    let dep_idx = |key: &str| -> Vec<usize> {
-                        m.deps
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, d)| d.key == key)
-                            .map(|(i, _)| i)
-                            .collect()
-                    };
-                    match m.features.get(&f) {
-                        Some(items) => {
-                            for item in items {
-                                if let Some(dep) = item.strip_prefix("dep:") {
-                                    for di in dep_idx(dep) {
+                let m = Arc::clone(&g.nodes[n].manifest);
+                let dep_idx = |key: &str| -> Vec<usize> {
+                    m.deps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| d.key == key)
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                match m.features.get(&f) {
+                    Some(items) => {
+                        for item in items {
+                            if let Some(dep) = item.strip_prefix("dep:") {
+                                for di in dep_idx(dep) {
+                                    work.push(Work::Dep(n, di));
+                                }
+                            } else if let Some((x, y)) = item.split_once('/') {
+                                let (x, weak) = match x.strip_suffix('?') {
+                                    Some(x) => (x, true),
+                                    None => (x, false),
+                                };
+                                if !weak {
+                                    for di in dep_idx(x) {
                                         work.push(Work::Dep(n, di));
                                     }
-                                } else if let Some((x, y)) = item.split_once('/') {
-                                    let (x, weak) = match x.strip_suffix('?') {
-                                        Some(x) => (x, true),
-                                        None => (x, false),
-                                    };
-                                    if !weak {
-                                        for di in dep_idx(x) {
-                                            work.push(Work::Dep(n, di));
-                                        }
-                                        if m.features.contains_key(x) {
-                                            work.push(Work::Feature(n, x.to_owned()));
-                                        }
-                                    }
-                                    dep_feats.push((n, x.to_owned(), y.to_owned(), weak));
-                                } else if m.features.contains_key(item) {
-                                    work.push(Work::Feature(n, item.clone()));
-                                } else {
-                                    for di in dep_idx(item) {
-                                        work.push(Work::Dep(n, di));
+                                    if m.features.contains_key(x) {
+                                        work.push(Work::Feature(n, x.to_owned()));
                                     }
                                 }
-                            }
-                        }
-                        None => {
-                            // Implicit feature of an optional dependency.
-                            for di in dep_idx(&f) {
-                                if m.deps[di].optional {
+                                enqueue_dep_feat(
+                                    g,
+                                    &mut work,
+                                    &mut dep_feats,
+                                    n,
+                                    x.to_owned(),
+                                    y.to_owned(),
+                                );
+                            } else if m.features.contains_key(item) {
+                                work.push(Work::Feature(n, item.clone()));
+                            } else {
+                                for di in dep_idx(item) {
                                     work.push(Work::Dep(n, di));
                                 }
                             }
                         }
                     }
+                    None => {
+                        // Implicit feature of an optional dependency.
+                        for di in dep_idx(&f) {
+                            if m.deps[di].optional {
+                                work.push(Work::Dep(n, di));
+                            }
+                        }
+                    }
                 }
             }
-        }
-        // Dependency features whose dependency is (now) active.
-        for (n, key, feat, _) in &dep_feats {
-            let node = &g.nodes[*n];
-            for (di, d) in node.pkg.manifest.deps.iter().enumerate() {
-                if d.key == *key
-                    && node.active.get(di) == Some(&true)
-                    && let Some(Some(Ok(t))) = node.deps.get(di)
-                    && !g.nodes[*t].features.contains(feat)
-                {
-                    work.push(Work::Feature(*t, feat.clone()));
-                }
-            }
-        }
-        if work.is_empty() {
-            break;
         }
     }
 }

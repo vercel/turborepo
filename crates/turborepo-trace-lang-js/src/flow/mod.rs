@@ -253,11 +253,11 @@ pub struct FlowOutput {
 /// ([`crate::names::scan_parts`]) and the argument spans of the sites the
 /// recognizer evaluates.
 #[derive(Copy, Clone, Debug)]
-struct AnchorRequest<'r> {
-    uses: &'r [crate::names::AnchorUse],
-    sites: &'r [Span],
+pub(crate) struct AnchorRequest<'r> {
+    pub(crate) uses: &'r [crate::names::AnchorUse],
+    pub(crate) sites: &'r [Span],
     /// Byte offsets of the templates whose leading hole is asked for.
-    templates: &'r [u32],
+    pub(crate) templates: &'r [u32],
 }
 
 /// Follows the anchor uses of the file `src` ([`anchors`]). `None` when the
@@ -320,6 +320,23 @@ pub fn evaluate(
     run(src, dialect, file_name, sites, env_facts, None)
 }
 
+/// Evaluates `sites`, optional `env_facts`, and optional `anchors` in a single
+/// `shallow_enough` + OXC parse + semantic pass.
+pub(crate) fn evaluate_with_anchors(
+    src: &[u8],
+    dialect: Dialect,
+    file_name: Option<&str>,
+    sites: &[(Span, Ask)],
+    env_facts: bool,
+    anchors: Option<AnchorRequest<'_>>,
+) -> Option<FlowOutput> {
+    let anchors = anchors.filter(|a| !a.uses.is_empty() || !a.templates.is_empty());
+    if sites.is_empty() && !env_facts && anchors.is_none() {
+        return None;
+    }
+    run(src, dialect, file_name, sites, env_facts, anchors)
+}
+
 fn run(
     src: &[u8],
     dialect: Dialect,
@@ -338,20 +355,12 @@ fn run(
         return None;
     }
     let guard = timing.map(|t| t.elapsed());
-    // The parser and the scope analysis recurse over the syntax tree: give them
-    // their own stack, sized for the nesting bound above. A panic inside (a
-    // parser bug on unusual input) is contained by the join.
-    let out = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("turbo-trace-flow".into())
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || {
-                analyze(text, dialect, file_name, sites, env_facts, anchors)
-            })
-            .ok()?
-            .join()
-            .ok()?
-    });
+    // The parser and the scope analysis recurse over the syntax tree: run them
+    // on a persistent per-thread big-stack worker sized for the nesting bound
+    // above, containing panics cleanly without spawning a 256 MiB OS thread
+    // per file.
+    let out =
+        run_on_big_stack(|| analyze(text, dialect, file_name, sites, env_facts, anchors)).flatten();
     if let (Some(t), Some(g)) = (timing, guard) {
         // Debug aid: `flow <total µs> <guard µs> <sites> <bytes> <ok>` per analyzed
         // file.
@@ -365,6 +374,116 @@ fn run(
         );
     }
     out
+}
+
+/// Runs `f` on a persistent thread-local worker thread with a [`STACK_BYTES`]
+/// stack, containing panics cleanly (respawning only if a panic unwinds).
+///
+/// Reusing one worker per calling thread avoids per-file `mmap(256 MiB)` +
+/// `pthread_create` + `pthread_join` + `munmap` syscalls and cross-core TLB
+/// shootdowns while keeping the same stack headroom and panic containment.
+pub(crate) fn run_on_big_stack<R: Send, F: FnOnce() -> R + Send>(f: F) -> Option<R> {
+    use std::{
+        cell::RefCell,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc,
+    };
+
+    struct Job {
+        slot: *mut (),
+        run: unsafe fn(*mut ()),
+    }
+
+    // SAFETY: `Job` passes an exclusive pointer to the caller's stack slot to
+    // the private thread-local worker while the caller synchronously blocks on
+    // `done_rx.recv()` until the worker finishes `run`.
+    unsafe impl Send for Job {}
+
+    struct Worker {
+        tx: mpsc::SyncSender<Job>,
+        done_rx: mpsc::Receiver<bool>,
+    }
+
+    impl Worker {
+        fn spawn() -> Option<Self> {
+            let (tx, rx) = mpsc::sync_channel::<Job>(0);
+            let (done_tx, done_rx) = mpsc::sync_channel::<bool>(0);
+            std::thread::Builder::new()
+                .name("turbo-trace-flow".into())
+                .stack_size(STACK_BYTES)
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let ok = catch_unwind(AssertUnwindSafe(|| {
+                            // SAFETY: Caller is blocked on `done_rx.recv()`
+                            // until `done_tx.send` completes; `job.slot`
+                            // points to a live `Slot<F, R>` for this call.
+                            unsafe { (job.run)(job.slot) };
+                        }))
+                        .is_ok();
+                        if done_tx.send(ok).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Self { tx, done_rx })
+        }
+    }
+
+    std::thread_local! {
+        static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    }
+
+    struct Slot<F, R> {
+        func: Option<F>,
+        result: Option<R>,
+    }
+
+    unsafe fn invoke<F: FnOnce() -> R, R>(ptr: *mut ()) {
+        // SAFETY: `ptr` points to the caller's `Slot<F, R>`, exclusively
+        // accessed by this worker until `done_tx.send` wakes the caller.
+        let slot = unsafe { &mut *ptr.cast::<Slot<F, R>>() };
+        if let Some(func) = slot.func.take() {
+            slot.result = Some(func());
+        }
+    }
+
+    WORKER.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("turbo-trace-flow".into())
+                    .stack_size(STACK_BYTES)
+                    .spawn_scoped(scope, f)
+                    .ok()?
+                    .join()
+                    .ok()
+            });
+        };
+        if guard.is_none() {
+            *guard = Worker::spawn();
+        }
+        let worker = guard.as_ref()?;
+        let mut slot = Slot {
+            func: Some(f),
+            result: None,
+        };
+        let job = Job {
+            slot: (&raw mut slot).cast::<()>(),
+            run: invoke::<F, R>,
+        };
+        if worker.tx.send(job).is_err() {
+            *guard = None;
+            return None;
+        }
+        match worker.done_rx.recv() {
+            Ok(true) => slot.result,
+            Ok(false) | Err(_) => {
+                *guard = None;
+                None
+            }
+        }
+    })
 }
 
 /// Whether the syntax tree of `src` is certainly shallow enough to parse

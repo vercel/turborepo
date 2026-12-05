@@ -823,12 +823,13 @@ impl Subscriber {
         (version, debouncer)
     }
 
-    /// Queues one debounced hashing task for several input specs of the same
-    /// package. A freshly built repo index is shared across all of them: one
-    /// read of git state instead of a `git ls-tree` + `git status` subprocess
-    /// pair per spec, and clean files reuse committed blob hashes instead of
-    /// being re-hashed per spec. If the index build fails, each spec falls
-    /// back to per-package hashing exactly as before.
+    /// Queues one debounced hashing task for several specs (either overlapping
+    /// input specs of one package or newly discovered packages). A freshly
+    /// built repo index is shared across all of them: one read of git state
+    /// instead of a `git ls-tree` + `git status` subprocess pair per spec, and
+    /// clean files reuse committed blob hashes instead of being re-hashed per
+    /// spec. If the index build fails, each spec falls back to per-package
+    /// hashing exactly as before.
     fn queue_package_hashes_batch(
         &self,
         specs: Vec<HashSpec>,
@@ -928,15 +929,15 @@ impl Subscriber {
         // Any rehashing we do was triggered by a file event, so don't do it
         // immediately. Wait for the debouncer to time out instead.
         let immediate = false;
-        // New specs are batched per package so that one file event matching
-        // several overlapping input specs shares one git-state read.
-        let mut new_specs_by_package: HashMap<_, Vec<HashSpec>> = HashMap::new();
+        // Specs needing a new hash are batched per package so that one file
+        // event matching several overlapping input specs shares one git-state
+        // read.
+        let mut specs_to_rehash_by_package: HashMap<AnchoredSystemPathBuf, Vec<HashSpec>> =
+            HashMap::new();
         for spec in changed_specs {
             match hashes.get_mut(&spec) {
-                // Technically this shouldn't happen, the package_paths are sourced from keys in
-                // hashes.
                 None => {
-                    new_specs_by_package
+                    specs_to_rehash_by_package
                         .entry(spec.package_path.clone())
                         .or_default()
                         .push(spec);
@@ -954,22 +955,18 @@ impl Subscriber {
                             *rerun_after_current = true;
                         }
                     } else {
-                        // it's not a pending hash calculation, overwrite the entry with a new
-                        // pending calculation
-                        let (version, debouncer) =
-                            self.queue_package_hash(&spec, hash_update_tx, immediate);
-                        *entry = HashState::Pending {
-                            version,
-                            debouncer,
-                            txs: vec![],
-                            rerun_after_current: false,
-                        };
+                        // Not currently pending: batch with any other changed specs
+                        // for the same package so they share one RepoGitIndex read.
+                        specs_to_rehash_by_package
+                            .entry(spec.package_path.clone())
+                            .or_default()
+                            .push(spec);
                     }
                 }
             }
         }
 
-        for (_package_path, specs) in new_specs_by_package {
+        for (_package_path, specs) in specs_to_rehash_by_package {
             let (versions, debouncer) =
                 self.queue_package_hashes_batch(specs.clone(), hash_update_tx, immediate);
             for (spec, version) in specs.into_iter().zip(versions) {
@@ -1015,19 +1012,23 @@ impl Subscriber {
         // Package data updates are triggered by file events, so don't immediately
         // start rehashing, use the debouncer to wait for a quiet period.
         let immediate = false;
-        for package_path in package_paths {
-            let spec = HashSpec {
+        let new_specs: Vec<HashSpec> = package_paths
+            .into_iter()
+            .map(|package_path| HashSpec {
                 package_path,
                 inputs: InputGlobs::Default,
-            };
-            if !hashes.contains_key(&spec) {
-                let (version, debouncer) =
-                    self.queue_package_hash(&spec, hash_update_tx, immediate);
+            })
+            .filter(|spec| !hashes.contains_key(spec))
+            .collect();
+        if !new_specs.is_empty() {
+            let (versions, debouncer) =
+                self.queue_package_hashes_batch(new_specs.clone(), hash_update_tx, immediate);
+            for (spec, version) in new_specs.into_iter().zip(versions) {
                 hashes.insert(
                     spec,
                     HashState::Pending {
                         version,
-                        debouncer,
+                        debouncer: debouncer.clone(),
                         txs: vec![],
                         rerun_after_current: false,
                     },

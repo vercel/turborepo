@@ -446,89 +446,82 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                 continue;
             }
 
-            for (package, reason) in selector_packages {
+            if !selector.include_dependencies && !selector.include_dependents {
+                // If we are neither including dependents nor dependencies, add
+                // directly to the list of cherry-picked packages.
+                cherry_picked_packages.extend(selector_packages);
+                continue;
+            }
+
+            let filtering = self.pkg_graph.filtering_relationships();
+            let seed_packages: Vec<PackageName> = selector_packages.keys().cloned().collect();
+
+            if selector.include_dependencies {
+                let dependencies = filtering
+                    .transitive_dependencies_with_origins(&seed_packages)?
+                    .into_iter()
+                    .map(|(dependency, dependent)| {
+                        (
+                            dependency,
+                            // While we're adding dependencies, from their
+                            // perspective, they were changed because
+                            // of a *dependent*
+                            PackageInclusionReason::DependentChanged { dependent },
+                        )
+                    });
+
+                // Merge the explicit, validated filtering projection.
+                merge_changed_packages(&mut walked_dependencies, dependencies);
+            }
+
+            if selector.include_dependents {
                 if selector.include_dependencies {
-                    let dependencies = self
-                        .pkg_graph
-                        .filtering_relationships()
-                        .transitive_dependencies(&package)?
-                        .into_iter()
-                        .map(|dependency| {
-                            (
-                                dependency,
-                                // While we're adding dependencies, from their
-                                // perspective, they were changed because
-                                // of a *dependent*
-                                PackageInclusionReason::DependentChanged {
-                                    dependent: package.to_owned(),
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>();
+                    // Compute all transitive dependents and their dependency
+                    // closure in two O(V + E) multi-source traversals instead
+                    // of O(K * (V + E)) per-seed traversals.
+                    let (dependents, dependent_dependencies) =
+                        filtering.dependents_and_dependency_closure_with_origins(&seed_packages)?;
 
-                    // Merge the explicit, validated filtering projection.
-                    merge_changed_packages(&mut walked_dependencies, dependencies);
-                }
-
-                if selector.include_dependents {
-                    let dependents = self
-                        .pkg_graph
-                        .filtering_relationships()
-                        .transitive_dependents(&package)?;
-                    for dependent in &dependents {
+                    for (dependent, dependency) in dependents {
                         walked_dependents.insert(
-                            dependent.clone(),
+                            dependent,
                             // While we're adding dependents, from their
                             // perspective, they were changed because
                             // of a *dependency*
-                            PackageInclusionReason::DependencyChanged {
-                                dependency: package.to_owned(),
-                            },
+                            PackageInclusionReason::DependencyChanged { dependency },
                         );
                     }
 
-                    // Get the dependents' dependencies with a single
-                    // multi-source traversal instead of one traversal per
-                    // dependent. The closure includes the dependents
-                    // themselves, but they already carry the same inclusion
-                    // reason via `walked_dependents`, which takes precedence
-                    // in the merge below. Like the dependency projection, the root
-                    // package's own dependencies count as implied
-                    // dependencies of every dependent.
-                    if selector.include_dependencies && !dependents.is_empty() {
-                        let dependent_dependencies = self
-                            .pkg_graph
-                            .filtering_relationships()
-                            .dependency_closure(&dependents)?
+                    merge_changed_packages(
+                        &mut walked_dependent_dependencies,
+                        dependent_dependencies
                             .into_iter()
-                            .map(|name| {
+                            .map(|(name, dependency)| {
                                 (
                                     name,
-                                    PackageInclusionReason::DependencyChanged {
-                                        dependency: package.to_owned(),
-                                    },
+                                    PackageInclusionReason::DependencyChanged { dependency },
                                 )
-                            })
-                            .collect::<HashSet<_>>();
-
-                        merge_changed_packages(
-                            &mut walked_dependent_dependencies,
-                            dependent_dependencies,
+                            }),
+                    );
+                } else {
+                    for (dependent, dependency) in
+                        filtering.transitive_dependents_with_origins(&seed_packages)?
+                    {
+                        walked_dependents.insert(
+                            dependent,
+                            // While we're adding dependents, from their
+                            // perspective, they were changed because
+                            // of a *dependency*
+                            PackageInclusionReason::DependencyChanged { dependency },
                         );
                     }
                 }
+            }
 
-                if (selector.include_dependents || selector.include_dependencies)
-                    && !selector.exclude_self
-                {
-                    // if we are including dependents or dependencies, and we are not excluding
-                    // ourselves, then we should add ourselves to the list of packages
-                    walked_dependencies.insert(package, reason);
-                } else if !selector.include_dependencies && !selector.include_dependents {
-                    // if we are neither including dependents or dependencies, then
-                    // add  to the list of cherry picked packages
-                    cherry_picked_packages.insert(package, reason);
-                }
+            if !selector.exclude_self {
+                // If we are including dependents or dependencies, and we are not excluding
+                // ourselves, add the matched packages with their own inclusion reasons.
+                walked_dependencies.extend(selector_packages);
             }
         }
 
@@ -579,26 +572,27 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             })
             .transpose()?;
 
-        for name in self.all_packages() {
+        let all_packages = self.all_packages();
+        for name in &all_packages {
             if let Some((parent_dir, matcher)) = selector
                 .parent_dir
                 .as_ref()
                 .zip(parent_dir_matcher.as_ref())
             {
-                let matches = if name == PackageName::Root {
+                let matches = if *name == PackageName::Root {
                     // Root-directory selectors address the root Turbo task
                     // namespace even when no root JavaScript scope exists.
                     matcher.matched(&Path::new(".").into()).is_some()
                 } else {
                     self.pkg_graph
-                        .package_view(&name)
+                        .package_view(name)
                         .and_then(|view| view.directory())
                         .is_some_and(|path| matcher.is_match(path.as_path()))
                 };
 
                 if matches {
                     entry_packages.insert(
-                        name,
+                        name.clone(),
                         PackageInclusionReason::InFilteredDirectory {
                             directory: parent_dir.to_owned(),
                         },
@@ -606,7 +600,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                 }
             } else {
                 entry_packages.insert(
-                    name,
+                    name.clone(),
                     PackageInclusionReason::IncludedByFilter {
                         filters: vec![selector.raw.to_string()],
                     },
@@ -616,32 +610,23 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
 
         // if we have a filter, use it to filter the entry packages
         let filtered_entry_packages = if !selector.name_pattern.is_empty() {
-            match_package_names(&selector.name_pattern, &self.all_packages(), entry_packages)?
+            match_package_names(&selector.name_pattern, &all_packages, entry_packages)?
         } else {
             entry_packages
         };
 
         // A package is selected if it is itself changed (unless excluded) or
         // if it transitively depends on a changed package. Answering the
-        // latter with reverse traversals from the changed set is much cheaper
-        // than computing a forward dependency closure for every candidate
-        // package: the changed set is typically far smaller than the package
-        // count. The reverse filtering projection matches forward dependency
-        // semantics, including treating the root package's dependencies as implied
-        // dependencies of every package.
-        let mut dependent_on_changed = HashSet::new();
-        for changed_package in changed_packages.keys() {
-            for ancestor in self
-                .pkg_graph
-                .filtering_relationships()
-                .transitive_dependents(changed_package)?
-            {
-                // Filtering projections never include the package itself, so a
-                // package's own change must not mark it as depending on a
-                // changed package; self-selection is handled below.
-                dependent_on_changed.insert(ancestor);
-            }
-        }
+        // latter with a single O(V + E) multi-source reverse traversal avoids
+        // one traversal per changed package while preserving self-exclusion
+        // and implied root dependencies.
+        let changed_list: Vec<PackageName> = changed_packages.keys().cloned().collect();
+        let dependent_on_changed: HashSet<PackageName> = self
+            .pkg_graph
+            .filtering_relationships()
+            .transitive_dependents_of(&changed_list)?
+            .into_iter()
+            .collect();
 
         let mut roots = HashMap::new();
         for (package, reason) in filtered_entry_packages {

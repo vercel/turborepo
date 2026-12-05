@@ -130,13 +130,15 @@ impl<'a> Parser<'a> {
                 return Some(None);
             }
             let (line, rest) = match memchr::memchr(b'\n', self.rest.as_bytes()) {
-                Some(i) => (&self.rest[..i], &self.rest[i + 1..]),
+                Some(i) => (
+                    self.rest[..i].strip_suffix('\r').unwrap_or(&self.rest[..i]),
+                    &self.rest[i + 1..],
+                ),
                 None => (self.rest, ""),
             };
             self.rest = rest;
             if line.contains('\r') || line.contains('\t') {
-                // CRLF input is valid for the nom parser; keep the fast
-                // subset LF-only.
+                // Interior bare CR or tabs stay on the nom fallback.
                 return None;
             }
             let indent = line.len() - line.trim_start_matches(' ').len();
@@ -534,12 +536,22 @@ eslint-config-prettier@8.6.0:
         assert_falls_back("foo@^1:\n  version null\n");
         // Arrays leave the fast subset.
         assert_falls_back("foo@^1:\n  version \"1\"\n  os:\n    - linux\n");
-        // CRLF input is nom's problem.
-        assert_falls_back("foo@^1:\r\n  version \"1.0.0\"\r\n");
+        // Interior bare CR stays on the nom fallback.
+        assert_falls_back("foo@^1:\n  version \"1.0\r.0\"\n");
+        // Trailing bare CR at EOF without LF stays on the nom fallback.
+        assert_falls_back("foo@^1:\n  version \"1.0.0\"\r");
         // Unknown escape sequences.
         assert_falls_back("\"a\\qb@^1\":\n  version \"1.0.0\"\n");
         // Deeper nesting than dependency maps.
         assert_falls_back("foo@^1:\n  version \"1\"\n  a:\n    b:\n      c \"d\"\n");
+    }
+
+    #[test]
+    fn test_crlf_differential() {
+        assert_fast_matches_nom(
+            "# yarn lockfile v1\r\n\r\nfoo@^1:\r\n  version \"1.0.0\"\r\n  dependencies:\r\n    \
+             bar \"^2.0.0\"\r\n",
+        );
     }
 
     #[test]

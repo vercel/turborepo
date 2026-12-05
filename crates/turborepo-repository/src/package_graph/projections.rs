@@ -269,6 +269,95 @@ impl RelationshipIndex {
             .map(|id| self.names[id.index()].clone())
             .collect()
     }
+
+    fn attributed_pairs(&self, state: &[Attribution]) -> Vec<(PackageName, PackageName)> {
+        state
+            .iter()
+            .enumerate()
+            .filter_map(|(index, attr)| {
+                let origin = attr.origin_other_than(ScopeId(index))?;
+                Some((
+                    self.names[index].clone(),
+                    self.names[origin.index()].clone(),
+                ))
+            })
+            .collect()
+    }
+
+    fn transitive_dependents_state(&self, seeds: &[ScopeId]) -> Vec<Attribution> {
+        let mut state = vec![Attribution::None; self.names.len()];
+        let mut stack = Vec::with_capacity(seeds.len());
+        let mut root_inputs: [Option<ScopeId>; 2] = [None, None];
+        for &seed in seeds {
+            if state[seed.index()].record(seed) {
+                stack.push((seed, seed));
+                if self.is_root_ordering_input[seed.index()] {
+                    if root_inputs[0].is_none() {
+                        root_inputs[0] = Some(seed);
+                    } else if root_inputs[1].is_none() {
+                        root_inputs[1] = Some(seed);
+                    }
+                }
+            }
+        }
+        for origin in root_inputs.into_iter().flatten() {
+            for (idx, &inherits) in self.inherits_root_inputs.iter().enumerate() {
+                if inherits {
+                    let node = ScopeId(idx);
+                    if state[idx].record(origin) {
+                        stack.push((node, origin));
+                    }
+                }
+            }
+        }
+        propagate_attributions(&self.reverse_ordering, &mut state, &mut stack);
+        state
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attribution {
+    None,
+    One(ScopeId),
+    Two(ScopeId, ScopeId),
+}
+
+impl Attribution {
+    fn record(&mut self, origin: ScopeId) -> bool {
+        match *self {
+            Self::None => {
+                *self = Self::One(origin);
+                true
+            }
+            Self::One(first) if first != origin => {
+                *self = Self::Two(first, origin);
+                true
+            }
+            Self::One(_) | Self::Two(_, _) => false,
+        }
+    }
+
+    fn origin_other_than(self, node: ScopeId) -> Option<ScopeId> {
+        match self {
+            Self::None => None,
+            Self::One(first) => (first != node).then_some(first),
+            Self::Two(first, second) => Some(if first != node { first } else { second }),
+        }
+    }
+}
+
+fn propagate_attributions(
+    adjacency: &Adjacency,
+    state: &mut [Attribution],
+    stack: &mut Vec<(ScopeId, ScopeId)>,
+) {
+    while let Some((current, origin)) = stack.pop() {
+        for &target in &adjacency[current.index()] {
+            if state[target.index()].record(origin) {
+                stack.push((target, origin));
+            }
+        }
+    }
 }
 
 fn lookup_identity(
@@ -372,6 +461,11 @@ impl OrderingRelationships {
     }
 }
 
+/// A list of `(package, origin)` pairs returned by multi-source filtering
+/// traversals, where `origin` is a seed package responsible for reaching
+/// `package`.
+pub type AttributedPackages = Vec<(PackageName, PackageName)>;
+
 /// Transitive package relationships used by package filtering.
 ///
 /// Dependency queries include the root JavaScript package's transitive internal
@@ -422,6 +516,150 @@ impl FilteringRelationships {
             include_ids(&mut members, &self.0.root_ordering_inputs);
         }
         Ok(self.0.names_from_members(&members))
+    }
+
+    /// Returns the sorted, deduplicated union of
+    /// [`Self::transitive_dependents`] across all `packages` in a single
+    /// `O(V + E)` multi-source traversal.
+    ///
+    /// A seed package is included in the result only if it is a transitive
+    /// dependent of a *different* seed package (matching the union of
+    /// per-seed [`Self::transitive_dependents`] calls).
+    pub fn transitive_dependents_of(
+        &self,
+        packages: &[PackageName],
+    ) -> Result<Vec<PackageName>, RelationshipProjectionError> {
+        let seeds = self.0.ids(packages)?;
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let state = self.0.transitive_dependents_state(&seeds);
+        Ok(state
+            .iter()
+            .enumerate()
+            .filter_map(|(index, attr)| {
+                attr.origin_other_than(ScopeId(index))?;
+                Some(self.0.names[index].clone())
+            })
+            .collect())
+    }
+
+    /// Returns every `(dependency, origin)` pair in the union of
+    /// [`Self::transitive_dependencies`] across `packages` in a single
+    /// `O(V + E)` traversal, where `origin` is a seed in `packages` whose
+    /// transitive dependencies include `dependency` (`dependency != origin`).
+    pub fn transitive_dependencies_with_origins(
+        &self,
+        packages: &[PackageName],
+    ) -> Result<Vec<(PackageName, PackageName)>, RelationshipProjectionError> {
+        let seeds = self.0.ids(packages)?;
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state = vec![Attribution::None; self.0.names.len()];
+        let mut stack = Vec::with_capacity(seeds.len());
+        let mut root_inheritors: [Option<ScopeId>; 2] = [None, None];
+        for seed in seeds {
+            if state[seed.index()].record(seed) {
+                stack.push((seed, seed));
+                if self.0.inherits_root_inputs[seed.index()] {
+                    if root_inheritors[0].is_none() {
+                        root_inheritors[0] = Some(seed);
+                    } else if root_inheritors[1].is_none() {
+                        root_inheritors[1] = Some(seed);
+                    }
+                }
+            }
+        }
+        propagate_attributions(&self.0.ordering, &mut state, &mut stack);
+        for origin in root_inheritors.into_iter().flatten() {
+            for &root_dep in &self.0.root_ordering_inputs {
+                state[root_dep.index()].record(origin);
+            }
+        }
+        Ok(self.0.attributed_pairs(&state))
+    }
+
+    /// Returns every `(dependent, origin)` pair in the union of
+    /// [`Self::transitive_dependents`] across `packages` in a single
+    /// `O(V + E)` traversal, where `origin` is a seed in `packages` whose
+    /// transitive dependents include `dependent` (`dependent != origin`).
+    pub fn transitive_dependents_with_origins(
+        &self,
+        packages: &[PackageName],
+    ) -> Result<Vec<(PackageName, PackageName)>, RelationshipProjectionError> {
+        let seeds = self.0.ids(packages)?;
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let state = self.0.transitive_dependents_state(&seeds);
+        Ok(self.0.attributed_pairs(&state))
+    }
+
+    /// Computes both [`Self::transitive_dependents_with_origins`] and the union
+    /// of [`Self::dependency_closure`] over each seed's transitive dependents
+    /// (with valid seed attribution) in two `O(V + E)` traversals total.
+    pub fn dependents_and_dependency_closure_with_origins(
+        &self,
+        packages: &[PackageName],
+    ) -> Result<(AttributedPackages, AttributedPackages), RelationshipProjectionError> {
+        let seeds = self.0.ids(packages)?;
+        if seeds.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let state = self.0.transitive_dependents_state(&seeds);
+        let dependents = self.0.attributed_pairs(&state);
+
+        let mut dep_origin: Vec<Option<ScopeId>> = vec![None; self.0.names.len()];
+        let mut stack = Vec::with_capacity(dependents.len());
+        let mut root_inheritor_origin: Option<ScopeId> = None;
+
+        for (idx, attr) in state.iter().enumerate() {
+            let node = ScopeId(idx);
+            if let Some(origin) = attr.origin_other_than(node) {
+                dep_origin[idx] = Some(origin);
+                stack.push((node, origin));
+                if root_inheritor_origin.is_none() && self.0.inherits_root_inputs[idx] {
+                    root_inheritor_origin = Some(origin);
+                }
+            }
+        }
+
+        while let Some((current, origin)) = stack.pop() {
+            for &target in &self.0.ordering[current.index()] {
+                if dep_origin[target.index()].is_none() {
+                    dep_origin[target.index()] = Some(origin);
+                    stack.push((target, origin));
+                    if root_inheritor_origin.is_none()
+                        && self.0.inherits_root_inputs[target.index()]
+                    {
+                        root_inheritor_origin = Some(origin);
+                    }
+                }
+            }
+        }
+
+        if let Some(origin) = root_inheritor_origin {
+            for &root_dep in &self.0.root_ordering_inputs {
+                if dep_origin[root_dep.index()].is_none() {
+                    dep_origin[root_dep.index()] = Some(origin);
+                }
+            }
+        }
+
+        let dependent_dependencies = dep_origin
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, origin)| {
+                let origin = origin?;
+                Some((
+                    self.0.names[idx].clone(),
+                    self.0.names[origin.index()].clone(),
+                ))
+            })
+            .collect();
+
+        Ok((dependents, dependent_dependencies))
     }
 }
 
@@ -1049,5 +1287,140 @@ mod tests {
             projections.filtering().dependency_closure(&[]),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn multi_source_filtering_methods_match_per_seed_oracle() {
+        for with_js_root in [false, true] {
+            let projections = fixture(with_js_root);
+            let filtering = projections.filtering();
+            let seed_sets: Vec<Vec<PackageName>> = vec![
+                vec![],
+                names(&["app"]),
+                names(&["transitive"]),
+                names(&["prod", "transitive"]),
+                names(&["cycle-a"]),
+                names(&["cycle-a", "cycle-a"]),
+                names(&["cycle-a", "cycle-b"]),
+                names(&["root-lib"]),
+                names(&["root-lib", "disconnected"]),
+                names(&["root-lib", "prod", "cycle-a"]),
+                vec![PackageName::Root, name("prod")],
+                names(&["disconnected", "optional"]),
+            ];
+
+            for seeds in &seed_sets {
+                // Oracle: transitive_dependents_of & transitive_dependents_with_origins
+                let mut expected_dependents = std::collections::BTreeSet::new();
+                let mut expected_dep_deps = std::collections::BTreeSet::new();
+                let mut expected_deps = std::collections::BTreeSet::new();
+                for seed in seeds {
+                    let seed_deps = filtering.transitive_dependencies(seed).unwrap();
+                    expected_deps.extend(seed_deps);
+                    let seed_dependents = filtering.transitive_dependents(seed).unwrap();
+                    if !seed_dependents.is_empty() {
+                        expected_dep_deps
+                            .extend(filtering.dependency_closure(&seed_dependents).unwrap());
+                    }
+                    expected_dependents.extend(seed_dependents);
+                }
+
+                let actual_dependents = filtering.transitive_dependents_of(seeds).unwrap();
+                assert_eq!(
+                    actual_dependents,
+                    expected_dependents.iter().cloned().collect::<Vec<_>>(),
+                    "with_js_root={with_js_root}, seeds={seeds:?}"
+                );
+
+                let actual_deps_with_origins = filtering
+                    .transitive_dependencies_with_origins(seeds)
+                    .unwrap();
+                assert_eq!(
+                    actual_deps_with_origins
+                        .iter()
+                        .map(|(dep, _)| dep.clone())
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected_deps,
+                    "deps mismatch with_js_root={with_js_root}, seeds={seeds:?}"
+                );
+                for (dep, origin) in &actual_deps_with_origins {
+                    assert!(seeds.contains(origin));
+                    assert_ne!(dep, origin);
+                    assert!(
+                        filtering
+                            .transitive_dependencies(origin)
+                            .unwrap()
+                            .contains(dep),
+                        "{dep} is not a transitive dependency of attributed origin {origin}"
+                    );
+                }
+
+                let actual_dependents_with_origins =
+                    filtering.transitive_dependents_with_origins(seeds).unwrap();
+                let (combined_dependents, combined_dep_deps) = filtering
+                    .dependents_and_dependency_closure_with_origins(seeds)
+                    .unwrap();
+                assert_eq!(actual_dependents_with_origins, combined_dependents);
+                assert_eq!(
+                    combined_dependents
+                        .iter()
+                        .map(|(d, _)| d.clone())
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected_dependents
+                );
+                for (dependent, origin) in &combined_dependents {
+                    assert!(seeds.contains(origin));
+                    assert_ne!(dependent, origin);
+                    assert!(
+                        filtering
+                            .transitive_dependents(origin)
+                            .unwrap()
+                            .contains(dependent),
+                        "{dependent} is not a transitive dependent of attributed origin {origin}"
+                    );
+                }
+
+                assert_eq!(
+                    combined_dep_deps
+                        .iter()
+                        .map(|(d, _)| d.clone())
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected_dep_deps
+                );
+                for (pkg, origin) in &combined_dep_deps {
+                    assert!(seeds.contains(origin));
+                    let origin_dependents = filtering.transitive_dependents(origin).unwrap();
+                    assert!(!origin_dependents.is_empty());
+                    assert!(
+                        filtering
+                            .dependency_closure(&origin_dependents)
+                            .unwrap()
+                            .contains(pkg),
+                        "{pkg} is not in dependency_closure(transitive_dependents({origin}))"
+                    );
+                }
+            }
+
+            let unknown = name("missing");
+            assert_eq!(
+                filtering.transitive_dependents_of(&[name("app"), unknown.clone()]),
+                Err(RelationshipProjectionError::UnknownPackage(unknown.clone()))
+            );
+            assert_eq!(
+                filtering.transitive_dependencies_with_origins(&[name("app"), unknown.clone()]),
+                Err(RelationshipProjectionError::UnknownPackage(unknown.clone()))
+            );
+            assert_eq!(
+                filtering.transitive_dependents_with_origins(&[name("app"), unknown.clone()]),
+                Err(RelationshipProjectionError::UnknownPackage(unknown.clone()))
+            );
+            assert_eq!(
+                filtering.dependents_and_dependency_closure_with_origins(&[
+                    name("app"),
+                    unknown.clone()
+                ]),
+                Err(RelationshipProjectionError::UnknownPackage(unknown))
+            );
+        }
     }
 }
