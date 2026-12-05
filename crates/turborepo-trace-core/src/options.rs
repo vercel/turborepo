@@ -47,6 +47,12 @@ pub struct TraceOptions {
     /// results, for safety (optionally resolve every `exports` condition).
     /// Off by default.
     pub all_conditions: bool,
+    /// Follow every condition branch of the `exports` and `imports` of a
+    /// first-party package (a workspace member, the importing file's own
+    /// package): which branch a test run takes is decided by the runner's
+    /// configuration. For a graph that test selection is made from. Off by
+    /// default.
+    pub first_party_branches: bool,
     /// Build target such as `linux/amd64`, `darwin/arm64`, `linux/x64/musl` or
     /// a Rust triple. Languages read the parsed form through
     /// [`TraceOptions::platform()`].
@@ -91,6 +97,7 @@ impl Default for TraceOptions {
             ignore: Vec::new(),
             conditions: Vec::new(),
             all_conditions: false,
+            first_party_branches: false,
             target: None,
             platform: None,
             all_targets: false,
