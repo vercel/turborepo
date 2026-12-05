@@ -239,6 +239,9 @@ fn tracer_for(
         .include_types(opts.include_types)
         .conditions(opts.conditions.iter().cloned())
         .all_conditions(opts.all_conditions)
+        // The graph is what tests are selected from, whatever conditions their
+        // runners resolve with.
+        .first_party_branches(true)
         .max_glob(opts.max_glob)
         .all_targets(opts.all_targets)
         .threads(opts.threads);

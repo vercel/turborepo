@@ -5886,3 +5886,111 @@ fn a_dependency_built_by_tsc_selects_through_the_project_alone() {
         assert_selects(&selected, &[], &[JEST_TOTAL, JEST_GREET]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Conditional `exports` and `imports` of a workspace package: which branch a
+// run takes is decided by its environment (`jsdom` adds `browser`), by
+// `customExportConditions`, by a docblock, by vite's `resolve.conditions`. An
+// import of the package depends on the file behind every branch.
+
+/// `trace_jest` with `math` exporting one file per condition, and `app`
+/// loading a `#platform` of its own by condition. With `linked`, the
+/// workspace is installed (the package manager's link to `math`).
+#[cfg(unix)]
+fn conditional_exports_fixture(linked: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let edit = |path: &str, f: &dyn Fn(&mut serde_json::Value)| {
+        let path = dir.path().join(path);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        f(&mut json);
+        fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    };
+    edit("packages/math/package.json", &|json| {
+        json["exports"] = serde_json::json!({
+            ".": {
+                "types": "./dist/index.d.ts",
+                "browser": "./src/browser.js",
+                "special": { "import": "./src/special.mjs", "default": "./src/special.js" },
+                "default": "./src/index.js"
+            }
+        });
+    });
+    edit("packages/app/package.json", &|json| {
+        json["imports"] = serde_json::json!({
+            "#platform": { "browser": "./src/platform.browser.js", "default": "./src/platform.js" }
+        });
+    });
+    for (path, text) in [
+        (
+            "packages/math/src/browser.js",
+            "module.exports = require(\"./index.js\");\n",
+        ),
+        (
+            "packages/math/src/special.js",
+            "module.exports = require(\"./index.js\");\n",
+        ),
+        (
+            "packages/math/src/special.mjs",
+            "export * from \"./index.js\";\n",
+        ),
+        (
+            "packages/app/src/platform.js",
+            "module.exports = \"node\";\n",
+        ),
+        (
+            "packages/app/src/platform.browser.js",
+            "module.exports = \"browser\";\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    let greet = dir.path().join("packages/app/src/greet.js");
+    let text = fs::read_to_string(&greet).unwrap();
+    fs::write(&greet, format!("require(\"#platform\");\n{text}")).unwrap();
+    if linked {
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math"))
+            .unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_an_export_condition_of_a_workspace_package_selects_its_importers() {
+    for linked in [true, false] {
+        let dir = conditional_exports_fixture(linked);
+        for changed in [
+            "packages/math/src/browser.js",
+            "packages/math/src/special.js",
+            "packages/math/src/special.mjs",
+            "packages/math/src/index.js",
+        ] {
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(
+                selected.contains(JEST_TOTAL),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+            assert!(
+                !selected.contains(JEST_GREET),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_an_import_condition_of_a_package_selects_its_importers() {
+    let dir = conditional_exports_fixture(true);
+    for changed in [
+        "packages/app/src/platform.browser.js",
+        "packages/app/src/platform.js",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL, JEST_ADD]);
+    }
+}
