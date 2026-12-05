@@ -152,9 +152,11 @@ fn a_build_script_reads_where_its_task_runs() {
             // tests above the task (the one that loads the script is above it too, through
             // the package's manifest).
             v(&[SCRIPT, WEB]),
-            // Named as if the test ran the script, nobody was selected: the string counted
-            // for the test's package and for the reader's.
-            v(&[]),
+            // Named as if the test ran the script, the string counts for the test's
+            // package and for the reader's, not for the task's. The tests above the task
+            // are selected all the same: a task that writes its outputs with a script
+            // reads its whole package.
+            v(&[SCRIPT, WEB]),
             // The same path in the test's package: the script does not run there. The
             // test that loads the script itself runs it in its own directory, and the
             // test above a task whose command changes directory keeps the answer from

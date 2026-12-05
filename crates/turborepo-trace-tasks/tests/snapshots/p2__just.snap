@@ -200,6 +200,13 @@ expression: "render(&set, &root, &[\"just\"])"
         "lang": "js"
       }
     ],
+    "memberships": [
+      {
+        "dir": ".",
+        "pattern": "**",
+        "reason": "outputs written by a script"
+      }
+    ],
     "definition": [
       "scripts/gen.js"
     ]
