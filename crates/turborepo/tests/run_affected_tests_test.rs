@@ -2403,3 +2403,211 @@ fn a_changed_fixture_that_an_installed_helper_reads_runs_the_test() {
 
     assert!(!drops_the_flag_test(dir));
 }
+
+/// A transformer of the package that reads every file of the directory its
+/// options name, and puts what it read into the code of each test file.
+const TRANSFORMER_THAT_READS_A_DIRECTORY: &str = "const fs = require(\"node:fs\");\nconst path = \
+                                                  require(\"node:path\");\nmodule.exports = {\n  \
+                                                  process(src, filename, options) {\n    const \
+                                                  dir = options.transformerConfig.dir;\n    let \
+                                                  read = \"\";\n    for (const file of \
+                                                  fs.readdirSync(dir)) read += \
+                                                  fs.readFileSync(path.join(dir, file), \
+                                                  \"utf8\").trim();\n    return { code: \
+                                                  src.replace(/__READ__/g, read) };\n  },\n};\n";
+
+/// Whether the runner of `math#test` drops the flag test in a run whose
+/// transformer `transformer` is handed options that name `directory`: the
+/// plugin does not look at the directories in the options of a transformer
+/// that the document lists among `inputs`.
+fn drops_the_flag_test_with_transformer_options(
+    dir: &Path,
+    transformer: &str,
+    directory: &str,
+) -> bool {
+    if !drops_the_flag_test(dir) {
+        return false;
+    }
+    let (inputs, directories, _) = reading(dir, "math#test", "jest", &[]).expect("a document");
+    inputs.iter().any(|listed| listed == transformer)
+        && !directories.iter().any(|listed| listed == directory)
+}
+
+/// The options of a transformer of the package name a directory of source
+/// files in the package, and the transformer reads each file of it for
+/// every test file it compiles. A change of one of them runs the tests.
+#[test]
+#[ignore = "probe: the directories in the options of a transformer that is an input are not looked \
+            at, and nothing else keeps the tests for a source file that only the transformer reads"]
+fn a_changed_source_file_of_a_directory_in_a_transformers_options_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/jest.config.js",
+        &jest_config(
+            "transform: { \"\\\\.js$\": [path.join(__dirname, \"tools/transform.js\"), { dir: \
+             path.join(__dirname, \"macros\") }] }",
+        ),
+    );
+    write(
+        dir,
+        "packages/math/tools/transform.js",
+        TRANSFORMER_THAT_READS_A_DIRECTORY,
+    );
+    write(dir, "packages/math/macros/m.js", "// good\n");
+    flag_test(dir, "\"__READ__\"");
+    commit(dir);
+    write(dir, "packages/math/macros/m.js", "// bad\n");
+
+    assert!(!drops_the_flag_test_with_transformer_options(
+        dir,
+        "packages/math/tools/transform.js",
+        "packages/math/macros"
+    ));
+}
+
+/// The same with a directory of data files outside the package, at the top
+/// of the repository.
+#[test]
+#[ignore = "probe: the directories in the options of a transformer that is an input are not looked \
+            at, and a file of a directory outside the package has no other guard"]
+fn a_changed_file_of_a_directory_outside_the_package_in_a_transformers_options_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/jest.config.js",
+        &jest_config(
+            "transform: { \"\\\\.js$\": [path.join(__dirname, \"tools/transform.js\"), { dir: \
+             path.join(__dirname, \"../../schema\") }] }",
+        ),
+    );
+    write(
+        dir,
+        "packages/math/tools/transform.js",
+        TRANSFORMER_THAT_READS_A_DIRECTORY,
+    );
+    write(dir, "schema/a.graphql", "good\n");
+    flag_test(dir, "\"__READ__\"");
+    commit(dir);
+    write(dir, "schema/a.graphql", "bad\n");
+
+    assert!(!drops_the_flag_test_with_transformer_options(
+        dir,
+        "packages/math/tools/transform.js",
+        "schema"
+    ));
+}
+
+/// A test that starts a formatter on the sources of its package, as tests
+/// of generated code do. The formatter finds its configuration by name, in
+/// the package or above it; the test runs for a change of that file.
+fn formatter_test(dir: &Path) {
+    write(
+        dir,
+        "packages/math/test/flag.test.js",
+        "const { execFileSync } = require(\"node:child_process\");\nconst path = \
+         require(\"node:path\");\ntest(\"flag\", () => {\n  execFileSync(process.execPath, \
+         [require.resolve(\"prettier/bin/prettier.cjs\"), \"--check\", \"src\"], { cwd: \
+         path.join(__dirname, \"..\") });\n});\n",
+    );
+}
+
+#[test]
+#[ignore = "probe: the stated assumption about tools outside a test run, for a test that starts \
+            the tool itself"]
+fn a_changed_formatter_configuration_runs_the_test_that_starts_the_formatter() {
+    for file in ["packages/math/.prettierrc", ".prettierrc"] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        formatter_test(dir);
+        write(dir, file, "{}\n");
+        commit(dir);
+        write(dir, file, "{ \"semi\": false }\n");
+
+        assert!(!drops_the_flag_test(dir), "{file}");
+    }
+}
+
+/// The formatter also reads `.editorconfig`, which no line of the run and
+/// no list of the reference names.
+#[test]
+#[ignore = "probe: a new .editorconfig changes what a formatter that a test starts accepts, and \
+            narrows silently"]
+fn a_changed_editorconfig_runs_the_test_that_starts_the_formatter() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    formatter_test(dir);
+    commit(dir);
+    write(
+        dir,
+        ".editorconfig",
+        "root = true\n[*]\nindent_style = tab\n",
+    );
+
+    assert!(!drops_the_flag_test(dir));
+}
+
+/// A package of the workspace has a `main` and a `browser` field and no
+/// `exports`. The vite configuration takes `browser` first
+/// (`resolve.mainFields`) and compiles the package itself
+/// (`server.deps.inline`), so the test loads `browser.js`. It runs for a
+/// change of that file.
+#[test]
+#[ignore = "probe: the selection resolves a workspace package without `exports` by `main`, and \
+            vitest by the main fields of the configuration"]
+fn a_changed_file_behind_a_main_field_of_the_vite_configuration_runs_the_test() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/palette/package.json",
+        "{ \"name\": \"@acme/palette\", \"version\": \"1.0.0\", \"private\": true, \"main\": \
+         \"./main.cjs\", \"browser\": \"./browser.js\" }\n",
+    );
+    write(
+        dir,
+        "packages/palette/main.cjs",
+        "module.exports = { v: \"good\" };\n",
+    );
+    write(
+        dir,
+        "packages/palette/browser.js",
+        "export const v = \"good\";\n",
+    );
+    replace(
+        dir,
+        "packages/colors/package.json",
+        "\"test-tools\": \"*\"",
+        "\"@acme/palette\": \"*\",\n    \"test-tools\": \"*\"",
+    );
+    write(
+        dir,
+        "packages/colors/vitest.config.ts",
+        "import { turboTrace } from \"@turbo/trace/vitest\";\nimport { defineConfig } from \
+         \"vitest/config\";\nconst mainFields = [\"browser\", \"module\", \"main\"];\nexport \
+         default defineConfig({ resolve: { mainFields }, ssr: { resolve: { mainFields } }, \
+         plugins: [turboTrace()], test: { include: [\"test/**/*.test.ts\"], server: { deps: { \
+         inline: [/@acme/] } } } });\n",
+    );
+    write(
+        dir,
+        "packages/colors/test/flag.test.ts",
+        "import { expect, test } from \"vitest\";\nimport * as palette from \
+         \"@acme/palette\";\ntest(\"flag\", () => { expect(String((palette as \
+         any).v)).not.toBe(\"bad\"); });\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/palette/browser.js",
+        "export const v = \"bad\";\n",
+    );
+
+    assert!(
+        !dropped(dir, "colors#test", &[])
+            .iter()
+            .any(|file| file == "packages/colors/test/flag.test.ts")
+    );
+}

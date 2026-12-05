@@ -417,6 +417,25 @@ describe("a preloaded module of an installed package", () => {
     expect(verdict()).toBeUndefined();
   });
 
+  // Probe: pnpm applies a patch of the repository to the package
+  // (`patchedDependencies`). The entry under `packages` stays a registry
+  // one, the directory of the store is `<name>@<version>_patch_hash=...`,
+  // and the code that is preloaded is the patched one.
+  it.skip("is refused when a patch of the repository changes the package", () => {
+    const store =
+      "node_modules/.pnpm/linked@1.0.0_patch_hash=abc/node_modules/linked";
+    install(store, "linked");
+    symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
+    mkdirSync(cwd(), { recursive: true });
+    writeFileSync(
+      join(repo, "pnpm-lock.yaml"),
+      "lockfileVersion: '9.0'\n\npatchedDependencies:\n  linked@1.0.0:\n    hash: abc\n    path: tools/linked.patch\n\nimporters:\n\n  .:\n    dependencies:\n      linked:\n        specifier: 1.0.0\n        version: 1.0.0(patch_hash=abc)\n\npackages:\n\n  linked@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  linked@1.0.0(patch_hash=abc): {}\n"
+    );
+    expect(
+      nodeOptions(["-r", "linked/register"], [], repo, cwd(), vouched)
+    ).toContain(refused);
+  });
+
   it("is accepted by yarn's lockfile", () => {
     install("node_modules/observe", "observe");
     mkdirSync(cwd(), { recursive: true });

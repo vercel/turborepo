@@ -781,6 +781,27 @@ describe("turbo-trace-has-work", () => {
         );
       });
 
+      // Probe: the file that stands for a run without affected tests has
+      // a test without an assertion. A setup file that wants one in every
+      // test fails it, and the run with it, where the run without the
+      // plugin passes.
+      it.skip("passes a run it emptied when a setup file wants an assertion in every test", () => {
+        writeFileSync(
+          join(repo, "jest/assertions.js"),
+          "beforeEach(() => { expect.hasAssertions(); });\n"
+        );
+        const result = configured(
+          "assertions",
+          "setupFilesAfterEnv: ['<rootDir>/assertions.js']",
+          { inputs: ["jest/assertions.js"] },
+          ["b.test"]
+        );
+        expect(result.output).toContain(
+          "no test file of this run is affected by the change"
+        );
+        expect(result).toMatchObject({ ran: [], status: 0 });
+      });
+
       /** Jest, started by a program of its own with `args`. */
       const started = (args: string[], set: Record<string, string>) => {
         const cwd = join(repo, "jest");
