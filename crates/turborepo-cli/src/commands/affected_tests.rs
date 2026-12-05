@@ -22,7 +22,7 @@
 //! when it selects every test.
 //!
 //! The selection is made once for the run, for the frameworks of the tasks
-//! it can narrow.
+//! it can narrow. `TURBO_AFFECTED_TESTS=0` switches all of it off for a run.
 //!
 //! The changes are those `turbo trace affected` reads without arguments: from
 //! `TURBO_SCM_BASE` (else the base of the pull request in GitHub Actions,
@@ -47,6 +47,17 @@ use super::affected_test_runners;
 /// The framework of `turbo trace` whose tests `cargo test` runs.
 const CARGO_TEST: &str = "cargo-test";
 
+/// The environment variable that switches the narrowing off for a run:
+/// with `0`, `false` or `off`, every task runs every test.
+const SWITCH: &str = "TURBO_AFFECTED_TESTS";
+
+/// Whether `value`, the value of [`SWITCH`], switches the narrowing off.
+fn switched_off(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        ["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
+    })
+}
+
 /// Narrows test tasks with the selection of `turbo trace affected`.
 pub(crate) struct TraceAffectedTests {
     /// Where turbo was invoked.
@@ -67,7 +78,7 @@ impl AffectedTests for TraceAffectedTests {
         scripts: &[PackageScript<'_>],
     ) -> HashMap<TaskId<'static>, Narrowed> {
         let mut narrowed = HashMap::new();
-        if turborepo_trace::supported().is_err() {
+        if switched_off(env::var(SWITCH).ok().as_deref()) || turborepo_trace::supported().is_err() {
             return narrowed;
         }
         let cargo: Vec<&InferredCommand<'_>> = tasks
@@ -84,7 +95,13 @@ impl AffectedTests for TraceAffectedTests {
             cache_dir: cx.cache_dir,
         };
         // The scripts whose test runner applies a selection itself.
-        let runners = affected_test_runners::runner_tasks(cx, &repo, scripts);
+        let mut runners = affected_test_runners::runner_tasks(cx, &repo, scripts);
+        // A selection of the user's: the runners read that one, and its
+        // digest says what they run.
+        if let Some(path) = affected_test_runners::user_selection_path() {
+            affected_test_runners::user_selection(cx, &path, &runners, &mut narrowed);
+            runners.clear();
+        }
         if cargo.is_empty() && runners.is_empty() {
             return narrowed;
         }
@@ -286,7 +303,19 @@ mod tests {
             run_all: false,
             run_whole: Vec::new(),
             unselected: Vec::new(),
+            changed_paths: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_switch() {
+        for off in ["0", "false", "FALSE", "off", " no "] {
+            assert!(switched_off(Some(off)), "{off}");
+        }
+        for on in ["", "1", "true", "on", "yes"] {
+            assert!(!switched_off(Some(on)), "{on}");
+        }
+        assert!(!switched_off(None));
     }
 
     #[test]

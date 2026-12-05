@@ -14,99 +14,184 @@
 //!
 //! - everything it is known to start is a run of jest or vitest in its own
 //!   package (no other task, no runner the trace lists no tests of, no launch
-//!   it cannot map), and
+//!   it cannot map),
 //! - the configuration of one of these runs loads the plugin of `@turbo/trace`
-//!   (`turborepo_trace_frameworks::selectionplugin`).
+//!   (`turborepo_trace_frameworks::selectionplugin`), and
+//! - the script names no configuration but the one the runner finds in the
+//!   package by itself: that one is the configuration the trace reads the
+//!   package's tests with.
 //!
-//! [`ScriptRuns::only_tests`] says more: the script is one command, that
-//! command is the runner or a workspace binary around it, and nothing in the
-//! command makes the runner do something besides running tests. Only then is
-//! not starting the task the same as starting it with no test file selected.
-//!
-//! No graph is read or built: the scripts of the packages asked for are
-//! analyzed, as the graph store analyzes them for a package.
+//! No graph is read or built. Only the scripts that can start a runner are
+//! analyzed, as the graph store analyzes them for a package: a script whose
+//! text names `jest` or `vitest`, or a binary of a workspace package
+//! ([`may_start_runner`]). For a run without such a script nothing is read
+//! but, at most, the manifests of the workspace's packages for their
+//! binaries.
 
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
+use rayon::prelude::*;
 use turborepo_trace_frameworks::selectionplugin;
 use turborepo_trace_tasks::{
     Options, Task,
-    registry::Recognition,
-    sources::Workspace,
+    sources::{Workspace, read_json},
     spec::{TaskId, TestRun},
 };
 
 use crate::api::Repo;
+
+/// A script of a package.
+#[derive(Clone, Copy, Debug)]
+pub struct Script<'a> {
+    /// The directory of its package relative to the repository root,
+    /// `/`-separated and empty for the root.
+    pub dir: &'a str,
+    /// Its name (`test`).
+    pub name: &'a str,
+    /// Its text (`jest --ci`).
+    pub text: &'a str,
+}
 
 /// The runs of a script whose runner applies a selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptRuns {
     /// The frameworks of the script's runs (`jest`, `vitest`), sorted.
     pub frameworks: Vec<String>,
-    /// Whether the script does nothing but run these tests: see the module
-    /// docs.
-    pub only_tests: bool,
 }
 
-/// For each script of `scripts` (the directory of its package relative to
-/// the repository root, `/`-separated and empty for the root; and its name):
-/// its runs, when it starts a test runner that applies a selection. `None`
-/// for every other script, and for every script off Unix.
-pub fn selection_runs(repo: &Repo<'_>, scripts: &[(String, String)]) -> Vec<Option<ScriptRuns>> {
-    if crate::api::supported().is_err() || scripts.is_empty() {
+/// For each script of `scripts`: its runs, when it starts a test runner that
+/// applies a selection. `None` for every other script, and for every script
+/// off Unix.
+pub fn selection_runs(repo: &Repo<'_>, scripts: &[Script<'_>]) -> Vec<Option<ScriptRuns>> {
+    if crate::api::supported().is_err() {
         return vec![None; scripts.len()];
     }
-    let root = repo.root.as_std_path();
-    let workspace = Workspace::from_roots(root, crate::adapter::member_dirs(repo.packages));
-    // The tasks of a package, analyzed once.
-    let mut analyzed: BTreeMap<String, Vec<Task>> = BTreeMap::new();
-    scripts
-        .iter()
-        .map(|(dir, name)| {
-            let rel = if dir.is_empty() { "." } else { dir.as_str() };
-            let package = workspace.packages.iter().find(|p| p.rel == rel)?;
-            let tasks = analyzed.entry(rel.to_owned()).or_insert_with(|| {
-                turborepo_trace_tasks::analyze_package(&workspace, package, &Options::default())
-            });
-            let task = tasks.iter().find(|task| {
-                matches!(&task.id, TaskId::Script { package, name: script }
-                    if package == rel && script == name)
-            })?;
-            script_runs(task, &package.dir)
+    selection_runs_in(
+        repo.root.as_std_path(),
+        crate::adapter::member_dirs(repo.packages),
+        scripts,
+    )
+}
+
+/// The directory of a package, and the runs of its scripts by name.
+type PackageRuns<'a> = (&'a str, Vec<(String, Option<ScriptRuns>)>);
+
+fn selection_runs_in(
+    root: &Path,
+    members: &[String],
+    scripts: &[Script<'_>],
+) -> Vec<Option<ScriptRuns>> {
+    // The binaries of the workspace's packages, read when a script names
+    // neither runner.
+    let binaries = OnceLock::new();
+    let binaries = || binaries.get_or_init(|| workspace_binaries(root, members));
+    let candidates: Vec<usize> = (0..scripts.len())
+        .filter(|&i| may_start_runner(scripts[i].text, &binaries))
+        .collect();
+    let mut out = vec![None; scripts.len()];
+    if candidates.is_empty() {
+        return out;
+    }
+    let workspace = Workspace::from_roots_with(root, members, &|manifest| read_json(manifest));
+    // One analysis per package, on several threads.
+    let mut dirs: Vec<&str> = candidates.iter().map(|&i| scripts[i].dir).collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    let analyzed: Vec<PackageRuns<'_>> = dirs
+        .par_iter()
+        .map(|dir| {
+            let dir: &str = dir;
+            let rel = if dir.is_empty() { "." } else { dir };
+            let runs = workspace
+                .packages
+                .iter()
+                .find(|package| package.rel == rel)
+                .map(|package| {
+                    turborepo_trace_tasks::analyze_package(&workspace, package, &Options::default())
+                        .iter()
+                        .filter_map(|task| match &task.id {
+                            TaskId::Script { package: of, name } if of == rel => {
+                                Some((name.clone(), script_runs(task, &package.dir)))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (dir, runs)
+        })
+        .collect();
+    for i in candidates {
+        let script = &scripts[i];
+        out[i] = analyzed
+            .iter()
+            .find(|(dir, _)| *dir == script.dir)
+            .and_then(|(_, runs)| runs.iter().find(|(name, _)| name == script.name))
+            .and_then(|(_, runs)| runs.clone());
+    }
+    out
+}
+
+/// The names of the binaries (`bin` of `package.json`) of the packages in
+/// `members` and of the root package.
+fn workspace_binaries(root: &Path, members: &[String]) -> BTreeSet<String> {
+    members
+        .par_iter()
+        .map(|dir| root.join(dir))
+        .chain(rayon::iter::once(root.to_path_buf()))
+        .flat_map_iter(|dir| {
+            let manifest = dir.join("package.json");
+            // Most packages have no binary: their manifests are not parsed.
+            let json = std::fs::read(&manifest)
+                .ok()
+                .filter(|bytes| find(bytes, b"\"bin\"").is_some())
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            let Some(json) = json else {
+                return Vec::new();
+            };
+            match &json["bin"] {
+                serde_json::Value::Object(binaries) => binaries.keys().cloned().collect(),
+                // One binary, named like the package without its scope.
+                serde_json::Value::String(_) => json["name"]
+                    .as_str()
+                    .map(|name| name.rsplit('/').next().unwrap_or(name).to_owned())
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            }
         })
         .collect()
 }
 
-/// The recognizers of a command that is a test runner with a plugin, or a
-/// binary of a workspace package around one.
-const RUNNERS: &[&str] = &["jest", "vitest", "bin-wrapper", "bin-forward"];
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
 
-/// Characters that make a script more than one command of plain words.
-const SHELL_SYNTAX: [char; 12] = ['$', '`', '(', ')', '<', '>', '&', '|', ';', '\n', '{', '}'];
-
-/// Arguments with which a runner does something besides running tests
-/// (prints, clears a cache, writes a coverage report, keeps running).
-const MORE_THAN_TESTS: &[&str] = &[
-    "--showConfig",
-    "--listTests",
-    "--clearCache",
-    "--init",
-    "--version",
-    "--help",
-    "--coverage",
-    "--collectCoverage",
-    "--watch",
-    "--watchAll",
-    "--ui",
-    "bench",
-    "typecheck",
-    "list",
-    "related",
-    "init",
-];
+/// Whether the text of a script can start jest or vitest: a word of it is
+/// the runner (also by a path, `node_modules/.bin/jest`), or a binary of a
+/// workspace package, which can wrap one. Every other script starts no
+/// runner that the task model would find in its own package, so it is not
+/// analyzed: a script that runs another script, or another program.
+fn may_start_runner<'b>(text: &str, binaries: &dyn Fn() -> &'b BTreeSet<String>) -> bool {
+    let words = || {
+        text.split(|c: char| c.is_whitespace() || "\"'`;&|()=".contains(c))
+            .filter(|word| !word.is_empty())
+    };
+    // The runner by its name, in any part of a path
+    // (`node_modules/jest/bin/jest.js`).
+    let runner = |part: &str| {
+        let name = part.split_once('.').map_or(part, |(name, _)| name);
+        selectionplugin::module_of(name).is_some()
+    };
+    words().any(|word| word.split('/').any(runner))
+        || words().any(|word| binaries().contains(word.rsplit('/').next().unwrap_or(word)))
+}
 
 fn script_runs(task: &Task, package_dir: &Path) -> Option<ScriptRuns> {
     let mut runs: Vec<(&str, &Path)> = Vec::new();
@@ -129,29 +214,27 @@ fn script_runs(task: &Task, package_dir: &Path) -> Option<ScriptRuns> {
     };
     let named = named_config(line, package_dir);
     let loads = |framework: &str, dir: &Path| {
-        named
-            .clone()
-            .or_else(|| selectionplugin::config_in_dir(framework, dir))
-            .is_some_and(|config| selectionplugin::loaded_by(framework, &config))
+        let found = selectionplugin::config_in_dir(framework, dir)?;
+        // A configuration the command names is the one the runner reads. The
+        // trace reads the package's tests with the one found in the package:
+        // with another one, what it says of them is not about this run.
+        match &named {
+            Some(Some(named)) if !same_file(named, &found) => return None,
+            Some(None) => return None,
+            _ => {}
+        }
+        selectionplugin::loaded_by(framework, &found).then_some(())
     };
-    if !runs.iter().any(|(framework, dir)| loads(framework, dir)) {
+    if !runs
+        .iter()
+        .any(|(framework, dir)| loads(framework, dir).is_some())
+    {
         return None;
     }
     let mut frameworks: Vec<String> = runs.iter().map(|(f, _)| (*f).to_owned()).collect();
     frameworks.sort();
     frameworks.dedup();
-    let only_tests = !line.contains(SHELL_SYNTAX)
-        && matches!(task.commands.as_slice(), [command]
-            if command.recognition != Recognition::Unknown
-                && command.recognizer.is_some_and(|r| RUNNERS.contains(&r)))
-        && wrapped_tools(task).all(|tool| selectionplugin::module_of(tool).is_some())
-        && !line
-            .split_whitespace()
-            .any(|word| MORE_THAN_TESTS.contains(&word.split('=').next().unwrap_or(word)));
-    Some(ScriptRuns {
-        frameworks,
-        only_tests,
-    })
+    Some(ScriptRuns { frameworks })
 }
 
 /// Whether two paths name one directory, also through a link on the way.
@@ -160,32 +243,25 @@ fn same_directory(a: &Path, b: &Path) -> bool {
         || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The tools that the binaries of workspace packages in the task's commands
-/// start, as the recognizer of such a binary reports each of them (`` `x`
-/// runs `tsc` (inferred from ...) ``). A binary that starts `tsc` and then
-/// the runner does more than run the tests.
-fn wrapped_tools(task: &Task) -> impl Iterator<Item = &str> {
-    task.spec.uncertainties.iter().filter_map(|uncertainty| {
-        let (_, rest) = uncertainty.detail.split_once("` runs `")?;
-        let (tool, rest) = rest.split_once('`')?;
-        rest.starts_with(" (inferred from ").then_some(tool)
-    })
+fn same_file(a: &Path, b: &Path) -> bool {
+    same_directory(a, b)
 }
 
-/// The configuration file the command names (`--config x`, `--config=x`, `-c
-/// x`), when it is a file.
-fn named_config(line: &str, package_dir: &Path) -> Option<PathBuf> {
+/// The configuration the command names (`--config x`, `--config=x`, `-c x`):
+/// `None` when it names none, `Some(None)` when what it names is no file
+/// (JSON text, a computed value).
+fn named_config(line: &str, package_dir: &Path) -> Option<Option<PathBuf>> {
     let mut words = line.split_whitespace();
     let mut named = None;
     while let Some(word) = words.next() {
         if let Some(path) = word.strip_prefix("--config=") {
             named = Some(path);
         } else if matches!(word, "--config" | "-c") {
-            named = words.next();
+            named = Some(words.next().unwrap_or_default());
         }
     }
     let path = turborepo_trace_core::fs::normalize(&package_dir.join(named?));
-    path.is_file().then_some(path)
+    Some(path.is_file().then_some(path))
 }
 
 #[cfg(test)]
@@ -262,41 +338,41 @@ mod tests {
         dir
     }
 
+    /// The runs of the `test` scripts of the packages `names`.
     fn runs(root: &Path, names: &[&str]) -> Vec<Option<ScriptRuns>> {
         let root = fs::canonicalize(root).unwrap();
         let members: Vec<String> = fs::read_dir(root.join("packages"))
             .unwrap()
             .map(|entry| format!("packages/{}", entry.unwrap().file_name().to_string_lossy()))
             .collect();
-        let workspace = Workspace::from_roots(&root, members);
-        names
+        let located: Vec<(String, String)> = names
             .iter()
             .map(|name| {
-                let rel = format!("packages/{name}");
-                let package = workspace.packages.iter().find(|p| p.rel == rel).unwrap();
-                let tasks = turborepo_trace_tasks::analyze_package(
-                    &workspace,
-                    package,
-                    &Options::default(),
-                );
-                let task = tasks
-                    .iter()
-                    .find(|task| task.name == "test")
-                    .unwrap_or_else(|| panic!("no test task in {name}"));
-                let result = script_runs(task, &package.dir);
-                eprintln!(
-                    "{name}: lines {:?} commands {:?} runs {:?} -> {result:?}",
-                    task.lines, task.commands, task.spec.runs
-                );
-                result
+                let dir = format!("packages/{name}");
+                let manifest: serde_json::Value = serde_json::from_slice(
+                    &fs::read(root.join(&dir).join("package.json")).unwrap(),
+                )
+                .unwrap();
+                (
+                    dir,
+                    manifest["scripts"]["test"].as_str().unwrap().to_owned(),
+                )
             })
-            .collect()
+            .collect();
+        let scripts: Vec<Script<'_>> = located
+            .iter()
+            .map(|(dir, text)| Script {
+                dir,
+                name: "test",
+                text,
+            })
+            .collect();
+        selection_runs_in(&root, &members, &scripts)
     }
 
-    fn some(framework: &str, only_tests: bool) -> Option<ScriptRuns> {
+    fn some(framework: &str) -> Option<ScriptRuns> {
         Some(ScriptRuns {
             frameworks: vec![framework.to_owned()],
-            only_tests,
         })
     }
 
@@ -315,12 +391,12 @@ mod tests {
         assert_eq!(
             runs(dir.path(), &["a", "b", "c", "d", "e", "f"]),
             [
-                some("jest", true),
-                some("jest", true),
-                some("vitest", true),
-                some("jest", true),
-                some("vitest", true),
-                some("jest", true),
+                some("jest"),
+                some("jest"),
+                some("vitest"),
+                some("jest"),
+                some("vitest"),
+                some("jest"),
             ]
         );
     }
@@ -336,16 +412,12 @@ mod tests {
         ]);
         assert_eq!(
             runs(dir.path(), &["a", "b", "c"]),
-            [
-                some("vitest", true),
-                some("jest", true),
-                some("vitest", false)
-            ]
+            [some("vitest"), some("jest"), some("vitest")]
         );
     }
 
     #[test]
-    fn a_binary_that_starts_more_than_the_runner() {
+    fn a_binary_that_starts_another_tool_too() {
         let vitest: &[(&str, &str)] = &[("vitest.config.ts", VITEST_PLUGIN)];
         let dir = repository(&[("a", "check-wrap", vitest)]);
         write(
@@ -362,7 +434,7 @@ mod tests {
              spawnSync(\"vitest\", [\"run\"], { stdio: \"inherit\" });\nprocess.exit(types.status \
              || tests.status);\n",
         );
-        assert_eq!(runs(dir.path(), &["a"]), [some("vitest", false)]);
+        assert_eq!(runs(dir.path(), &["a"]), [some("vitest")]);
     }
 
     #[test]
@@ -379,11 +451,11 @@ mod tests {
         assert_eq!(
             runs(dir.path(), &["a", "b", "c", "d", "e"]),
             [
-                some("jest", false),
-                some("jest", false),
-                some("vitest", false),
-                some("jest", false),
-                some("jest", false),
+                some("jest"),
+                some("jest"),
+                some("vitest"),
+                some("jest"),
+                some("jest"),
             ]
         );
     }
@@ -411,24 +483,106 @@ mod tests {
 
     #[test]
     fn the_configuration_the_command_names() {
+        let plain = "module.exports = {};\n";
         let dir = repository(&[
+            // The one the runner finds by itself.
             (
                 "a",
+                "jest --config jest.config.js",
+                &[("jest.config.js", JEST_PLUGIN)],
+            ),
+            (
+                "b",
+                "jest --config=./jest.config.js",
+                &[("jest.config.js", JEST_PLUGIN)],
+            ),
+            // Another one, with the plugin or without: the trace reads the
+            // package's tests with `jest.config.js`.
+            (
+                "c",
                 "jest --config jest.ci.config.js",
                 &[
-                    ("jest.config.js", "module.exports = {};\n"),
+                    ("jest.config.js", plain),
                     ("jest.ci.config.js", JEST_PLUGIN),
                 ],
             ),
             (
-                "b",
-                "jest --config=jest.ci.config.js",
+                "d",
+                "jest -c jest.ci.config.js",
                 &[
                     ("jest.config.js", JEST_PLUGIN),
-                    ("jest.ci.config.js", "module.exports = {};\n"),
+                    ("jest.ci.config.js", plain),
                 ],
             ),
+            // No file.
+            (
+                "e",
+                "jest --config {\"testMatch\":[\"**/*.js\"]}",
+                &[("jest.config.js", JEST_PLUGIN)],
+            ),
+            ("f", "jest --config", &[("jest.config.js", JEST_PLUGIN)]),
         ]);
-        assert_eq!(runs(dir.path(), &["a", "b"]), [some("jest", true), None]);
+        assert_eq!(
+            runs(dir.path(), &["a", "b", "c", "d", "e", "f"]),
+            [some("jest"), some("jest"), None, None, None, None]
+        );
+    }
+
+    #[test]
+    fn the_scripts_that_are_analyzed() {
+        let binaries: BTreeSet<String> = ["vt".to_owned(), "check".to_owned()].into();
+        let asked = std::cell::Cell::new(0);
+        let lookup = || {
+            asked.set(asked.get() + 1);
+            &binaries
+        };
+        for script in [
+            "jest",
+            "CI=1 jest --ci",
+            "pnpm exec vitest run",
+            "tsc --noEmit && ./node_modules/.bin/jest",
+            "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+        ] {
+            assert!(may_start_runner(script, &lookup), "{script}");
+        }
+        // A runner by its name asks for no binaries.
+        assert_eq!(asked.get(), 0);
+        for script in ["vt --run", "tsc --noEmit && check", "(cd . && vt)"] {
+            assert!(may_start_runner(script, &lookup), "{script}");
+        }
+        for script in [
+            "",
+            "tsc -p .",
+            "eslint .",
+            "pnpm run test:unit",
+            "node --test",
+            "next build",
+            "jester",
+            "vt2 --run",
+            "node scripts/jest-report.mjs",
+        ] {
+            assert!(!may_start_runner(script, &lookup), "{script}");
+        }
+    }
+
+    #[test]
+    fn the_binaries_of_the_workspace() {
+        let dir = repository(&[]);
+        let root = dir.path();
+        write(
+            root,
+            "packages/single/package.json",
+            "{\"name\":\"@acme/single\",\"bin\":\"cli.js\"}\n",
+        );
+        write(root, "packages/none/package.json", "{\"name\":\"none\"}\n");
+        let members = [
+            "packages/tools",
+            "packages/single",
+            "packages/none",
+            "packages/gone",
+        ]
+        .map(str::to_owned);
+        let names: Vec<String> = workspace_binaries(root, &members).into_iter().collect();
+        assert_eq!(names, ["jest-wrap", "single", "vitest-wrap"]);
     }
 }

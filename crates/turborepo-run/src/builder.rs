@@ -1503,6 +1503,7 @@ impl RunBuilder {
                     scm,
                     root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
                     cache_dir: &cache_dir,
+                    pass_through_args: &self.opts.run_opts.pass_through_args,
                 },
                 &mut engine,
             );

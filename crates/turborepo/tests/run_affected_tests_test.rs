@@ -109,9 +109,11 @@ fn combined(output: &Output) -> String {
     )
 }
 
-/// What a dry run says of each task: its hash and its command.
+/// What a dry run says of each task: its hash, its command, and the
+/// selection its runner is handed (the document's path and digest).
 struct Plan {
     tasks: BTreeMap<String, (String, String)>,
+    selections: BTreeMap<String, (String, String)>,
     stderr: String,
 }
 
@@ -126,16 +128,42 @@ impl Plan {
 }
 
 fn plan(dir: &Path, env: &[(&str, &str)]) -> Plan {
-    let output = turbo(dir, &["run", "test", "--dry-run=json"], env);
+    plan_with(dir, &[], env)
+}
+
+/// [`plan`] of a run with the pass-through arguments `arguments`.
+fn plan_with(dir: &Path, arguments: &[&str], env: &[(&str, &str)]) -> Plan {
+    let mut args = vec!["run", "test", "--dry-run=json"];
+    if !arguments.is_empty() {
+        args.push("--");
+        args.extend_from_slice(arguments);
+    }
+    let output = turbo(dir, &args, env);
     assert!(output.status.success(), "dry run failed: {output:?}");
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
-    let tasks = json["tasks"]
+    let planned: Vec<&serde_json::Value> = json["tasks"]
         .as_array()
         .expect("tasks array")
         .iter()
         // `test-tools` has no `test` script.
         .filter(|task| task["command"] != "<NONEXISTENT>")
+        .collect();
+    let selections = planned
+        .iter()
+        .filter_map(|task| {
+            let selection = task.get("testSelection")?;
+            Some((
+                task["taskId"].as_str()?.to_owned(),
+                (
+                    selection["path"].as_str()?.to_owned(),
+                    selection["digest"].as_str()?.to_owned(),
+                ),
+            ))
+        })
+        .collect();
+    let tasks = planned
+        .iter()
         .map(|task| {
             (
                 task["taskId"].as_str().expect("a task id").to_owned(),
@@ -149,22 +177,21 @@ fn plan(dir: &Path, env: &[(&str, &str)]) -> Plan {
     assert_eq!(tasks.keys().map(String::as_str).collect::<Vec<_>>(), TASKS);
     Plan {
         tasks,
+        selections,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
 
-/// The plan of a run that leaves every task alone: the runners are handed a
-/// selection by the user, so `turbo run` hands them none.
+/// The plan of a run that leaves every task alone: the narrowing is
+/// switched off.
 fn full_plan(dir: &Path) -> Plan {
-    let plan = plan(
-        dir,
-        &[("TURBO_TRACE_SELECTION", "/nonexistent/selection.json")],
-    );
+    let plan = plan(dir, &[("TURBO_AFFECTED_TESTS", "0")]);
     assert!(
         !plan.stderr.contains("affected tests:"),
         "nothing is narrowed: {}",
         plan.stderr
     );
+    assert!(plan.selections.is_empty(), "{:?}", plan.selections);
     plan
 }
 
@@ -184,11 +211,10 @@ fn commit(dir: &Path) {
 }
 
 /// A change of one source file of `math`: the jest task of `math` gets a
-/// document with its affected test file, the vitest tasks of `web` and
-/// `colors` (a script that is the runner, or a workspace binary around it)
-/// do not run, the tasks of `dates` and `shapes` (whose scripts do more than
-/// run the tests) run with a document that selects nothing, and the tasks of
-/// `text` and `plain`, whose runners load no plugin, are left alone.
+/// document with its affected test file, the tasks of `web`, `colors`,
+/// `dates` and `shapes` run with a document that selects none of their test
+/// files, and the tasks of `text` and `plain`, whose runners load no plugin,
+/// are left alone. Every script runs as it is written.
 #[test]
 fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
     let fixture = fixture();
@@ -201,8 +227,8 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
         "affected tests: math#test runs 1 of 2 test files",
         "affected tests: dates#test runs 0 of 2 test files",
         "affected tests: shapes#test runs 0 of 2 test files",
-        "affected tests: no test of web#test is selected; it does not run",
-        "affected tests: no test of colors#test is selected; it does not run",
+        "affected tests: web#test runs 0 of 2 test files",
+        "affected tests: colors#test runs 0 of 2 test files",
     ] {
         assert!(
             narrowed.stderr.contains(notice),
@@ -218,8 +244,12 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
         );
     }
 
-    // The commands of the scripts stay; a task without a selected test has
-    // none.
+    assert!(
+        !narrowed.stderr.contains("does not run"),
+        "a script always runs: {}",
+        narrowed.stderr
+    );
+    // The commands of the scripts stay, also without a selected test.
     assert_eq!(narrowed.command("math#test"), "jest");
     assert_eq!(narrowed.command("dates#test"), "echo checked && jest");
     assert_eq!(
@@ -228,10 +258,31 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
     );
     assert_eq!(narrowed.command("text#test"), "vitest run");
     assert_eq!(narrowed.command("plain#test"), "vitest run");
-    assert_eq!(narrowed.command("web#test"), "<OPT OUT>");
-    assert_eq!(narrowed.command("colors#test"), "<OPT OUT>");
-    assert_eq!(full.command("web#test"), "vitest run");
-    assert_eq!(full.command("colors#test"), "vitest-wrap --run");
+    assert_eq!(narrowed.command("web#test"), "vitest run");
+    assert_eq!(narrowed.command("colors#test"), "vitest-wrap --run");
+    for task in TASKS {
+        assert_eq!(narrowed.command(task), full.command(task), "{task}");
+    }
+
+    // The dry run names the document of each narrowed task: a file named by
+    // the digest that is part of the task's hash.
+    assert_eq!(
+        narrowed.selections.keys().collect::<Vec<_>>(),
+        [
+            "colors#test",
+            "dates#test",
+            "math#test",
+            "shapes#test",
+            "web#test"
+        ]
+    );
+    for (task, (path, digest)) in &narrowed.selections {
+        assert!(
+            path.ends_with(&format!(".turbo/trace/selections/{digest}.json")),
+            "{task}: {path}"
+        );
+        assert!(Path::new(path).is_file(), "{task}: {path}");
+    }
 
     // A narrowed task is not the task that runs every test.
     for task in [
@@ -267,10 +318,13 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
     ] {
         assert!(log.contains(line), "{line}: {log}");
     }
-    assert!(
-        !log.contains("dir=web"),
-        "the runner of a task without a selected test does not start: {log}"
-    );
+    // A task without a selected test file starts its runner all the same:
+    // the runner drops the files the document lists and runs any other.
+    let line = "runner=vitest dir=web \
+                selection={\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[],\"\
+                unselected\":[\"apps/web/test/format.test.ts\",\"apps/web/test/title.test.ts\"],\"\
+                total\":2}";
+    assert!(log.contains(line), "{line}: {log}");
 }
 
 /// Without a change, with a base that cannot be read and when the selection
@@ -344,7 +398,7 @@ fn a_change_elsewhere_keeps_the_hash_of_a_narrowed_task() {
     let full = full_plan(dir);
     let one = plan(dir, &[]);
     assert_ne!(one.hash("math#test"), full.hash("math#test"));
-    assert_eq!(one.command("web#test"), "<OPT OUT>");
+    assert_eq!(one.command("web#test"), "vitest run");
 
     // A change of `web` selects one of its tests, and none of `math`.
     edit(dir, "apps/web/src/title.ts");
@@ -423,6 +477,142 @@ fn a_runner_behind_a_workspace_binary_is_narrowed() {
     }
 }
 
+/// A changed manifest, lockfile or `turbo.json` can change what every test
+/// runs with (another version of the runner, another script): no script is
+/// narrowed then.
+#[test]
+fn a_changed_manifest_lockfile_or_turbo_json_narrows_nothing() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    edit(dir, "packages/math/src/add.js");
+    assert!(!plan(dir, &[]).selections.is_empty());
+    for file in [
+        "package.json",
+        "packages/text/package.json",
+        "package-lock.json",
+        "turbo.json",
+    ] {
+        let path = dir.join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        let changed = if file == "turbo.json" {
+            text.replace("\"test\": {}", "\"test\": { \"outputs\": [] }")
+        } else {
+            // One more key at the end of the object.
+            format!(
+                "{},\n  \"description\": \"changed\"\n}}\n",
+                text.trim_end().trim_end_matches('}').trim_end()
+            )
+        };
+        assert_ne!(changed, text, "{file}");
+        fs::write(&path, changed).unwrap();
+        let full = full_plan(dir);
+        let planned = plan(dir, &[]);
+        assert!(
+            planned.stderr.contains(&format!(
+                "affected tests: {file} changed; every test of the jest and vitest tasks runs"
+            )),
+            "{file}: {}",
+            planned.stderr
+        );
+        assert!(planned.selections.is_empty(), "{file}");
+        for task in TASKS {
+            assert_eq!(planned.hash(task), full.hash(task), "{file} {task}");
+        }
+        fs::write(&path, text).unwrap();
+    }
+    assert!(!plan(dir, &[]).selections.is_empty());
+}
+
+/// Pass-through arguments reach the runner and can make it another run
+/// (`--config`): no script is narrowed with them. The switch
+/// `TURBO_AFFECTED_TESTS=0` leaves every task alone too.
+#[test]
+fn pass_through_arguments_and_the_switch_narrow_nothing() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    edit(dir, "packages/math/src/add.js");
+    assert!(!plan(dir, &[]).selections.is_empty());
+
+    let with_arguments = plan_with(dir, &["--ci"], &[]);
+    let full = plan_with(dir, &["--ci"], &[("TURBO_AFFECTED_TESTS", "0")]);
+    assert!(with_arguments.selections.is_empty());
+    assert!(
+        !with_arguments.stderr.contains("affected tests:"),
+        "{}",
+        with_arguments.stderr
+    );
+    for task in TASKS {
+        assert_eq!(with_arguments.hash(task), full.hash(task), "{task}");
+    }
+    for off in ["0", "false", "off"] {
+        let switched = plan(dir, &[("TURBO_AFFECTED_TESTS", off)]);
+        assert!(switched.selections.is_empty(), "{off}");
+        assert!(!switched.stderr.contains("affected tests:"), "{off}");
+    }
+}
+
+/// A selection the user hands the runners (`TURBO_TRACE_SELECTION` set for
+/// `turbo`): `turbo run` makes none, and the digest of the user's document
+/// is part of the hash of the tasks whose runner reads it, and of no other.
+#[test]
+fn a_selection_of_the_user_is_hashed_for_the_tasks_that_read_it() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    edit(dir, "packages/math/src/add.js");
+    let full = full_plan(dir);
+    let document = |name: &str, unselected: &str| {
+        write(
+            dir,
+            &format!(".git/trace-cache-home/{name}"),
+            &format!(
+                "{{\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[],\"unselected\":[\"\
+                 {unselected}\"],\"total\":1}}\n"
+            ),
+        );
+        cache_home(dir).join(name).to_str().unwrap().to_owned()
+    };
+    let one = document("one.json", "packages/math/test/mul.test.js");
+    let other = document("other.json", "packages/math/test/add.test.js");
+
+    let planned = plan(dir, &[("TURBO_TRACE_SELECTION", one.as_str())]);
+    assert!(
+        !planned.stderr.contains("affected tests:"),
+        "the run makes no selection: {}",
+        planned.stderr
+    );
+    let with_plugin = [
+        "colors#test",
+        "dates#test",
+        "math#test",
+        "shapes#test",
+        "web#test",
+    ];
+    assert_eq!(planned.selections.keys().collect::<Vec<_>>(), with_plugin);
+    for task in with_plugin {
+        assert_ne!(planned.hash(task), full.hash(task), "{task}");
+        assert_eq!(planned.selections[task].0, one, "{task}");
+    }
+    for task in ["text#test", "plain#test"] {
+        assert_eq!(planned.hash(task), full.hash(task), "{task}");
+    }
+    // The same document is the same hash, another document another one.
+    let again = plan(dir, &[("TURBO_TRACE_SELECTION", one.as_str())]);
+    let another = plan(dir, &[("TURBO_TRACE_SELECTION", other.as_str())]);
+    for task in with_plugin {
+        assert_eq!(again.hash(task), planned.hash(task), "{task}");
+        assert_ne!(another.hash(task), planned.hash(task), "{task}");
+    }
+    // A document that cannot be read: the plugin runs every test.
+    let unreadable = plan(
+        dir,
+        &[("TURBO_TRACE_SELECTION", "/nonexistent/selection.json")],
+    );
+    assert!(unreadable.selections.is_empty());
+    for task in TASKS {
+        assert_eq!(unreadable.hash(task), full.hash(task), "{task}");
+    }
+}
+
 /// The result of a narrowed task is cached under the narrowed hash: the same
 /// selection of the same files is a hit, and the task that runs every test
 /// of the same files is a miss.
@@ -496,8 +686,6 @@ fn planned_command(dir: &Path, args: &[&str], task: &str) -> String {
 /// test file there, which jest runs and `turbo trace affected` selects,
 /// must not stop the task.
 #[test]
-#[ignore = "a task is not run although its runner takes a selected test file outside the package \
-            directory (roots on the command line)"]
 fn a_selected_test_file_outside_the_package_keeps_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -526,8 +714,6 @@ fn a_selected_test_file_outside_the_package_keeps_the_task() {
 /// The same with vitest: `include` of the configuration reaches a directory
 /// outside the package.
 #[test]
-#[ignore = "a task is not run although its runner takes a selected test file outside the package \
-            directory (vitest include)"]
 fn a_selected_test_file_that_include_reaches_outside_the_package_keeps_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -563,8 +749,6 @@ fn a_selected_test_file_that_include_reaches_outside_the_package_keeps_the_task(
 /// unselected. The plugin runs a file the document does not list, so the
 /// task must start.
 #[test]
-#[ignore = "a task is not run although its runner takes test files the selection does not list \
-            (the configuration the script names)"]
 fn test_files_the_selection_does_not_list_keep_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -600,8 +784,6 @@ fn test_files_the_selection_does_not_list_keep_the_task() {
 /// vitest's type tests (`typecheck.include`) are files the selection does
 /// not list.
 #[test]
-#[ignore = "a task is not run although its runner takes test files the selection does not list \
-            (vitest type tests)"]
 fn type_tests_the_selection_does_not_list_keep_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -637,7 +819,6 @@ fn type_tests_the_selection_does_not_list_keep_the_task() {
 /// Arguments after `--` reach the runner: `-- --config jest.e2e.config.js`
 /// makes jest run other test files than the script alone.
 #[test]
-#[ignore = "a task is not run although pass-through arguments make its runner take other test files"]
 fn pass_through_arguments_keep_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -677,8 +858,6 @@ fn pass_through_arguments_keep_the_task() {
 /// it. A task that does not run skips them too, and a failing `pretest`
 /// becomes a pass.
 #[test]
-#[ignore = "a task with pretest and posttest scripts is not run when no test file is selected: the \
-            hooks do not run either"]
 fn a_script_with_lifecycle_hooks_keeps_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -704,8 +883,6 @@ fn a_script_with_lifecycle_hooks_keeps_the_task() {
 /// A binary of a workspace package that checks something itself and writes a
 /// report before it starts the runner does more than run the tests.
 #[test]
-#[ignore = "a task whose workspace binary does work of its own before it starts the runner is not \
-            run when no test file is selected"]
 fn a_workspace_binary_that_does_work_of_its_own_keeps_the_task() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -733,8 +910,6 @@ fn a_workspace_binary_that_does_work_of_its_own_keeps_the_task() {
 /// what it runs is the user's selection. That result must not be replayed
 /// for a run of every test.
 #[test]
-#[ignore = "a result of the user's own selection is cached under the hash of a full run and \
-            replayed for one"]
 fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run() {
     let fixture = fixture();
     let dir = fixture.path();

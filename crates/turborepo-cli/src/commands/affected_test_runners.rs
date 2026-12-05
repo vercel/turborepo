@@ -1,27 +1,37 @@
 //! The test files of a jest or vitest task that a change can affect.
 //!
 //! A script of a package is the package's: `turbo run` does not change its
-//! command. A test runner can apply a selection itself, with the plugin of
-//! `@turbo/trace` for it (`withTurboTrace` for jest, `turboTrace()` for
-//! vitest). The plugin reads the document named by `TURBO_TRACE_SELECTION`
-//! and drops the test files the document lists as not selected. So the
-//! opt-in is the plugin: a task is narrowed only when
+//! command, and it always runs. A test runner can apply a selection itself,
+//! with the plugin of `@turbo/trace` for it (`withTurboTrace` for jest,
+//! `turboTrace()` for vitest). The plugin reads the document named by
+//! `TURBO_TRACE_SELECTION` and drops the test files the document lists as
+//! not selected; every other file runs. So the opt-in is the plugin: a task
+//! is narrowed only when
 //!
 //! - a package of the repository declares `@turbo/trace`,
 //! - everything its script starts is jest or vitest in its own package,
 //!   directly or through a binary of a workspace package that wraps the runner,
-//!   and
-//! - the runner's configuration loads the plugin.
+//! - the runner's configuration is the one in the package, and it loads the
+//!   plugin, and
+//! - the run has no pass-through arguments: they reach the runner, and can name
+//!   another configuration.
 //!
-//! The last two are answered by the task model of `turbo trace`
+//! The second and third are answered by the task model of `turbo trace`
 //! (`turborepo_trace::selection_runs`), not by the text of the script.
 //!
 //! | The selection, below the task's package | The task |
 //! |---|---|
-//! | Lists some test files as not selected, and selects others | Runs with a document of its own test files ([`Narrowed::Selection`]) |
-//! | Selects none, and the script is one command that only runs the tests | Does not run ([`Narrowed::Skip`]) |
-//! | Selects none, and the script does more | Runs with the document: the runner drops every file it lists |
+//! | Lists some test files as not selected | Runs with a document of its own test files ([`Narrowed::Selection`]): the runner drops those files, also when that is every file the document lists |
 //! | Lists no file as not selected, covers the package by a directory that runs whole, or selects every test | Runs as it is |
+//!
+//! A task is never left out: what a script does besides running the test
+//! files the selection knows (a `pretest` script, a binary that checks
+//! something first, test files of another configuration or outside the
+//! package) is not for the selection to say.
+//!
+//! No task is narrowed when a changed file steers what every test runs with
+//! and the selection does not follow it yet: a `package.json`, a lockfile of
+//! a JavaScript package manager, a `turbo.json` ([`steering_change`]).
 //!
 //! # The document of a task
 //!
@@ -36,6 +46,13 @@
 //!
 //! The documents are files of the graph directory (`.turbo/trace`), which is
 //! never a change of the repository, named by their digest.
+//!
+//! # A selection of the user's
+//!
+//! When `TURBO_TRACE_SELECTION` is set for `turbo` itself, the runners read
+//! that document and `turbo run` makes none. What a runner with the plugin
+//! runs then depends on the document, so its digest is part of the hash of
+//! each such task ([`user_selection`]).
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -48,7 +65,7 @@ use sha2::{Digest, Sha256};
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::affected_tests::{AffectedTestsContext, Narrowed, PackageScript};
 use turborepo_task_id::TaskId;
-use turborepo_trace::{Repo, RunnerSelection};
+use turborepo_trace::{Repo, RunnerSelection, Script};
 use turborepo_types::{TEST_SELECTION_ENV_VAR, TestSelection};
 
 /// The package of the runner plugins.
@@ -57,6 +74,9 @@ const PLUGIN_PACKAGE: &str = "@turbo/trace";
 /// Where the documents are, below the repository root: in the graph
 /// directory of `turbo trace`.
 const SELECTIONS_DIR: &str = ".turbo/trace/selections";
+
+/// More tasks than this without a selected test file are said in one line.
+const MANY_TASKS: usize = 10;
 
 /// A document nothing wrote or read for this long is removed.
 const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -69,14 +89,11 @@ pub(crate) struct RunnerTask<'a> {
     /// The directory of the task's package, relative to the repository root
     /// and `/`-separated (empty: the root).
     dir: String,
-    /// Whether the script does nothing but run these tests.
-    only_tests: bool,
 }
 
-/// The tasks of `scripts` that a selection can narrow: see the module docs.
-/// Empty when the user hands the runners a selection already
-/// (`TURBO_TRACE_SELECTION` is set for `turbo` itself), and when no package
-/// declares the plugins: nothing is read then.
+/// The tasks of `scripts` whose runner applies a selection: see the module
+/// docs. Empty, with nothing read, when no package declares the plugins and
+/// when the run has pass-through arguments.
 pub(crate) fn runner_tasks<'a>(
     cx: &AffectedTestsContext<'_>,
     repo: &Repo<'_>,
@@ -85,9 +102,9 @@ pub(crate) fn runner_tasks<'a>(
     if scripts.is_empty() {
         return Vec::new();
     }
-    if env::var_os(TEST_SELECTION_ENV_VAR).is_some_and(|value| !value.is_empty()) {
+    if !cx.pass_through_args.is_empty() {
         tracing::debug!(
-            "affected tests: {TEST_SELECTION_ENV_VAR} is set; the test runners read that selection"
+            "affected tests: the run has pass-through arguments; the scripts run as they are"
         );
         return Vec::new();
     }
@@ -112,29 +129,96 @@ pub(crate) fn runner_tasks<'a>(
             Some((task, directory.to_unix().to_string()))
         })
         .collect();
-    let asked: Vec<(String, String)> = located
+    let asked: Vec<Script<'_>> = located
         .iter()
-        .map(|(task, dir)| (dir.clone(), task.id.task().to_owned()))
+        .map(|(task, dir)| Script {
+            dir: dir.as_str(),
+            name: task.id.task(),
+            text: task.script,
+        })
         .collect();
-    // Synchronous file reads, on several packages.
+    // Synchronous file reads, on several threads.
     let runs =
         turborepo_rayon_compat::block_in_place(|| turborepo_trace::selection_runs(repo, &asked));
     let mut tasks: Vec<RunnerTask<'a>> = located
-        .into_iter()
+        .iter()
         .zip(runs)
         .filter_map(|((task, dir), runs)| {
-            let runs = runs?;
             Some(RunnerTask {
                 id: task.id,
-                frameworks: runs.frameworks,
-                dir,
-                only_tests: runs.only_tests,
+                frameworks: runs?.frameworks,
+                dir: dir.clone(),
             })
         })
         .collect();
     // The scripts come in no order: what is said of them does.
     tasks.sort_by_cached_key(|task| task.id.to_string());
     tasks
+}
+
+/// The value of `TURBO_TRACE_SELECTION` in the environment of `turbo`: the
+/// user hands the runners a selection.
+pub(crate) fn user_selection_path() -> Option<String> {
+    env::var(TEST_SELECTION_ENV_VAR)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// The selection the user hands the runners (`path`, the value of
+/// `TURBO_TRACE_SELECTION`), as part of the hash of each of `tasks`: the
+/// digest of the document. A relative path is the runner's, which starts in
+/// the task's package. A document that cannot be read is one the plugin
+/// reads no selection from: every test runs, and the task has the hash of
+/// the task that runs every test.
+pub(crate) fn user_selection(
+    cx: &AffectedTestsContext<'_>,
+    path: &str,
+    tasks: &[RunnerTask<'_>],
+    narrowed: &mut HashMap<TaskId<'static>, Narrowed>,
+) {
+    for task in tasks {
+        let document = cx.repo_root.as_std_path().join(&task.dir).join(path);
+        let Ok(bytes) = fs::read(&document) else {
+            tracing::debug!(
+                "affected tests: {TEST_SELECTION_ENV_VAR} names no readable file for {}",
+                task.id
+            );
+            continue;
+        };
+        narrowed.insert(
+            task.id.clone(),
+            Narrowed::Selection(TestSelection {
+                digest: format!("{:x}", Sha256::digest(&bytes)),
+                path: path.to_owned(),
+            }),
+        );
+    }
+}
+
+/// File names that steer what every test of a package, or of the
+/// repository, runs with: the manifests, the lockfiles of the JavaScript
+/// package managers, and turbo's configuration.
+const STEERING_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "turbo.json",
+    "turbo.jsonc",
+];
+
+/// The first of the changed paths that is one of [`STEERING_FILES`], in any
+/// directory. With such a change (another version of the runner, another
+/// script, another task configuration) the scripts run as they are.
+pub(crate) fn steering_change(changed_paths: &[String]) -> Option<&str> {
+    changed_paths
+        .iter()
+        .map(String::as_str)
+        .find(|path| STEERING_FILES.contains(&path.rsplit(['/', '\\']).next().unwrap_or(path)))
 }
 
 /// Narrows `tasks` with `selection`, and says so. A task that is left out
@@ -146,8 +230,20 @@ pub(crate) fn narrow(
     narrowed: &mut HashMap<TaskId<'static>, Narrowed>,
     note: &dyn Fn(String),
 ) {
+    if tasks.is_empty() {
+        return;
+    }
+    if let Some(path) = steering_change(&selection.changed_paths) {
+        note(format!(
+            "affected tests: {path} changed; every test of the jest and vitest tasks runs"
+        ));
+        return;
+    }
     let directory = cx.repo_root.as_std_path().join(SELECTIONS_DIR);
     remove_old_documents(&directory);
+    // The tasks without a selected test file, each with the number of test
+    // files its document lists: said together when they are many.
+    let mut none_selected: Vec<(&TaskId<'static>, usize)> = Vec::new();
     for task in tasks {
         let Some(document) = task_document(selection, &task.id.to_string(), &task.dir) else {
             tracing::debug!(
@@ -156,22 +252,18 @@ pub(crate) fn narrow(
             );
             continue;
         };
-        if document.files.is_empty() && document.run_whole.is_empty() && task.only_tests {
-            note(format!(
-                "affected tests: no test of {} is selected; it does not run",
-                task.id
-            ));
-            narrowed.insert(task.id.clone(), Narrowed::Skip);
-            continue;
-        }
         match write_document(&directory, &document) {
             Ok(test_selection) => {
-                note(format!(
-                    "affected tests: {} runs {} of {} test files",
-                    task.id,
-                    document.files.len(),
-                    document.total
-                ));
+                if document.files.is_empty() {
+                    none_selected.push((task.id, document.total));
+                } else {
+                    note(format!(
+                        "affected tests: {} runs {} of {} test files",
+                        task.id,
+                        document.files.len(),
+                        document.total
+                    ));
+                }
                 narrowed.insert(task.id.clone(), Narrowed::Selection(test_selection));
             }
             Err(error) => note(format!(
@@ -180,6 +272,16 @@ pub(crate) fn narrow(
                 task.id,
                 directory.display()
             )),
+        }
+    }
+    if none_selected.len() > MANY_TASKS {
+        note(format!(
+            "affected tests: {} tasks run 0 of their test files",
+            none_selected.len()
+        ));
+    } else {
+        for (id, total) in none_selected {
+            note(format!("affected tests: {id} runs 0 of {total} test files"));
         }
     }
 }
@@ -318,6 +420,7 @@ mod tests {
             run_all: false,
             run_whole: Vec::new(),
             unselected: unselected.iter().map(|path| (*path).to_owned()).collect(),
+            changed_paths: Vec::new(),
         }
     }
 
@@ -452,6 +555,34 @@ mod tests {
         let document = task_document(&none, "math#test", "packages/math").unwrap();
         assert!(document.files.is_empty());
         assert_eq!(document.total, 1);
+    }
+
+    #[test]
+    fn a_changed_file_that_steers_every_test() {
+        let paths = |paths: &[&str]| -> Vec<String> {
+            paths.iter().map(|path| (*path).to_owned()).collect()
+        };
+        for path in [
+            "package.json",
+            "packages/math/package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "turbo.json",
+            "apps/web/turbo.jsonc",
+        ] {
+            let changed = paths(&["packages/math/src/add.js", path]);
+            assert_eq!(steering_change(&changed), Some(path), "{path}");
+        }
+        let changed = paths(&[
+            "packages/math/src/add.js",
+            "packages/math/src/package.json.js",
+            "docs/turbo.json.md",
+            "packages/math/tsconfig.json",
+        ]);
+        assert_eq!(steering_change(&changed), None);
+        assert_eq!(steering_change(&[]), None);
     }
 
     #[test]

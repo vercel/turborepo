@@ -42,6 +42,8 @@ pub struct AffectedTestsContext<'a> {
     pub root_turbo_json: &'a AbsoluteSystemPath,
     /// The local cache directory of the run.
     pub cache_dir: &'a AbsoluteSystemPath,
+    /// The arguments after `--`, which every task's command gets.
+    pub pass_through_args: &'a [String],
 }
 
 /// A task of the run whose command a toolchain inferred.

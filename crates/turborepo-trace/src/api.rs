@@ -115,6 +115,11 @@ pub struct AffectedTests {
     /// `--json`; a file that is neither here nor in `items` is one the trace
     /// knows nothing about.
     pub unselected: Vec<String>,
+    /// The paths of the changed files the selection was made for, as the
+    /// change source lists them. Not part of `--json`; empty when every test
+    /// is selected because the changes could not be read.
+    #[serde(skip)]
+    pub changed_paths: Vec<String>,
 }
 
 impl AffectedTests {
@@ -349,15 +354,20 @@ fn selection(mut cmd: AffectedCmd) -> Result<Document, Error> {
 /// to `head`, or to the working tree: turbo's `SCM::changed_files` lists
 /// them (from the merge base to `head`, and from `head` to the working tree),
 /// with the status layer of [`ScmChanges`]. An error here, or later in the
-/// diff, selects every test. Returns the number of changed files.
+/// diff, selects every test. Returns the paths of the changed files.
 fn scm_changes(
     repo: &Repo<'_>,
     cmd: &mut AffectedCmd,
     base: Option<&str>,
     head: Option<&str>,
-) -> Result<usize, String> {
+) -> Result<Vec<String>, String> {
     let source = ScmChanges::new(repo.root, repo.scm, base, head);
-    let changed = source.changes()?.changes.len();
+    let changed = source
+        .changes()?
+        .changes
+        .iter()
+        .map(|change| change.path.clone())
+        .collect();
     cmd.change_source = Some(Arc::new(source));
     Ok(changed)
 }
@@ -431,7 +441,7 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
                 .iter()
                 .map(|f| abs(repo, f).to_string_lossy().into_owned())
                 .collect();
-            files.len()
+            files.clone()
         }
         Changes::Scm { base, head } => {
             match scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
@@ -444,7 +454,7 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
             }
         }
     };
-    if needs_change && changed == 0 {
+    if needs_change && changed.is_empty() {
         return Ok(Selection::Unknown("there is no change".to_owned()));
     }
     let doc = selection(cmd)?;
@@ -458,14 +468,13 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
             }
             return Err(Error::Failed(doc.reason.detail));
         }
-        return Ok(Selection::Tests(report(
-            repo,
-            req,
-            &doc,
-            Some(&doc.reason.detail),
-        )));
+        let mut tests = report(repo, req, &doc, Some(&doc.reason.detail));
+        tests.changed_paths = changed;
+        return Ok(Selection::Tests(tests));
     }
-    Ok(Selection::Tests(report(repo, req, &doc, None)))
+    let mut tests = report(repo, req, &doc, None);
+    tests.changed_paths = changed;
+    Ok(Selection::Tests(tests))
 }
 
 /// Every test, each with `AllTestsChanged { description }`.
@@ -656,6 +665,7 @@ fn report(
         run_all: all.is_some(),
         run_whole,
         unselected,
+        changed_paths: Vec::new(),
     }
 }
 

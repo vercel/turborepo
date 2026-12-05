@@ -402,6 +402,7 @@ mod tests {
             run_all: false,
             run_whole: vec![],
             unselected: vec![],
+            changed_paths: vec![],
             items: vec![],
         };
         assert_eq!(
@@ -416,6 +417,7 @@ mod tests {
             run_all: false,
             run_whole: vec!["packages/c/".into()],
             unselected: vec!["packages/a/other.test.ts".into()],
+            changed_paths: vec![],
             items: vec![
                 AffectedTest {
                     path: "packages/a/a.test.ts".into(),
@@ -495,6 +497,7 @@ mod tests {
                 run_all: false,
                 run_whole: vec![],
                 unselected: vec![],
+                changed_paths: vec![],
             }),
             ""
         );
