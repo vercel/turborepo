@@ -390,6 +390,8 @@ Report the code that cannot be analyzed statically, and the assumptions the sele
 turbo trace lint
 ```
 
+A warning is reported and does not fail the check. `tsconfig-base-not-found` is one: a `tsconfig.json` extends a package that is not installed, usually because the command ran before the package manager's install. The trace then cannot know what the base sets (`include`, `exclude`, the emit directories), so the `tsc` tasks that use the tsconfig read their whole package, and a change to any file of the package selects every test that depends on those tasks. The finding names the tsconfig, the base, and how many tests that is. Run `turbo trace` after the install. `--explain` and `turbo trace why` name the missing base on the path of a test that is selected this way.
+
 ### `--json`
 
 Print the findings as JSON.

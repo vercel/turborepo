@@ -166,6 +166,8 @@ const ROOT_LISTING: &str = "it lists or reads below the repository root";
 const DECLARED: &str =
     "a load with a computed target, bounded only by the packages its package declares";
 const ENV: &str = "an environment variable chooses the path";
+const TSCONFIG_BASE: &str = "a task on the path reads its whole package: a tsconfig base is not \
+                             installed (run after an install; `turbo trace lint` lists it)";
 
 /// What tells two witnesses of one entry apart: where the chain starts and by
 /// which kind of link.
@@ -277,7 +279,7 @@ impl Input<'_> {
                         _ => "import",
                     },
                 };
-                (link, None, vec![])
+                (link, self.missing_base(e).map(|_| TSCONFIG_BASE), vec![])
             }
             (None, Some(u)) => {
                 let site = g.path(u.node).to_owned();
@@ -307,6 +309,18 @@ impl Input<'_> {
             }
             (None, None) => ("import", None, vec![]),
         }
+    }
+
+    /// The task on the chain of `e` that reads its whole package because a
+    /// tsconfig base is not there, with its record
+    /// ([`output::missing_tsconfig_base`]).
+    fn missing_base(&self, e: &EntryResult) -> Option<(NodeId, String)> {
+        e.witness.iter().find_map(|&n| {
+            self.dg
+                .uncertainties(n)
+                .find(|u| output::missing_tsconfig_base(u.detail).is_some())
+                .map(|u| (n, u.detail.to_owned()))
+        })
     }
 
     /// The reference of `reader` that leads to `target`: its kind and how it is
@@ -394,6 +408,17 @@ impl Input<'_> {
                 line: r.1,
                 text: r.2.chars().take(200).collect(),
             }));
+        }
+        // A task that reads its whole package for want of a tsconfig base: its
+        // record names the base.
+        if class == Some(TSCONFIG_BASE)
+            && let Some((task, detail)) = self.missing_base(e)
+        {
+            code.push(Code {
+                file: g.path(task).to_owned(),
+                line: 0,
+                text: detail,
+            });
         }
         Witness {
             reason: reason_of(self.g, e),

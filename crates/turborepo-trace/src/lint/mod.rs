@@ -26,6 +26,7 @@ mod gocwd;
 mod output;
 mod patterns;
 mod suppress;
+pub(crate) mod tsbase;
 mod unconstrained;
 mod undeclared;
 
@@ -103,6 +104,10 @@ pub struct Cost {
     /// a package the load can reach. `exclusive` then counts the tests that
     /// reach no other such site and no open one.
     pub bounded: bool,
+    /// The tests are not on the floor: they depend on a task that reads its
+    /// whole package, so a change of any file of that package selects them.
+    /// `exclusive` then counts the tests that depend on no other such task.
+    pub package: bool,
 }
 
 /// One violation of a rule.
@@ -186,6 +191,13 @@ pub const RULES: &[Rule] = &[
                   are followed, a string of another package and the importers of a package that \
                   changes it in its init are assumed",
         run: gocwd::changes,
+    },
+    Rule {
+        name: "tsconfig-base-not-found",
+        default: Severity::Warn,
+        summary: "a tsconfig that extends a package that is not installed: the tasks that run \
+                  `tsc` with it read their whole package",
+        run: tsbase::missing,
     },
     Rule {
         name: "cwd-path-explained",
@@ -307,9 +319,10 @@ impl Ctx<'_, '_> {
     }
 }
 
-/// The cost of every `unconstrained-load` finding for `entries`, by file and
-/// line, as `lint` reports it: the summary of `why` shows it next to the
-/// constructs that are such findings (`crate::witness`).
+/// The cost of every `unconstrained-load` and `tsconfig-base-not-found`
+/// finding for `entries`, by file and line, as `lint` reports it: the summary
+/// of `why` shows it next to the constructs that are such findings
+/// (`crate::witness`).
 pub(crate) fn load_costs<'g>(
     root: &Path,
     graph: &'g Graph,
@@ -336,6 +349,7 @@ pub(crate) fn load_costs<'g>(
     unconstrained::loads(&ctx)
         .unwrap_or_default()
         .into_iter()
+        .chain(tsbase::missing(&ctx).unwrap_or_default())
         .filter_map(|f| Some(((f.file, f.line), f.cost?)))
         .collect()
 }
