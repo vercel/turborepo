@@ -136,6 +136,21 @@ pub enum LockTarget {
     Workspace(String),
 }
 
+/// Where the lockfile says the files of a dependency come from
+/// ([`Identities::lock_contents`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockContents {
+    /// A directory of the repository (repo-relative, `""` for the root): a
+    /// workspace package, or a package installed as a copy of a directory
+    /// (pnpm's `file:` and injected workspace packages).
+    Directory(String),
+    /// A package whose contents the entry pins with a content hash.
+    Pinned,
+    /// Nothing links the name, or the entry has no content hash: what an
+    /// installed copy holds is not known from the lockfile.
+    Unknown,
+}
+
 /// The lockfile names looked for at the repository root, in order.
 pub const LOCKFILES: &[&str] = &[
     "pnpm-lock.yaml",
@@ -365,10 +380,68 @@ impl Identities {
         }
     }
 
+    /// Where the files of dependency `name` of the workspace package at
+    /// `importer` come from according to the lockfile
+    /// ([`Identities::lock_resolve`] says which entry that is).
+    pub fn lock_contents(&self, importer: &str, name: &str) -> LockContents {
+        let Some(lock) = self.lock() else {
+            return LockContents::Unknown;
+        };
+        let imp = if importer.is_empty() { "." } else { importer };
+        match lock.resolve(imp, name).or_else(|| lock.resolve(".", name)) {
+            Some(turborepo_trace_lockfile::Resolved::Importer(i)) => {
+                LockContents::Directory(if i.path == "." {
+                    String::new()
+                } else {
+                    i.path.clone()
+                })
+            }
+            Some(turborepo_trace_lockfile::Resolved::Package(p)) => {
+                // pnpm: `resolution: {directory: <dir>, type: directory}`, relative to the
+                // lockfile.
+                if let Some(dir) = p
+                    .resolution
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("directory:"))
+                {
+                    return match repo_relative(dir) {
+                        Some(d) => LockContents::Directory(d),
+                        None => LockContents::Unknown,
+                    };
+                }
+                if p.integrity.is_some() {
+                    LockContents::Pinned
+                } else {
+                    LockContents::Unknown
+                }
+            }
+            _ => LockContents::Unknown,
+        }
+    }
+
     /// Forgets memoized identities (after the filesystem changed).
     pub fn clear(&self) {
         self.memo.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+/// A path relative to the lockfile as a normalized repo-relative directory
+/// (`""` for the root); `None` when it leaves the repository or is absolute.
+fn repo_relative(dir: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    if dir.starts_with('/') {
+        return None;
+    }
+    for seg in dir.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            s => out.push(s),
+        }
+    }
+    Some(out.join("/"))
 }
 
 /// Loads the lockfiles of every ecosystem: the JS lockfile at `root`

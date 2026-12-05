@@ -638,3 +638,59 @@ fn a_module_that_is_not_installed() {
         vec![(UncertaintyKind::UnresolvedSpecifier, "eve".to_owned())]
     );
 }
+
+#[test]
+fn a_directory_next_to_a_module_is_read_where_it_really_is() {
+    let read = |dir: &str| {
+        format!("{CJS}const fs = require('node:fs');\nfs.readdirSync(path.join({dir}));\n")
+    };
+    let eve = "path.dirname(require.resolve('eve/package.json'))";
+    // Inside the installed package the module was found in: nothing is expanded,
+    // and the record is the one of a package that is not installed, on an edge
+    // that names the package.
+    let r = run(true, "c.cjs", &read(&format!("{eve}, 'dist'")));
+    r.loads(&[], &["node_modules/eve/dist/inner.js"]);
+    assert!(
+        r.open
+            .iter()
+            .any(|(k, s)| *k == UncertaintyKind::UnresolvedSpecifier
+                && s == "require.resolve('eve/package.json')/../dist (in the installed package: \
+                         eve)"),
+        "{:?}",
+        r.open
+    );
+    assert!(
+        r.open
+            .iter()
+            .all(|(k, _)| *k == UncertaintyKind::UnresolvedSpecifier),
+        "{:?}",
+        r.open
+    );
+    // A relative part that climbs out of the package, into another one or into a
+    // package installed below it: the record stays open.
+    for rel in ["'..', 'dep'", "'node_modules', 'dep'"] {
+        let r = run(true, "c.cjs", &read(&format!("{eve}, {rel}")));
+        assert!(
+            r.open
+                .iter()
+                .any(|(k, _)| *k == UncertaintyKind::PatternTooBroad),
+            "{rel}: {:?}",
+            r.open
+        );
+    }
+    // A directory of the repository outside `node_modules`: its files.
+    let r = run(true, "c.cjs", &read(&format!("{eve}, '..', '..', 'other'")));
+    r.loads(&["other/x.js"], &["other/node_modules/dep/index.js"]);
+    assert!(r.open.is_empty(), "{:?}", r.open);
+    // A module that is not installed: an edge that names its package, for the
+    // lockfile entry of the importer to decide.
+    let r = run(false, "c.cjs", &read(&format!("{eve}, 'dist'")));
+    assert!(
+        r.open
+            .iter()
+            .any(|(k, s)| *k == UncertaintyKind::UnresolvedSpecifier
+                && s == "require.resolve('eve/package.json')/../dist (not installed: eve)"),
+        "{:?}",
+        r.open
+    );
+}

@@ -45,6 +45,37 @@ pub fn parse(spec: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
+const INSTALLED: &str = " (in the installed package: ";
+
+/// How the detail of a read next to a located module ends when it is neither
+/// expanded nor taken to stay in an installed package: the record is open, and
+/// `lint` reports it.
+pub const NOT_EXPANDED: &str = "is not expanded";
+
+/// How the detail of a read of a directory of an installed package ends when
+/// the lockfile does not say what the package holds: the record is open.
+pub const NOT_PINNED: &str = "so the files are not known";
+
+/// Whether `detail` is the record of a read next to a located module that
+/// nothing bounds by where the path goes ([`NOT_EXPANDED`], [`NOT_PINNED`]).
+pub fn is_unbounded_read(detail: &str) -> bool {
+    (detail.contains(" next to ") && detail.ends_with(NOT_EXPANDED)) || detail.ends_with(NOT_PINNED)
+}
+
+/// The specifier of the edge of a read of a directory inside an installed
+/// package, next to a module of it: `<text> (in the installed package:
+/// <package>)`. The record on it holds for a package whose contents the
+/// lockfile entry of the referencing file's importer pins; the store decides.
+pub fn installed_spec(text: &str, package: &str) -> String {
+    format!("{text}{INSTALLED}{package})")
+}
+
+/// The package of a specifier made by [`installed_spec`].
+pub fn parse_installed(spec: &str) -> Option<&str> {
+    let rest = spec.strip_suffix(')')?;
+    Some(&rest[rest.rfind(INSTALLED)? + INSTALLED.len()..])
+}
+
 /// How the detail of the record continues when the module is taken to be a
 /// registry package (after what [`open_detail`] keeps).
 pub const STAYS: &str = "; the ";
@@ -73,6 +104,17 @@ mod tests {
         assert_eq!(parse(&other), Some(("c", Some("/r/packages/p"))));
         assert_eq!(parse("require.resolve('c') (not installed)"), None);
         assert_eq!(parse("left-pad"), None);
+    }
+
+    #[test]
+    fn an_installed_specifier_round_trips() {
+        let s = installed_spec("require.resolve('@a/b/package.json')/../assets", "@a/b");
+        assert_eq!(parse_installed(&s), Some("@a/b"));
+        assert_eq!(parse(&s), None);
+        assert_eq!(
+            parse_installed("require.resolve('c')/../x (not installed: c)"),
+            None
+        );
     }
 
     #[test]

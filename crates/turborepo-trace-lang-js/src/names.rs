@@ -363,6 +363,9 @@ struct Group {
     file_anchor: bool,
     /// `__dirname = dirname(...)`.
     defines_dirname: bool,
+    /// For a `dirname` group: its argument is a resolver call with a literal
+    /// package specifier and nothing else ([`resolver_call_only`]).
+    of_module: bool,
     /// `__filename = fileURLToPath(...)`.
     defines_filename: bool,
     /// `(` after `resolve`: an absolute piece restarts the path.
@@ -380,6 +383,51 @@ struct Group {
     /// (indices into the collector's names): marked when the group is
     /// closed, unless the group is a literal path from the file's location.
     climbing: Vec<usize>,
+}
+
+/// Whether `rest`, the source after the `(` of a call, is exactly one resolver
+/// call with a literal package specifier and the closing bracket:
+/// `require.resolve('pkg/package.json'))`, `import.meta.resolve("@a/b"))`.
+///
+/// The specifier has to name a package: a relative or absolute one is a path
+/// from the file's location, and one with a scheme (`node:fs`) is no path.
+/// Anything else between the brackets (a second argument, a comment, a
+/// template) is not this form.
+fn resolver_call_only(rest: &[u8]) -> bool {
+    fn ws(b: &[u8]) -> &[u8] {
+        let n = b.iter().take_while(|c| c.is_ascii_whitespace()).count();
+        &b[n..]
+    }
+    fn word<'a>(b: &'a [u8], w: &[u8]) -> Option<&'a [u8]> {
+        ws(b).strip_prefix(w)
+    }
+    fn resolver(b: &[u8]) -> Option<&[u8]> {
+        word(b, b"require").or_else(|| word(word(word(b, b"import")?, b".")?, b"meta"))
+    }
+    let Some(b) = resolver(rest)
+        .and_then(|b| word(b, b"."))
+        .and_then(|b| word(b, b"resolve"))
+        .and_then(|b| word(b, b"("))
+        .map(ws)
+    else {
+        return false;
+    };
+    let Some((&quote, b)) = b.split_first().filter(|(q, _)| matches!(q, b'\'' | b'"')) else {
+        return false;
+    };
+    let Some(end) = b.iter().position(|&c| c == quote) else {
+        return false;
+    };
+    let spec = &b[..end];
+    let bare = spec
+        .first()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'@')
+        && !spec
+            .iter()
+            .any(|c| matches!(c, b'\\' | b':' | b'\n' | b'\r'));
+    bare && word(&b[end + 1..], b")")
+        .and_then(|b| word(b, b")"))
+        .is_some()
 }
 
 /// Where a literal path from the file's location leads, relative to the file's
@@ -663,7 +711,10 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
                 anchor = None;
                 out.uses.truncate(g.uses_from);
             }
-        } else {
+        } else if !g.of_module {
+            // (The directory of a module that the module system found is no step from
+            // the file's location or from any other value of the file: the step is
+            // applied to that module's path, which the resolver follows.)
             ups += 1;
         }
     }
@@ -937,6 +988,7 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
                 dirname,
                 idiom: dirname,
                 defines_dirname,
+                of_module: dirname && src.get(t.end as usize..).is_some_and(resolver_call_only),
                 defines_filename: callee == b"fileURLToPath"
                     && prev2.kind == TokKind::Assign
                     && ident(&hist[2], b"__filename"),
@@ -1526,6 +1578,31 @@ mod tests {
              dirname };",
         ] {
             assert_eq!(loc(src), (false, 0), "{src}");
+        }
+    }
+
+    #[test]
+    fn the_directory_of_a_resolved_module_is_no_parent_step() {
+        // The step is applied to the path of a module the module system found.
+        for src in [
+            "const d = path.dirname(require.resolve('pkg/package.json')); f(__dirname, d);",
+            "const d = dirname( require . resolve( \"@a/b/package.json\" ) ); f(__dirname, d);",
+            "const d = path.dirname(import.meta.resolve('pkg')); f(__dirname, d);",
+        ] {
+            assert_eq!(loc(src), (true, 0), "{src}");
+        }
+        // A relative or absolute request is a path from the file's location, and any
+        // other argument can be the location itself.
+        for src in [
+            "const d = path.dirname(require.resolve('./package.json')); f(__dirname, d);",
+            "const d = path.dirname(require.resolve('/abs/package.json')); f(__dirname, d);",
+            "const d = path.dirname(require.resolve(name)); f(__dirname, d);",
+            "const d = path.dirname(require.resolve('pkg', { paths: [p] })); f(__dirname, d);",
+            "const d = path.dirname(require.resolve('pkg') + x); f(__dirname, d);",
+            "const d = path.dirname(resolve('pkg')); f(__dirname, d);",
+            "const d = path.dirname(path.dirname(require.resolve('pkg'))); f(__dirname, d);",
+        ] {
+            assert_eq!(loc(src), (true, 1), "{src}");
         }
     }
 
