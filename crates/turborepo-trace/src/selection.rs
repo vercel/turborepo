@@ -276,6 +276,15 @@ pub(crate) struct Document {
     /// Per package, sorted by directory.
     #[serde(default)]
     pub(crate) packages: Vec<Package>,
+    /// The changed paths that matched no node, probe or membership of the
+    /// graph: files it knows no reader of (not part of the written
+    /// document).
+    #[serde(skip)]
+    pub(crate) unmatched: Vec<String>,
+    /// The changed paths that are nodes nothing in the graph reads (not part
+    /// of the written document).
+    #[serde(skip)]
+    pub(crate) unread: Vec<String>,
 }
 
 impl Document {
@@ -306,6 +315,8 @@ impl Document {
             frameworks,
             counts: Counts::default(),
             packages: Vec::new(),
+            unmatched: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -969,6 +980,18 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         frameworks: i.frameworks.to_vec(),
         counts,
         packages,
+        unmatched: i
+            .report
+            .unmatched
+            .iter()
+            .map(|change| change.path.clone())
+            .collect(),
+        unread: i
+            .report
+            .unread
+            .iter()
+            .map(|change| change.path.clone())
+            .collect(),
     }
 }
 

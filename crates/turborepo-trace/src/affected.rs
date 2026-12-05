@@ -1809,6 +1809,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
                         seed_count: report.seed_count,
                         reached_count: report.reached_count,
                         unmatched: Vec::new(),
+                        unread: Vec::new(),
                     };
                     turborepo_trace_graph::output::write_affected_explain(&dg, &single, out)?;
                     // Which exports changed, and which file reads one of them.

@@ -77,6 +77,7 @@ impl Alone {
             seed_count: 0,
             reached_count: 0,
             unmatched: Vec::new(),
+            unread: Vec::new(),
         });
         self.layers.last_mut()
     }

@@ -553,9 +553,11 @@ fn pass_through_arguments_and_the_switch_narrow_nothing() {
 
 /// A selection the user hands the runners (`TURBO_TRACE_SELECTION` set for
 /// `turbo`): `turbo run` makes none, and the digest of the user's document
-/// is part of the hash of the tasks whose runner reads it, and of no other.
+/// is part of the hash of every script of the run, whatever the script
+/// starts. A task that declares the variable in its `env` has the value in
+/// its hash and is left as it is.
 #[test]
-fn a_selection_of_the_user_is_hashed_for_the_tasks_that_read_it() {
+fn a_selection_of_the_user_is_hashed_for_every_script() {
     let fixture = fixture();
     let dir = fixture.path();
     edit(dir, "packages/math/src/add.js");
@@ -580,25 +582,15 @@ fn a_selection_of_the_user_is_hashed_for_the_tasks_that_read_it() {
         "the run makes no selection: {}",
         planned.stderr
     );
-    let with_plugin = [
-        "colors#test",
-        "dates#test",
-        "math#test",
-        "shapes#test",
-        "web#test",
-    ];
-    assert_eq!(planned.selections.keys().collect::<Vec<_>>(), with_plugin);
-    for task in with_plugin {
+    assert_eq!(planned.selections.keys().collect::<Vec<_>>(), TASKS);
+    for task in TASKS {
         assert_ne!(planned.hash(task), full.hash(task), "{task}");
         assert_eq!(planned.selections[task].0, one, "{task}");
-    }
-    for task in ["text#test", "plain#test"] {
-        assert_eq!(planned.hash(task), full.hash(task), "{task}");
     }
     // The same document is the same hash, another document another one.
     let again = plan(dir, &[("TURBO_TRACE_SELECTION", one.as_str())]);
     let another = plan(dir, &[("TURBO_TRACE_SELECTION", other.as_str())]);
-    for task in with_plugin {
+    for task in TASKS {
         assert_eq!(again.hash(task), planned.hash(task), "{task}");
         assert_ne!(another.hash(task), planned.hash(task), "{task}");
     }
@@ -610,6 +602,97 @@ fn a_selection_of_the_user_is_hashed_for_the_tasks_that_read_it() {
     assert!(unreadable.selections.is_empty());
     for task in TASKS {
         assert_eq!(unreadable.hash(task), full.hash(task), "{task}");
+    }
+
+    // The variable declared in `env`, as a repository that hands the runners
+    // a selection itself does: its value is in the hash, and nothing is
+    // added. The same value is the same hash, whatever the document holds.
+    replace(
+        dir,
+        "turbo.json",
+        "\"test\": {}",
+        "\"test\": { \"env\": [\"TURBO_TRACE_SELECTION\"] }",
+    );
+    let declared = plan(dir, &[("TURBO_TRACE_SELECTION", one.as_str())]);
+    assert!(declared.selections.is_empty(), "{:?}", declared.selections);
+    fs::copy(&other, &one).unwrap();
+    let rewritten = plan(dir, &[("TURBO_TRACE_SELECTION", one.as_str())]);
+    let renamed = plan(dir, &[("TURBO_TRACE_SELECTION", other.as_str())]);
+    for task in TASKS {
+        assert_eq!(rewritten.hash(task), declared.hash(task), "{task}");
+        assert_ne!(renamed.hash(task), declared.hash(task), "{task}");
+    }
+}
+
+/// A changed file that nothing in the graph reads, where a tool can read it
+/// without an import, leaves the task of its package with every test: a
+/// data file, a file directly in the package's directory. One directly in
+/// the root directory leaves every task. Documentation does not, and a
+/// source file further down that no test loads does not.
+#[test]
+fn a_changed_file_without_a_reader_narrows_nothing_in_its_package() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(dir, "packages/dates/data/rates.csv", "day,rate\n");
+    write(
+        dir,
+        "packages/colors/postcss.config.js",
+        "module.exports = {};\n",
+    );
+    write(dir, "apps/web/src/orphan.ts", "export const orphan = 1;\n");
+    write(dir, ".swcrc", "{}\n");
+    commit(dir);
+
+    edit(dir, "packages/math/src/add.js");
+    write(dir, "packages/math/README.md", "# math\n");
+    write(dir, "README.md", "# The repository\n");
+    write(dir, "apps/web/src/orphan.ts", "export const orphan = 2;\n");
+    let planned = plan(dir, &[]);
+    for notice in [
+        "affected tests: math#test runs 1 of 2 test files",
+        "affected tests: web#test runs 0 of 2 test files",
+    ] {
+        assert!(
+            planned.stderr.contains(notice),
+            "{notice}: {}",
+            planned.stderr
+        );
+    }
+
+    write(dir, "packages/dates/data/rates.csv", "day,rate\n1,2\n");
+    write(
+        dir,
+        "packages/colors/postcss.config.js",
+        "module.exports = { plugins: [] };\n",
+    );
+    let full = full_plan(dir);
+    let planned = plan(dir, &[]);
+    for notice in [
+        "affected tests: dates#test runs every test: packages/dates/data/rates.csv changed, and \
+         nothing says what reads it",
+        "affected tests: colors#test runs every test: packages/colors/postcss.config.js changed, \
+         and nothing says what reads it",
+    ] {
+        assert!(
+            planned.stderr.contains(notice),
+            "{notice}: {}",
+            planned.stderr
+        );
+    }
+    for task in ["dates#test", "colors#test"] {
+        assert!(!planned.selections.contains_key(task), "{task}");
+        assert_eq!(planned.hash(task), full.hash(task), "{task}");
+    }
+    for task in ["math#test", "web#test", "shapes#test"] {
+        assert!(planned.selections.contains_key(task), "{task}");
+    }
+
+    write(dir, ".swcrc", "{ \"jsc\": {} }\n");
+    let full = full_plan(dir);
+    let planned = plan(dir, &[]);
+    assert!(planned.selections.is_empty(), "{:?}", planned.selections);
+    for task in TASKS {
+        assert_eq!(planned.hash(task), full.hash(task), "{task}");
     }
 }
 
@@ -1001,8 +1084,6 @@ fn second_configuration(dir: &Path) {
 /// plugin. With real jest 29.7.0 a change of the second configuration's
 /// setup file that fails every test left the task green: 0 of 3 files ran.
 #[test]
-#[ignore = "g-rev2: `jest -ic x`, `jest -c=x` and `jest \"--config\" x` name another configuration \
-            and the task is narrowed with the selection of the package's own"]
 fn another_configuration_named_in_other_ways_narrows_nothing() {
     for script in [
         "jest -ic jest.alt.config.js",
@@ -1041,7 +1122,6 @@ fn another_configuration_named_in_other_ways_narrows_nothing() {
 /// narrows nothing; the same argument in the script does. With real jest a
 /// change of the setup file that fails every test left the task green.
 #[test]
-#[ignore = "g-rev2: a setup file the script hands jest changes and no test file of the task runs"]
 fn a_changed_setup_file_of_the_command_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1068,8 +1148,6 @@ fn a_changed_setup_file_of_the_command_runs_the_tests() {
 
 /// The script preloads a module into the runner (`NODE_OPTIONS=--require`).
 #[test]
-#[ignore = "g-rev2: a module the script preloads with NODE_OPTIONS changes and no test file of the \
-            task runs"]
 fn a_changed_preloaded_module_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1098,7 +1176,6 @@ fn a_changed_preloaded_module_runs_the_tests() {
 /// `babel.config.js`. The file is an input of the task: without the plugin
 /// its change runs every test.
 #[test]
-#[ignore = "g-rev2: the package's babel.config.js changes and no test file of the task runs"]
 fn a_changed_babel_configuration_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1123,8 +1200,6 @@ fn a_changed_babel_configuration_runs_the_tests() {
 /// task lists the test files of the packages, selected as tests of their
 /// own packages' runners. The same holds for a package inside a package.
 #[test]
-#[ignore = "g-rev2: the root runner's setup file changes and the test files of the packages it \
-            collects are dropped"]
 fn a_runner_that_collects_the_tests_of_other_packages_runs_them_for_its_own_setup() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1169,8 +1244,6 @@ fn a_runner_that_collects_the_tests_of_other_packages_runs_them_for_its_own_setu
 /// runs after the build. With real jest the task stayed green with 0 of 3
 /// files, with the output present and with it absent.
 #[test]
-#[ignore = "g-rev2: a test that loads the build output of a changed dependency (dependsOn ^build) \
-            is dropped"]
 fn a_test_of_the_build_output_of_a_changed_dependency_runs() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1230,8 +1303,8 @@ fn a_test_of_the_build_output_of_a_changed_dependency_runs() {
 /// made from the changed files alone. With real jest a test that fails for
 /// the new value did not run (0 of 3 files) and the task was cached green.
 #[test]
-#[ignore = "g-rev2: a task whose declared environment variable has a new value runs only the tests \
-            of the changed files"]
+#[ignore = "an assumption, stated in the reference: the tests that are not selected passed at the \
+            base of the changes in the same environment"]
 fn a_declared_environment_variable_is_not_a_file_change() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1259,8 +1332,6 @@ fn a_declared_environment_variable_is_not_a_file_change() {
 /// arguments, and with a script that names a configuration. The runner
 /// reads the user's selection all the same.
 #[test]
-#[ignore = "g-rev2: with pass-through arguments or a named configuration the user's selection \
-            reaches the runner and the task keeps the hash of a full run"]
 fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run_of_a_task_left_alone() {
     for named in [false, true] {
         let fixture = fixture();

@@ -120,6 +120,18 @@ pub struct AffectedTests {
     /// is selected because the changes could not be read.
     #[serde(skip)]
     pub changed_paths: Vec<String>,
+    /// Those of the changed files that the graph knows no reader of: no
+    /// node, no probe and no membership matched them. A documentation file
+    /// is one, and so is the configuration of a tool the trace does not
+    /// model. Not part of `--json`.
+    #[serde(skip)]
+    pub unmatched_changes: Vec<String>,
+    /// Those of the changed files that the graph holds as a file nothing
+    /// reads: a source file without an importer that is no test (a tool's
+    /// configuration in code, a script, an entry point). Not part of
+    /// `--json`.
+    #[serde(skip)]
+    pub unread_changes: Vec<String>,
 }
 
 impl AffectedTests {
@@ -666,6 +678,8 @@ fn report(
         run_whole,
         unselected,
         changed_paths: Vec::new(),
+        unmatched_changes: doc.unmatched.clone(),
+        unread_changes: doc.unread.clone(),
     }
 }
 

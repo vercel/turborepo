@@ -95,11 +95,18 @@ impl AffectedTests for TraceAffectedTests {
             cache_dir: cx.cache_dir,
         };
         // The scripts whose test runner applies a selection itself.
+        let started = std::time::Instant::now();
         let mut runners = affected_test_runners::runner_tasks(cx, &repo, scripts);
+        tracing::debug!(
+            "affected tests: {} of {} scripts start a runner with the plugin ({:?})",
+            runners.len(),
+            scripts.len(),
+            started.elapsed()
+        );
         // A selection of the user's: the runners read that one, and its
         // digest says what they run.
         if let Some(path) = affected_test_runners::user_selection_path() {
-            affected_test_runners::user_selection(cx, &path, &runners, &mut narrowed);
+            affected_test_runners::user_selection(cx, &path, scripts, &mut narrowed);
             runners.clear();
         }
         if cargo.is_empty() && runners.is_empty() {
@@ -129,6 +136,7 @@ impl AffectedTests for TraceAffectedTests {
         let selection = turborepo_rayon_compat::block_in_place(|| {
             turborepo_trace::affected_by_changes(&repo, &request)
         });
+        tracing::debug!("affected tests: selection made ({:?})", started.elapsed());
         let selection = match selection {
             Ok(Some(selection)) => selection,
             // Without a change there is nothing to select with, and asking
@@ -171,6 +179,7 @@ impl AffectedTests for TraceAffectedTests {
             narrowed.insert(task.id.clone(), result);
         }
         affected_test_runners::narrow(cx, &selection, &runners, &mut narrowed, &note);
+        tracing::debug!("affected tests: tasks narrowed ({:?})", started.elapsed());
         narrowed
     }
 }
@@ -304,6 +313,8 @@ mod tests {
             run_whole: Vec::new(),
             unselected: Vec::new(),
             changed_paths: Vec::new(),
+            unmatched_changes: Vec::new(),
+            unread_changes: Vec::new(),
         }
     }
 

@@ -59,6 +59,9 @@ pub struct PackageScript<'a> {
     pub id: &'a TaskId<'static>,
     /// The text of the script: `jest --ci`.
     pub script: &'a str,
+    /// The task's definition: what it depends on, and the environment
+    /// variables it declares.
+    pub definition: &'a TaskDefinition,
 }
 
 /// What a test task is narrowed to.
@@ -107,7 +110,11 @@ pub(crate) fn apply(
             .iter()
             .filter_map(|(id, definition)| {
                 let script = package_script(cx.package_graph, id, definition)?;
-                Some(PackageScript { id, script })
+                Some(PackageScript {
+                    id,
+                    script,
+                    definition,
+                })
             })
             .collect();
         if tasks.is_empty() && scripts.is_empty() {
