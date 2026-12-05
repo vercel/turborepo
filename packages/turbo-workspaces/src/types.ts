@@ -1,6 +1,13 @@
 import type { Logger } from "./logger";
 
-export type PackageManager = "npm" | "yarn" | "pnpm" | "bun" | "nub" | "aube";
+export type PackageManager =
+  | "npm"
+  | "yarn"
+  | "pnpm"
+  | "bun"
+  | "vlt"
+  | "nub"
+  | "aube";
 
 export interface Manager {
   name: PackageManager;
@@ -26,7 +33,7 @@ export interface Project {
     packageJson: string;
     lockfile: string;
     nodeModules: string;
-    // pnpm workspace config file
+    // workspace config file (pnpm-workspace.yaml, aube-workspace.yaml, vlt.json)
     workspaceConfig?: string;
   };
   workspaceData: {

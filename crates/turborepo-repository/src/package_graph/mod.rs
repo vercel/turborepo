@@ -2388,6 +2388,13 @@ mod test {
                 "bun-lock.patch",
                 "turbo-bump.patch",
             ),
+            (
+                PackageManager::Vlt,
+                "vlt",
+                "vlt-lock.json",
+                "vlt-lock.patch",
+                "turbo-bump.patch",
+            ),
         ];
 
         for (package_manager, pm_name, lockfile, dep_patch, root_patch) in cases {

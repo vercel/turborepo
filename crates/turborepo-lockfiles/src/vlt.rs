@@ -5,13 +5,18 @@
 //! - `nodes` maps a dependency id to `[flags, name, integrity?, resolved?,
 //!   ...]`. Only external packages are listed, the root and the workspaces are
 //!   not.
-//! - `edges` maps `"<from id> <dependency name>"` to `"<type> <spec> <to id>"`,
-//!   where the target is `MISSING` for an optional dependency that was not
-//!   installed.
+//! - `edges` maps `"<from id> <dependency name>"` to `"<type> <spec> <to id>"`.
+//!   The target is the id of a node, the id of the root or of a workspace
+//!   (which are not in `nodes`), or `MISSING` for an optional dependency that
+//!   was not installed.
 //!
-//! Dependency ids already tell packages that resolved differently apart
-//! (version, registry, peer context), so an edge names exactly one package
-//! and resolution never has to guess from a name and a range.
+//! A node id already tells packages that resolved differently apart (version,
+//! registry, peer context), so an edge to a node names exactly one package
+//! and resolution never has to guess from a name and a range. An edge to a
+//! workspace is not a package here: vlt writes one whenever a dependency is
+//! satisfied by a workspace, including for a dependency of a registry
+//! package. See [`Lockfile::linked_workspaces`] and [`Lockfile::subgraph`]
+//! for how those are kept when pruning.
 
 use std::{
     any::Any,
@@ -20,10 +25,10 @@ use std::{
 };
 
 use serde::{
-    Deserialize, Serialize,
-    de::{Deserializer, MapAccess, SeqAccess, Visitor},
-    ser::{SerializeMap, SerializeSeq, Serializer},
+    Serialize,
+    ser::{SerializeMap, Serializer},
 };
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use super::{Lockfile, Package, PackageSource};
@@ -34,129 +39,40 @@ const LOCKFILE_VERSION: u64 = 1;
 const ROOT_IMPORTER: &str = "file~_d";
 const WORKSPACE_PREFIX: &str = "workspace~";
 const NODES_HEADER: &str = "  \"nodes\": {";
-/// Bits of a node's flags, its first field.
+/// The top-level keys vlt writes, in the order it writes them.
+const LOCKFILE_VERSION_KEY: &str = "lockfileVersion";
+const OPTIONS_KEY: &str = "options";
+const NODES_KEY: &str = "nodes";
+const EDGES_KEY: &str = "edges";
+const KNOWN_KEYS: [&str; 4] = [LOCKFILE_VERSION_KEY, OPTIONS_KEY, NODES_KEY, EDGES_KEY];
+/// Slots of a node this module reads. The rest is carried as is.
+const NODE_FLAGS: usize = 0;
+const NODE_NAME: usize = 1;
+const NODE_RESOLVED: usize = 3;
+/// Bits of a node's flags. Any other bit (vlt has one for Brotli tarballs)
+/// is kept untouched.
 const FLAG_OPTIONAL: u64 = 1;
 const FLAG_DEV: u64 = 2;
+/// Dependency types an edge can have.
+const EDGE_DEV: &str = "dev";
+const EDGE_OPTIONAL: &str = "optional";
+const EDGE_PEER_OPTIONAL: &str = "peerOptional";
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Unsupported vlt lockfile version: {0}")]
+    #[error(
+        "Unsupported vlt lockfile version: {0}. This version of turbo reads lockfile version \
+         {supported}. A newer version of turbo may be required.",
+        supported = LOCKFILE_VERSION
+    )]
     UnsupportedVersion(String),
     #[error("Invalid vlt lockfile: {0}")]
     Invalid(String),
-}
-
-/// A JSON value that keeps object keys in document order, so entries this
-/// module does not interpret are written back the way vlt wrote them.
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Number(serde_json::Number),
-    String(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::String(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn into_object(self) -> Option<Vec<(String, Json)>> {
-        match self {
-            Json::Object(entries) => Some(entries),
-            _ => None,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Json {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct JsonVisitor;
-
-        impl<'de> Visitor<'de> for JsonVisitor {
-            type Value = Json;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Json, E> {
-                Ok(Json::Null)
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Json, E> {
-                Ok(Json::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Json, E> {
-                Ok(Json::Number(value.into()))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Json, E> {
-                Ok(Json::Number(value.into()))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Json, E> {
-                Ok(serde_json::Number::from_f64(value).map_or(Json::Null, Json::Number))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Json, E> {
-                Ok(Json::String(value.to_owned()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Json, E> {
-                Ok(Json::String(value))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(item) = seq.next_element()? {
-                    items.push(item);
-                }
-                Ok(Json::Array(items))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
-                while let Some(entry) = map.next_entry()? {
-                    entries.push(entry);
-                }
-                Ok(Json::Object(entries))
-            }
-        }
-
-        deserializer.deserialize_any(JsonVisitor)
-    }
-}
-
-impl Serialize for Json {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Json::Null => serializer.serialize_unit(),
-            Json::Bool(value) => serializer.serialize_bool(*value),
-            Json::Number(value) => value.serialize(serializer),
-            Json::String(value) => serializer.serialize_str(value),
-            Json::Array(items) => {
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(item)?;
-                }
-                seq.end()
-            }
-            Json::Object(entries) => {
-                let mut map = serializer.serialize_map(Some(entries.len()))?;
-                for (key, value) in entries {
-                    map.serialize_entry(key, value)?;
-                }
-                map.end()
-            }
-        }
-    }
+    #[error(
+        "vlt-lock.json links '{from}' to the workspace '{workspace}', which is not part of the \
+         pruned output"
+    )]
+    MissingWorkspace { from: String, workspace: String },
 }
 
 /// One `"<from id> <name>": "<type> <spec> <to id>"` entry. Ids and names
@@ -187,6 +103,11 @@ impl Edge {
         &self.key[..self.from_len]
     }
 
+    /// The name the dependency is declared under.
+    fn name(&self) -> &str {
+        &self.key[self.from_len + 1..]
+    }
+
     fn to(&self) -> &str {
         &self.value[self.to_start..]
     }
@@ -200,90 +121,118 @@ impl Edge {
 
 #[derive(Debug)]
 pub struct VltLockfile {
-    lockfile_version: Json,
-    options: Json,
-    // `nodes` and `edges` stay in document order. vlt sorts them with a
-    // locale aware comparison, and keeping the order means a subgraph is
-    // written the way vlt would write it without redoing that sort.
-    nodes: Vec<(String, Json)>,
+    /// Top-level keys in document order. The four keys vlt writes are always
+    /// in here, anything else is found in `other` and written back as is.
+    key_order: Vec<String>,
+    lockfile_version: Value,
+    options: Map<String, Value>,
+    // `nodes` and `edges` stay in document order: `serde_json` is built with
+    // `preserve_order`. vlt sorts them with a locale aware comparison, and
+    // keeping the order means a subgraph is written the way vlt would write
+    // it without redoing that sort.
+    nodes: Map<String, Value>,
     edges: Vec<Edge>,
-    node_index: HashMap<String, usize>,
-    edge_index: HashMap<String, usize>,
+    other: Map<String, Value>,
     edges_from: HashMap<String, Vec<usize>>,
 }
 
 impl VltLockfile {
     pub fn load(content: &[u8]) -> Result<Self, crate::Error> {
-        let mut lockfile_version = Json::Null;
-        let mut options = Json::Object(Vec::new());
-        let mut nodes = Vec::new();
-        let mut edges = Vec::new();
+        let Value::Object(document) = serde_json::from_slice::<Value>(content)? else {
+            return Err(Error::Invalid("expected an object".into()).into());
+        };
+        let object = |key: &str, value: Value| match value {
+            Value::Object(entries) => Ok(entries),
+            _ => Err(Error::Invalid(format!("`{key}` must be an object"))),
+        };
 
-        let document = serde_json::from_slice::<Json>(content)?
-            .into_object()
-            .ok_or_else(|| Error::Invalid("expected an object".into()))?;
+        let mut key_order = Vec::with_capacity(document.len().max(KNOWN_KEYS.len()));
+        let mut lockfile_version = Value::Null;
+        let mut options = Map::new();
+        let mut nodes = Map::new();
+        let mut edges = Vec::new();
+        let mut other = Map::new();
         for (key, value) in document {
             match key.as_str() {
-                "lockfileVersion" => lockfile_version = value,
-                "options" => options = value,
-                "nodes" => {
-                    nodes = value
-                        .into_object()
-                        .ok_or_else(|| Error::Invalid("`nodes` must be an object".into()))?;
-                }
-                "edges" => {
-                    let entries = value
-                        .into_object()
-                        .ok_or_else(|| Error::Invalid("`edges` must be an object".into()))?;
-                    edges = entries
+                LOCKFILE_VERSION_KEY => lockfile_version = value,
+                OPTIONS_KEY => options = object(OPTIONS_KEY, value)?,
+                NODES_KEY => nodes = object(NODES_KEY, value)?,
+                EDGES_KEY => {
+                    edges = object(EDGES_KEY, value)?
                         .into_iter()
                         .map(|(key, value)| match value {
-                            Json::String(value) => Edge::new(key, value),
+                            Value::String(value) => Edge::new(key, value),
                             _ => Err(Error::Invalid(format!("edge '{key}' must be a string"))),
                         })
                         .collect::<Result<_, _>>()?;
                 }
-                _ => {}
+                _ => {
+                    other.insert(key.clone(), value);
+                }
             }
+            key_order.push(key);
+        }
+        // vlt writes all four keys. Without one of them there is no order to
+        // keep, so they go first, the way vlt lays them out.
+        if KNOWN_KEYS
+            .iter()
+            .any(|key| !key_order.iter().any(|seen| seen == key))
+        {
+            key_order.retain(|key| !KNOWN_KEYS.contains(&key.as_str()));
+            key_order.splice(0..0, KNOWN_KEYS.map(str::to_owned));
         }
 
         // vlt only reads the version it writes, anything else is a format this
         // module knows nothing about.
-        if lockfile_version != Json::Number(LOCKFILE_VERSION.into()) {
+        if lockfile_version != LOCKFILE_VERSION {
             let found = serde_json::to_string(&lockfile_version)?;
             return Err(Error::UnsupportedVersion(found).into());
         }
-
-        Ok(Self::new(lockfile_version, options, nodes, edges))
-    }
-
-    fn new(
-        lockfile_version: Json,
-        options: Json,
-        nodes: Vec<(String, Json)>,
-        edges: Vec<Edge>,
-    ) -> Self {
-        let node_index = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, (id, _))| (id.clone(), index))
-            .collect();
-        let mut edge_index = HashMap::with_capacity(edges.len());
-        let mut edges_from: HashMap<String, Vec<usize>> = HashMap::new();
-        for (index, edge) in edges.iter().enumerate() {
-            edge_index.insert(edge.key.clone(), index);
-            edges_from
-                .entry(edge.from().to_owned())
-                .or_default()
-                .push(index);
+        // Everything past the flags is optional, and carried without a look.
+        for (id, node) in &nodes {
+            let flags = node.get(NODE_FLAGS).and_then(Value::as_u64);
+            if !node.is_array() || flags.is_none() {
+                return Err(Error::Invalid(format!(
+                    "node '{id}' must be an array that starts with its flags"
+                ))
+                .into());
+            }
         }
-        Self {
+
+        Ok(Self::new(
+            key_order,
             lockfile_version,
             options,
             nodes,
             edges,
-            node_index,
-            edge_index,
+            other,
+        ))
+    }
+
+    fn new(
+        key_order: Vec<String>,
+        lockfile_version: Value,
+        options: Map<String, Value>,
+        nodes: Map<String, Value>,
+        edges: Vec<Edge>,
+        other: Map<String, Value>,
+    ) -> Self {
+        let mut edges_from: HashMap<String, Vec<usize>> = HashMap::with_capacity(nodes.len());
+        for (index, edge) in edges.iter().enumerate() {
+            match edges_from.get_mut(edge.from()) {
+                Some(indices) => indices.push(index),
+                None => {
+                    edges_from.insert(edge.from().to_owned(), vec![index]);
+                }
+            }
+        }
+        Self {
+            key_order,
+            lockfile_version,
+            options,
+            nodes,
+            edges,
+            other,
             edges_from,
         }
     }
@@ -291,35 +240,41 @@ impl VltLockfile {
     /// The package behind a dependency id, `None` for anything that is not an
     /// external package: `MISSING`, the root or a workspace.
     fn package(&self, id: &str) -> Option<Package> {
-        self.node_index.contains_key(id).then(|| Package {
+        let node = self.nodes.get(id)?;
+        Some(Package {
             key: id.to_owned(),
-            version: id_version(id),
+            version: node_version(id, node),
         })
     }
 
-    fn node_name(&self, id: &str) -> Option<&str> {
-        let (_, node) = self.nodes.get(*self.node_index.get(id)?)?;
-        match node {
-            Json::Array(fields) => fields.get(1)?.as_str(),
-            _ => None,
-        }
+    fn edges_of(&self, id: &str) -> impl Iterator<Item = &Edge> {
+        self.edges_from
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|index| &self.edges[*index])
     }
 
-    /// Indices of the nodes reachable from the importers without crossing an
-    /// edge of one of these types.
-    fn reachable_without(&self, importers: &HashSet<String>, kinds: &[&str]) -> HashSet<usize> {
-        let mut reached = HashSet::new();
+    /// The edge an importer declares under this dependency name.
+    fn importer_edge(&self, importer: &str, name: &str) -> Option<&Edge> {
+        self.edges_of(importer).find(|edge| edge.name() == name)
+    }
+
+    /// Ids of the nodes reachable from the importers without crossing an
+    /// edge of one of these types. Importers other than the given ones are
+    /// never walked through, they are not nodes.
+    fn reachable_without(&self, importers: &HashSet<String>, kinds: &[&str]) -> HashSet<String> {
+        let mut reached: HashSet<String> = HashSet::new();
         let mut queue: Vec<&str> = importers.iter().map(String::as_str).collect();
         while let Some(id) = queue.pop() {
-            for index in self.edges_from.get(id).into_iter().flatten() {
-                let edge = &self.edges[*index];
+            for edge in self.edges_of(id) {
                 if kinds.contains(&edge.kind()) {
                     continue;
                 }
-                if let Some(node) = self.node_index.get(edge.to())
-                    && reached.insert(*node)
-                {
-                    queue.push(edge.to());
+                let to = edge.to();
+                if self.nodes.contains_key(to) && !reached.contains(to) {
+                    reached.insert(to.to_owned());
+                    queue.push(to);
                 }
             }
         }
@@ -331,21 +286,21 @@ impl VltLockfile {
     /// a dev (or optional) edge. Removing a workspace can leave a package with
     /// nothing but such paths.
     fn recompute_flags(&mut self, importers: &HashSet<String>) {
-        let non_dev = self.reachable_without(importers, &["dev"]);
-        let non_optional = self.reachable_without(importers, &["optional", "peerOptional"]);
-        for (index, (_, node)) in self.nodes.iter_mut().enumerate() {
-            let Json::Array(fields) = node else { continue };
-            let Some(Json::Number(flags)) = fields.first_mut() else {
+        let non_dev = self.reachable_without(importers, &[EDGE_DEV]);
+        let non_optional = self.reachable_without(importers, &[EDGE_OPTIONAL, EDGE_PEER_OPTIONAL]);
+        for (id, node) in self.nodes.iter_mut() {
+            // `load` checked that every node starts with its flags
+            let Some(flags) = node.get_mut(NODE_FLAGS) else {
                 continue;
             };
             let Some(current) = flags.as_u64() else {
                 continue;
             };
             let mut updated = current & !(FLAG_DEV | FLAG_OPTIONAL);
-            if !non_dev.contains(&index) {
+            if !non_dev.contains(id) {
                 updated |= FLAG_DEV;
             }
-            if !non_optional.contains(&index) {
+            if !non_optional.contains(id) {
                 updated |= FLAG_OPTIONAL;
             }
             *flags = updated.into();
@@ -354,14 +309,50 @@ impl VltLockfile {
 
     /// `options` without the catalogs. A catalog edit only moves the edges
     /// that reference the entry, which the changed packages already show.
-    fn resolution_options(&self) -> Vec<&(String, Json)> {
-        match &self.options {
-            Json::Object(entries) => entries
-                .iter()
-                .filter(|(key, _)| key != "catalog" && key != "catalogs")
-                .collect(),
-            _ => Vec::new(),
+    ///
+    /// Everything else is treated as global, which is conservative for
+    /// `registries`: vlt only writes the aliases the graph uses, so the first
+    /// dependency from a new registry adds an entry here.
+    fn resolution_options(&self) -> HashMap<&str, &Value> {
+        self.options
+            .iter()
+            .filter(|(key, _)| *key != "catalog" && *key != "catalogs")
+            .map(|(key, value)| (key.as_str(), value))
+            .collect()
+    }
+}
+
+/// The lockfile as vlt lays it out, serialized without copying it.
+struct Document<'a>(&'a VltLockfile);
+
+impl Serialize for Document<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let lockfile = self.0;
+        let mut document = serializer.serialize_map(Some(lockfile.key_order.len()))?;
+        for key in &lockfile.key_order {
+            match key.as_str() {
+                LOCKFILE_VERSION_KEY => {
+                    document.serialize_entry(key, &lockfile.lockfile_version)?
+                }
+                OPTIONS_KEY => document.serialize_entry(key, &lockfile.options)?,
+                NODES_KEY => document.serialize_entry(key, &lockfile.nodes)?,
+                EDGES_KEY => document.serialize_entry(key, &Edges(&lockfile.edges))?,
+                _ => document.serialize_entry(key, &lockfile.other.get(key))?,
+            }
         }
+        document.end()
+    }
+}
+
+struct Edges<'a>(&'a [Edge]);
+
+impl Serialize for Edges<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut edges = serializer.serialize_map(Some(self.0.len()))?;
+        for edge in self.0 {
+            edges.serialize_entry(&edge.key, &edge.value)?;
+        }
+        edges.end()
     }
 }
 
@@ -381,11 +372,9 @@ impl Lockfile for VltLockfile {
         // Otherwise this is a dependency declared by a workspace. A workspace
         // without dependencies has no edges, so an unknown one is not an
         // error.
-        let key = format!("{} {name}", importer_id(workspace_path));
         Ok(self
-            .edge_index
-            .get(&key)
-            .and_then(|index| self.package(self.edges[*index].to())))
+            .importer_edge(&importer_id(workspace_path), name)
+            .and_then(|edge| self.package(edge.to())))
     }
 
     #[tracing::instrument(skip(self))]
@@ -393,15 +382,12 @@ impl Lockfile for VltLockfile {
         &self,
         key: &str,
     ) -> Result<Option<Cow<'_, BTreeMap<String, String>>>, crate::Error> {
-        if !self.node_index.contains_key(key) {
+        if !self.nodes.contains_key(key) {
             return Ok(None);
         }
         let dependencies = self
-            .edges_from
-            .get(key)
-            .into_iter()
-            .flatten()
-            .filter_map(|index| self.package(self.edges[*index].to()))
+            .edges_of(key)
+            .filter_map(|edge| self.package(edge.to()))
             .map(|package| (package.key, package.version))
             .collect();
         Ok(Some(Cow::Owned(dependencies)))
@@ -411,68 +397,98 @@ impl Lockfile for VltLockfile {
         Some(Box::new(VltEdgeResolver { lockfile: self }))
     }
 
+    /// vlt satisfies a dependency with a workspace whenever the name and the
+    /// range match, for a dependency of a registry package as well. It also
+    /// installs the optional peers of a workspace. Neither shows up as a
+    /// dependency between two workspaces, so they are reported here.
+    fn linked_workspaces(
+        &self,
+        workspace_packages: &[String],
+    ) -> Result<Vec<String>, crate::Error> {
+        let importers = importers(workspace_packages);
+        let reached = self.reachable_without(&importers, &[]);
+        let mut linked: Vec<String> = self
+            .edges
+            .iter()
+            .filter(|edge| {
+                // A dev dependency on a workspace is the caller's call:
+                // `turbo prune --production` leaves those behind.
+                (importers.contains(edge.from()) && edge.kind() != EDGE_DEV)
+                    || reached.contains(edge.from())
+            })
+            .filter(|edge| !importers.contains(edge.to()))
+            .filter_map(|edge| workspace_path(edge.to()))
+            .collect();
+        linked.sort_unstable();
+        linked.dedup();
+        Ok(linked)
+    }
+
+    /// The lockfile `vlt install` writes for a project that is left with
+    /// `workspace_packages`: the root, these workspaces, and every node one of
+    /// them reaches.
+    ///
+    /// The nodes are found by walking the edges rather than taken from
+    /// `packages` alone, since vlt installs things the workspace closures do
+    /// not cover, such as the optional peers of a workspace.
     fn subgraph(
         &self,
         workspace_packages: &[String],
         packages: &[String],
     ) -> Result<Box<dyn Lockfile>, crate::Error> {
         for package in packages {
-            if !self.node_index.contains_key(package) {
+            if !self.nodes.contains_key(package) {
                 return Err(crate::Error::MissingPackage(package.clone()));
             }
         }
-        let mut importers: HashSet<String> = workspace_packages
-            .iter()
-            .map(|path| importer_id(path))
-            .collect();
-        importers.insert(ROOT_IMPORTER.to_owned());
-        let mut retained = importers.clone();
+        let importers = importers(workspace_packages);
+        let mut retained = self.reachable_without(&importers, &[]);
         retained.extend(packages.iter().cloned());
 
+        let mut edges = Vec::with_capacity(self.edges.len());
+        for edge in &self.edges {
+            let from_importer = importers.contains(edge.from());
+            if !from_importer && !retained.contains(edge.from()) {
+                continue;
+            }
+            let to = edge.to();
+            if to.starts_with(WORKSPACE_PREFIX) && !importers.contains(to) {
+                // An importer's edge to a workspace that is left behind goes
+                // with it: `turbo prune --production` drops the declaration
+                // from the pruned package.json as well. A package has no
+                // manifest to fix, it would be installed without the link.
+                if from_importer {
+                    continue;
+                }
+                return Err(Error::MissingWorkspace {
+                    from: edge.from().to_owned(),
+                    workspace: workspace_path(to).unwrap_or_else(|| to.to_owned()),
+                }
+                .into());
+            }
+            edges.push(edge.clone());
+        }
         let nodes = self
             .nodes
             .iter()
-            .filter(|(id, _)| retained.contains(id))
-            .cloned()
-            .collect();
-        // An edge to a workspace that is left behind goes with it: its
-        // declaration is dropped from the pruned package.json as well.
-        let edges = self
-            .edges
-            .iter()
-            .filter(|edge| {
-                retained.contains(edge.from())
-                    && (!edge.to().starts_with(WORKSPACE_PREFIX) || retained.contains(edge.to()))
-            })
-            .cloned()
+            .filter(|(id, _)| retained.contains(id.as_str()))
+            .map(|(id, node)| (id.clone(), node.clone()))
             .collect();
 
         let mut pruned = Self::new(
+            self.key_order.clone(),
             self.lockfile_version.clone(),
             self.options.clone(),
             nodes,
             edges,
+            self.other.clone(),
         );
         pruned.recompute_flags(&importers);
         Ok(Box::new(pruned))
     }
 
     fn encode(&self) -> Result<Vec<u8>, crate::Error> {
-        let document = Json::Object(vec![
-            ("lockfileVersion".to_owned(), self.lockfile_version.clone()),
-            ("options".to_owned(), self.options.clone()),
-            ("nodes".to_owned(), Json::Object(self.nodes.clone())),
-            (
-                "edges".to_owned(),
-                Json::Object(
-                    self.edges
-                        .iter()
-                        .map(|edge| (edge.key.clone(), Json::String(edge.value.clone())))
-                        .collect(),
-                ),
-            ),
-        ]);
-        Ok(single_line_nodes(serde_json::to_string_pretty(&document)?).into_bytes())
+        Ok(single_line_nodes(serde_json::to_string_pretty(&Document(self))?).into_bytes())
     }
 
     fn global_change(&self, other: &dyn Lockfile) -> bool {
@@ -486,14 +502,14 @@ impl Lockfile for VltLockfile {
     }
 
     fn turbo_version(&self) -> Option<String> {
-        let edge = self.edge_index.get(&format!("{ROOT_IMPORTER} turbo"))?;
-        let version = self.package(self.edges[*edge].to())?.version;
+        let edge = self.importer_edge(ROOT_IMPORTER, "turbo")?;
+        let version = self.package(edge.to())?.version;
         semver::Version::parse(&version).ok()?;
         Some(version)
     }
 
     fn human_name(&self, package: &Package) -> Option<String> {
-        let name = self.node_name(&package.key)?;
+        let name = self.nodes.get(&package.key)?.get(NODE_NAME)?.as_str()?;
         Some(format!("{name}@{}", package.version))
     }
 
@@ -534,12 +550,29 @@ impl crate::TransitiveEdgeResolver for VltEdgeResolver<'_> {
     }
 }
 
+/// Dependency ids of the root and of the workspaces at these paths.
+fn importers(workspace_packages: &[String]) -> HashSet<String> {
+    let mut importers: HashSet<String> = workspace_packages
+        .iter()
+        .map(|path| importer_id(path))
+        .collect();
+    importers.insert(ROOT_IMPORTER.to_owned());
+    importers
+}
+
 /// Dependency id of the root (`""` or `.`) or of the workspace at this path.
+/// The path has to be a unix one, the way vlt writes it on every platform.
 fn importer_id(workspace_path: &str) -> String {
     match workspace_path {
         "" | "." => ROOT_IMPORTER.to_owned(),
         path => format!("{WORKSPACE_PREFIX}{}", encode_id_part(path)),
     }
+}
+
+/// The path of the workspace a dependency id names, `None` for any other id.
+fn workspace_path(id: &str) -> Option<String> {
+    let path = id.strip_prefix(WORKSPACE_PREFIX)?;
+    Some(decode_id_part(path.split('~').next().unwrap_or_default()))
 }
 
 /// Escapes one part of a dependency id the way vlt does: `/` becomes `+` and
@@ -573,7 +606,8 @@ fn encode_id_part(part: &str) -> String {
     out
 }
 
-/// Reverses [`encode_id_part`].
+/// Reverses [`encode_id_part`]. Like vlt, anything after a `_` that is not
+/// an escape leaves the `_` as it is.
 fn decode_id_part(part: &str) -> String {
     let mut out = String::with_capacity(part.len());
     let mut chars = part.chars().peekable();
@@ -581,50 +615,61 @@ fn decode_id_part(part: &str) -> String {
         match ch {
             '+' => out.push('/'),
             '_' => {
-                let Some(escape) = chars.next() else {
-                    out.push('_');
-                    break;
-                };
-                let literal = match escape {
-                    '_' => Some('_'),
-                    'p' => Some('+'),
-                    'b' => Some('\\'),
-                    'c' => Some(':'),
-                    't' => Some('~'),
-                    'l' => Some('<'),
-                    'g' => Some('>'),
-                    'q' => Some('"'),
-                    'i' => Some('|'),
-                    'm' => Some('?'),
-                    'a' => Some('*'),
-                    'd' => Some('.'),
-                    's' => Some(' '),
+                let literal = match chars.peek() {
+                    Some('_') => Some('_'),
+                    Some('p') => Some('+'),
+                    Some('b') => Some('\\'),
+                    Some('c') => Some(':'),
+                    Some('t') => Some('~'),
+                    Some('l') => Some('<'),
+                    Some('g') => Some('>'),
+                    Some('q') => Some('"'),
+                    Some('i') => Some('|'),
+                    Some('m') => Some('?'),
+                    Some('a') => Some('*'),
+                    Some('d') => Some('.'),
+                    Some('s') => Some(' '),
                     _ => None,
                 };
                 if let Some(literal) = literal {
+                    chars.next();
                     out.push(literal);
                     continue;
                 }
-                // `_XX`: a control character written as two hex digits.
-                let control = chars
-                    .peek()
-                    .and_then(|low| u32::from_str_radix(&format!("{escape}{low}"), 16).ok())
-                    .and_then(char::from_u32);
+                // `_XX`: a control character written as two hex digits, the
+                // first of which is `0` or `1`.
+                let mut ahead = chars.clone();
+                let control = match (ahead.next(), ahead.next()) {
+                    (Some(high @ ('0' | '1')), Some(low)) if low.is_ascii_hexdigit() => high
+                        .to_digit(16)
+                        .zip(low.to_digit(16))
+                        .and_then(|(high, low)| char::from_u32(high * 16 + low)),
+                    _ => None,
+                };
                 match control {
                     Some(control) => {
-                        chars.next();
+                        chars = ahead;
                         out.push(control);
                     }
-                    None => {
-                        out.push('_');
-                        out.push(escape);
-                    }
+                    None => out.push('_'),
                 }
             }
             ch => out.push(ch),
         }
     }
     out
+}
+
+/// The version of a node: what its id says, except for a git dependency.
+/// A git id only names the ref it was asked for (`main`), the commit that ref
+/// was locked to is in `resolved`, and has to change the version with it.
+fn node_version(id: &str, node: &Value) -> String {
+    if id.starts_with("git~")
+        && let Some(resolved) = node.get(NODE_RESOLVED).and_then(Value::as_str)
+    {
+        return resolved.to_owned();
+    }
+    id_version(id)
 }
 
 /// The version a dependency id points at: the semver version of a registry
@@ -654,7 +699,8 @@ fn id_version(id: &str) -> String {
 fn single_line_nodes(json: String) -> String {
     let json = json + "\n";
     let mut parts = json.split(NODES_HEADER);
-    let mut out = parts.next().unwrap_or_default().to_owned();
+    let mut out = String::with_capacity(json.len());
+    out.push_str(parts.next().unwrap_or_default());
     for part in parts {
         out.push_str(NODES_HEADER);
         out.push_str(&part.replace("\n      ", "").replace("\n    ]", "]"));
@@ -736,20 +782,22 @@ mod test {
         assert_eq!(std::str::from_utf8(&encoded).unwrap(), LOCKFILE);
     }
 
-    #[test_case("", "turbo", Some("~npm~turbo@2.5.4"); "root dependency")]
-    #[test_case(".", "turbo", Some("~npm~turbo@2.5.4"); "root as a dot")]
-    #[test_case("packages/a", "is-odd", Some("~npm~is-odd@3.0.1"); "workspace dependency")]
-    #[test_case("packages/b", "@sindresorhus/is", Some("~npm~@sindresorhus+is@7.2.0"); "scoped dependency")]
+    #[test_case("", "turbo", Some(("~npm~turbo@2.5.4", "2.5.4")); "root dependency")]
+    #[test_case(".", "turbo", Some(("~npm~turbo@2.5.4", "2.5.4")); "root as a dot")]
+    #[test_case("packages/a", "is-odd", Some(("~npm~is-odd@3.0.1", "3.0.1")); "workspace dependency")]
+    #[test_case("packages/b", "@sindresorhus/is", Some(("~npm~@sindresorhus+is@7.2.0", "7.2.0")); "scoped dependency")]
     #[test_case("packages/a", "@fixture/b", None; "workspace link")]
     #[test_case("packages/a", "left-pad", None; "declared by another workspace")]
     #[test_case("packages/missing", "is-odd", None; "unknown workspace")]
-    #[test_case("apps/web", "~npm~is-odd@0.1.2", Some("~npm~is-odd@0.1.2"); "dependency id")]
-    fn test_resolve_package(workspace: &str, name: &str, expected: Option<&str>) {
+    #[test_case("apps/web", "~npm~is-odd@0.1.2", Some(("~npm~is-odd@0.1.2", "0.1.2")); "dependency id")]
+    fn test_resolve_package(workspace: &str, name: &str, expected: Option<(&str, &str)>) {
         let package = lockfile().resolve_package(workspace, name, "*").unwrap();
-        assert_eq!(package.as_ref().map(|p| p.key.as_str()), expected);
-        if let (Some(package), Some(expected)) = (package, expected) {
-            assert_eq!(package.version, id_version(expected));
-        }
+        assert_eq!(
+            package
+                .as_ref()
+                .map(|p| (p.key.as_str(), p.version.as_str())),
+            expected
+        );
     }
 
     #[test]
@@ -842,6 +890,33 @@ mod test {
         assert_eq!(closures[""].len(), 7);
     }
 
+    /// What `vlt install --frozen-lockfile` expects of a lockfile: an edge
+    /// ends at a node of the lockfile, at one of the importers, or nowhere.
+    fn assert_closed(pruned: &dyn Lockfile, workspaces: &[&str]) {
+        let pruned = (pruned as &dyn Any).downcast_ref::<VltLockfile>().unwrap();
+        let workspaces: Vec<String> = workspaces.iter().map(|w| w.to_string()).collect();
+        let importers = importers(&workspaces);
+        for edge in &pruned.edges {
+            assert!(
+                edge.to() == "MISSING"
+                    || pruned.nodes.contains_key(edge.to())
+                    || importers.contains(edge.to()),
+                "'{}' points at '{}', which is not in the lockfile",
+                edge.key,
+                edge.to()
+            );
+            assert!(
+                pruned.nodes.contains_key(edge.from()) || importers.contains(edge.from()),
+                "'{}' starts at something that is not in the lockfile",
+                edge.key
+            );
+        }
+    }
+
+    fn encoded(lockfile: &dyn Lockfile) -> String {
+        String::from_utf8(lockfile.encode().unwrap()).unwrap()
+    }
+
     #[test]
     fn test_subgraph() {
         let closures = closures();
@@ -856,15 +931,14 @@ mod test {
                 &packages,
             )
             .unwrap();
-        // what `vlt install` writes for the same project without `apps/web`
+        assert_closed(pruned.as_ref(), &["packages/a", "packages/b"]);
+        // Only `apps/web` used `left-pad`. Nothing else moves: the entries
+        // keep the order vlt gave them and no flag changes.
         let expected: String = LOCKFILE
             .split_inclusive('\n')
             .filter(|line| !line.contains("left-pad") && !line.contains("workspace~apps+web"))
             .collect();
-        assert_eq!(
-            std::str::from_utf8(&pruned.encode().unwrap()).unwrap(),
-            expected
-        );
+        assert_eq!(encoded(pruned.as_ref()), expected);
     }
 
     #[test]
@@ -877,10 +951,124 @@ mod test {
                 &["~npm~left-pad@1.3.0".to_owned()],
             )
             .unwrap();
-        let encoded = pruned.encode().unwrap();
-        let encoded = std::str::from_utf8(&encoded).unwrap();
+        assert_closed(pruned.as_ref(), &["apps/web"]);
+        let encoded = encoded(pruned.as_ref());
         assert!(encoded.contains(r#""workspace~apps+web left-pad""#));
         assert!(!encoded.contains("workspace~packages+a"));
+    }
+
+    // Written by `vlt install` (1.9.0) for workspaces where `ui` has an
+    // optional peer, `req` a required one, and `app` uses `is-odd`, whose
+    // `is-number` dependency vlt satisfies with the workspace of that name.
+    const LINKS_LOCKFILE: &str = r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~is-odd@3.0.1": [0,"is-odd"],
+    "~npm~kind-of@6.0.3": [0,"kind-of"],
+    "~npm~left-pad@1.3.0": [1,"left-pad"]
+  },
+  "edges": {
+    "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+    "workspace~packages+req kind-of": "peer ^6.0.3 ~npm~kind-of@6.0.3",
+    "workspace~packages+ui left-pad": "peerOptional ^1.3.0 ~npm~left-pad@1.3.0",
+    "~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number"
+  }
+}
+"#;
+
+    fn links_lockfile() -> VltLockfile {
+        VltLockfile::load(LINKS_LOCKFILE.as_bytes()).unwrap()
+    }
+
+    fn workspaces(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn test_subgraph_keeps_what_importers_reach() {
+        // The closure of `ui` is empty: an optional peer is not one of its
+        // dependencies. vlt installs it all the same.
+        let pruned = links_lockfile()
+            .subgraph(&workspaces(&["packages/ui"]), &[])
+            .unwrap();
+        assert_closed(pruned.as_ref(), &["packages/ui"]);
+        assert_eq!(
+            encoded(pruned.as_ref()),
+            r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~left-pad@1.3.0": [1,"left-pad"]
+  },
+  "edges": {
+    "workspace~packages+ui left-pad": "peerOptional ^1.3.0 ~npm~left-pad@1.3.0"
+  }
+}
+"#
+        );
+    }
+
+    #[test_case(&["packages/app"], &["packages/is-number"]; "through a registry package")]
+    #[test_case(&["packages/app", "packages/is-number"], &[]; "already there")]
+    #[test_case(&["packages/ui", "packages/req"], &[]; "nothing linked")]
+    #[test_case(&[], &[]; "root only")]
+    fn test_linked_workspaces(importers: &[&str], expected: &[&str]) {
+        assert_eq!(
+            links_lockfile()
+                .linked_workspaces(&workspaces(importers))
+                .unwrap(),
+            workspaces(expected)
+        );
+    }
+
+    #[test]
+    fn test_linked_workspaces_of_importers() {
+        let lockfile = VltLockfile::load(
+            br#"{
+                "lockfileVersion": 1,
+                "edges": {
+                    "workspace~app devtool": "dev workspace:* workspace~devtool",
+                    "workspace~app lib": "prod workspace:* workspace~my__libs+lib",
+                    "workspace~app theme": "peerOptional workspace:* workspace~theme"
+                }
+            }"#,
+        )
+        .unwrap();
+        // every link but a dev one, which `--production` leaves behind
+        assert_eq!(
+            lockfile.linked_workspaces(&workspaces(&["app"])).unwrap(),
+            workspaces(&["my_libs/lib", "theme"])
+        );
+    }
+
+    #[test]
+    fn test_subgraph_with_linked_workspace() {
+        let lockfile = links_lockfile();
+        let pruned = lockfile
+            .subgraph(
+                &workspaces(&["packages/app", "packages/is-number"]),
+                &["~npm~is-odd@3.0.1".to_owned()],
+            )
+            .unwrap();
+        assert_closed(pruned.as_ref(), &["packages/app", "packages/is-number"]);
+        assert!(encoded(pruned.as_ref()).contains(
+            r#""~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number""#
+        ));
+
+        // without the workspace `is-odd` would be installed with a
+        // dependency missing
+        let error = lockfile
+            .subgraph(
+                &workspaces(&["packages/app"]),
+                &["~npm~is-odd@3.0.1".to_owned()],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vlt-lock.json links '~npm~is-odd@3.0.1' to the workspace 'packages/is-number', which \
+             is not part of the pruned output"
+        );
     }
 
     #[test]
@@ -907,18 +1095,19 @@ mod test {
         .unwrap();
         let flags = |workspaces: &[&str]| {
             let workspaces: Vec<String> = workspaces.iter().map(|w| w.to_string()).collect();
-            let packages: Vec<String> = lockfile.nodes.iter().map(|(id, _)| id.clone()).collect();
+            let packages: Vec<String> = lockfile.nodes.keys().cloned().collect();
             let pruned = lockfile.subgraph(&workspaces, &packages).unwrap();
+            assert_closed(
+                pruned.as_ref(),
+                &workspaces.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
             let pruned = (pruned.as_ref() as &dyn Any)
                 .downcast_ref::<VltLockfile>()
                 .unwrap();
             pruned
                 .nodes
-                .iter()
-                .map(|(_, node)| match node {
-                    Json::Array(fields) => serde_json::to_string(&fields[0]).unwrap(),
-                    _ => unreachable!(),
-                })
+                .values()
+                .map(|node| node[NODE_FLAGS].to_string())
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -945,6 +1134,20 @@ mod test {
     #[test_case(r#"{"catalogs": {"dev": {"a": "^2"}}, "registries": {"npm": "https://registry.npmjs.org/"}}"#, false; "named catalogs")]
     fn test_global_change(options: &str, expected: bool) {
         assert_eq!(lockfile().global_change(&with_options(options)), expected);
+    }
+
+    #[test]
+    fn test_global_change_ignores_key_order() {
+        let options = |registries: &str| {
+            with_options(&format!(
+                r#"{{"registries": {registries}, "registry": "https://example.com/"}}"#
+            ))
+        };
+        let reordered = with_options(
+            r#"{"registry": "https://example.com/", "registries": {"b": "https://b/", "a": "https://a/"}}"#,
+        );
+        assert!(!options(r#"{"a": "https://a/", "b": "https://b/"}"#).global_change(&reordered));
+        assert!(options(r#"{"a": "https://a/", "b": "https://c/"}"#).global_change(&reordered));
     }
 
     #[test]
@@ -984,11 +1187,14 @@ mod test {
         assert_eq!(lockfile().package_source(&package), expected);
     }
 
-    #[test_case(r#"{"lockfileVersion": 2, "nodes": {}, "edges": {}}"#, "Unsupported vlt lockfile version: 2"; "newer version")]
-    #[test_case(r#"{"nodes": {}, "edges": {}}"#, "Unsupported vlt lockfile version: null"; "no version")]
+    #[test_case(r#"{"lockfileVersion": 2, "nodes": {}, "edges": {}}"#, "Unsupported vlt lockfile version: 2. This version of turbo reads lockfile version 1. A newer version of turbo may be required."; "newer version")]
+    #[test_case(r#"{"nodes": {}, "edges": {}}"#, "Unsupported vlt lockfile version: null. This version of turbo reads lockfile version 1. A newer version of turbo may be required."; "no version")]
     #[test_case(r#"[]"#, "Invalid vlt lockfile: expected an object"; "not an object")]
     #[test_case(r#"{"lockfileVersion": 1, "nodes": []}"#, "Invalid vlt lockfile: `nodes` must be an object"; "nodes")]
     #[test_case(r#"{"lockfileVersion": 1, "edges": []}"#, "Invalid vlt lockfile: `edges` must be an object"; "edges")]
+    #[test_case(r#"{"lockfileVersion": 1, "options": []}"#, "Invalid vlt lockfile: `options` must be an object"; "options")]
+    #[test_case(r#"{"lockfileVersion": 1, "nodes": {"~npm~a@1.0.0": "a"}}"#, "Invalid vlt lockfile: node '~npm~a@1.0.0' must be an array that starts with its flags"; "node shape")]
+    #[test_case(r#"{"lockfileVersion": 1, "nodes": {"~npm~a@1.0.0": ["0", "a"]}}"#, "Invalid vlt lockfile: node '~npm~a@1.0.0' must be an array that starts with its flags"; "node flags")]
     #[test_case(r#"{"lockfileVersion": 1, "edges": {"a b": 1}}"#, "Invalid vlt lockfile: edge 'a b' must be a string"; "edge value")]
     #[test_case(r#"{"lockfileVersion": 1, "edges": {"a": "prod * b"}}"#, "Invalid vlt lockfile: unexpected edge 'a': 'prod * b'"; "edge key")]
     #[test_case(r#"{"lockfileVersion": 1, "edges": {"a b": "prod"}}"#, "Invalid vlt lockfile: unexpected edge 'a b': 'prod'"; "edge target")]
@@ -1016,6 +1222,57 @@ mod test {
     }
 
     #[test]
+    fn test_unknown_keys_are_kept_in_place() {
+        let contents = r#"{
+  "lockfileVersion": 1,
+  "future": {
+    "a": [
+      1
+    ]
+  },
+  "options": {},
+  "nodes": {},
+  "edges": {}
+}
+"#;
+        let lockfile = VltLockfile::load(contents.as_bytes()).unwrap();
+        assert_eq!(encoded(&lockfile), contents);
+        let pruned = lockfile.subgraph(&[], &[]).unwrap();
+        assert_eq!(encoded(pruned.as_ref()), contents);
+    }
+
+    #[test]
+    fn test_git_version_follows_the_locked_commit() {
+        let lockfile = |commit: &str| {
+            VltLockfile::load(
+                format!(
+                    r#"{{
+                        "lockfileVersion": 1,
+                        "nodes": {{"git~github_ca+b~main": [0, "b", null, "git+ssh://git@github.com/a/b.git#{commit}"]}},
+                        "edges": {{"file~_d b": "prod github:a/b#main git~github_ca+b~main"}}
+                    }}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let package = |commit: &str| {
+            lockfile(commit)
+                .resolve_package("", "b", "github:a/b#main")
+                .unwrap()
+                .unwrap()
+        };
+        let before = package("1111111111111111111111111111111111111111");
+        let after = package("2222222222222222222222222222222222222222");
+        assert_eq!(before.key, after.key);
+        assert_eq!(
+            before.version,
+            "git+ssh://git@github.com/a/b.git#1111111111111111111111111111111111111111"
+        );
+        assert_ne!(before.version, after.version);
+    }
+
+    #[test]
     fn test_empty_lockfile() {
         let encoded = with_options("{}").encode().unwrap();
         assert_eq!(
@@ -1030,6 +1287,8 @@ mod test {
     #[test_case("packages/a", "workspace~packages+a"; "nested")]
     #[test_case("my_pkgs/a+b c", "workspace~my__pkgs+a_pb_sc"; "escaped")]
     #[test_case("packages/a.", "workspace~packages+a_d"; "trailing dot")]
+    // callers hand over unix paths, a backslash is part of a name
+    #[test_case("packages\\a", "workspace~packages_ba"; "backslash")]
     fn test_importer_id(path: &str, expected: &str) {
         assert_eq!(importer_id(path), expected);
         if !path.is_empty() {
@@ -1039,6 +1298,9 @@ mod test {
     }
 
     #[test_case("~npm~is-odd@3.0.1", "3.0.1"; "registry")]
+    #[test_case("~~is-odd@3.0.1", "3.0.1"; "default registry")]
+    #[test_case("~http_c++vlt.sh+~x@1.2.3", "1.2.3"; "registry url")]
+    #[test_case("file~..+vendor+a", "../vendor/a"; "file outside the project")]
     #[test_case("~npm~@sindresorhus+is@7.2.0", "7.2.0"; "scoped")]
     #[test_case("~npm~@affordances+md@0.5.0~peer.1e31dcefde560160", "0.5.0"; "peer context")]
     #[test_case("~jsr~@jsr+std____semver@1.0.8", "1.0.8"; "other registry")]
@@ -1052,8 +1314,14 @@ mod test {
     }
 
     #[test_case("a_0Ab", "a\nb"; "control character")]
+    #[test_case("a_1Fb", "a\u{1f}b"; "last control character")]
     #[test_case("a_zb", "a_zb"; "unknown escape")]
     #[test_case("a_", "a_"; "trailing underscore")]
+    // vlt only reads `_0X` and `_1X` as hex
+    #[test_case("a_2Fb", "a_2Fb"; "hex past the control characters")]
+    #[test_case("a_e5", "a_e5"; "hex letter first")]
+    #[test_case("a_+5", "a_/5"; "sign is not a digit")]
+    #[test_case("a_1", "a_1"; "half an escape")]
     fn test_decode_id_part(encoded: &str, expected: &str) {
         assert_eq!(decode_id_part(encoded), expected);
     }

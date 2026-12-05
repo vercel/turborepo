@@ -34,6 +34,12 @@ interface PackageJson {
   optionalDependencies?: Record<string, string>;
 }
 
+interface VltJson {
+  // a glob, a list of globs, or named groups of globs
+  workspaces?: string | Array<string> | Record<string, string | Array<string>>;
+  [key: string]: unknown;
+}
+
 interface DevEnginesPackageManagerDeclaration {
   name: PackageManager;
   version: string;
@@ -46,6 +52,7 @@ const SUPPORTED_PACKAGE_MANAGERS = new Set<PackageManager>([
   "pnpm",
   "yarn",
   "bun",
+  "vlt",
   "nub",
   "aube"
 ]);
@@ -158,7 +165,7 @@ function getWorkspacePackageManager({
 
   if (!isPackageManager(name)) {
     throw invalidDevEnginesPackageManager(
-      "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `nub`, or `aube`"
+      "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `vlt`, `nub`, or `aube`"
     );
   }
 
@@ -379,6 +386,74 @@ function getYamlWorkspaces({
   return [];
 }
 
+function getVltJson({ workspaceRoot }: { workspaceRoot: string }): VltJson {
+  const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+  if (existsSync(vltJsonPath)) {
+    try {
+      const vltJson: unknown = readJsonSync(vltJsonPath, "utf8");
+      // validate it's the type we expect
+      if (vltJson instanceof Object && !Array.isArray(vltJson)) {
+        return vltJson as VltJson;
+      }
+    } catch (err) {
+      throw new ConvertError(`failed to parse ${vltJsonPath}`, {
+        type: "vlt-workspace_parse_error"
+      });
+    }
+  }
+
+  return {};
+}
+
+/**
+ * vlt reads workspaces from the first of these that defines them:
+ *  1. The workspaces field in vlt.json (a glob, a list of globs, or named groups of globs)
+ *  2. The workspaces field in package.json
+ *  3. The packages field in pnpm-workspace.yaml
+ *
+ * This function matches the behavior of vlt's workspace resolution: https://github.com/vltpkg/vltpkg/blob/4bb406ee9a5c8279072e556824c6c147334506e3/src/workspaces/src/index.ts#L233
+ */
+function getVltWorkspaces({ workspaceRoot }: { workspaceRoot: string }): {
+  globs: Array<string>;
+  workspaceConfig?: string;
+} {
+  const { workspaces: vltWorkspaces } = getVltJson({ workspaceRoot });
+  if (vltWorkspaces !== undefined) {
+    let globs: Array<string> = [];
+    if (typeof vltWorkspaces === "string") {
+      globs = [vltWorkspaces];
+    } else if (Array.isArray(vltWorkspaces)) {
+      globs = vltWorkspaces;
+    } else if (vltWorkspaces instanceof Object) {
+      // named groups
+      globs = Object.values(vltWorkspaces).flat();
+    }
+    return { globs, workspaceConfig: "vlt.json" };
+  }
+
+  // vlt also accepts a single glob here, which the other package managers do not
+  const { workspaces }: { workspaces?: unknown } = getPackageJson({
+    workspaceRoot
+  });
+  if (workspaces !== undefined) {
+    return {
+      globs:
+        typeof workspaces === "string"
+          ? [workspaces]
+          : parseWorkspacePackages({
+              workspaces: workspaces as PackageJson["workspaces"]
+            })
+    };
+  }
+
+  const pnpmWorkspaces = getPnpmWorkspaces({ workspaceRoot });
+  if (pnpmWorkspaces.length > 0) {
+    return { globs: pnpmWorkspaces, workspaceConfig: "pnpm-workspace.yaml" };
+  }
+
+  return { globs: [] };
+}
+
 function expandPaths({
   root,
   lockFile,
@@ -463,7 +538,7 @@ function expandWorkspaces({
     });
 }
 
-type LockfilePackageManager = Exclude<PackageManager, "nub" | "aube">;
+type LockfilePackageManager = Exclude<PackageManager, "vlt" | "nub" | "aube">;
 
 const FOREIGN_LOCKFILE_PROBE_ORDER: Array<{
   manager: LockfilePackageManager;
@@ -663,6 +738,8 @@ export {
   parseWorkspacePackages,
   getAubeWorkspaces,
   getPnpmWorkspaces,
+  getVltJson,
+  getVltWorkspaces,
   getUnderlyingLockfileManager,
   getUnderlyingLockfileName,
   directoryInfo,

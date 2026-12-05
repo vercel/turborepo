@@ -189,6 +189,22 @@ mod tests {
     }
 
     #[test]
+    fn uses_vlx_for_vlt() {
+        // the `--` keeps vlx from reading the generator's flags as its own
+        assert_eq!(
+            turbo_gen_command(&PackageManager::Vlt, "1.2.3"),
+            PackageManagerCommand {
+                executable: "vlx",
+                args: vec![
+                    "--yes".to_string(),
+                    "--".to_string(),
+                    "@turbo/gen@1.2.3".to_string()
+                ],
+            }
+        );
+    }
+
+    #[test]
     fn allows_esbuild_for_modern_pnpm_dlx() {
         let mut command = turbo_gen_command(&PackageManager::Pnpm9, "1.2.3");
 

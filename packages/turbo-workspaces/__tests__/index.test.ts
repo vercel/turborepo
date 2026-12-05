@@ -141,6 +141,12 @@ describe("Node entrypoint", () => {
         version: "1.0.1",
         lockfile: "bun.lockb",
         installArgs: ["install"]
+      },
+      {
+        manager: "vlt" as const,
+        version: "1.9.0",
+        lockfile: "vlt-lock.json",
+        installArgs: ["install"]
       }
     ])(
       "should use stdin: ignore for $manager to prevent hanging in non-interactive environments",
@@ -198,6 +204,11 @@ describe("Node entrypoint", () => {
         fixtureManager: "yarn" as const,
         toManager: "npm" as const,
         lockfile: "yarn.lock"
+      },
+      {
+        fixtureManager: "vlt" as const,
+        toManager: "npm" as const,
+        lockfile: "vlt-lock.json"
       }
     ])(
       "preserves $lockfile during dry-run conversion from $fixtureManager to $toManager",
@@ -210,7 +221,8 @@ describe("Node entrypoint", () => {
             pnpm: "7.29.1",
             bun: "1.0.1",
             nub: "0.1.0",
-            aube: "0.1.0"
+            aube: "0.1.0",
+            vlt: "1.9.0"
           });
 
         const { root } = useFixture({
@@ -254,7 +266,8 @@ describe("Node entrypoint", () => {
             pnpm: "7.29.1",
             bun: "1.0.1",
             nub: "0.1.0",
-            aube: "0.1.0"
+            aube: "0.1.0",
+            vlt: "1.9.0"
           });
 
         const { root } = useFixture({

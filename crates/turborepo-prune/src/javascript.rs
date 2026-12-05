@@ -23,9 +23,14 @@ fn workspace_dependency_target<'a>(name: &'a str, version: &'a str) -> Option<&'
     }
 }
 
+/// Removes the `devDependencies` that name a workspace left out of the pruned
+/// repository. `workspace_dependencies` are the workspaces the package graph
+/// links for this package: with a package manager that links a workspace for
+/// a plain range, the specifier alone does not tell.
 pub(crate) fn prune_package_json_dev_dependencies(
     package_json: &mut serde_json::Value,
     excluded_workspaces: &HashSet<String>,
+    workspace_dependencies: &HashSet<String>,
 ) -> bool {
     let Some(dev_dependencies) = package_json
         .get_mut("devDependencies")
@@ -40,6 +45,11 @@ pub(crate) fn prune_package_json_dev_dependencies(
             return true;
         };
         workspace_dependency_target(name, version)
+            .or_else(|| {
+                workspace_dependencies
+                    .contains(name)
+                    .then_some(name.as_str())
+            })
             .is_none_or(|target| !excluded_workspaces.contains(target))
     });
     let changed = dev_dependencies.len() != original_len;
@@ -222,6 +232,8 @@ pub(crate) struct JavaScriptPruneRenderInput<'a> {
     pub workspace_paths: &'a [String],
     pub lockfile_keys: &'a [String],
     pub excluded_dev_workspaces: &'a HashSet<String>,
+    /// Workspaces the root depends on, per the package graph.
+    pub root_workspace_dependencies: &'a HashSet<String>,
     pub repo_root: &'a AbsoluteSystemPath,
     pub original_root_package_json_contents: &'a str,
     pub uses_per_workspace_lockfiles: bool,
@@ -305,7 +317,11 @@ pub(crate) fn render_javascript_prune(
 
         let mut pruned_value = serde_json::to_value(&pruned_json)?;
         prune_package_json_workspaces(&mut pruned_value, input.workspace_paths);
-        prune_package_json_dev_dependencies(&mut pruned_value, input.excluded_dev_workspaces);
+        prune_package_json_dev_dependencies(
+            &mut pruned_value,
+            input.excluded_dev_workspaces,
+            input.root_workspace_dependencies,
+        );
         let merged = merge_preserving_key_order(&original_value, &pruned_value);
         let mut contents = serde_json::to_string_pretty(&merged)?;
         contents.push('\n');

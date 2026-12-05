@@ -447,6 +447,371 @@ fn test_prune_vlt_production() {
     );
 }
 
+/// Writes a vlt project: the root manifest, `vlt.json` when it declares the
+/// workspaces, the lockfile, and a `packages/<name>` for each workspace.
+fn setup_vlt_project(
+    dir: &Path,
+    vlt_json: Option<serde_json::Value>,
+    root: serde_json::Value,
+    lockfile: &str,
+    workspaces: &[(&str, serde_json::Value)],
+) {
+    use serde_json::json;
+
+    let write = |path: &str, contents: String| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    let merge = |mut manifest: serde_json::Value, extra: &serde_json::Value| {
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        manifest.to_string()
+    };
+    write(
+        "package.json",
+        merge(
+            json!({"name": "vlt-prune", "private": true, "packageManager": "vlt@1.9.0"}),
+            &root,
+        ),
+    );
+    if let Some(vlt_json) = vlt_json {
+        write("vlt.json", vlt_json.to_string());
+    }
+    write("turbo.json", json!({"tasks": {"build": {}}}).to_string());
+    write("vlt-lock.json", lockfile.to_string());
+    for (name, manifest) in workspaces {
+        write(
+            &format!("packages/{name}/package.json"),
+            merge(json!({"name": name, "version": "1.0.0"}), manifest),
+        );
+    }
+}
+
+fn vlt_workspaces() -> Option<serde_json::Value> {
+    Some(serde_json::json!({"workspaces": ["packages/*"]}))
+}
+
+// What `vlt install` (1.9.0) locks for the workspaces of `setup_vlt_links`,
+// less the integrity and tarball url of each node.
+const VLT_LINKS_LOCKFILE: &str = r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~is-odd@3.0.1": [0,"is-odd"],
+    "~npm~kind-of@6.0.3": [0,"kind-of"],
+    "~npm~left-pad@1.3.0": [1,"left-pad"]
+  },
+  "edges": {
+    "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+    "workspace~packages+req kind-of": "peer ^6.0.3 ~npm~kind-of@6.0.3",
+    "workspace~packages+ui left-pad": "peerOptional ^1.3.0 ~npm~left-pad@1.3.0",
+    "~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number"
+  }
+}
+"#;
+
+/// `ui` has an optional peer and `req` a required one. `app` uses `is-odd`,
+/// whose `is-number` dependency vlt satisfies with the workspace of that name.
+fn setup_vlt_links(dir: &Path) {
+    use serde_json::json;
+
+    setup_vlt_project(
+        dir,
+        vlt_workspaces(),
+        json!({}),
+        VLT_LINKS_LOCKFILE,
+        &[
+            ("app", json!({"dependencies": {"is-odd": "^3.0.1"}})),
+            ("is-number", json!({"version": "6.0.0"})),
+            (
+                "ui",
+                json!({
+                    "peerDependencies": {"left-pad": "^1.3.0"},
+                    "peerDependenciesMeta": {"left-pad": {"optional": true}}
+                }),
+            ),
+            ("req", json!({"peerDependencies": {"kind-of": "^6.0.3"}})),
+        ],
+    );
+}
+
+#[test]
+fn test_prune_vlt_optional_peer_of_workspace() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_links(dir);
+
+    let output = run_turbo(dir, &["prune", "ui"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let out = dir.join("out");
+    assert_eq!(ls_dir(&out.join("packages")), ["ui"]);
+    // vlt installs the optional peer, an edge without its node is a lockfile
+    // out of sync
+    assert_eq!(
+        fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
+        r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~left-pad@1.3.0": [1,"left-pad"]
+  },
+  "edges": {
+    "workspace~packages+ui left-pad": "peerOptional ^1.3.0 ~npm~left-pad@1.3.0"
+  }
+}
+"#
+    );
+}
+
+#[test]
+fn test_prune_vlt_required_peer_of_workspace() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_links(dir);
+
+    let output = run_turbo(dir, &["prune", "req"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let lockfile = fs::read_to_string(dir.join("out/vlt-lock.json")).unwrap();
+    assert!(lockfile.contains(r#""~npm~kind-of@6.0.3": [0,"kind-of"]"#));
+    assert!(lockfile.contains(r#""workspace~packages+req kind-of""#));
+    assert!(!lockfile.contains("left-pad"));
+}
+
+#[test]
+fn test_prune_vlt_workspace_linked_by_registry_package() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_links(dir);
+
+    let output = run_turbo(dir, &["prune", "app"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let out = dir.join("out");
+    // no manifest names `is-number`: the lockfile is what links it to `is-odd`
+    assert_eq!(ls_dir(&out.join("packages")), ["app", "is-number"]);
+    assert_eq!(
+        fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
+        r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~is-odd@3.0.1": [0,"is-odd"]
+  },
+  "edges": {
+    "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+    "~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number"
+  }
+}
+"#
+    );
+}
+
+#[test]
+fn test_prune_vlt_docker() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_prune(dir);
+
+    let output = run_turbo(dir, &["prune", "app", "--docker"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let out = dir.join("out");
+    // what an install layer needs: manifests, lockfile and vlt.json
+    assert_eq!(
+        ls_dir(&out.join("json/packages")),
+        ["app", "devtool", "lib"]
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("json/vlt-lock.json")).unwrap(),
+        fs::read_to_string(out.join("vlt-lock.json")).unwrap()
+    );
+    for copy in ["json/vlt.json", "full/vlt.json"] {
+        assert_eq!(
+            fs::read_to_string(out.join(copy)).unwrap(),
+            fs::read_to_string(dir.join("vlt.json")).unwrap(),
+            "{copy}"
+        );
+    }
+}
+
+// `left-pad` is a dependency of `other` and a devDependency of `app`, and
+// the root has an optional dependency that was not installed.
+const VLT_FLAGS_LOCKFILE: &str = r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~left-pad@1.3.0": [0,"left-pad"],
+    "~npm~turbo@2.5.4": [2,"turbo"]
+  },
+  "edges": {
+    "file~_d fsevents": "optional ^2.3.3 MISSING",
+    "file~_d turbo": "dev 2.5.4 ~npm~turbo@2.5.4",
+    "workspace~packages+app left-pad": "dev ^1.3.0 ~npm~left-pad@1.3.0",
+    "workspace~packages+other left-pad": "prod ^1.3.0 ~npm~left-pad@1.3.0"
+  }
+}
+"#;
+
+#[test]
+fn test_prune_vlt_root_dependencies_and_flags() {
+    use serde_json::json;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_project(
+        dir,
+        vlt_workspaces(),
+        json!({
+            "devDependencies": {"turbo": "2.5.4"},
+            "optionalDependencies": {"fsevents": "^2.3.3"}
+        }),
+        VLT_FLAGS_LOCKFILE,
+        &[
+            ("app", json!({"devDependencies": {"left-pad": "^1.3.0"}})),
+            ("other", json!({"dependencies": {"left-pad": "^1.3.0"}})),
+        ],
+    );
+
+    let output = run_turbo(dir, &["prune", "app"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    // the root keeps its edges, and without `other` nothing but a
+    // devDependency leads to `left-pad`
+    assert_eq!(
+        fs::read_to_string(dir.join("out/vlt-lock.json")).unwrap(),
+        r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~left-pad@1.3.0": [2,"left-pad"],
+    "~npm~turbo@2.5.4": [2,"turbo"]
+  },
+  "edges": {
+    "file~_d fsevents": "optional ^2.3.3 MISSING",
+    "file~_d turbo": "dev 2.5.4 ~npm~turbo@2.5.4",
+    "workspace~packages+app left-pad": "dev ^1.3.0 ~npm~left-pad@1.3.0"
+  }
+}
+"#
+    );
+}
+
+const VLT_SMALL_LOCKFILE: &str = r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~left-pad@1.3.0": [0,"left-pad"]
+  },
+  "edges": {
+    "workspace~packages+app left-pad": "prod ^1.3.0 ~npm~left-pad@1.3.0"
+  }
+}
+"#;
+
+fn setup_vlt_without_vlt_json(dir: &Path, root: serde_json::Value) {
+    use serde_json::json;
+
+    setup_vlt_project(
+        dir,
+        None,
+        root,
+        VLT_SMALL_LOCKFILE,
+        &[
+            ("app", json!({"dependencies": {"left-pad": "^1.3.0"}})),
+            ("other", json!({})),
+        ],
+    );
+}
+
+#[test]
+fn test_prune_vlt_workspaces_in_package_json() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_without_vlt_json(dir, serde_json::json!({"workspaces": ["packages/*"]}));
+
+    let output = run_turbo(dir, &["prune", "app"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let out = dir.join("out");
+    assert_eq!(ls_dir(&out.join("packages")), ["app"]);
+    assert_eq!(
+        fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
+        VLT_SMALL_LOCKFILE
+    );
+    // there is no vlt.json to carry along
+    assert!(!out.join("vlt.json").exists());
+    assert!(!out.join("pnpm-workspace.yaml").exists());
+}
+
+#[test]
+fn test_prune_vlt_workspaces_in_pnpm_workspace_yaml() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup_vlt_without_vlt_json(dir, serde_json::json!({}));
+    let pnpm_workspace = "packages:\n  - \"packages/*\"\n";
+    fs::write(dir.join("pnpm-workspace.yaml"), pnpm_workspace).unwrap();
+
+    let output = run_turbo(dir, &["prune", "app"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let out = dir.join("out");
+    assert_eq!(ls_dir(&out.join("packages")), ["app"]);
+    // vlt reads its workspaces from this file, the pruned project needs it
+    assert_eq!(
+        fs::read_to_string(out.join("pnpm-workspace.yaml")).unwrap(),
+        pnpm_workspace
+    );
+}
+
+#[test]
+fn test_prune_vlt_production_plain_range_on_workspace() {
+    use serde_json::json;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    // vlt links `devtool` for a range its version satisfies, as it does for
+    // `workspace:*`
+    setup_vlt_project(
+        dir,
+        vlt_workspaces(),
+        json!({}),
+        r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~kind-of@6.0.3": [0,"kind-of"]
+  },
+  "edges": {
+    "workspace~packages+app devtool": "dev ^1.0.0 workspace~packages+devtool",
+    "workspace~packages+devtool kind-of": "prod ^6.0.3 ~npm~kind-of@6.0.3"
+  }
+}
+"#,
+        &[
+            ("app", json!({"devDependencies": {"devtool": "^1.0.0"}})),
+            ("devtool", json!({"dependencies": {"kind-of": "^6.0.3"}})),
+        ],
+    );
+
+    let output = run_turbo(dir, &["prune", "app", "--production"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let out = dir.join("out");
+    assert_eq!(ls_dir(&out.join("packages")), ["app"]);
+    // the manifest and the lockfile agree that `devtool` is gone
+    let app: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("packages/app/package.json")).unwrap())
+            .unwrap();
+    assert_eq!(app.get("devDependencies"), None);
+    assert_eq!(
+        fs::read_to_string(out.join("vlt-lock.json")).unwrap(),
+        r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {},
+  "edges": {}
+}
+"#
+    );
+}
+
 // --- docker.t ---
 
 #[test]

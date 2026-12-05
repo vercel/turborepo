@@ -19,7 +19,7 @@ Supported formats:
 - pnpm (`pnpm-lock.yaml`)
 - Yarn 1 (`yarn.lock`)
 - Yarn Berry (`yarn.lock` v2+)
-- Bun (`bun.lockb`)
+- Bun (`bun.lock`)
 - vlt (`vlt-lock.json`)
 
 ## Notes
