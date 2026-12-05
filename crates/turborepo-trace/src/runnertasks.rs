@@ -126,21 +126,23 @@ pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> Run
     };
     let mut inputs = BTreeSet::new();
     let mut directories = BTreeSet::new();
-    let mut add = |path: &Path| {
-        if let Some((path, directory)) = in_repository(&real_root, path) {
-            if directory {
-                directories.insert(path);
-            } else {
-                inputs.insert(path);
+    macro_rules! add {
+        ($path:expr) => {
+            if let Some((path, directory)) = in_repository(&real_root, $path) {
+                if directory {
+                    directories.insert(path);
+                } else {
+                    inputs.insert(path);
+                }
             }
-        }
-    };
+        };
+    }
     let config = root.join(&run.config);
-    add(&config);
+    add!(&config);
     let loaded = framework.load(&config);
     let resolver = SimpleResolver::default();
     if let Some(file) = &loaded.config_file {
-        add(file);
+        add!(file);
     }
     for project in &loaded.projects {
         let global = &project.global;
@@ -150,14 +152,14 @@ pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> Run
             .chain(&global.config_files)
             .chain(&global.js_entries)
         {
-            add(file);
+            add!(file);
         }
         for entry in &global.entries {
             match &entry.target {
-                Target::Path(path) => add(path),
+                Target::Path(path) => add!(path),
                 Target::Module { request, from_dir } => {
                     if let Some(path) = resolver.resolve(request, from_dir) {
-                        add(&path);
+                        add!(&path);
                     }
                 }
             }
@@ -168,12 +170,18 @@ pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> Run
             .iter()
             .chain(&project.discovery.roots)
         {
-            add(root);
+            add!(root);
         }
         for alias in &project.resolution.aliases {
             for replacement in &alias.replacements {
                 if let Some(path) = named_path(replacement, &project.root_dir) {
-                    add(&path);
+                    add!(&path);
+                } else if let Some(entry) =
+                    workspace_entry(replacement, &project.root_dir, &real_root)
+                {
+                    // Listed also when nothing built it yet: the runner
+                    // names it once it is there.
+                    inputs.insert(entry);
                 }
             }
         }
@@ -226,6 +234,173 @@ fn named_path(text: &str, base: &Path) -> Option<PathBuf> {
         let cut = text[..special].rfind('/')?;
         (cut > 0).then(|| existing(&text[..cut])).flatten()
     })
+}
+
+/// Conditions of `exports` that node takes when a configuration file asks
+/// where a module is (`require.resolve`).
+const REQUIRE_CONDITIONS: [&str; 5] = ["node", "node-addons", "module-sync", "require", "default"];
+
+/// The file that `request`, the target of an alias that is a module request
+/// and no path (`require.resolve("@repo/ui")` in a configuration reaches
+/// the reading as the request `@repo/ui`), names when node resolves it from
+/// `from`: the entry of a package of the workspace, relative to `real_root`
+/// and `/`-separated. The graph resolves the request the same way and
+/// links whoever imports through the alias to that file, or, when the file
+/// is build output that git ignores, to what builds it.
+///
+/// `None` for a request of an installed package (not a file of the
+/// repository), for one that is not found, and for a package whose
+/// `exports` do not name one file for the request. The file itself need not
+/// be there: build output is missing before the first build.
+fn workspace_entry(request: &str, from: &Path, real_root: &Path) -> Option<String> {
+    if is_path_request(request) || request.contains(|c: char| PATTERN.contains(c) || c == ':') {
+        return None;
+    }
+    let mut parts = request.splitn(if request.starts_with('@') { 3 } else { 2 }, '/');
+    let name = if request.starts_with('@') {
+        format!("{}/{}", parts.next()?, parts.next()?)
+    } else {
+        parts.next()?.to_owned()
+    };
+    let subpath = parts.next().unwrap_or("");
+    // The first directory of that name on node's way.
+    let package = from
+        .ancestors()
+        .map(|dir| dir.join("node_modules").join(&name))
+        .find(|dir| dir.is_dir())?;
+    let package = std::fs::canonicalize(package).ok()?;
+    let (inside, _) = in_repository(real_root, &package)?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let written = match manifest.get("exports") {
+        Some(exports) => {
+            let key = if subpath.is_empty() {
+                ".".to_owned()
+            } else {
+                format!("./{subpath}")
+            };
+            let subpaths = exports
+                .as_object()
+                .is_some_and(|object| object.keys().any(|key| key.starts_with('.')));
+            let value = if subpaths {
+                exports.get(&key)?
+            } else if subpath.is_empty() {
+                exports
+            } else {
+                return None;
+            };
+            exported(value, 0)?.to_owned()
+        }
+        None if subpath.is_empty() => manifest
+            .get("main")
+            .and_then(|main| main.as_str())
+            .unwrap_or("index.js")
+            .to_owned(),
+        None => subpath.to_owned(),
+    };
+    let mut entry: Vec<&str> = Vec::new();
+    for part in written.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            part => entry.push(part),
+        }
+    }
+    let mut entry = entry.join("/");
+    // A request without an extension: the file node finds, when it is there.
+    if !package.join(&entry).is_file() {
+        let found = [".js", ".json", ".node", "/index.js"]
+            .iter()
+            .map(|suffix| format!("{entry}{suffix}"))
+            .find(|candidate| package.join(candidate).is_file());
+        match found {
+            Some(found) => entry = found,
+            None if Path::new(&entry).extension().is_none() => return None,
+            None => {}
+        }
+    }
+    Some(if inside.is_empty() {
+        entry
+    } else {
+        format!("{inside}/{entry}")
+    })
+}
+
+/// The file that the value of `exports` for one subpath gives node for a
+/// `require`: a string, or the first condition of an object, in its order,
+/// that node takes and that gives one.
+fn exported(value: &serde_json::Value, depth: usize) -> Option<&str> {
+    match value {
+        serde_json::Value::String(file) => Some(file),
+        serde_json::Value::Object(conditions) if depth < 8 => conditions
+            .iter()
+            .filter(|(name, _)| REQUIRE_CONDITIONS.contains(&name.as_str()))
+            .find_map(|(_, value)| exported(value, depth + 1)),
+        _ => None,
+    }
+}
+
+/// The conditions that the selection resolves `exports` and `imports` of
+/// packages with, and every condition that `exports` or `imports` of a
+/// manifest of the workspace's packages (`members`, directories relative to
+/// `root`, and the root package) names, sorted.
+///
+/// A run of a test runner can resolve with other conditions (a test
+/// environment's `browser`). That gives another file of the repository only
+/// through a condition that a manifest of the repository names: the plugin
+/// of the runner drops no test file when such a condition is in force in
+/// its run and not in the selection, or the other way round.
+pub fn repository_conditions(root: &Path, members: &[String]) -> (Vec<String>, Vec<String>) {
+    let read: Vec<String> = turborepo_trace_lang_js::resolve::DEFAULT_CONDITIONS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    let named: BTreeSet<String> = members
+        .par_iter()
+        .map(|dir| root.join(dir))
+        .chain(rayon::iter::once(root.to_path_buf()))
+        .flat_map_iter(|dir| {
+            let mut names = Vec::new();
+            // Most manifests have neither field: they are not parsed.
+            let json = std::fs::read(dir.join("package.json"))
+                .ok()
+                .filter(|bytes| {
+                    find(bytes, b"\"exports\"").is_some() || find(bytes, b"\"imports\"").is_some()
+                })
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if let Some(json) = json {
+                for field in ["exports", "imports"] {
+                    if let Some(value) = json.get(field) {
+                        condition_names(value, &mut names, 0);
+                    }
+                }
+            }
+            names
+        })
+        .collect();
+    (read, named.into_iter().collect())
+}
+
+/// The condition names below `value` of `exports` or `imports`: the keys of
+/// its objects that are no subpath (`./x`) and no import name (`#x`).
+fn condition_names(value: &serde_json::Value, names: &mut Vec<String>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                if !key.starts_with('.') && !key.starts_with('#') {
+                    names.push(key.clone());
+                }
+                condition_names(value, names, depth + 1);
+            }
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .for_each(|item| condition_names(item, names, depth + 1)),
+        _ => {}
+    }
 }
 
 /// `path` relative to `real_root` (the repository root, links followed) and
@@ -353,9 +528,21 @@ fn selection_runs_in(
             .find(|(dir, _)| *dir == script.dir)
             .and_then(|(_, runs)| runs.iter().find(|(name, _)| name == script.name))
             .map(|(_, frameworks)| frameworks.as_slice());
+        let vitest_only = hands_a_binary_the_run_word(script.text, binaries());
         out[i] = started
             .zip(modelled(script.dir))
-            .and_then(|(started, runs)| script_runs(runs, started));
+            .and_then(|(started, runs)| {
+                if vitest_only {
+                    let started: Vec<String> = started
+                        .iter()
+                        .filter(|framework| *framework == "vitest")
+                        .cloned()
+                        .collect();
+                    script_runs(runs, &started)
+                } else {
+                    script_runs(runs, started)
+                }
+            });
     }
     out
 }
@@ -445,8 +632,34 @@ fn hands_a_binary_a_word(text: &str, binaries: &BTreeSet<String>) -> bool {
     text.split(|c: char| "&|;()".contains(c)).any(|command| {
         let mut words = command
             .split_whitespace()
+            .skip_while(|word| !binaries.contains(*word))
+            .peekable();
+        if words.next().is_none() {
+            return false;
+        }
+        // The runner's own word for one run of the tests, handed on by a
+        // binary that forwards its words.
+        words.next_if(|word| *word == RUN_WORD);
+        words.any(|word| !word.starts_with('-'))
+    })
+}
+
+/// The word with which vitest runs the tests once (`vitest run`).
+const RUN_WORD: &str = "run";
+
+/// Whether the text of a script hands a binary of a workspace package the
+/// word [`RUN_WORD`] as its first word. When the binary forwards its words
+/// to vitest, that is `vitest run`: the run the trace models. A binary that
+/// does something else for the word starts no vitest with the plugin, or a
+/// run that the plugin does not accept: the document then costs the task
+/// another hash, and never a test. Jest has no such word (`jest run` runs
+/// the test files whose path holds `run`).
+fn hands_a_binary_the_run_word(text: &str, binaries: &BTreeSet<String>) -> bool {
+    text.split(|c: char| "&|;()".contains(c)).any(|command| {
+        let mut words = command
+            .split_whitespace()
             .skip_while(|word| !binaries.contains(*word));
-        words.next().is_some() && words.any(|word| !word.starts_with('-'))
+        words.next().is_some() && words.next() == Some(RUN_WORD)
     })
 }
 
@@ -874,6 +1087,9 @@ mod tests {
         let binaries: BTreeSet<String> = ["repo".to_owned(), "vitest-wrap".to_owned()].into();
         for text in [
             "repo build",
+            "repo run build",
+            "repo --ci run",
+            "vitest-wrap run test/a.test.ts",
             "repo test --ci",
             "repo --ci test",
             "CI=1 repo test",
@@ -884,6 +1100,8 @@ mod tests {
         }
         for text in [
             "repo",
+            "vitest-wrap run",
+            "vitest-wrap run --coverage",
             "repo --ci --type=unit",
             "vitest-wrap --run",
             "tsc --noEmit && vitest-wrap --run",
@@ -1046,6 +1264,89 @@ mod tests {
                 directories: owned(&["packages/math", "packages/math/src"]),
                 preloads: Vec::new(),
             }
+        );
+    }
+
+    /// `require.resolve("<package>")` as the target of an alias: the entry of
+    /// a package of the workspace, also when nothing built it yet.
+    #[test]
+    fn the_reading_lists_the_entry_of_a_workspace_package_that_an_alias_names() {
+        let config = "const { withTurboTrace } = require(\"@turbo/trace/jest\");\nmodule.exports \
+                      = withTurboTrace({ moduleNameMapper: { \"^ui$\": require.resolve(\"ui\"), \
+                      \"^kit$\": require.resolve(\"@repo/kit\"), \"^lib$\": \
+                      require.resolve(\"installed\") } });\n";
+        let dir = repository(&[("math", "jest", &[("jest.config.js", config)])]);
+        let root = dir.path();
+        // Build output that is not there, named by `main`.
+        write(
+            root,
+            "packages/ui/package.json",
+            "{ \"name\": \"ui\", \"main\": \"./dist/cjs/index.js\" }",
+        );
+        // `exports` with conditions, in their order: what `require` takes.
+        write(
+            root,
+            "packages/kit/package.json",
+            "{ \"name\": \"@repo/kit\", \"exports\": { \".\": { \"types\": \"./dist/index.d.ts\", \
+             \"import\": \"./dist/index.mjs\", \"require\": \"./dist/index.cjs\", \"default\": \
+             \"./dist/index.js\" } } }",
+        );
+        write(root, "packages/kit/dist/index.cjs", "");
+        // An installed package is no file of the repository.
+        write(
+            root,
+            "node_modules/installed/package.json",
+            "{ \"name\": \"installed\", \"main\": \"index.js\" }",
+        );
+        fs::create_dir_all(root.join("node_modules/@repo")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("packages/ui"), root.join("node_modules/ui"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                root.join("packages/kit"),
+                root.join("node_modules/@repo/kit"),
+            )
+            .unwrap();
+            let read = run_reading(
+                root,
+                "packages/math",
+                &RunnerRun {
+                    framework: "jest".to_owned(),
+                    config: "packages/math/jest.config.js".to_owned(),
+                },
+                "jest",
+            );
+            assert_eq!(
+                read.inputs,
+                owned(&[
+                    "packages/kit/dist/index.cjs",
+                    "packages/math/jest.config.js",
+                    "packages/ui/dist/cjs/index.js",
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn the_conditions_of_the_repository_are_those_its_manifests_name() {
+        let dir = repository(&[("math", "jest", &[])]);
+        let root = dir.path();
+        write(
+            root,
+            "packages/cond/package.json",
+            "{ \"name\": \"cond\", \"exports\": { \".\": { \"browser\": \"./b.js\", \"default\": \
+             \"./d.js\" }, \"./sub\": [{ \"special\": { \"import\": \"./s.mjs\" } }, \"./x.js\"] \
+             }, \"imports\": { \"#in\": { \"node\": \"./n.js\" } } }",
+        );
+        let (read, named) = repository_conditions(
+            root,
+            &["packages/math".to_owned(), "packages/cond".to_owned()],
+        );
+        assert_eq!(read, owned(&["node", "import", "require", "default"]));
+        assert_eq!(
+            named,
+            owned(&["browser", "default", "import", "node", "special"])
         );
     }
 

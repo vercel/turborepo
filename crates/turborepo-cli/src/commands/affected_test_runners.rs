@@ -136,6 +136,14 @@ pub(crate) struct Assumptions {
     inputs: Vec<String>,
     /// The same for the directories the selection takes as directories.
     directories: Vec<String>,
+    /// The conditions the selection resolves `exports` and `imports` of
+    /// packages with.
+    conditions: Vec<String>,
+    /// Every condition that a manifest of the workspace's packages names in
+    /// `exports` or `imports` (`turborepo_trace::repository_conditions`):
+    /// the plugin drops nothing when its run resolves with one of them and
+    /// the selection does not, or the other way round.
+    condition_names: Vec<String>,
 }
 
 /// The selection of one task, as the plugins of its runners read it.
@@ -363,7 +371,7 @@ pub(crate) fn narrow(
         }
         planned.push((task, document));
     }
-    read_runs(cx.repo_root.as_std_path(), &mut planned);
+    read_runs(cx.repo_root.as_std_path(), &packages, &mut planned);
     for (task, document) in &planned {
         match write_document(&directory, document) {
             Ok(test_selection) => {
@@ -414,8 +422,16 @@ pub(crate) fn narrow(
 /// (`turborepo_trace::run_reading`): the configuration of each task's
 /// package is read here, for the tasks that get a document only, on several
 /// threads.
-fn read_runs(root: &Path, planned: &mut [(&RunnerTask<'_>, TaskDocument)]) {
+fn read_runs(root: &Path, packages: &PackageDirs, planned: &mut [(&RunnerTask<'_>, TaskDocument)]) {
     use rayon::prelude::*;
+    if planned.is_empty() {
+        return;
+    }
+    // The manifests of the workspace's packages, read once for the run.
+    let members: Vec<String> = packages.names.keys().cloned().collect();
+    let (conditions, condition_names) = turborepo_rayon_compat::block_in_place(|| {
+        turborepo_trace::repository_conditions(root, &members)
+    });
     let asked: Vec<(&str, &str, &RunnerRun)> = planned
         .iter()
         .flat_map(|(task, document)| {
@@ -446,6 +462,8 @@ fn read_runs(root: &Path, planned: &mut [(&RunnerTask<'_>, TaskDocument)]) {
             assumptions.preloads = reading.preloads;
             assumptions.inputs = reading.inputs;
             assumptions.directories = reading.directories;
+            assumptions.conditions.clone_from(&conditions);
+            assumptions.condition_names.clone_from(&condition_names);
         }
     }
 }
@@ -553,6 +571,8 @@ impl<'s> SelectionIndex<'s> {
                             preloads: Vec::new(),
                             inputs: Vec::new(),
                             directories: Vec::new(),
+                            conditions: Vec::new(),
+                            condition_names: Vec::new(),
                         },
                     )
                 })
@@ -716,6 +736,8 @@ mod tests {
                     preloads: Vec::new(),
                     inputs: Vec::new(),
                     directories: Vec::new(),
+                    conditions: Vec::new(),
+                    condition_names: Vec::new(),
                 },
             )]
             .into(),
@@ -981,7 +1003,7 @@ mod tests {
             r#""unselected":["packages/math/test/sub.test.js"],"total":3,"#,
             r#""assumptions":{"jest":{"cwd":"packages/math","#,
             r#""config":"packages/math/jest.config.js","preloads":[],"#,
-            r#""inputs":[],"directories":[]}}}"#,
+            r#""inputs":[],"directories":[],"conditions":[],"conditionNames":[]}}}"#,
             "\n",
         ]
         .concat();

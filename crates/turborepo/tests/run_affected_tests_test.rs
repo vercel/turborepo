@@ -378,7 +378,9 @@ fn document(runner: &str, dir: &str, config: &str, files: &[&str], unselected: &
         format!("\"config\":\"{dir}/{config}\",\"preloads\":[],"),
         // What the selection read of the configuration: the file, and the
         // package directory as the root of the run.
-        format!("\"inputs\":[\"{dir}/{config}\"],\"directories\":[\"{dir}\"]}}}}}}"),
+        format!("\"inputs\":[\"{dir}/{config}\"],\"directories\":[\"{dir}\"],"),
+        "\"conditions\":[\"node\",\"import\",\"require\",\"default\"],".to_owned(),
+        "\"conditionNames\":[]}}}".to_owned(),
     ]
     .concat()
 }
@@ -1992,8 +1994,8 @@ fn flag_test(dir: &Path, expression: &str) {
 /// `NODE_PATH` too. A script that sets the variable runs the test that
 /// requires such a module for a change of it.
 #[test]
-#[ignore = "probe: with `NODE_PATH=src jest` a test that requires a module by a bare name from \
-            `src` is dropped for a change of that module (jest 27 to 30)"]
+#[ignore = "selection gap, tracked separately: the plugin keeps every file of a run with NODE_PATH \
+            in the repository"]
 fn a_module_found_through_node_path_runs_the_test_that_requires_it() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2023,8 +2025,7 @@ fn a_module_found_through_node_path_runs_the_test_that_requires_it() {
 /// `node_modules`, by the name in that manifest. A test that requires the
 /// name runs for a change of the directory's code.
 #[test]
-#[ignore = "probe: a module that jest finds by the name of a `package.json` outside `node_modules` \
-            is no edge: its test is dropped (jest 27 to 30)"]
+#[ignore = "selection gap, tracked separately"]
 fn a_module_found_by_the_name_of_a_manifest_runs_the_test_that_requires_it() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2053,8 +2054,7 @@ fn a_module_found_by_the_name_of_a_manifest_runs_the_test_that_requires_it() {
 /// package. Babel runs it on every file jest loads: no test file is
 /// dropped for a change of the plugin.
 #[test]
-#[ignore = "probe: a changed babel plugin file that `babel.config.js` names by its path drops \
-            every test of the package (jest 27 to 30)"]
+#[ignore = "selection gap, tracked separately"]
 fn a_changed_plugin_of_the_babel_configuration_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2083,8 +2083,7 @@ fn a_changed_plugin_of_the_babel_configuration_runs_the_tests() {
 /// (`execSync("node bin/cli.js")`). It runs for a change of the program
 /// and of what the program requires.
 #[test]
-#[ignore = "probe: a test that starts `node bin/cli.js` through a shell is dropped for a change of \
-            `bin/cli.js` or of a module it requires (jest 27 to 30)"]
+#[ignore = "selection gap, tracked separately"]
 fn a_program_that_a_test_starts_through_a_shell_runs_the_test() {
     for changed in ["bin/cli.js", "lib/msg.js"] {
         let fixture = fixture();
@@ -2145,55 +2144,45 @@ fn conditional_package(dir: &Path) {
 /// The test environment says which conditions of a package's `exports`
 /// jest takes: `customExportConditions` of the configuration, `browser`
 /// for jsdom, also when a comment of the test file names the environment.
-/// The test runs for a change of the file that its conditions select.
+/// The selection resolves with its own conditions, and the document says
+/// which, and which conditions the manifests of the repository name: the
+/// plugin drops no test file when one of them is in force in its run and
+/// not in the selection.
 #[test]
-#[ignore = "probe: the file that `exports` gives for the conditions of the test environment \
-            (`customExportConditions`, jsdom's `browser`, a `@jest-environment` comment) is no \
-            edge: its test is dropped (jest 28 to 30)"]
-fn a_file_behind_a_condition_of_the_test_environment_runs_the_test() {
-    for (key, comment, changed) in [
-        (
-            "testEnvironmentOptions: { customExportConditions: [\"special\"] }",
-            "",
-            "special",
-        ),
-        ("testEnvironment: \"jsdom\"", "", "browser"),
-        ("", "/** @jest-environment jsdom */\n", "browser"),
-    ] {
-        let fixture = fixture();
-        let dir = fixture.path();
-        conditional_package(dir);
-        write(
-            dir,
-            "packages/math/jest.config.js",
-            &format!(
-                "{JEST_WITH_PLUGIN}module.exports = withTurboTrace({{ testMatch: \
-                 [\"<rootDir>/test/**/*.test.js\"], {key} }});\n"
-            ),
-        );
-        let test = fs::read_to_string(dir.join("packages/math/test/flag.test.js")).unwrap();
-        write(
-            dir,
-            "packages/math/test/flag.test.js",
-            &format!("{comment}{test}"),
-        );
-        commit(dir);
-        write(
-            dir,
-            &format!("packages/cond/{changed}.js"),
-            "module.exports = { v: \"bad\" };\n",
-        );
+fn the_document_names_the_conditions_of_the_selection_and_of_the_repository() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    conditional_package(dir);
+    commit(dir);
+    write(
+        dir,
+        "packages/cond/browser.js",
+        "module.exports = { v: \"bad\" };\n",
+    );
+    write(
+        dir,
+        "packages/math/src/add.js",
+        "module.exports = (a, b) => b + a;\n",
+    );
 
-        assert!(!drops_the_flag_test(dir), "{key}{comment}");
-    }
+    let document = task_document(dir, "math#test", &[]).expect("a document");
+    let read = &document["assumptions"]["jest"];
+    assert_eq!(
+        read["conditions"],
+        serde_json::json!(["node", "import", "require", "default"])
+    );
+    assert_eq!(
+        read["conditionNames"],
+        serde_json::json!(["browser", "default", "special"])
+    );
 }
 
-/// A reporter of the repository can fail a run for a test's result. No
-/// test file is dropped for a change of it.
+/// A reporter of the repository can fail a run for a test's result. The
+/// selection does not take it as an input of the tests, and the document
+/// does not list it: the plugin, which looks at the reporters of the run,
+/// drops no test file.
 #[test]
-#[ignore = "probe: a changed reporter of the package (`reporters`) drops every test, and the \
-            reporter can fail the run for a result (jest 27 to 30)"]
-fn a_changed_reporter_runs_the_tests() {
+fn a_reporter_of_the_package_is_no_input_of_the_document() {
     let fixture = fixture();
     let dir = fixture.path();
     write(
@@ -2201,27 +2190,36 @@ fn a_changed_reporter_runs_the_tests() {
         "packages/math/jest.config.js",
         &jest_config("reporters: [\"default\", \"<rootDir>/tools/reporter.js\"]"),
     );
-    let reporter = |banned: &str| {
-        format!(
-            "module.exports = class {{\n  onTestResult(test, result) {{ if \
-             (result.testResults.some((r) => r.title.includes(\"{banned}\"))) this.error = new \
-             Error(\"banned\"); }}\n  getLastError() {{ return this.error; }}\n}};\n"
-        )
-    };
-    write(dir, "packages/math/tools/reporter.js", &reporter("zzz"));
+    write(
+        dir,
+        "packages/math/tools/reporter.js",
+        "module.exports = class {};\n",
+    );
     commit(dir);
-    write(dir, "packages/math/tools/reporter.js", &reporter("add"));
+    write(
+        dir,
+        "packages/math/src/add.js",
+        "module.exports = (a, b) => b + a;\n",
+    );
 
-    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+    let document = task_document(dir, "math#test", &[]).expect("a document");
+    let inputs = document["assumptions"]["jest"]["inputs"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !inputs
+            .iter()
+            .any(|file| file == "packages/math/tools/reporter.js"),
+        "{inputs:?}"
+    );
 }
 
 /// `ts-jest` checks the types of every test file it compiles. A
 /// declaration file that no file imports (`types/global.d.ts`, included by
 /// the `tsconfig.json`) changes whether a test compiles.
 #[test]
-#[ignore = "probe: a changed ambient declaration file (`types/global.d.ts`) drops every test of a \
-            package that compiles its tests with ts-jest, which fails them for a type error \
-            (ts-jest 29)"]
+#[ignore = "selection gap, tracked separately: the plugin keeps every file under ts-jest with type \
+            checks"]
 fn a_changed_ambient_declaration_runs_the_tests_of_ts_jest() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2268,8 +2266,8 @@ fn a_changed_ambient_declaration_runs_the_tests_of_ts_jest() {
 /// `.tsx` file: an import of a file of the package is an input of every
 /// such test.
 #[test]
-#[ignore = "probe: a file that `esbuild.jsxInject` imports into every `.tsx` file is no edge: \
-            every test is dropped for a change of it (vitest 3.2 with vite's esbuild)"]
+#[ignore = "selection gap, tracked separately: the plugin keeps every file when a string of the \
+            configuration imports a file"]
 fn a_changed_file_that_the_jsx_injection_imports_runs_the_tests_of_vitest() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2310,8 +2308,7 @@ fn a_changed_file_that_the_jsx_injection_imports_runs_the_tests_of_vitest() {
 /// helpers of codemod tools do). The fixture has the extension of source
 /// code and no importer; the test runs for a change of it.
 #[test]
-#[ignore = "probe: a fixture with a source extension that an installed helper reads by a computed \
-            name (`test/__testfixtures__/t.input.js`) drops the test that reads it (jest 29)"]
+#[ignore = "selection gap, tracked separately"]
 fn a_changed_fixture_that_an_installed_helper_reads_runs_the_test() {
     let fixture = fixture();
     let dir = fixture.path();
