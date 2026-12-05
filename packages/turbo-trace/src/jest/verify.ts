@@ -1,17 +1,24 @@
-import { join } from "node:path";
-import type { Selection } from "../selection";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { isAbsolute, join, sep } from "node:path";
+import type { Assumptions, Selection } from "../selection";
 import {
+  conditionsDiffer,
   differingKeys,
   inRoot,
   named,
+  namedPaths,
   processDiffers,
   readingOf,
   same,
-  unread
+  startHolds,
+  unread,
+  unreadModule
 } from "../verify";
 import {
   commandLine,
   loadedJestConfig,
+  optionValues,
   switchedOn,
   vouchedPreloads
 } from "./host";
@@ -95,12 +102,204 @@ export const NOT_READ_KEYS: ReadonlySet<string> = new Set([
   "transformIgnorePatterns"
 ]);
 
+/** A `transform` entry of a resolved project: pattern, module, options. */
+type Transform = [string, string, Record<string, unknown> | undefined];
+
+const transforms = (config: Record<string, unknown>): Transform[] =>
+  Array.isArray(config.transform)
+    ? config.transform.filter(
+        (entry): entry is Transform =>
+          Array.isArray(entry) && typeof entry[1] === "string"
+      )
+    : [];
+
+const inNodeModules = (path: string): boolean =>
+  path.split(sep).includes("node_modules");
+
+/**
+ * Options of the transformer that `next/jest` configures which name
+ * directories and load nothing from them: the directory of the pages (a
+ * file is a page when its path starts with it) and what the `tsconfig.json`
+ * says of paths, which the selection reads from that file itself.
+ */
+const NEXT_TRANSFORMER_NOT_READ = ["jsConfig", "pagesDir", "resolvedBaseUrl"];
+
+/**
+ * `config` in the form whose strings are looked at for files the selection
+ * did not read: without the options of [`NEXT_TRANSFORMER_NOT_READ`] of
+ * the installed transformer of Next.js.
+ */
+function walked(config: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(config.transform)) {
+    return config;
+  }
+  return {
+    ...config,
+    transform: config.transform.map((entry: unknown) => {
+      if (!Array.isArray(entry) || typeof entry[2] !== "object" || !entry[2]) {
+        return entry;
+      }
+      const module = String(entry[1]);
+      if (
+        !inNodeModules(module) ||
+        !/[\\/]next[\\/]dist[\\/]build[\\/]swc[\\/]jest-transformer\.js$/.test(
+          module
+        )
+      ) {
+        return entry;
+      }
+      const options = Object.fromEntries(
+        Object.entries(entry[2]).filter(
+          ([key]) => !NEXT_TRANSFORMER_NOT_READ.includes(key)
+        )
+      );
+      return [entry[0], entry[1], options];
+    })
+  };
+}
+
+/** Whether `version` (`29.1.0`) is at least `major.minor`. */
+const atLeast = (version: unknown, major: number, minor: number): boolean => {
+  const [a, b] = String(version).split(".").map(Number);
+  return a > major || (a === major && b >= minor);
+};
+
+/**
+ * Whether the `tsconfig` option of ts-jest (`tsconfig`: a file, the options
+ * themselves, or nothing for the `tsconfig.json` of the root directory)
+ * sets `isolatedModules`, read with the TypeScript of the project.
+ */
+function isolatedByTsconfig(tsconfig: unknown, rootDir: string): boolean {
+  if (typeof tsconfig === "object" && tsconfig !== null) {
+    return (tsconfig as { isolatedModules?: unknown }).isolatedModules === true;
+  }
+  if (tsconfig !== undefined && typeof tsconfig !== "string") {
+    return false;
+  }
+  const written = (tsconfig ?? "tsconfig.json").replace(/^<rootDir>/, rootDir);
+  const file = isAbsolute(written) ? written : join(rootDir, written);
+  try {
+    const ts = createRequire(join(rootDir, "package.json"))("typescript");
+    const parsed = ts.getParsedCommandLineOfConfigFile(
+      file,
+      {},
+      { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined }
+    );
+    return parsed?.options?.isolatedModules === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why no test file of the project `config` may be dropped for the way its
+ * files are compiled, if none may: ts-jest reports the type errors of every
+ * file it compiles, and whether a file has one depends on every file the
+ * `tsconfig.json` includes (a declaration nothing imports), which the
+ * selection does not follow. It does not when it only transpiles:
+ * `diagnostics: false`, `isolatedModules: true` or `transpilation: true`
+ * in its options, or `isolatedModules` in the tsconfig (ts-jest 29.1 and
+ * later).
+ */
+export function typesChecked(
+  config: Record<string, unknown>
+): string | undefined {
+  const rootDir = String(config.rootDir ?? process.cwd());
+  const legacy = (config.globals as Record<string, unknown> | undefined)?.[
+    "ts-jest"
+  ];
+  for (const [, module, own] of transforms(config)) {
+    if (!/[\\/]ts-jest[\\/]/.test(module)) {
+      continue;
+    }
+    const options = {
+      ...(typeof legacy === "object" ? legacy : undefined),
+      ...own
+    } as Record<string, unknown>;
+    if (
+      options.diagnostics === false ||
+      options.isolatedModules === true ||
+      options.transpilation === true
+    ) {
+      continue;
+    }
+    let version: unknown;
+    try {
+      const at = module.lastIndexOf(`${sep}ts-jest${sep}`);
+      version = JSON.parse(
+        readFileSync(
+          join(module.slice(0, at), "ts-jest", "package.json"),
+          "utf8"
+        )
+      ).version;
+    } catch {
+      // Not found: a version that checks types.
+    }
+    if (
+      atLeast(version, 29, 1) &&
+      isolatedByTsconfig(options.tsconfig, rootDir)
+    ) {
+      continue;
+    }
+    return "ts-jest checks the types of the test files, which depend on files the selection does not follow (it does not with `diagnostics: false` or `isolatedModules: true`)";
+  }
+  return undefined;
+}
+
+/**
+ * Why the conditions that the project `config` resolves `exports` with can
+ * give another file of the repository than the selection read, for the
+ * test files `paths` of the project ([`conditionsDiffer`]). The test
+ * environment says the conditions: `customExportConditions` of its
+ * options, else `node` for jest's node environment and `browser` for its
+ * jsdom environment; those of another environment cannot be told. A test
+ * file can name an environment of its own in a comment: the files are
+ * read for one only when a manifest of the repository has a condition
+ * that matters.
+ */
+export function exportConditionsDiffer(
+  assumptions: Assumptions,
+  config: Record<string, unknown>,
+  paths: string[]
+): string | undefined {
+  const environment = String(config.testEnvironment ?? "");
+  const custom = (
+    config.testEnvironmentOptions as Record<string, unknown> | undefined
+  )?.customExportConditions;
+  const own = /[\\/]jest-environment-node[\\/]/.test(environment)
+    ? ["node", "node-addons"]
+    : /[\\/]jest-environment-jsdom[\\/]/.test(environment)
+      ? ["browser"]
+      : undefined;
+  const active =
+    own === undefined
+      ? undefined
+      : new Set(
+          Array.isArray(custom)
+            ? custom.filter((name) => typeof name === "string")
+            : own
+        );
+  const why = conditionsDiffer(assumptions, active);
+  if (why !== undefined) {
+    return why;
+  }
+  // No condition that matters: nothing to read the files for.
+  if (conditionsDiffer(assumptions, undefined) === undefined) {
+    return undefined;
+  }
+  const file = paths.find((path) => startHolds(path, ["@jest-environment"]));
+  return file === undefined
+    ? undefined
+    : `a test file names a test environment of its own (\`@jest-environment\`), and ${conditionsDiffer(assumptions, undefined)}`;
+}
+
 /**
  * Why the resolved project configuration `config` is not the one the
  * selection read, if it is not: it names a file or a directory of the
- * repository that the document does not list, or directories of modules
- * (`moduleDirectories`) besides `node_modules`, which are looked for above
- * every module and not at one path.
+ * repository that the document does not list, or directories that modules
+ * are looked for in by their bare names: `moduleDirectories` besides
+ * `node_modules`, which are looked for above every module and not at one
+ * path, and `modulePaths` in the repository.
  */
 export function readingDiffers(
   config: Record<string, unknown>,
@@ -113,7 +312,16 @@ export function readingDiffers(
   if (other !== undefined) {
     return `jest finds modules in directories named ${other} (\`moduleDirectories\`), which the selection does not follow`;
   }
-  const missed = unread(config, NOT_READ_KEYS, reading);
+  for (const entry of Array.isArray(config.modulePaths)
+    ? config.modulePaths
+    : []) {
+    const inside =
+      typeof entry === "string" ? namedPaths(entry, reading)[0] : undefined;
+    if (inside) {
+      return `jest finds modules in ${inside.path || "."} (\`modulePaths\`), which the selection does not follow`;
+    }
+  }
+  const missed = unread(walked(config), NOT_READ_KEYS, reading);
   return missed
     ? `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`
     : undefined;
@@ -224,6 +432,14 @@ export async function runDiffers(
       project
     ])
   );
+  // What is said of the whole run and not of a project: jest 30 hands a
+  // sequencer the resolved global configuration. Before, it is that of
+  // the configuration file with the words of jest's command line, which
+  // are every option of the run only when jest's own binary started it.
+  const words = commandLine();
+  if (!globalConfig && !words) {
+    return "this version of jest does not show a plugin the options of a run that a program starts (jest 30 does)";
+  }
   for (const real of new Set(tests.map((test) => test.context.config))) {
     const project = projects.get(identity(real));
     if (!project) {
@@ -233,15 +449,56 @@ export async function runDiffers(
     if (keys.length > 0) {
       return `jest resolved another ${named(keys)} than ${config} alone gives`;
     }
-    const why = readingDiffers(
-      real,
-      readingOf(selection, run.assumptions, [
-        String(real.rootDir ?? process.cwd()),
-        process.cwd()
-      ])
-    );
+    const why =
+      readingDiffers(
+        real,
+        readingOf(selection, run.assumptions, [
+          String(real.rootDir ?? process.cwd()),
+          process.cwd()
+        ])
+      ) ??
+      typesChecked(real) ??
+      exportConditionsDiffer(
+        run.assumptions,
+        real,
+        tests
+          .filter((test) => test.context.config === real)
+          .map((test) => test.path)
+      );
     if (why !== undefined) {
       return why;
+    }
+  }
+  const reading = readingOf(selection, run.assumptions, [
+    String((globalConfig ?? expected.globalConfig).rootDir ?? process.cwd()),
+    process.cwd()
+  ]);
+  // Modules that jest loads into its own process to report a run: one of
+  // the repository can fail the run for a result.
+  for (const [key, modules] of [
+    [
+      "reporters",
+      globalConfig
+        ? globalConfig.reporters
+        : [
+            ...((expected.globalConfig.reporters as unknown[] | undefined) ??
+              []),
+            ...optionValues(words ?? [], ["reporters"])
+          ]
+    ],
+    [
+      "testResultsProcessor",
+      globalConfig
+        ? globalConfig.testResultsProcessor
+        : [
+            expected.globalConfig.testResultsProcessor,
+            ...optionValues(words ?? [], ["testResultsProcessor"])
+          ]
+    ]
+  ] as const) {
+    const missed = unreadModule(modules, reading);
+    if (missed !== undefined) {
+      return `\`${key}\` names ${missed}, which the selection did not read from the configuration`;
     }
   }
   if (globalConfig) {
@@ -253,10 +510,7 @@ export async function runDiffers(
         ])
       ),
       new Set(),
-      readingOf(selection, run.assumptions, [
-        String(globalConfig.rootDir ?? process.cwd()),
-        process.cwd()
-      ])
+      reading
     );
     if (missed) {
       return `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`;

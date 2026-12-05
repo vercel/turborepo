@@ -106,7 +106,9 @@ Each call with a selection prints one line, `turbo trace: running 12 of 160 test
       "config": "packages/app/jest.config.js",
       "preloads": [],
       "inputs": ["packages/app/jest.config.js", "packages/app/test/setup.js"],
-      "directories": ["packages/app"]
+      "directories": ["packages/app"],
+      "conditions": ["node", "import", "require", "default"],
+      "conditionNames": ["default", "import", "require"]
     }
   }
 }
@@ -116,7 +118,9 @@ A script can start another run without saying so in a way anybody could read fro
 
 - the working directory with `cwd`;
 - every value of the resolved configuration that can change what a test file loads with the value the file alone gives: the configuration file itself, root directories, setup files, global setup and teardown, the test environment, transforms, aliases and other resolution settings, and any value the plugin does not know. The patterns that say which files are tests are compared too (`testMatch`, `testRegex`, `testPathIgnorePatterns`, `include`). Reporters, coverage, workers, timeouts, and what only leaves test files out (a path on the command line, a shard, vitest's `exclude`) are not;
-- every string of the resolved configuration that is a file or a directory of the repository, outside `node_modules`, with `inputs` and `directories`: what `turbo trace` read from the configuration file without running it (the configuration file, setup files, the test environment, transforms, snapshot serializers, the roots, the directories that aliases lead into). A file must be in `inputs` and a directory in `directories`. So a path that only running the configuration gives (setup files listed from a directory, named by an environment variable, merged in from a base) keeps every test file. Jest's `modulePaths`, and `moduleDirectories` other than `node_modules`, always do: `turbo trace` does not resolve imports through them. Not looked at: where the run is (`rootDir`, `root`), the patterns of test files, and what the runner itself writes or reports;
+- every string of the resolved configuration that is a file or a directory of the repository, outside `node_modules`, with `inputs` and `directories`: what `turbo trace` read from the configuration file without running it (the configuration file, setup files, the test environment, transforms, snapshot serializers, the roots, the directories that aliases lead into). A file must be in `inputs` and a directory in `directories`. So a path that only running the configuration gives (setup files listed from a directory, named by an environment variable, merged in from a base) keeps every test file. Jest's `modulePaths` in the repository, `moduleDirectories` other than `node_modules`, and a `NODE_PATH` with a directory of the repository always do: `turbo trace` does not resolve imports through them. A reporter or results processor that is a file of the repository does too: it runs in the runner and can fail the run for a result. For vitest, vite's own resolved configuration is looked at the same way, and a string there that holds code with an import (`esbuild.jsxInject`) must import installed packages only. Not looked at: where the run is (`rootDir`, `root`), the patterns of test files, what the runner itself writes, the options of a reporter, and what vite builds and serves outside a test run;
+- the conditions of `exports` and `imports`: `turbo trace` resolves with `conditions`, and `conditionNames` are the conditions that the manifests of your workspace's packages name. When one of them, other than `default`, `import`, `require` and `types`, is in force in the run and not in `conditions`, or the other way round, every test file is kept: jest's `testEnvironmentOptions.customExportConditions`, `browser` under jsdom while a package of yours has a `browser` entry, a test environment whose conditions the plugin cannot tell, a `@jest-environment` comment in a test file. For vitest the conditions are vite's for the project's `environment`: `module`, `development` and `node` for tests that run in node, `module`, `development` and `browser` for jsdom and happy-dom, with your `resolve.conditions`; another environment, `environmentMatchGlobs` or a `@vitest-environment` comment keeps every test file when a manifest names a condition that matters. Jest 27 does not read `exports` at all, and nothing is checked there;
+- ts-jest: it reports the type errors of every file it compiles, and those depend on every file your `tsconfig.json` includes, which `turbo trace` does not follow. Every test file is kept unless ts-jest only transpiles (`diagnostics: false`, `isolatedModules: true`, or `isolatedModules` in the tsconfig with ts-jest 29.1 and later). Check types in a task of its own;
 - the options of `node` (`process.execArgv`, `NODE_OPTIONS`): a preloaded module (`--require`, `--import`) must be a file in `preloads` (a file of the repository that `turbo trace` takes as an input of every test), or of an installed package that you vouch for (see below). Any other option must be one of a short list that loads nothing (`--max-old-space-size`, `--experimental-vm-modules`, `--no-warnings`, `--inspect`); a loader (`--loader`) and `--conditions` are not on it;
 - coverage: when it is measured and a threshold is set (`coverageThreshold`; `coverage.thresholds` of vitest), every test file is kept, because fewer test files cover less code.
 
@@ -128,12 +132,14 @@ turbo trace: jest resolved another `setupFilesAfterEnv` than packages/app/jest.c
 
 Where the runner does not show a plugin its resolved configuration, every test file is kept for such a document:
 
-| Runner               | Version 3 documents                               |
-| -------------------- | ------------------------------------------------- |
-| jest 30              | Applied.                                          |
-| jest 27 to 29        | Applied, unless the configuration has `projects`. |
-| vitest 3.1 and later | Applied.                                          |
-| vitest before 3.1    | Every test runs.                                  |
+| Runner               | Version 3 documents                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| jest 30              | Applied.                                                                                                           |
+| jest 27 to 29        | Applied when jest's own binary started the run and the configuration has no `projects`. Otherwise every test runs. |
+| vitest 3.1 and later | Applied.                                                                                                           |
+| vitest before 3.1    | Every test runs.                                                                                                   |
+
+Jest before 30 does not show a plugin its global configuration (coverage, thresholds, reporters). The plugin then reads the configuration file and the words of jest's command line, which are the whole run only when the process is `bin/jest.js` of the installed `jest`. A program that starts jest itself (`require("jest").run([...])`) can add options that nobody sees, so every test file is kept there.
 
 A selection you write yourself with `turbo trace affected --for-runners` (version 2) names no run. The plugins apply it as it is: which runs read it is yours to decide. Nothing checks there what `turbo trace` read of the configuration.
 
@@ -151,22 +157,32 @@ export default defineConfig({
 });
 ```
 
-A package you vouch for is still refused when it is not third-party code. Its real path, after links, must be inside a `node_modules` directory. The nearest `package.json` above the runner's directory that declares it must ask for a version, a range, a tag, an `npm:` alias or a `catalog:` entry: a `file:`, `link:`, `portal:` or `workspace:` dependency, a path, a package that no manifest declares and one that `overrides` or `resolutions` redirect are refused, because a package manager can copy a directory of your repository into `node_modules`.
+The plugin goes by what the preloaded module resolves to, however it is named: `some-agent/register`, or the absolute path that a wrapper of another package resolved it to. The file's real path, after links, must be inside `node_modules/some-agent`, in any layout (also a directory of pnpm's store).
+
+A package you vouch for is still refused when the lockfile does not show it as installed from a registry. The lockfile is where every way to redirect a package ends up: a `file:`, `link:` or `workspace:` dependency, `overrides` and `resolutions`, the `overrides` of `pnpm-workspace.yaml`, a hook of `.pnpmfile.cjs`. A package manager can copy a directory of your repository into `node_modules` in each of these ways. The plugin reads `pnpm-lock.yaml`, `package-lock.json` or `yarn.lock` next to the outermost `node_modules` directory of the package, or above it. Without one of them, no package is accepted.
 
 ## Jest
 
 - `withTurboTrace` takes an object, a function or a promise, and returns the same kind. For an object it returns a plain object at once, so other configurations can spread it: `{ ...require("../../jest.config.js"), rootDir: __dirname }`. The environment is read when the configuration is evaluated, which happens in each jest process.
-- It sets [`testSequencer`](https://jestjs.io/docs/configuration#testsequencer-string) to a sequencer that drops the test files of the selection and then sorts as your sequencer does, or as jest's. It also sets `passWithNoTests`, for the run in which every file jest found is dropped, and `forceExit`: with few test files left, jest runs them in its own process, and a test that leaves a handle open then keeps jest alive. All three are set only while a selection is active.
+- It sets [`testSequencer`](https://jestjs.io/docs/configuration#testsequencer-string) to a sequencer that drops the test files of the selection and then sorts as your sequencer does, or as jest's. It also sets `forceExit`: with few test files left, jest runs them in its own process, and a test that leaves a handle open then keeps jest alive. Both are set only while a selection is active.
 - Jest reads `testSequencer` from the configuration it is started with. Wrap the configuration that has `projects`, not only its entries. A `--testSequencer` on the command line replaces the plugin: every test runs.
 - A `filter` of your configuration stays: jest applies it first.
 - `require("@turbo/trace/jest/filter")` is jest's `filter` for a selection you wrote yourself, for a package whose configuration you cannot edit: `jest --filter="$(node -p "require.resolve('@turbo/trace/jest/filter')")" --passWithNoTests`. A filter sees paths only, so it applies no selection that was made for one run (version 3).
-- `--shard` splits the files that are left. `--testPathPattern`, paths and `--findRelatedTests` narrow what jest finds before the plugin drops files, and `--listTests` lists the files that are left.
-- A run that finds no test file by itself (`jest no-such-directory`) fails as it does without the plugin, unless your configuration or jest's command line says `passWithNoTests` (or `--onlyChanged`, `--lastCommit`): the sequencer ends it with jest's message and exit code 1. A program that starts jest itself with `passWithNoTests` among its own options is not seen: set it in the configuration.
-- With coverage and a `coverageThreshold`, no test file is dropped. Jest 30 shows the plugin both. Before that the plugin reads the configuration file and jest's command line (`--coverage`, `--coverageThreshold`); for a program that starts jest itself, a threshold in the configuration is enough. A selection you wrote yourself (version 2) is checked the same way on jest 30 and by the command line before. Coverage without a threshold covers only the tests that ran.
+- `--shard` splits the files jest found, as without the plugin, and the plugin drops files in the shard: a test file runs in the shard it always ran in. `--testPathPattern`, paths and `--findRelatedTests` narrow what jest finds before the plugin drops files, and `--listTests` lists the files that are left.
+- A run fails for having no test file exactly when it does without the plugin. The plugin does not set `passWithNoTests`. When jest finds no test file by itself (`jest no-such-directory`, an empty shard), the run ends as jest ends it: with exit code 1, or 0 with your `passWithNoTests`. When jest found test files and the plugin drops every one, jest runs one test file of the plugin in their place, which passes:
+
+  ```txt
+  PASS ../../node_modules/@turbo/trace/dist/jest/placeholder.js
+    ✓ no test file of this run is affected by the change
+  ```
+
+  It runs as a test file of your project, so the test environment and the setup files run, and reporters list it. A project with a `runner` of its own keeps every test file: such a runner may not take the file.
+
+- With coverage and a `coverageThreshold`, no test file is dropped. Jest 30 shows the plugin both. Before that the plugin reads the configuration file and jest's command line (`--coverage`, `--coverageThreshold`). A selection you wrote yourself (version 2) is checked the same way. Coverage without a threshold covers only the tests that ran.
 
 ## Vitest
 
-- On vitest 3.1 and later, the plugin takes the dropped files out of what each project collects, after your patterns and the filters of the command, and sets `passWithNoTests` only when it dropped a file that was collected. A run that finds no test file by itself fails as it does without the plugin. `--shard` and `related` work on the files that are left.
+- On vitest 3.1 and later, the plugin takes the dropped files out of what each project collects, after your patterns and the filters of the command, and sets `passWithNoTests` only when it dropped a file and vitest had collected enough files to pass by itself: at least one, and at least as many as the shards of `--shard`. A run that finds no test file by itself, or has more shards than files, fails as it does without the plugin. `--shard` and `related` work on the files that are left.
 - Before 3.1, it adds the dropped files to [`test.exclude`](https://vitest.dev/config/#exclude), after your excludes or vitest's defaults, and sets `passWithNoTests` before anything is collected: there a run that finds no test file passes.
 - It applies to the configuration it is in. With `projects` or a workspace file, add it to each project's configuration, or to a configuration they extend.
 - Vitest reads `passWithNoTests` from the root configuration only. When the plugin is only in the projects and the selection drops every test file, vitest 3.1 and later still exit with code 0: the plugin sets the option for the run. Before 3.1 (a workspace file), pass `--passWithNoTests`.

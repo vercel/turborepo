@@ -48,6 +48,11 @@ const tools: Record<string, string> = {
   "jest-preload": `${spawn}process.env.NODE_OPTIONS = \`--require \${__dirname}/pre.js\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
   // Preloads a module of an installed package, named the same way.
   "jest-observed": `${spawn}const observe = "observe";\nprocess.env.NODE_OPTIONS = \`--require \${observe}/register\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
+  // Preloads a module of an installed package by the absolute path that
+  // the binary's own package resolves it to.
+  "jest-wrapped": `${spawn}process.env.NODE_OPTIONS = \`--require \${require.resolve("observe/register")}\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
+  // Hands vitest its words as they are.
+  "vitest-forward": `${spawn}process.exit(spawnSync('vitest', process.argv.slice(2), ${exit}`,
   // Starts vitest, with options of its own that vitest never sees.
   "vitest-tool": `${spawn}const own = process.argv.slice(2).filter((word) => word.startsWith('--type=') || word === '--service');\nif (own.length === 0) { process.exit(2); }\nprocess.exit(spawnSync('vitest', ['run'], ${exit}`
 };
@@ -111,6 +116,50 @@ const packages: Record<string, Package> = {
     runner: "jest",
     config: jestComputed("", ", { preloads: ['observe'] }"),
     dependencies: { observe: "file:../../vendor/observe" }
+  },
+  // The same package, preloaded by a binary of another package that
+  // resolves it to an absolute path. This package does not declare it.
+  wrapped: {
+    script: "jest-wrapped",
+    runner: "jest",
+    config: jestComputed("", ", { preloads: ['observe'] }")
+  },
+  // A directory of the package that node finds modules in by their names.
+  nodepath: { script: "NODE_PATH=src jest", runner: "jest" },
+  // A reporter of the package: it can fail the run for a result.
+  reporter: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "reporters: ['default', '<rootDir>/support/reporter.js']"
+    ),
+    files: { "support/reporter.js": "module.exports = class {};\n" }
+  },
+  // An alias to the entry of a package of the workspace, which is build
+  // output that git ignores: the selection reads it.
+  mapped: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed("moduleNameMapper: { '^ui$': require.resolve('ui') }")
+  },
+  // A condition of \`exports\` that a manifest of the repository names and
+  // only this run resolves with.
+  condition: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "testEnvironmentOptions: { customExportConditions: ['special'] }"
+    )
+  },
+  // The word with which vitest runs once, through a binary that hands its
+  // words on.
+  forwarded: { script: "vitest-forward run", runner: "vitest" },
+  // Code in a string of the configuration that imports a file.
+  injected: {
+    script: "vitest run",
+    runner: "vitest",
+    config:
+      "import { turboTrace } from '@turbo/trace/vitest';\nexport default { plugins: [turboTrace()], esbuild: { jsxInject: 'import \"../src/b.mjs\"' }, test: { include: ['test/**/*.test.mjs'] } };\n"
   },
   // Setup files that the configuration computes: the files of a directory,
   // and a file named by an environment variable. The selection cannot say
@@ -271,8 +320,21 @@ const logOf = (output: string, name: string): string =>
         devDependencies: { "@turbo/trace": "1.0.0" }
       },
       "node_modules/@turbo/trace": { version: "1.0.0", dev: true },
-      "node_modules/observe": { version: "1.0.0", dev: true },
+      "node_modules/observe": {
+        version: "1.0.0",
+        resolved: "https://registry.npmjs.org/observe/-/observe-1.0.0.tgz",
+        integrity: "sha512-0",
+        dev: true
+      },
+      // A copy of a directory of the repository, in the package that asks
+      // for one.
+      "packages/copied/node_modules/observe": {
+        version: "1.0.0",
+        resolved: "file:../../vendor/observe"
+      },
       "node_modules/tools": { resolved: "packages/tools", link: true },
+      "node_modules/ui": { resolved: "packages/ui", link: true },
+      "packages/ui": { name: "ui", version: "1.0.0" },
       "packages/tools": {
         name: "tools",
         version: "1.0.0",
@@ -292,7 +354,25 @@ const logOf = (output: string, name: string): string =>
       })
     );
     write("turbo.json", JSON.stringify({ tasks: { test: {} } }));
-    write(".gitignore", "node_modules/\n.turbo\nran\ncoverage/\n");
+    write(".gitignore", "node_modules/\n.turbo\nran\ncoverage/\ndist/\n");
+    // A package whose entry is build output, with a condition of its own.
+    write(
+      "packages/ui/package.json",
+      JSON.stringify({
+        name: "ui",
+        version: "1.0.0",
+        private: true,
+        main: "dist/index.js",
+        exports: {
+          ".": { special: "./src/special.js", default: "./dist/index.js" }
+        }
+      })
+    );
+    write("packages/ui/src/index.js", "module.exports = 1;\n");
+    write("packages/ui/src/special.js", "module.exports = 2;\n");
+    write("packages/ui/dist/index.js", "module.exports = 1;\n");
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    symlinkSync(join(repo, "packages/ui"), join(repo, "node_modules/ui"));
     write(
       "packages/tools/package.json",
       JSON.stringify({
@@ -305,6 +385,10 @@ const logOf = (output: string, name: string): string =>
     write("packages/tools/bin/pre.js", "process.env.PRELOADED = '1';\n");
     // An installed package: `node_modules` is no part of the repository.
     write("node_modules/observe/register.js", "process.env.OBSERVED = '1';\n");
+    const observe = JSON.stringify({ name: "observe", version: "1.0.0" });
+    write("node_modules/observe/package.json", observe);
+    write("packages/copied/node_modules/observe/register.js", "\n");
+    write("packages/copied/node_modules/observe/package.json", observe);
     mkdirSync(join(repo, "node_modules/.bin"), { recursive: true });
     mkdirSync(join(repo, "node_modules/@turbo"), { recursive: true });
     const linked = join(runners, "node_modules/@turbo/trace");
@@ -424,6 +508,14 @@ const logOf = (output: string, name: string): string =>
       observed: every,
       vouched: narrowed,
       copied: every,
+      // Preloaded by the path another package resolves it to.
+      wrapped: narrowed,
+      nodepath: every,
+      reporter: every,
+      mapped: narrowed,
+      condition: every,
+      forwarded: vitestSees ? narrowed : every,
+      injected: every,
       // Computed setup files: the selection selects every test.
       listed: every,
       variable: every,
@@ -479,7 +571,18 @@ const logOf = (output: string, name: string): string =>
       expect(logOf(output, "spread")).not.toContain("running every test");
       expect(logOf(output, "serializer")).not.toContain("running every test");
       expect(logOf(output, "paths")).toContain(
-        "turbo trace: `modulePaths` names packages/paths/support, which the selection did not read from the configuration: running every test"
+        "turbo trace: jest finds modules in packages/paths/support (`modulePaths`), which the selection does not follow: running every test"
+      );
+      expect(logOf(output, "wrapped")).not.toContain("running every test");
+      expect(logOf(output, "mapped")).not.toContain("running every test");
+      expect(logOf(output, "nodepath")).toContain(
+        "turbo trace: NODE_PATH names packages/nodepath/src, a directory of the repository that the selection does not look for modules in: running every test"
+      );
+      expect(logOf(output, "reporter")).toContain(
+        "turbo trace: `reporters` names packages/reporter/support/reporter.js, which the selection did not read from the configuration: running every test"
+      );
+      expect(logOf(output, "condition")).toContain(
+        "turbo trace: a package of the repository has the condition `special` in its `exports`, which this run resolves with, unlike the selection: running every test"
       );
       expect(logOf(output, "directories")).toMatch(
         /turbo trace: jest finds modules in directories named support .*: running every test/
@@ -490,6 +593,10 @@ const logOf = (output: string, name: string): string =>
     }
     if (vitestSees) {
       expect(logOf(output, "vsetup")).not.toContain("running every test");
+      expect(logOf(output, "forwarded")).not.toContain("running every test");
+      expect(logOf(output, "injected")).toContain(
+        "holds code that imports ../src/b.mjs, which the selection does not follow: running every test"
+      );
       if (coverageProvider) {
         expect(logOf(output, "vthreshold")).toContain(
           "turbo trace: coverage is measured against a threshold"

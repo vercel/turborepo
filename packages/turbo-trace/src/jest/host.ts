@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
-import { realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
 
 /** What the plugin uses of `jest-config`. */
 export interface JestConfigModule {
@@ -59,17 +59,11 @@ export function defaultSequencer(): string | undefined {
 }
 
 /**
- * The variable that says the configuration itself lets a run without test
- * files pass (`passWithNoTests`), set by `withTurboTrace`, which overrides
- * the value for the runs in which the plugin drops every file.
- */
-export const PASSES_WITHOUT_TESTS = "TURBO_TRACE_JEST_PASSES_WITHOUT_TESTS";
-
-/**
  * The words of jest's command line, when this process was started by
- * jest's own binary: then they are every option of the run that is not in
- * its configuration. `undefined` for a program that starts jest itself,
- * with options this cannot see.
+ * jest's own binary (`bin/jest.js` of an installed `jest` or `jest-cli`):
+ * then they are every option of the run that is not in its configuration.
+ * `undefined` for a program that starts jest itself, with options this
+ * cannot see: a binary of the repository is one, whatever its name is.
  */
 export function commandLine(): string[] | undefined {
   const main = process.argv[1] ?? "";
@@ -79,9 +73,52 @@ export function commandLine(): string[] | undefined {
   } catch {
     // Not a file: as it is written.
   }
-  return /[\\/]jest(-cli)?[\\/]bin[\\/]jest(\.js)?$/.test(script)
-    ? process.argv.slice(2)
-    : undefined;
+  if (
+    !/[\\/]bin[\\/]jest(\.js)?$/.test(script) ||
+    !script.split(sep).includes("node_modules")
+  ) {
+    return undefined;
+  }
+  try {
+    const { name } = JSON.parse(
+      readFileSync(join(dirname(script), "..", "package.json"), "utf8")
+    );
+    return name === "jest" || name === "jest-cli"
+      ? process.argv.slice(2)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The values that `words` give the options `names` (`--reporters a b`,
+ * `--reporters=a`), as jest's own parser reads a list.
+ */
+export function optionValues(words: string[], names: string[]): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index];
+    if (word === "--") {
+      break;
+    }
+    if (!word.startsWith("--")) {
+      continue;
+    }
+    const equals = word.indexOf("=");
+    if (
+      !names.includes(camel(word.slice(2, equals === -1 ? undefined : equals)))
+    ) {
+      continue;
+    }
+    if (equals !== -1) {
+      values.push(word.slice(equals + 1));
+    }
+    while (index + 1 < words.length && !words[index + 1].startsWith("-")) {
+      values.push(words[(index += 1)]);
+    }
+  }
+  return values;
 }
 
 const camel = (name: string): string =>

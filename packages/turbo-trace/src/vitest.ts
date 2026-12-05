@@ -8,6 +8,7 @@ import {
   report
 } from "./selection";
 import type { Selection } from "./selection";
+import { conditionsDiffer, startHolds } from "./verify";
 import {
   comparing,
   projectReadingDiffers,
@@ -108,17 +109,27 @@ interface Project {
   ) => Promise<{ testFiles: string[]; typecheckTestFiles: string[] }>;
 }
 
+/** For each running vitest: the files each project collected, and whether one was dropped. */
+const collected = new WeakMap<
+  object,
+  { files: Map<object, number>; dropped: boolean }
+>();
+
 /**
  * Makes `project` leave out the dropped test files when it collects its
- * files, after every pattern and filter of the run. Only when the project
- * collected a file that is dropped does a run without test files pass
- * (`passWithNoTests`): a run that finds none by itself fails as it does
- * without the plugin.
+ * files, after every pattern and filter of the run.
+ *
+ * A run fails for having no test file exactly when it does without the
+ * plugin. Vitest fails a run that collects no file, and one that is split
+ * into more shards than it has files, unless `passWithNoTests` is set. So
+ * the plugin sets it only when it dropped a file and the files vitest
+ * collected by itself are enough for the run to pass: at least one, and at
+ * least as many as the shards.
  */
 function dropCollected(
   selection: Selection,
   project: Project,
-  vitest: { config: TestConfig }
+  vitest: { config: TestConfig & { shard?: { count?: number } } }
 ): boolean {
   const collect = project.globTestFiles;
   if (typeof collect !== "function") {
@@ -126,10 +137,36 @@ function dropCollected(
   }
   project.globTestFiles = async function (this: unknown, ...args: unknown[]) {
     const found = await collect.apply(this, args);
+    // A test file can name a test environment of its own in a comment, and
+    // with it other conditions for the `exports` of packages: looked for
+    // only when a manifest of the repository has a condition that matters.
+    if (
+      selection.assumptions &&
+      conditionsDiffer(selection.assumptions, undefined) !== undefined &&
+      found.testFiles.some((file) =>
+        startHolds(file, ["@vitest-environment", "@jest-environment"])
+      )
+    ) {
+      keepEverything(
+        `a test file names a test environment of its own, and ${conditionsDiffer(selection.assumptions, undefined)}`
+      );
+      return found;
+    }
     const testFiles = found.testFiles.filter(
       (file) => !selection.dropped.has(inRepository(selection, file))
     );
-    if (testFiles.length < found.testFiles.length) {
+    let run = collected.get(vitest);
+    if (!run) {
+      run = { files: new Map(), dropped: false };
+      collected.set(vitest, run);
+    }
+    run.files.set(project, found.testFiles.length);
+    run.dropped ||= testFiles.length < found.testFiles.length;
+    const total = [...run.files.values()].reduce(
+      (sum, count) => sum + count,
+      0
+    );
+    if (run.dropped && total >= Math.max(1, vitest.config.shard?.count ?? 1)) {
       vitest.config.passWithNoTests = true;
     }
     const { dir, root } = project.config;

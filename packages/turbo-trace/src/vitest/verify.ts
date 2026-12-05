@@ -6,12 +6,15 @@ import type { Selection } from "../selection";
 import {
   at,
   canonical,
+  conditionsDiffer,
   differingKeys,
+  importedByStrings,
   named,
   processDiffers,
   readingOf,
   same,
-  unread
+  unread,
+  unreadModule
 } from "../verify";
 import type { Reading } from "../verify";
 
@@ -100,8 +103,9 @@ export const HARMLESS_KEYS: ReadonlySet<string> = new Set([
  *   `exclude`, `includeSource`, the words of the command): they load
  *   nothing;
  * - what the runner's own process writes and reports (`cache`, `coverage`,
- *   `outputFile`, `reporters`, `api`), and the files whose change makes a
- *   watching vitest run again (`forceRerunTriggers`, `watchTriggerPatterns`).
+ *   `outputFile`, `api`, and `reporters`, whose modules are looked at by
+ *   themselves), and the files whose change makes a watching vitest run
+ *   again (`forceRerunTriggers`, `watchTriggerPatterns`).
  *
  * Every other key is looked at, also a harmless one of the comparison: a
  * `pool` can be a file.
@@ -133,27 +137,170 @@ export const NOT_READ_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Keys of vite's resolved configuration whose strings are not looked at
+ * for files the selection did not read, or for code that imports one:
+ *
+ * - where the run is and what vite itself reads and writes there (`root`,
+ *   `base`, `cacheDir`, `publicDir`, `envDir`, `configFile` and the files
+ *   it was assembled from, which the document lists by itself);
+ * - what vite builds, serves and optimizes outside a test run (`build`,
+ *   `preview`, `server`, `optimizeDeps`, `worker`), also for each of its
+ *   environments;
+ * - `plugins` (objects; the selection has its own reading of them), `test`
+ *   (looked at in its resolved form), what a program handed vite
+ *   (`inlineConfig`: its resolved values are looked at), loggers, the
+ *   variables of `.env` files (values of the code, not modules), and what
+ *   vite keeps of a run (`packageCache`, `safeModulePaths`).
+ *
+ * Every other key is looked at, also one this does not know.
+ */
+export const VITE_NOT_READ_KEYS: ReadonlySet<string> = new Set([
+  "base",
+  "build",
+  "builder",
+  "bundleChain",
+  "cacheDir",
+  "configFile",
+  "configFileDependencies",
+  "customLogger",
+  "decodedBase",
+  "dev",
+  "devtools",
+  "env",
+  "envDir",
+  "fsDenyGlob",
+  "inlineConfig",
+  "logger",
+  "mainConfig",
+  "optimizeDeps",
+  "packageCache",
+  "plugins",
+  "preview",
+  "publicDir",
+  "rawBase",
+  "root",
+  "safeModulePaths",
+  "server",
+  "test",
+  "webSocketToken",
+  "worker"
+]);
+
+/** The keys of [`VITE_NOT_READ_KEYS`] that an environment of vite has. */
+const ENVIRONMENT_NOT_READ = ["build", "dev", "optimizeDeps", "plugins"];
+
+/** Vite's resolved configuration in the form whose strings are looked at. */
+function viteWalked(vite: Record<string, unknown>): Record<string, unknown> {
+  const walked = Object.fromEntries(
+    Object.entries(vite).filter(([key]) => !VITE_NOT_READ_KEYS.has(key))
+  );
+  const environments = vite.environments;
+  if (typeof environments === "object" && environments !== null) {
+    walked.environments = Object.fromEntries(
+      Object.entries(environments).map(([name, environment]) => [
+        name,
+        typeof environment === "object" && environment !== null
+          ? Object.fromEntries(
+              Object.entries(environment).filter(
+                ([key]) => !ENVIRONMENT_NOT_READ.includes(key)
+              )
+            )
+          : environment
+      ])
+    );
+  }
+  return walked;
+}
+
+/**
+ * The conditions that vite resolves `exports` with for the modules of a
+ * project whose test environment is `environment`: those of vite's `ssr`
+ * environment for tests that run in node (`node`, `edge-runtime`), and
+ * those of its `client` environment for tests that run with a DOM
+ * (`jsdom`, `happy-dom`, a browser). `undefined` for an environment the
+ * plugin does not know, and for a configuration that names an environment
+ * by the path of a test file (`environmentMatchGlobs`).
+ *
+ * Vite 6 and later resolve the conditions of each environment with their
+ * defaults. Before, `resolve.conditions` are added to vite's own: `module`,
+ * `node` or `browser`, and `development` or `production`.
+ */
+export function viteConditions(
+  config: Record<string, unknown>,
+  vite: Record<string, unknown> | undefined
+): Set<string> | undefined {
+  const environment = String(config.environment ?? "node");
+  const globs = config.environmentMatchGlobs;
+  const browser = (config.browser as { enabled?: unknown } | undefined)
+    ?.enabled;
+  const kind = browser
+    ? "client"
+    : ["node", "edge-runtime"].includes(environment)
+      ? "ssr"
+      : ["jsdom", "happy-dom"].includes(environment)
+        ? "client"
+        : undefined;
+  if (!kind || (Array.isArray(globs) && globs.length > 0)) {
+    return undefined;
+  }
+  const list = (path: string): string[] | undefined => {
+    const value = at(vite, path);
+    return Array.isArray(value) ? value.map(String) : undefined;
+  };
+  const own = list(`environments.${kind}.resolve.conditions`);
+  const names = own ?? [
+    ...((kind === "ssr" ? list("ssr.resolve.conditions") : undefined) ??
+      list("resolve.conditions") ??
+      []),
+    "module",
+    kind === "ssr" ? "node" : "browser",
+    "development|production"
+  ];
+  const mode = vite?.isProduction === true ? "production" : "development";
+  return new Set(
+    names.map((name) => (name === "development|production" ? mode : name))
+  );
+}
+
+/**
  * Why the resolved configuration `config` of a project, with vite's
- * `alias`, is not the one the selection read, if it is not: it names a file
- * or a directory of the repository that the document does not list.
+ * (`vite`), is not the one the selection read, if it is not: it names a
+ * file or a directory of the repository that the document does not list,
+ * or it holds code that imports one (`esbuild.jsxInject`).
  */
 export function readingDiffers(
   config: Record<string, unknown>,
-  alias: unknown,
+  vite: Record<string, unknown> | undefined,
   reading: Reading
 ): string | undefined {
+  const reporter = unreadModule(config.reporters, reading);
+  if (reporter !== undefined) {
+    return `\`reporters\` names ${reporter}, which the selection did not read from the configuration`;
+  }
+  const walked = viteWalked(vite ?? {});
   const missed =
     unread(comparable(config), NOT_READ_KEYS, reading) ??
-    unread({ "resolve.alias": alias }, new Set(), reading);
-  return missed
-    ? `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`
+    unread(
+      { "resolve.alias": at(vite, "resolve.alias") },
+      new Set(),
+      reading
+    ) ??
+    unread(walked, new Set(), reading);
+  if (missed) {
+    return `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`;
+  }
+  const imported = importedByStrings(walked, process.cwd());
+  return imported
+    ? `\`${imported.key}\` holds code that imports ${imported.module}, which the selection does not follow`
     : undefined;
 }
 
 /**
  * [`readingDiffers`] for a project of the run whose selection is
- * `selection`. `undefined` also when the document says nothing of the run:
- * nothing is dropped then anyway.
+ * `selection`, and whether the conditions the project resolves `exports`
+ * with are those of the selection ([`conditionsDiffer`],
+ * [`viteConditions`]). `undefined` also when the document says nothing of
+ * the run: nothing is dropped then anyway.
  */
 export function projectReadingDiffers(
   selection: Selection,
@@ -164,10 +311,12 @@ export function projectReadingDiffers(
     return undefined;
   }
   const root = String(config.root ?? vite?.root ?? process.cwd());
-  return readingDiffers(
-    config,
-    at(vite, "resolve.alias"),
-    readingOf(selection, selection.assumptions, [root, process.cwd()])
+  return (
+    readingDiffers(
+      config,
+      vite,
+      readingOf(selection, selection.assumptions, [root, process.cwd()])
+    ) ?? conditionsDiffer(selection.assumptions, viteConditions(config, vite))
   );
 }
 

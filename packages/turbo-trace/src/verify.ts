@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync
+} from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
@@ -63,36 +71,279 @@ export function inRoot(root: string, path: string): string {
   return relative(real(root), real(path)).split(sep).join("/");
 }
 
+const isPath = (value: string): boolean =>
+  /^\.{0,2}[\\/]/.test(value) || isAbsolute(value);
+
+/** The name of the package that the request `value` asks for. */
+const packageOf = (value: string): string => {
+  const parts = value.split("/");
+  return value.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+};
+
+/** A package in a `node_modules` directory. */
+export interface Installed {
+  /** Its directory. */
+  dir: string;
+  /** The name it is installed under: what a request for it starts with. */
+  name: string;
+  /** The directory that holds the outermost `node_modules` of its path. */
+  top: string;
+  /** The directory of pnpm's store that holds it (`name@version`), if one does. */
+  store?: string;
+}
+
 /**
- * Whether the module `value` that node preloads from `cwd` is code of an
- * installed third-party package: its real path, after links, is inside a
- * `node_modules` directory. Such code changes only with a lockfile or a
- * manifest, and the selection follows those. A package of the workspace
- * that is linked into `node_modules` has its real path in the workspace,
- * and is not one.
- *
- * A package is looked for as node does, in the `node_modules` of `cwd` and
- * of the directories above it. Every directory of its name on that way must
- * be an installed one, and so must those in the directories of `NODE_PATH`,
- * where node looks last: which of them node takes can depend on the file
- * that is asked for.
+ * The installed package that holds the real path `path`: the package below
+ * the innermost `node_modules` directory of the path. `undefined` for a path
+ * that is in no `node_modules` directory, which is a file of the repository
+ * or of the machine.
  */
-export function installed(value: string, cwd: string): boolean {
-  const inside = (path: string): boolean => {
-    try {
-      return realpathSync(path).split(sep).includes("node_modules");
-    } catch {
-      return false;
-    }
-  };
-  if (/^\.{0,2}[\\/]/.test(value) || isAbsolute(value)) {
-    return inside(isAbsolute(value) ? value : join(cwd, value));
+export function installedPackage(path: string): Installed | undefined {
+  const parts = path.split(sep);
+  const last = parts.lastIndexOf("node_modules");
+  if (last === -1) {
+    return undefined;
   }
-  if (value.includes(":")) {
+  const length = parts[last + 1]?.startsWith("@") ? 2 : 1;
+  const name = parts.slice(last + 1, last + 1 + length);
+  if (name.length !== length || name.some((part) => part === "")) {
+    return undefined;
+  }
+  return {
+    dir: parts.slice(0, last + 1 + length).join(sep),
+    name: name.join("/"),
+    top: parts.slice(0, parts.indexOf("node_modules")).join(sep) || sep,
+    store: parts[last - 2] === ".pnpm" ? parts[last - 1] : undefined
+  };
+}
+
+/** A lockfile entry of a package: its version, and whether a registry answers for it. */
+interface Locked {
+  version: string;
+  registry: boolean;
+}
+
+const VERSION = /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/;
+
+const unquoted = (text: string): string => text.replace(/^(['"])(.*)\1$/, "$2");
+
+/**
+ * The entries of the package `name` below `packages:` of a `pnpm-lock.yaml`.
+ * An entry is a registry one when its key is the name and a version, and its
+ * `resolution` has an `integrity` and names neither a directory nor a file.
+ */
+export function pnpmLocked(text: string, name: string): Locked[] {
+  const lines = text.split(/\r?\n/);
+  const entries: Locked[] = [];
+  let index = lines.indexOf("packages:");
+  if (index === -1) {
+    return entries;
+  }
+  for (index += 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (/^\S/.test(line)) {
+      break;
+    }
+    const header = /^ {2}(\S.*):\s*$/.exec(line);
+    if (!header) {
+      continue;
+    }
+    // `name@1.0.0`, `/name@1.0.0(peer@2.0.0)`, `/name/1.0.0_peer@2.0.0`.
+    const key = unquoted(header[1]).replace(/^\//, "");
+    if (!key.startsWith(`${name}@`) && !key.startsWith(`${name}/`)) {
+      continue;
+    }
+    const rest = key.slice(name.length + 1);
+    const version = rest.split(/[(_]/)[0];
+    let resolution = "";
+    for (let inner = index + 1; inner < lines.length; inner += 1) {
+      if (!/^ {3,}\S/.test(lines[inner]) && lines[inner].trim() !== "") {
+        break;
+      }
+      const start = /^( +)resolution:(.*)$/.exec(lines[inner]);
+      if (!start) {
+        continue;
+      }
+      resolution = start[2];
+      for (let more = inner + 1; more < lines.length; more += 1) {
+        const indent = /^( *)\S/.exec(lines[more])?.[1].length ?? 0;
+        if (indent <= start[1].length) {
+          break;
+        }
+        resolution += `\n${lines[more]}`;
+      }
+      break;
+    }
+    entries.push({
+      version,
+      registry:
+        VERSION.test(version) &&
+        /\bintegrity:/.test(resolution) &&
+        !/\b(directory|type):/.test(resolution) &&
+        !/\btarball:\s*['"]?file:/.test(resolution)
+    });
+  }
+  return entries;
+}
+
+/**
+ * The entries of the package `name` in a `yarn.lock`, of yarn 1 or later.
+ * A registry one is `resolved` from a URL (yarn 1) or has the `resolution`
+ * `name@npm:version`.
+ */
+export function yarnLocked(text: string, name: string): Locked[] {
+  const entries: Locked[] = [];
+  for (const block of text.split(/\r?\n(?=\S)/)) {
+    const [header, ...body] = block.split(/\r?\n/);
+    const specs = header
+      .replace(/:\s*$/, "")
+      .split(",")
+      .map((spec) => unquoted(spec.trim()));
+    if (!specs.some((spec) => spec.startsWith(`${name}@`))) {
+      continue;
+    }
+    const field = (key: string): string | undefined => {
+      const line = body.find((text) =>
+        new RegExp(`^\\s+${key}:?\\s`).test(text)
+      );
+      return line === undefined
+        ? undefined
+        : unquoted(line.replace(new RegExp(`^\\s+${key}:?\\s+`), "").trim());
+    };
+    const version = field("version") ?? "";
+    const resolution = field("resolution");
+    entries.push({
+      version,
+      registry:
+        VERSION.test(version) &&
+        (resolution === undefined
+          ? /^https?:\/\//.test(field("resolved") ?? "")
+          : resolution === `${name}@npm:${version}`)
+    });
+  }
+  return entries;
+}
+
+/**
+ * Whether the lockfile of the installation that `installed` is part of says
+ * that this copy of the package came from a registry.
+ *
+ * The lockfile is where every way to redirect a package ends up: a
+ * `file:`, `link:` or `workspace:` dependency, `overrides` and
+ * `resolutions` of a manifest, `overrides` of `pnpm-workspace.yaml`, a
+ * hook of `.pnpmfile.cjs`, a catalog. A copy of a directory of the
+ * repository is code that changes with the repository's files, and no
+ * registry entry. The lockfile is the one next to the outermost
+ * `node_modules` directory of the package's path, or above it. Without a
+ * lockfile of pnpm, npm or yarn the answer is `false`.
+ */
+export function lockedFromRegistry(installed: Installed): boolean {
+  let manifest: { name?: unknown; version?: unknown };
+  try {
+    manifest = JSON.parse(
+      readFileSync(join(installed.dir, "package.json"), "utf8")
+    );
+  } catch {
     return false;
   }
-  const parts = value.split("/");
-  const name = value.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  const version = manifest.version;
+  if (typeof version !== "string" || !VERSION.test(version)) {
+    return false;
+  }
+  // An alias (`npm:`) is installed under one name and locked under another.
+  const names = [
+    ...new Set([
+      installed.name,
+      typeof manifest.name === "string" ? manifest.name : installed.name
+    ])
+  ];
+  const all = (entries: Locked[]): boolean =>
+    entries.length > 0 &&
+    entries.every((entry) => entry.registry) &&
+    entries.some((entry) => entry.version === version);
+  for (let dir = installed.top; ; dir = dirname(dir)) {
+    const read = (file: string): string | undefined => {
+      try {
+        return readFileSync(join(dir, file), "utf8");
+      } catch {
+        return undefined;
+      }
+    };
+    const pnpm = read("pnpm-lock.yaml");
+    if (pnpm !== undefined) {
+      // A directory of the store is named by what it holds.
+      const stored =
+        installed.store === undefined ||
+        names.some((name) => {
+          const prefix = `${name.replace("/", "+")}@${version}`;
+          return (
+            installed.store?.startsWith(prefix) &&
+            /^([_(]|$)/.test(installed.store.slice(prefix.length))
+          );
+        });
+      return stored && all(names.flatMap((name) => pnpmLocked(pnpm, name)));
+    }
+    const npm = read("package-lock.json") ?? read("npm-shrinkwrap.json");
+    if (npm !== undefined) {
+      try {
+        const entry =
+          JSON.parse(npm).packages?.[
+            relative(dir, installed.dir).split(sep).join("/")
+          ];
+        return (
+          typeof entry?.integrity === "string" &&
+          entry.link !== true &&
+          entry.version === version &&
+          (entry.resolved === undefined ||
+            /^https?:\/\//.test(String(entry.resolved)))
+        );
+      } catch {
+        return false;
+      }
+    }
+    const yarn = read("yarn.lock");
+    if (yarn !== undefined) {
+      return all(names.flatMap((name) => yarnLocked(yarn, name)));
+    }
+    if (dirname(dir) === dir) {
+      return false;
+    }
+  }
+}
+
+/**
+ * The places node can take the module `value` from when it is asked for in
+ * `cwd`: the file a path names, and for a package every directory of its
+ * name in the `node_modules` of `cwd` and of the directories above it, and
+ * in those of `NODE_PATH`, where node looks last. Which of them node takes
+ * can depend on the file that is asked for, so each counts. `undefined`
+ * for a request that names neither (a URL, a builtin).
+ */
+export function preloadPlaces(
+  value: string,
+  cwd: string
+): string[] | undefined {
+  let request = value;
+  if (request.startsWith("file:")) {
+    try {
+      request = fileURLToPath(request);
+    } catch {
+      return undefined;
+    }
+  }
+  if (isPath(request)) {
+    const file = isAbsolute(request) ? request : join(cwd, request);
+    try {
+      return [createRequire(join(cwd, "package.json")).resolve(file)];
+    } catch {
+      // Not a module node finds: as it is written.
+      return [file];
+    }
+  }
+  if (request.includes(":")) {
+    return undefined;
+  }
+  const name = packageOf(request);
   const found = (process.env.NODE_PATH ?? "")
     .split(delimiter)
     .filter((dir) => dir !== "")
@@ -107,117 +358,81 @@ export function installed(value: string, cwd: string): boolean {
       break;
     }
   }
-  return found.length > 0 && found.every(inside);
+  return found.length > 0 ? found : undefined;
 }
-
-const DEPENDENCY_FIELDS = [
-  "dependencies",
-  "devDependencies",
-  "optionalDependencies",
-  "peerDependencies"
-];
 
 /**
- * Whether `spec`, what a manifest asks for as a dependency, is answered by
- * a registry: a version, a range or a tag, an `npm:` alias, a `catalog:`
- * entry. Anything else can be a directory of the repository that the
- * package manager copies into `node_modules` (`file:`, `link:`, `portal:`,
- * `workspace:`, a path), or code from elsewhere.
+ * Whether every place node can take the package of the request `value`
+ * from is an installed one: its real path, after links, is inside a
+ * `node_modules` directory. A package of the workspace that is linked into
+ * `node_modules` has its real path in the workspace, and is not one.
  */
-export function fromRegistry(spec: unknown): boolean {
-  if (typeof spec !== "string") {
-    return false;
-  }
-  if (spec.startsWith("catalog:")) {
-    return true;
-  }
-  // `npm:name@range`: the range, of a package of the registry.
-  const at = spec.lastIndexOf("@");
-  const range = spec.startsWith("npm:")
-    ? at > 4
-      ? spec.slice(at + 1)
-      : ""
-    : spec;
-  return /^[\w.^~<>=*| -]*$/.test(range);
-}
-
-/** Whether an entry below `value` whose key names `name` is not from a registry. */
-function overridden(value: unknown, name: string, named = false): boolean {
-  if (typeof value === "string") {
-    return named && !fromRegistry(value);
-  }
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
-  return Object.entries(value).some(([key, inner]) =>
-    overridden(inner, name, named || key.includes(name))
+export function installed(value: string, cwd: string): boolean {
+  const places = preloadPlaces(value, cwd);
+  return (
+    places !== undefined &&
+    places.every((place) => {
+      try {
+        return installedPackage(realpathSync(place)) !== undefined;
+      } catch {
+        return false;
+      }
+    })
   );
 }
 
 /**
- * Whether the package `name`, preloaded from `cwd`, is one a registry
- * answers for, by the manifests of `cwd` and of the directories above it:
- * the nearest one that declares the package asks for it by a version, and
- * none of them overrides it with something else. `false` when no manifest
- * declares it, or one cannot be read.
+ * Why the module `value` that node preloads is one the selection does not
+ * account for, if it is: by what the request resolves to, it must be
+ *
+ * - a file of the repository that the document lists (`preloads`: the
+ *   selection takes it as an input of every test), or
+ * - a file of an installed package (in a `node_modules` directory of any
+ *   layout, also when a program hands node its absolute path) that is in
+ *   `vouched` (the user says that it reads nothing of the repository that a
+ *   test depends on) and that the lockfile shows as installed from a
+ *   registry ([`lockedFromRegistry`]).
  */
-export function declaredFromRegistry(name: string, cwd: string): boolean {
-  let declared: boolean | undefined;
-  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
-    const path = join(dir, "package.json");
-    if (existsSync(path)) {
-      let manifest: Record<string, unknown>;
-      try {
-        manifest = JSON.parse(readFileSync(path, "utf8")) ?? {};
-      } catch {
-        return false;
+export function preloadDiffers(
+  value: string,
+  preloads: string[],
+  root: string,
+  cwd: string,
+  vouched: string[]
+): string | undefined {
+  const unknown = `node preloads ${value}, which the selection does not account for`;
+  const places = preloadPlaces(value, cwd);
+  if (!places) {
+    return unknown;
+  }
+  for (const place of places) {
+    const path = real(place);
+    const found = installedPackage(path);
+    if (!found) {
+      if (preloads.includes(inRoot(root, path))) {
+        continue;
       }
-      const overrides = [
-        manifest.overrides,
-        manifest.resolutions,
-        (manifest.pnpm as Record<string, unknown> | undefined)?.overrides
-      ];
-      if (overrides.some((value) => overridden(value, name))) {
-        return false;
-      }
-      for (const field of DEPENDENCY_FIELDS) {
-        const spec = (manifest[field] as Record<string, unknown> | undefined)?.[
-          name
-        ];
-        if (spec !== undefined && declared === undefined) {
-          declared = fromRegistry(spec);
-        }
-      }
-      if (declared === false) {
-        return false;
-      }
+      // A package that is a directory of the repository, or of the machine.
+      return isPath(value) || value.startsWith("file:")
+        ? unknown
+        : `node preloads ${value}, which is not a package installed from a registry`;
     }
-    if (dirname(dir) === dir) {
-      return declared === true;
+    if (!vouched.includes(found.name)) {
+      return `${unknown} (the \`preloads\` option of the plugin can vouch for the installed package ${found.name})`;
+    }
+    if (!lockedFromRegistry(found)) {
+      return `node preloads ${value}, which is not a package installed from a registry`;
     }
   }
+  return undefined;
 }
-
-const isPath = (value: string): boolean =>
-  /^\.{0,2}[\\/]/.test(value) || isAbsolute(value);
-
-/** The name of the package that the request `value` asks for. */
-const packageOf = (value: string): string => {
-  const parts = value.split("/");
-  return value.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
-};
 
 /**
  * Why the options node runs with (`options`: `process.execArgv` and the
  * words of `NODE_OPTIONS`) are not those of the run the selection was made
  * for, if they are not: an option that is not known to be harmless, or a
- * preloaded module that is neither
- *
- * - a file of the repository that the document lists (`preloads`: the
- *   selection takes it as an input of every test), nor
- * - a module of a package in `vouched` (the user says that it reads nothing
- *   of the repository that a test depends on) which is installed
- *   ([`installed`]) from a registry ([`declaredFromRegistry`]).
+ * preloaded module that the selection does not account for
+ * ([`preloadDiffers`]).
  */
 export function nodeOptions(
   options: string[],
@@ -236,23 +451,9 @@ export function nodeOptions(
       if (value === undefined) {
         return `node runs with ${name} and no module`;
       }
-      if (isPath(value)) {
-        let file = isAbsolute(value) ? value : join(cwd, value);
-        try {
-          file = createRequire(join(cwd, "package.json")).resolve(file);
-        } catch {
-          // Not a module node finds: as it is written.
-        }
-        if (!preloads.includes(inRoot(root, file))) {
-          return `node preloads ${value}, which the selection does not account for`;
-        }
-      } else if (!vouched.includes(packageOf(value))) {
-        return `node preloads ${value}, which the selection does not account for (the \`preloads\` option of the plugin can vouch for an installed package)`;
-      } else if (
-        !installed(value, cwd) ||
-        !declaredFromRegistry(packageOf(value), cwd)
-      ) {
-        return `node preloads ${value}, which is not a package installed from a registry`;
+      const why = preloadDiffers(value, preloads, root, cwd, vouched);
+      if (why !== undefined) {
+        return why;
       }
     } else if (HARMLESS_WITH_VALUE.includes(name)) {
       if (attached === undefined) {
@@ -260,6 +461,33 @@ export function nodeOptions(
       }
     } else if (!HARMLESS.includes(name)) {
       return `node runs with ${option}, which the selection does not account for`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The directory of the repository that `NODE_PATH` makes node, and the
+ * runners, look for modules in, if there is one: a module found there by
+ * its bare name is one the selection does not follow. A directory of
+ * installed packages (the store directories that pnpm's binaries put in
+ * the variable) is none.
+ */
+export function nodePathInRepository(
+  root: string,
+  cwd: string
+): string | undefined {
+  for (const entry of (process.env.NODE_PATH ?? "").split(delimiter)) {
+    if (entry === "" || !existsSync(resolve(cwd, entry))) {
+      continue;
+    }
+    const inside = relative(real(root), real(resolve(cwd, entry)));
+    if (
+      !inside.startsWith("..") &&
+      !isAbsolute(inside) &&
+      !inside.split(sep).includes("node_modules")
+    ) {
+      return inside.split(sep).join("/") || ".";
     }
   }
   return undefined;
@@ -290,6 +518,12 @@ export function processDiffers(
   if (cwd !== assumptions.cwd.replace(/^\.$/, "")) {
     return {
       why: `the selection was made for a run in ${assumptions.cwd || "."}, and this one is in ${cwd || "."}`
+    };
+  }
+  const lookedIn = nodePathInRepository(selection.root, process.cwd());
+  if (lookedIn !== undefined) {
+    return {
+      why: `NODE_PATH names ${lookedIn}, a directory of the repository that the selection does not look for modules in`
     };
   }
   const fromEnv = words(process.env.NODE_OPTIONS);
@@ -505,50 +739,195 @@ export function unread(
   exempt: ReadonlySet<string>,
   reading: Reading
 ): { key: string; path: string } | undefined {
-  const seen = new Set<unknown>();
-  const walk = (value: unknown, depth: number): string | undefined => {
-    if (typeof value === "string") {
-      const missed = namedPaths(value, reading).find(
+  const walk = (value: unknown): string | undefined =>
+    eachString(value, (text) => {
+      const missed = namedPaths(text, reading).find(
         ({ path, directory }) =>
           !(directory ? reading.directories : reading.inputs).has(path)
       );
       return missed ? missed.path || "." : undefined;
-    }
-    if (typeof value !== "object" || value === null || seen.has(value)) {
-      return undefined;
-    }
-    if (value instanceof RegExp || value instanceof Date) {
-      return undefined;
-    }
-    if (depth > 16) {
-      throw new Error("a value is nested too deep to look at");
-    }
-    seen.add(value);
-    const inner =
-      value instanceof URL
-        ? [value.href]
-        : Array.isArray(value)
-          ? value
-          : value instanceof Map
-            ? [...value.keys(), ...value.values()]
-            : value instanceof Set
-              ? [...value]
-              : Object.values(value);
-    for (const item of inner) {
-      const path = walk(item, depth + 1);
-      if (path !== undefined) {
-        return path;
-      }
-    }
-    return undefined;
-  };
+    });
   for (const key of Object.keys(config).sort()) {
     if (exempt.has(key)) {
       continue;
     }
-    const path = walk(config[key], 0);
+    const path = walk(config[key]);
     if (path !== undefined) {
       return { key, path };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The first of the modules `modules` (reporters, a results processor: as
+ * strings, or as the first item of a list with options) that is a file or
+ * a directory of the repository which the selection did not read:
+ * `undefined` when there is none. The runner loads such a module into its
+ * own process, where it can fail the run for a test's result, and a name
+ * the runner knows (`default`) or an installed package is neither. The
+ * options of a module are not looked at: they say where it writes.
+ */
+export function unreadModule(
+  modules: unknown,
+  reading: Reading
+): string | undefined {
+  for (const item of Array.isArray(modules) ? modules : [modules]) {
+    const module = Array.isArray(item) ? item[0] : item;
+    if (typeof module !== "string") {
+      continue;
+    }
+    const missed = namedPaths(module, reading).find(
+      ({ path, directory }) => directory || !reading.inputs.has(path)
+    );
+    if (missed) {
+      return missed.path || ".";
+    }
+  }
+  return undefined;
+}
+
+/** Every string below `value`, at any depth: `visit` returns what ends the walk. */
+export function eachString<T>(
+  value: unknown,
+  visit: (text: string) => T | undefined,
+  seen = new Set<unknown>(),
+  depth = 0
+): T | undefined {
+  if (typeof value === "string") {
+    return visit(value);
+  }
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    seen.has(value) ||
+    value instanceof RegExp ||
+    value instanceof Date
+  ) {
+    return undefined;
+  }
+  if (depth > 16) {
+    throw new Error("a value is nested too deep to look at");
+  }
+  seen.add(value);
+  const inner =
+    value instanceof URL
+      ? [value.href]
+      : Array.isArray(value)
+        ? value
+        : value instanceof Map
+          ? [...value.keys(), ...value.values()]
+          : value instanceof Set
+            ? [...value]
+            : Object.values(value);
+  for (const item of inner) {
+    const found = eachString(item, visit, seen, depth + 1);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The modules that `text` imports when it is code (`import "x"`,
+ * `import a from "x"`, `require("x")`, `import("x")`): `undefined` for a
+ * string that holds no import, and an empty list for one whose import
+ * names no module that can be read.
+ */
+export function codeImports(text: string): string[] | undefined {
+  if (!/\b(?:import|require)\s*[("'`{*]|\bfrom\s*["'`]/.test(text)) {
+    return undefined;
+  }
+  return [
+    ...text.matchAll(
+      /(?:\bfrom|\bimport|\brequire\s*\()\s*\(?\s*(["'`])([^"'`\n]+)\1/g
+    )
+  ].map((match) => match[2]);
+}
+
+/**
+ * The module that code in a string of the configuration `config` imports
+ * and that is not a module of an installed package, if there is one, with
+ * the key the string is below. A runner that puts such code in front of
+ * every file (`esbuild.jsxInject`) makes the module an input of every
+ * test, and the selection does not read code in strings.
+ */
+export function importedByStrings(
+  config: Record<string, unknown>,
+  cwd: string
+): { key: string; module: string } | undefined {
+  for (const key of Object.keys(config).sort()) {
+    const module = eachString(config[key], (text) => {
+      const modules = codeImports(text);
+      if (!modules) {
+        return undefined;
+      }
+      if (modules.length === 0) {
+        return "a module that cannot be read";
+      }
+      return modules.find(
+        (name) =>
+          !name.startsWith("node:") && (isPath(name) || !installed(name, cwd))
+      );
+    });
+    if (module !== undefined) {
+      return { key, module };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether the start of the file `path` holds one of `tags` (a comment that
+ * names a test environment for the file). A file that cannot be read may.
+ */
+export function startHolds(path: string, tags: string[]): boolean {
+  const start = new Uint8Array(4096);
+  try {
+    const file = openSync(path, "r");
+    try {
+      const length = readSync(file, start, 0, start.length, 0);
+      const text = new TextDecoder().decode(start.subarray(0, length));
+      return tags.some((tag) => text.includes(tag));
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return true;
+  }
+}
+
+/** Condition names of `exports` that every run and the selection take alike. */
+const AGREED_CONDITIONS = new Set(["default", "import", "require", "types"]);
+
+/**
+ * Why the conditions a run resolves `exports` and `imports` of packages
+ * with can give another file of the repository than the selection read, if
+ * they can.
+ *
+ * The selection resolves with one set (`conditions` of the document). Only
+ * a condition that a manifest of the repository names (`conditionNames`)
+ * can make a difference, and of those only the ones that are not taken
+ * alike everywhere. Each of them must be in force in the run exactly when
+ * it is in the selection's set: `active` are the conditions of the run,
+ * `undefined` when they cannot be told.
+ */
+export function conditionsDiffer(
+  assumptions: Assumptions,
+  active: ReadonlySet<string> | undefined
+): string | undefined {
+  const read = new Set(assumptions.conditions);
+  for (const name of assumptions.conditionNames) {
+    if (AGREED_CONDITIONS.has(name)) {
+      continue;
+    }
+    const about = `a package of the repository has the condition \`${name}\` in its \`exports\``;
+    if (!active) {
+      return `${about}, and the conditions of this run cannot be told`;
+    }
+    if (active.has(name) !== read.has(name)) {
+      return `${about}, which this run resolves ${active.has(name) ? "with" : "without"}, unlike the selection`;
     }
   }
   return undefined;

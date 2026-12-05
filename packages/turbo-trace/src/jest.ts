@@ -2,7 +2,6 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import {
   BASE_SEQUENCER,
-  PASSES_WITHOUT_TESTS,
   VOUCHED_PRELOADS,
   defaultSequencer
 } from "./jest/host";
@@ -19,7 +18,6 @@ export const filter: string = require.resolve("./jest/filter");
 export const sequencer: string = require.resolve("./jest/sequencer");
 
 interface Config {
-  passWithNoTests?: boolean;
   rootDir?: string;
   testSequencer?: string;
 }
@@ -63,21 +61,13 @@ function apply<T>(config: T, options: TurboTraceOptions): T {
     );
     return config;
   }
-  // Jest fails a run without test files unless `passWithNoTests` is set, and
-  // its sequencer cannot set it for the one run in which the plugin drops
-  // every file. So it is set here, and the sequencer fails, as jest does,
-  // the run that finds no test file by itself.
-  process.env[PASSES_WITHOUT_TESTS] = (config as Config).passWithNoTests
-    ? "1"
-    : "0";
   process.env[VOUCHED_PRELOADS] = JSON.stringify(options.preloads ?? []);
   // With few selected files jest runs them in its own process, and an
   // open handle then keeps it alive: workers are killed, this process is not.
   return {
     ...config,
     testSequencer: sequencer,
-    forceExit: true,
-    passWithNoTests: true
+    forceExit: true
   };
 }
 

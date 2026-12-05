@@ -69,7 +69,9 @@ const run3 = (
         preloads: more.preloads ?? [],
         inputs: [jest, ...(more.inputs ?? [])],
         // The roots of jest: its root directory.
-        directories: ["jest", ...(more.directories ?? [])]
+        directories: ["jest", ...(more.directories ?? [])],
+        conditions: ["node", "import", "require", "default"],
+        conditionNames: []
       }
     }),
     ...(vitest && {
@@ -78,7 +80,9 @@ const run3 = (
         config: vitest,
         preloads: more.preloads ?? [],
         inputs: [vitest, ...(more.inputs ?? [])],
-        directories: more.directories ?? []
+        directories: more.directories ?? [],
+        conditions: ["node", "import", "require", "default"],
+        conditionNames: []
       }
     })
   }
@@ -126,6 +130,34 @@ const files: Record<string, string> = {
   "jest/pre.js": "process.env.PRELOADED = '1';\n",
   "jest/node_modules/observe/register.js": "process.env.OBSERVED = '1';\n",
   "vitest/node_modules/observe/register.js": "process.env.OBSERVED = '1';\n",
+  // What a package manager leaves of the two: their manifests, and a
+  // lockfile that says where each came from.
+  ...Object.fromEntries(
+    ["jest", "vitest"].flatMap((dir) => [
+      ...["observe", "copied"].map((name) => [
+        `${dir}/node_modules/${name}/package.json`,
+        JSON.stringify({ name, version: "1.0.0" })
+      ]),
+      [
+        `${dir}/package-lock.json`,
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: {
+            "node_modules/observe": {
+              version: "1.0.0",
+              resolved:
+                "https://registry.npmjs.org/observe/-/observe-1.0.0.tgz",
+              integrity: "sha512-0"
+            },
+            "node_modules/copied": {
+              version: "1.0.0",
+              resolved: "file:../vendor/copied"
+            }
+          }
+        })
+      ]
+    ])
+  ),
   "jest/sequencer.config.js": `const { withTurboTrace } = require('@turbo/trace/jest');\nmodule.exports = withTurboTrace({ ${jestConfig}, testSequencer: '<rootDir>/own-sequencer.js' });\n`,
   "jest/own-sequencer.js":
     "module.exports = class { sort(tests) { require('node:fs').appendFileSync(process.env.RAN + '.sorted', tests.length + '\\n'); return [...tests].reverse(); } cacheResults() {} allFailedTests(tests) { return tests; } };\n",
@@ -644,13 +676,17 @@ describe("turbo-trace-has-work", () => {
       it("keeps every file when the configuration names a directory of modules the selection did not read", () => {
         expect(
           configured("paths", "modulePaths: ['<rootDir>/support']")
-        ).toMatchObject(kept("`modulePaths` names jest/support"));
+        ).toMatchObject(
+          kept("jest finds modules in jest/support \\(`modulePaths`\\)")
+        );
         // A file of the directory in the document does not stand for it.
         expect(
           configured("paths", "modulePaths: ['<rootDir>/support']", {
             inputs: ["jest/support/flagmod.js"]
           })
-        ).toMatchObject(kept("`modulePaths` names jest/support"));
+        ).toMatchObject(
+          kept("jest finds modules in jest/support \\(`modulePaths`\\)")
+        );
         expect(
           configured(
             "directories",
@@ -687,51 +723,62 @@ describe("turbo-trace-has-work", () => {
         });
       });
 
-      it("fails as jest does when the run finds no test file by itself", () => {
-        expect(run("jest", ["no-such-directory"], env).status).toBe(1);
-        expect(
-          run("jest", ["no-such-directory", "--passWithNoTests"], env).status
-        ).toBe(0);
-        // A list of no test files is no failure.
-        expect(
-          run("jest", ["no-such-directory", "--listTests"], env).status
-        ).toBe(0);
+      // A run fails for having no test file exactly when it does without
+      // the plugin: each row with the selection, and as jest does alone.
+      it("ends a run without test files as jest does", () => {
+        const same = (args: string[], status: number) => {
+          expect(run("jest", args, {}).status).toBe(status);
+          expect(run("jest", args, env).status).toBe(status);
+        };
+        // Jest's own collection is empty.
+        same(["no-such-directory"], 1);
+        same(["no-such-directory", "--passWithNoTests"], 0);
+        same(["no-such-directory", "--listTests"], 0);
+        // A sequencer on the command line replaces the plugin's.
+        same(
+          [
+            "no-such-directory",
+            "--testSequencer",
+            "<rootDir>/own-sequencer.js"
+          ],
+          1
+        );
         expect(
           configured("passes", "passWithNoTests: true", {}, [
             "no-such-directory"
           ]).status
         ).toBe(0);
-        // Every file that was asked for is dropped: that is the plugin's.
-        expect(run("jest", ["b.test"], env)).toMatchObject({
-          ran: [],
-          status: 0
-        });
-      });
-
-      // Probes: each fails today. `TURBO_TRACE_PROBES=1` runs them.
-      const probe = process.env.TURBO_TRACE_PROBES ? it : it.skip;
-
-      // Jest fails a shard that holds no test file. The plugin sets
-      // `passWithNoTests`, and its sequencer sees an empty list only when
-      // the run collected none.
-      probe("fails as jest does when the shard of the run is empty", () => {
-        if ((jestVersion?.[0] ?? 0) < 28) {
-          return;
+        if ((jestVersion?.[0] ?? 0) >= 28) {
+          // A shard that holds no test file, and one that holds them all.
+          same(["--shard=9/9"], 1);
+          same(["--shard=9/9", "--passWithNoTests"], 0);
+          expect(run("jest", ["--shard=1/1"], env)).toMatchObject({
+            ran: narrowed,
+            status: 0
+          });
+          expect(run("jest", ["b.test", "--shard=1/1"], env)).toMatchObject({
+            ran: [],
+            status: 0
+          });
         }
-        expect(run("jest", ["--shard=9/9"], {}).status).toBe(1);
-        expect(run("jest", ["--shard=9/9"], env).status).toBe(1);
-      });
-
-      // A sequencer on the command line replaces the plugin's, and the
-      // `passWithNoTests` that `withTurboTrace` set stays.
-      probe("fails as jest does when the command names a sequencer and the run finds no test file", () => {
-        const args = [
-          "no-such-directory",
-          "--testSequencer",
-          "<rootDir>/own-sequencer.js"
-        ];
-        expect(run("jest", args, {}).status).toBe(1);
-        expect(run("jest", args, env).status).toBe(1);
+        // Every file that was asked for is dropped: the plugin's file runs
+        // in their place, and passes.
+        const dropped = run("jest", ["b.test"], env);
+        expect(dropped).toMatchObject({ ran: [], status: 0 });
+        expect(dropped.output).toContain(
+          "no test file of this run is affected by the change"
+        );
+        expect(dropped.output).not.toContain("No tests found");
+        // Listed, such a run has no file.
+        const listed = run("jest", ["b.test", "--listTests"], env);
+        expect(listed.status).toBe(0);
+        expect(listed.output).not.toContain("placeholder");
+        // No test failed before: jest finds none to run again.
+        const before = run("jest", ["--onlyFailures"], {}).status;
+        expect(run("jest", ["--onlyFailures"], env).status).toBe(before);
+        expect(run("jest", ["b.test", "--onlyFailures"], env).status).toBe(
+          before
+        );
       });
 
       /** Jest, started by a program of its own with `args`. */
@@ -755,7 +802,10 @@ describe("turbo-trace-has-work", () => {
             CI: "1",
             RAN: join(repo, "ran"),
             ...Object.fromEntries(
-              Object.entries(set).map(([key, value]) => [key, join(repo, value)])
+              Object.entries(set).map(([key, value]) => [
+                key,
+                join(repo, value)
+              ])
             )
           },
           timeout: 60_000
@@ -772,20 +822,34 @@ describe("turbo-trace-has-work", () => {
 
       // A program that starts jest itself (`require("jest").run([...])`)
       // hands it options that are not on the command line of the process.
-      // Before jest 30 the plugin does not see them.
-      probe("keeps every file when a program starts jest with coverage and a threshold", () => {
+      // Jest 30 shows the plugin what they come to; before, the plugin
+      // drops nothing in such a run.
+      it("keeps every file when a program starts jest with coverage and a threshold", () => {
         const args = [
           "--coverage",
           "--coverageThreshold",
           JSON.stringify({ global: { statements: 1 } })
         ];
         expect(started(args, env)).toMatchObject({ ran: every, status: 0 });
+        const plain = started([], env);
+        if ((jestVersion?.[0] ?? 0) >= 30) {
+          expect(plain).toMatchObject({ ran: narrowed, status: 0 });
+        } else {
+          expect(plain).toMatchObject({ ran: every, status: 0 });
+          expect(plain.output).toContain(
+            "does not show a plugin the options of a run that a program starts"
+          );
+        }
       });
 
-      probe("passes as jest does when a program starts jest with `--passWithNoTests` and the run finds no test file", () => {
-        const args = ["no-such-directory", "--passWithNoTests"];
-        expect(started(args, {}).status).toBe(0);
-        expect(started(args, env).status).toBe(0);
+      it("ends a run without test files that a program starts as jest does", () => {
+        for (const [args, status] of [
+          [["no-such-directory", "--passWithNoTests"], 0],
+          [["no-such-directory"], 1]
+        ] as const) {
+          expect(started([...args], {}).status).toBe(status);
+          expect(started([...args], env).status).toBe(status);
+        }
       });
 
       it("keeps every file when the document says nothing of a run of jest", () => {
@@ -1144,15 +1208,27 @@ describe("turbo-trace-has-work", () => {
         );
       });
 
-      it("fails as vitest does when the run finds no test file by itself", () => {
+      // A run fails for having no test file exactly when it does without
+      // the plugin: each row with the selection, and as vitest does alone.
+      it("ends a run without test files as vitest does", () => {
         if (!sees) {
           return;
         }
-        expect(run("vitest", ["run", "no-such-directory"], env).status).toBe(1);
-        expect(
-          run("vitest", ["run", "no-such-directory", "--passWithNoTests"], env)
-            .status
-        ).toBe(0);
+        const same = (args: string[]) => {
+          const alone = run("vitest", ["run", ...args], {}).status;
+          expect(run("vitest", ["run", ...args], env).status).toBe(alone);
+          return alone;
+        };
+        expect(same(["no-such-directory"])).toBe(1);
+        expect(same(["no-such-directory", "--passWithNoTests"])).toBe(0);
+        // More shards than test files: vitest fails the run.
+        expect(same(["--shard=30/30"])).toBe(1);
+        expect(same(["--shard=30/30", "--passWithNoTests"])).toBe(0);
+        // No more shards than files, some of them dropped: each shard
+        // passes.
+        expect(same(["--shard=1/5"])).toBe(0);
+        expect(same(["--shard=5/5"])).toBe(0);
+        // Every file that was asked for is dropped.
         expect(run("vitest", ["run", "b.test"], env)).toMatchObject({
           ran: [],
           status: 0
@@ -1237,8 +1313,7 @@ describe("turbo-trace-has-work", () => {
 (jestVersion ? describe : describe.skip)(
   "jest, a result that differs from the run as it is",
   () => {
-    // `withTurboTrace` sets `passWithNoTests`, and the sequencer fails the
-    // run that finds no test file by itself.
+    // The plugin leaves a run that finds no test file by itself to jest.
     it("fails as jest does when the command's pattern matches no test file", () => {
       const { status } = run("jest", ["no-such-directory"], {
         TURBO_TRACE_SELECTION: "run.json"

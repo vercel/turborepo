@@ -4,15 +4,24 @@ import {
   loadSelection,
   report
 } from "../selection";
+import { join } from "node:path";
 import {
   BASE_SEQUENCER,
-  PASSES_WITHOUT_TESTS,
   commandLine,
   defaultSequencer,
   switchedOn
 } from "./host";
 import { runDiffers, thresholdsChecked } from "./verify";
 import type { JestTest } from "./verify";
+
+/**
+ * The test file that stands for a run in which the plugin drops every test
+ * file jest collected: one test that passes. Jest fails a run without test
+ * files, and what lets such a run pass (`passWithNoTests`) is part of a
+ * configuration that is fixed before a plugin sees the run: set there, it
+ * would also pass the run that finds no test file by itself.
+ */
+const PLACEHOLDER = join(__dirname, "placeholder.js");
 
 interface Sequencer {
   sort(tests: JestTest[]): JestTest[] | Promise<JestTest[]>;
@@ -35,92 +44,78 @@ function base(): SequencerClass {
 
 const Base = base();
 
+/** Whether `project` runs its tests with jest's own runner. */
+const ownRunner = (project: Record<string, unknown>): boolean =>
+  project.runner === undefined ||
+  /[\\/]jest-runner[\\/]build[\\/]index\.js$/.test(String(project.runner));
+
 /**
- * The test files of a run, without those the selection drops. Jest hands a
+ * The test files of `own`, without those the selection drops. Jest hands a
  * sequencer every test with the resolved configuration of its project, and
  * runs what the sequencer returns: here the plugin can see whether the run
- * is the one the selection was made for.
+ * is the one the selection was made for. `all` are the tests jest
+ * collected, and `own` those of them that this run is to run (its shard).
  */
 async function narrow(
-  tests: JestTest[],
+  all: JestTest[],
+  own: JestTest[],
   globalConfig: Record<string, unknown> | undefined
 ): Promise<JestTest[]> {
-  const selection = loadSelection("jest");
+  const selection = own.length > 0 ? loadSelection("jest") : undefined;
   if (!selection) {
-    return tests;
+    return own;
   }
   let why: string | undefined;
   try {
-    why =
-      selection.version >= 3
-        ? await runDiffers(selection, tests, globalConfig)
-        : thresholdsChecked(globalConfig, undefined);
+    why = all.every((test) => ownRunner(test.context.config))
+      ? selection.version >= 3
+        ? await runDiffers(selection, all, globalConfig)
+        : thresholdsChecked(globalConfig, undefined)
+      : "a project runs its tests with a runner of its own (`runner`), which may not take the file that stands for a run without affected tests";
   } catch (error) {
     why = `the run cannot be compared with the one the selection was made for (${error})`;
   }
   if (why !== undefined) {
     keepEverything(why);
-    return tests;
+    return own;
   }
-  const kept = tests.filter(
+  const kept = own.filter(
     (test) => !selection.dropped.has(inRepository(selection, test.path))
   );
   // One line for each project, as jest lists them.
-  for (const project of new Set(tests.map((test) => test.context.config))) {
+  for (const project of new Set(own.map((test) => test.context.config))) {
     const of = (list: JestTest[]) =>
       list.filter((test) => test.context.config === project).length;
-    report(selection, "jest", process.cwd(), of(kept), of(tests));
+    report(selection, "jest", process.cwd(), of(kept), of(own));
   }
   return kept;
 }
 
-/**
- * Ends a run that has no test file by itself as jest ends it: with a
- * failure, unless the configuration or the command lets such a run pass.
- * `withTurboTrace` sets `passWithNoTests` for the run in which the plugin
- * drops every file, and jest reads the value only after the sequencer ran:
- * this is where the run without test files of its own gets its failure
- * back.
- */
-function failWithoutTests(
-  globalConfig: Record<string, unknown> | undefined
-): void {
+/** Whether the run only lists its test files: it has none to run. */
+function onlyLists(globalConfig: Record<string, unknown> | undefined): boolean {
   const words = commandLine();
-  const passes =
-    process.env[PASSES_WITHOUT_TESTS] === "1" ||
-    Boolean(globalConfig?.onlyChanged) ||
-    Boolean(globalConfig?.lastCommit) ||
-    // A run that only lists its test files has none to fail for.
+  return (
     Boolean(globalConfig?.listTests) ||
-    (words !== undefined &&
-      switchedOn(
-        words,
-        [
-          "passWithNoTests",
-          "onlyChanged",
-          "lastCommit",
-          "changedSince",
-          "listTests"
-        ],
-        "o"
-      ));
-  if (passes) {
-    return;
-  }
-  const message =
-    "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0";
-  const error = new Error(message);
-  error.stack = message;
-  throw error;
+    (words !== undefined && switchedOn(words, ["listTests"]))
+  );
 }
 
 /**
  * Jest's `testSequencer`: the configuration's own sequencer, or jest's, on
  * the test files the selection keeps.
+ *
+ * A run fails for having no test file exactly when it does without the
+ * plugin. When jest's own collection is empty (no file matches, an empty
+ * shard), it is handed back as it is, and jest ends the run as it always
+ * does. When the collection is not empty and the plugin drops all of it,
+ * jest gets one test file of the plugin that passes ([`PLACEHOLDER`]).
  */
 class TurboTraceSequencer extends Base {
   private readonly globalConfig: Record<string, unknown> | undefined;
-  private narrowed = false;
+  /** The tests of this run before the drop, once it happened. */
+  private own: JestTest[] | undefined;
+  /** Whether a file of `own` was dropped. */
+  private dropped = false;
 
   constructor(...args: unknown[]) {
     super(...args);
@@ -130,25 +125,28 @@ class TurboTraceSequencer extends Base {
     )?.globalConfig;
   }
 
-  private async kept(tests: JestTest[]): Promise<JestTest[]> {
-    if (this.narrowed) {
-      return tests;
-    }
-    this.narrowed = true;
-    if (tests.length === 0) {
-      failWithoutTests(this.globalConfig);
-      return tests;
-    }
-    return narrow(tests, this.globalConfig);
+  private placeholder(): JestTest[] {
+    return this.own && !onlyLists(this.globalConfig)
+      ? [{ ...this.own[0], path: PLACEHOLDER }]
+      : [];
+  }
+
+  private async kept(all: JestTest[], own: JestTest[]): Promise<JestTest[]> {
+    this.own = own;
+    const kept = await narrow(all, own, this.globalConfig);
+    this.dropped = kept.length < own.length;
+    return own.length > 0 && kept.length === 0 ? this.placeholder() : kept;
   }
 
   async sort(tests: JestTest[]): Promise<JestTest[]> {
-    return super.sort(await this.kept(tests));
+    return super.sort(this.own ? tests : await this.kept(tests, tests));
   }
 }
 
 // Jest 28 and later split a run into shards before it sorts: a sequencer
-// without `shard` cannot be asked to.
+// without `shard` cannot be asked to. The shard is that of every test file
+// jest collected, as without the plugin, and the drop is made in it: an
+// empty shard stays empty, and a file runs in the shard it always ran in.
 const shard = Base.prototype.shard;
 if (typeof shard === "function") {
   Object.defineProperty(TurboTraceSequencer.prototype, "shard", {
@@ -159,24 +157,29 @@ if (typeof shard === "function") {
       tests: JestTest[],
       options: unknown
     ) {
-      return shard.call(this, await this["kept"](tests), options);
+      return this["kept"](tests, await shard.call(this, tests, options));
     }
   });
 }
 
-// `--onlyFailures` runs the tests that failed before, after the sort: with
-// none of them, jest finds no test.
+// `--onlyFailures` runs the tests that failed before, after the sort. When
+// some of this run's tests failed before and the plugin dropped each of
+// them, the run has a test file that passes; when none failed, jest finds
+// no test, as without the plugin.
 const allFailedTests = Base.prototype.allFailedTests;
 if (typeof allFailedTests === "function") {
   Object.defineProperty(TurboTraceSequencer.prototype, "allFailedTests", {
     configurable: true,
     writable: true,
     async value(this: TurboTraceSequencer, tests: JestTest[]) {
-      const failed = await allFailedTests.call(this, tests);
-      if (failed.length === 0) {
-        failWithoutTests(this["globalConfig"]);
+      const failed = (await allFailedTests.call(this, tests)).filter(
+        (test: JestTest) => test.path !== PLACEHOLDER
+      );
+      if (failed.length > 0 || !this["dropped"] || !this["own"]) {
+        return failed;
       }
-      return failed;
+      const before = await allFailedTests.call(this, this["own"]);
+      return before.length > 0 ? this["placeholder"]() : failed;
     }
   });
 }

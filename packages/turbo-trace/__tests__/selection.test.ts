@@ -52,7 +52,9 @@ const v3 = (over: Record<string, unknown> = {}) => ({
       config: "packages/a/jest.config.js",
       preloads: [],
       inputs: ["packages/a/jest.config.js"],
-      directories: ["packages/a"]
+      directories: ["packages/a"],
+      conditions: ["node", "import", "require", "default"],
+      conditionNames: []
     }
   },
   ...over
@@ -358,8 +360,7 @@ describe("withTurboTrace", () => {
   const wrapped = {
     ...config,
     testSequencer: sequencerPath,
-    forceExit: true,
-    passWithNoTests: true
+    forceExit: true
   };
 
   it("returns what it is given without a selection", () => {

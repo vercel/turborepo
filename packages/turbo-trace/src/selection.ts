@@ -27,6 +27,17 @@ export interface Assumptions {
    * configuration as directories: roots, and the targets of aliases.
    */
   directories: string[];
+  /**
+   * The conditions the selection resolves `exports` and `imports` of
+   * packages with.
+   */
+  conditions: string[];
+  /**
+   * Every condition that `exports` or `imports` of a package manifest of
+   * the repository names: the only ones with which a run can resolve a
+   * package of the repository to another file than the selection.
+   */
+  conditionNames: string[];
 }
 
 /** The selection of `turbo trace affected --for-runners`, as a plugin uses it. */
@@ -131,14 +142,18 @@ function assumptionsOf(value: unknown): Assumptions | undefined {
     typeof value.config === "string" &&
     strings(value.preloads) &&
     strings(value.inputs) &&
-    strings(value.directories)
+    strings(value.directories) &&
+    strings(value.conditions) &&
+    strings(value.conditionNames)
   ) {
     return {
       cwd: value.cwd,
       config: value.config,
       preloads: value.preloads,
       inputs: value.inputs,
-      directories: value.directories
+      directories: value.directories,
+      conditions: value.conditions,
+      conditionNames: value.conditionNames
     };
   }
   return undefined;

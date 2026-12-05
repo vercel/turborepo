@@ -3,7 +3,8 @@ import {
   mkdtempSync,
   realpathSync,
   symlinkSync,
-  writeFileSync
+  writeFileSync,
+  rmSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,8 +23,10 @@ import { loadSelection } from "../src/selection";
 import type { Selection } from "../src/selection";
 import {
   canonical,
+  codeImports,
+  conditionsDiffer,
   differingKeys,
-  fromRegistry,
+  importedByStrings,
   installed,
   named,
   namedPaths,
@@ -32,11 +35,14 @@ import {
   readingOf,
   same,
   unread,
+  unreadModule,
   words
 } from "../src/verify";
 import {
+  exportConditionsDiffer,
   readingDiffers as jestReadingDiffers,
-  thresholdsChecked as jestThresholds
+  thresholdsChecked as jestThresholds,
+  typesChecked
 } from "../src/jest/verify";
 import { turboTrace } from "../src/vitest";
 import {
@@ -44,7 +50,8 @@ import {
   configDiffers,
   HARMLESS_KEYS,
   readingDiffers as vitestReadingDiffers,
-  thresholdsChecked as vitestThresholds
+  thresholdsChecked as vitestThresholds,
+  viteConditions
 } from "../src/vitest/verify";
 
 // What a document of `turbo run` says of the run it was made for, and what
@@ -80,14 +87,18 @@ const document = (over: Record<string, unknown> = {}) => ({
       config: "packages/a/jest.config.js",
       preloads: [],
       inputs: ["packages/a/jest.config.js"],
-      directories: ["packages/a"]
+      directories: ["packages/a"],
+      conditions: ["node", "import", "require", "default"],
+      conditionNames: []
     },
     vitest: {
       cwd: "packages/a",
       config: "packages/a/vitest.config.ts",
       preloads: [],
       inputs: ["packages/a/vitest.config.ts"],
-      directories: []
+      directories: [],
+      conditions: ["node", "import", "require", "default"],
+      conditionNames: []
     }
   },
   ...over
@@ -217,81 +228,143 @@ describe("a preloaded module of an installed package", () => {
     ]) {
       expect(installed(value, cwd())).toBe(true);
     }
-    const options = ["--import", "observe/register", "-r", "linked"];
-    const manifest = (dependencies: Record<string, string>) =>
-      writeFileSync(
-        join(cwd(), "package.json"),
-        JSON.stringify({ name: "a", devDependencies: dependencies })
-      );
-    mkdirSync(cwd(), { recursive: true });
-    manifest({ observe: "^1.0.0", linked: "npm:other@1.0.0" });
-    // Nobody vouches for it: it can read any file of the repository.
-    expect(nodeOptions(options, [], repo, cwd())).toContain(
-      "node preloads observe/register, which the selection does not account for"
-    );
-    expect(
-      nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
-    ).toBeUndefined();
-    // Declared as a directory, which a package manager copies into
-    // `node_modules`: the code of the repository.
-    for (const spec of [
-      "file:../../vendor/observe",
-      "link:../observe",
-      "portal:../observe",
-      "workspace:*",
-      "../observe",
-      "github:someone/observe",
-      "https://example.com/observe.tgz"
-    ]) {
-      manifest({ observe: spec, linked: "1.0.0" });
-      expect(
-        nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
-      ).toContain("which is not a package installed from a registry");
-    }
-    // Declared nowhere on the way up.
-    manifest({ linked: "1.0.0" });
-    expect(
-      nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
-    ).toContain("which is not a package installed from a registry");
-    // Overridden above with a directory.
-    manifest({ observe: "^1.0.0", linked: "1.0.0" });
-    writeFileSync(
-      join(repo, "package.json"),
-      JSON.stringify({ pnpm: { overrides: { observe: "link:./vendor/o" } } })
-    );
-    expect(
-      nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
-    ).toContain("which is not a package installed from a registry");
   });
 
-  it("is from a registry by what the manifest asks for", () => {
-    for (const spec of [
-      "1.2.3",
-      "^1.2.3",
-      ">=1 <3 || 4.x",
-      "*",
-      "",
-      "latest",
-      "npm:other@^2.0.0",
-      "npm:@scope/other@2",
-      "catalog:",
-      "catalog:tools"
+  // An installed package with a manifest, as a package manager leaves it.
+  const install = (dir: string, name: string, version = "1.0.0") => {
+    file(`${dir}/register.js`);
+    writeFileSync(
+      join(repo, dir, "package.json"),
+      JSON.stringify({ name, version })
+    );
+  };
+  const vouched = ["observe", "linked"];
+  const refused = "which is not a package installed from a registry";
+
+  it("is accepted when it is vouched for and npm's lockfile has it from a registry", () => {
+    install("node_modules/observe", "observe");
+    mkdirSync(cwd(), { recursive: true });
+    const lock = (entry: Record<string, unknown>) =>
+      writeFileSync(
+        join(repo, "package-lock.json"),
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: { "node_modules/observe": entry }
+        })
+      );
+    const registry = {
+      version: "1.0.0",
+      resolved: "https://registry.npmjs.org/observe/-/observe-1.0.0.tgz",
+      integrity: "sha512-x"
+    };
+    lock(registry);
+    // By its name, and by the path a program resolved it to.
+    for (const value of [
+      "observe/register",
+      join(repo, "node_modules/observe/register.js"),
+      "../../node_modules/observe/register.js"
     ]) {
-      expect(fromRegistry(spec)).toBe(true);
+      const options = ["--import", value];
+      // Nobody vouches for it: it can read any file of the repository.
+      expect(nodeOptions(options, [], repo, cwd())).toContain(
+        "the `preloads` option of the plugin can vouch for the installed package observe"
+      );
+      expect(nodeOptions(options, [], repo, cwd(), vouched)).toBeUndefined();
     }
-    for (const spec of [
-      "file:../x",
-      "link:../x",
-      "workspace:^",
-      "./x",
-      "someone/repo",
-      "git+ssh://git@example.com/x.git",
-      "npm:other@file:../x",
-      undefined,
-      { version: "1" }
+    const options = ["-r", "observe/register"];
+    for (const entry of [
+      { ...registry, integrity: undefined },
+      { ...registry, resolved: "file:vendor/observe-1.0.0.tgz" },
+      { ...registry, link: true },
+      { ...registry, version: "2.0.0" },
+      {}
     ]) {
-      expect(fromRegistry(spec)).toBe(false);
+      lock(entry);
+      expect(nodeOptions(options, [], repo, cwd(), vouched)).toContain(refused);
     }
+    // No lockfile says where it came from.
+    rmSync(join(repo, "package-lock.json"));
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toContain(refused);
+  });
+
+  it("is accepted by pnpm's lockfile, whatever redirects the package", () => {
+    const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
+    install(store, "linked");
+    symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
+    mkdirSync(cwd(), { recursive: true });
+    const lock = (packages: string) =>
+      writeFileSync(
+        join(repo, "pnpm-lock.yaml"),
+        `lockfileVersion: '9.0'\n\npackages:\n\n${packages}\nsnapshots:\n\n  linked@1.0.0: {}\n`
+      );
+    const registry =
+      "  linked@1.0.0:\n    resolution: {integrity: sha512-x}\n    engines: {node: '>=18'}\n";
+    lock(registry);
+    for (const value of ["linked/register", join(repo, store, "register.js")]) {
+      expect(
+        nodeOptions(["-r", value], [], repo, cwd(), vouched)
+      ).toBeUndefined();
+    }
+    const options = ["-r", "linked/register"];
+    // An override (of a manifest, of `pnpm-workspace.yaml`, of a hook) to
+    // a directory of the repository ends up in the lockfile.
+    for (const packages of [
+      "  linked@file:vendor/linked:\n    resolution: {directory: vendor/linked, type: directory}\n",
+      `${registry}\n  linked@file:vendor/linked:\n    resolution: {directory: vendor/linked, type: directory}\n`,
+      "  linked@1.0.0:\n    resolution: {integrity: sha512-x, tarball: file:vendor/linked.tgz}\n",
+      "  linked@2.0.0:\n    resolution: {integrity: sha512-x}\n",
+      "  other@1.0.0:\n    resolution: {integrity: sha512-x}\n"
+    ]) {
+      lock(packages);
+      expect(nodeOptions(options, [], repo, cwd(), vouched)).toContain(refused);
+    }
+    // A copy of a directory in the store, under the version of a
+    // registry package that the lockfile has too.
+    lock(registry);
+    const copied =
+      "node_modules/.pnpm/linked@file+vendor+linked/node_modules/linked";
+    install(copied, "linked");
+    expect(
+      nodeOptions(
+        ["-r", join(repo, copied, "register.js")],
+        [],
+        repo,
+        cwd(),
+        vouched
+      )
+    ).toContain(refused);
+    // Lockfiles of earlier versions of pnpm.
+    lock(
+      "  /linked@1.0.0(peer@2.0.0):\n    resolution: {integrity: sha512-x}\n"
+    );
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toBeUndefined();
+    lock(
+      "  /linked/1.0.0_peer@2.0.0:\n    resolution:\n      integrity: sha512-x\n    dev: true\n"
+    );
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toBeUndefined();
+  });
+
+  it("is accepted by yarn's lockfile", () => {
+    install("node_modules/observe", "observe");
+    mkdirSync(cwd(), { recursive: true });
+    const lock = (text: string) => writeFileSync(join(repo, "yarn.lock"), text);
+    const options = ["-r", "observe/register"];
+    lock(
+      '# yarn lockfile v1\n\n\nobserve@^1.0.0, "observe@~1.0.0":\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/observe/-/observe-1.0.0.tgz#abc"\n  integrity sha512-x\n'
+    );
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toBeUndefined();
+    lock(
+      '# yarn lockfile v1\n\n\n"observe@file:./vendor/observe":\n  version "1.0.0"\n'
+    );
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toContain(refused);
+    lock(
+      '__metadata:\n  version: 8\n\n"observe@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "observe@npm:1.0.0"\n  checksum: abc\n  linkType: hard\n'
+    );
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toBeUndefined();
+    lock(
+      '__metadata:\n  version: 8\n\n"observe@file:./vendor/observe::locator=root":\n  version: 1.0.0\n  resolution: "observe@file:./vendor/observe#./vendor/observe::hash=1&locator=root"\n  linkType: hard\n'
+    );
+    expect(nodeOptions(options, [], repo, cwd(), vouched)).toContain(refused);
   });
 
   it("is not a package of the workspace, a file of it, or one that is not found", () => {
@@ -343,7 +416,9 @@ describe("the process of a run", () => {
         config: "packages/a/jest.config.js",
         preloads: [],
         inputs: ["packages/a/jest.config.js"],
-        directories: ["packages/a"]
+        directories: ["packages/a"],
+        conditions: ["node", "import", "require", "default"],
+        conditionNames: []
       }
     });
   });
@@ -462,6 +537,26 @@ describe("a run of jest", () => {
       context: { config }
     }));
   const global = { globalSetup: null, globalTeardown: null, rootDir: "/r" };
+
+  // Jest's own binary started the run, with no option.
+  beforeEach(() => {
+    command.mockReturnValue([]);
+  });
+  afterEach(() => {
+    command.mockReset();
+  });
+
+  it("is another run when a program started jest and the options are not shown (before jest 30)", async () => {
+    reads([project()]);
+    command.mockReturnValue(undefined);
+    await expect(
+      runDiffers(select("jest"), tests(project()), undefined)
+    ).resolves.toContain("the options of a run that a program starts");
+    // Jest 30 hands the sequencer the global configuration.
+    await expect(
+      runDiffers(select("jest"), tests(project()), global)
+    ).resolves.toBeUndefined();
+  });
 
   /** The configuration reader answers with `configs` for the document's file. */
   function reads(configs: object[], globalConfig: object = global) {
@@ -815,7 +910,9 @@ describe("what a resolved configuration names, against what the selection read",
         config: "packages/a/jest.config.js",
         preloads: [],
         inputs: ["packages/a/jest.config.js", ...inputs],
-        directories: ["packages/a", ...directories]
+        directories: ["packages/a", ...directories],
+        conditions: [],
+        conditionNames: []
       },
       [dir(), dir()]
     );
@@ -962,7 +1059,7 @@ describe("what a resolved configuration names, against what the selection read",
       ).toBeUndefined();
     }
     expect(differs({ modulePaths: [join(dir(), "support")] })).toContain(
-      "`modulePaths` names packages/a/support"
+      "jest finds modules in packages/a/support (`modulePaths`)"
     );
     // The root directory is a directory of modules like any other there.
     expect(
@@ -975,12 +1072,14 @@ describe("what a resolved configuration names, against what the selection read",
             config: "packages/a/jest.config.js",
             preloads: [],
             inputs: [],
-            directories: []
+            directories: [],
+            conditions: [],
+            conditionNames: []
           },
           [dir()]
         )
       )
-    ).toContain("`modulePaths` names packages/a");
+    ).toContain("jest finds modules in packages/a (`modulePaths`)");
     expect(
       differs({ moduleNameMapper: [["^@/(.*)$", `${join(dir(), "src")}/$1`]] })
     ).toContain("`moduleNameMapper` names packages/a/src");
@@ -1012,7 +1111,11 @@ describe("what a resolved configuration names, against what the selection read",
       setupFiles: []
     };
     const differs = (over: Record<string, unknown>, alias: unknown = []) =>
-      vitestReadingDiffers({ ...base, ...over }, alias, reading());
+      vitestReadingDiffers(
+        { ...base, ...over },
+        { resolve: { alias } },
+        reading()
+      );
     expect(differs({})).toBeUndefined();
     for (const key of [
       "setupFiles",
@@ -1170,5 +1273,283 @@ describe("the lists of vitest that are sets", () => {
         comparable({ setupFiles: ["/x/two.ts", "/x/one.ts"] })
       )
     ).toBe(false);
+  });
+});
+
+describe("what the selection does not follow, in a run", () => {
+  const dir = () => join(repo, "packages/a");
+  const file = (path: string, content = "") => {
+    mkdirSync(join(repo, path, ".."), { recursive: true });
+    writeFileSync(join(repo, path), content);
+  };
+  const assumed = (conditionNames: string[]) => ({
+    cwd: "packages/a",
+    config: "packages/a/jest.config.js",
+    preloads: [],
+    inputs: ["packages/a/jest.config.js"],
+    directories: ["packages/a"],
+    conditions: ["node", "import", "require", "default"],
+    conditionNames
+  });
+  const reading = () => readingOf(select("jest"), assumed([]), [dir()]);
+
+  it("is another run with NODE_PATH in the repository", () => {
+    const selection = select("jest");
+    jest.spyOn(process, "cwd").mockReturnValue(dir());
+    mkdirSync(join(dir(), "src"), { recursive: true });
+    mkdirSync(join(repo, "node_modules/.pnpm/node_modules"), {
+      recursive: true
+    });
+    try {
+      // The directories that pnpm's binaries put there, and one that is
+      // not there.
+      process.env.NODE_PATH = [
+        join(repo, "node_modules/.pnpm/node_modules"),
+        join(repo, "missing"),
+        "/"
+      ].join(":");
+      expect(processDiffers(selection, "jest").why).toBeUndefined();
+      process.env.NODE_PATH = "src";
+      expect(processDiffers(selection, "jest").why).toBe(
+        "NODE_PATH names packages/a/src, a directory of the repository that the selection does not look for modules in"
+      );
+    } finally {
+      delete process.env.NODE_PATH;
+    }
+  });
+
+  it("is a reporter of the repository, and not one that is installed or built in", () => {
+    file("packages/a/tools/reporter.js");
+    file("packages/a/reports/junit.xml");
+    file("node_modules/jest-junit/index.js");
+    const installedReporter = join(repo, "node_modules/jest-junit/index.js");
+    expect(
+      unreadModule(
+        [
+          ["default", {}],
+          "summary",
+          [installedReporter, { outputFile: join(dir(), "reports/junit.xml") }]
+        ],
+        reading()
+      )
+    ).toBeUndefined();
+    expect(
+      unreadModule(
+        [
+          ["default", {}],
+          [join(dir(), "tools/reporter.js"), {}]
+        ],
+        reading()
+      )
+    ).toBe("packages/a/tools/reporter.js");
+    expect(unreadModule("./tools/reporter.js", reading())).toBe(
+      "packages/a/tools/reporter.js"
+    );
+    expect(unreadModule(undefined, reading())).toBeUndefined();
+  });
+
+  it("is a module that code in a string of the configuration imports", () => {
+    expect(codeImports("React")).toBeUndefined();
+    expect(codeImports("important: from here on")).toBeUndefined();
+    expect(codeImports('import React from "react"')).toEqual(["react"]);
+    expect(
+      codeImports("import '../src/shim';\nconst x = require('./y')")
+    ).toEqual(["../src/shim", "./y"]);
+    expect(codeImports("await import(name)")).toEqual([]);
+    file("node_modules/react/index.js");
+    file("packages/ui/index.js");
+    symlinkSync(join(repo, "packages/ui"), join(repo, "node_modules/ui"));
+    const imported = (jsxInject: string) =>
+      importedByStrings({ esbuild: { jsxInject }, define: { A: "1" } }, dir());
+    expect(imported('import React from "react"')).toBeUndefined();
+    expect(imported('import "node:fs"')).toBeUndefined();
+    expect(imported('import "../src/shim"')).toEqual({
+      key: "esbuild",
+      module: "../src/shim"
+    });
+    // A package of the workspace is code of the repository.
+    expect(imported('import "ui"')).toEqual({ key: "esbuild", module: "ui" });
+    expect(imported("import(name)")).toEqual({
+      key: "esbuild",
+      module: "a module that cannot be read"
+    });
+  });
+
+  it("is a condition of `exports` that the run and the selection take differently", () => {
+    const node = new Set(["node", "node-addons"]);
+    // No manifest of the repository names a condition that matters.
+    for (const names of [[], ["default", "import", "require", "types"]]) {
+      expect(conditionsDiffer(assumed(names), undefined)).toBeUndefined();
+      expect(
+        conditionsDiffer(assumed(names), new Set(["browser"]))
+      ).toBeUndefined();
+    }
+    expect(
+      conditionsDiffer(assumed(["node", "default"]), node)
+    ).toBeUndefined();
+    expect(conditionsDiffer(assumed(["browser"]), node)).toBeUndefined();
+    expect(conditionsDiffer(assumed(["node"]), new Set(["browser"]))).toContain(
+      "the condition `node` in its `exports`, which this run resolves without"
+    );
+    expect(
+      conditionsDiffer(assumed(["browser"]), new Set(["browser"]))
+    ).toContain(
+      "the condition `browser` in its `exports`, which this run resolves with"
+    );
+    expect(conditionsDiffer(assumed(["node-addons"]), node)).toContain(
+      "`node-addons`"
+    );
+    expect(conditionsDiffer(assumed(["browser"]), undefined)).toContain(
+      "the conditions of this run cannot be told"
+    );
+  });
+
+  it("is the condition set of vite for the environment of a vitest project", () => {
+    const of = (
+      config: Record<string, unknown>,
+      vite: Record<string, unknown> = {}
+    ) => {
+      const names = viteConditions(config, vite);
+      return names && [...names].sort();
+    };
+    // Before vite 6: the conditions of the configuration, added to vite's.
+    expect(of({ environment: "node" })).toEqual([
+      "development",
+      "module",
+      "node"
+    ]);
+    expect(of({})).toEqual(["development", "module", "node"]);
+    expect(
+      of({ environment: "jsdom" }, { resolve: { conditions: ["special"] } })
+    ).toEqual(["browser", "development", "module", "special"]);
+    // Vite 6 and later: those of the environment, resolved.
+    const environments = {
+      ssr: {
+        resolve: { conditions: ["module", "node", "development|production"] }
+      },
+      client: { resolve: { conditions: ["browser", "development|production"] } }
+    };
+    expect(of({ environment: "node" }, { environments })).toEqual([
+      "development",
+      "module",
+      "node"
+    ]);
+    expect(
+      of({ environment: "happy-dom" }, { environments, isProduction: true })
+    ).toEqual(["browser", "production"]);
+    expect(of({ environment: "node", browser: { enabled: true } })).toContain(
+      "browser"
+    );
+    // An environment the plugin does not know, or one by the file's path.
+    expect(of({ environment: "./env.js" })).toBeUndefined();
+    expect(
+      of({
+        environment: "node",
+        environmentMatchGlobs: [["**/*.dom.*", "jsdom"]]
+      })
+    ).toBeUndefined();
+    // `node` and `browser` in a manifest are taken as the selection takes
+    // them by tests that run in node, and `module` is not.
+    const node = viteConditions({ environment: "node" }, {});
+    expect(
+      conditionsDiffer(assumed(["node", "browser"]), node)
+    ).toBeUndefined();
+    expect(conditionsDiffer(assumed(["module"]), node)).toContain("`module`");
+  });
+
+  it("is the condition set of a jest environment, also one a test file names", () => {
+    const plain = join(dir(), "a.test.js");
+    const environment = (name: string, options = {}) => ({
+      testEnvironment: `/x/node_modules/jest-environment-${name}/build/index.js`,
+      testEnvironmentOptions: options
+    });
+    const differs = (
+      names: string[],
+      config: Record<string, unknown>,
+      paths = [plain]
+    ) => exportConditionsDiffer(assumed(names), config, paths);
+    expect(differs(["browser"], environment("node"))).toBeUndefined();
+    expect(differs(["node"], environment("node"))).toBeUndefined();
+    expect(differs(["browser"], environment("jsdom"))).toContain("`browser`");
+    expect(differs(["node"], environment("jsdom"))).toContain("`node`");
+    expect(differs([], environment("jsdom"))).toBeUndefined();
+    expect(
+      differs(
+        ["special"],
+        environment("node", { customExportConditions: ["special"] })
+      )
+    ).toContain("`special`");
+    expect(
+      differs(["special"], { testEnvironment: join(dir(), "env.js") })
+    ).toContain("cannot be told");
+    expect(
+      differs([], { testEnvironment: join(dir(), "env.js") })
+    ).toBeUndefined();
+    // A comment of a test file that names an environment.
+    file(
+      "packages/a/dom.test.js",
+      "/** @jest-environment jsdom */\ntest('x', () => {});\n"
+    );
+    const dom = join(dir(), "dom.test.js");
+    expect(differs(["browser"], environment("node"), [plain, dom])).toContain(
+      "a test file names a test environment of its own"
+    );
+    expect(differs([], environment("node"), [plain, dom])).toBeUndefined();
+  });
+
+  it("is every file a tsconfig includes, when ts-jest checks types", () => {
+    file("node_modules/ts-jest/package.json", '{ "version": "29.2.0" }');
+    file("node_modules/ts-jest/dist/index.js");
+    const transformer = join(repo, "node_modules/ts-jest/dist/index.js");
+    const config = (options?: Record<string, unknown>, globals = {}) => ({
+      rootDir: dir(),
+      globals,
+      transform: [["\\.ts$", transformer, options]]
+    });
+    expect(typesChecked(config())).toContain("ts-jest checks the types");
+    expect(
+      typesChecked(config({ diagnostics: { warnOnly: false } }))
+    ).toContain("ts-jest checks the types");
+    for (const options of [
+      { diagnostics: false },
+      { isolatedModules: true },
+      { transpilation: true },
+      { tsconfig: { isolatedModules: true } }
+    ]) {
+      expect(typesChecked(config(options))).toBeUndefined();
+    }
+    expect(
+      typesChecked(config(undefined, { "ts-jest": { diagnostics: false } }))
+    ).toBeUndefined();
+    // Another transformer compiles without checking.
+    expect(
+      typesChecked({
+        rootDir: dir(),
+        transform: [["\\.ts$", "/x/node_modules/babel-jest/build/index.js", {}]]
+      })
+    ).toBeUndefined();
+  });
+
+  it("is not what the transformer of Next.js is told of the project's directories", () => {
+    mkdirSync(join(dir(), "pages"), { recursive: true });
+    const options = { pagesDir: join(dir(), "pages"), serverComponents: false };
+    const transform = (module: string) => ({
+      rootDir: dir(),
+      roots: [dir()],
+      transform: [["\\.tsx?$", module, options]]
+    });
+    expect(
+      jestReadingDiffers(
+        transform("/x/node_modules/next/dist/build/swc/jest-transformer.js"),
+        reading()
+      )
+    ).toBeUndefined();
+    // The same options of a transformer of the repository are looked at.
+    expect(
+      jestReadingDiffers(
+        transform(join(dir(), "next/dist/build/swc/jest-transformer.js")),
+        reading()
+      )
+    ).toContain("`transform` names packages/a/pages");
   });
 });
