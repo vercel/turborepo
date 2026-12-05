@@ -474,12 +474,28 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             }
             for (path, contents) in plan.root_files {
                 let rel = RelativeUnixPath::new(&path)?.to_anchored_system_path_buf();
+                let source_perms = prune
+                    .root
+                    .resolve(&rel)
+                    .symlink_metadata()
+                    .ok()
+                    .map(|meta| meta.permissions());
                 let full_path = prune.full_directory.resolve(&rel);
-                write_output_file(&prune.full_directory, &full_path, contents.as_bytes())?;
+                write_output_file(
+                    &prune.full_directory,
+                    &full_path,
+                    contents.as_bytes(),
+                    source_perms.as_ref(),
+                )?;
                 if docker {
                     let docker_dir = prune.docker_directory();
                     let docker_path = docker_dir.resolve(&rel);
-                    write_output_file(&docker_dir, &docker_path, contents.as_bytes())?;
+                    write_output_file(
+                        &docker_dir,
+                        &docker_path,
+                        contents.as_bytes(),
+                        source_perms.as_ref(),
+                    )?;
                 }
             }
             for path in plan.copy_paths {
@@ -603,7 +619,7 @@ fn create_staging_file(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         match options.open(candidate.as_std_path()) {
             Ok(file) => return Ok((candidate, file)),
@@ -618,16 +634,44 @@ fn create_staging_file(
     .into())
 }
 
+fn resolve_output_permissions(
+    source: Option<&std::fs::Permissions>,
+    existing_dest: Option<&std::fs::Permissions>,
+) -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        match (source, existing_dest) {
+            (Some(src), Some(dst)) => Some(std::fs::Permissions::from_mode(
+                (src.mode() & dst.mode()) & 0o7777,
+            )),
+            (None, Some(dst)) => Some(dst.clone()),
+            (Some(src), None) => Some(src.clone()),
+            (None, None) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        source.or(existing_dest).cloned()
+    }
+}
+
 /// Atomically write `contents` to `dest` under `root` without following
-/// symlinks at any path component.
+/// symlinks at any path component. Staging files are created with owner-only
+/// permissions before any bytes are written, and final permissions preserve
+/// restrictive source or existing destination modes.
 fn write_output_file(
     root: &AbsoluteSystemPath,
     dest: &AbsoluteSystemPath,
     contents: &[u8],
+    source_permissions: Option<&std::fs::Permissions>,
 ) -> Result<(), Error> {
     verify_output_destination(root, dest)?;
     dest.ensure_dir()?;
     verify_output_destination(root, dest)?;
+
+    let existing_dest_permissions = dest.symlink_metadata().ok().map(|meta| meta.permissions());
+    let final_permissions =
+        resolve_output_permissions(source_permissions, existing_dest_permissions.as_ref());
 
     let parent = dest.parent().ok_or_else(|| {
         io::Error::other(format!("prune output path has no parent directory: {dest}"))
@@ -636,6 +680,9 @@ fn write_output_file(
     let (staging_path, mut file) = create_staging_file(parent, file_name)?;
     let result = (|| -> io::Result<()> {
         file.write_all(contents)?;
+        if let Some(permissions) = final_permissions {
+            file.set_permissions(permissions)?;
+        }
         drop(file);
         std::fs::rename(staging_path.as_std_path(), dest.as_std_path())
     })();
@@ -647,7 +694,8 @@ fn write_output_file(
 }
 
 /// Copy `from` to `dest` under `root` without following symlinks at any
-/// component of `dest`.
+/// component of `dest`. Staging files are created with owner-only permissions
+/// before copying any bytes, and final permissions are applied before rename.
 fn copy_output_file(
     root: &AbsoluteSystemPath,
     from: &AbsoluteSystemPath,
@@ -663,6 +711,7 @@ fn copy_output_file(
         return Ok(());
     }
 
+    let existing_dest_permissions = dest.symlink_metadata().ok().map(|meta| meta.permissions());
     let parent = dest.parent().ok_or_else(|| {
         io::Error::other(format!("prune output path has no parent directory: {dest}"))
     })?;
@@ -670,9 +719,13 @@ fn copy_output_file(
     let (staging_path, mut out_file) = create_staging_file(parent, file_name)?;
     let result = (|| -> io::Result<()> {
         let mut src_file = std::fs::File::open(from.as_std_path())?;
+        let src_permissions = src_file.metadata()?.permissions();
         io::copy(&mut src_file, &mut out_file)?;
-        let permissions = src_file.metadata()?.permissions();
-        out_file.set_permissions(permissions)?;
+        if let Some(permissions) =
+            resolve_output_permissions(Some(&src_permissions), existing_dest_permissions.as_ref())
+        {
+            out_file.set_permissions(permissions)?;
+        }
         drop(out_file);
         std::fs::rename(staging_path.as_std_path(), dest.as_std_path())
     })();
@@ -1034,12 +1087,28 @@ impl<'a> Prune<'a> {
                 }
             }
             JavaScriptPruneLockfileArtifact::Encoded(lockfile_contents) => {
+                let source_perms = self
+                    .root
+                    .join_component(rendered.lockfile_name)
+                    .symlink_metadata()
+                    .ok()
+                    .map(|meta| meta.permissions());
                 let lockfile_path = self.out_directory.join_component(rendered.lockfile_name);
-                write_output_file(&self.out_directory, &lockfile_path, lockfile_contents)?;
+                write_output_file(
+                    &self.out_directory,
+                    &lockfile_path,
+                    lockfile_contents,
+                    source_perms.as_ref(),
+                )?;
                 if self.docker {
                     let docker_dir = self.docker_directory();
                     let docker_lockfile = docker_dir.join_component(rendered.lockfile_name);
-                    write_output_file(&docker_dir, &docker_lockfile, lockfile_contents)?;
+                    write_output_file(
+                        &docker_dir,
+                        &docker_lockfile,
+                        lockfile_contents,
+                        source_perms.as_ref(),
+                    )?;
                 }
             }
         }
@@ -1052,13 +1121,8 @@ impl<'a> Prune<'a> {
                 &self.full_directory,
                 &new_package_json_path,
                 pruned_json_contents.as_bytes(),
+                Some(&permissions),
             )?;
-            #[cfg(unix)]
-            new_package_json_path.set_mode(permissions.mode())?;
-            #[cfg(windows)]
-            if permissions.readonly() {
-                new_package_json_path.set_readonly()?
-            }
             if self.docker {
                 let docker_dir = self.docker_directory();
                 let docker_package_json = docker_dir.resolve(root_definition);
@@ -1074,17 +1138,25 @@ impl<'a> Prune<'a> {
 
         if let Some(workspace_config) = &rendered.workspace_config {
             let ws_path = AnchoredSystemPathBuf::from_raw(workspace_config.path)?;
+            let source_perms = self
+                .root
+                .resolve(&ws_path)
+                .symlink_metadata()
+                .ok()
+                .map(|meta| meta.permissions());
             let out_ws = self.out_directory.resolve(&ws_path);
             write_output_file(
                 &self.out_directory,
                 &out_ws,
                 workspace_config.contents.as_bytes(),
+                source_perms.as_ref(),
             )?;
             let full_ws = self.full_directory.resolve(&ws_path);
             write_output_file(
                 &self.full_directory,
                 &full_ws,
                 workspace_config.contents.as_bytes(),
+                source_perms.as_ref(),
             )?;
             if self.docker {
                 let docker_dir = self.docker_directory();
@@ -1093,6 +1165,7 @@ impl<'a> Prune<'a> {
                     &docker_dir,
                     &docker_ws,
                     workspace_config.contents.as_bytes(),
+                    source_perms.as_ref(),
                 )?;
             }
         }
@@ -2931,5 +3004,49 @@ mod tests {
                 "external symlink target was modified for {symlink_rel} (docker={docker})"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_files_are_owner_only_and_preserve_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{copy_output_file, create_staging_file, write_output_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
+
+        // Staging files must be born 0600 before any bytes are written.
+        let (staging_path, staging_file) = create_staging_file(&root, ".npmrc").unwrap();
+        let staging_mode = staging_file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(staging_mode, 0o600);
+        drop(staging_file);
+        std::fs::remove_file(staging_path.as_std_path()).unwrap();
+
+        // Copying a 0600 .npmrc preserves 0600 permissions.
+        let src_dir = root.join_component("src");
+        let out_dir = root.join_component("out");
+        src_dir.create_dir_all().unwrap();
+        out_dir.create_dir_all().unwrap();
+        let src_npmrc = src_dir.join_component(".npmrc");
+        src_npmrc
+            .create_with_contents("//registry.example.com/:_authToken=secret\n")
+            .unwrap();
+        src_npmrc.set_mode(0o600).unwrap();
+
+        let dest_npmrc = out_dir.join_component(".npmrc");
+        copy_output_file(&out_dir, &src_npmrc, &dest_npmrc).unwrap();
+        let copied_mode = dest_npmrc.symlink_metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(copied_mode, 0o600);
+
+        // Overwriting an existing 0600 generated file preserves 0600 even if
+        // source permissions are broader.
+        let dest_lock = out_dir.join_component("vlt-lock.json");
+        dest_lock.create_with_contents("{}").unwrap();
+        dest_lock.set_mode(0o600).unwrap();
+        let broad_perms = std::fs::Permissions::from_mode(0o644);
+        write_output_file(&out_dir, &dest_lock, b"{\"v\":1}", Some(&broad_perms)).unwrap();
+        let rewritten_mode = dest_lock.symlink_metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(rewritten_mode, 0o600);
     }
 }

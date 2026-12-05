@@ -831,5 +831,47 @@ describe("vlt", () => {
         fs.rmSync(outsideDir, { recursive: true, force: true });
       }
     });
+
+    it("preserves private 0600 permissions on existing vlt.json during create and remove", async () => {
+      if (process.platform === "win32") {
+        return;
+      }
+
+      const workspaceRoot = makeWorkspace({
+        "package.json": {
+          name: "npm-project",
+          workspaces: ["packages/*"],
+          packageManager: "npm@10.0.0"
+        },
+        "vlt.json": {
+          registries: { private: "https://registry.private.example/" }
+        },
+        "packages/ui/package.json": { name: "ui" }
+      });
+      const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+      fs.chmodSync(vltJsonPath, 0o600);
+
+      const npmProject = await MANAGERS.npm.read({ workspaceRoot });
+      await MANAGERS.vlt.create({
+        project: npmProject,
+        to: { name: "vlt", version: "1.9.0" },
+        logger: new Logger({ dry: false, interactive: false })
+      });
+
+      /* eslint-disable no-bitwise -- POSIX mode permission bits */
+      expect(fs.lstatSync(vltJsonPath).mode & 0o777).toEqual(0o600);
+      /* eslint-enable no-bitwise */
+
+      const vltProject = await MANAGERS.vlt.read({ workspaceRoot });
+      await MANAGERS.vlt.remove({
+        project: vltProject,
+        to: { name: "npm", version: "10.0.0" },
+        logger: new Logger({ dry: false, interactive: false })
+      });
+
+      /* eslint-disable no-bitwise -- POSIX mode permission bits */
+      expect(fs.lstatSync(vltJsonPath).mode & 0o777).toEqual(0o600);
+      /* eslint-enable no-bitwise */
+    });
   });
 });

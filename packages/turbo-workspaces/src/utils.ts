@@ -461,6 +461,20 @@ function assertSafeVltConfigPath({
   }
 }
 
+function readExistingFileMode(filePath: string): number | undefined {
+  try {
+    const stat = nodeFs.lstatSync(filePath);
+    if (stat.isFile()) {
+      /* eslint-disable no-bitwise -- POSIX mode permission bits */
+      return stat.mode & 0o777;
+      /* eslint-enable no-bitwise */
+    }
+  } catch {
+    // file does not exist or cannot be stat'd
+  }
+  return undefined;
+}
+
 function writeVltJsonSafe({
   workspaceRoot,
   vltJson
@@ -470,6 +484,15 @@ function writeVltJsonSafe({
 }): void {
   const vltJsonPath = path.join(workspaceRoot, "vlt.json");
   assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+
+  const existingMode = readExistingFileMode(vltJsonPath);
+  const fallbackMode = readExistingFileMode(
+    path.join(workspaceRoot, "package.json")
+  );
+  /* eslint-disable no-bitwise -- strip execute bits for newly created JSON */
+  const targetMode =
+    existingMode ?? (fallbackMode !== undefined ? fallbackMode & 0o666 : 0o600);
+  /* eslint-enable no-bitwise */
 
   const noFollow = nodeFs.constants.O_NOFOLLOW ?? 0;
   const tmpName = `.vlt.json.turbo-tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
@@ -485,8 +508,12 @@ function writeVltJsonSafe({
       nodeFs.constants.O_EXCL |
       noFollow;
     /* eslint-enable no-bitwise */
-    fd = nodeFs.openSync(tmpPath, openFlags, 0o666);
+    // Always stage with owner-only permissions before writing any bytes.
+    fd = nodeFs.openSync(tmpPath, openFlags, 0o600);
     nodeFs.writeFileSync(fd, serialized, "utf8");
+    if (process.platform !== "win32") {
+      nodeFs.fchmodSync(fd, targetMode);
+    }
     nodeFs.closeSync(fd);
     fd = undefined;
     assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
