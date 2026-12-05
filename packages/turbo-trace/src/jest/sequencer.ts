@@ -90,10 +90,18 @@ function failWithoutTests(
     process.env[PASSES_WITHOUT_TESTS] === "1" ||
     Boolean(globalConfig?.onlyChanged) ||
     Boolean(globalConfig?.lastCommit) ||
+    // A run that only lists its test files has none to fail for.
+    Boolean(globalConfig?.listTests) ||
     (words !== undefined &&
       switchedOn(
         words,
-        ["passWithNoTests", "onlyChanged", "lastCommit", "changedSince"],
+        [
+          "passWithNoTests",
+          "onlyChanged",
+          "lastCommit",
+          "changedSince",
+          "listTests"
+        ],
         "o"
       ));
   if (passes) {

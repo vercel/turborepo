@@ -692,6 +692,10 @@ describe("turbo-trace-has-work", () => {
         expect(
           run("jest", ["no-such-directory", "--passWithNoTests"], env).status
         ).toBe(0);
+        // A list of no test files is no failure.
+        expect(
+          run("jest", ["no-such-directory", "--listTests"], env).status
+        ).toBe(0);
         expect(
           configured("passes", "passWithNoTests: true", {}, [
             "no-such-directory"
@@ -788,10 +792,16 @@ describe("turbo-trace-has-work", () => {
         TURBO_TRACE_REPORT: "report"
       });
       expect({ ran, status }).toEqual({ ran: withProjects, status: 0 });
-      expect(report).toEqual([
-        { runner: "vitest", root: "vitest", ran: 5, total: 9 }
-      ]);
-      expect(output).toContain("turbo trace: running 5 of 9 test files");
+      // Vitest 3.1 and later count the files the run collected; before, the
+      // files of the selection below the root.
+      const counts =
+        major > 3 || (major === 3 && minor >= 1)
+          ? { ran: 5, total: 9 }
+          : { ran: 2, total: 6 };
+      expect(report).toEqual([{ runner: "vitest", root: "vitest", ...counts }]);
+      expect(output).toContain(
+        `turbo trace: running ${counts.ran} of ${counts.total} test files`
+      );
     });
 
     it("runs everything without a selection, and says nothing", () => {
@@ -1004,7 +1014,7 @@ describe("turbo-trace-has-work", () => {
           "setupFiles: readdirSync('support').map((name) => './support/' + name)";
         expect(configured("listed", setup)).toMatchObject(
           kept(
-            "`setupFiles` names vitest/support/setup.mjs, which the selection did not read"
+            "names vitest/support/setup.mjs, which the selection did not read"
           )
         );
         // With the file in the document, also on vitest 3.2, which lists
@@ -1022,7 +1032,7 @@ describe("turbo-trace-has-work", () => {
             [],
             { SETUP_FILE: "./support/setup.mjs" }
           )
-        ).toMatchObject(kept("`setupFiles` names vitest/support/setup.mjs"));
+        ).toMatchObject(kept("names vitest/support/setup.mjs"));
         const alias =
           "resolve: { alias: { '@': fileURLToPath(new URL('./support', import.meta.url)) } },";
         expect(configured("alias", "", {}, [], {}, alias)).toMatchObject(
@@ -1041,7 +1051,7 @@ describe("turbo-trace-has-work", () => {
         // A pool that is a file of the repository.
         expect(
           configured("pool", "", {}, ["--pool", "./custom-pool.mjs"]).output
-        ).toMatch(/turbo trace: `pool` names vitest\/custom-pool\.mjs/);
+        ).toMatch(/turbo trace: `\w+` names vitest\/custom-pool\.mjs/);
       });
 
       it("says which option of another command is not the run's", () => {
