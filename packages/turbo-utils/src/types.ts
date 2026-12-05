@@ -27,7 +27,8 @@ export interface PackageJson extends DependencyGroups {
   private?: boolean;
   packageManager?: string;
   // there can be more in here, but we only care about packages
-  workspaces?: Array<string> | { packages?: Array<string> };
+  // (a single glob is something only vlt reads)
+  workspaces?: string | Array<string> | { packages?: Array<string> };
   main?: string;
   module?: string;
   exports?: object;

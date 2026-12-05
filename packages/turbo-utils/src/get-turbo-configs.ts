@@ -150,6 +150,11 @@ function getWorkspaceGlobs(root: string): Array<string> {
       fs.readFileSync(path.join(root, "package.json"), "utf8")
     ) as PackageJson;
     if (packageJson.workspaces) {
+      // vlt also takes a single glob here, which the other package managers do not
+      if (typeof packageJson.workspaces === "string") {
+        return [packageJson.workspaces];
+      }
+
       // support nested packages workspace format
       if ("packages" in packageJson.workspaces) {
         return packageJson.workspaces.packages || [];
