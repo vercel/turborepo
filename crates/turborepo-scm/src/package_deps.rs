@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use globwalk::{PackageInput, ValidatedGlob};
 use tracing::{debug, warn};
@@ -142,6 +145,10 @@ fn excluded_link_with_globs(
 /// Extracts the longest literal path prefix before any glob metacharacter
 /// along with whether that prefix ends at a full path segment boundary
 /// (`exact_or_dir`).
+///
+/// Patterns resolving to the current directory (`.` or `./`) return
+/// `("", true)` so index prefix queries match everything under the base
+/// directory rather than looking up a literal `"."` entry.
 fn literal_glob_prefix(pattern: &str) -> (&str, bool) {
     let meta = pattern.bytes().position(|b| {
         matches!(
@@ -162,9 +169,23 @@ fn literal_glob_prefix(pattern: &str) -> (&str, bool) {
         )
     });
     match meta {
-        None => (pattern.trim_end_matches('/'), true),
+        None => {
+            let trimmed = pattern.trim_end_matches('/');
+            if trimmed == "." {
+                ("", true)
+            } else {
+                (trimmed, true)
+            }
+        }
         Some(0) => ("", false),
-        Some(idx) if pattern.as_bytes()[idx - 1] == b'/' => (&pattern[..idx - 1], true),
+        Some(idx) if pattern.as_bytes()[idx - 1] == b'/' => {
+            let prefix = pattern[..idx - 1].trim_end_matches('/');
+            if prefix == "." {
+                ("", true)
+            } else {
+                (prefix, true)
+            }
+        }
         Some(idx) => (&pattern[..idx], false),
     }
 }
@@ -175,21 +196,53 @@ fn is_trivially_valid_wax_glob(pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
-    let mut consecutive_stars = 0usize;
-    for b in pattern.bytes() {
-        if b == b'*' {
-            consecutive_stars += 1;
-            if consecutive_stars > 2 {
+    let mut prev_globstar = false;
+    for segment in pattern.split('/') {
+        if segment.is_empty() {
+            return false;
+        }
+        if segment == "**" {
+            if prev_globstar {
                 return false;
             }
+            prev_globstar = true;
             continue;
         }
-        consecutive_stars = 0;
-        if !(b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'@' | b'+')) {
-            return false;
+        prev_globstar = false;
+        let mut prev_star = false;
+        for b in segment.bytes() {
+            if b == b'*' {
+                if prev_star {
+                    return false;
+                }
+                prev_star = true;
+                continue;
+            }
+            prev_star = false;
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b'+')) {
+                return false;
+            }
         }
     }
     true
+}
+
+struct IndexedInclusion<'a> {
+    fixed: Cow<'a, str>,
+    /// When `None`, the git-relative prefix is
+    /// `&self.fixed[..self.fixed_prefix_len]` (used when `turbo_root ==
+    /// git.root` to avoid allocating).
+    git_prefix: Option<Cow<'a, str>>,
+    fixed_prefix_len: usize,
+    exact_or_dir: bool,
+}
+
+impl IndexedInclusion<'_> {
+    fn git_prefix(&self) -> &str {
+        self.git_prefix
+            .as_deref()
+            .unwrap_or(&self.fixed[..self.fixed_prefix_len])
+    }
 }
 
 fn validate_wax_glob(pattern: &str) -> Result<(), Error> {
@@ -408,16 +461,23 @@ impl SCM {
         // Fast path: when we have a gix-backed RepoGitIndex with complete
         // tracked-symlink knowledge, match tracked entries directly in memory
         // instead of walking potentially huge untracked on-disk output trees
-        // (`dist/**`, `.next/**`, `coverage/**`). Any case involving escaping
-        // globs or tracked symlinks overlapping an inclusion falls back to the
-        // full filesystem walk so symlink referent semantics stay identical.
-        if let Some(index) = repo_index
+        // (`dist/**`, `.next/**`, `coverage/**`).
+        //
+        // Disabled on Windows because `wax` matches literals case-insensitively
+        // there while `RepoGitIndex` prefix lookups are case-sensitive, so
+        // prefix narrowing would omit tracked outputs that the glob walker
+        // selects. Any case involving escaping globs or tracked symlinks
+        // overlapping an inclusion also falls back to the full filesystem walk
+        // so symlink referent semantics stay identical.
+        if !cfg!(windows)
+            && let Some(index) = repo_index
             && index.tracked_symlinks_known()
             && !crate::hash_object::has_symlink(turbo_root, &full_pkg_path)
             && !crate::hash_object::has_symlink(&git.root, turbo_root)
             && let Ok(turbo_prefix_anchor) = git.root.anchor(turbo_root)
         {
             let turbo_prefix = turbo_prefix_anchor.to_unix();
+            let turbo_prefix_str = turbo_prefix.as_str();
             let escapes_turbo_root = inclusions
                 .iter()
                 .chain(exclusions.iter())
@@ -427,33 +487,41 @@ impl SCM {
                 let mut symlink_overlap = false;
                 for inc in &inclusions {
                     let fixed = globwalk::fix_glob_pattern(inc.as_str());
-                    let git_pattern = if turbo_prefix.as_str().is_empty() {
-                        fixed.into_owned()
+                    let (inc_prefix, inc_exact_or_dir) = literal_glob_prefix(&fixed);
+                    let fixed_prefix_len = inc_prefix.len();
+                    let (git_prefix, exact_or_dir) = if turbo_prefix_str.is_empty() {
+                        (None, inc_exact_or_dir)
+                    } else if inc_prefix.is_empty() {
+                        (Some(Cow::Borrowed(turbo_prefix_str)), true)
                     } else {
-                        format!("{turbo_prefix}/{fixed}")
+                        (
+                            Some(Cow::Owned(format!("{turbo_prefix_str}/{inc_prefix}"))),
+                            inc_exact_or_dir,
+                        )
                     };
-                    let (prefix, exact_or_dir) = literal_glob_prefix(&git_pattern);
-                    if index.has_tracked_symlink_overlapping_prefix(prefix, exact_or_dir) {
+                    let entry = IndexedInclusion {
+                        fixed,
+                        git_prefix,
+                        fixed_prefix_len,
+                        exact_or_dir,
+                    };
+                    if index.has_tracked_symlink_overlapping_prefix(
+                        entry.git_prefix(),
+                        entry.exact_or_dir,
+                    ) {
                         symlink_overlap = true;
                         break;
                     }
-                    let prefix_len = prefix.len();
-                    fixed_inclusions.push((git_pattern, prefix_len, exact_or_dir));
+                    fixed_inclusions.push(entry);
                 }
 
                 if !symlink_overlap {
-                    let any_tracked =
-                        fixed_inclusions
-                            .iter()
-                            .any(|(git_pattern, prefix_len, exact_or_dir)| {
-                                index.has_tracked_entry_for_prefix(
-                                    &git_pattern[..*prefix_len],
-                                    *exact_or_dir,
-                                )
-                            });
+                    let any_tracked = fixed_inclusions.iter().any(|inc| {
+                        index.has_tracked_entry_for_prefix(inc.git_prefix(), inc.exact_or_dir)
+                    });
                     if !any_tracked {
-                        for (git_pattern, _, _) in &fixed_inclusions {
-                            validate_wax_glob(git_pattern)?;
+                        for inc in &fixed_inclusions {
+                            validate_wax_glob(&inc.fixed)?;
                         }
                         for exc in &exclusions {
                             let fixed = globwalk::fix_glob_pattern(exc.as_str());
@@ -465,20 +533,22 @@ impl SCM {
                     // Some tracked entries live under an inclusion prefix.
                     // Match only those in-memory tracked entries against the
                     // compiled globs without scanning untracked outputs on disk.
-                    let mut inc_globs = Vec::with_capacity(inclusions.len());
-                    for inc in &inclusions {
-                        let fixed = globwalk::fix_glob_pattern(inc.as_str());
+                    let mut inc_globs = Vec::with_capacity(fixed_inclusions.len());
+                    for inc in &fixed_inclusions {
+                        let fixed = inc.fixed.as_ref();
                         let glob =
-                            wax::Glob::new(&fixed)
+                            wax::Glob::new(fixed)
                                 .map(wax::Glob::into_owned)
                                 .map_err(|err| {
-                                    globwalk::WalkError::BadPattern(
-                                        fixed.as_ref().to_owned(),
-                                        Box::new(err),
-                                    )
+                                    globwalk::WalkError::BadPattern(fixed.to_owned(), Box::new(err))
                                 })?;
                         inc_globs.push(glob);
-                        if let Some(tree) = globwalk::directory_inclusion_tree(&fixed) {
+                        if let Some(tree) = globwalk::directory_inclusion_tree(fixed) {
+                            let tree = if fixed.ends_with('/') && tree != "**" {
+                                format!("{tree}/*")
+                            } else {
+                                tree
+                            };
                             let tree_glob =
                                 wax::Glob::new(&tree).map(wax::Glob::into_owned).map_err(
                                     |err| globwalk::WalkError::BadPattern(tree, Box::new(err)),
@@ -501,11 +571,10 @@ impl SCM {
 
                     let mut seen = HashSet::new();
                     let mut candidates = Vec::new();
-                    let turbo_prefix_str = turbo_prefix.as_str();
-                    for (git_pattern, prefix_len, exact_or_dir) in &fixed_inclusions {
+                    for inc in &fixed_inclusions {
                         index.for_each_tracked_entry_for_prefix(
-                            &git_pattern[..*prefix_len],
-                            *exact_or_dir,
+                            inc.git_prefix(),
+                            inc.exact_or_dir,
                             |git_rel| {
                                 let turbo_rel = if turbo_prefix_str.is_empty() {
                                     git_rel.as_str()
@@ -1471,6 +1540,255 @@ mod tests {
         root.join_components(&[".git", "HEAD"]).remove().unwrap();
         assert!(root.join_components(&[".git", "index"]).exists());
         assert!(read().is_err());
+    }
+
+    #[test]
+    fn test_literal_glob_prefix() {
+        assert_eq!(literal_glob_prefix("."), ("", true));
+        assert_eq!(literal_glob_prefix("./"), ("", true));
+        assert_eq!(literal_glob_prefix(""), ("", true));
+        assert_eq!(literal_glob_prefix("./*"), ("", true));
+        assert_eq!(literal_glob_prefix(".*"), (".", false));
+        assert_eq!(literal_glob_prefix(".next/**"), (".next", true));
+        assert_eq!(literal_glob_prefix("dist/**"), ("dist", true));
+        assert_eq!(literal_glob_prefix("dist/"), ("dist", true));
+        assert_eq!(literal_glob_prefix("dist*.js"), ("dist", false));
+        assert_eq!(literal_glob_prefix("**"), ("", false));
+    }
+
+    #[test]
+    fn test_tracked_outputs_resolving_to_turbo_root() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+
+        for path in [
+            "outside.txt",
+            "project-other/sibling.txt",
+            "project/root.txt",
+            "project/.env",
+            "project/packages/app/dist/LICENSE",
+        ] {
+            let file = root.join_unix_path(turbopath::RelativeUnixPath::new(path).unwrap());
+            file.ensure_dir().unwrap();
+            file.create_with_contents(path).unwrap();
+        }
+        commit_all(&root);
+        // Untracked files must never be selected.
+        root.join_components(&["project", "untracked.txt"])
+            .create_with_contents("untracked")
+            .unwrap();
+
+        let assert_matches_fallback =
+            |scm: &SCM,
+             turbo_root: &AbsoluteSystemPath,
+             package_path: &AnchoredSystemPath,
+             inclusions: &[&str],
+             exclusions: &[&str],
+             expected_keys: &[&str]| {
+                let index = scm.build_repo_index_eager().unwrap();
+                let inclusions: Vec<String> = inclusions.iter().map(|s| (*s).to_owned()).collect();
+                let exclusions: Vec<String> = exclusions.iter().map(|s| (*s).to_owned()).collect();
+                let fallback = scm
+                    .get_tracked_output_hashes(
+                        turbo_root,
+                        package_path,
+                        &inclusions,
+                        &exclusions,
+                        None,
+                    )
+                    .unwrap();
+                let indexed = scm
+                    .get_tracked_output_hashes(
+                        turbo_root,
+                        package_path,
+                        &inclusions,
+                        &exclusions,
+                        Some(&index),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    indexed, fallback,
+                    "turbo_root={turbo_root}, pkg={package_path}, inc={inclusions:?}, \
+                     exc={exclusions:?}"
+                );
+                let mut keys: Vec<_> = indexed.keys().map(|k| k.as_str()).collect();
+                keys.sort_unstable();
+                let mut expected = expected_keys.to_vec();
+                expected.sort_unstable();
+                assert_eq!(
+                    keys, expected,
+                    "turbo_root={turbo_root}, pkg={package_path}, inc={inclusions:?}, \
+                     exc={exclusions:?}"
+                );
+            };
+
+        // Case 1: turbo_root == git_root
+        let root_scm = SCM::new(&root);
+        let root_pkg = AnchoredSystemPath::new("").unwrap();
+        let repo_files = [
+            "outside.txt",
+            "project-other/sibling.txt",
+            "project/.env",
+            "project/packages/app/dist/LICENSE",
+            "project/root.txt",
+        ];
+        for inc in [".", "./", ""] {
+            assert_matches_fallback(&root_scm, &root, root_pkg, &[inc], &[], &repo_files);
+        }
+        assert_matches_fallback(
+            &root_scm,
+            &root,
+            root_pkg,
+            &["."],
+            &["project/**"],
+            &["outside.txt", "project-other/sibling.txt"],
+        );
+        assert_matches_fallback(&root_scm, &root, root_pkg, &["."], &["."], &[]);
+        // Nested package escaping up to the turbo root (`../..` -> `.`)
+        let nested_pkg = AnchoredSystemPath::new("project/packages").unwrap();
+        assert_matches_fallback(
+            &root_scm,
+            &root,
+            nested_pkg,
+            &["../.."],
+            &[],
+            &[
+                "../../outside.txt",
+                "../../project-other/sibling.txt",
+                "../.env",
+                "../root.txt",
+                "app/dist/LICENSE",
+            ],
+        );
+
+        // Case 2: turbo_root nested under git_root (`project/`)
+        let turbo_root = root.join_component("project");
+        let nested_scm = SCM::new(&turbo_root);
+        let project_files = [".env", "packages/app/dist/LICENSE", "root.txt"];
+        for inc in [".", "./", ""] {
+            assert_matches_fallback(
+                &nested_scm,
+                &turbo_root,
+                root_pkg,
+                &[inc],
+                &[],
+                &project_files,
+            );
+        }
+        let app_pkg = AnchoredSystemPath::new("packages/app").unwrap();
+        assert_matches_fallback(
+            &nested_scm,
+            &turbo_root,
+            app_pkg,
+            &["../.."],
+            &[],
+            &["../../.env", "../../root.txt", "dist/LICENSE"],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tracked_outputs_dot_falls_back_when_tracked_symlink_exists() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        let shared = root.join_component("shared");
+        shared.create_dir_all().unwrap();
+        let target = shared.join_component("file.txt");
+        target.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("shared/file.txt", root.join_component("link.txt")).unwrap();
+        commit_all(&root);
+
+        let scm = SCM::new(&root);
+        let index = scm.build_repo_index_eager().unwrap();
+        let pkg = AnchoredSystemPath::new("").unwrap();
+        let inclusions = vec![".".to_owned()];
+
+        let fallback = scm
+            .get_tracked_output_hashes(&root, pkg, &inclusions, &[], None)
+            .unwrap();
+        let indexed = scm
+            .get_tracked_output_hashes(&root, pkg, &inclusions, &[], Some(&index))
+            .unwrap();
+        assert_eq!(indexed, fallback);
+        assert!(indexed.contains_key(&RelativeUnixPathBuf::new("link.txt").unwrap()));
+        assert!(indexed.contains_key(&RelativeUnixPathBuf::new("shared/file.txt").unwrap()));
+        // Symlink referent hash matches target content hash, not symlink text hash.
+        assert_eq!(
+            indexed.get(&RelativeUnixPathBuf::new("link.txt").unwrap()),
+            indexed.get(&RelativeUnixPathBuf::new("shared/file.txt").unwrap()),
+        );
+    }
+
+    #[test]
+    fn test_tracked_outputs_case_mismatched_prefix_matches_fallback() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        let tracked = root.join_components(&["packages", "app", "dist", "License.txt"]);
+        tracked.ensure_dir().unwrap();
+        tracked.create_with_contents("license").unwrap();
+        let upper_dir = root.join_components(&["packages", "app", "Upper", "note.txt"]);
+        upper_dir.ensure_dir().unwrap();
+        upper_dir.create_with_contents("note").unwrap();
+        commit_all(&root);
+
+        let scm = SCM::new(&root);
+        let index = scm.build_repo_index_eager().unwrap();
+        let pkg = AnchoredSystemPath::new("packages/app").unwrap();
+
+        for (pattern, expect_windows_match) in [
+            ("dist/license*", true),
+            ("**/upper/**", true),
+            ("upper/**", false),
+        ] {
+            let inclusions = vec![pattern.to_owned()];
+            let fallback = scm
+                .get_tracked_output_hashes(&root, pkg, &inclusions, &[], None)
+                .unwrap();
+            let indexed = scm
+                .get_tracked_output_hashes(&root, pkg, &inclusions, &[], Some(&index))
+                .unwrap();
+            assert_eq!(indexed, fallback, "pattern={pattern}");
+            #[cfg(windows)]
+            if expect_windows_match {
+                assert!(
+                    !indexed.is_empty(),
+                    "expected case-insensitive match on Windows for pattern={pattern}"
+                );
+            }
+            #[cfg(not(windows))]
+            let _ = expect_windows_match;
+        }
+    }
+
+    #[test]
+    fn test_tracked_outputs_trailing_slash_does_not_match_regular_file() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        root.join_component("file.txt")
+            .create_with_contents("regular file")
+            .unwrap();
+        let nested = root.join_components(&["dir", "nested.txt"]);
+        nested.ensure_dir().unwrap();
+        nested.create_with_contents("nested").unwrap();
+        commit_all(&root);
+
+        let scm = SCM::new(&root);
+        let index = scm.build_repo_index_eager().unwrap();
+        let pkg = AnchoredSystemPath::new("").unwrap();
+
+        for (pattern, expected) in [("file.txt/", vec![]), ("dir/", vec!["dir/nested.txt"])] {
+            let inclusions = vec![pattern.to_owned()];
+            let fallback = scm
+                .get_tracked_output_hashes(&root, pkg, &inclusions, &[], None)
+                .unwrap();
+            let indexed = scm
+                .get_tracked_output_hashes(&root, pkg, &inclusions, &[], Some(&index))
+                .unwrap();
+            assert_eq!(indexed, fallback, "pattern={pattern}");
+            let mut keys: Vec<_> = indexed.keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, expected, "pattern={pattern}");
+        }
     }
 
     #[test]
