@@ -24,8 +24,8 @@
 //! other run. So a wrong answer here costs no test: a run that is missed
 //! gets no document, and a run that is not the modelled one runs every test.
 //! What a wrong "yes" costs is a document, and with it another hash, for a
-//! task that reads none: so a binary that starts other tools besides the
-//! runner is left alone ([`started_here`]).
+//! task that reads none: so a script that hands a binary of a workspace
+//! package a word of its own is left alone ([`hands_a_binary_a_word`]).
 //!
 //! No graph is read or built. Nothing is read for a script whose text names
 //! neither a runner nor a binary of a workspace package (a `build`, a
@@ -35,10 +35,16 @@
 //! elsewhere, or a binary of a workspace package, is analyzed as the graph
 //! store analyzes a package ([`may_start_a_runner`]).
 
-use std::{collections::BTreeSet, path::Path, sync::OnceLock};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use rayon::prelude::*;
-use turborepo_trace_frameworks::selectionplugin;
+use turborepo_trace_frameworks::{
+    ModuleResolver, SimpleResolver, Target, cmdline, common::is_path_request, selectionplugin,
+};
 use turborepo_trace_tasks::{
     Options, Task,
     sources::{Workspace, read_json},
@@ -76,6 +82,168 @@ pub struct RunnerRun {
 pub struct ScriptRuns {
     /// One run for each framework, sorted by framework.
     pub runs: Vec<RunnerRun>,
+}
+
+/// What the trace reads of a run's configuration and command, as paths
+/// relative to the repository root, `/`-separated, with links followed.
+///
+/// The selection is made from a static reading of the configuration file.
+/// The plugin, in the runner, looks at the configuration the runner really
+/// resolved and drops a test file only when every file and directory of the
+/// repository that it names is listed here: a value the reading missed (a
+/// computed setup file, a directory modules are found in) keeps every test.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunReading {
+    /// The files that the reading takes from the configuration and the
+    /// command: the configuration file and the files it is assembled from,
+    /// and what the trace makes an input of every test of the run (setup
+    /// files, global setup and teardown, a test environment, transforms, a
+    /// resolver, a runner, snapshot serializers and resolver, a preset) or
+    /// resolves imports to (the file an alias names).
+    pub inputs: Vec<String>,
+    /// The directories that the reading takes as directories: the roots of
+    /// the run, and the directories that aliases lead into.
+    pub directories: Vec<String>,
+    /// The files among [`RunReading::inputs`] that the command of the script
+    /// preloads into the runner (`NODE_OPTIONS=--require ./x.js`).
+    pub preloads: Vec<String>,
+}
+
+/// The reading of `run`, the run of the script with the text `script` in the
+/// package in `dir` (relative to `root`, empty for the root package).
+///
+/// It is the adapter's reading (`Framework::load`), which is what the graph
+/// is built from, with the files the commands of the package's scripts
+/// name. A module that is named as a package (a preset, an environment of a
+/// workspace package) is not resolved here and is not listed: when it is
+/// code of the repository, the plugin keeps every test.
+pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> RunReading {
+    let Some(framework) = turborepo_trace_frameworks::framework(&run.framework) else {
+        return RunReading::default();
+    };
+    let Ok(real_root) = std::fs::canonicalize(root) else {
+        return RunReading::default();
+    };
+    let mut inputs = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    let mut add = |path: &Path| {
+        if let Some((path, directory)) = in_repository(&real_root, path) {
+            if directory {
+                directories.insert(path);
+            } else {
+                inputs.insert(path);
+            }
+        }
+    };
+    let config = root.join(&run.config);
+    add(&config);
+    let loaded = framework.load(&config);
+    let resolver = SimpleResolver::default();
+    if let Some(file) = &loaded.config_file {
+        add(file);
+    }
+    for project in &loaded.projects {
+        let global = &project.global;
+        for file in project
+            .config_file
+            .iter()
+            .chain(&global.config_files)
+            .chain(&global.js_entries)
+        {
+            add(file);
+        }
+        for entry in &global.entries {
+            match &entry.target {
+                Target::Path(path) => add(path),
+                Target::Module { request, from_dir } => {
+                    if let Some(path) = resolver.resolve(request, from_dir) {
+                        add(&path);
+                    }
+                }
+            }
+        }
+        for root in project
+            .resolution
+            .roots
+            .iter()
+            .chain(&project.discovery.roots)
+        {
+            add(root);
+        }
+        for alias in &project.resolution.aliases {
+            for replacement in &alias.replacements {
+                if let Some(path) = named_path(replacement, &project.root_dir) {
+                    add(&path);
+                }
+            }
+        }
+    }
+    // The files the script's own command preloads: listed only as inputs
+    // that the reading has.
+    let package = root.join(dir);
+    let mut preloads = BTreeSet::new();
+    for command in cmdline::script_commands(script) {
+        let Some(cwd) = &command.cwd else {
+            continue;
+        };
+        if command.framework != run.framework {
+            continue;
+        }
+        let cwd = package.join(cwd);
+        for value in command.preloads.iter().filter(|v| is_path_request(v)) {
+            let listed = resolver
+                .resolve(value, &cwd)
+                .and_then(|path| in_repository(&real_root, &path))
+                .filter(|(path, directory)| !directory && inputs.contains(path));
+            if let Some((path, _)) = listed {
+                preloads.insert(path);
+            }
+        }
+    }
+    RunReading {
+        inputs: inputs.into_iter().collect(),
+        directories: directories.into_iter().collect(),
+        preloads: preloads.into_iter().collect(),
+    }
+}
+
+/// Characters with which a string of a configuration is a pattern or a
+/// template and not a path (the plugin has the same list).
+const PATTERN: &str = "$*?()[]{}|^+\\";
+
+/// The file or directory that `text`, the target of an alias, names: `text`
+/// as a path (from `base` when it is relative), or, for a template that is no
+/// path (`/repo/src/$1`), the directory in front of its first special
+/// character. The plugin reads the strings of a resolved configuration the
+/// same way.
+fn named_path(text: &str, base: &Path) -> Option<PathBuf> {
+    let existing = |text: &str| {
+        let path = base.join(text);
+        path.exists().then_some(path)
+    };
+    existing(text).or_else(|| {
+        let special = text.find(|c: char| PATTERN.contains(c))?;
+        let cut = text[..special].rfind('/')?;
+        (cut > 0).then(|| existing(&text[..cut])).flatten()
+    })
+}
+
+/// `path` relative to `real_root` (the repository root, links followed) and
+/// `/`-separated, and whether it is a directory: `None` for a path that is
+/// not there, is outside the repository or is installed code (a
+/// `node_modules` directory on its real path).
+fn in_repository(real_root: &Path, path: &Path) -> Option<(String, bool)> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let inside = real.strip_prefix(real_root).ok()?;
+    let mut parts = Vec::new();
+    for part in inside.components() {
+        let part = part.as_os_str().to_str()?;
+        if part == "node_modules" {
+            return None;
+        }
+        parts.push(part);
+    }
+    Some((parts.join("/"), real.is_dir()))
 }
 
 /// The runners with a plugin.
@@ -156,6 +324,7 @@ fn selection_runs_in(
         };
         match framework {
             Some(framework) => out[i] = script_runs(runs, &[framework.to_owned()]),
+            None if hands_a_binary_a_word(scripts[i].text, binaries()) => {}
             None => analyzed.push(i),
         }
     }
@@ -238,17 +407,7 @@ fn analyze(workspace: &Workspace, dir: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// The frameworks with a plugin that `task` starts in `package_dir`.
-///
-/// None for a script that goes through a binary of a workspace package
-/// which starts another tool too (a `repo` binary with `build`, `lint` and
-/// `test` subcommands): the task model says what such a binary can start,
-/// not what it starts for these words, and a `build` script that is handed
-/// a document gets another hash for nothing. This costs narrowing, never a
-/// test.
 fn started_here(task: &Task, package_dir: &Path) -> Vec<String> {
-    if !wrapped_tools(task).all(|tool| selectionplugin::module_of(tool).is_some()) {
-        return Vec::new();
-    }
     let mut frameworks: Vec<String> = task
         .spec
         .runs
@@ -268,14 +427,23 @@ fn started_here(task: &Task, package_dir: &Path) -> Vec<String> {
     frameworks
 }
 
-/// The tools that the binaries of workspace packages in the task's commands
-/// start, as the recognizer of such a binary reports each of them (`` `x`
-/// runs `tsc` (inferred from ...) ``).
-fn wrapped_tools(task: &Task) -> impl Iterator<Item = &str> {
-    task.spec.uncertainties.iter().filter_map(|uncertainty| {
-        let (_, rest) = uncertainty.detail.split_once("` runs `")?;
-        let (tool, rest) = rest.split_once('`')?;
-        rest.starts_with(" (inferred from ").then_some(tool)
+/// Whether the text of a script hands a binary of a workspace package a
+/// word that is no option (`repo build`, `tool test unit`).
+///
+/// The task model says what such a binary can start, not what it starts
+/// for these words: a binary with `build`, `lint` and `test` subcommands
+/// starts the runner for one of them, and one that forwards its words to
+/// the runner starts `jest build`, a run of the tests whose path holds
+/// `build`. A script with such a word is handed no document: for most of
+/// them it would be another hash and a selection made for a task that runs
+/// no test. This costs narrowing, never a test.
+fn hands_a_binary_a_word(text: &str, binaries: &BTreeSet<String>) -> bool {
+    // Each command of the text by itself.
+    text.split(|c: char| "&|;()".contains(c)).any(|command| {
+        let mut words = command
+            .split_whitespace()
+            .skip_while(|word| !binaries.contains(*word));
+        words.next().is_some() && words.any(|word| !word.starts_with('-'))
     })
 }
 
@@ -520,6 +688,8 @@ mod tests {
         );
     }
 
+    /// A binary that starts another tool before the runner: the script has
+    /// the run of the runner, and the plugin sees whether it is that run.
     #[test]
     fn a_binary_that_starts_another_tool_too() {
         let dir = repository(&[("a", "check-wrap", VITEST)]);
@@ -537,7 +707,7 @@ mod tests {
              spawnSync(\"vitest\", [\"run\"], { stdio: \"inherit\" });\nprocess.exit(types.status \
              || tests.status);\n",
         );
-        assert_eq!(runs(dir.path(), &["a"]), [None]);
+        assert_eq!(runs(dir.path(), &["a"]), [some("a", "vitest")]);
     }
 
     #[test]
@@ -648,7 +818,7 @@ mod tests {
         let dir = repository(&[
             ("a", "repo build", VITEST),
             ("b", "repo test --type=unit --service", VITEST),
-            ("c", "configured --type=unit --service run", VITEST),
+            ("c", "configured --type=unit --service", VITEST),
             ("d", "preloading", VITEST),
             ("e", "vitest-wrap --run test/a.test.ts", VITEST),
         ]);
@@ -690,11 +860,36 @@ mod tests {
         let runs = runs(dir.path(), &["a", "b", "c", "d", "e"]);
         assert_eq!(runs[2], some("c", "vitest"));
         assert_eq!(runs[3], some("d", "vitest"));
-        assert_eq!(runs[4], some("e", "vitest"));
-        // A binary that picks its program by a subcommand starts other
-        // tools too: its `build` gets no document, and neither does its
-        // `test`.
-        assert_eq!((&runs[0], &runs[1]), (&None, &None));
+        // A binary that is handed a word of its own can pick its program by
+        // it, or forward it to the runner as a filter: its `build` gets no
+        // document, and neither does its `test`.
+        assert_eq!((&runs[0], &runs[1], &runs[4]), (&None, &None, &None));
+    }
+
+    #[test]
+    fn the_scripts_that_hand_a_binary_a_word() {
+        let binaries: BTreeSet<String> = ["repo".to_owned(), "vitest-wrap".to_owned()].into();
+        for text in [
+            "repo build",
+            "repo test --ci",
+            "repo --ci test",
+            "CI=1 repo test",
+            "tsc --noEmit && repo test",
+            "vitest-wrap --run test/a.test.ts",
+        ] {
+            assert!(hands_a_binary_a_word(text, &binaries), "{text}");
+        }
+        for text in [
+            "repo",
+            "repo --ci --type=unit",
+            "vitest-wrap --run",
+            "tsc --noEmit && vitest-wrap --run",
+            "vitest-wrap --run && echo done",
+            "vitest run test/a.test.ts",
+            "jest build",
+        ] {
+            assert!(!hands_a_binary_a_word(text, &binaries), "{text}");
+        }
     }
 
     #[test]
@@ -795,5 +990,136 @@ mod tests {
         .map(str::to_owned);
         let names: Vec<String> = workspace_binaries(root, &members).into_iter().collect();
         assert_eq!(names, ["jest-wrap", "single", "vitest-wrap"]);
+    }
+
+    /// The reading of the run of jest in `packages/math` with `config` as
+    /// its configuration file and `script` as its `test` script.
+    fn reading(config: &str, script: &str, files: Files<'_>) -> RunReading {
+        let mut all = vec![("jest.config.js", config)];
+        all.extend_from_slice(files);
+        let dir = repository(&[("math", script, &all)]);
+        run_reading(
+            dir.path(),
+            "packages/math",
+            &RunnerRun {
+                framework: "jest".to_owned(),
+                config: "packages/math/jest.config.js".to_owned(),
+            },
+            script,
+        )
+    }
+
+    fn owned(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| (*path).to_owned()).collect()
+    }
+
+    const SUPPORT: Files<'static> = &[
+        ("support/setup.js", "global.SETUP = true;\n"),
+        ("support/env.js", "module.exports = class {};\n"),
+        ("support/serializer.js", "module.exports = {};\n"),
+        ("src/index.js", "module.exports = 1;\n"),
+        ("pre.js", "process.env.PRE = \"1\";\n"),
+    ];
+
+    #[test]
+    fn the_reading_lists_what_the_configuration_names() {
+        let read = reading(
+            "const { withTurboTrace } = require(\"@turbo/trace/jest\");\nmodule.exports = \
+             withTurboTrace({ setupFiles: [\"<rootDir>/support/setup.js\"], testEnvironment: \
+             \"./support/env.js\", snapshotSerializers: [\"<rootDir>/support/serializer.js\"], \
+             moduleNameMapper: { \"^@/(.*)$\": \"<rootDir>/src/$1\" } });\n",
+            "jest",
+            SUPPORT,
+        );
+        assert_eq!(
+            read,
+            RunReading {
+                inputs: owned(&[
+                    "packages/math/jest.config.js",
+                    "packages/math/support/env.js",
+                    "packages/math/support/serializer.js",
+                    "packages/math/support/setup.js",
+                ]),
+                directories: owned(&["packages/math", "packages/math/src"]),
+                preloads: Vec::new(),
+            }
+        );
+    }
+
+    /// A path that a required file joins from the parts of an array.
+    #[test]
+    fn the_reading_follows_a_path_joined_from_a_spread_array() {
+        let read = reading(
+            "const { withTurboTrace } = require(\"@turbo/trace/jest\");\nconst base = \
+             require(\"./config/base.js\");\nmodule.exports = withTurboTrace({ ...base });\n",
+            "jest",
+            &[
+                (
+                    "config/base.js",
+                    "const path = require(\"node:path\");\nconst dir = [\"..\", \
+                     \"support\"];\nmodule.exports = { setupFiles: [path.join(__dirname, ...dir, \
+                     \"setup.js\")] };\n",
+                ),
+                ("support/setup.js", "global.SETUP = true;\n"),
+            ],
+        );
+        assert_eq!(
+            read.inputs,
+            owned(&[
+                "packages/math/config/base.js",
+                "packages/math/jest.config.js",
+                "packages/math/support/setup.js",
+            ])
+        );
+    }
+
+    #[test]
+    fn the_reading_lists_the_files_of_the_command() {
+        let read = reading(
+            JEST_PLUGIN,
+            "NODE_OPTIONS=--require=./pre.js jest --setupFilesAfterEnv ./support/setup.js",
+            SUPPORT,
+        );
+        assert_eq!(
+            read.inputs,
+            owned(&[
+                "packages/math/jest.config.js",
+                "packages/math/pre.js",
+                "packages/math/support/setup.js",
+            ])
+        );
+        assert_eq!(read.preloads, owned(&["packages/math/pre.js"]));
+        // A module that is preloaded as a package is not a file to list.
+        let read = reading(JEST_PLUGIN, "NODE_OPTIONS=--require=observe jest", SUPPORT);
+        assert_eq!(read.preloads, Vec::<String>::new());
+    }
+
+    /// What the reading misses is not listed, and that is what makes the
+    /// plugin keep every test: a directory of modules that the graph does not
+    /// resolve through.
+    #[test]
+    fn the_reading_does_not_list_what_the_graph_does_not_follow() {
+        let read = reading(
+            "const { withTurboTrace } = require(\"@turbo/trace/jest\");\nmodule.exports = \
+             withTurboTrace({ modulePaths: [\"<rootDir>/support\"], moduleDirectories: \
+             [\"node_modules\", \"src\"] });\n",
+            "jest",
+            SUPPORT,
+        );
+        assert_eq!(read.inputs, owned(&["packages/math/jest.config.js"]));
+        assert_eq!(read.directories, owned(&["packages/math"]));
+    }
+
+    #[test]
+    fn a_path_of_a_template_is_the_directory_in_front_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/a.js", "");
+        assert_eq!(named_path("src/$1", root), Some(root.join("src")));
+        assert_eq!(named_path("src/a.js", root), Some(root.join("src/a.js")));
+        assert_eq!(named_path("src/(.*)/x", root), Some(root.join("src")));
+        assert_eq!(named_path("$1", root), None);
+        assert_eq!(named_path("other/$1", root), None);
+        assert_eq!(named_path("identity-obj-proxy", root), None);
     }
 }

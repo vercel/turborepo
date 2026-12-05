@@ -125,9 +125,17 @@ pub(crate) struct Assumptions {
     /// The configuration file the runner reads, relative to the repository
     /// root.
     config: String,
-    /// The modules preloaded into the runner (`node --require`), relative
-    /// to the repository root. The selection knows of none.
+    /// The files of the repository that the script's command preloads into
+    /// the runner (`node --require`) and that the selection takes as inputs
+    /// of every test.
     preloads: Vec<String>,
+    /// The files of the repository that the selection read from the
+    /// configuration and the command (`turborepo_trace::RunReading`): the
+    /// plugin drops nothing when the configuration the runner resolved
+    /// names a file that is not here.
+    inputs: Vec<String>,
+    /// The same for the directories the selection takes as directories.
+    directories: Vec<String>,
 }
 
 /// The selection of one task, as the plugins of its runners read it.
@@ -340,6 +348,7 @@ pub(crate) fn narrow(
     // change: said together when they are many.
     let mut none_selected: Vec<(&TaskId<'static>, usize)> = Vec::new();
     let mut every_test: Vec<(&TaskId<'static>, String)> = Vec::new();
+    let mut planned: Vec<(&RunnerTask<'_>, TaskDocument)> = Vec::new();
     for task in tasks {
         let Some(document) = index.task_document(task) else {
             tracing::debug!(
@@ -352,7 +361,11 @@ pub(crate) fn narrow(
             every_test.push((task.id, why));
             continue;
         }
-        match write_document(&directory, &document) {
+        planned.push((task, document));
+    }
+    read_runs(cx.repo_root.as_std_path(), &mut planned);
+    for (task, document) in &planned {
+        match write_document(&directory, document) {
             Ok(test_selection) => {
                 if document.files.is_empty() {
                     none_selected.push((task.id, document.total));
@@ -393,6 +406,46 @@ pub(crate) fn narrow(
     } else {
         for (id, total) in none_selected {
             note(format!("affected tests: {id} runs 0 of {total} test files"));
+        }
+    }
+}
+
+/// Fills in what the selection read of each run of the documents
+/// (`turborepo_trace::run_reading`): the configuration of each task's
+/// package is read here, for the tasks that get a document only, on several
+/// threads.
+fn read_runs(root: &Path, planned: &mut [(&RunnerTask<'_>, TaskDocument)]) {
+    use rayon::prelude::*;
+    let asked: Vec<(&str, &str, &RunnerRun)> = planned
+        .iter()
+        .flat_map(|(task, document)| {
+            task.runs
+                .iter()
+                .filter(|run| document.assumptions.contains_key(&run.framework))
+                .map(|run| (task.dir.as_str(), task.script.script, run))
+        })
+        .collect();
+    let mut readings = turborepo_rayon_compat::block_in_place(|| {
+        asked
+            .par_iter()
+            .map(|(dir, script, run)| {
+                let dir = if *dir == "." { "" } else { dir };
+                turborepo_trace::run_reading(root, dir, run, script)
+            })
+            .collect::<Vec<_>>()
+    })
+    .into_iter();
+    for (task, document) in planned {
+        for run in &task.runs {
+            let Some(assumptions) = document.assumptions.get_mut(&run.framework) else {
+                continue;
+            };
+            let Some(reading) = readings.next() else {
+                return;
+            };
+            assumptions.preloads = reading.preloads;
+            assumptions.inputs = reading.inputs;
+            assumptions.directories = reading.directories;
         }
     }
 }
@@ -495,7 +548,11 @@ impl<'s> SelectionIndex<'s> {
                         Assumptions {
                             cwd: dir.to_owned(),
                             config: run.config.clone(),
+                            // Read for the tasks that get a document
+                            // ([`read_runs`]).
                             preloads: Vec::new(),
+                            inputs: Vec::new(),
+                            directories: Vec::new(),
                         },
                     )
                 })
@@ -657,6 +714,8 @@ mod tests {
                     cwd: dir.to_owned(),
                     config: format!("{dir}/jest.config.js"),
                     preloads: Vec::new(),
+                    inputs: Vec::new(),
+                    directories: Vec::new(),
                 },
             )]
             .into(),
@@ -914,13 +973,19 @@ mod tests {
             directory.join(format!("{}.json", first.digest))
         );
         let text = fs::read_to_string(&first.path).unwrap();
-        assert_eq!(
-            text,
-            "{\"version\":3,\"runAll\":false,\"runWhole\":{\"jest\":[]},\"files\":[\"packages/\
-             math/test/add.test.js\",\"packages/math/test/mul.test.js\"],\"unselected\":[\"\
-             packages/math/test/sub.test.js\"],\"total\":3,\"assumptions\":{\"jest\":{\"cwd\":\"\
-             packages/math\",\"config\":\"packages/math/jest.config.js\",\"preloads\":[]}}}\n"
-        );
+        // (In parts: one long literal with escaped quotes is not kept whole by
+        // the formatter.)
+        let expected = [
+            r#"{"version":3,"runAll":false,"runWhole":{"jest":[]},"#,
+            r#""files":["packages/math/test/add.test.js","packages/math/test/mul.test.js"],"#,
+            r#""unselected":["packages/math/test/sub.test.js"],"total":3,"#,
+            r#""assumptions":{"jest":{"cwd":"packages/math","#,
+            r#""config":"packages/math/jest.config.js","preloads":[],"#,
+            r#""inputs":[],"directories":[]}}}"#,
+            "\n",
+        ]
+        .concat();
+        assert_eq!(text, expected);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
     }
 }

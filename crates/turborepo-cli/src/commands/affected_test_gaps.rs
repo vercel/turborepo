@@ -30,6 +30,24 @@ pub(crate) fn trace_gaps(
     )
 }
 
+/// A changed file that no file of the graph reads keeps every test of the
+/// task when a tool the trace does not model can read it:
+///
+/// - a file the graph has no node for (data, a dotfile, the configuration of a
+///   tool in a format the trace does not parse), anywhere in the task's package
+///   or at the top of the repository;
+/// - a source file without an importer at the top of the package or of the
+///   repository (`babel.config.js`), or anywhere in the package when its name
+///   is that of a tool's configuration ([`tool_configuration`]:
+///   `src/.babelrc.js`, which babel reads for the files of `src`);
+/// - a file without a reader that is no source code ([`source_code`]:
+///   `config/values.json`, which a program can read by its path), anywhere in
+///   the package.
+///
+/// Any other source file without an importer in a directory of the package
+/// (a script, an entry point) is not read by a test: code runs when it is
+/// imported, and a tool finds a file that no import names by its name,
+/// which these names are not.
 fn gap<'p>(
     selection: &'p turborepo_trace::AffectedTests,
     dir: &str,
@@ -44,12 +62,10 @@ fn gap<'p>(
         .unmatched_changes
         .iter()
         .filter(|path| at_the_top(path) || nearest(path) == dir)
-        .chain(
-            selection
-                .unread_changes
-                .iter()
-                .filter(|path| at_the_top(path)),
-        )
+        .chain(selection.unread_changes.iter().filter(|path| {
+            at_the_top(path)
+                || (nearest(path) == dir && (tool_configuration(path) || !source_code(path)))
+        }))
         .find(|path| unmodelled(path));
     if let Some(path) = unread {
         return Some(format!("{path} changed, and nothing says what reads it"));
@@ -83,6 +99,29 @@ const NOT_READ_BY_TESTS: &[&str] = &[
     ".gitattributes",
     ".editorconfig",
 ];
+
+/// Whether the file name of `path` is one that tools look for as their
+/// configuration: a dotfile, `*.config.*`, `*rc` and `*rc.*`.
+fn tool_configuration(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut parts = name.split('.');
+    let last = parts.next_back().unwrap_or(name);
+    name.starts_with('.')
+        || name.contains(".config.")
+        || last.ends_with("rc")
+        || parts.any(|part| part.ends_with("rc"))
+}
+
+/// Whether `path` is code of a language whose imports the trace follows.
+fn source_code(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        [
+            "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "py", "go", "rs",
+        ]
+        .contains(&extension)
+    })
+}
 
 fn unmodelled(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -172,8 +211,46 @@ mod tests {
         ] {
             assert!(math(&changes(&[path], &[], &[path]), &[]), "{path}");
         }
-        for path in ["packages/math/babel.config.js", "babel.config.js"] {
+        for path in [
+            "packages/math/babel.config.js",
+            "babel.config.js",
+            // A tool's configuration in a directory of the package.
+            "packages/math/src/.babelrc.js",
+            "packages/math/src/deep/.babelrc.cjs",
+            "packages/math/test/.eslintrc.js",
+            "packages/math/src/postcss.config.mjs",
+            "packages/math/src/toolrc.ts",
+            "packages/math/src/.hidden.js",
+            // Data that a program reads by its path.
+            "packages/math/config/values.json",
+            "packages/math/src/schema.graphql",
+        ] {
             assert!(math(&changes(&[], &[path], &[path]), &[]), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_names_of_tool_configuration() {
+        for name in [
+            ".babelrc.js",
+            ".babelrc",
+            "src/.eslintrc.cjs",
+            "vite.config.ts",
+            "a/b/tailwind.config.js",
+            ".env.js",
+            "npmrc",
+            "toolrc.json",
+        ] {
+            assert!(tool_configuration(name), "{name}");
+        }
+        for name in [
+            "release.js",
+            "src/index.ts",
+            "configure.js",
+            "config.js",
+            "rc/x.js",
+        ] {
+            assert!(!tool_configuration(name), "{name}");
         }
     }
 
@@ -193,8 +270,13 @@ mod tests {
         }
         for path in [
             "packages/math/scripts/release.js",
+            "packages/math/src/unused.ts",
+            "packages/math/src/deep/unused.py",
+            "packages/dates/config/values.json",
             "packages/dates/babel.config.js",
+            "packages/dates/src/.babelrc.js",
             "tools/check.js",
+            "tools/.babelrc.js",
         ] {
             assert!(!math(&changes(&[], &[path], &[path]), &[]), "{path}");
         }

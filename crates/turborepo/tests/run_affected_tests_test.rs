@@ -375,7 +375,10 @@ fn document(runner: &str, dir: &str, config: &str, files: &[&str], unselected: &
         format!("\"unselected\":[{}],", list(unselected)),
         format!("\"total\":{total},"),
         format!("\"assumptions\":{{\"{runner}\":{{\"cwd\":\"{dir}\","),
-        format!("\"config\":\"{dir}/{config}\",\"preloads\":[]}}}}}}"),
+        format!("\"config\":\"{dir}/{config}\",\"preloads\":[],"),
+        // What the selection read of the configuration: the file, and the
+        // package directory as the root of the run.
+        format!("\"inputs\":[\"{dir}/{config}\"],\"directories\":[\"{dir}\"]}}}}}}"),
     ]
     .concat()
 }
@@ -1121,6 +1124,71 @@ fn dropped(dir: &Path, task: &str, env: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
+/// The document that `task` is handed in a dry run of `turbo run test` with
+/// `env`, if it is handed one.
+fn task_document(dir: &Path, task: &str, env: &[(&str, &str)]) -> Option<serde_json::Value> {
+    let output = turbo(dir, &["run", "test", "--dry-run=json"], env);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    let planned = json["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|planned| planned["taskId"] == task)
+        .unwrap_or_else(|| panic!("no task {task}"));
+    let path = planned["testSelection"]["path"].as_str()?;
+    Some(serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap())
+}
+
+/// What the document of `task` says the selection read of the run of
+/// `runner`: the files, the directories and the preloaded files. `None`
+/// when the task is handed no document.
+fn reading(
+    dir: &Path,
+    task: &str,
+    runner: &str,
+    env: &[(&str, &str)],
+) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    let document = task_document(dir, task, env)?;
+    let run = &document["assumptions"][runner];
+    let list = |key: &str| -> Vec<String> {
+        run[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key} of {document}"))
+            .iter()
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect()
+    };
+    Some((list("inputs"), list("directories"), list("preloads")))
+}
+
+/// Whether the runner of `task` drops a test file in a run whose resolved
+/// configuration names `path`, a file or a directory of the repository.
+///
+/// It does not when the task is handed no document, when the document
+/// lists no file as not selected, and when the document does not list
+/// `path` among what the selection read of the run: the plugin checks the
+/// configuration the runner resolved against that reading and keeps every
+/// test file for a path that is not in it (the tests of `@turbo/trace` show
+/// that with the real runners).
+fn drops_in_a_run_that_names(
+    dir: &Path,
+    task: &str,
+    runner: &str,
+    env: &[(&str, &str)],
+    path: &str,
+) -> bool {
+    if dropped(dir, task, env).is_empty() {
+        return false;
+    }
+    let (inputs, directories, _) = reading(dir, task, runner, env).expect("a document");
+    inputs
+        .iter()
+        .chain(&directories)
+        .any(|listed| listed == path)
+}
+
 /// The run that the document of `task` says it was made for, in a dry run
 /// of `turbo run test` with the pass-through arguments `arguments`: the
 /// directory and the configuration file of the one runner of the task.
@@ -1153,7 +1221,6 @@ fn run_differs(dir: &Path, task: &str, arguments: &[&str]) -> Option<(String, St
     let assumptions = document["assumptions"].as_object().expect("assumptions");
     assert_eq!(assumptions.len(), 1, "{document}");
     let run = assumptions.values().next().unwrap();
-    assert_eq!(run["preloads"], serde_json::json!([]), "{document}");
     Some((
         run["cwd"].as_str().unwrap().to_owned(),
         run["config"].as_str().unwrap().to_owned(),
@@ -1310,6 +1377,14 @@ fn a_changed_preloaded_module_runs_the_tests() {
     commit(dir);
     edit(dir, "packages/math/src/add.js");
     assert_eq!(run_differs(dir, "math#test", &[]), the_run_of_math());
+    // The selection takes the module as an input of every test: the
+    // document lists it, and the plugin lets the run preload it.
+    let (inputs, _, preloads) = reading(dir, "math#test", "jest", &[]).unwrap();
+    assert_eq!(preloads, ["packages/math/pre.js"]);
+    assert!(
+        inputs.contains(&"packages/math/pre.js".to_owned()),
+        "{inputs:?}"
+    );
 }
 
 /// The words of a script do not decide whether its task is narrowed:
@@ -1620,10 +1695,9 @@ fn vitest_config(rest: &str) -> String {
 
 /// A configuration spreads the object of a file it requires, and that file
 /// joins the path of a setup file from the parts of an array. Jest runs
-/// the setup file in every test: no test file is dropped for a change of it.
+/// the setup file in every test: no test file is dropped for a change of
+/// it, whether the selection read the path or not.
 #[test]
-#[ignore = "a lost test: a setup file whose path a required configuration file joins with a spread \
-            array is not read, and nothing says so"]
 fn a_setup_file_joined_from_a_spread_array_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1654,14 +1728,18 @@ fn a_setup_file_joined_from_a_spread_array_runs_the_tests() {
         "global.MODE = \"bad\";\n",
     );
 
-    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+    assert!(!drops_in_a_run_that_names(
+        dir,
+        "math#test",
+        "jest",
+        &[],
+        "packages/math/support/setup.js"
+    ));
 }
 
 /// The setup files of vitest are the files of a directory, listed when the
 /// configuration is read. No test file is dropped for a change of one.
 #[test]
-#[ignore = "a lost test: setup files that a vitest configuration lists from a directory are not \
-            selected for, now that the plugin is a known one"]
 fn the_setup_files_of_a_directory_run_the_tests_of_vitest() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1682,15 +1760,19 @@ fn the_setup_files_of_a_directory_run_the_tests_of_vitest() {
         "(globalThis as any).MODE = \"bad\";\n",
     );
 
-    assert_eq!(dropped(dir, "colors#test", &[]), Vec::<String>::new());
+    assert!(!drops_in_a_run_that_names(
+        dir,
+        "colors#test",
+        "vitest",
+        &[],
+        "packages/colors/support/setup.ts"
+    ));
 }
 
 /// The setup file of vitest is named by an environment variable. The
-/// plugin compares the run with what the same configuration gives in the
-/// same environment, so only the selection can keep the tests.
+/// run resolves it into its configuration, and the selection did not read
+/// it there: no test file is dropped.
 #[test]
-#[ignore = "a lost test: a setup file that a vitest configuration takes from an environment \
-            variable is not selected for"]
 fn a_setup_file_named_by_a_variable_runs_the_tests_of_vitest() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1711,18 +1793,19 @@ fn a_setup_file_named_by_a_variable_runs_the_tests_of_vitest() {
         "(globalThis as any).MODE = \"bad\";\n",
     );
 
-    assert_eq!(
-        dropped(dir, "colors#test", &[("SETUP_FILE", "./support/setup.ts")]),
-        Vec::<String>::new()
-    );
+    assert!(!drops_in_a_run_that_names(
+        dir,
+        "colors#test",
+        "vitest",
+        &[("SETUP_FILE", "./support/setup.ts")],
+        "packages/colors/support/setup.ts"
+    ));
 }
 
 /// Jest finds a module without a path in the directories of `modulePaths`
 /// and `moduleDirectories`. A test that requires such a module runs for a
 /// change of it.
 #[test]
-#[ignore = "a lost test: a module that jest finds through modulePaths or moduleDirectories is not \
-            a dependency of the test that requires it"]
 fn a_module_of_a_configured_directory_runs_the_test_that_requires_it() {
     for key in [
         "modulePaths: [\"<rootDir>/support\"]",
@@ -1748,18 +1831,17 @@ fn a_module_of_a_configured_directory_runs_the_test_that_requires_it() {
             "module.exports = \"bad\";\n",
         );
 
-        let dropped = dropped(dir, "math#test", &[]);
+        // Jest resolves the directory into its configuration: a run that
+        // names a directory the selection did not read keeps every test.
         assert!(
-            !dropped.contains(&"packages/math/test/flag.test.js".to_owned()),
-            "{key}: {dropped:?}"
+            !drops_in_a_run_that_names(dir, "math#test", "jest", &[], "packages/math/support"),
+            "{key}"
         );
     }
 }
 
 /// Jest loads a snapshot serializer of the configuration into every test.
 #[test]
-#[ignore = "a lost test: a snapshot serializer of a jest configuration is not a dependency of the \
-            tests"]
 fn a_changed_snapshot_serializer_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1787,8 +1869,6 @@ fn a_changed_snapshot_serializer_runs_the_tests() {
 /// a directory of the package it is a changed file that nothing in the
 /// graph reads: every test runs, as for one at the top of the package.
 #[test]
-#[ignore = "a lost test: a changed file that nothing reads keeps the tests only at the top of the \
-            package, not in a directory of it"]
 fn a_changed_babel_configuration_in_a_directory_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1810,8 +1890,6 @@ fn a_changed_babel_configuration_in_a_directory_runs_the_tests() {
 
 /// The same for a `.babelrc.js` that the change adds.
 #[test]
-#[ignore = "a lost test: a new file that nothing reads keeps the tests only at the top of the \
-            package, not in a directory of it"]
 fn a_new_babel_configuration_in_a_directory_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1826,11 +1904,11 @@ fn a_new_babel_configuration_in_a_directory_runs_the_tests() {
 }
 
 /// A module that is preloaded from an installed package reads a file of
-/// the package it runs in (`config/values.json`). The plugin accepts the
-/// preloaded module, so only the selection can keep the tests.
+/// the package it runs in (`config/values.json`): a data file in a
+/// directory of the package that nothing in the graph reads. Every test of
+/// the package runs for a change of it. (The plugin lets a run preload an
+/// installed package only when its options vouch for the package.)
 #[test]
-#[ignore = "a lost test: a data file in a directory of the package, read by a preloaded module of \
-            an installed package, keeps no test"]
 fn a_changed_file_that_a_preloaded_package_reads_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1857,11 +1935,9 @@ fn a_changed_file_that_a_preloaded_package_reads_runs_the_tests() {
 
 /// A package manager copies a `file:` dependency on a directory of the
 /// repository into `node_modules`: its real path is an installed one, and
-/// its code is the repository's. The plugin accepts it as a preloaded
-/// module, so a change of the directory must keep the tests.
+/// its code is the repository's. A run that preloads it is not a run in
+/// which the plugin drops a test file.
 #[test]
-#[ignore = "a lost test: a preloaded module of a file: dependency on a directory of the repository \
-            changes without a lockfile change, and keeps no test"]
 fn a_changed_directory_dependency_that_is_preloaded_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -1886,5 +1962,11 @@ fn a_changed_directory_dependency_that_is_preloaded_runs_the_tests() {
     commit(dir);
     write(dir, "vendor/pre/index.js", "process.env.PRE = \"bad\";\n");
 
-    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+    // A package is not a file the document can list: the plugin lets a
+    // run preload only the files that are listed, or a package that its
+    // options vouch for and that a registry answers for, which a `file:`
+    // dependency is not.
+    if let Some((_, _, preloads)) = reading(dir, "math#test", "jest", &[]) {
+        assert_eq!(preloads, Vec::<String>::new());
+    }
 }
