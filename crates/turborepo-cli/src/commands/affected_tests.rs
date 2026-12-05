@@ -87,6 +87,9 @@ impl AffectedTests for TraceAffectedTests {
             .filter(|task| is_cargo_workspace_test(&task.argv))
             .collect();
         let packages = Packages::new(cx.package_graph);
+        // Git is asked for the changes once: whether there is one, and then
+        // the selection, read the same working tree.
+        let read_changes = turborepo_trace::ChangesCache::default();
         let repo = Repo {
             root: cx.repo_root,
             cwd: &self.cwd,
@@ -94,6 +97,7 @@ impl AffectedTests for TraceAffectedTests {
             scm: cx.scm,
             root_turbo_json: cx.root_turbo_json,
             cache_dir: cx.cache_dir,
+            changes: Some(&read_changes),
         };
         let started = std::time::Instant::now();
         let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());

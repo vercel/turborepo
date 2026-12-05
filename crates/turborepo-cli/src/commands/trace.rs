@@ -289,6 +289,7 @@ async fn run_inner(
         scm: &scm,
         root_turbo_json: &root_turbo_json,
         cache_dir: &cache_dir,
+        changes: None,
     };
 
     // `affected` starts from the graph of a nearby commit in turbo's cache when

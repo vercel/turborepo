@@ -40,6 +40,36 @@ pub struct Repo<'a> {
     /// entries in it are no changes of the repository, as the graph
     /// directory's files are not.
     pub cache_dir: &'a AbsoluteSystemPath,
+    /// Where the changes of [`Changes::Scm`] are kept once they are read,
+    /// for a caller that asks for them more than once while the working
+    /// tree stays as it is (`turbo run`: whether there is a change, then
+    /// the selection). `None`: read for each question.
+    pub changes: Option<&'a ChangesCache>,
+}
+
+/// The changes of one [`Changes::Scm`], read once ([`Repo::changes`]). It
+/// holds what git said when it was first asked: make one for each run.
+#[derive(Debug, Default)]
+pub struct ChangesCache(std::sync::OnceLock<ReadChanges>);
+
+/// A base and a head, and the changes between them.
+type ReadChanges = (Option<String>, Option<String>, Arc<ScmChanges>);
+
+/// The changes from `base` to `head`: read from git, or those the cache of
+/// `repo` has for the same base and head.
+fn scm_source(repo: &Repo<'_>, base: Option<&str>, head: Option<&str>) -> Arc<ScmChanges> {
+    let read = || Arc::new(ScmChanges::new(repo.root, repo.scm, base, head));
+    let Some(cache) = repo.changes else {
+        return read();
+    };
+    let (of_base, of_head, source) = cache
+        .0
+        .get_or_init(|| (base.map(str::to_owned), head.map(str::to_owned), read()));
+    if of_base.as_deref() == base && of_head.as_deref() == head {
+        source.clone()
+    } else {
+        read()
+    }
 }
 
 /// Why the trace cannot read the repository's task configuration as turbo
@@ -390,14 +420,14 @@ fn scm_changes(
     base: Option<&str>,
     head: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let source = ScmChanges::new(repo.root, repo.scm, base, head);
+    let source = scm_source(repo, base, head);
     let changed = source
         .changes()?
         .changes
         .iter()
         .map(|change| change.path.clone())
         .collect();
-    cmd.change_source = Some(Arc::new(source));
+    cmd.change_source = Some(source);
     Ok(changed)
 }
 
@@ -426,11 +456,9 @@ pub fn prefetch_requests(
 pub(crate) fn has_changes(repo: &Repo<'_>, changes: &Changes) -> bool {
     match changes {
         Changes::Files(files) => !files.is_empty(),
-        Changes::Scm { base, head } => {
-            ScmChanges::new(repo.root, repo.scm, base.as_deref(), head.as_deref())
-                .changes()
-                .map_or(true, |list| !list.changes.is_empty())
-        }
+        Changes::Scm { base, head } => scm_source(repo, base.as_deref(), head.as_deref())
+            .changes()
+            .map_or(true, |list| !list.changes.is_empty()),
     }
 }
 
