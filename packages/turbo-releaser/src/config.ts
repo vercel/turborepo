@@ -52,6 +52,11 @@ export const releasePackages = [
     directory: "packages/turbo-types",
     tarball: "turbo-types"
   },
+  {
+    name: "@turbo/trace",
+    directory: "packages/turbo-trace",
+    tarball: "turbo-trace"
+  },
   { name: "turbo", directory: "packages/turbo", tarball: "turbo" }
 ] as const;
 

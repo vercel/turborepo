@@ -138,10 +138,10 @@ impl AffectedTests {
     }
 }
 
-/// What `turbo trace affected --for-runners` prints. A runner's plugin drops a
-/// test file only when it is in `unselected` and below no `run_whole` prefix,
-/// and nothing when `run_all` is set: a file the trace does not know always
-/// runs.
+/// What `turbo trace affected --for-runners` prints. A runner's plugin
+/// (`@turbo/trace`) drops a test file only when it is in `unselected` and
+/// below no `run_whole` prefix, and nothing when `run_all` is set: a file
+/// the trace does not know always runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerSelection {

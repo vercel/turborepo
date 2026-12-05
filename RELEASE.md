@@ -335,7 +335,7 @@ Publishing is split into two jobs. `pack` builds every tarball and saves them as
      - The prebuilt binary from `release-artifacts/dist-<os>-<arch>/`, made executable
      - A `.tar.gz` archive
    - Packs every JavaScript package with `pnpm pack`
-   - Copies all 15 tarballs into `release-tarballs/` and writes `release-tarballs/manifest.json`, which lists them in publish order with the version, dist-tag, and each tarball's integrity
+   - Copies all 16 tarballs into `release-tarballs/` and writes `release-tarballs/manifest.json`, which lists them in publish order with the version, dist-tag, and each tarball's integrity
 4. Upload `release-tarballs/` as the `npm-tarballs` artifact
 
 The artifact is never overwritten. Replacing tarballs that are partly published would make the rest of the release impossible to finish.
@@ -432,7 +432,7 @@ The PR body will include:
 
 ### Packages Released
 
-The Turborepo release publishes **15 npm packages** (6 native + 9 JavaScript):
+The Turborepo release publishes **16 npm packages** (6 native + 10 JavaScript):
 
 #### Native Packages (Platform-Specific Binaries)
 
@@ -449,17 +449,18 @@ The Turborepo release publishes **15 npm packages** (6 native + 9 JavaScript):
 
 #### JavaScript/TypeScript Packages
 
-| Package               | Description                                               | Location                        |
-| --------------------- | --------------------------------------------------------- | ------------------------------- |
-| **`turbo`**           | Main CLI package (platform detection and loader)          | `packages/turbo/`               |
-| `create-turbo`        | Scaffold new Turborepo projects                           | `packages/create-turbo/`        |
-| `@turbo/codemod`      | Codemods for version upgrades                             | `packages/turbo-codemod/`       |
-| `turbo-ignore`        | CI/CD ignore utility (determines if deployment is needed) | `packages/turbo-ignore/`        |
-| `@turbo/workspaces`   | Workspace management tools                                | `packages/turbo-workspaces/`    |
-| `@turbo/gen`          | Generator for extending Turborepo                         | `packages/turbo-gen/`           |
-| `eslint-plugin-turbo` | ESLint plugin for Turborepo                               | `packages/eslint-plugin-turbo/` |
-| `eslint-config-turbo` | Shared ESLint configuration                               | `packages/eslint-config-turbo/` |
-| `@turbo/types`        | TypeScript types and JSON schema                          | `packages/turbo-types/`         |
+| Package               | Description                                                      | Location                        |
+| --------------------- | ---------------------------------------------------------------- | ------------------------------- |
+| **`turbo`**           | Main CLI package (platform detection and loader)                 | `packages/turbo/`               |
+| `create-turbo`        | Scaffold new Turborepo projects                                  | `packages/create-turbo/`        |
+| `@turbo/codemod`      | Codemods for version upgrades                                    | `packages/turbo-codemod/`       |
+| `turbo-ignore`        | CI/CD ignore utility (determines if deployment is needed)        | `packages/turbo-ignore/`        |
+| `@turbo/workspaces`   | Workspace management tools                                       | `packages/turbo-workspaces/`    |
+| `@turbo/gen`          | Generator for extending Turborepo                                | `packages/turbo-gen/`           |
+| `eslint-plugin-turbo` | ESLint plugin for Turborepo                                      | `packages/eslint-plugin-turbo/` |
+| `eslint-config-turbo` | Shared ESLint configuration                                      | `packages/eslint-config-turbo/` |
+| `@turbo/types`        | TypeScript types and JSON schema                                 | `packages/turbo-types/`         |
+| `@turbo/trace`        | Jest and Vitest plugins that run the tests `turbo trace` selects | `packages/turbo-trace/`         |
 
 #### Main Package: `turbo`
 
@@ -655,7 +656,7 @@ A skipped canary stays partly published. Deprecate what it published so nobody i
 
 ```bash
 VERSION="2.6.1-canary.5"  # The skipped version
-for pkg in turbo @turbo/darwin-64 @turbo/darwin-arm64 @turbo/linux-64 @turbo/linux-arm64 @turbo/windows-64 @turbo/windows-arm64 create-turbo @turbo/codemod turbo-ignore @turbo/workspaces @turbo/gen eslint-plugin-turbo eslint-config-turbo @turbo/types; do
+for pkg in turbo @turbo/darwin-64 @turbo/darwin-arm64 @turbo/linux-64 @turbo/linux-arm64 @turbo/windows-64 @turbo/windows-arm64 create-turbo @turbo/codemod turbo-ignore @turbo/workspaces @turbo/gen eslint-plugin-turbo eslint-config-turbo @turbo/types @turbo/trace; do
   npm view "$pkg@$VERSION" version >/dev/null 2>&1 && npm deprecate "$pkg@$VERSION" "Partial release, use a later canary"
 done
 ```
