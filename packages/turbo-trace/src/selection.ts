@@ -41,6 +41,19 @@ export interface Assumptions {
    * package of the repository to another file than the selection.
    */
   conditionNames: string[];
+  /**
+   * The fields of a manifest by which the selection enters a package of
+   * the repository that has no `exports` (`main`, `module`, `browser`,
+   * ...): it follows the file behind each of them. `undefined` in a
+   * document that does not say: `main` alone.
+   */
+  mainFields?: string[];
+  /**
+   * The files of the task's own package (below `cwd`) that differ from the
+   * base of the changes, deleted and new ones too, relative to the
+   * repository root. `undefined` in a document that does not say.
+   */
+  changed?: string[];
 }
 
 /** The selection of `turbo trace affected --for-runners`, as a plugin uses it. */
@@ -156,7 +169,9 @@ function assumptionsOf(value: unknown): Assumptions | undefined {
       inputs: value.inputs,
       directories: value.directories,
       conditions: value.conditions,
-      conditionNames: value.conditionNames
+      conditionNames: value.conditionNames,
+      mainFields: strings(value.mainFields) ? value.mainFields : undefined,
+      changed: strings(value.changed) ? value.changed : undefined
     };
   }
   return undefined;

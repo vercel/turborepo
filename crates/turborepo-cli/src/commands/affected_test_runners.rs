@@ -148,6 +148,17 @@ pub(crate) struct Assumptions {
     /// the plugin drops nothing when its run resolves with one of them and
     /// the selection does not, or the other way round.
     condition_names: Vec<String>,
+    /// The manifest fields by which the selection enters a package of the
+    /// workspace without `exports` (`turborepo_trace::FOLLOWED_MAIN_FIELDS`):
+    /// the plugin drops nothing when its run resolves packages by a field
+    /// that is not here.
+    main_fields: Vec<String>,
+    /// The changed files of the task's own package (below `cwd`), deleted
+    /// and new ones too, relative to the repository root and sorted. The
+    /// plugin accepts a directory of the package that only the options of
+    /// a transformer name when none of these is at or below it: what the
+    /// transformer reads there is then what it read at the base.
+    changed: Vec<String>,
 }
 
 /// What a document says of the conditions of `exports` and `imports`.
@@ -596,6 +607,14 @@ impl<'s> SelectionIndex<'s> {
             return None;
         }
         let owned = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+        let mut changed: Vec<String> = selection
+            .changed_paths
+            .iter()
+            .filter(|path| path.starts_with(prefix.as_str()))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.dedup();
         Some(TaskDocument {
             version: DOCUMENT_VERSION,
             run_all: false,
@@ -621,6 +640,11 @@ impl<'s> SelectionIndex<'s> {
                             directories: Vec::new(),
                             conditions: Conditions::These(Vec::new()),
                             condition_names: Vec::new(),
+                            main_fields: turborepo_trace::FOLLOWED_MAIN_FIELDS
+                                .iter()
+                                .map(|field| (*field).to_owned())
+                                .collect(),
+                            changed: changed.clone(),
                         },
                     )
                 })
@@ -787,6 +811,10 @@ mod tests {
                     directories: Vec::new(),
                     conditions: Conditions::These(Vec::new()),
                     condition_names: Vec::new(),
+                    main_fields: ["browser", "module", "jsnext:main", "jsnext", "main"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    changed: Vec::new(),
                 },
             )]
             .into(),
@@ -1028,6 +1056,32 @@ mod tests {
         assert_eq!(document.total, 1);
     }
 
+    /// The document lists the changed files of the task's own package,
+    /// and of no other: a package whose name starts the same way is
+    /// another one.
+    #[test]
+    fn the_document_lists_the_changed_files_of_the_package() {
+        let mut changed = sample();
+        changed.changed_paths = [
+            "packages/math/src/b.js",
+            "packages/math-extra/src/a.js",
+            "packages/math/README.md",
+            "apps/web/src/a.ts",
+            "turbo.json",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let list = |id: &str, dir: &str| {
+            let document = task_document(&changed, id, dir).unwrap();
+            document.assumptions["jest"].changed.clone()
+        };
+        assert_eq!(
+            list("math#test", "packages/math"),
+            ["packages/math/README.md", "packages/math/src/b.js"]
+        );
+        assert_eq!(list("web#test", "apps/web"), ["apps/web/src/a.ts"]);
+    }
+
     #[test]
     fn the_conditions_of_a_document() {
         assert_eq!(serde_json::to_string(&Conditions::All).unwrap(), "\"all\"");
@@ -1061,7 +1115,9 @@ mod tests {
             r#""unselected":["packages/math/test/sub.test.js"],"total":3,"#,
             r#""assumptions":{"jest":{"cwd":"packages/math","#,
             r#""config":"packages/math/jest.config.js","preloads":[],"#,
-            r#""inputs":[],"directories":[],"conditions":[],"conditionNames":[]}}}"#,
+            r#""inputs":[],"directories":[],"conditions":[],"conditionNames":[],"#,
+            r#""mainFields":["browser","module","jsnext:main","jsnext","main"],"#,
+            r#""changed":[]}}}"#,
             "\n",
         ]
         .concat();

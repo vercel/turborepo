@@ -56,7 +56,12 @@ const selection = {
 const run3 = (
   jest: string | null = "jest/jest.config.js",
   vitest: string | null = "vitest/vitest.config.mjs",
-  more: { inputs?: string[]; directories?: string[]; preloads?: string[] } = {}
+  more: {
+    inputs?: string[];
+    directories?: string[];
+    preloads?: string[];
+    mainFields?: string[];
+  } = {}
 ) => ({
   ...selection,
   version: 3,
@@ -82,7 +87,14 @@ const run3 = (
         inputs: [vitest, ...(more.inputs ?? [])],
         directories: more.directories ?? [],
         conditions: ["node", "import", "require", "default"],
-        conditionNames: []
+        conditionNames: [],
+        mainFields: more.mainFields ?? [
+          "browser",
+          "module",
+          "jsnext:main",
+          "jsnext",
+          "main"
+        ]
       }
     })
   }
@@ -1128,6 +1140,25 @@ describe("turbo-trace-has-work", () => {
           { TURBO_TRACE_SELECTION: `run-${name}.json`, ...environment }
         );
       };
+
+      it("keeps every file when vite enters packages through a field the selection does not follow", () => {
+        // The fields vite goes by without a word of the configuration are
+        // followed: the run is narrowed.
+        expect(configured("fields", "")).toMatchObject({
+          ran: narrowed,
+          status: 0
+        });
+        const fields = "resolve: { mainFields: ['source', 'main'] },";
+        expect(configured("source", "", {}, [], {}, fields)).toMatchObject(
+          kept(
+            "vite enters packages through the field `source` of their manifests"
+          )
+        );
+        // A document of a selection that went by `main` alone.
+        expect(configured("main", "", { mainFields: ["main"] })).toMatchObject(
+          kept("vite enters packages through the field")
+        );
+      });
 
       it("keeps every file with a module that is preloaded into node", () => {
         expect(

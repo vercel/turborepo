@@ -125,70 +125,113 @@ const inNodeModules = (path: string): boolean =>
  */
 const NEXT_TRANSFORMER_NOT_READ = ["jsConfig", "pagesDir", "resolvedBaseUrl"];
 
+/** Whether `path` is `dir` or below it (both relative to the root; `""` is the root). */
+const atOrBelow = (path: string, dir: string): boolean =>
+  dir === "" || path === dir || path.startsWith(`${dir}/`);
+
 /**
  * `config` in the form whose strings are looked at for files the selection
  * did not read: without what the options of a transformer say and no
- * module is loaded through.
+ * module is loaded through. `why` is set when the options of a transformer
+ * name a directory with a change below it.
  *
  * - The installed transformer of Next.js: its options of
  *   [`NEXT_TRANSFORMER_NOT_READ`].
  * - A transformer that is a file of the repository which the selection
- *   read (`inputs` of the document): the directories its options name. The
- *   file is an input of every test of the run, and what its code reads is
- *   what the selection's analysis of that file says, as for any other
- *   module: the options are values handed to that code, and jest loads
- *   nothing through them. A file that the options name is still looked at:
- *   it is named to be read.
+ *   read (`inputs` of the document). Its options are values handed to its
+ *   code, and jest loads nothing through them, but the code can read the
+ *   files of a directory they name, which no analysis of the code shows.
+ *   A directory that only the options name is accepted when
+ *
+ *   - it is in the package of the task, and
+ *   - no file at or below it differs from the base of the changes
+ *     (`changed` of the document): whatever the transformer reads there is
+ *     what it read before the change.
+ *
+ *   With a change below it, every test file is kept. A directory that the
+ *   document lists (`directories`: the configuration names it elsewhere, so
+ *   the transformer has it from the configuration jest hands it, with or
+ *   without the option), a directory outside the package and every file
+ *   that the options name are looked at like any other string: they must
+ *   be listed.
  */
 function walked(
   config: Record<string, unknown>,
   reading: Parameters<typeof unread>[2]
-): Record<string, unknown> {
+): { config: Record<string, unknown>; why?: string } {
   if (!Array.isArray(config.transform)) {
-    return config;
+    return { config };
   }
-  return {
-    ...config,
-    transform: config.transform.map((entry: unknown) => {
-      if (!Array.isArray(entry) || typeof entry[2] !== "object" || !entry[2]) {
-        return entry;
-      }
-      const module = String(entry[1]);
-      if (
-        inNodeModules(module) &&
-        /[\\/]next[\\/]dist[\\/]build[\\/]swc[\\/]jest-transformer\.js$/.test(
-          module
+  let why: string | undefined;
+  const transform = config.transform.map((entry: unknown) => {
+    if (!Array.isArray(entry) || typeof entry[2] !== "object" || !entry[2]) {
+      return entry;
+    }
+    const module = String(entry[1]);
+    if (
+      inNodeModules(module) &&
+      /[\\/]next[\\/]dist[\\/]build[\\/]swc[\\/]jest-transformer\.js$/.test(
+        module
+      )
+    ) {
+      const options = Object.fromEntries(
+        Object.entries(entry[2]).filter(
+          ([key]) => !NEXT_TRANSFORMER_NOT_READ.includes(key)
         )
-      ) {
-        const options = Object.fromEntries(
-          Object.entries(entry[2]).filter(
-            ([key]) => !NEXT_TRANSFORMER_NOT_READ.includes(key)
-          )
-        );
-        return [entry[0], entry[1], options];
-      }
-      const files = namedPaths(module, reading);
-      if (
-        files.length === 0 ||
-        files.some(
-          ({ path, directory }) => directory || !reading.inputs.has(path)
-        )
-      ) {
-        return entry;
-      }
-      // The files its options name, as paths that are not looked for again.
-      const named: string[] = [];
-      eachString(entry[2], (text) => {
-        for (const { path, directory } of namedPaths(text, reading)) {
-          if (!directory) {
-            named.push(join(reading.root, path));
-          }
+      );
+      return [entry[0], entry[1], options];
+    }
+    const files = namedPaths(module, reading);
+    if (
+      files.length === 0 ||
+      files.some(
+        ({ path, directory }) => directory || !reading.inputs.has(path)
+      ) ||
+      reading.package === undefined ||
+      reading.changed === undefined
+    ) {
+      return entry;
+    }
+    const own = reading.package;
+    const changed = reading.changed;
+    const below = (path: string): string | undefined =>
+      changed.find((file) => atOrBelow(file, path));
+    // What is still looked at: the files its options name, and the
+    // directories that are not accepted here.
+    const named: string[] = [];
+    eachString(entry[2], (text) => {
+      const paths = namedPaths(text, reading);
+      for (const { path, directory } of paths) {
+        if (
+          !directory ||
+          reading.directories.has(path) ||
+          !atOrBelow(path, own)
+        ) {
+          named.push(join(reading.root, path));
+          continue;
         }
-        return undefined;
-      });
-      return [entry[0], entry[1], named];
-    })
-  };
+        const file = below(path);
+        if (file !== undefined) {
+          why ??= `the options of the transformer ${files[0].path} name the directory ${path || "."}, and ${file} below it changed`;
+        }
+      }
+      // A path of the package that is not there any more: what was below
+      // it is deleted, and that is a change of what the transformer reads.
+      if (paths.length === 0 && isAbsolute(text)) {
+        const gone = inRoot(reading.root, text);
+        const file =
+          !gone.startsWith("..") && atOrBelow(gone, own)
+            ? below(gone)
+            : undefined;
+        if (file !== undefined) {
+          why ??= `the options of the transformer ${files[0].path} name ${gone}, and ${file} changed`;
+        }
+      }
+      return undefined;
+    });
+    return [entry[0], entry[1], named];
+  });
+  return { config: { ...config, transform }, why };
 }
 
 /**
@@ -393,8 +436,12 @@ export function readingDiffers(
       return `jest finds modules in ${inside.path || "."} (\`modulePaths\`), which the selection does not follow`;
     }
   }
+  const options = walked(config, reading);
+  if (options.why !== undefined) {
+    return options.why;
+  }
   const missed = unread(
-    withoutWhereTheRunIs(walked(config, reading), reading),
+    withoutWhereTheRunIs(options.config, reading),
     NOT_READ_KEYS,
     reading
   );

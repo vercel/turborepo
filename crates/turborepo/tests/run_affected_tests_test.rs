@@ -317,6 +317,7 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
                 "jest.config.js",
                 &["packages/math/test/add.test.js"],
                 &["packages/math/test/mul.test.js"],
+                &["packages/math/src/add.js"],
             )
         ),
         format!(
@@ -330,6 +331,7 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
                     "packages/dates/test/day.test.js",
                     "packages/dates/test/week.test.js"
                 ],
+                &[],
             )
         ),
         "runner=vitest dir=text selection=none".to_owned(),
@@ -351,6 +353,7 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
                 "apps/web/test/format.test.ts",
                 "apps/web/test/title.test.ts"
             ],
+            &[],
         )
     );
     assert!(log.contains(&line), "{line}: {log}");
@@ -359,7 +362,14 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
 /// The document of a task of the package in `dir` whose script starts
 /// `runner` with the configuration file `config` of the package: its
 /// selected and its other test files, and the run it is made for.
-fn document(runner: &str, dir: &str, config: &str, files: &[&str], unselected: &[&str]) -> String {
+fn document(
+    runner: &str,
+    dir: &str,
+    config: &str,
+    files: &[&str],
+    unselected: &[&str],
+    changed: &[&str],
+) -> String {
     let list = |paths: &[&str]| {
         paths
             .iter()
@@ -380,7 +390,11 @@ fn document(runner: &str, dir: &str, config: &str, files: &[&str], unselected: &
         // package directory as the root of the run.
         format!("\"inputs\":[\"{dir}/{config}\"],\"directories\":[\"{dir}\"],"),
         "\"conditions\":\"all\",".to_owned(),
-        "\"conditionNames\":[]}}}".to_owned(),
+        // The changed files of the package itself.
+        "\"conditionNames\":[],".to_owned(),
+        // The fields by which the selection enters a package without `exports`.
+        "\"mainFields\":[\"browser\",\"module\",\"jsnext:main\",\"jsnext\",\"main\"],".to_owned(),
+        format!("\"changed\":[{}]}}}}}}", list(changed)),
     ]
     .concat()
 }
@@ -2425,9 +2439,11 @@ const TRANSFORMER_THAT_READS_A_DIRECTORY: &str = "const fs = require(\"node:fs\"
                                                   src.replace(/__READ__/g, read) };\n  },\n};\n";
 
 /// Whether the runner of `math#test` drops the flag test in a run whose
-/// transformer `transformer` is handed options that name `directory`: the
-/// plugin does not look at the directories in the options of a transformer
-/// that the document lists among `inputs`.
+/// transformer `transformer` is handed options that name `directory`. The
+/// plugin accepts such a directory when the document lists it, or when it
+/// is in the package of the task and the document lists no changed file
+/// at or below it (`changed`); the transformer itself must be listed. The
+/// tests of `@turbo/trace` show that with the real runner.
 fn drops_the_flag_test_with_transformer_options(
     dir: &Path,
     transformer: &str,
@@ -2437,16 +2453,26 @@ fn drops_the_flag_test_with_transformer_options(
         return false;
     }
     let (inputs, directories, _) = reading(dir, "math#test", "jest", &[]).expect("a document");
+    let document = task_document(dir, "math#test", &[]).expect("a document");
+    let changed: Vec<&str> = document["assumptions"]["jest"]["changed"]
+        .as_array()
+        .expect("the changed files of the package")
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    let below = format!("{directory}/");
+    let unchanged_in_the_package = directory.starts_with("packages/math/")
+        && !changed
+            .iter()
+            .any(|path| *path == directory || path.starts_with(&below));
     inputs.iter().any(|listed| listed == transformer)
-        && !directories.iter().any(|listed| listed == directory)
+        && (unchanged_in_the_package || directories.iter().any(|listed| listed == directory))
 }
 
 /// The options of a transformer of the package name a directory of source
 /// files in the package, and the transformer reads each file of it for
 /// every test file it compiles. A change of one of them runs the tests.
 #[test]
-#[ignore = "probe: the directories in the options of a transformer that is an input are not looked \
-            at, and nothing else keeps the tests for a source file that only the transformer reads"]
 fn a_changed_source_file_of_a_directory_in_a_transformers_options_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2473,13 +2499,35 @@ fn a_changed_source_file_of_a_directory_in_a_transformers_options_runs_the_tests
         "packages/math/tools/transform.js",
         "packages/math/macros"
     ));
+
+    // A change of the package outside that directory: what the transformer
+    // reads there is what it read before, and the test is left out.
+    write(dir, "packages/math/macros/m.js", "// good\n");
+    edit(dir, "packages/math/src/add.js");
+    assert!(drops_the_flag_test_with_transformer_options(
+        dir,
+        "packages/math/tools/transform.js",
+        "packages/math/macros"
+    ));
+    // A file that is deleted there, and a new one, are changes.
+    fs::remove_file(dir.join("packages/math/macros/m.js")).unwrap();
+    assert!(!drops_the_flag_test_with_transformer_options(
+        dir,
+        "packages/math/tools/transform.js",
+        "packages/math/macros"
+    ));
+    write(dir, "packages/math/macros/m.js", "// good\n");
+    write(dir, "packages/math/macros/new.js", "// new\n");
+    assert!(!drops_the_flag_test_with_transformer_options(
+        dir,
+        "packages/math/tools/transform.js",
+        "packages/math/macros"
+    ));
 }
 
 /// The same with a directory of data files outside the package, at the top
 /// of the repository.
 #[test]
-#[ignore = "probe: the directories in the options of a transformer that is an input are not looked \
-            at, and a file of a directory outside the package has no other guard"]
 fn a_changed_file_of_a_directory_outside_the_package_in_a_transformers_options_runs_the_tests() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2561,8 +2609,6 @@ fn a_changed_editorconfig_runs_the_test_that_starts_the_formatter() {
 /// (`server.deps.inline`), so the test loads `browser.js`. It runs for a
 /// change of that file.
 #[test]
-#[ignore = "probe: the selection resolves a workspace package without `exports` by `main`, and \
-            vitest by the main fields of the configuration"]
 fn a_changed_file_behind_a_main_field_of_the_vite_configuration_runs_the_test() {
     let fixture = fixture();
     let dir = fixture.path();
@@ -2604,6 +2650,13 @@ fn a_changed_file_behind_a_main_field_of_the_vite_configuration_runs_the_test() 
          \"@acme/palette\";\ntest(\"flag\", () => { expect(String((palette as \
          any).v)).not.toBe(\"bad\"); });\n",
     );
+    // The workspace is installed: the package manager's link to the package.
+    fs::create_dir_all(dir.join("node_modules/@acme")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../packages/palette",
+        dir.join("node_modules/@acme/palette"),
+    )
+    .unwrap();
     commit(dir);
     write(
         dir,

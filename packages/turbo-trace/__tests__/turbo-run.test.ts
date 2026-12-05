@@ -83,7 +83,21 @@ interface Package {
   document?: boolean;
   /** What the manifest declares besides the plugin and the tools. */
   dependencies?: Record<string, string>;
+  /**
+   * Files of the repository that change with the code of `a`, by their
+   * paths from the root.
+   */
+  changes?: string[];
 }
+
+// A transformer that reads every file of the directory its options name,
+// and puts what it read into the code it is handed.
+const reads =
+  "const fs = require('node:fs');\nconst path = require('node:path');\nmodule.exports = {\n  process(source, file, options) {\n    const dir = options.transformerConfig.dir;\n    let read = '';\n    for (const name of fs.readdirSync(dir)) {\n      read += fs.readFileSync(path.join(dir, name), 'utf8').trim();\n    }\n    return { code: source.replace(/__READ__/g, read) };\n  }\n};\n";
+const reading = (dir: string, transformer = "support/reads.js") =>
+  jestComputed(
+    `transform: { '\\\\.js$': ['<rootDir>/${transformer}', { dir: path.resolve(__dirname, '${dir}') }] }`
+  );
 
 const setup = { "support/setup.js": "global.SETUP = true;\n" };
 
@@ -158,6 +172,49 @@ const packages: Record<string, Package> = {
         "module.exports = { process: (source) => ({ code: source }) };\n",
       "pages/index.js": "module.exports = 1;\n"
     }
+  },
+  // A transformer that reads the files of a directory which only its
+  // options name. In the package, with a change of a file there; at the
+  // root of the repository; in another package; and behind a file of the
+  // package that wraps the transformer.
+  macros: {
+    script: "jest",
+    runner: "jest",
+    config: reading("macros"),
+    files: { "support/reads.js": reads, "macros/m.js": "// one\n" },
+    changes: ["packages/macros/macros/m.js"]
+  },
+  // The same directory without a change in it.
+  macrosheld: {
+    script: "jest",
+    runner: "jest",
+    config: reading("macros"),
+    files: { "support/reads.js": reads, "macros/m.js": "// one\n" }
+  },
+  rootschema: {
+    script: "jest",
+    runner: "jest",
+    config: reading("../../schema"),
+    files: { "support/reads.js": reads },
+    changes: ["schema/a.graphql"]
+  },
+  sharedschema: {
+    script: "jest",
+    runner: "jest",
+    config: reading("../shared/defs"),
+    files: { "support/reads.js": reads },
+    changes: ["packages/shared/defs/a.graphql"]
+  },
+  wrapping: {
+    script: "jest",
+    runner: "jest",
+    config: reading("../shared/defs", "support/wraps.js"),
+    files: {
+      "support/reads.js": reads,
+      "support/wraps.js":
+        "const inner = require('./reads.js');\nmodule.exports = { process: (...args) => inner.process(...args) };\n"
+    },
+    changes: ["packages/shared/defs/a.graphql"]
   },
   optioned: {
     script: "jest",
@@ -427,6 +484,15 @@ const logOf = (output: string, name: string): string =>
         bin: (lock["packages/tools"] as { bin: unknown }).bin
       })
     );
+    // Data that transformers read: at the root, and in a package.
+    write("schema/a.graphql", "type A\n");
+    write(
+      "packages/shared/package.json",
+      JSON.stringify({ name: "shared", version: "1.0.0", private: true })
+    );
+    write("packages/shared/defs/a.graphql", "type A\n");
+    lock["packages/shared"] = { name: "shared", version: "1.0.0" };
+    lock["node_modules/shared"] = { resolved: "packages/shared", link: true };
     write("packages/tools/bin/pre.js", "process.env.PRELOADED = '1';\n");
     for (const name of ["summary", "other"]) {
       write(
@@ -520,8 +586,9 @@ const logOf = (output: string, name: string): string =>
     git("config", "commit.gpgsign", "false");
     git("add", ".");
     git("commit", "--quiet", "-m", "Initial");
-    // The change: the code of `a` in every package.
-    for (const [name, { runner }] of present) {
+    // The change: the code of `a` in every package, and what a package
+    // names besides.
+    for (const [name, { runner, changes }] of present) {
       const file = join(
         repo,
         `packages/${name}/src/a.${runner === "jest" ? "js" : "mjs"}`
@@ -530,6 +597,10 @@ const logOf = (output: string, name: string): string =>
         file,
         readFileSync(file, "utf8").replace("return x + 1", "return 1 + x")
       );
+      for (const other of changes ?? []) {
+        const text = readFileSync(join(repo, other), "utf8");
+        writeFileSync(join(repo, other), text.replace(/one|A/, "two"));
+      }
     }
   });
 
@@ -566,6 +637,13 @@ const logOf = (output: string, name: string): string =>
       reported: narrowed,
       unreported: every,
       transformed: narrowed,
+      // A directory in the options of a transformer: one of the package
+      // with a change in it, and one outside the package.
+      macros: every,
+      macrosheld: narrowed,
+      rootschema: every,
+      sharedschema: every,
+      wrapping: every,
       optioned: every,
       rooted: narrowed,
       mapped: narrowed,
@@ -640,6 +718,18 @@ const logOf = (output: string, name: string): string =>
         "turbo trace: `reporters` names packages/tools/reporters/other.js, which the selection did not read from the configuration: running every test"
       );
       expect(logOf(output, "transformed")).not.toContain("running every test");
+      expect(logOf(output, "macros")).toContain(
+        "turbo trace: the options of the transformer packages/macros/support/reads.js name the directory packages/macros/macros, and packages/macros/macros/m.js below it changed: running every test"
+      );
+      expect(logOf(output, "macrosheld")).not.toContain("running every test");
+      expect(logOf(output, "rootschema")).toContain(
+        "turbo trace: `transform` names schema, which the selection did not read from the configuration: running every test"
+      );
+      for (const name of ["sharedschema", "wrapping"]) {
+        expect(logOf(output, name)).toContain(
+          "turbo trace: `transform` names packages/shared/defs, which the selection did not read from the configuration: running every test"
+        );
+      }
       expect(logOf(output, "optioned")).toContain(
         "turbo trace: `transform` names packages/optioned/support/plugin.js, which the selection did not read from the configuration: running every test"
       );

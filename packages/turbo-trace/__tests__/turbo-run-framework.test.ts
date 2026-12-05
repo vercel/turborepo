@@ -434,6 +434,60 @@ module.exports = ({ dir }) => (custom) => async () => ({
       );
     });
 
+    it("keeps every file when a file of the directory of pages changes", () => {
+      // The options that the framework hands the transformer name the
+      // directory of the pages. A change outside it narrows the run (the
+      // test above); with a change of a page, what the transformer reads
+      // there is not what it read before.
+      git("stash", "--quiet");
+      try {
+        writeFileSync(
+          join(repo, "apps/web/pages/index.js"),
+          "module.exports = 2;\n"
+        );
+        rmSync(join(repo, "ran"), { force: true });
+        const result = spawnSync(
+          turbo ?? "turbo",
+          ["run", "test", "--filter=web", "--force", "--output-logs=full"],
+          {
+            cwd: repo,
+            encoding: "utf8",
+            env: {
+              PATH: process.env.PATH,
+              HOME: process.env.HOME,
+              CI: "1",
+              TURBO_SCM_BASE: "HEAD",
+              TURBO_TELEMETRY_DISABLED: "1",
+              DO_NOT_TRACK: "1"
+            },
+            timeout: 300_000
+          }
+        );
+        const output = result.stdout + result.stderr;
+        const ran = existsSync(join(repo, "ran"))
+          ? readFileSync(join(repo, "ran"), "utf8")
+              .trim()
+              .split("\n")
+              .map((line) => /test\/([ab])\.test/.exec(line)?.[1])
+              .sort()
+          : [];
+        expect({ status: result.status, ran }).toEqual({
+          status: 0,
+          ran: ["a", "b"]
+        });
+        expect(output).toContain(
+          "affected tests: web#test runs 0 of 2 test files"
+        );
+        expect(output).toContain(
+          "turbo trace: the options of the transformer apps/web/tools/jest-transformer.js name the directory apps/web/pages, and apps/web/pages/index.js below it changed: running every test"
+        );
+      } finally {
+        git("checkout", "--quiet", ".");
+        git("stash", "pop", "--quiet");
+        rmSync(join(repo, "ran"), { force: true });
+      }
+    });
+
     it("runs every test of the applications for a change of the reporter and of the file for browsers", () => {
       git("stash", "--quiet");
       const narrowed: Record<string, string | undefined> = {};

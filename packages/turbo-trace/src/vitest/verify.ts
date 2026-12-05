@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { realpathSync } from "node:fs";
-import type { Selection } from "../selection";
+import type { Assumptions, Selection } from "../selection";
 import {
   at,
   canonical,
@@ -263,6 +263,40 @@ export function viteConditions(
 }
 
 /**
+ * Why vite can enter a package of the repository through another file than
+ * the selection followed, if it can: a package without `exports` is entered
+ * through the first field of vite's lists of main fields that its manifest
+ * has (`resolve.mainFields`, `ssr.resolve.mainFields`, those of each
+ * environment of vite 6 and later), and then through `main`. The selection
+ * follows the file behind each field the document names (`mainFields`;
+ * `main` alone in a document that names none). A field of vite's lists
+ * that is not among them keeps every test file.
+ */
+export function mainFieldsDiffer(
+  assumptions: Assumptions,
+  vite: Record<string, unknown> | undefined
+): string | undefined {
+  const followed = new Set(assumptions.mainFields ?? ["main"]);
+  const keys = ["resolve.mainFields", "ssr.resolve.mainFields"];
+  const environments = at(vite, "environments");
+  if (typeof environments === "object" && environments !== null) {
+    for (const name of Object.keys(environments).sort()) {
+      keys.push(`environments.${name}.resolve.mainFields`);
+    }
+  }
+  for (const key of keys) {
+    const fields = at(vite, key);
+    const other = Array.isArray(fields)
+      ? fields.find((field) => !followed.has(String(field)))
+      : undefined;
+    if (other !== undefined) {
+      return `vite enters packages through the field \`${String(other)}\` of their manifests (\`${key}\`), which the selection does not follow for the packages of the repository`;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Why the resolved configuration `config` of a project, with vite's
  * (`vite`), is not the one the selection read, if it is not: it names a
  * file or a directory of the repository that the document does not list,
@@ -316,7 +350,9 @@ export function projectReadingDiffers(
       config,
       vite,
       readingOf(selection, selection.assumptions, [root, process.cwd()])
-    ) ?? conditionsDiffer(selection.assumptions, viteConditions(config, vite))
+    ) ??
+    conditionsDiffer(selection.assumptions, viteConditions(config, vite)) ??
+    mainFieldsDiffer(selection.assumptions, vite)
   );
 }
 

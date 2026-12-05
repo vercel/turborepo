@@ -844,6 +844,10 @@ export interface Reading {
   inputs: ReadonlySet<string>;
   /** The directories of `Assumptions.directories`. */
   directories: ReadonlySet<string>;
+  /** The directory of the task's package (`Assumptions.cwd`). */
+  package?: string;
+  /** `Assumptions.changed`: the changed files of that package, if said. */
+  changed?: readonly string[];
 }
 
 /** The reading of the run of `assumptions`, with `bases` for relative paths. */
@@ -856,7 +860,9 @@ export function readingOf(
     root: real(selection.root),
     bases: [...new Set(bases.map((base) => resolve(base)))],
     inputs: new Set(assumptions.inputs),
-    directories: new Set(assumptions.directories)
+    directories: new Set(assumptions.directories),
+    package: assumptions.cwd,
+    changed: assumptions.changed
   };
 }
 

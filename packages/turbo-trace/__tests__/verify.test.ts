@@ -53,6 +53,7 @@ import {
   HARMLESS_KEYS,
   readingDiffers as vitestReadingDiffers,
   thresholdsChecked as vitestThresholds,
+  mainFieldsDiffer,
   viteConditions
 } from "../src/vitest/verify";
 
@@ -100,7 +101,8 @@ const document = (over: Record<string, unknown> = {}) => ({
       inputs: ["packages/a/vitest.config.ts"],
       directories: [],
       conditions: ["node", "import", "require", "default"],
-      conditionNames: []
+      conditionNames: [],
+      mainFields: ["browser", "module", "jsnext:main", "jsnext", "main"]
     }
   },
   ...over
@@ -1526,10 +1528,19 @@ describe("what the selection does not follow, in a run", () => {
     conditions: ["node", "import", "require", "default"],
     conditionNames
   });
-  const reading = (inputs: string[] = []) =>
+  const reading = (
+    inputs: string[] = [],
+    directories: string[] = [],
+    changed?: string[]
+  ) =>
     readingOf(
       select("jest"),
-      { ...assumed([]), inputs: [...assumed([]).inputs, ...inputs] },
+      {
+        ...assumed([]),
+        inputs: [...assumed([]).inputs, ...inputs],
+        directories: [...assumed([]).directories, ...directories],
+        changed
+      },
       [dir()]
     );
 
@@ -1707,6 +1718,56 @@ describe("what the selection does not follow, in a run", () => {
     expect(conditionsDiffer(assumed(["module"]), node)).toContain("`module`");
   });
 
+  it("is a main field of vite that the selection does not follow", () => {
+    const followed = {
+      ...assumed([]),
+      mainFields: ["browser", "module", "jsnext:main", "jsnext", "main"]
+    };
+    // The lists of vite 5 and of vite 6 and later, and one of the user.
+    for (const vite of [
+      {},
+      {
+        resolve: { mainFields: ["browser", "module", "jsnext:main", "jsnext"] }
+      },
+      {
+        resolve: { mainFields: ["module", "jsnext:main", "jsnext"] },
+        ssr: { resolve: { mainFields: ["browser", "module", "main"] } },
+        environments: {
+          client: { resolve: { mainFields: ["browser", "module"] } },
+          ssr: { resolve: { mainFields: ["module"] } }
+        }
+      }
+    ]) {
+      expect(mainFieldsDiffer(followed, vite)).toBeUndefined();
+    }
+    expect(
+      mainFieldsDiffer(followed, {
+        resolve: { mainFields: ["source", "main"] }
+      })
+    ).toBe(
+      "vite enters packages through the field `source` of their manifests (`resolve.mainFields`), which the selection does not follow for the packages of the repository"
+    );
+    expect(
+      mainFieldsDiffer(followed, {
+        ssr: { resolve: { mainFields: ["svelte"] } }
+      })
+    ).toContain("`svelte` of their manifests (`ssr.resolve.mainFields`)");
+    expect(
+      mainFieldsDiffer(followed, {
+        environments: { edge: { resolve: { mainFields: ["worker"] } } }
+      })
+    ).toContain("(`environments.edge.resolve.mainFields`)");
+    // A document that names no field: the selection went by `main` alone.
+    expect(
+      mainFieldsDiffer(assumed([]), { resolve: { mainFields: ["main"] } })
+    ).toBeUndefined();
+    expect(
+      mainFieldsDiffer(assumed([]), {
+        resolve: { mainFields: ["module", "main"] }
+      })
+    ).toContain("`module`");
+  });
+
   it("is the condition set of a jest environment, also one a test file names", () => {
     const plain = join(dir(), "a.test.js");
     const environment = (name: string, options = {}) => ({
@@ -1803,8 +1864,10 @@ describe("what the selection does not follow, in a run", () => {
     ).toContain("`transform` names packages/a/pages");
   });
 
-  it("is not a directory in the options of a transformer of the repository that the selection read", () => {
+  it("is not an unchanged directory of the package in the options of a transformer that the selection read", () => {
     mkdirSync(join(dir(), "pages"), { recursive: true });
+    mkdirSync(join(repo, "packages/b/pages"), { recursive: true });
+    mkdirSync(join(repo, "schema"), { recursive: true });
     file("packages/a/tools/transformer.js");
     file("packages/a/tools/plugin.js");
     const transformer = join(dir(), "tools/transformer.js");
@@ -1821,46 +1884,105 @@ describe("what the selection does not follow, in a run", () => {
       jsConfig: { compilerOptions: { paths: { "@/*": ["./pages/*"] } } },
       resolvedBaseUrl: { baseUrl: dir(), isImplicit: true }
     };
-    const read = reading(["packages/a/tools/transformer.js"]);
-    expect(jestReadingDiffers(config(directories), read)).toBeUndefined();
+    const listed = ["packages/a/tools/transformer.js"];
+    const read = (changed?: string[], more: string[] = []) =>
+      reading(listed, more, changed);
+    // No file at or below the directory changed: what the transformer
+    // reads there is what it read before. The directory of the package
+    // itself is one the document lists.
+    for (const changed of [
+      [],
+      ["packages/a/src/index.js", "packages/a/pages-old/a.js"]
+    ]) {
+      expect(
+        jestReadingDiffers(config(directories), read(changed))
+      ).toBeUndefined();
+    }
+    // A file below it changed, is new or is deleted: every test is kept,
+    // and the line names the directory.
+    for (const changed of [
+      ["packages/a/pages/index.js"],
+      ["packages/a/pages/deep/er/data.graphql"],
+      ["packages/a/pages"]
+    ]) {
+      expect(jestReadingDiffers(config(directories), read(changed))).toBe(
+        `the options of the transformer packages/a/tools/transformer.js name the directory packages/a/pages, and ${changed[0]} below it changed`
+      );
+    }
+    // A directory of the package that is deleted with what it held.
+    expect(
+      jestReadingDiffers(
+        config({ dir: join(dir(), "macros") }),
+        read(["packages/a/macros/m.js"])
+      )
+    ).toBe(
+      "the options of the transformer packages/a/tools/transformer.js name packages/a/macros, and packages/a/macros/m.js changed"
+    );
+    expect(
+      jestReadingDiffers(config({ dir: join(dir(), "macros") }), read([]))
+    ).toBeUndefined();
+    // A document that does not say what changed accepts no directory.
+    expect(jestReadingDiffers(config(directories), read())).toContain(
+      "`transform` names packages/a/pages"
+    );
+    // A directory outside the package must be listed, changed or not: of
+    // another package, at the root of the repository.
+    for (const [outside, path] of [
+      [join(repo, "packages/b/pages"), "packages/b/pages"],
+      [join(repo, "schema"), "schema"],
+      [realpathSync(repo), "."]
+    ]) {
+      expect(jestReadingDiffers(config({ dir: outside }), read([]))).toContain(
+        `\`transform\` names ${path}, which the selection did not read`
+      );
+      if (path !== ".") {
+        expect(
+          jestReadingDiffers(config({ dir: outside }), read([], [path]))
+        ).toBeUndefined();
+      }
+    }
     // The selection did not read the transformer: its options are looked at
     // like every string, and it is named itself.
-    expect(jestReadingDiffers(config(directories), reading())).toContain(
-      "`transform` names packages/a/"
-    );
-    expect(jestReadingDiffers(config({}), reading())).toContain(
+    expect(
+      jestReadingDiffers(config(directories), reading([], [], []))
+    ).toContain("`transform` names packages/a/");
+    expect(jestReadingDiffers(config({}), reading([], [], []))).toContain(
       "`transform` names packages/a/tools/transformer.js"
     );
-    // A file that the options name is read by someone: it must be listed.
+    // A file that the options name is read by someone: it must be listed,
+    // whatever changed.
     const plugin = { plugins: [join(dir(), "tools/plugin.js")] };
     expect(
-      jestReadingDiffers(config({ ...directories, ...plugin }), read)
+      jestReadingDiffers(config({ ...directories, ...plugin }), read([]))
     ).toContain("`transform` names packages/a/tools/plugin.js");
     expect(
       jestReadingDiffers(
         config(plugin),
-        reading([
-          "packages/a/tools/transformer.js",
-          "packages/a/tools/plugin.js"
-        ])
+        reading([...listed, "packages/a/tools/plugin.js"], [], [])
       )
     ).toBeUndefined();
-    // An installed transformer that is not the one of Next.js, and a
-    // directory that is listed as a file's: looked at as before.
+    // An installed transformer that is not the one of Next.js: looked at
+    // as before.
     file("node_modules/other/index.js");
     expect(
       jestReadingDiffers(
         config(directories, join(repo, "node_modules/other/index.js")),
-        read
+        read([])
       )
     ).toContain("`transform` names packages/a/pages");
-    // Another key of the configuration with the same directory.
-    expect(
-      jestReadingDiffers(
-        { ...config(directories), modulePaths: [join(dir(), "pages")] },
-        read
-      )
-    ).toContain("`modulePaths`");
+    // Other keys of the configuration with the same directory: code is
+    // found there, and no list of changes accepts it.
+    for (const [key, value] of [
+      ["modulePaths", [join(dir(), "pages")]],
+      ["setupFiles", [join(dir(), "pages")]],
+      ["resolver", join(dir(), "pages")],
+      ["testEnvironment", join(dir(), "pages")],
+      ["globals", { dir: join(dir(), "pages") }]
+    ] as const) {
+      expect(
+        jestReadingDiffers({ ...config(directories), [key]: value }, read([]))
+      ).toContain(`\`${key}\``);
+    }
   });
 
   it("is not the directory of the run in the options of the test environment", () => {
