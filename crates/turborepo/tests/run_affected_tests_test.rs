@@ -941,3 +941,365 @@ fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run() {
         "{full}"
     );
 }
+
+/// The test files that the document of `task` lists as not selected, in a
+/// dry run of `turbo run test` with `env`: the files its runner drops. Empty
+/// when the task is handed no document.
+fn dropped(dir: &Path, task: &str, env: &[(&str, &str)]) -> Vec<String> {
+    let output = turbo(dir, &["run", "test", "--dry-run=json"], env);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    let planned = json["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|planned| planned["taskId"] == task)
+        .unwrap_or_else(|| panic!("no task {task}"));
+    let Some(path) = planned["testSelection"]["path"].as_str() else {
+        return Vec::new();
+    };
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    document["unselected"]
+        .as_array()
+        .expect("unselected")
+        .iter()
+        .map(|file| file.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Replaces `from` with `to` in `file`.
+fn replace(dir: &Path, file: &str, from: &str, to: &str) {
+    let text = fs::read_to_string(dir.join(file)).unwrap();
+    assert!(text.contains(from), "{file} holds {from}");
+    write(dir, file, &text.replacen(from, to, 1));
+}
+
+/// A second jest configuration of `packages/math` that loads the plugin and
+/// a setup file of its own, for the same test files.
+fn second_configuration(dir: &Path) {
+    write(
+        dir,
+        "packages/math/jest.alt.config.js",
+        &format!(
+            "{JEST_WITH_PLUGIN}module.exports = withTurboTrace({{ testEnvironment: \"node\", \
+             testMatch: [\"<rootDir>/test/**/*.test.js\"], setupFilesAfterEnv: \
+             [\"<rootDir>/alt-setup.js\"] }});\n"
+        ),
+    );
+    write(
+        dir,
+        "packages/math/alt-setup.js",
+        "global.ALT = \"good\";\n",
+    );
+}
+
+/// The script names another configuration in a way jest reads and the
+/// reader of the command does not: bundled short options, `-c=`, a quoted
+/// option. Such a task runs as it is, with the hash it has without the
+/// plugin. With real jest 29.7.0 a change of the second configuration's
+/// setup file that fails every test left the task green: 0 of 3 files ran.
+#[test]
+#[ignore = "g-rev2: `jest -ic x`, `jest -c=x` and `jest \"--config\" x` name another configuration \
+            and the task is narrowed with the selection of the package's own"]
+fn another_configuration_named_in_other_ways_narrows_nothing() {
+    for script in [
+        "jest -ic jest.alt.config.js",
+        "jest -c=jest.alt.config.js",
+        "jest \\\"--config\\\" jest.alt.config.js",
+    ] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        replace(
+            dir,
+            "packages/math/package.json",
+            "\"test\": \"jest\"",
+            &format!("\"test\": \"{script}\""),
+        );
+        second_configuration(dir);
+        commit(dir);
+        write(dir, "packages/math/alt-setup.js", "global.ALT = \"bad\";\n");
+
+        let narrowed = plan(dir, &[]);
+        let full = full_plan(dir);
+        assert!(
+            !narrowed.selections.contains_key("math#test"),
+            "{script}: {:?}",
+            narrowed.selections
+        );
+        assert_eq!(
+            narrowed.hash("math#test"),
+            full.hash("math#test"),
+            "{script}"
+        );
+    }
+}
+
+/// The script hands jest a setup file (`--setupFilesAfterEnv`): every test
+/// file of the package runs with it. `turbo run -- --setupFilesAfterEnv x`
+/// narrows nothing; the same argument in the script does. With real jest a
+/// change of the setup file that fails every test left the task green.
+#[test]
+#[ignore = "g-rev2: a setup file the script hands jest changes and no test file of the task runs"]
+fn a_changed_setup_file_of_the_command_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "packages/math/package.json",
+        "\"test\": \"jest\"",
+        "\"test\": \"jest --setupFilesAfterEnv ./extra-setup.js\"",
+    );
+    write(
+        dir,
+        "packages/math/extra-setup.js",
+        "global.EXTRA = \"good\";\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/extra-setup.js",
+        "global.EXTRA = \"bad\";\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// The script preloads a module into the runner (`NODE_OPTIONS=--require`).
+#[test]
+#[ignore = "g-rev2: a module the script preloads with NODE_OPTIONS changes and no test file of the \
+            task runs"]
+fn a_changed_preloaded_module_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "packages/math/package.json",
+        "\"test\": \"jest\"",
+        "\"test\": \"NODE_OPTIONS=--require=./pre.js jest\"",
+    );
+    write(
+        dir,
+        "packages/math/pre.js",
+        "process.env.PRELOADED = \"good\";\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/pre.js",
+        "process.env.PRELOADED = \"bad\";\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// jest transforms every file with babel-jest, which reads the package's
+/// `babel.config.js`. The file is an input of the task: without the plugin
+/// its change runs every test.
+#[test]
+#[ignore = "g-rev2: the package's babel.config.js changes and no test file of the task runs"]
+fn a_changed_babel_configuration_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/babel.config.js",
+        "module.exports = { plugins: [] };\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/babel.config.js",
+        "module.exports = { plugins: [() => ({ visitor: { NumericLiteral(path) { path.node.value \
+         += 1; } } })] };\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// The runner of the root package collects the test files of every package
+/// and runs them with a setup file of its own. The document of the root's
+/// task lists the test files of the packages, selected as tests of their
+/// own packages' runners. The same holds for a package inside a package.
+#[test]
+#[ignore = "g-rev2: the root runner's setup file changes and the test files of the packages it \
+            collects are dropped"]
+fn a_runner_that_collects_the_tests_of_other_packages_runs_them_for_its_own_setup() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "package.json",
+        "\"private\": true,",
+        "\"private\": true,\n  \"scripts\": { \"test\": \"jest\" },",
+    );
+    replace(
+        dir,
+        "turbo.json",
+        "\"test\": {}",
+        "\"test\": {},\n    \"//#test\": {}",
+    );
+    write(
+        dir,
+        "jest.config.js",
+        &format!(
+            "{JEST_WITH_PLUGIN}module.exports = withTurboTrace({{ testEnvironment: \"node\", \
+             testMatch: [\"<rootDir>/packages/*/test/**/*.test.js\"], setupFilesAfterEnv: \
+             [\"<rootDir>/root-setup.js\"] }});\n"
+        ),
+    );
+    write(dir, "root-setup.js", "global.FLAG = \"good\";\n");
+    commit(dir);
+    write(dir, "root-setup.js", "global.FLAG = \"bad\";\n");
+
+    let dropped = dropped(dir, "//#test", &[]);
+    assert!(
+        !dropped
+            .iter()
+            .any(|file| file.starts_with("packages/math/")),
+        "{dropped:?}"
+    );
+}
+
+/// A test of `math` loads the build output of `dates` (`main` is
+/// `dist/index.js`, written by the `build` script, ignored by git), and the
+/// task depends on `^build`. A change of the source of `dates` gives the
+/// task of `math` another hash, and without the plugin every test of it
+/// runs after the build. With real jest the task stayed green with 0 of 3
+/// files, with the output present and with it absent.
+#[test]
+#[ignore = "g-rev2: a test that loads the build output of a changed dependency (dependsOn ^build) \
+            is dropped"]
+fn a_test_of_the_build_output_of_a_changed_dependency_runs() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "packages/dates/package.json",
+        "\"scripts\": {",
+        "\"main\": \"dist/index.js\",\n  \"scripts\": {\n    \"build\": \"node build.js\",",
+    );
+    write(
+        dir,
+        "packages/dates/build.js",
+        "const fs = require(\"node:fs\");\nfs.mkdirSync(\"dist\", { recursive: true \
+         });\nfs.copyFileSync(\"src/day.js\", \"dist/index.js\");\n",
+    );
+    replace(
+        dir,
+        "packages/math/package.json",
+        "\"devDependencies\": {",
+        "\"dependencies\": { \"dates\": \"*\" },\n  \"devDependencies\": {",
+    );
+    write(
+        dir,
+        "packages/math/test/day.test.js",
+        "const { day } = require(\"dates\");\ntest(\"day\", () => { expect(day(new \
+         Date(0))).toBe(4); });\n",
+    );
+    replace(
+        dir,
+        "turbo.json",
+        "\"test\": {}",
+        "\"test\": { \"dependsOn\": [\"^build\"] },\n    \"build\": { \"outputs\": [\"dist/**\"] }",
+    );
+    let ignored = fs::read_to_string(dir.join(".gitignore")).unwrap();
+    write(dir, ".gitignore", &format!("{ignored}dist/\n"));
+    // As after an install and a build.
+    std::os::unix::fs::symlink("../packages/dates", dir.join("node_modules/dates")).unwrap();
+    fs::create_dir_all(dir.join("packages/dates/dist")).unwrap();
+    fs::copy(
+        dir.join("packages/dates/src/day.js"),
+        dir.join("packages/dates/dist/index.js"),
+    )
+    .unwrap();
+    commit(dir);
+    edit(dir, "packages/dates/src/day.js");
+
+    let dropped = dropped(dir, "math#test", &[]);
+    assert!(
+        !dropped.contains(&"packages/math/test/day.test.js".to_owned()),
+        "{dropped:?}"
+    );
+}
+
+/// The task declares an environment variable (`env`), and the run has
+/// another value for it than the runs before: the task's hash changes, and
+/// without the plugin every test runs with the new value. The selection is
+/// made from the changed files alone. With real jest a test that fails for
+/// the new value did not run (0 of 3 files) and the task was cached green.
+#[test]
+#[ignore = "g-rev2: a task whose declared environment variable has a new value runs only the tests \
+            of the changed files"]
+fn a_declared_environment_variable_is_not_a_file_change() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "turbo.json",
+        "\"test\": {}",
+        "\"test\": { \"env\": [\"MODE\"] }",
+    );
+    commit(dir);
+    edit(dir, "packages/dates/src/day.js");
+
+    let before = plan(dir, &[("MODE", "a"), ("TURBO_AFFECTED_TESTS", "0")]);
+    let after = plan(dir, &[("MODE", "b"), ("TURBO_AFFECTED_TESTS", "0")]);
+    assert_ne!(before.hash("math#test"), after.hash("math#test"));
+    // No result exists for `MODE=b`: nothing says the tests pass with it.
+    assert_eq!(
+        dropped(dir, "math#test", &[("MODE", "b")]),
+        Vec::<String>::new()
+    );
+}
+
+/// As `a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run`,
+/// for the tasks the run does not narrow itself: with pass-through
+/// arguments, and with a script that names a configuration. The runner
+/// reads the user's selection all the same.
+#[test]
+#[ignore = "g-rev2: with pass-through arguments or a named configuration the user's selection \
+            reaches the runner and the task keeps the hash of a full run"]
+fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run_of_a_task_left_alone() {
+    for named in [false, true] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        let mut args = vec!["run", "test", "--filter=math"];
+        if named {
+            replace(
+                dir,
+                "packages/math/package.json",
+                "\"test\": \"jest\"",
+                "\"test\": \"jest --config jest.alt.config.js\"",
+            );
+            second_configuration(dir);
+            commit(dir);
+        } else {
+            args.extend_from_slice(&["--", "--ci"]);
+        }
+        let document = cache_home(dir).join("selection.json");
+        write(
+            dir,
+            ".git/trace-cache-home/selection.json",
+            "{\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[\"packages/math/test/add.\
+             test.js\"],\"unselected\":[\"packages/math/test/mul.test.js\"],\"total\":2}\n",
+        );
+        let run = |env: &[(&str, &str)]| {
+            let output = turbo(dir, &args, env);
+            let log = combined(&output);
+            assert!(output.status.success(), "run failed: {log}");
+            log
+        };
+
+        let narrowed = run(&[("TURBO_TRACE_SELECTION", document.to_str().unwrap())]);
+        assert!(narrowed.contains("cache miss"), "{narrowed}");
+        assert!(
+            narrowed.contains("\"unselected\":[\"packages/math/test/mul.test.js\"]"),
+            "the runner reads the user's selection: {narrowed}"
+        );
+        // The same files, and every test.
+        let full = run(&[]);
+        assert!(full.contains("cache miss"), "named={named}: {full}");
+    }
+}
