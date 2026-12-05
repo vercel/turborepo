@@ -803,6 +803,14 @@ expression: "render(&set, &root, &[\"nx\", \"task\"])"
   ],
   "spec": {
     "inputs": [
+      "apps/web/.browserslistrc",
+      "apps/web/babel.config.cjs",
+      "apps/web/babel.config.cts",
+      "apps/web/babel.config.js",
+      "apps/web/babel.config.json",
+      "apps/web/babel.config.mjs",
+      "apps/web/babel.config.ts",
+      "apps/web/browserslist",
       "apps/web/jest.config.cjs",
       "apps/web/jest.config.cts",
       "apps/web/jest.config.js",
@@ -834,6 +842,11 @@ expression: "render(&set, &root, &[\"nx\", \"task\"])"
         "dir": "apps/web",
         "pattern": "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,node}",
         "reason": "jest test files"
+      },
+      {
+        "dir": "apps/web",
+        "pattern": "**/.babelrc*",
+        "reason": "file-relative Babel configuration"
       },
       {
         "dir": "apps/web",

@@ -6,6 +6,14 @@ $ jest -c jest.unit.config.js
 # jest [jest] Full
 {
   "inputs": [
+    ".browserslistrc",
+    "babel.config.cjs",
+    "babel.config.cts",
+    "babel.config.js",
+    "babel.config.json",
+    "babel.config.mjs",
+    "babel.config.ts",
+    "browserslist",
     "jest.config.cjs",
     "jest.config.cts",
     "jest.config.js",
@@ -28,6 +36,11 @@ $ jest -c jest.unit.config.js
     }
   ],
   "memberships": [
+    {
+      "dir": ".",
+      "pattern": "**/.babelrc*",
+      "reason": "file-relative Babel configuration"
+    },
     {
       "dir": "src",
       "pattern": "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,node}",

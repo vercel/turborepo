@@ -664,6 +664,14 @@ fn build_project(
         ..GlobalInputs::default()
     };
     env_file_inputs(r, &root, &mut global);
+    // `test.css`: style sheets are processed, with the configuration PostCSS finds
+    // by itself.
+    if !matches!(
+        r.get("test.css"),
+        None | Some(ConfigVal::Null | ConfigVal::Bool(false))
+    ) {
+        crate::transformcfg::add_css_inputs(&root, &mut global);
+    }
     for (field, role) in [
         ("test.setupFiles", InputRole::SetupFile),
         ("test.globalSetup", InputRole::GlobalSetup),

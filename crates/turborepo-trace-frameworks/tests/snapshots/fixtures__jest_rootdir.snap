@@ -53,6 +53,14 @@ expression: r.json()
           ],
           "edges": [],
           "probes": [
+            "<fixture>/babel.config.js",
+            "<fixture>/babel.config.cjs",
+            "<fixture>/babel.config.mjs",
+            "<fixture>/babel.config.json",
+            "<fixture>/babel.config.cts",
+            "<fixture>/babel.config.ts",
+            "<fixture>/.browserslistrc",
+            "<fixture>/browserslist",
             "<fixture>/config/jest.config.js",
             "<fixture>/config/jest.config.ts",
             "<fixture>/config/jest.config.cjs",
@@ -61,6 +69,11 @@ expression: r.json()
             "<fixture>/config/jest.config.json"
           ],
           "memberships": [
+            {
+              "dir": "<fixture>",
+              "pattern": "**/.babelrc*",
+              "reason": "file-relative Babel configuration"
+            },
             {
               "dir": "<fixture>/src",
               "pattern": "**/__mocks__/**",
