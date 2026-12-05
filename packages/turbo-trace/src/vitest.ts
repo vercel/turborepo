@@ -8,7 +8,12 @@ import {
   report
 } from "./selection";
 import type { Selection } from "./selection";
-import { comparing, runDiffers } from "./vitest/verify";
+import {
+  comparing,
+  projectReadingDiffers,
+  runDiffers,
+  thresholdsChecked
+} from "./vitest/verify";
 import type { Vitest } from "./vitest/verify";
 
 interface TestConfig {
@@ -70,11 +75,12 @@ const verdicts = new WeakMap<object, Promise<string | undefined>>();
 
 function verdict(
   selection: Selection,
-  vitest: Vitest
+  vitest: Vitest,
+  vouched: string[]
 ): Promise<string | undefined> {
   let known = verdicts.get(vitest);
   if (!known) {
-    known = runDiffers(selection, vitest)
+    known = runDiffers(selection, vitest, vouched)
       .catch(
         (error) =>
           `the run cannot be compared with the one the selection was made for (${error})`
@@ -90,6 +96,65 @@ function verdict(
   return known;
 }
 
+/** Whether `version` of vitest calls `configureVitest` (3.1 and later). */
+const configures = (version: number[] | undefined): boolean =>
+  !version || version[0] > 3 || (version[0] === 3 && version[1] >= 1);
+
+interface Project {
+  config: Required<TestConfig>;
+  vite?: { config: Record<string, unknown> };
+  globTestFiles?: (
+    ...args: unknown[]
+  ) => Promise<{ testFiles: string[]; typecheckTestFiles: string[] }>;
+}
+
+/**
+ * Makes `project` leave out the dropped test files when it collects its
+ * files, after every pattern and filter of the run. Only when the project
+ * collected a file that is dropped does a run without test files pass
+ * (`passWithNoTests`): a run that finds none by itself fails as it does
+ * without the plugin.
+ */
+function dropCollected(
+  selection: Selection,
+  project: Project,
+  vitest: { config: TestConfig }
+): boolean {
+  const collect = project.globTestFiles;
+  if (typeof collect !== "function") {
+    return false;
+  }
+  project.globTestFiles = async function (this: unknown, ...args: unknown[]) {
+    const found = await collect.apply(this, args);
+    const testFiles = found.testFiles.filter(
+      (file) => !selection.dropped.has(inRepository(selection, file))
+    );
+    if (testFiles.length < found.testFiles.length) {
+      vitest.config.passWithNoTests = true;
+    }
+    const { dir, root } = project.config;
+    report(
+      selection,
+      "vitest",
+      dir || root,
+      testFiles.length,
+      found.testFiles.length
+    );
+    return { ...found, testFiles };
+  };
+  return true;
+}
+
+/** What the plugin can be told. */
+export interface TurboTraceOptions {
+  /**
+   * Installed packages that the run may preload (`node --require`,
+   * `--import`) without the selection knowing them. Naming one says that it
+   * reads nothing of the repository that a test depends on.
+   */
+  preloads?: string[];
+}
+
 /**
  * A Vite plugin that makes vitest run only the test files of the selection
  * named by `TURBO_TRACE_SELECTION`. It does nothing without the variable, and
@@ -99,10 +164,9 @@ function verdict(
  * where the plugin can see that the run is that one: in `configureVitest`
  * (vitest 3.1 and later), on the resolved configuration.
  */
-export function turboTrace() {
+export function turboTrace(options: TurboTraceOptions = {}) {
   const selection = () =>
     process.env.VITEST ? loadSelection("vitest") : undefined;
-  let done = false;
   return {
     name: "turbo-trace",
     config(config: { root?: string; test?: TestConfig }) {
@@ -113,18 +177,19 @@ export function turboTrace() {
       }
       const test = (config.test ??= {});
       const root = resolve(test.root ?? config.root ?? "");
-      if (active.version >= 3) {
-        const version = vitestVersion(root);
-        if (
-          version &&
-          (version[0] < 3 || (version[0] === 3 && version[1] < 1))
-        ) {
-          keepEverything(
-            `vitest ${version.join(".")} does not show a plugin its resolved configuration (3.1 and later do)`
-          );
-        }
+      const version = vitestVersion(root);
+      // Vitest 3.1 and later: in `configureVitest`.
+      if (configures(version)) {
         return;
       }
+      if (active.version >= 3) {
+        keepEverything(
+          `vitest ${version?.join(".")} does not show a plugin its resolved configuration (3.1 and later do)`
+        );
+        return;
+      }
+      // Before the files are collected, a run that finds no test file by
+      // itself cannot be told from one in which every file is dropped.
       test.passWithNoTests = true;
       try {
         // Setting `exclude` replaces vitest's defaults, and they differ
@@ -134,31 +199,52 @@ export function turboTrace() {
             .configDefaults.exclude
         ];
       } catch {
-        // Not found (vite-plus brings its own vitest): `configureVitest`.
         return;
       }
       drop(active, resolve(root, test.dir ?? ""), test.exclude);
-      done = true;
     },
     // Vitest 3.1 and later: the resolved configuration, with the defaults.
     async configureVitest(context: {
-      project: { config: Required<TestConfig> };
+      project: Project;
       vitest: Vitest & { config: TestConfig };
     }) {
       const active = selection();
       if (!active) {
         return;
       }
-      if (active.version >= 3) {
-        if ((await verdict(active, context.vitest)) !== undefined) {
-          return;
+      const why =
+        active.version >= 3
+          ? await verdict(active, context.vitest, options.preloads ?? [])
+          : thresholdsChecked(context.vitest.config);
+      if (why !== undefined) {
+        if (active.version < 3) {
+          keepEverything(why);
         }
-      } else if (done) {
-        context.vitest.config.passWithNoTests = true;
         return;
       }
-      // A project's `passWithNoTests` is not read: the run has one, and with
-      // every file of every project dropped vitest would fail.
+      if (active.version >= 3) {
+        // What this project's configuration names, against what the
+        // selection read of the run's.
+        let unread: string | undefined;
+        try {
+          unread = projectReadingDiffers(
+            active,
+            context.project.config as unknown as Record<string, unknown>,
+            context.project.vite?.config
+          );
+        } catch (error) {
+          unread = `the configuration cannot be looked at (${error})`;
+        }
+        if (unread !== undefined) {
+          keepEverything(unread);
+          return;
+        }
+      }
+      if (dropCollected(active, context.project, context.vitest)) {
+        return;
+      }
+      // A vitest whose projects do not collect in the known way: the
+      // dropped files are excluded, before anything is collected.
       context.vitest.config.passWithNoTests = true;
       const { dir, exclude, root } = context.project.config;
       drop(active, dir || root, exclude);

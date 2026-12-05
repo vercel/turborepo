@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
 import type { Selection } from "../selection";
 import {
   at,
@@ -8,8 +9,11 @@ import {
   differingKeys,
   named,
   processDiffers,
-  same
+  readingOf,
+  same,
+  unread
 } from "../verify";
+import type { Reading } from "../verify";
 
 /** The key of vitest 5's resolved configuration that holds its projects. */
 const PROJECTS = "resolvedProjects";
@@ -88,6 +92,86 @@ export const HARMLESS_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Keys of vitest's resolved configuration whose strings are not looked at
+ * for files the selection did not read ([`unread`]):
+ *
+ * - where the run is (`root`, `dir`, `config`) and what names it (`name`);
+ * - patterns and filters that say which files are tests (`include`,
+ *   `exclude`, `includeSource`, the words of the command): they load
+ *   nothing;
+ * - what the runner's own process writes and reports (`cache`, `coverage`,
+ *   `outputFile`, `reporters`, `api`), and the files whose change makes a
+ *   watching vitest run again (`forceRerunTriggers`, `watchTriggerPatterns`).
+ *
+ * Every other key is looked at, also a harmless one of the comparison: a
+ * `pool` can be a file.
+ */
+export const NOT_READ_KEYS: ReadonlySet<string> = new Set([
+  "--",
+  "_cliFilters",
+  "api",
+  "cache",
+  "cliExclude",
+  "config",
+  "coverage",
+  "dir",
+  "exclude",
+  "filters",
+  "forceRerunTriggers",
+  "include",
+  "includeSource",
+  "name",
+  "outputFile",
+  "project",
+  "providedOptions",
+  "related",
+  "reporter",
+  "reporters",
+  PROJECTS,
+  "root",
+  "watchTriggerPatterns"
+]);
+
+/**
+ * Why the resolved configuration `config` of a project, with vite's
+ * `alias`, is not the one the selection read, if it is not: it names a file
+ * or a directory of the repository that the document does not list.
+ */
+export function readingDiffers(
+  config: Record<string, unknown>,
+  alias: unknown,
+  reading: Reading
+): string | undefined {
+  const missed =
+    unread(comparable(config), NOT_READ_KEYS, reading) ??
+    unread({ "resolve.alias": alias }, new Set(), reading);
+  return missed
+    ? `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`
+    : undefined;
+}
+
+/**
+ * [`readingDiffers`] for a project of the run whose selection is
+ * `selection`. `undefined` also when the document says nothing of the run:
+ * nothing is dropped then anyway.
+ */
+export function projectReadingDiffers(
+  selection: Selection,
+  config: Record<string, unknown>,
+  vite: Record<string, unknown> | undefined
+): string | undefined {
+  if (!selection.assumptions) {
+    return undefined;
+  }
+  const root = String(config.root ?? vite?.root ?? process.cwd());
+  return readingDiffers(
+    config,
+    at(vite, "resolve.alias"),
+    readingOf(selection, selection.assumptions, [root, process.cwd()])
+  );
+}
+
+/**
  * The values of vite's resolved configuration that decide what a module is
  * and where it is found.
  */
@@ -109,6 +193,51 @@ export const VITE_VALUES = [
 ];
 
 /**
+ * Keys of vite's resolved configuration that are not compared as they are:
+ *
+ * - `plugins`: compared by their names, and `test`: vitest's configuration
+ *   as it is written, which is compared in its resolved form;
+ * - `inlineConfig`: the options that vitest, or a program that starts it,
+ *   hands vite before vite resolves them. What they change is a resolved
+ *   value, and every resolved value is compared;
+ * - `webSocketToken`: a random token of one server.
+ *
+ * Every other key, also one this does not know, must be as in the run the
+ * selection was made for (vitest 3.1 to 5 resolve each of them alike for
+ * the run and for the configuration alone): a program that starts vitest
+ * with options of its own for vite changes one of them.
+ */
+export const VITE_NOT_COMPARED: ReadonlySet<string> = new Set([
+  "inlineConfig",
+  "plugins",
+  "test",
+  "webSocketToken"
+]);
+
+/**
+ * The keys of vite's resolved configuration, but [`VITE_NOT_COMPARED`],
+ * whose values differ between `expected` and `actual`. A value that cannot
+ * be compared differs.
+ */
+export function viteKeysDiffering(
+  expected: Record<string, unknown>,
+  actual: Record<string, unknown>
+): string[] {
+  return [...new Set([...Object.keys(expected), ...Object.keys(actual)])]
+    .sort()
+    .filter((key) => {
+      if (VITE_NOT_COMPARED.has(key)) {
+        return false;
+      }
+      try {
+        return !same(expected[key], actual[key]);
+      } catch {
+        return true;
+      }
+    });
+}
+
+/**
  * A resolved configuration of vitest in the form that is compared, without
  * the values below a compared key that are harmless: where vitest caches
  * what it transforms, whether the files of a browser run in parallel, and
@@ -122,7 +251,37 @@ export function comparable(
     typeof form[key] === "object" && form[key] !== null
       ? (form[key] as Record<string, Record<string, unknown> | undefined>)
       : {};
-  delete below("server").deps?.cacheDir;
+  const deps = below("server").deps;
+  delete deps?.cacheDir;
+  // The dependencies that are inlined or left to node: a module is one of
+  // them when any entry matches it, in whatever order vitest keeps them
+  // (the run sorts a list that a resolved configuration has as written).
+  for (const list of ["inline", "external"]) {
+    const entries = deps?.[list];
+    if (deps && Array.isArray(entries)) {
+      deps[list] = entries.map((entry) => JSON.stringify(entry)).sort();
+    }
+  }
+  // Vitest 3.2 lists a setup file here as a path and as a file URL in the
+  // run, and once in a configuration that is only resolved: the files, once.
+  if (deps && Array.isArray(deps.inlineFiles)) {
+    deps.inlineFiles = [
+      ...new Set(
+        deps.inlineFiles.map((file: unknown) => {
+          if (typeof file !== "string") {
+            return file;
+          }
+          try {
+            return realpathSync(
+              file.startsWith("file://") ? fileURLToPath(file) : file
+            );
+          } catch {
+            return file;
+          }
+        })
+      )
+    ].sort();
+  }
   delete (below("browser") as Record<string, unknown>).fileParallelism;
   if ("poolOptions" in form) {
     form.poolOptions = Object.fromEntries(
@@ -174,6 +333,28 @@ function resolved(answer: unknown): Resolved | undefined {
     : undefined;
 }
 
+/**
+ * Why no test file may be dropped for the coverage of the run, if none may:
+ * coverage is measured and a threshold is checked (also one for each file,
+ * one that is updated, `100`). With fewer test files less code is covered,
+ * and a threshold is then met or missed differently than in the run of
+ * every test.
+ */
+export function thresholdsChecked(
+  config: Record<string, unknown>
+): string | undefined {
+  const coverage = config.coverage as
+    | { enabled?: unknown; thresholds?: unknown }
+    | undefined;
+  const thresholds = coverage?.thresholds;
+  return coverage?.enabled &&
+    typeof thresholds === "object" &&
+    thresholds !== null &&
+    Object.keys(thresholds).length > 0
+    ? "coverage is measured against a threshold, which fewer test files would change"
+    : undefined;
+}
+
 let resolving = 0;
 
 /** Whether a configuration is being resolved for a comparison: the plugin does nothing in it. */
@@ -191,9 +372,10 @@ const pluginNames = (config: Record<string, unknown>): string[] =>
  */
 export async function runDiffers(
   selection: Selection,
-  vitest: Vitest
+  vitest: Vitest,
+  vouched: string[] = []
 ): Promise<string | undefined> {
-  const run = processDiffers(selection, "vitest");
+  const run = processDiffers(selection, "vitest", vouched);
   if (run.why !== undefined) {
     return run.why;
   }
@@ -230,10 +412,12 @@ export async function runDiffers(
   } finally {
     resolving -= 1;
   }
-  return configDiffers(
-    expected,
-    { vitestConfig: vitest.config, viteConfig: vite },
-    config
+  return (
+    configDiffers(
+      expected,
+      { vitestConfig: vitest.config, viteConfig: vite },
+      config
+    ) ?? thresholdsChecked(vitest.config)
   );
 }
 
@@ -256,6 +440,10 @@ export function configDiffers(
   }
   if (!same(pluginNames(expected.viteConfig), pluginNames(actual.viteConfig))) {
     return `vitest runs with other plugins ${than}`;
+  }
+  const other = viteKeysDiffering(expected.viteConfig, actual.viteConfig);
+  if (other.length > 0) {
+    return `vitest resolved another ${named(other.map((key) => `vite ${key}`))} ${than}`;
   }
   const keys = differingKeys(
     comparable(expected.vitestConfig),

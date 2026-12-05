@@ -9,7 +9,10 @@ package=$(cd "$(dirname "$0")/.." && pwd)
 specs=${*:-jest@27 jest@28 jest@29 jest@30 vitest@0.34 vitest@1 vitest@2 vitest@3 vitest@4 vitest@5}
 for spec in $specs; do
   dir=$(mktemp -d)
-  (cd "$dir" && npm init --yes && npm install --no-audit --no-fund "$spec") > /dev/null
+  # Vitest measures coverage with a provider of its own version.
+  extra=""
+  case "$spec" in vitest@[3-9]*) extra="@vitest/coverage-v8@${spec#vitest@}" ;; esac
+  (cd "$dir" && npm init --yes && npm install --no-audit --no-fund "$spec" $extra) > /dev/null
   mkdir -p "$dir/node_modules/@turbo" && ln -s "$package" "$dir/node_modules/@turbo/trace"
   echo "== $spec"
   (cd "$package" && TURBO_TRACE_TEST_RUNNERS=$dir pnpm exec jest runners turbo-run) || failed="${failed:-} $spec"

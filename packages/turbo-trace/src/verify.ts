@@ -1,4 +1,6 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import {
   delimiter,
   dirname,
@@ -13,14 +15,11 @@ import type { Assumptions, Selection } from "./selection";
 /**
  * Node options that load a module into every process of the runner before
  * anything else: code the selection knows only when the document lists it.
+ * A loader (`--loader`, `--experimental-loader`) is not among them: it
+ * changes how every module is found and read, which no list of files says,
+ * so it keeps every test like any option that is not known to be harmless.
  */
-const PRELOADS = [
-  "-r",
-  "--require",
-  "--import",
-  "--loader",
-  "--experimental-loader"
-];
+const PRELOADS = ["-r", "--require", "--import"];
 
 /**
  * Node options that change neither which modules a test loads nor how they
@@ -111,18 +110,121 @@ export function installed(value: string, cwd: string): boolean {
   return found.length > 0 && found.every(inside);
 }
 
+const DEPENDENCY_FIELDS = [
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies"
+];
+
+/**
+ * Whether `spec`, what a manifest asks for as a dependency, is answered by
+ * a registry: a version, a range or a tag, an `npm:` alias, a `catalog:`
+ * entry. Anything else can be a directory of the repository that the
+ * package manager copies into `node_modules` (`file:`, `link:`, `portal:`,
+ * `workspace:`, a path), or code from elsewhere.
+ */
+export function fromRegistry(spec: unknown): boolean {
+  if (typeof spec !== "string") {
+    return false;
+  }
+  if (spec.startsWith("catalog:")) {
+    return true;
+  }
+  // `npm:name@range`: the range, of a package of the registry.
+  const at = spec.lastIndexOf("@");
+  const range = spec.startsWith("npm:")
+    ? at > 4
+      ? spec.slice(at + 1)
+      : ""
+    : spec;
+  return /^[\w.^~<>=*| -]*$/.test(range);
+}
+
+/** Whether an entry below `value` whose key names `name` is not from a registry. */
+function overridden(value: unknown, name: string, named = false): boolean {
+  if (typeof value === "string") {
+    return named && !fromRegistry(value);
+  }
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  return Object.entries(value).some(([key, inner]) =>
+    overridden(inner, name, named || key.includes(name))
+  );
+}
+
+/**
+ * Whether the package `name`, preloaded from `cwd`, is one a registry
+ * answers for, by the manifests of `cwd` and of the directories above it:
+ * the nearest one that declares the package asks for it by a version, and
+ * none of them overrides it with something else. `false` when no manifest
+ * declares it, or one cannot be read.
+ */
+export function declaredFromRegistry(name: string, cwd: string): boolean {
+  let declared: boolean | undefined;
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    const path = join(dir, "package.json");
+    if (existsSync(path)) {
+      let manifest: Record<string, unknown>;
+      try {
+        manifest = JSON.parse(readFileSync(path, "utf8")) ?? {};
+      } catch {
+        return false;
+      }
+      const overrides = [
+        manifest.overrides,
+        manifest.resolutions,
+        (manifest.pnpm as Record<string, unknown> | undefined)?.overrides
+      ];
+      if (overrides.some((value) => overridden(value, name))) {
+        return false;
+      }
+      for (const field of DEPENDENCY_FIELDS) {
+        const spec = (manifest[field] as Record<string, unknown> | undefined)?.[
+          name
+        ];
+        if (spec !== undefined && declared === undefined) {
+          declared = fromRegistry(spec);
+        }
+      }
+      if (declared === false) {
+        return false;
+      }
+    }
+    if (dirname(dir) === dir) {
+      return declared === true;
+    }
+  }
+}
+
+const isPath = (value: string): boolean =>
+  /^\.{0,2}[\\/]/.test(value) || isAbsolute(value);
+
+/** The name of the package that the request `value` asks for. */
+const packageOf = (value: string): string => {
+  const parts = value.split("/");
+  return value.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+};
+
 /**
  * Why the options node runs with (`options`: `process.execArgv` and the
  * words of `NODE_OPTIONS`) are not those of the run the selection was made
- * for, if they are not: a preloaded module that is neither of an installed
- * package ([`installed`]) nor listed in `preloads`, or an option that is not
- * known to be harmless.
+ * for, if they are not: an option that is not known to be harmless, or a
+ * preloaded module that is neither
+ *
+ * - a file of the repository that the document lists (`preloads`: the
+ *   selection takes it as an input of every test), nor
+ * - a module of a package in `vouched` (the user says that it reads nothing
+ *   of the repository that a test depends on) which is installed
+ *   ([`installed`]) from a registry ([`declaredFromRegistry`]).
  */
 export function nodeOptions(
   options: string[],
   preloads: string[],
   root: string,
-  cwd: string
+  cwd: string,
+  vouched: string[] = []
 ): string | undefined {
   for (let index = 0; index < options.length; index += 1) {
     const option = options[index];
@@ -134,11 +236,23 @@ export function nodeOptions(
       if (value === undefined) {
         return `node runs with ${name} and no module`;
       }
-      const module = /^\.{0,2}[\\/]/.test(value)
-        ? inRoot(root, isAbsolute(value) ? value : join(cwd, value))
-        : value;
-      if (!installed(value, cwd) && !preloads.includes(module)) {
-        return `node preloads ${value}, which the selection does not account for`;
+      if (isPath(value)) {
+        let file = isAbsolute(value) ? value : join(cwd, value);
+        try {
+          file = createRequire(join(cwd, "package.json")).resolve(file);
+        } catch {
+          // Not a module node finds: as it is written.
+        }
+        if (!preloads.includes(inRoot(root, file))) {
+          return `node preloads ${value}, which the selection does not account for`;
+        }
+      } else if (!vouched.includes(packageOf(value))) {
+        return `node preloads ${value}, which the selection does not account for (the \`preloads\` option of the plugin can vouch for an installed package)`;
+      } else if (
+        !installed(value, cwd) ||
+        !declaredFromRegistry(packageOf(value), cwd)
+      ) {
+        return `node preloads ${value}, which is not a package installed from a registry`;
       }
     } else if (HARMLESS_WITH_VALUE.includes(name)) {
       if (attached === undefined) {
@@ -165,7 +279,8 @@ export function words(value: string | undefined): string[] | undefined {
  */
 export function processDiffers(
   selection: Selection,
-  runner: string
+  runner: string,
+  vouched: string[] = []
 ): { assumptions: Assumptions; why?: undefined } | { why: string } {
   const assumptions = selection.assumptions;
   if (!assumptions) {
@@ -185,7 +300,8 @@ export function processDiffers(
     [...process.execArgv, ...fromEnv],
     assumptions.preloads,
     selection.root,
-    process.cwd()
+    process.cwd(),
+    vouched
   );
   return why ? { why } : { assumptions };
 }
@@ -273,4 +389,167 @@ export function at(object: unknown, path: string): unknown {
           : undefined,
       object
     );
+}
+
+/** What the document says the selection read of a run's configuration. */
+export interface Reading {
+  /** The repository root. */
+  root: string;
+  /** The directories a path that is not absolute is taken from. */
+  bases: string[];
+  /** The files of `Assumptions.inputs`. */
+  inputs: ReadonlySet<string>;
+  /** The directories of `Assumptions.directories`. */
+  directories: ReadonlySet<string>;
+}
+
+/** The reading of the run of `assumptions`, with `bases` for relative paths. */
+export function readingOf(
+  selection: Selection,
+  assumptions: Assumptions,
+  bases: string[]
+): Reading {
+  return {
+    root: real(selection.root),
+    bases: [...new Set(bases.map((base) => resolve(base)))],
+    inputs: new Set(assumptions.inputs),
+    directories: new Set(assumptions.directories)
+  };
+}
+
+/** Characters with which a string is a pattern, or a template of a path. */
+const PATTERN = /[$*?()[\]{}|^+\\]/;
+
+/**
+ * The files and directories of the repository that the string `text` of a
+ * resolved configuration names, as real paths relative to the root: `text`
+ * as a path (a `file:` URL is one), absolute or from each of `bases`. A
+ * pattern or template that is no path names the directory in front of its
+ * first special character (`/repo/src/$1`, the target of an alias, names
+ * `/repo/src`). Installed code (a `node_modules` directory in the real
+ * path) and paths outside the repository are not named: they are not what
+ * a change of the repository's files changes.
+ */
+export function namedPaths(
+  text: string,
+  reading: Reading
+): { path: string; directory: boolean }[] {
+  let value = text;
+  if (value.startsWith("file://")) {
+    try {
+      value = fileURLToPath(value);
+    } catch {
+      return [];
+    }
+  }
+  if (value === "" || value.length > 4096 || /[\0\n]/.test(value)) {
+    return [];
+  }
+  const existing = (path: string): string[] =>
+    (isAbsolute(path)
+      ? [path]
+      : reading.bases.map((base) => resolve(base, path))
+    ).filter((candidate) => existsSync(candidate));
+  let found = existing(value);
+  if (found.length === 0) {
+    const special = value.search(PATTERN);
+    const cut = special === -1 ? -1 : value.lastIndexOf("/", special);
+    if (cut > 0) {
+      found = existing(value.slice(0, cut));
+    }
+  }
+  // A word without a separator (`test`, `node`, `forks`) is the name of a
+  // mode, an environment or a pool far more often than a path: it names a
+  // file that is there, and no directory. (Jest's `moduleDirectories`, whose
+  // words are directories, have a rule of their own.)
+  const word = !isAbsolute(value) && !/^\.|[\\/]/.test(value);
+  const named: { path: string; directory: boolean }[] = [];
+  for (const candidate of found) {
+    const path = real(candidate);
+    const inside = relative(reading.root, path);
+    if (
+      inside.startsWith("..") ||
+      isAbsolute(inside) ||
+      inside.split(sep).includes("node_modules")
+    ) {
+      continue;
+    }
+    let directory = false;
+    try {
+      directory = statSync(path).isDirectory();
+    } catch {
+      continue;
+    }
+    if (directory && word) {
+      continue;
+    }
+    named.push({ path: inside.split(sep).join("/"), directory });
+  }
+  return named;
+}
+
+/**
+ * The first value of the resolved configuration `config` that names a file
+ * or a directory of the repository which the selection did not read from
+ * the configuration, with the key it is below: `undefined` when there is
+ * none. Every string at any depth of every key but `exempt` is looked at.
+ *
+ * The selection is made from what `turbo trace` reads of a configuration
+ * file without running it. This is the check of that reading against what
+ * the runner really resolved: a setup file whose path is computed, a
+ * directory that modules are found in, anything the reading missed, keeps
+ * every test.
+ */
+export function unread(
+  config: Record<string, unknown>,
+  exempt: ReadonlySet<string>,
+  reading: Reading
+): { key: string; path: string } | undefined {
+  const seen = new Set<unknown>();
+  const walk = (value: unknown, depth: number): string | undefined => {
+    if (typeof value === "string") {
+      const missed = namedPaths(value, reading).find(
+        ({ path, directory }) =>
+          !(directory ? reading.directories : reading.inputs).has(path)
+      );
+      return missed ? missed.path || "." : undefined;
+    }
+    if (typeof value !== "object" || value === null || seen.has(value)) {
+      return undefined;
+    }
+    if (value instanceof RegExp || value instanceof Date) {
+      return undefined;
+    }
+    if (depth > 16) {
+      throw new Error("a value is nested too deep to look at");
+    }
+    seen.add(value);
+    const inner =
+      value instanceof URL
+        ? [value.href]
+        : Array.isArray(value)
+          ? value
+          : value instanceof Map
+            ? [...value.keys(), ...value.values()]
+            : value instanceof Set
+              ? [...value]
+              : Object.values(value);
+    for (const item of inner) {
+      const path = walk(item, depth + 1);
+      if (path !== undefined) {
+        return path;
+      }
+    }
+    return undefined;
+  };
+  for (const key of Object.keys(config).sort()) {
+    if (exempt.has(key)) {
+      continue;
+    }
+    const path = walk(config[key], 0);
+    if (path !== undefined) {
+      return { key, path };
+    }
+  }
+  return undefined;
 }

@@ -15,7 +15,7 @@ import {
   it,
   jest
 } from "@jest/globals";
-import { loadedJestConfig } from "../src/jest/host";
+import { commandLine, loadedJestConfig, switchedOn } from "../src/jest/host";
 import { HARMLESS_PROJECT_KEYS, runDiffers } from "../src/jest/verify";
 import type { JestTest } from "../src/jest/verify";
 import { loadSelection } from "../src/selection";
@@ -23,15 +23,29 @@ import type { Selection } from "../src/selection";
 import {
   canonical,
   differingKeys,
+  fromRegistry,
   installed,
   named,
+  namedPaths,
   nodeOptions,
   processDiffers,
+  readingOf,
   same,
+  unread,
   words
 } from "../src/verify";
+import {
+  readingDiffers as jestReadingDiffers,
+  thresholdsChecked as jestThresholds
+} from "../src/jest/verify";
 import { turboTrace } from "../src/vitest";
-import { configDiffers, HARMLESS_KEYS } from "../src/vitest/verify";
+import {
+  comparable,
+  configDiffers,
+  HARMLESS_KEYS,
+  readingDiffers as vitestReadingDiffers,
+  thresholdsChecked as vitestThresholds
+} from "../src/vitest/verify";
 
 // What a document of `turbo run` says of the run it was made for, and what
 // the plugins do when the run they are in is another one: every test file
@@ -40,10 +54,14 @@ import { configDiffers, HARMLESS_KEYS } from "../src/vitest/verify";
 jest.mock("../src/jest/host", () => ({
   ...jest.requireActual<object>("../src/jest/host"),
   defaultSequencer: () => join(__dirname, "..", "src", "jest", "host.ts"),
-  loadedJestConfig: jest.fn()
+  loadedJestConfig: jest.fn(),
+  // The words of jest's command: by default those of a program that starts
+  // jest itself, which are not seen.
+  commandLine: jest.fn()
 }));
 
 const reader = jest.mocked(loadedJestConfig);
+const command = jest.mocked(commandLine);
 
 let repo: string;
 let stderr: jest.SpiedFunction<typeof process.stderr.write>;
@@ -60,12 +78,16 @@ const document = (over: Record<string, unknown> = {}) => ({
     jest: {
       cwd: "packages/a",
       config: "packages/a/jest.config.js",
-      preloads: []
+      preloads: [],
+      inputs: ["packages/a/jest.config.js"],
+      directories: ["packages/a"]
     },
     vitest: {
       cwd: "packages/a",
       config: "packages/a/vitest.config.ts",
-      preloads: []
+      preloads: [],
+      inputs: ["packages/a/vitest.config.ts"],
+      directories: []
     }
   },
   ...over
@@ -127,8 +149,15 @@ describe("the options node runs with", () => {
     [["-r", "ts-node/register"], "node preloads ts-node/register"],
     [["--import", "tsx"], "node preloads tsx"],
     [["--import=/repo/tools/hook.mjs"], "node preloads /repo/tools/hook.mjs"],
-    [["--loader", "ts-node/esm"], "node preloads ts-node/esm"],
-    [["--experimental-loader=./l.mjs"], "node preloads ./l.mjs"],
+    // A loader changes how every module is found: no list accounts for it.
+    [["--loader", "ts-node/esm"], "node runs with --loader"],
+    [["--loader=./l.mjs"], "node runs with --loader=./l.mjs"],
+    [
+      ["--experimental-loader=./l.mjs"],
+      "node runs with --experimental-loader=./l.mjs"
+    ],
+    [["--experimental-loader", "x"], "node runs with --experimental-loader"],
+    [["--conditions", "development"], "node runs with --conditions"],
     [["--require"], "node runs with --require and no module"],
     [["--conditions=development"], "node runs with --conditions=development"],
     [["-C", "development"], "node runs with -C"],
@@ -142,9 +171,9 @@ describe("the options node runs with", () => {
   it("are those of the run with the preloads the document lists", () => {
     const listed = ["packages/a/pre.js", "tsx", "tools/hook.mjs"];
     expect(check(["--require", "./pre.js"], listed)).toBeUndefined();
-    expect(
-      check(["--import=tsx", "-r", "../a/pre.js"], listed)
-    ).toBeUndefined();
+    expect(check(["-r", "../a/pre.js"], listed)).toBeUndefined();
+    // A package is not a file of the repository: the document cannot list it.
+    expect(check(["--import=tsx"], listed)).toContain("node preloads tsx");
     expect(check(["--import", "/repo/tools/hook.mjs"], listed)).toBeUndefined();
     expect(check(["--require", "./other.js"], listed)).toContain("./other.js");
   });
@@ -188,14 +217,81 @@ describe("a preloaded module of an installed package", () => {
     ]) {
       expect(installed(value, cwd())).toBe(true);
     }
+    const options = ["--import", "observe/register", "-r", "linked"];
+    const manifest = (dependencies: Record<string, string>) =>
+      writeFileSync(
+        join(cwd(), "package.json"),
+        JSON.stringify({ name: "a", devDependencies: dependencies })
+      );
+    mkdirSync(cwd(), { recursive: true });
+    manifest({ observe: "^1.0.0", linked: "npm:other@1.0.0" });
+    // Nobody vouches for it: it can read any file of the repository.
+    expect(nodeOptions(options, [], repo, cwd())).toContain(
+      "node preloads observe/register, which the selection does not account for"
+    );
     expect(
-      nodeOptions(
-        ["--import", "observe/register", "-r", "linked"],
-        [],
-        repo,
-        cwd()
-      )
+      nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
     ).toBeUndefined();
+    // Declared as a directory, which a package manager copies into
+    // `node_modules`: the code of the repository.
+    for (const spec of [
+      "file:../../vendor/observe",
+      "link:../observe",
+      "portal:../observe",
+      "workspace:*",
+      "../observe",
+      "github:someone/observe",
+      "https://example.com/observe.tgz"
+    ]) {
+      manifest({ observe: spec, linked: "1.0.0" });
+      expect(
+        nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
+      ).toContain("which is not a package installed from a registry");
+    }
+    // Declared nowhere on the way up.
+    manifest({ linked: "1.0.0" });
+    expect(
+      nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
+    ).toContain("which is not a package installed from a registry");
+    // Overridden above with a directory.
+    manifest({ observe: "^1.0.0", linked: "1.0.0" });
+    writeFileSync(
+      join(repo, "package.json"),
+      JSON.stringify({ pnpm: { overrides: { observe: "link:./vendor/o" } } })
+    );
+    expect(
+      nodeOptions(options, [], repo, cwd(), ["observe", "linked"])
+    ).toContain("which is not a package installed from a registry");
+  });
+
+  it("is from a registry by what the manifest asks for", () => {
+    for (const spec of [
+      "1.2.3",
+      "^1.2.3",
+      ">=1 <3 || 4.x",
+      "*",
+      "",
+      "latest",
+      "npm:other@^2.0.0",
+      "npm:@scope/other@2",
+      "catalog:",
+      "catalog:tools"
+    ]) {
+      expect(fromRegistry(spec)).toBe(true);
+    }
+    for (const spec of [
+      "file:../x",
+      "link:../x",
+      "workspace:^",
+      "./x",
+      "someone/repo",
+      "git+ssh://git@example.com/x.git",
+      "npm:other@file:../x",
+      undefined,
+      { version: "1" }
+    ]) {
+      expect(fromRegistry(spec)).toBe(false);
+    }
   });
 
   it("is not a package of the workspace, a file of it, or one that is not found", () => {
@@ -245,7 +341,9 @@ describe("the process of a run", () => {
       assumptions: {
         cwd: "packages/a",
         config: "packages/a/jest.config.js",
-        preloads: []
+        preloads: [],
+        inputs: ["packages/a/jest.config.js"],
+        directories: ["packages/a"]
       }
     });
   });
@@ -635,6 +733,35 @@ describe("a run of vitest", () => {
     );
   });
 
+  it("is another run with any other value of vite, known to the plugin or not", () => {
+    const vite = (over: Record<string, unknown>) => ({
+      vitestConfig: {},
+      viteConfig: {
+        configFile: "/r/vitest.config.ts",
+        esbuild: { jsx: "automatic" },
+        inlineConfig: { configFile: "/r/vitest.config.ts" },
+        webSocketToken: "one",
+        ...over
+      }
+    });
+    const differs = (over: Record<string, unknown>) =>
+      configDiffers(vite({}), vite(over), "vitest.config.ts");
+    expect(differs({})).toBeUndefined();
+    // What vite is handed, and a token of the server: not values of a run.
+    expect(
+      differs({ inlineConfig: { esbuild: false }, webSocketToken: "two" })
+    ).toBeUndefined();
+    expect(differs({ esbuild: { jsx: "preserve" } })).toBe(
+      "vitest resolved another `vite esbuild` than vitest.config.ts alone gives"
+    );
+    expect(differs({ aKeyOfALaterVite: true })).toContain(
+      "`vite aKeyOfALaterVite`"
+    );
+    expect(differs({ server: { fs: { allow: ["/"] } } })).toContain(
+      "`vite server`"
+    );
+  });
+
   it("is another run with other plugins", () => {
     const more = { plugins: [{ name: "vitest" }, { name: "extra" }] };
     expect(configDiffers(resolved(), resolved({}, more), config)).toBe(
@@ -671,5 +798,377 @@ describe("a run of vitest", () => {
     const config = { root: join(repo, "packages/a"), test: {} };
     turboTrace().config(config);
     expect(config.test).toEqual({});
+  });
+});
+
+describe("what a resolved configuration names, against what the selection read", () => {
+  const dir = () => join(repo, "packages/a");
+  const file = (path: string) => {
+    mkdirSync(join(repo, path, ".."), { recursive: true });
+    writeFileSync(join(repo, path), "");
+  };
+  const reading = (inputs: string[] = [], directories: string[] = []) =>
+    readingOf(
+      select("jest"),
+      {
+        cwd: "packages/a",
+        config: "packages/a/jest.config.js",
+        preloads: [],
+        inputs: ["packages/a/jest.config.js", ...inputs],
+        directories: ["packages/a", ...directories]
+      },
+      [dir(), dir()]
+    );
+
+  beforeEach(() => {
+    file("packages/a/jest.config.js");
+    file("packages/a/support/setup.js");
+    file("packages/a/src/index.js");
+    file("node_modules/babel-jest/index.js");
+    file("packages/a/node_modules/local/index.js");
+  });
+
+  it("is a path that exists in the repository, however it is written", () => {
+    const names = (text: string) => namedPaths(text, reading());
+    const setup = [{ path: "packages/a/support/setup.js", directory: false }];
+    expect(names(join(dir(), "support/setup.js"))).toEqual(setup);
+    expect(names("./support/setup.js")).toEqual(setup);
+    expect(names("support/setup.js")).toEqual(setup);
+    // A word is a file that is there, and no directory: `mode: "test"` next
+    // to a directory `test` names nothing.
+    expect(names("jest.config.js")).toEqual([
+      { path: "packages/a/jest.config.js", directory: false }
+    ]);
+    expect(names("support")).toEqual([]);
+    expect(names("./support")).toEqual([
+      { path: "packages/a/support", directory: true }
+    ]);
+    expect(names(`file://${join(dir(), "support/setup.js")}`)).toEqual(setup);
+    expect(names(join(dir(), "support"))).toEqual([
+      { path: "packages/a/support", directory: true }
+    ]);
+    // The target of an alias: the directory in front of the template.
+    expect(names(`${join(dir(), "src")}/$1`)).toEqual([
+      { path: "packages/a/src", directory: true }
+    ]);
+    expect(names(`${join(dir(), "src")}/**/*.js`)).toEqual([
+      { path: "packages/a/src", directory: true }
+    ]);
+    // A link is the file it leads to.
+    symlinkSync(join(dir(), "support"), join(dir(), "linked"));
+    expect(names("./linked/setup.js")).toEqual(setup);
+    // Installed code, a path outside the repository, a word, a pattern.
+    for (const text of [
+      join(repo, "node_modules/babel-jest/index.js"),
+      "./node_modules/local/index.js",
+      "/usr/lib",
+      "node",
+      "babel-jest",
+      "^@/(.*)$",
+      "\\.[jt]sx?$",
+      "/node_modules/",
+      "",
+      "a\nb"
+    ]) {
+      expect(names(text)).toEqual([]);
+    }
+    // A package of the workspace that is linked into `node_modules`.
+    mkdirSync(join(repo, "node_modules/@repo"), { recursive: true });
+    symlinkSync(join(dir(), "support"), join(repo, "node_modules/@repo/s"));
+    expect(names(join(repo, "node_modules/@repo/s/setup.js"))).toEqual(setup);
+  });
+
+  it("finds the first value at any depth that the document does not list", () => {
+    const setup = join(dir(), "support/setup.js");
+    const none = new Set<string>();
+    for (const value of [
+      setup,
+      [setup],
+      [["\\.js$", setup, {}]],
+      { nested: { deeper: [new Map([["key", setup]])] } },
+      new Set([setup]),
+      new URL(`file://${setup}`)
+    ]) {
+      expect(unread({ key: value }, none, reading())).toEqual({
+        key: "key",
+        path: "packages/a/support/setup.js"
+      });
+      expect(
+        unread({ key: value }, none, reading(["packages/a/support/setup.js"]))
+      ).toBeUndefined();
+      expect(
+        unread({ key: value }, new Set(["key"]), reading())
+      ).toBeUndefined();
+    }
+    // A directory covers itself, not the files in it; a file covers no
+    // directory.
+    expect(
+      unread({ key: setup }, none, reading([], ["packages/a/support"]))
+    ).toEqual({ key: "key", path: "packages/a/support/setup.js" });
+    expect(
+      unread(
+        { key: join(dir(), "support") },
+        none,
+        reading(["packages/a/support"])
+      )
+    ).toEqual({ key: "key", path: "packages/a/support" });
+    expect(
+      unread(
+        { key: join(dir(), "support") },
+        none,
+        reading([], ["packages/a/support"])
+      )
+    ).toBeUndefined();
+    // A function, a pattern, a number and a value that holds itself are
+    // not paths.
+    const loop: Record<string, unknown> = { fn: () => setup, re: /x/, n: 1 };
+    loop.self = loop;
+    expect(unread(loop, none, reading())).toBeUndefined();
+  });
+
+  it("keeps a jest project whose configuration names what the selection did not read", () => {
+    const base = {
+      rootDir: dir(),
+      cwd: dir(),
+      roots: [dir()],
+      cacheDirectory: join(repo, "packages/a/support"),
+      coverageDirectory: join(dir(), "support"),
+      testMatch: [join(dir(), "support/setup.js")],
+      moduleDirectories: ["node_modules"],
+      transform: [
+        ["\\.js$", join(repo, "node_modules/babel-jest/index.js"), {}]
+      ],
+      testEnvironment: "node"
+    };
+    const differs = (over: Record<string, unknown>, inputs: string[] = []) =>
+      jestReadingDiffers({ ...base, ...over }, reading(inputs));
+    expect(differs({})).toBeUndefined();
+    const setup = join(dir(), "support/setup.js");
+    for (const key of [
+      "setupFiles",
+      "setupFilesAfterEnv",
+      "snapshotSerializers",
+      "globalSetup",
+      "resolver",
+      "testEnvironment",
+      "runner",
+      "someKeyOfALaterJest"
+    ]) {
+      expect(differs({ [key]: [setup] })).toBe(
+        `\`${key}\` names packages/a/support/setup.js, which the selection did not read from the configuration`
+      );
+      expect(
+        differs({ [key]: [setup] }, ["packages/a/support/setup.js"])
+      ).toBeUndefined();
+    }
+    expect(differs({ modulePaths: [join(dir(), "support")] })).toContain(
+      "`modulePaths` names packages/a/support"
+    );
+    // The root directory is a directory of modules like any other there.
+    expect(
+      jestReadingDiffers(
+        { ...base, roots: [], modulePaths: [dir()] },
+        readingOf(
+          select("jest"),
+          {
+            cwd: "packages/a",
+            config: "packages/a/jest.config.js",
+            preloads: [],
+            inputs: [],
+            directories: []
+          },
+          [dir()]
+        )
+      )
+    ).toContain("`modulePaths` names packages/a");
+    expect(
+      differs({ moduleNameMapper: [["^@/(.*)$", `${join(dir(), "src")}/$1`]] })
+    ).toContain("`moduleNameMapper` names packages/a/src");
+    expect(
+      differs({ moduleDirectories: ["node_modules", "support"] })
+    ).toContain("directories named support (`moduleDirectories`)");
+    expect(
+      differs({
+        globals: { "ts-jest": { tsconfig: join(dir(), "jest.config.js") } }
+      })
+    ).toBeUndefined();
+    expect(differs({ globals: { "ts-jest": { tsconfig: setup } } })).toContain(
+      "`globals` names"
+    );
+  });
+
+  it("keeps a vitest project whose configuration names what the selection did not read", () => {
+    const setup = join(dir(), "support/setup.js");
+    const base = {
+      root: dir(),
+      dir: dir(),
+      include: ["support/setup.js"],
+      exclude: ["support/**"],
+      coverage: { reportsDirectory: join(dir(), "support") },
+      cache: { dir: join(dir(), "support") },
+      server: { deps: { cacheDir: join(dir(), "support") } },
+      environment: "node",
+      pool: "forks",
+      setupFiles: []
+    };
+    const differs = (over: Record<string, unknown>, alias: unknown = []) =>
+      vitestReadingDiffers({ ...base, ...over }, alias, reading());
+    expect(differs({})).toBeUndefined();
+    for (const key of [
+      "setupFiles",
+      "globalSetup",
+      "pool",
+      "runner",
+      "environment",
+      "snapshotEnvironment",
+      "snapshotSerializers",
+      "someKeyOfALaterVitest"
+    ]) {
+      expect(differs({ [key]: setup })).toBe(
+        `\`${key}\` names packages/a/support/setup.js, which the selection did not read from the configuration`
+      );
+    }
+    expect(
+      differs({ poolOptions: { forks: { execArgv: ["--require", setup] } } })
+    ).toContain("`poolOptions` names");
+    expect(
+      differs({}, [{ find: "@", replacement: join(dir(), "src") }])
+    ).toContain("`resolve.alias` names packages/a/src");
+    expect(
+      differs({}, [
+        { find: /^@\/(.*)/, replacement: `${join(dir(), "src")}/$1` }
+      ])
+    ).toContain("`resolve.alias` names packages/a/src");
+  });
+});
+
+describe("a run whose coverage is checked", () => {
+  const why = "coverage is measured against a threshold";
+
+  it("is one of jest with coverage and a threshold", () => {
+    const threshold = { global: { lines: 80 } };
+    // Jest 30 shows the resolved configuration.
+    expect(
+      jestThresholds(
+        { collectCoverage: true, coverageThreshold: threshold },
+        {}
+      )
+    ).toContain(why);
+    for (const config of [
+      { collectCoverage: false, coverageThreshold: threshold },
+      { collectCoverage: true },
+      { collectCoverage: true, coverageThreshold: {} }
+    ]) {
+      expect(jestThresholds(config, {})).toBeUndefined();
+    }
+    // Before that: a program that starts jest can measure coverage unseen.
+    expect(
+      jestThresholds(undefined, { coverageThreshold: threshold })
+    ).toContain(why);
+    expect(
+      jestThresholds(undefined, { collectCoverage: true })
+    ).toBeUndefined();
+    // Jest's own command: coverage is measured when it or the configuration
+    // says so.
+    command.mockReturnValue(["--ci"]);
+    expect(
+      jestThresholds(undefined, { coverageThreshold: threshold })
+    ).toBeUndefined();
+    expect(
+      jestThresholds(undefined, {
+        coverageThreshold: threshold,
+        collectCoverage: true
+      })
+    ).toContain(why);
+    command.mockReturnValue(["--coverage"]);
+    expect(
+      jestThresholds(undefined, { coverageThreshold: threshold })
+    ).toContain(why);
+    expect(jestThresholds(undefined, {})).toBeUndefined();
+    command.mockReturnValue([
+      "--coverage",
+      '--coverageThreshold={"global":{"lines":1}}'
+    ]);
+    expect(jestThresholds(undefined, {})).toContain(why);
+    command.mockReset();
+  });
+
+  it("reads the options of jest's command as jest does", () => {
+    const on = (words: string[]) =>
+      switchedOn(words, ["coverage", "collectCoverage"], "o");
+    for (const words of [
+      ["--coverage"],
+      ["--collectCoverage"],
+      ["--collect-coverage"],
+      ["--coverage=true"],
+      ["-o"],
+      ["-io"],
+      ["--ci", "--coverage"]
+    ]) {
+      expect(on(words)).toBe(true);
+    }
+    for (const words of [
+      [],
+      ["--coverage=false"],
+      ["--coverageDirectory=x"],
+      ["coverage"],
+      ["--", "--coverage"],
+      ["-i"]
+    ]) {
+      expect(on(words)).toBe(false);
+    }
+  });
+
+  it("is one of vitest with coverage and any threshold", () => {
+    for (const thresholds of [
+      { lines: 80 },
+      { perFile: true },
+      { autoUpdate: true },
+      { 100: true },
+      { "src/**": { lines: 1 } }
+    ]) {
+      expect(
+        vitestThresholds({ coverage: { enabled: true, thresholds } })
+      ).toContain(why);
+      expect(
+        vitestThresholds({ coverage: { enabled: false, thresholds } })
+      ).toBeUndefined();
+    }
+    for (const coverage of [
+      { enabled: true },
+      { enabled: true, thresholds: {} },
+      undefined
+    ]) {
+      expect(vitestThresholds({ coverage })).toBeUndefined();
+    }
+  });
+});
+
+describe("the lists of vitest that are sets", () => {
+  it("are compared without their order", () => {
+    const config = (inline: unknown[], inlineFiles: string[]) => ({
+      server: { deps: { inline, external: [/b/, "a"], inlineFiles } },
+      setupFiles: ["/x/one.ts", "/x/two.ts"]
+    });
+    const setup = join(repo, "packages/a/a.test.js");
+    expect(
+      same(
+        comparable(config(["b", /a/, "c"], [setup])),
+        comparable(config(["c", "b", /a/], [setup, `file://${setup}`]))
+      )
+    ).toBe(true);
+    expect(
+      same(
+        comparable(config(["b"], [setup])),
+        comparable(config(["b", "c"], [setup]))
+      )
+    ).toBe(false);
+    // The order of setup files is the order they run in.
+    expect(
+      same(
+        comparable({ setupFiles: ["/x/one.ts", "/x/two.ts"] }),
+        comparable({ setupFiles: ["/x/two.ts", "/x/one.ts"] })
+      )
+    ).toBe(false);
   });
 });

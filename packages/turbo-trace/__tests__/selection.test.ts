@@ -50,7 +50,9 @@ const v3 = (over: Record<string, unknown> = {}) => ({
     jest: {
       cwd: "packages/a",
       config: "packages/a/jest.config.js",
-      preloads: []
+      preloads: [],
+      inputs: ["packages/a/jest.config.js"],
+      directories: ["packages/a"]
     }
   },
   ...over
@@ -246,6 +248,20 @@ describe("a document with a list of whole directories for each runner", () => {
     expect(loadSelection("vitest")?.assumptions).toBeUndefined();
     select(v3({ assumptions: { jest: { cwd: "packages/a" } } }));
     expect(loadSelection("jest")?.assumptions).toBeUndefined();
+    // Without what the selection read of the configuration, the plugin
+    // cannot check that reading: nothing is dropped.
+    select(
+      v3({
+        assumptions: {
+          jest: {
+            cwd: "packages/a",
+            config: "packages/a/jest.config.js",
+            preloads: []
+          }
+        }
+      })
+    );
+    expect(loadSelection("jest")?.assumptions).toBeUndefined();
   });
 });
 
@@ -433,7 +449,9 @@ describe("the vitest plugin", () => {
       test: {}
     };
     plugin.config(config);
-    expect(config.test).toEqual({ passWithNoTests: true });
+    // Nothing before the files are collected: a run that finds no test
+    // file by itself must fail as it does without the plugin.
+    expect(config.test).toEqual({});
     const resolved = {
       dir: "",
       exclude: ["**/node_modules/**"],
@@ -456,5 +474,46 @@ describe("the vitest plugin", () => {
     expect(
       JSON.parse(readFileSync(join(repo, "report.jsonl"), "utf8"))
     ).toEqual({ runner: "vitest", root: "packages/a", ran: 1, total: 3 });
+  });
+
+  it("drops from what a project collects, and lets a run pass only when it dropped a file", async () => {
+    process.env.VITEST = "true";
+    select(base);
+    const file = (name: string) => join(repo, "packages/a", name);
+    const collect = async (found: string[]) => {
+      const run: { passWithNoTests?: boolean } = {};
+      const project = {
+        config: { dir: "", exclude: [], root: join(repo, "packages/a") },
+        globTestFiles: async (_filters?: string[]) => ({
+          testFiles: found,
+          typecheckTestFiles: [file("b.test.js")]
+        })
+      };
+      await turboTrace().configureVitest({
+        project: project as never,
+        vitest: { config: run } as never
+      });
+      return { run, files: await project.globTestFiles(["x"]), project };
+    };
+    // A dropped file among the collected ones.
+    let result = await collect([file("a.test.js"), file("b.test.js")]);
+    expect(result.files).toEqual({
+      testFiles: [file("a.test.js")],
+      typecheckTestFiles: [file("b.test.js")]
+    });
+    expect(result.run).toEqual({ passWithNoTests: true });
+    expect(result.project.config.exclude).toEqual([]);
+    // Every collected file dropped: the run passes.
+    result = await collect([file("b.test.js")]);
+    expect(result.files.testFiles).toEqual([]);
+    expect(result.run).toEqual({ passWithNoTests: true });
+    // Nothing collected (a filter that matches no file), and nothing
+    // dropped: the run is vitest's own.
+    for (const found of [[], [file("a.test.js")]]) {
+      result = await collect(found);
+      expect(result.files.testFiles).toEqual(found);
+      expect(result.run).toEqual({});
+    }
+    delete process.env.VITEST;
   });
 });

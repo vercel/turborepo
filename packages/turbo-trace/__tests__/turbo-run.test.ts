@@ -49,19 +49,34 @@ const tools: Record<string, string> = {
   // Preloads a module of an installed package, named the same way.
   "jest-observed": `${spawn}const observe = "observe";\nprocess.env.NODE_OPTIONS = \`--require \${observe}/register\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
   // Starts vitest, with options of its own that vitest never sees.
-  "vitest-tool": `${spawn}const own = process.argv.slice(2).filter((word) => word.startsWith('--type=') || word === '--service' || word === 'run');\nif (own.length === 0) { process.exit(2); }\nprocess.exit(spawnSync('vitest', ['run'], ${exit}`
+  "vitest-tool": `${spawn}const own = process.argv.slice(2).filter((word) => word.startsWith('--type=') || word === '--service');\nif (own.length === 0) { process.exit(2); }\nprocess.exit(spawnSync('vitest', ['run'], ${exit}`
 };
 
 const jestConfig = (more = "") =>
   `const { withTurboTrace } = require('@turbo/trace/jest');\nmodule.exports = withTurboTrace({ testEnvironment: 'node', testMatch: ['<rootDir>/test/**/*.test.js']${more} });\n`;
-const vitestConfig =
-  "import { turboTrace } from '@turbo/trace/vitest';\nexport default { plugins: [turboTrace()], test: { include: ['test/**/*.test.mjs'] } };\n";
+const vitestConfig = (test = "", imports = "") =>
+  `${imports}import { turboTrace } from '@turbo/trace/vitest';\nexport default { plugins: [turboTrace()], test: { include: ['test/**/*.test.mjs']${test} } };\n`;
+// A jest configuration that computes values with `path` and `fs`.
+const jestComputed = (more: string, options = "") =>
+  `const { withTurboTrace } = require('@turbo/trace/jest');\nconst path = require('node:path');\nconst fs = require('node:fs');\nmodule.exports = withTurboTrace({ testEnvironment: 'node', testMatch: ['<rootDir>/test/**/*.test.js'], ${more} }${options});\n`;
+// The coverage provider of vitest, where the runners are installed with one.
+const coverageProvider = existsSync(
+  join(runners, "node_modules/@vitest/coverage-v8/package.json")
+);
 
 interface Package {
   script: string;
   runner: "jest" | "vitest";
   files?: Record<string, string>;
+  /** The configuration file, when it is not the plain one. */
+  config?: string;
+  /** Whether `turbo run` hands the task a document (it does by default). */
+  document?: boolean;
+  /** What the manifest declares besides the plugin and the tools. */
+  dependencies?: Record<string, string>;
 }
+
+const setup = { "support/setup.js": "global.SETUP = true;\n" };
 
 const alt = {
   "jest.alt.config.js": jestConfig(
@@ -82,7 +97,110 @@ const packages: Record<string, Package> = {
   other: { script: "jest-other", runner: "jest", files: alt },
   preload: { script: "jest-preload", runner: "jest" },
   observed: { script: "jest-observed", runner: "jest" },
-  tool: { script: "vitest-tool --type=unit --service run", runner: "vitest" }
+  // The same preloaded package, which the configuration vouches for and
+  // the manifest takes from a registry.
+  vouched: {
+    script: "jest-observed",
+    runner: "jest",
+    config: jestComputed("", ", { preloads: ['observe'] }"),
+    dependencies: { observe: "^1.0.0" }
+  },
+  // Vouched for, and a directory of the repository by the manifest.
+  copied: {
+    script: "jest-observed",
+    runner: "jest",
+    config: jestComputed("", ", { preloads: ['observe'] }"),
+    dependencies: { observe: "file:../../vendor/observe" }
+  },
+  // Setup files that the configuration computes: the files of a directory,
+  // and a file named by an environment variable. The selection cannot say
+  // which they are, and selects every test of the package.
+  listed: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "setupFiles: fs.readdirSync(path.join(__dirname, 'support')).map((name) => '<rootDir>/support/' + name)"
+    ),
+    files: setup,
+    document: false
+  },
+  variable: {
+    script: "SETUP_FILE=./support/setup.js jest",
+    runner: "jest",
+    config: jestComputed(
+      "setupFiles: process.env.SETUP_FILE ? [path.resolve(__dirname, process.env.SETUP_FILE)] : []"
+    ),
+    files: setup,
+    document: false
+  },
+  // A setup file whose path is joined from the parts of an array, which
+  // the selection reads.
+  spread: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "setupFiles: [path.join(__dirname, ...['config', '..', 'support'], 'setup.js')]"
+    ),
+    files: setup
+  },
+  // Directories that jest finds modules in, which the selection does not
+  // follow.
+  paths: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed("modulePaths: ['<rootDir>/support']"),
+    files: setup
+  },
+  directories: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed("moduleDirectories: ['node_modules', 'support']"),
+    files: setup
+  },
+  serializer: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "snapshotSerializers: ['<rootDir>/support/serializer.js']"
+    ),
+    files: {
+      "support/serializer.js":
+        "module.exports = { test: () => false, print: () => '' };\n"
+    }
+  },
+  // Coverage that is checked against a threshold, and coverage alone.
+  threshold: {
+    script: "jest --coverage",
+    runner: "jest",
+    config: jestComputed("coverageThreshold: { global: { statements: 1 } }")
+  },
+  measured: { script: "jest --coverage", runner: "jest" },
+  tool: { script: "vitest-tool --type=unit --service", runner: "vitest" },
+  // A setup file of vitest, which the selection reads.
+  vsetup: {
+    script: "vitest run",
+    runner: "vitest",
+    config: vitestConfig(", setupFiles: ['./support/setup.mjs']"),
+    files: { "support/setup.mjs": "globalThis.SETUP = true;\n" }
+  },
+  // The setup files of a directory.
+  vlisted: {
+    script: "vitest run",
+    runner: "vitest",
+    config: vitestConfig(
+      ", setupFiles: readdirSync('support').map((name) => './support/' + name)",
+      "import { readdirSync } from 'node:fs';\n"
+    ),
+    files: { "support/setup.mjs": "globalThis.SETUP = true;\n" },
+    document: false
+  },
+  ...(coverageProvider && {
+    vthreshold: {
+      script: "vitest run --coverage.enabled --coverage.provider=v8",
+      runner: "vitest" as const,
+      config: vitestConfig(", coverage: { thresholds: { lines: 1 } }")
+    }
+  })
 };
 
 const present = Object.entries(packages).filter(([, { runner }]) =>
@@ -153,6 +271,7 @@ const logOf = (output: string, name: string): string =>
         devDependencies: { "@turbo/trace": "1.0.0" }
       },
       "node_modules/@turbo/trace": { version: "1.0.0", dev: true },
+      "node_modules/observe": { version: "1.0.0", dev: true },
       "node_modules/tools": { resolved: "packages/tools", link: true },
       "packages/tools": {
         name: "tools",
@@ -201,14 +320,21 @@ const logOf = (output: string, name: string): string =>
         join(repo, "node_modules/.bin", name)
       );
     }
-    for (const [name, { script, runner, files }] of present) {
+    for (const [
+      name,
+      { script, runner, files, config, dependencies }
+    ] of present) {
       const dir = `packages/${name}`;
       const manifest = {
         name,
         version: "1.0.0",
         private: true,
         scripts: { test: script },
-        devDependencies: { "@turbo/trace": "1.0.0", tools: "*" }
+        devDependencies: {
+          "@turbo/trace": "1.0.0",
+          tools: "*",
+          ...dependencies
+        }
       };
       write(`${dir}/package.json`, JSON.stringify(manifest));
       lock[dir] = {
@@ -222,7 +348,7 @@ const logOf = (output: string, name: string): string =>
       }
       for (const unit of ["a", "b"]) {
         if (runner === "jest") {
-          write(`${dir}/jest.config.js`, jestConfig());
+          write(`${dir}/jest.config.js`, config ?? jestConfig());
           write(
             `${dir}/src/${unit}.js`,
             `exports.${unit} = function ${unit}(x) {\n  return x + 1;\n};\n`
@@ -232,7 +358,7 @@ const logOf = (output: string, name: string): string =>
             `const { ${unit} } = require('../src/${unit}');\ntest('${unit}', () => {\n  require('node:fs').appendFileSync(require('node:path').join(__dirname, '../../../ran'), __filename + '\\n');\n  expect(${unit}(1)).toBe(2);\n});\n`
           );
         } else {
-          write(`${dir}/vitest.config.mjs`, vitestConfig);
+          write(`${dir}/vitest.config.mjs`, config ?? vitestConfig());
           write(
             `${dir}/src/${unit}.mjs`,
             `export function ${unit}(x) {\n  return x + 1;\n}\n`
@@ -293,20 +419,42 @@ const logOf = (output: string, name: string): string =>
       short: every,
       other: every,
       // A module of the workspace that the binary preloads, and one of an
-      // installed package.
+      // installed package that nobody vouches for.
       preload: every,
-      observed: narrowed,
+      observed: every,
+      vouched: narrowed,
+      copied: every,
+      // Computed setup files: the selection selects every test.
+      listed: every,
+      variable: every,
+      vlisted: every,
+      // A path the selection reads, also through a spread array.
+      spread: narrowed,
+      serializer: narrowed,
+      // Directories of modules that the selection does not follow.
+      paths: every,
+      directories: every,
+      // Coverage with a threshold, and without one.
+      threshold: every,
+      measured: narrowed,
+      vthreshold: every,
       // A binary with options of its own around the run of the selection.
-      tool: vitestSees ? narrowed : every
+      tool: vitestSees ? narrowed : every,
+      // A setup file of the configuration, which vitest 3.2 lists twice.
+      vsetup: vitestSees ? narrowed : every
     };
     expect(ran).toEqual(
       Object.fromEntries(present.map(([name]) => [name, expected[name]]))
     );
-    // `turbo run` hands every one of them a document.
-    for (const [name] of present) {
-      expect(output).toContain(
-        `affected tests: ${name}#test runs 1 of 2 test files`
-      );
+    // `turbo run` hands every one of them a document, but those whose
+    // tests the selection selects for any change in their package.
+    for (const [name, { document }] of present) {
+      const line = `affected tests: ${name}#test runs 1 of 2 test files`;
+      if (document === false) {
+        expect(output).not.toContain(line);
+      } else {
+        expect(output).toContain(line);
+      }
     }
     if (jestVersion) {
       expect(logOf(output, "plain")).toContain(
@@ -321,6 +469,32 @@ const logOf = (output: string, name: string): string =>
       expect(logOf(output, "preload")).toMatch(
         /turbo trace: node preloads .*pre\.js, which the selection does not account for: running every test/
       );
+      expect(logOf(output, "observed")).toMatch(
+        /turbo trace: node preloads observe\/register, which the selection does not account for.*: running every test/
+      );
+      expect(logOf(output, "copied")).toMatch(
+        /turbo trace: node preloads observe\/register, which is not a package installed from a registry: running every test/
+      );
+      expect(logOf(output, "vouched")).not.toContain("running every test");
+      expect(logOf(output, "spread")).not.toContain("running every test");
+      expect(logOf(output, "serializer")).not.toContain("running every test");
+      expect(logOf(output, "paths")).toContain(
+        "turbo trace: `modulePaths` names packages/paths/support, which the selection did not read from the configuration: running every test"
+      );
+      expect(logOf(output, "directories")).toMatch(
+        /turbo trace: jest finds modules in directories named support .*: running every test/
+      );
+      expect(logOf(output, "threshold")).toContain(
+        "turbo trace: coverage is measured against a threshold, which fewer test files would change: running every test"
+      );
+    }
+    if (vitestSees) {
+      expect(logOf(output, "vsetup")).not.toContain("running every test");
+      if (coverageProvider) {
+        expect(logOf(output, "vthreshold")).toContain(
+          "turbo trace: coverage is measured against a threshold"
+        );
+      }
     }
     if (vitestVersion && !vitestSees) {
       expect(logOf(output, "tool")).toContain(
@@ -351,5 +525,41 @@ const logOf = (output: string, name: string): string =>
       ran: { plain: narrowed },
       status: 0
     });
+  });
+
+  it("fails a task whose run finds no test file by itself", () => {
+    if (!jestVersion) {
+      return;
+    }
+    // A pattern that matches no test file: jest fails, with the plugin too.
+    const none = run(["--filter=plain", "--", "no-such-directory"]);
+    expect(none.status).not.toBe(0);
+    expect(none.ran).toEqual({});
+    // A pattern that matches only a file the selection leaves out: that
+    // is the plugin's doing, and the task passes.
+    expect(run(["--filter=plain", "--", "b.test"])).toMatchObject({
+      ran: {},
+      status: 0
+    });
+  });
+
+  it("runs every test for a change of a file that a computed value names", () => {
+    if (!jestVersion) {
+      return;
+    }
+    // The setup file of `listed`, which only the listing of its directory
+    // names, and nothing else.
+    git("stash", "--quiet");
+    try {
+      writeFileSync(
+        join(repo, "packages/listed/support/setup.js"),
+        "global.SETUP = false;\n"
+      );
+      const { ran, status } = run(["--filter=listed"]);
+      expect({ ran, status }).toEqual({ ran: { listed: every }, status: 0 });
+    } finally {
+      git("checkout", "--quiet", ".");
+      git("stash", "pop", "--quiet");
+    }
   });
 });

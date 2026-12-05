@@ -11,8 +11,22 @@ export interface Assumptions {
   cwd: string;
   /** The configuration file the runner reads, relative to the repository root. */
   config: string;
-  /** The modules preloaded into the runner (`node --require`, `--import`). */
+  /**
+   * The files of the repository that the run preloads (`node --require`,
+   * `--import`) and that the selection takes as inputs of every test.
+   */
   preloads: string[];
+  /**
+   * The files of the repository that the selection takes as inputs of every
+   * test of the run because its configuration or its command names them:
+   * the configuration file, setup files, a test environment, transforms.
+   */
+  inputs: string[];
+  /**
+   * The directories of the repository that the selection takes from the
+   * configuration as directories: roots, and the targets of aliases.
+   */
+  directories: string[];
 }
 
 /** The selection of `turbo trace affected --for-runners`, as a plugin uses it. */
@@ -115,9 +129,17 @@ function assumptionsOf(value: unknown): Assumptions | undefined {
     record(value) &&
     typeof value.cwd === "string" &&
     typeof value.config === "string" &&
-    strings(value.preloads)
+    strings(value.preloads) &&
+    strings(value.inputs) &&
+    strings(value.directories)
   ) {
-    return { cwd: value.cwd, config: value.config, preloads: value.preloads };
+    return {
+      cwd: value.cwd,
+      config: value.config,
+      preloads: value.preloads,
+      inputs: value.inputs,
+      directories: value.directories
+    };
   }
   return undefined;
 }
