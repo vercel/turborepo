@@ -116,9 +116,12 @@ impl ChangeKnowledge {
             membership_file_names.push("package.json".to_string());
             if let Some(package_manager) = package_manager {
                 resolution_paths.push(package_manager.lockfile_name().to_string());
-                if let Some(workspace_config) = package_manager.workspace_configuration_path() {
-                    membership_paths.push(workspace_config.to_string());
-                }
+                membership_paths.extend(
+                    package_manager
+                        .workspace_membership_paths()
+                        .into_iter()
+                        .map(str::to_string),
+                );
             }
         }
 

@@ -52,6 +52,19 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
           "New workspace root detected - unexpected pnpm-workspace.yaml"
         );
       }
+
+      // vlt.json also holds vlt's other config, so only its workspaces make a workspace root
+      const vltJsonPath = path.join(location.absolute, "vlt.json");
+      if (fs.existsSync(vltJsonPath)) {
+        const vltJson = (await fs.readJSON(vltJsonPath)) as {
+          workspaces?: unknown;
+        } | null;
+        if (vltJson?.workspaces !== undefined) {
+          throw new Error(
+            "New workspace root detected - unexpected 'workspaces' field in vlt.json"
+          );
+        }
+      }
     } catch (err) {
       let message = "UNKNOWN_ERROR";
       if (err instanceof Error) {

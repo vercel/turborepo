@@ -67,6 +67,11 @@ fn turbo_gen_command(package_manager: &PackageManager, tag: &str) -> PackageMana
             executable: "bun",
             args: vec!["x".to_string(), package],
         },
+        // vlx reads flags as its own until a `--`
+        PackageManager::Vlt => PackageManagerCommand {
+            executable: "vlx",
+            args: vec!["--yes".to_string(), "--".to_string(), package],
+        },
         PackageManager::Nub { .. } => PackageManagerCommand {
             executable: "nubx",
             args: vec![package],
@@ -179,6 +184,22 @@ mod tests {
             PackageManagerCommand {
                 executable: "pnpm",
                 args: vec!["dlx".to_string(), "@turbo/gen@1.2.3".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn uses_vlx_for_vlt() {
+        // the `--` keeps vlx from reading the generator's flags as its own
+        assert_eq!(
+            turbo_gen_command(&PackageManager::Vlt, "1.2.3"),
+            PackageManagerCommand {
+                executable: "vlx",
+                args: vec![
+                    "--yes".to_string(),
+                    "--".to_string(),
+                    "@turbo/gen@1.2.3".to_string()
+                ],
             }
         );
     }
