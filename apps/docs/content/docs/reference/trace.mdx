@@ -306,20 +306,30 @@ turbo trace affected --for-runners > selection.json
 
 ```json title="Output"
 {
-  "version": 1,
+  "version": 2,
   "runAll": false,
-  "runWhole": ["packages/legacy/"],
+  "runWhole": {
+    "cargo-test": [],
+    "gotest": [],
+    "jest": ["packages/legacy/"],
+    "node-test": [],
+    "playwright": [""],
+    "vitest": ["packages/legacy/"]
+  },
   "files": ["packages/app/test/total.test.js"],
   "unselected": ["packages/app/test/greet.test.js"],
   "total": 2
 }
 ```
 
-- `version`: the version of this shape. A plugin that reads another version runs every test.
+- `version`: the version of this shape. A plugin that reads another version runs every test. Version 1 had one `runWhole` list for every runner.
 - `runAll`: `true` when every test must run (each item of `--json` is `AllTestsChanged`). `files` then lists every test.
-- `runWhole`: the directories of the packages of `uncoveredTasks`, each ending in `/`. Every test below one of them runs. An uncovered task of the root package (a root script that starts mocha, for example) gives an empty string: the root package's directory holds every file, so every test runs. `files` and `unselected` are still listed.
+- `runWhole`: for each test runner, the directories below which a run of that runner runs every test, each ending in `/`. They are the directories of the packages of the `uncoveredTasks` that may start that runner. The plugin of a runner reads the list of its own runner, and runs every test when that list is missing.
+  - A task that names the runner it starts counts for that runner only. In the example, a script of the root package runs `playwright test`: the root package's directory holds every file, so its prefix is the empty string, and it is in the list of `playwright` alone. The plugin of jest filters the runs of jest, and a run of jest is not that script.
+  - A task that does not say which runner it starts (a script that runs a task runner with a test task the command cannot follow) counts for every runner. In the example, `packages/legacy/` is such a package. When the root package has such a script, each list holds the empty string and every test runs.
+  - The runners whose tests the command lists (`jest`, `vitest`, `node-test`, `gotest`, `cargo-test`) always have a list. `files` and `unselected` are listed in every case.
 - `files`: the paths of `affectedTests`, relative to the repository root, for all frameworks together.
-- `unselected`: the test files the command knows and did not select. A plugin drops a test file only when it is listed here and is below no `runWhole` directory. A file in neither list is one the command knows nothing about, so it runs. That includes the tests left out by `--filter` and `--tests`.
+- `unselected`: the test files the command knows and did not select. A plugin drops a test file only when it is listed here and is below no `runWhole` directory of its runner. A file in neither list is one the command knows nothing about, so it runs. That includes the tests left out by `--filter` and `--tests`.
 - `total`: the number of test files the command knows, `files` plus `unselected`.
 
 ### `--exit-code`

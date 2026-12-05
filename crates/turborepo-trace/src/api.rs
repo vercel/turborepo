@@ -107,10 +107,16 @@ pub struct AffectedTests {
     /// Whether every test is selected (each item is
     /// [`Reason::AllTestsChanged`]).
     pub run_all: bool,
-    /// The directories of the packages of `uncovered_tasks`, as prefixes of
-    /// paths relative to the repository root (`packages/legacy/`; empty: the
-    /// root package, so every path), sorted.
-    pub run_whole: Vec<String>,
+    /// Per test runner ([`RUNNERS`], and any other runner an uncovered task
+    /// names), the directories below which a run of that runner must run
+    /// whole: those of the packages of the `uncovered_tasks` that may start
+    /// that runner themselves, as prefixes of paths relative to the
+    /// repository root (`packages/legacy/`; empty: the root package, so every
+    /// path), sorted. A task that names its runner (`playwright test`) counts
+    /// for that runner alone; one that does not counts for every runner. A
+    /// task that is uncovered through a script of another package that it
+    /// runs (`turbo run e2e`) counts for that package, not for its own.
+    pub run_whole: BTreeMap<String, Vec<String>>,
     /// The test files the trace knows and did not select, sorted. Not part of
     /// `--json`; a file that is neither here nor in `items` is one the trace
     /// knows nothing about.
@@ -145,7 +151,7 @@ impl AffectedTests {
     /// the same answer as `items` and `uncovered_tasks`, by path only.
     pub fn for_runners(&self) -> RunnerSelection {
         RunnerSelection {
-            version: 1,
+            version: RUNNERS_VERSION,
             run_all: self.run_all,
             run_whole: self.run_whole.clone(),
             files: self.items.iter().map(|t| t.path.clone()).collect(),
@@ -155,10 +161,18 @@ impl AffectedTests {
     }
 }
 
-/// What `turbo trace affected --for-runners` prints. A runner's plugin
-/// (`@turbo/trace`) drops a test file only when it is in `unselected` and
-/// below no `run_whole` prefix, and nothing when `run_all` is set: a file
-/// the trace does not know always runs.
+/// The version of the `--for-runners` document. Version 2: `runWhole` is
+/// keyed by runner (version 1: one list for every runner).
+pub const RUNNERS_VERSION: u32 = 2;
+
+/// The runners whose test files `turbo trace` lists, so the runners a plugin
+/// can filter: each has an entry in [`RunnerSelection::run_whole`].
+pub const RUNNERS: &[&str] = &["jest", "vitest", "node-test", "gotest", "cargo-test"];
+
+/// What `turbo trace affected --for-runners` prints. The plugin of a runner
+/// drops a test file only when it is in `unselected` and below no prefix of
+/// its runner's `run_whole` list, and nothing when `run_all` is set or the
+/// list of its runner is missing: a file the trace does not know always runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerSelection {
@@ -166,10 +180,13 @@ pub struct RunnerSelection {
     pub version: u32,
     /// Every test must run.
     pub run_all: bool,
-    /// Directory prefixes (relative to the repository root, ending in `/`;
-    /// empty: everything) whose tests all run: a task there starts tests the
-    /// trace cannot map to files.
-    pub run_whole: Vec<String>,
+    /// Per runner (`jest`, `vitest`, ...), the directory prefixes (relative to
+    /// the repository root, ending in `/`; empty: everything) below which a
+    /// run of that runner runs every test: a task there may start that runner
+    /// in a way the trace cannot map to files. A task that starts another
+    /// runner (a Playwright script next to a jest script) is not in the list
+    /// of this one: the plugin of a runner filters that runner's own runs.
+    pub run_whole: BTreeMap<String, Vec<String>>,
     /// The selected test files, relative to the repository root.
     pub files: Vec<String>,
     /// The known test files that are not selected.
@@ -521,7 +538,10 @@ fn report(
     let mut items = Vec::new();
     let mut uncovered = Vec::new();
     let mut unselected = Vec::new();
-    let mut run_whole = Vec::new();
+    let mut run_whole: BTreeMap<String, Vec<String>> = RUNNERS
+        .iter()
+        .map(|runner| ((*runner).to_owned(), Vec::new()))
+        .collect();
     // The scripts that start tests, by the directory of their package.
     let mut scripts: BTreeMap<&str, Vec<&crate::selection::Task>> = BTreeMap::new();
     for t in doc.packages.iter().flat_map(|pkg| &pkg.tasks) {
@@ -652,10 +672,29 @@ fn report(
                     package: package.clone(),
                     description: why.clone(),
                 });
-                run_whole.push(match pkg.dir.as_str() {
+                // The launch that can't be mapped is one of the task's own package:
+                // the runs below its directory are whole. A launch of a script of
+                // another package that the task runs counts there, for that script.
+                let Some(named) = &t.unmapped_here else {
+                    continue;
+                };
+                let prefix = match pkg.dir.as_str() {
                     "." | "" => String::new(),
                     dir => format!("{dir}/"),
-                });
+                };
+                // The task names the runners it starts: their runs are whole there.
+                // It names none: a run of any runner may be the task's.
+                let runners: Vec<&str> = if named.is_empty() {
+                    RUNNERS.to_vec()
+                } else {
+                    named.iter().map(String::as_str).collect()
+                };
+                for runner in runners {
+                    run_whole
+                        .entry(runner.to_owned())
+                        .or_default()
+                        .push(prefix.clone());
+                }
             }
         }
     }
@@ -665,8 +704,10 @@ fn report(
     items.dedup_by(|a, b| a.path == b.path && a.framework == b.framework);
     uncovered.sort_by(|a, b| a.task.cmp(&b.task));
     uncovered.dedup();
-    run_whole.sort();
-    run_whole.dedup();
+    for prefixes in run_whole.values_mut() {
+        prefixes.sort();
+        prefixes.dedup();
+    }
     // A file selected for one package and not for another is selected.
     unselected.retain(|p| items.binary_search_by(|i| i.path.as_str().cmp(p)).is_err());
     unselected.sort();
