@@ -93,15 +93,7 @@ pub(crate) fn extract(
     if !super::shallow_enough(src, dialect) {
         return None;
     }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("turbo-trace-facts".into())
-            .stack_size(super::STACK_BYTES)
-            .spawn_scoped(scope, || analyze(text, dialect, file_name, sites))
-            .ok()?
-            .join()
-            .ok()?
-    })
+    super::run_on_big_stack(|| analyze(text, dialect, file_name, sites)).flatten()
 }
 
 fn analyze(

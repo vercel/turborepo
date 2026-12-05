@@ -256,26 +256,67 @@ pub fn scan_named<'s>(
     opts: ScanOptions,
     file_name: Option<&str>,
 ) -> Extraction<'s> {
+    scan_named_with_anchors(src, dialect, opts, file_name, None).0
+}
+
+/// [`scan_named`] that also evaluates anchor uses and leading-hole templates
+/// in the same tier-2 AST parse when requested, avoiding a second parse.
+pub(crate) fn scan_named_with_anchors<'s>(
+    src: &'s [u8],
+    dialect: Dialect,
+    opts: ScanOptions,
+    file_name: Option<&str>,
+    anchors_req: Option<(&[crate::names::AnchorUse], &[u32])>,
+) -> (Extraction<'s>, Option<crate::flow::anchors::Anchors>) {
+    let anchors_wanted = anchors_req.is_some_and(|(u, t)| !u.is_empty() || !t.is_empty());
     // No trigger word: only module strings (deep pass) can be references.
     if !prefilter::may_contain_refs(src) && (dialect.dts || !deep::may_have_module_strings(src)) {
-        // No reference, but possibly assignments of environment variables.
-        let facts = if env_facts_wanted(src, opts) {
-            crate::flow::evaluate(src, dialect, file_name, &[], true)
-                .map(|o| o.env)
-                .unwrap_or_default()
+        // No reference, but possibly assignments of environment variables or
+        // anchor uses.
+        let want_env = env_facts_wanted(src, opts);
+        let (facts, anchors) = if want_env || anchors_wanted {
+            let anchors = anchors_req.map(|(uses, templates)| crate::flow::AnchorRequest {
+                uses,
+                sites: &[],
+                templates,
+            });
+            match crate::flow::evaluate_with_anchors(
+                src,
+                dialect,
+                file_name,
+                &[],
+                want_env,
+                anchors,
+            ) {
+                Some(o) => (o.env, o.anchors),
+                None => (Vec::new(), None),
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
-        return Extraction {
-            skipped: true,
-            facts,
-            ..Extraction::default()
-        };
+        return (
+            Extraction {
+                skipped: true,
+                facts,
+                ..Extraction::default()
+            },
+            anchors,
+        );
     }
     let mut ex = Extraction::default();
-    if !run(src, dialect, opts, file_name, &mut ex) {
+    let mut anchors = None;
+    if !run(
+        src,
+        dialect,
+        opts,
+        file_name,
+        &mut ex,
+        anchors_req,
+        &mut anchors,
+    ) {
         // Heuristic JSX failed: re-run once with JSX off.
         ex = Extraction::default();
+        anchors = None;
         run(
             src,
             Dialect {
@@ -285,9 +326,11 @@ pub fn scan_named<'s>(
             opts,
             file_name,
             &mut ex,
+            anchors_req,
+            &mut anchors,
         );
     }
-    ex
+    (ex, anchors)
 }
 
 /// Whether the value-flow pass should collect environment facts for `src`.
@@ -308,6 +351,8 @@ fn run<'s>(
     opts: ScanOptions,
     file_name: Option<&str>,
     ex: &mut Extraction<'s>,
+    anchors_req: Option<(&[crate::names::AnchorUse], &[u32])>,
+    anchors_out: &mut Option<crate::flow::anchors::Anchors>,
 ) -> bool {
     let mut r = Recognizer {
         src,
@@ -337,7 +382,7 @@ fn run<'s>(
     if r.ts.lx.jsx_failed() {
         return false;
     }
-    r.flow_pass();
+    r.flow_pass(anchors_req, anchors_out);
     r.deep_pass();
     trycatch::clear_unswallowed(src, dialect, &mut r.ex.refs);
     if let Some(u) = r.ts.lx.take_error() {
@@ -1940,14 +1985,31 @@ impl<'s> Recognizer<'s, '_> {
     /// assignments, destructuring, loops, local functions and same-file
     /// call sites. The site's references are replaced by the engine's result.
     /// Files the parser rejects keep the token results.
-    fn flow_pass(&mut self) {
+    fn flow_pass(
+        &mut self,
+        anchors_req: Option<(&[crate::names::AnchorUse], &[u32])>,
+        anchors_out: &mut Option<crate::flow::anchors::Anchors>,
+    ) {
         /// `TURBO_TRACE_DEBUG_FLOW=0` turns the pass off (for A/B measurements,
         /// like `TURBO_TRACE_DEBUG_BARRELS`; graphs built either way
         /// are not interchangeable).
         static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             turborepo_trace_core::debug::var_os("FLOW").is_none_or(|v| v != "0")
         });
-        if !(self.sites.iter().any(|s| s.wants.ask().is_some()) || (self.env_facts && *ENABLED)) {
+        let has_anchors = anchors_req.is_some_and(|(u, t)| !u.is_empty() || !t.is_empty());
+        let want_sites = self.sites.iter().any(|s| s.wants.ask().is_some());
+        let want_flow = want_sites || (self.env_facts && *ENABLED);
+        if !want_flow {
+            if has_anchors && let Some((uses, templates)) = anchors_req {
+                *anchors_out = crate::flow::follow_anchors(
+                    self.src,
+                    self.dialect,
+                    self.file_name,
+                    uses,
+                    &self.ex.site_args,
+                    templates,
+                );
+            }
             return;
         }
         let wanted: Vec<(Span, crate::flow::Ask)> = self
@@ -1962,19 +2024,36 @@ impl<'s> Recognizer<'s, '_> {
         // too deep, uses `eval` or `with`): no site has a value, and the file
         // has no environment facts.
         let flow = if *ENABLED {
-            crate::flow::evaluate(
+            let anchors = anchors_req.map(|(uses, templates)| crate::flow::AnchorRequest {
+                uses,
+                sites: &self.ex.site_args,
+                templates,
+            });
+            crate::flow::evaluate_with_anchors(
                 self.src,
                 self.dialect,
                 self.file_name,
                 &wanted,
                 self.env_facts,
+                anchors,
             )
         } else {
+            if has_anchors && let Some((uses, templates)) = anchors_req {
+                *anchors_out = crate::flow::follow_anchors(
+                    self.src,
+                    self.dialect,
+                    self.file_name,
+                    uses,
+                    &self.ex.site_args,
+                    templates,
+                );
+            }
             None
         };
         let vals = match flow {
             Some(f) => {
                 self.ex.facts = f.env;
+                *anchors_out = f.anchors;
                 f.sites
             }
             None => vec![None; wanted.len()],

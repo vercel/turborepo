@@ -149,36 +149,33 @@ impl Language for JsLanguage {
             .local(cx.path)
             .components()
             .any(|c| c.as_os_str() == "node_modules");
-        let ex = extract::scan_named(
+        let dialect = Dialect::from_path(cx.path);
+        // The file's path names, for reads of other files whose path cannot be
+        // evaluated (`turborepo_trace_core::names`), and where its own location
+        // and the working directory go (`flow::anchors`). Computing `parts`
+        // before `scan_named_with_anchors` lets tier-2 value flow and anchor
+        // tracking share a single OXC parse + semantic pass.
+        let parts = names::scan_parts(src, dialect);
+        let templates: Vec<u32> = if first_party && anchors_enabled() {
+            parts.templates.iter().map(|t| t.at).collect()
+        } else {
+            Vec::new()
+        };
+        let anchors_req = (first_party && anchors_enabled())
+            .then_some((parts.uses.as_slice(), templates.as_slice()));
+        let (ex, anchors) = extract::scan_named_with_anchors(
             src,
-            Dialect::from_path(cx.path),
+            dialect,
             ScanOptions {
                 env_facts: first_party,
                 ..ScanOptions::default()
             },
             file_name,
+            anchors_req,
         );
         for f in &ex.facts {
             out.fact(f.encode());
         }
-        // The file's path names, for reads of other files whose path cannot be
-        // evaluated (`turborepo_trace_core::names`), and where its own location
-        // and the working directory go (`flow::anchors`).
-        let dialect = Dialect::from_path(cx.path);
-        let parts = names::scan_parts(src, dialect);
-        let anchors = if first_party && anchors_enabled() {
-            let templates: Vec<u32> = parts.templates.iter().map(|t| t.at).collect();
-            flow::follow_anchors(
-                src,
-                dialect,
-                file_name,
-                &parts.uses,
-                &ex.site_args,
-                &templates,
-            )
-        } else {
-            None
-        };
         // What the file does with the mock APIs of the test runners (first-party files
         // only: an installed package does not mock the repository's modules).
         if first_party && mocks::may_mock(src) {
