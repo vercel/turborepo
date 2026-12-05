@@ -849,6 +849,8 @@ fn build_project(
             }
         }
     }
+    // The declaration files `ts-jest` type-checks every file against.
+    crate::tsjest::add_inputs(r, &root, &mut global);
     // Resolution.
     let mut resolution = ResolutionOverrides {
         condition_requests,

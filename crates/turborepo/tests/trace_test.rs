@@ -4733,3 +4733,97 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// `ts-jest` type-checks every file it compiles against the program of the
+// `tsconfig.json`: a declaration file the configuration brings in, which no
+// file imports, can fail any test of the project.
+
+/// `trace_jest` with `math` compiled by `ts-jest` (type-checking, its default)
+/// and `app` by `ts-jest` with `diagnostics: false`, each with an ambient
+/// declaration file in its `tsconfig.json`; `math`'s configuration extends one
+/// at the root that names a `typeRoots` directory.
+#[cfg(unix)]
+fn ts_jest_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let config = |options: &str| {
+        format!(
+            "module.exports = {{\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  transform: {{ \"^.+\\\\.[jt]sx?$\": \
+             [\"ts-jest\", {options}] }},\n}};\n"
+        )
+    };
+    for (path, text) in [
+        ("packages/math/jest.config.js", config("{}")),
+        (
+            "packages/app/jest.config.js",
+            config("{ diagnostics: false }"),
+        ),
+        (
+            "packages/math/tsconfig.json",
+            "{\n  // the program\n  \"extends\": \"../../tsconfig.base.json\",\n  \"include\": \
+             [\"src\", \"test\", \"types/**/*\"],\n}\n"
+                .to_string(),
+        ),
+        (
+            "tsconfig.base.json",
+            "{ \"compilerOptions\": { \"allowJs\": true, \"typeRoots\": [\"./typings\"] } }\n"
+                .to_string(),
+        ),
+        (
+            "packages/math/types/global.d.ts",
+            "declare const LIMIT: number;\n".to_string(),
+        ),
+        (
+            "typings/env/index.d.ts",
+            "declare const MODE: string;\n".to_string(),
+        ),
+        (
+            "packages/app/tsconfig.json",
+            "{ \"compilerOptions\": { \"allowJs\": true } }\n".to_string(),
+        ),
+        (
+            "packages/app/types/global.d.ts",
+            "declare const LIMIT: number;\n".to_string(),
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn an_ambient_declaration_selects_the_tests_ts_jest_type_checks() {
+    let dir = ts_jest_fixture();
+    for changed in ["packages/math/types/global.d.ts", "typings/env/index.d.ts"] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert!(
+            [JEST_ADD, JEST_MUL].iter().all(|t| selected.contains(*t)),
+            "{changed}: {selected:?}"
+        );
+        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
+    }
+    // One that appears is a change too.
+    fs::write(
+        dir.path().join("packages/math/types/more.d.ts"),
+        "declare const MORE: number;\n",
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--changed", "packages/math/types/more.d.ts"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
+/// Without type-checking (`diagnostics: false`) a declaration file that no
+/// file imports is not read for the tests.
+#[cfg(unix)]
+#[test]
+fn an_ambient_declaration_is_no_input_when_ts_jest_does_not_type_check() {
+    let dir = ts_jest_fixture();
+    let selected = affected(dir.path(), &["--changed", "packages/app/types/global.d.ts"]);
+    assert_selects(&selected, &[], &[JEST_GREET, JEST_TOTAL, JEST_ADD]);
+}
