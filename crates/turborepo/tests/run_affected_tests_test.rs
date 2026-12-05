@@ -461,3 +461,308 @@ fn a_narrowed_result_is_no_cache_hit_for_a_full_run() {
     );
     assert!(run(&[]).contains("cache hit"));
 }
+
+/// Writes `text` to `file` of the fixture.
+fn write(dir: &Path, file: &str, text: &str) {
+    let path = dir.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A module with one function, in the shape [`edit`] changes.
+const MODULE: &str = "function f(a) {\n  return a + 1;\n}\nmodule.exports = { f };\n";
+
+const JEST_WITH_PLUGIN: &str = "const { withTurboTrace } = require(\"@turbo/trace/jest\");\n";
+
+/// The command a dry run of `args` plans for `task`.
+fn planned_command(dir: &Path, args: &[&str], task: &str) -> String {
+    let output = turbo(dir, args, &[]);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    json["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|planned| planned["taskId"] == task)
+        .unwrap_or_else(|| panic!("no task {task}"))["command"]
+        .as_str()
+        .expect("a command")
+        .to_owned()
+}
+
+/// The script hands jest a second root outside the package
+/// (`jest --roots . ../../shared-tests`). A change that affects only the
+/// test file there, which jest runs and `turbo trace affected` selects,
+/// must not stop the task.
+#[test]
+#[ignore = "a task is not run although its runner takes a selected test file outside the package \
+            directory (roots on the command line)"]
+fn a_selected_test_file_outside_the_package_keeps_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let manifest = fs::read_to_string(dir.join("packages/math/package.json")).unwrap();
+    write(
+        dir,
+        "packages/math/package.json",
+        &manifest.replace("\"jest\"", "\"jest --roots . ../../shared-tests\""),
+    );
+    write(dir, "shared-lib/s.js", MODULE);
+    write(
+        dir,
+        "shared-tests/s.test.js",
+        "const { f } = require(\"../shared-lib/s\");\ntest(\"f\", () => { expect(f(1)).toBe(2); \
+         });\n",
+    );
+    commit(dir);
+    edit(dir, "shared-lib/s.js");
+
+    assert_eq!(
+        planned_command(dir, &["run", "test", "--dry-run=json"], "math#test"),
+        "jest --roots . ../../shared-tests"
+    );
+}
+
+/// The same with vitest: `include` of the configuration reaches a directory
+/// outside the package.
+#[test]
+#[ignore = "a task is not run although its runner takes a selected test file outside the package \
+            directory (vitest include)"]
+fn a_selected_test_file_that_include_reaches_outside_the_package_keeps_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "apps/web/vitest.config.ts",
+        "import { turboTrace } from \"@turbo/trace/vitest\";\nimport { defineConfig } from \
+         \"vitest/config\";\n\nexport default defineConfig({\n  plugins: [turboTrace()],\n  test: \
+         {\n    include: [\"test/**/*.test.ts\", \"../../shared-vt/**/*.test.ts\"],\n  },\n});\n",
+    );
+    write(
+        dir,
+        "shared-vt/lib.ts",
+        "export function lib(a: number): number {\n  return a + 1;\n}\n",
+    );
+    write(
+        dir,
+        "shared-vt/lib.test.ts",
+        "import { expect, test } from \"vitest\";\nimport { lib } from \"./lib\";\ntest(\"lib\", \
+         () => { expect(lib(1)).toBe(2); });\n",
+    );
+    commit(dir);
+    edit(dir, "shared-vt/lib.ts");
+
+    assert_eq!(
+        planned_command(dir, &["run", "test", "--dry-run=json"], "web#test"),
+        "vitest run"
+    );
+}
+
+/// The script names a configuration (`jest --config jest.int.config.js`)
+/// whose test files the selection does not list: neither selected nor
+/// unselected. The plugin runs a file the document does not list, so the
+/// task must start.
+#[test]
+#[ignore = "a task is not run although its runner takes test files the selection does not list \
+            (the configuration the script names)"]
+fn test_files_the_selection_does_not_list_keep_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let manifest = fs::read_to_string(dir.join("packages/math/package.json")).unwrap();
+    write(
+        dir,
+        "packages/math/package.json",
+        &manifest.replace("\"jest\"", "\"jest --config jest.int.config.js\""),
+    );
+    write(
+        dir,
+        "packages/math/jest.int.config.js",
+        &format!(
+            "{JEST_WITH_PLUGIN}module.exports = withTurboTrace({{\n  testEnvironment: \
+             \"node\",\n  testMatch: [\"<rootDir>/int/**/*.int.js\"],\n}});\n"
+        ),
+    );
+    write(dir, "packages/math/src/slow.js", MODULE);
+    write(
+        dir,
+        "packages/math/int/slow.int.js",
+        "const { f } = require(\"../src/slow\");\ntest(\"f\", () => { expect(f(1)).toBe(2); });\n",
+    );
+    commit(dir);
+    edit(dir, "packages/math/src/slow.js");
+
+    assert_eq!(
+        planned_command(dir, &["run", "test", "--dry-run=json"], "math#test"),
+        "jest --config jest.int.config.js"
+    );
+}
+
+/// vitest's type tests (`typecheck.include`) are files the selection does
+/// not list.
+#[test]
+#[ignore = "a task is not run although its runner takes test files the selection does not list \
+            (vitest type tests)"]
+fn type_tests_the_selection_does_not_list_keep_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "apps/web/vitest.config.ts",
+        "import { turboTrace } from \"@turbo/trace/vitest\";\nimport { defineConfig } from \
+         \"vitest/config\";\n\nexport default defineConfig({\n  plugins: [turboTrace()],\n  test: \
+         {\n    include: [\"test/**/*.test.ts\"],\n    typecheck: { enabled: true, include: \
+         [\"types/**/*.test-d.ts\"] },\n  },\n});\n",
+    );
+    write(
+        dir,
+        "apps/web/src/shape.ts",
+        "export function shape(a: number): number {\n  return a + 1;\n}\n",
+    );
+    write(
+        dir,
+        "apps/web/types/shape.test-d.ts",
+        "import { expectTypeOf, test } from \"vitest\";\nimport { shape } from \
+         \"../src/shape\";\ntest(\"shape\", () => { expectTypeOf(shape).returns.toBeNumber(); \
+         });\n",
+    );
+    commit(dir);
+    edit(dir, "apps/web/src/shape.ts");
+
+    assert_eq!(
+        planned_command(dir, &["run", "test", "--dry-run=json"], "web#test"),
+        "vitest run"
+    );
+}
+
+/// Arguments after `--` reach the runner: `-- --config jest.e2e.config.js`
+/// makes jest run other test files than the script alone.
+#[test]
+#[ignore = "a task is not run although pass-through arguments make its runner take other test files"]
+fn pass_through_arguments_keep_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/jest.e2e.config.js",
+        "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+         [\"<rootDir>/e2e/**/*.e2e.js\"],\n};\n",
+    );
+    write(dir, "packages/math/src/flow.js", MODULE);
+    write(
+        dir,
+        "packages/math/e2e/flow.e2e.js",
+        "const { f } = require(\"../src/flow\");\ntest(\"f\", () => { expect(f(1)).toBe(2); });\n",
+    );
+    commit(dir);
+    edit(dir, "packages/math/src/flow.js");
+
+    assert_eq!(
+        planned_command(
+            dir,
+            &[
+                "run",
+                "test",
+                "--dry-run=json",
+                "--",
+                "--config",
+                "jest.e2e.config.js"
+            ],
+            "math#test"
+        ),
+        "jest"
+    );
+}
+
+/// The package manager runs `pretest` before the script and `posttest` after
+/// it. A task that does not run skips them too, and a failing `pretest`
+/// becomes a pass.
+#[test]
+#[ignore = "a task with pretest and posttest scripts is not run when no test file is selected: the \
+            hooks do not run either"]
+fn a_script_with_lifecycle_hooks_keeps_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let manifest = fs::read_to_string(dir.join("packages/math/package.json")).unwrap();
+    write(
+        dir,
+        "packages/math/package.json",
+        &manifest.replace(
+            "\"test\": \"jest\"",
+            "\"pretest\": \"node check.js\",\n    \"test\": \"jest\",\n    \"posttest\": \"node \
+             report.js\"",
+        ),
+    );
+    commit(dir);
+    edit(dir, "apps/web/src/format.ts");
+
+    assert_eq!(
+        planned_command(dir, &["run", "test", "--dry-run=json"], "math#test"),
+        "jest"
+    );
+}
+
+/// A binary of a workspace package that checks something itself and writes a
+/// report before it starts the runner does more than run the tests.
+#[test]
+#[ignore = "a task whose workspace binary does work of its own before it starts the runner is not \
+            run when no test file is selected"]
+fn a_workspace_binary_that_does_work_of_its_own_keeps_the_task() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/test-tools/bin/vitest-wrap.js",
+        "#!/usr/bin/env node\nconst { spawnSync } = require(\"node:child_process\");\nconst fs = \
+         require(\"node:fs\");\n\n// Every package has a license file, and the run leaves a \
+         report.\nif (!fs.existsSync(\"LICENSE\")) {\n  console.error(\"no LICENSE file\");\n  \
+         process.exit(3);\n}\nfs.writeFileSync(\"report.txt\", \"checked\\n\");\nconst args = \
+         [\"exec\", \"vitest\", ...process.argv.slice(2), \"--reporter=default\"];\nconst result \
+         = spawnSync(\"pnpm\", args, { stdio: \"inherit\" });\nprocess.exit(result.status ?? 1);\n",
+    );
+    commit(dir);
+    edit(dir, "packages/math/src/add.js");
+
+    assert_eq!(
+        planned_command(dir, &["run", "test", "--dry-run=json"], "colors#test"),
+        "vitest-wrap --run"
+    );
+}
+
+/// With `TURBO_TRACE_SELECTION` set by the user the run narrows nothing and
+/// the task has the hash of a full run, but the variable reaches the runner:
+/// what it runs is the user's selection. That result must not be replayed
+/// for a run of every test.
+#[test]
+#[ignore = "a result of the user's own selection is cached under the hash of a full run and \
+            replayed for one"]
+fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let document = cache_home(dir).join("selection.json");
+    write(
+        dir,
+        ".git/trace-cache-home/selection.json",
+        "{\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[\"packages/math/test/add.test.\
+         js\"],\"unselected\":[\"packages/math/test/mul.test.js\"],\"total\":2}\n",
+    );
+    let run = |env: &[(&str, &str)]| {
+        let output = turbo(dir, &["run", "test", "--filter=math"], env);
+        let log = combined(&output);
+        assert!(output.status.success(), "run failed: {log}");
+        log
+    };
+
+    let narrowed = run(&[("TURBO_TRACE_SELECTION", document.to_str().unwrap())]);
+    assert!(narrowed.contains("cache miss"), "{narrowed}");
+    assert!(
+        narrowed.contains("\"unselected\":[\"packages/math/test/mul.test.js\"]"),
+        "the runner reads the user's selection: {narrowed}"
+    );
+    // The same files, and every test.
+    let full = run(&[]);
+    assert!(full.contains("cache miss"), "{full}");
+    assert!(
+        full.contains("runner=jest dir=math selection=none"),
+        "{full}"
+    );
+}
