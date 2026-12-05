@@ -400,7 +400,7 @@ mod tests {
                 description: "runs\rpytest".into(),
             }],
             run_all: false,
-            run_whole: vec![],
+            run_whole: Default::default(),
             unselected: vec![],
             items: vec![],
         };
@@ -414,7 +414,11 @@ mod tests {
         AffectedTests {
             uncovered_tasks: vec![],
             run_all: false,
-            run_whole: vec!["packages/c/".into()],
+            run_whole: [
+                ("jest".to_owned(), vec![]),
+                ("vitest".to_owned(), vec!["packages/c/".to_owned()]),
+            ]
+            .into(),
             unselected: vec!["packages/a/other.test.ts".into()],
             items: vec![
                 AffectedTest {
@@ -493,7 +497,7 @@ mod tests {
                 items: vec![],
                 uncovered_tasks: vec![],
                 run_all: false,
-                run_whole: vec![],
+                run_whole: Default::default(),
                 unselected: vec![],
             }),
             ""
@@ -505,7 +509,8 @@ mod tests {
         assert_eq!(
             runners_json(&sample()).unwrap(),
             concat!(
-                r#"{"version":1,"runAll":false,"runWhole":["packages/c/"],"#,
+                r#"{"version":2,"runAll":false,"#,
+                r#""runWhole":{"jest":[],"vitest":["packages/c/"]},"#,
                 r#""files":["packages/a/a.test.ts","packages/b/b.test.ts"],"#,
                 r#""unselected":["packages/a/other.test.ts"],"total":3}"#,
                 "\n"
