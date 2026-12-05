@@ -123,6 +123,7 @@ const MODELLED_FIELDS: &[&str] = &[
     "testEnvironment",
     "transform",
     "snapshotResolver",
+    "snapshotSerializers",
     "resolver",
     "testRunner",
     "preset",
@@ -727,6 +728,8 @@ fn build_project(
         InputRole::SnapshotResolver,
         &mut global,
     );
+    // Loaded into every test file, like a setup file.
+    add(r, "snapshotSerializers", InputRole::SetupFile, &mut global);
     add(r, "resolver", InputRole::Resolver, &mut global);
     add(r, "testRunner", InputRole::TestRunner, &mut global);
     // A custom resolver decides resolution. One that is the default resolver with

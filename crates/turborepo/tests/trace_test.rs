@@ -5453,3 +5453,213 @@ fn a_root_script_that_names_a_package_configuration_adds_its_files() {
     let selected = affected(dir.path(), &["--changed", "packages/math/extra.js"]);
     assert!(!selected.contains(JEST_GREET), "{selected:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Values of a runner's configuration that are computed, or that name
+// directories modules are found in.
+
+/// A fixture (`trace_jest`, `trace_vitest`) with files of one package
+/// written or replaced, in directories of their own too, committed on
+/// `main`.
+#[cfg(unix)]
+fn package_fixture(name: &str, package: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture(name, dir.path()).unwrap();
+    let root = dir.path().join("packages").join(package);
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+/// Asserts that a change of `changed` selects the two tests of the package
+/// `math` of `trace_jest`, with and without `--strict`.
+#[cfg(unix)]
+#[track_caller]
+fn assert_selects_the_jest_tests(dir: &Path, changed: &str, case: &str) {
+    for args in [&[][..], &["--strict"][..]] {
+        let args = [&["--changed", changed], args].concat();
+        let selected = affected(dir, &args);
+        assert!(
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+            "{case}: {args:?}: {selected:?}"
+        );
+    }
+}
+
+/// A setup file whose path a required configuration file joins from the
+/// parts of an array (`path.join(__dirname, ...dir, "setup.js")`): jest runs
+/// it in every test, and a change of it selects the tests.
+#[cfg(unix)]
+#[test]
+fn a_jest_setup_file_joined_from_a_spread_array_selects_the_tests() {
+    let dir = package_fixture(
+        "trace_jest",
+        "math",
+        &[
+            (
+                "jest.config.js",
+                "const base = require(\"./config/jest.base.js\");\nmodule.exports = { ...base };\n",
+            ),
+            (
+                "config/jest.base.js",
+                "const path = require(\"node:path\");\nconst dir = [\"..\", \
+                 \"support\"];\nmodule.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+                 [\"<rootDir>/test/**/*.test.js\"],\n  setupFiles: [path.join(__dirname, ...dir, \
+                 \"setup.js\")],\n};\n",
+            ),
+            ("support/setup.js", "global.MODE = \"good\";\n"),
+        ],
+    );
+    assert_selects_the_jest_tests(dir.path(), "packages/math/support/setup.js", "spread");
+}
+
+/// A snapshot serializer of the configuration is loaded into every test.
+#[cfg(unix)]
+#[test]
+fn a_jest_snapshot_serializer_selects_the_tests() {
+    let dir = package_fixture(
+        "trace_jest",
+        "math",
+        &[
+            (
+                "jest.config.js",
+                "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+                 [\"<rootDir>/test/**/*.test.js\"],\n  snapshotSerializers: \
+                 [\"<rootDir>/support/serializer.js\"],\n};\n",
+            ),
+            (
+                "support/serializer.js",
+                "const helper = require(\"./helper\");\nmodule.exports = { test: () => false, \
+                 print: () => helper };\n",
+            ),
+            ("support/helper.js", "module.exports = \"\";\n"),
+        ],
+    );
+    for changed in [
+        "packages/math/support/serializer.js",
+        "packages/math/support/helper.js",
+    ] {
+        assert_selects_the_jest_tests(dir.path(), changed, "serializer");
+    }
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/support/serializer.js"],
+    );
+    assert!(!selected.contains(JEST_GREET), "{selected:?}");
+}
+
+/// Jest finds a module that is asked for by a name in the directories of
+/// `modulePaths` and in the directories named by `moduleDirectories`: the
+/// test that requires it depends on it.
+#[cfg(unix)]
+#[test]
+#[ignore = "the graph does not resolve imports through modulePaths and moduleDirectories: a module \
+            found there is not a dependency of its importer. `turbo run` hands such a run every \
+            test (the plugin checks the resolved configuration); `turbo trace affected` alone \
+            misses the test"]
+fn a_module_of_jest_module_paths_or_directories_selects_its_importer() {
+    for key in [
+        "modulePaths: [\"<rootDir>/support\"]",
+        "moduleDirectories: [\"node_modules\", \"support\"]",
+    ] {
+        let dir = package_fixture(
+            "trace_jest",
+            "math",
+            &[
+                (
+                    "jest.config.js",
+                    &format!(
+                        "module.exports = {{\n  testEnvironment: \"node\",\n  testMatch: \
+                         [\"<rootDir>/test/**/*.test.js\"],\n  {key},\n}};\n"
+                    ),
+                ),
+                ("support/flagmod.js", "module.exports = \"good\";\n"),
+                (
+                    "test/add.test.js",
+                    "test(\"flag\", () => { expect(require(\"flagmod\")).toBe(\"good\"); });\n",
+                ),
+            ],
+        );
+        let selected = affected(
+            dir.path(),
+            &["--changed", "packages/math/support/flagmod.js"],
+        );
+        assert!(selected.contains(JEST_ADD), "{key}: {selected:?}");
+    }
+}
+
+/// Setup files of vitest that the configuration computes: the files of a
+/// directory, a file named by an environment variable, the files of a base
+/// configuration that is merged in. Nothing says which files they are, so a
+/// change in the package selects its tests, whatever plugins the
+/// configuration has: a plugin that is known to load nothing makes no other
+/// value of the configuration known.
+#[cfg(unix)]
+#[test]
+fn computed_setup_files_of_vitest_select_the_tests() {
+    let plugins = [
+        ("", ""),
+        (
+            "import { turboTrace } from \"@turbo/trace/vitest\";\n",
+            "plugins: [turboTrace()], ",
+        ),
+        (
+            "import react from \"@vitejs/plugin-react\";\n",
+            "plugins: [react()], ",
+        ),
+    ];
+    let forms = [
+        (
+            "listed",
+            "import { readdirSync } from \"node:fs\";\n",
+            "defineConfig({ PLUGINS test: { include: [\"test/**/*.test.ts\"], setupFiles: \
+             readdirSync(\"support\").map((name) => \"./support/\" + name) } })",
+        ),
+        (
+            "named by a variable",
+            "",
+            "defineConfig({ PLUGINS test: { include: [\"test/**/*.test.ts\"], setupFiles: \
+             process.env.SETUP_FILE ? [process.env.SETUP_FILE] : [] } })",
+        ),
+        (
+            "merged",
+            "import { mergeConfig } from \"vitest/config\";\nimport base from \"./config/base\";\n",
+            "mergeConfig(base, defineConfig({ PLUGINS test: { include: [\"test/**/*.test.ts\"] } \
+             }))",
+        ),
+    ];
+    for (import, plugin) in plugins {
+        for (case, imports, config) in forms {
+            let dir = package_fixture(
+                "trace_vitest",
+                "core",
+                &[
+                    (
+                        "vitest.config.ts",
+                        &format!(
+                            "{imports}{import}import {{ defineConfig }} from \
+                             \"vitest/config\";\nexport default {};\n",
+                            config.replace("PLUGINS ", plugin)
+                        ),
+                    ),
+                    (
+                        "config/base.ts",
+                        "import path from \"node:path\";\nconst dir = [\"..\", \
+                         \"support\"];\nexport default { test: { setupFiles: \
+                         [path.join(__dirname, ...dir, \"setup.ts\")] } };\n",
+                    ),
+                    ("support/setup.ts", "(globalThis as any).MODE = \"good\";\n"),
+                ],
+            );
+            let selected = affected(dir.path(), &["--changed", "packages/core/support/setup.ts"]);
+            assert!(
+                selected.contains(VITEST_SLUG) && selected.contains(VITEST_CLAMP),
+                "{case}, plugins `{plugin}`: {selected:?}"
+            );
+        }
+    }
+}

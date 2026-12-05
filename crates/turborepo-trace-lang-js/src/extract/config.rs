@@ -4445,6 +4445,27 @@ mod tests {
         m.config().map_or("none".into(), |v| show(&v))
     }
 
+    /// The parts of a path can be the elements of an array that is spread
+    /// into the call.
+    #[test]
+    fn a_path_joined_from_a_spread_array() {
+        let m = ev(r#"
+            const path = require('node:path');
+            const dir = ['..', 'support'];
+            const more = ['a', 'b'];
+            module.exports = {
+              setupFiles: [path.join(__dirname, ...dir, 'setup.js')],
+              inline: path.join(__dirname, ...['x', 'y']),
+              resolved: path.resolve(__dirname, ...more, ...dir),
+              unknown: path.join(__dirname, ...process.argv, 'z.js'),
+            };
+        "#);
+        assert_eq!(
+            cfg(&m),
+            r#"{setupFiles: ["/r/support/setup.js"], inline: "/r/pkg/x/y", resolved: "/r/pkg/a/support", unknown: pat(/r/pkg/*/z.js)}"#
+        );
+    }
+
     #[test]
     fn object_literal_and_paths() {
         let m = ev(r#"

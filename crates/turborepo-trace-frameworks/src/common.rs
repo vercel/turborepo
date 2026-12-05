@@ -199,9 +199,19 @@ impl<'a> Reader<'a> {
         match v {
             ConfigVal::Str(Value::Str(s)) => out.push(Item::Str(s.clone())),
             ConfigVal::Str(other) => {
+                // A string that is known in part. As a module the runner loads into
+                // every test (a setup file whose path has a part nothing says), it
+                // is a module nothing names: no record says which files the known
+                // part can stand for, so the record must count like one of a value
+                // that is not known at all.
+                let kind = if FrameworkUncertainty::names_loaded_modules(field) {
+                    UncertaintyKind::ComputedSpecifier
+                } else {
+                    UncertaintyKind::PartialSpecifier
+                };
                 self.report(
                     field,
-                    UncertaintyKind::PartialSpecifier,
+                    kind,
                     format!("partially known: {}", other.to_specifier()),
                 );
             }
