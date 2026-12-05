@@ -151,6 +151,8 @@ Print the selection as JSON. Each list has the same shape as the `affectedTasks`
         "path": "packages/app/test/total.test.js",
         "package": "app",
         "task": "app#test",
+        "tasks": ["app#test"],
+        "framework": "jest",
         "reason": {
           "__typename": "FileChanged",
           "filePath": "packages/math/src/add.js"
@@ -170,7 +172,9 @@ Each item has:
 
 - `path`: the test file, relative to the repository root.
 - `package`: the name of the package that contains it (`//` for the root).
-- `task`: the task that runs it (`<package>#<script>`), or `null` when none is known.
+- `tasks`: every task that runs it (`<package>#<script>`), ordered by script name: the scripts of its package whose command starts the runner where the file is, directly or through another script. A package with `"unit-test": "jest"` and `"test:one": "pnpm unit-test file.test.ts"` lists both for each of its test files, because the command does not read which files a script's arguments leave out. To plan by task, take the files whose `tasks` hold your task. Empty when no task is known.
+- `task`: the first of `tasks`, or `null` when none is known. It is the one task earlier versions reported.
+- `framework`: the test framework whose run takes the file (`jest`, `vitest`, `node-test`, `gotest`, `cargo-test`), or `null` for a file that no framework lists. A file that two frameworks take is two items.
 - `reason`: why it is selected. `__typename` is one of:
 
 | `__typename`               | Meaning                                                                            | Fields        |

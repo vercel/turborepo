@@ -181,8 +181,14 @@ pub struct AffectedTest {
     pub path: String,
     /// turbo's name of its package (`//`: the root).
     pub package: String,
-    /// The turbo task that runs it (`<package>#<script>`), when one is known.
+    /// The first of `tasks`, when there is one.
     pub task: Option<String>,
+    /// Every turbo task that runs it (`<package>#<script>`), by script name:
+    /// the scripts of its package whose command starts the framework's
+    /// runner where the file is, itself or through another script
+    /// (`unit-test`, and a `test:one` that runs `unit-test` with a file
+    /// name). Empty when none is known.
+    pub tasks: Vec<String>,
     /// The test framework whose run takes the file as a test (`jest`,
     /// `vitest`, `node-test`, `gotest`, `cargo-test`). A file that several
     /// frameworks take (a root jest config whose patterns match the files
@@ -540,20 +546,24 @@ fn report(
             if !kept(&package) {
                 return;
             }
-            let task_of = |frameworks: &[String]| {
+            let tasks_of = |frameworks: &[String]| -> Vec<String> {
                 let covers = |l: &crate::selection::Launch| {
                     (frameworks.is_empty() || frameworks.contains(&l.framework))
                         && crate::workflows::launch_matches(&l.framework, &l.dir, path)
                         && (l.framework != "gotest"
                             || crate::workflows::go_test_runs(&l.dir, path, &has_go_mod))
                 };
-                if dir == pkg.dir {
-                    // The graph's package is turbo's: one of its scripts, by what the
+                let mut names: Vec<String> = if dir == pkg.dir {
+                    // The graph's package is turbo's: its scripts, by what the
                     // script and the scripts it runs start.
-                    tasks.iter().find(|t| t.runs.iter().any(covers))
+                    tasks
+                        .iter()
+                        .filter(|t| t.runs.iter().any(covers))
+                        .map(|t| format!("{package}#{}", t.name))
+                        .collect()
                 } else {
-                    // Another package of turbo's holds the file: one of that package's
-                    // scripts, by what it starts itself. What the scripts of other
+                    // Another package of turbo's holds the file: that package's
+                    // scripts, by what each starts itself. What the scripts of other
                     // packages start is not counted: the root's `turbo run test` runs
                     // them all, and a launch that the text of one of them names
                     // without a directory would make the root script the task of
@@ -562,15 +572,22 @@ fn report(
                         .get(dir.as_str())
                         .into_iter()
                         .flatten()
-                        .find(|t| t.own_runs.iter().any(covers))
-                }
-                .map(|t| format!("{package}#{}", t.name))
+                        .filter(|t| t.own_runs.iter().any(covers))
+                        .map(|t| format!("{package}#{}", t.name))
+                        .collect()
+                };
+                // By task id, as the scripts are sorted: the first is the one `task`
+                // has always named.
+                names.dedup();
+                names
             };
             if frameworks.is_empty() {
+                let tasks = tasks_of(&[]);
                 items.push(AffectedTest {
                     path: path.to_owned(),
                     package: package.clone(),
-                    task: task_of(&[]),
+                    task: tasks.first().cloned(),
+                    tasks,
                     framework: None,
                     reason,
                 });
@@ -581,10 +598,12 @@ fn report(
                 if !asked(framework) {
                     continue;
                 }
+                let tasks = tasks_of(std::slice::from_ref(framework));
                 items.push(AffectedTest {
                     path: path.to_owned(),
                     package: package.clone(),
-                    task: task_of(std::slice::from_ref(framework)),
+                    task: tasks.first().cloned(),
+                    tasks,
                     framework: Some(framework.clone()),
                     reason: reason.clone(),
                 });
@@ -641,7 +660,20 @@ fn report(
     items.sort_by(|a, b| {
         (&a.path, &a.framework, &a.package).cmp(&(&b.path, &b.framework, &b.package))
     });
-    items.dedup_by(|a, b| a.path == b.path && a.framework == b.framework);
+    // A file listed for two packages of the graph is one item, of the first
+    // package, with the tasks of both.
+    items.dedup_by(|later, first| {
+        let same = later.path == first.path && later.framework == first.framework;
+        if same {
+            for task in later.tasks.drain(..) {
+                if !first.tasks.contains(&task) {
+                    first.tasks.push(task);
+                }
+            }
+            first.task = first.task.take().or_else(|| first.tasks.first().cloned());
+        }
+        same
+    });
     uncovered.sort_by(|a, b| a.task.cmp(&b.task));
     uncovered.dedup();
     run_whole.sort();

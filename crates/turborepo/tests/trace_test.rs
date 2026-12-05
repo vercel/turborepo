@@ -292,9 +292,11 @@ fn jest_json_is_byte_stable_and_has_the_query_shape() {
         "{paths:?}"
     );
     for item in items {
-        for key in ["path", "package", "task", "reason"] {
+        for key in ["path", "package", "task", "tasks", "reason"] {
             assert!(item.get(key).is_some(), "{key} missing in {item}");
         }
+        // `task` is the first of `tasks`.
+        assert_eq!(item["tasks"][0], item["task"], "{item}");
         assert!(item["reason"]["__typename"].is_string(), "{item}");
     }
     let add = items.iter().find(|item| item["path"] == JEST_ADD).unwrap();
@@ -3266,6 +3268,64 @@ fn rows(expected: &[(&str, Row)]) -> BTreeMap<String, Row> {
         .iter()
         .map(|(path, r)| ((*path).to_owned(), row(&r.package, &r.task, &r.reason)))
         .collect()
+}
+
+/// A file that two scripts of its package run is reported with both tasks:
+/// the script that runs the runner, and a script that runs that script with
+/// a file name. `task` stays the first of them by name, as before, so a
+/// consumer that plans by task reads `tasks`.
+#[cfg(unix)]
+#[test]
+fn json_lists_every_task_that_runs_a_test() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &math,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"check:one\": \"npm run test -- --testPathIgnorePatterns mul -- \
+             test/add.test.js\",\n    \"test\": \"jest\"",
+        ),
+    )
+    .unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "a one-file script"],
+    );
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--json",
+            "--changed",
+            "packages/math/src/add.js",
+            "packages/math/src/mul.js",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["uncoveredTasks"]["length"], 0, "{json}");
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    let item = |path: &str| {
+        items
+            .iter()
+            .find(|item| item["path"] == path)
+            .unwrap_or_else(|| panic!("{path} is not selected: {json}"))
+    };
+    // Both tests of the package's jest run, whichever file the script names.
+    for path in [JEST_ADD, JEST_MUL] {
+        assert_eq!(
+            item(path)["tasks"],
+            serde_json::json!(["math#check:one", "math#test"]),
+            "{path}"
+        );
+        assert_eq!(item(path)["task"], "math#check:one", "{path}");
+    }
+    // A test of another package has that package's task alone.
+    assert_eq!(item(JEST_TOTAL)["tasks"], serde_json::json!(["app#test"]));
+    assert_eq!(item(JEST_TOTAL)["task"], "app#test");
 }
 
 /// Replaces `from` with `to` in the file at `rel`, which has it once.
