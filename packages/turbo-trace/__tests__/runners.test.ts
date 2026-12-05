@@ -1155,8 +1155,17 @@ describe("turbo-trace-has-work", () => {
           )
         );
         // A document of a selection that went by `main` alone.
-        expect(configured("main", "", { mainFields: ["main"] })).toMatchObject(
-          kept("vite enters packages through the field")
+        expect(
+          configured(
+            "main",
+            "",
+            { mainFields: ["main"] },
+            [],
+            {},
+            "resolve: { mainFields: ['module', 'main'] },"
+          )
+        ).toMatchObject(
+          kept("vite enters packages through the field `module`")
         );
       });
 
