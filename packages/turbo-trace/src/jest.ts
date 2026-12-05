@@ -1,17 +1,60 @@
-/** The filter module, for `filter` in a jest configuration or `--filter`. */
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { BASE_SEQUENCER, defaultSequencer } from "./jest/host";
+import { keepEverything } from "./selection";
+
+/**
+ * The filter module, for `--filter` with a document of
+ * `turbo trace affected --for-runners`. It cannot look at the run, so it
+ * drops nothing for a document that `turbo run` made for one.
+ */
 export const filter: string = require.resolve("./jest/filter");
 
+/** The sequencer module that drops the test files of the selection. */
+export const sequencer: string = require.resolve("./jest/sequencer");
+
+interface Config {
+  rootDir?: string;
+  testSequencer?: string;
+}
+
+/**
+ * The sequencer that the plugin's sequencer extends: the configuration's
+ * own, or jest's. `undefined` when it cannot be loaded here.
+ */
+function baseSequencer(config: Config): string | undefined {
+  const user = config.testSequencer;
+  if (!user || user === sequencer) {
+    return defaultSequencer();
+  }
+  const rootDir = resolve(config.rootDir ?? "");
+  try {
+    const path = createRequire(join(rootDir, "package.json")).resolve(
+      user.replace(/^<rootDir>/, rootDir)
+    );
+    require(path);
+    process.env[BASE_SEQUENCER] = path;
+    return path;
+  } catch {
+    return undefined;
+  }
+}
+
 function apply<T>(config: T): T {
-  const user = (config as { filter?: string }).filter;
-  if (user && user !== filter) {
-    process.stderr.write(
-      `turbo trace: the jest configuration has a filter (${user}): running every test it keeps\n`
+  if (!baseSequencer(config as Config)) {
+    keepEverything(
+      "the test sequencer of this jest cannot be extended by the plugin"
     );
     return config;
   }
   // With few selected files jest runs them in its own process, and an
   // open handle then keeps it alive: workers are killed, this process is not.
-  return { ...config, filter, forceExit: true, passWithNoTests: true };
+  return {
+    ...config,
+    testSequencer: sequencer,
+    forceExit: true,
+    passWithNoTests: true
+  };
 }
 
 /**

@@ -33,7 +33,9 @@ export default defineConfig({
 });
 ```
 
-Then write the selection once, in a file named after its content, and name that file in the environment of the test runs:
+With the plugin in the configuration, [`turbo run`](https://turborepo.dev/docs/reference/trace#jest-and-vitest) hands each jest and vitest task the test files your changes can affect: there is nothing else to set up. `turbo run` also says which run of the runner it selected them for, and the plugin drops a test file only [in that run](#the-run-a-selection-was-made-for).
+
+To wire a selection yourself instead, write it once, in a file named after its content, and name that file in the environment of the test runs:
 
 ```bash
 turbo trace affected --for-runners > selection.json
@@ -72,7 +74,9 @@ A plugin drops a test file only when the selection lists it in `unselected` and 
 - files the selection does not know, such as a test file that was added after the selection was written;
 - every file, when the selection says `runAll`;
 - every file, when `runWhole` holds an empty string: a task of the root package starts tests that `turbo trace` does not map to files (a root script that runs mocha, for example), and the root package's directory holds every file;
-- every file, with one warning line, when the selection cannot be read, is not a version 1 document, or belongs to another checkout.
+- every file, when the selection has no `runWhole` list for the plugin's runner (a document of version 2 or 3 has a list for each runner);
+- every file, with one line that says why, when the selection was made for another run than the one the plugin is in (see below);
+- every file, with one warning line, when the selection cannot be read, is not a document of version 1, 2 or 3, or belongs to another checkout.
 
 The paths of the selection are relative to the repository root. The plugins take the outermost directory around the working directory that holds a file of the selection as that root.
 
@@ -84,19 +88,64 @@ Each call with a selection prints one line, `turbo trace: running 12 of 160 test
 
 `root` is the directory the runner works in, relative to the repository root (`.` is the root itself). For jest, `total` counts the files jest found and `ran` those that are left. For vitest, both count the files of the selection below `root`.
 
+## The run a selection was made for
+
+`turbo trace` selects the tests of a package for one run of its runner: the runner, started in the package's directory, with the configuration file it finds there, and nothing else. A selection that `turbo run` writes for a task (version 3) names that run in `assumptions`:
+
+```json
+{
+  "version": 3,
+  "runAll": false,
+  "runWhole": { "jest": [] },
+  "files": ["packages/app/test/total.test.js"],
+  "unselected": ["packages/app/test/greet.test.js"],
+  "total": 2,
+  "assumptions": {
+    "jest": {
+      "cwd": "packages/app",
+      "config": "packages/app/jest.config.js",
+      "preloads": []
+    }
+  }
+}
+```
+
+A script can start another run without saying so in a way anybody could read from its text: `jest -c other.config.js`, `jest --setupFilesAfterEnv ./setup.js`, a wrapper that sets `NODE_OPTIONS=--require ./instrument.js`, `turbo run test -- --config other.js`. So the plugin looks at the run itself, inside the runner, once the runner has resolved its configuration. It asks the runner to resolve the configuration file of the document alone, and compares:
+
+- the working directory with `cwd`;
+- every value of the resolved configuration that can change what a test file loads with the value the file alone gives: the configuration file itself, root directories, setup files, global setup and teardown, the test environment, transforms, aliases and other resolution settings, and any value the plugin does not know. The patterns that say which files are tests are compared too (`testMatch`, `testRegex`, `testPathIgnorePatterns`, `include`). Reporters, coverage, workers, timeouts, and what only leaves test files out (a path on the command line, a shard, vitest's `exclude`) are not;
+- the options of `node` (`process.execArgv`, `NODE_OPTIONS`): a preloaded module (`--require`, `--import`, `--loader`) must be in `preloads`, and any other option must be one of a short list that loads nothing (`--max-old-space-size`, `--experimental-vm-modules`, `--no-warnings`, ...).
+
+When anything differs, or cannot be compared, the plugin keeps every test file and prints one line:
+
+```txt
+turbo trace: jest resolved another `setupFilesAfterEnv` than packages/app/jest.config.js alone gives: running every test
+```
+
+Where the runner does not show a plugin its resolved configuration, every test file is kept for such a document:
+
+| Runner               | Version 3 documents                               |
+| -------------------- | ------------------------------------------------- |
+| jest 30              | Applied.                                          |
+| jest 27 to 29        | Applied, unless the configuration has `projects`. |
+| vitest 3.1 and later | Applied.                                          |
+| vitest before 3.1    | Every test runs.                                  |
+
+A selection you write yourself with `turbo trace affected --for-runners` (version 2) names no run. The plugins apply it as it is: which runs read it is yours to decide.
+
 ## Jest
 
 - `withTurboTrace` takes an object, a function or a promise, and returns the same kind. For an object it returns a plain object at once, so other configurations can spread it: `{ ...require("../../jest.config.js"), rootDir: __dirname }`. The environment is read when the configuration is evaluated, which happens in each jest process.
-- It sets [`filter`](https://jestjs.io/docs/configuration#filter-string) to an absolute path, and `passWithNoTests` and `forceExit`. With few test files left, jest runs them in its own process, and a test that leaves a handle open then keeps jest alive. All three are set only while a selection is active.
-- Jest reads `filter` from the configuration it is started with. It ignores a `filter` inside an entry of `projects`. Wrap the configuration that has `projects`, not its entries. Jest also ignores a `filter` that comes from a `preset`.
-- A configuration that already has a `filter` keeps it: the selection is not applied, and `withTurboTrace` prints one warning. To have both, call this package's filter from yours. `require("@turbo/trace/jest/filter")` is a function that takes the list of test paths and resolves to `{ filtered }`.
-- A package whose configuration does not build on a wrapped one needs the line too. Without editing the configuration, pass the filter in the script: `jest --filter="$(node -p "require.resolve('@turbo/trace/jest/filter')")" --passWithNoTests`.
-- `--shard` splits the files that are left. `--testPathPattern`, paths, `--findRelatedTests`, `--listTests` and watch mode see the filtered list. `--skipFilter` turns the plugin off.
+- It sets [`testSequencer`](https://jestjs.io/docs/configuration#testsequencer-string) to a sequencer that drops the test files of the selection and then sorts as your sequencer does, or as jest's. It also sets `passWithNoTests` and `forceExit`: with few test files left, jest runs them in its own process, and a test that leaves a handle open then keeps jest alive. All three are set only while a selection is active.
+- Jest reads `testSequencer` from the configuration it is started with. Wrap the configuration that has `projects`, not only its entries. A `--testSequencer` on the command line replaces the plugin: every test runs.
+- A `filter` of your configuration stays: jest applies it first.
+- `require("@turbo/trace/jest/filter")` is jest's `filter` for a selection you wrote yourself, for a package whose configuration you cannot edit: `jest --filter="$(node -p "require.resolve('@turbo/trace/jest/filter')")" --passWithNoTests`. A filter sees paths only, so it applies no selection that was made for one run (version 3).
+- `--shard` splits the files that are left. `--testPathPattern`, paths and `--findRelatedTests` narrow what jest finds before the plugin drops files, and `--listTests` lists the files that are left.
 - A coverage threshold counts only the tests that ran, so it can fail in a filtered run. Check coverage in full runs.
 
 ## Vitest
 
-- The plugin adds the dropped files of the project to [`test.exclude`](https://vitest.dev/config/#exclude), after your excludes or vitest's defaults, and sets `passWithNoTests`. `--shard`, file filters, `related` and watch mode work on the files that are left.
+- The plugin adds the dropped files of the project to [`test.exclude`](https://vitest.dev/config/#exclude), after your excludes or vitest's defaults, and sets `passWithNoTests`. For a selection of `turbo run` it does so in `configureVitest`, after it compared the run. `--shard`, file filters, `related` and watch mode work on the files that are left.
 - It applies to the configuration it is in. With `projects` or a workspace file, add it to each project's configuration, or to a configuration they extend.
 - Vitest reads `passWithNoTests` from the root configuration only. When the plugin is only in the projects and the selection drops every test file, vitest 3.1 and later still exit with code 0: the plugin sets the option for the run. Before 3.1 (a workspace file), pass `--passWithNoTests`.
 - It does nothing outside vitest: a `vite.config.ts` that `vite build` or a linter also loads is not changed.

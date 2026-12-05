@@ -45,6 +45,22 @@ const selection = {
   total: 12
 };
 
+// A document of `turbo run`: made for the run of jest in `jest` with
+// `jest/jest.config.js`, and for the run of vitest in `vitest` with
+// `vitest/vitest.config.mjs`. No directory runs whole.
+const run3 = (
+  jest: string | null = "jest/jest.config.js",
+  vitest: string | null = "vitest/vitest.config.mjs"
+) => ({
+  ...selection,
+  version: 3,
+  runWhole: { jest: [], vitest: [] },
+  assumptions: {
+    ...(jest && { jest: { cwd: "jest", config: jest, preloads: [] } }),
+    ...(vitest && { vitest: { cwd: "vitest", config: vitest, preloads: [] } })
+  }
+});
+
 const jestTest =
   "test('runs', () => require('node:fs').appendFileSync(process.env.RAN, __filename + '\\n'));\n";
 const vitestTest =
@@ -53,6 +69,19 @@ const jestConfig =
   "testEnvironment: 'node', testMatch: ['<rootDir>/**/*.test.js'], testPathIgnorePatterns: ['/projects/']";
 const files: Record<string, string> = {
   "selection.json": JSON.stringify(selection),
+  "run.json": JSON.stringify(run3()),
+  "run-projects.json": JSON.stringify(
+    run3("jest/projects.config.js", "vitest/projects.config.mjs")
+  ),
+  "run-sequencer.json": JSON.stringify(run3("jest/sequencer.config.js")),
+  "run-other.json": JSON.stringify(run3(null, null)),
+  "jest/setup.js": "global.SETUP = true;\n",
+  "jest/global.js": "module.exports = async () => {};\n",
+  "jest/pre.js": "process.env.PRELOADED = '1';\n",
+  "jest/sequencer.config.js": `const { withTurboTrace } = require('@turbo/trace/jest');\nmodule.exports = withTurboTrace({ ${jestConfig}, testSequencer: '<rootDir>/own-sequencer.js' });\n`,
+  "jest/own-sequencer.js":
+    "module.exports = class { sort(tests) { require('node:fs').appendFileSync(process.env.RAN + '.sorted', tests.length + '\\n'); return [...tests].reverse(); } cacheResults() {} allFailedTests(tests) { return tests; } };\n",
+  "vitest/pre.cjs": "process.env.PRELOADED = '1';\n",
   "jest/jest.config.js": `const { withTurboTrace } = require('@turbo/trace/jest');\nmodule.exports = withTurboTrace({ ${jestConfig} });\n`,
   // A package's configuration that spreads the root's.
   "jest/spread/jest.config.js":
@@ -270,13 +299,13 @@ describe("turbo-trace-has-work", () => {
       });
     });
 
-    it("leaves a configuration that has a filter to that filter, with a warning", () => {
+    it("drops after a filter of the configuration", () => {
       const { output, ran, status } = run("jest", ["-c", "own.config.js"]);
       expect({ ran, status }).toEqual({
-        ran: every.filter((file) => !file.includes("unknown")),
+        ran: selected.filter((file) => !file.includes("unknown")),
         status: 0
       });
-      expect(output).toContain("running every test it keeps");
+      expect(output).not.toContain("running every test");
     });
 
     it("filters every project of a wrapped configuration", () => {
@@ -320,6 +349,172 @@ describe("turbo-trace-has-work", () => {
       expect(run("jest", ["-c", "{}", ...args])).toMatchObject({
         ran: [],
         status: 0
+      });
+    });
+
+    describe("with a document that turbo run made for one run", () => {
+      const env = { TURBO_TRACE_SELECTION: "run.json" };
+      const narrowed = ["a.test.js", "spread/s.test.js", "unknown.test.js"];
+      const kept = (why: string) => ({
+        ran: every,
+        status: 0,
+        output: expect.stringMatching(
+          new RegExp(`turbo trace: .*${why}.*: running every test`)
+        )
+      });
+
+      it("drops the unselected files in that run", () => {
+        const result = run("jest", [], env);
+        expect(result).toMatchObject({ ran: narrowed, status: 0 });
+        expect(result.output).toContain(
+          "turbo trace: running 3 of 7 test files"
+        );
+        expect(result.output).not.toContain("running every test");
+      });
+
+      it("drops them with arguments that change nothing a test loads", () => {
+        const args = [
+          "--ci",
+          "--coverage",
+          "--maxWorkers=2",
+          "--silent",
+          "--bail",
+          "--forceExit",
+          "--detectOpenHandles",
+          "--testTimeout=10000",
+          "--no-cache",
+          "--logHeapUsage",
+          "--reporters=default"
+        ];
+        expect(run("jest", args, env)).toMatchObject({
+          ran: narrowed,
+          status: 0
+        });
+        expect(run("jest", ["b.test.js", "a.test.js"], env)).toMatchObject({
+          ran: ["a.test.js"],
+          status: 0
+        });
+      });
+
+      it("drops them when the command names the configuration of the document", () => {
+        for (const args of [
+          ["--config", "jest.config.js"],
+          ["-c", "./jest.config.js"],
+          ["--rootDir", "."]
+        ]) {
+          expect(run("jest", args, env)).toMatchObject({
+            ran: narrowed,
+            status: 0
+          });
+        }
+      });
+
+      it("drops them in a shard", () => {
+        // `--shard` came with jest 28.
+        if ((jestVersion?.[0] ?? 0) < 28) {
+          return;
+        }
+        expect(run("jest", ["--shard=1/1"], env)).toMatchObject({
+          ran: narrowed,
+          status: 0
+        });
+      });
+
+      it("keeps every file with another configuration, however it is named", () => {
+        expect(run("jest", ["-c", "spread/jest.config.js"], env)).toMatchObject(
+          {
+            ...kept("alone does not give"),
+            ran: ["spread/s.test.js", "spread/t.test.js"]
+          }
+        );
+        expect(run("jest", ["-c=handle.config.js"], env).output).toMatch(
+          /turbo trace: .*alone does not give.*: running every test/
+        );
+        expect(run("jest", ["-ic", "sequencer.config.js"], env)).toMatchObject(
+          kept("alone does not give")
+        );
+      });
+
+      it("keeps every file with a setup file, a global setup or roots of the command", () => {
+        expect(
+          run("jest", ["--setupFilesAfterEnv", "./setup.js"], env)
+        ).toMatchObject(kept("another `setupFilesAfterEnv`"));
+        expect(run("jest", ["--setupFiles=./setup.js"], env)).toMatchObject(
+          kept("another `setupFiles`")
+        );
+        expect(
+          run("jest", ["--globalSetup", "./global.js"], env)
+        ).toMatchObject(kept("another `globalSetup`"));
+        expect(run("jest", ["--roots", ".", "../vitest"], env)).toMatchObject(
+          kept("another `roots`")
+        );
+        // Other patterns can make jest take a file that the selection
+        // lists as the test of another runner.
+        expect(
+          run(
+            "jest",
+            [
+              "--testPathIgnorePatterns=/projects/",
+              "--testPathIgnorePatterns=/x/"
+            ],
+            env
+          )
+        ).toMatchObject(kept("another `testPathIgnorePatterns`"));
+      });
+
+      it("keeps every file with a module that is preloaded into node", () => {
+        expect(
+          run("jest", [], { ...env, NODE_OPTIONS: "--require ./pre.js" })
+        ).toMatchObject(kept("node preloads ./pre.js"));
+        expect(
+          run("jest", [], { ...env, NODE_OPTIONS: "--max-old-space-size=2048" })
+        ).toMatchObject({ ran: narrowed, status: 0 });
+      });
+
+      it("keeps every file when the document says nothing of a run of jest", () => {
+        expect(
+          run("jest", [], { TURBO_TRACE_SELECTION: "run-other.json" })
+        ).toMatchObject(kept("says nothing of a run of jest"));
+      });
+
+      it("extends a sequencer of the configuration", () => {
+        const result = run("jest", ["-c", "sequencer.config.js"], {
+          TURBO_TRACE_SELECTION: "run-sequencer.json"
+        });
+        expect(result).toMatchObject({ ran: narrowed, status: 0 });
+        // The configuration's sequencer sorted the files that were kept.
+        expect(readFileSync(join(repo, "ran.sorted"), "utf8")).toBe("3\n");
+      });
+
+      it("drops in every project where jest shows its global configuration", () => {
+        const result = run("jest", ["-c", "projects.config.js"], {
+          TURBO_TRACE_SELECTION: "run-projects.json"
+        });
+        if ((jestVersion?.[0] ?? 0) >= 30) {
+          expect(result).toMatchObject({
+            ran: ["projects/one/a.test.js"],
+            status: 0
+          });
+        } else {
+          expect(result).toMatchObject({
+            ran: ["projects/one/a.test.js", "projects/two/b.test.js"],
+            status: 0
+          });
+          expect(result.output).toContain("a run with projects");
+        }
+      });
+
+      it("keeps every file as the filter module, which cannot see the run", () => {
+        const filter = join(
+          runners,
+          "node_modules/@turbo/trace/dist/jest/filter.js"
+        );
+        const path = existsSync(filter)
+          ? filter
+          : resolve(__dirname, "../dist/jest/filter.js");
+        const result = run("jest", ["-c", "{}", "--filter", path], env);
+        expect(result.ran).toContain("b.test.js");
+        expect(result.output).toContain("the filter module cannot check");
       });
     });
 
@@ -415,6 +610,107 @@ describe("turbo-trace-has-work", () => {
       expect(
         run("vitest", ["run", "--config", "required.config.cjs"])
       ).toMatchObject({ ran: withProjects, status: 0 });
+    });
+
+    describe("with a document that turbo run made for one run", () => {
+      const env = { TURBO_TRACE_SELECTION: "run.json" };
+      // `configureVitest`, where a plugin sees the resolved configuration,
+      // came with vitest 3.1.
+      const sees = major > 3 || (major === 3 && minor >= 1);
+      const narrowed = sees
+        ? [
+            "(group)/i/d.test.mjs",
+            "a.test.mjs",
+            "projects/one/a.test.mjs",
+            "unknown.test.mjs"
+          ]
+        : every;
+      const kept = (why: string) => ({
+        ran: every,
+        status: 0,
+        output: expect.stringMatching(
+          new RegExp(
+            `turbo trace: .*${sees ? why : "does not show a plugin its resolved configuration"}.*: running every test`
+          )
+        )
+      });
+
+      it("drops the unselected files in that run, where vitest shows the plugin the run", () => {
+        const result = run("vitest", ["run"], env);
+        expect(result).toMatchObject({ ran: narrowed, status: 0 });
+        if (sees) {
+          expect(result.output).toContain(
+            "turbo trace: running 1 of 6 test files"
+          );
+          expect(result.output).not.toContain("running every test");
+        } else {
+          expect(result).toMatchObject(kept(""));
+        }
+      });
+
+      it("drops them with arguments that change nothing a test loads", () => {
+        const args = [
+          "run",
+          "--reporter=dot",
+          "--silent",
+          "--bail=1",
+          "--testTimeout=10000",
+          // Pools by name came with vitest 1.
+          ...(major >= 1 ? ["--pool=forks"] : [])
+        ];
+        expect(run("vitest", args, env)).toMatchObject({
+          ran: narrowed,
+          status: 0
+        });
+        expect(
+          run("vitest", ["run", "--config", "vitest.config.mjs"], env)
+        ).toMatchObject({ ran: narrowed, status: 0 });
+        expect(run("vitest", ["run", "--dir", "src"], env)).toMatchObject({
+          ran: sees ? [] : ["src/b.test.mjs"],
+          status: 0
+        });
+      });
+
+      it("keeps every file with another configuration", () => {
+        expect(
+          run("vitest", ["run", "--config", "required.config.cjs"], env)
+        ).toMatchObject(kept("another `configFile`"));
+      });
+
+      it("keeps every file with options that change what a test runs with", () => {
+        expect(run("vitest", ["run", "--globals"], env)).toMatchObject(
+          kept("another `globals`")
+        );
+        expect(run("vitest", ["run", "--mode", "staging"], env)).toMatchObject(
+          kept("another `mode`")
+        );
+      });
+
+      it("keeps every file with a module that is preloaded into node", () => {
+        expect(
+          run("vitest", ["run"], {
+            ...env,
+            NODE_OPTIONS: "--require ./pre.cjs"
+          })
+        ).toMatchObject(kept("node preloads ./pre.cjs"));
+      });
+
+      it("keeps every file when the document says nothing of a run of vitest", () => {
+        expect(
+          run("vitest", ["run"], { TURBO_TRACE_SELECTION: "run-other.json" })
+        ).toMatchObject(kept("says nothing of a run of vitest"));
+      });
+
+      it("drops in each project that has the plugin", () => {
+        // `test.projects` came with vitest 3.2.
+        if (major < 3 || (major === 3 && minor < 2)) {
+          return;
+        }
+        const args = ["run", "--config", "projects.config.mjs"];
+        expect(
+          run("vitest", args, { TURBO_TRACE_SELECTION: "run-projects.json" })
+        ).toMatchObject({ ran: ["projects/one/a.test.mjs"], status: 0 });
+      });
     });
 
     it("filters each project that has the plugin", () => {

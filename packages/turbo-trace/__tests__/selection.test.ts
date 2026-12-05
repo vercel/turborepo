@@ -15,11 +15,22 @@ import {
   it,
   jest
 } from "@jest/globals";
-import { filter as filterPath, withTurboTrace } from "../src/jest";
+import {
+  filter as filterPath,
+  sequencer as sequencerPath,
+  withTurboTrace
+} from "../src/jest";
 import filter from "../src/jest/filter";
 import { hasWork } from "../src/index";
 import { loadSelection } from "../src/selection";
 import { turboTrace } from "../src/vitest";
+
+// The sequencer that jest would use is found in jest's own module cache,
+// which a test file does not see.
+jest.mock("../src/jest/host", () => ({
+  ...jest.requireActual<object>("../src/jest/host"),
+  defaultSequencer: () => "/jest/test-sequencer.js"
+}));
 
 const base = {
   version: 1,
@@ -29,6 +40,21 @@ const base = {
   unselected: ["packages/a/b.test.js", "packages/whole/c.test.js"],
   total: 3
 };
+
+/** A document of `turbo run` for the jest task of `packages/a`. */
+const v3 = (over: Record<string, unknown> = {}) => ({
+  ...base,
+  version: 3,
+  runWhole: { jest: [] },
+  assumptions: {
+    jest: {
+      cwd: "packages/a",
+      config: "packages/a/jest.config.js",
+      preloads: []
+    }
+  },
+  ...over
+});
 
 let repo: string;
 let stderr: jest.SpiedFunction<typeof process.stderr.write>;
@@ -102,7 +128,12 @@ describe("the selection", () => {
   it.each([
     ["not JSON", "{"],
     ["null", "null"],
-    ["another version", { ...base, version: 2 }],
+    ["another version", { ...base, version: 4 }],
+    ["a version 2 document with one list", { ...base, version: 2 }],
+    [
+      "a version 3 document without assumptions",
+      v3({ assumptions: undefined })
+    ],
     ["no unselected list", { ...base, unselected: undefined }],
     ["a list that holds no strings", { ...base, runWhole: [1] }]
   ])(
@@ -168,6 +199,53 @@ describe("the selection", () => {
     expect(stderr).toHaveBeenCalledWith(
       "turbo trace: running 3 of 4 test files\n"
     );
+  });
+});
+
+describe("a document with a list of whole directories for each runner", () => {
+  const doc = {
+    ...base,
+    version: 2,
+    runWhole: { jest: ["packages/whole/"], vitest: [] }
+  };
+
+  it("drops for a runner what is below none of its directories", () => {
+    select(doc);
+    expect([...(loadSelection("jest")?.dropped ?? [])]).toEqual([
+      "packages/a/b.test.js"
+    ]);
+    expect([...(loadSelection("vitest")?.dropped ?? [])]).toEqual(
+      base.unselected
+    );
+    expect(warnings()).toEqual([]);
+  });
+
+  it("drops nothing for a runner it has no list for", () => {
+    select(doc);
+    expect(loadSelection("node-test")?.dropped.size).toBe(0);
+    select({ ...doc, runWhole: { jest: "packages/whole/" } });
+    expect(loadSelection("jest")?.dropped.size).toBe(0);
+  });
+
+  it("has work below a directory that is whole for any runner", () => {
+    select({ ...doc, files: [] });
+    expect(hasWork("packages/whole")).toBe(true);
+    expect(hasWork("packages/a")).toBe(false);
+  });
+
+  it("carries the run it was made for, for the runner that has one", () => {
+    select(v3());
+    expect(loadSelection("jest")).toMatchObject({
+      version: 3,
+      assumptions: {
+        cwd: "packages/a",
+        config: "packages/a/jest.config.js",
+        preloads: []
+      }
+    });
+    expect(loadSelection("vitest")?.assumptions).toBeUndefined();
+    select(v3({ assumptions: { jest: { cwd: "packages/a" } } }));
+    expect(loadSelection("jest")?.assumptions).toBeUndefined();
   });
 });
 
@@ -249,13 +327,21 @@ describe("the jest filter", () => {
     const [a] = all();
     await expect(filter([a])).resolves.toEqual({ filtered: [a, { test: a }] });
   });
+
+  it("keeps everything for a document that was made for one run, and says why", async () => {
+    select(v3());
+    await expect(kept(all())).resolves.toEqual(all());
+    expect(warnings()).toEqual([
+      expect.stringContaining("the filter module cannot check")
+    ]);
+  });
 });
 
 describe("withTurboTrace", () => {
   const config = { testEnvironment: "node" };
   const wrapped = {
     ...config,
-    filter: filterPath,
+    testSequencer: sequencerPath,
     forceExit: true,
     passWithNoTests: true
   };
@@ -268,7 +354,7 @@ describe("withTurboTrace", () => {
     expect(withTurboTrace(promise)).toBe(promise);
   });
 
-  it("gives an object for an object, with the filter as an absolute path", () => {
+  it("gives an object for an object, with the sequencer as an absolute path", () => {
     select(base);
     expect(withTurboTrace(config)).toEqual(wrapped);
     expect(Object.getPrototypeOf(withTurboTrace(config))).toBe(
@@ -288,14 +374,36 @@ describe("withTurboTrace", () => {
     );
   });
 
-  it("leaves a configuration that has a filter of its own, with a warning", () => {
+  it("keeps a filter of the configuration: it runs before the sequencer", () => {
     select(base);
     const own = { ...config, filter: "<rootDir>/own-filter.js" };
-    expect(withTurboTrace(own)).toBe(own);
-    expect(warnings()).toHaveLength(1);
-    // Its own filter is none: a configuration that spreads a wrapped one.
+    expect(withTurboTrace(own)).toEqual({ ...wrapped, filter: own.filter });
+    // A configuration that spreads a wrapped one.
     expect(withTurboTrace(wrapped)).toEqual(wrapped);
-    expect(warnings()).toHaveLength(1);
+    expect(warnings()).toEqual([]);
+  });
+
+  it("extends a sequencer of the configuration, and leaves one it cannot load", () => {
+    select(base);
+    writeFileSync(
+      join(repo, "own-sequencer.js"),
+      "module.exports = class { sort(tests) { return tests; } };\n"
+    );
+    const own = {
+      ...config,
+      rootDir: repo,
+      testSequencer: "<rootDir>/own-sequencer.js"
+    };
+    expect(withTurboTrace(own)).toEqual({ ...own, ...wrapped });
+    expect(process.env.TURBO_TRACE_JEST_SEQUENCER).toBe(
+      join(repo, "own-sequencer.js")
+    );
+    delete process.env.TURBO_TRACE_JEST_SEQUENCER;
+    const missing = { ...own, testSequencer: "<rootDir>/missing.js" };
+    expect(withTurboTrace(missing)).toBe(missing);
+    expect(warnings()).toEqual([
+      expect.stringContaining("test sequencer of this jest cannot be extended")
+    ]);
   });
 });
 
@@ -312,7 +420,7 @@ describe("the vitest plugin", () => {
     expect(stderr).not.toHaveBeenCalled();
   });
 
-  it("drops through the resolved configuration when the project has no vitest of its own", () => {
+  it("drops through the resolved configuration when the project has no vitest of its own", async () => {
     process.env.VITEST = "true";
     process.env.TURBO_TRACE_REPORT = join(repo, "report.jsonl");
     select({
@@ -333,7 +441,7 @@ describe("the vitest plugin", () => {
       root: join(repo, "packages/a")
     };
     const run: { passWithNoTests?: boolean } = {};
-    plugin.configureVitest({
+    await plugin.configureVitest({
       project: { config: resolved },
       vitest: { config: run }
     });

@@ -6,6 +6,7 @@ export default defineConfig({
     bin: "src/bin.ts",
     jest: "src/jest.ts",
     "jest/filter": "src/jest/filter.ts",
+    "jest/sequencer": "src/jest/sequencer.ts",
     vitest: "src/vitest.ts"
   },
   format: ["cjs"],

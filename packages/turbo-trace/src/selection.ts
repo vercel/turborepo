@@ -1,8 +1,24 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
+/**
+ * What a document of `turbo run` says of the run it was made for, for one
+ * runner. The plugin of that runner drops nothing unless the real run is
+ * that run.
+ */
+export interface Assumptions {
+  /** The directory the runner starts in, relative to the repository root. */
+  cwd: string;
+  /** The configuration file the runner reads, relative to the repository root. */
+  config: string;
+  /** The modules preloaded into the runner (`node --require`, `--import`). */
+  preloads: string[];
+}
+
 /** The selection of `turbo trace affected --for-runners`, as a plugin uses it. */
 export interface Selection {
+  /** The version of the document. */
+  version: number;
   /** The repository root: the selection's paths are relative to it. */
   root: string;
   /** The test files the trace knows. */
@@ -11,12 +27,33 @@ export interface Selection {
   dropped: Set<string>;
   /** The directory prefixes below which every test runs. */
   whole: string[];
+  /**
+   * Version 3: the run the document was made for. `undefined` when the
+   * document has none for the runner, and then nothing may be dropped.
+   */
+  assumptions?: Assumptions;
 }
 
-let loaded: { path: string; selection?: Selection } | undefined;
+interface Document {
+  version: number;
+  root: string;
+  runAll: boolean;
+  /** Version 1: one list. Later versions: a list for each runner. */
+  runWhole: string[] | Record<string, unknown>;
+  files: string[];
+  unselected: string[];
+  assumptions: Record<string, unknown>;
+}
+
+let loaded:
+  | { path: string; document?: Document; views: Map<string, Selection> }
+  | undefined;
 
 const strings = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
+
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * The outermost directory around the working directory that holds `sample`,
@@ -31,45 +68,119 @@ function findRoot(sample: string): string | undefined {
   return dirs.find((dir) => existsSync(join(dir, sample)));
 }
 
-function warn(why: string): undefined {
+/** Says, in one line, why nothing is dropped. */
+export function keepEverything(why: string): undefined {
   process.stderr.write(`turbo trace: ${why}: running every test\n`);
 }
 
-function read(path: string): Selection | undefined {
+function read(path: string): Document | undefined {
   let doc: Record<string, unknown>;
   try {
     doc = JSON.parse(readFileSync(path, "utf8")) ?? {};
   } catch (error) {
-    return warn(`cannot read the selection ${path} (${error})`);
+    return keepEverything(`cannot read the selection ${path} (${error})`);
   }
-  const lists = [doc.files, doc.runWhole, doc.unselected];
-  if (doc.version !== 1 || !lists.every(strings)) {
-    return warn(`the selection ${path} is not a version 1 document`);
+  const { version, files, unselected, runWhole } = doc;
+  const shaped =
+    strings(files) &&
+    strings(unselected) &&
+    (version === 1
+      ? strings(runWhole)
+      : (version === 2 || version === 3) && record(runWhole)) &&
+    (version !== 3 || record(doc.assumptions));
+  if (!shaped) {
+    return keepEverything(
+      `the selection ${path} is not a document of version 1, 2 or 3`
+    );
   }
-  const [files, runWhole, unselected] = lists;
-  const known = [...files, ...unselected];
-  const root = findRoot(known[0] ?? "");
+  const root = findRoot(files[0] ?? unselected[0] ?? "");
   if (root === undefined) {
-    return warn(`the files of the selection ${path} are not around here`);
+    return keepEverything(
+      `the files of the selection ${path} are not around here`
+    );
   }
+  return {
+    version: version as number,
+    root,
+    runAll: doc.runAll !== false,
+    runWhole: runWhole as Document["runWhole"],
+    files,
+    unselected,
+    assumptions: record(doc.assumptions) ? doc.assumptions : {}
+  };
+}
+
+function assumptionsOf(value: unknown): Assumptions | undefined {
+  if (
+    record(value) &&
+    typeof value.cwd === "string" &&
+    typeof value.config === "string" &&
+    strings(value.preloads)
+  ) {
+    return { cwd: value.cwd, config: value.config, preloads: value.preloads };
+  }
+  return undefined;
+}
+
+/** The directories that run whole for `runner` (none named: for any runner). */
+function wholeFor(doc: Document, runner: string | undefined): string[] {
   // An empty prefix is the root package, or `runAll`: it holds every file.
-  const whole = doc.runAll === false ? runWhole : [""];
-  const dropped = new Set(
-    unselected.filter((file) => !whole.some((dir) => file.startsWith(dir)))
-  );
-  return { root, known, dropped, whole };
+  if (doc.runAll) {
+    return [""];
+  }
+  if (Array.isArray(doc.runWhole)) {
+    return doc.runWhole;
+  }
+  if (runner === undefined) {
+    return Object.values(doc.runWhole).flatMap((list) =>
+      strings(list) ? list : [""]
+    );
+  }
+  // A runner without a list runs everything.
+  const list = doc.runWhole[runner];
+  return strings(list) ? list : [""];
 }
 
 /**
- * The selection named by `TURBO_TRACE_SELECTION`. There is none without the
- * variable, and none, with one warning, when the document cannot be used.
+ * The selection named by `TURBO_TRACE_SELECTION`, as the plugin of `runner`
+ * reads it (without a runner: as a reader of every runner's part). There is
+ * none without the variable, and none, with one warning, when the document
+ * cannot be used.
  */
-export function loadSelection(): Selection | undefined {
+export function loadSelection(runner?: string): Selection | undefined {
   const path = process.env.TURBO_TRACE_SELECTION;
-  if (path && loaded?.path !== path) {
-    loaded = { path, selection: read(path) };
+  if (!path) {
+    return undefined;
   }
-  return path ? loaded?.selection : undefined;
+  if (loaded?.path !== path) {
+    loaded = { path, document: read(path), views: new Map() };
+  }
+  const doc = loaded.document;
+  if (!doc) {
+    return undefined;
+  }
+  const key = runner ?? "";
+  let view = loaded.views.get(key);
+  if (!view) {
+    const whole = wholeFor(doc, runner);
+    view = {
+      version: doc.version,
+      root: doc.root,
+      known: [...doc.files, ...doc.unselected],
+      dropped: new Set(
+        doc.unselected.filter(
+          (file) => !whole.some((dir) => file.startsWith(dir))
+        )
+      ),
+      whole,
+      assumptions:
+        runner === undefined
+          ? undefined
+          : assumptionsOf(doc.assumptions[runner])
+    };
+    loaded.views.set(key, view);
+  }
+  return view;
 }
 
 /** `file` relative to the repository root, as the selection writes paths. */
