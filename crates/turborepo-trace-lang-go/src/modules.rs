@@ -761,6 +761,60 @@ pub fn default_goroot() -> Option<PathBuf> {
     cands.into_iter().find(|g| g.join("src/fmt").is_dir())
 }
 
+/// The standard library packages below `goroot` that the bundled list
+/// ([`is_bundled_std`]) does not hold, sorted: the packages a Go release newer
+/// than the list added. A package is a directory below `src` with a Go file
+/// that is not a test; `cmd`, `vendor`, `internal` and `testdata` trees and
+/// directories the go command ignores (`_x`, `.x`) hold none that a program
+/// can import. Read from the disk directly and once per process: what a
+/// toolchain holds is not part of the repository tree, so it is no observation
+/// of a graph; it is named in the graph's key instead
+/// ([`crate::Environment::key`]).
+pub fn extra_std(goroot: &Path) -> Arc<Vec<String>> {
+    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Vec<String>>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, found)) = cache.iter().find(|(g, _)| g == goroot) {
+        return Arc::clone(found);
+    }
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut package = false;
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if name.starts_with(['_', '.'])
+                    || matches!(name, "vendor" | "internal" | "testdata")
+                    || (rel.is_empty() && name == "cmd")
+                {
+                    continue;
+                }
+                let below = if rel.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                walk(&e.path(), &below, out);
+            } else if name.ends_with(".go") && !name.ends_with("_test.go") {
+                package = true;
+            }
+        }
+        if package && !rel.is_empty() && !is_bundled_std(rel) {
+            out.push(rel.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    walk(&goroot.join("src"), "", &mut out);
+    out.sort_unstable();
+    let out = Arc::new(out);
+    cache.push((goroot.to_path_buf(), Arc::clone(&out)));
+    out
+}
+
 /// Every module version listed in a context (requirements plus vendored
 /// modules), sorted: what opaque third-party package identities are keyed by.
 pub fn listed_modules(ctx: &Ctx) -> BTreeMap<String, String> {
