@@ -10,6 +10,7 @@ import {
 } from "./config";
 import { getVersionInfo } from "./version";
 import { publishWithRetries } from "./npm";
+import { verifyTrustedPublishers } from "./trusted-publisher";
 import operations, { validateNpmTag } from "./operations";
 
 const MANIFEST_FILE = "manifest.json";
@@ -42,6 +43,9 @@ interface PackReleaseDependencies {
 
 interface PublishReleaseDependencies {
   publishWithRetries: typeof publishWithRetries;
+  verifyTrustedPublishers: (
+    packageNames: Array<string>
+  ) => Promise<"verified" | "skipped">;
 }
 
 const defaultPackDependencies: PackReleaseDependencies = {
@@ -50,7 +54,8 @@ const defaultPackDependencies: PackReleaseDependencies = {
 };
 
 const defaultPublishDependencies: PublishReleaseDependencies = {
-  publishWithRetries
+  publishWithRetries,
+  verifyTrustedPublishers
 };
 
 function integrityOf(contents: Uint8Array) {
@@ -170,6 +175,13 @@ export async function publishRelease({
       );
     }
   }
+
+  // Likewise, check that npm will let this workflow publish every package
+  // before publishing any. A dry run checks it too: it is the one way to try
+  // a new package's trusted publisher without releasing.
+  await dependencies.verifyTrustedPublishers(
+    packages.map(({ packageName }) => packageName)
+  );
 
   if (skipPublish) {
     console.log(
