@@ -237,6 +237,11 @@ pub enum InputRole {
     Resolver,
     /// jest `testRunner`.
     TestRunner,
+    /// A reporter (jest `reporters`, `testResultsProcessor`; vitest
+    /// `test.reporters`) that is a file of the repository: the runner runs it
+    /// with the tests, and one that throws fails the run. A data edge: what
+    /// the reporter cannot be seen to read does not make the tests uncertain.
+    Reporter,
     /// The runner package itself (`jest`, `vitest`), as the project resolves
     /// it: which instance of the package runs the tests decides what it
     /// loads for them. vitest imports its built-in environments (`jsdom`,

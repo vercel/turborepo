@@ -410,6 +410,77 @@ pub fn config_values(
     })
 }
 
+/// Adds the reporters that the list `v` names by strings (`"./tools/r.js"`,
+/// `["<rootDir>/tools/r.js", options]`, `require.resolve("./r")`) to the
+/// inputs of a project with root `root`, when they are files of the
+/// repository: a path, a name relative to the root, or a workspace package. A
+/// reporter runs in the runner with every test of the project, and one that
+/// throws fails the run. A built-in reporter (`default`, `summary`) and an
+/// installed package are not inputs of their own (the lockfile pins them); a
+/// reporter that is a value (`new Reporter()`) is the config module's import.
+pub fn add_reporters(v: Option<&ConfigVal>, root: &Path, global: &mut GlobalInputs) {
+    fn names(v: &ConfigVal, pair: bool, out: &mut Vec<(String, Option<PathBuf>)>) {
+        match v {
+            ConfigVal::Str(Value::Str(s)) => out.push((s.clone(), None)),
+            ConfigVal::Resolve { spec, from_dir } => {
+                out.push((spec.clone(), Some(PathBuf::from(from_dir))))
+            }
+            ConfigVal::Alts(xs) => xs.iter().for_each(|x| names(x, pair, out)),
+            // An item of the list: a name, or `[name, options]`.
+            ConfigVal::Arr(xs) if pair => {
+                if let Some(x) = xs.first() {
+                    names(x, false, out)
+                }
+            }
+            ConfigVal::Arr(xs) => xs.iter().for_each(|x| names(x, true, out)),
+            _ => {}
+        }
+    }
+    let Some(v) = v else { return };
+    let mut found = Vec::new();
+    names(v, false, &mut found);
+    let repo = fsx::base().or_else(|| crate::jsconfig::repo_root(root));
+    for (name, from) in found {
+        let from = from.as_deref().unwrap_or(root);
+        let name = replace_root_dir(&name, root);
+        let at = fsx::join(from, &name);
+        let local = if at.fx_is_file() {
+            Some(at.clone())
+        } else {
+            crate::jsconfig::resolve_local(&at)
+        };
+        let file = match local {
+            Some(p) => p,
+            None if is_path_request(&name) => {
+                // A reporter that is not there yet.
+                if !fsx::in_node_modules(&at) && !global.probes.contains(&at) {
+                    global.probes.push(at);
+                }
+                continue;
+            }
+            None => {
+                let found = repo.as_deref().and_then(|repo| {
+                    crate::jsconfig::workspace_module(from, &name, repo).and_then(Result::ok)
+                });
+                match found {
+                    Some(p) => p,
+                    None => continue,
+                }
+            }
+        };
+        if fsx::in_node_modules(&file) {
+            continue;
+        }
+        let e = InputRef {
+            role: InputRole::Reporter,
+            target: Target::Path(file),
+        };
+        if !global.entries.contains(&e) {
+            global.entries.push(e);
+        }
+    }
+}
+
 /// Takes the helper files that only a reporter import loaded
 /// ([`ConfigValues::runner_files`]) out of a project's config inputs, with the
 /// evaluation notes about them: no test executes them. They stay reachable from

@@ -4733,3 +4733,90 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// A reporter that is a file of the repository runs in the runner with every
+// test of the project, and one that throws fails the run: the file and what it
+// imports are inputs of the project's tests.
+
+#[cfg(unix)]
+#[test]
+fn a_reporter_file_of_the_repository_selects_the_tests_of_a_jest_project() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "packages/math/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  reporters: [\"default\", \
+             [\"<rootDir>/tools/reporter.js\", { verbose: true }]],\n  testResultsProcessor: \
+             \"./tools/processor.js\",\n};\n",
+        ),
+        (
+            "packages/math/tools/reporter.js",
+            "const { label } = require(\"./label\");\nmodule.exports = class {\n  onRunComplete() \
+             {\n    console.log(label);\n  }\n};\n",
+        ),
+        (
+            "packages/math/tools/label.js",
+            "module.exports = { label: \"done\" };\n",
+        ),
+        (
+            "packages/math/tools/processor.js",
+            "module.exports = (results) => results;\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    for changed in [
+        "packages/math/tools/reporter.js",
+        "packages/math/tools/label.js",
+        "packages/math/tools/processor.js",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert!(
+            [JEST_ADD, JEST_MUL].iter().all(|t| selected.contains(*t)),
+            "{changed}: {selected:?}"
+        );
+        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reporter_file_of_the_repository_selects_the_tests_of_a_vitest_project() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_vitest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "packages/web/vitest.config.ts",
+            "import { defineConfig } from \"vitest/config\";\n\nexport default defineConfig({\n  \
+             test: {\n    include: [\"test/**/*.test.ts\"],\n    reporters: [\"default\", \
+             \"./tools/reporter.ts\"],\n  },\n});\n",
+        ),
+        (
+            "packages/web/tools/reporter.ts",
+            "import { label } from \"./label\";\n\nexport default class {\n  onFinished() {\n    \
+             console.log(label);\n  }\n}\n",
+        ),
+        (
+            "packages/web/tools/label.ts",
+            "export const label = \"done\";\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    for changed in [
+        "packages/web/tools/reporter.ts",
+        "packages/web/tools/label.ts",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[VITEST_FORMAT], &[VITEST_SLUG, VITEST_CLAMP]);
+    }
+}
