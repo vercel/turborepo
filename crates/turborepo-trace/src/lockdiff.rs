@@ -12,13 +12,21 @@
 //!   `affected_packages().closure_changed` (its own identity or anything in its
 //!   dependency closure changed) that is a node of the graph is changed for
 //!   those importers, and the lockfile path itself is dropped from the file
-//!   changes (its only effect on resolution is the package identities). A
-//!   Python lockfile is dropped only when nothing it locks changed: a Python
-//!   file that imports a module of a distribution that is not installed has the
-//!   lockfile itself as an input. `go.mod` stays a file change: it also carries
-//!   `replace` and toolchain directives, and nothing in the repository says
-//!   which module depends on which. For the same reason `go.sum` stays a file
-//!   change unless both sides list the same module hashes
+//!   changes (its only effect on resolution is the package identities). The
+//!   graph's node of a package is the installed one, which is the old
+//!   lockfile's when nothing was installed since the lockfile changed: a node
+//!   at a version that the lockfile no longer holds for that name
+//!   (`removed_identities`), or that neither side holds, is changed too. A
+//!   direct dependency of an importer that resolves differently is changed for
+//!   the packages below that importer's directory as well, unless they declare
+//!   the name themselves: a package resolves what it does not declare through
+//!   the directories above it (a test runner declared in the root manifest
+//!   only). A Python lockfile is dropped only when nothing it locks changed: a
+//!   Python file that imports a module of a distribution that is not installed
+//!   has the lockfile itself as an input. `go.mod` stays a file change: it also
+//!   carries `replace` and toolchain directives, and nothing in the repository
+//!   says which module depends on which. For the same reason `go.sum` stays a
+//!   file change unless both sides list the same module hashes
 //!   ([`crate::gosumdiff`]);
 //! - without old contents (or when either side does not parse), every external
 //!   package of that ecosystem is changed for those importers (conservative),
@@ -26,9 +34,10 @@
 //!
 //! A `package.json` whose dependency ranges changed while no JS lockfile
 //! changed counts as a manifest change of its importer: each dependency whose
-//! range was added, removed or edited is changed for that importer (the next
-//! install may resolve it differently). The file itself stays a change too
-//! (every resolution that read it depends on it).
+//! range was added, removed or edited is changed for that importer and for the
+//! first-party packages below its directory, which resolve what they do not
+//! declare through it (the next install may resolve it differently). The file
+//! itself stays a change too (every resolution that read it depends on it).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -680,7 +689,8 @@ pub struct PackageChange {
     pub importers: Vec<PackageId>,
     /// The file that caused it.
     pub source: String,
-    /// `lockfile diff`, `lockfile changed, no base`, `package.json range`.
+    /// `lockfile diff`, `lockfile diff, installed at another version`,
+    /// `lockfile changed, no base`, `package.json range`.
     pub reason: &'static str,
 }
 
@@ -912,7 +922,9 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
             || (c.kind == ChangeKind::Added && new.is_some() && git.is_some());
         if precise {
             let new = new.as_ref().expect("precise");
-            let ids: Vec<String> = match &old {
+            // The changed packages of the new lockfile, and the (name, version) of
+            // the old lockfile's packages whose identity is gone.
+            let (ids, gone): (Vec<String>, Vec<(String, String)>) = match &old {
                 Some(o) => {
                     let d: LockDiff = turborepo_trace_lockfile::diff(o, new);
                     for imp in &d.importers {
@@ -930,33 +942,66 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
                             .map(|ch| ch.name.as_str())
                             .chain(imp.affected.iter().map(String::as_str))
                             .collect();
+                        // The packages below the importer resolve a name they do not
+                        // declare through it (node's lookup walks up the directories):
+                        // a runner declared in the root manifest alone is the runner of
+                        // every package.
+                        let below: Vec<&str> = first
+                            .iter()
+                            .map(|(r, _)| r.as_str())
+                            .filter(|r| *r != importer && under(&importer, r) && under(dir, r))
+                            .collect();
                         for name in names {
                             fx.importer_deps.push(ImporterDep {
                                 importer: importer.clone(),
                                 name: name.to_owned(),
                                 source: c.path.clone(),
                             });
+                            for r in &below {
+                                let own = r
+                                    .strip_prefix(dir)
+                                    .map(|rel| rel.trim_start_matches('/'))
+                                    .and_then(|rel| new.importer(rel))
+                                    .is_some_and(|i| i.dependency(name).is_some());
+                                if !own {
+                                    fx.importer_deps.push(ImporterDep {
+                                        importer: (*r).to_owned(),
+                                        name: name.to_owned(),
+                                        source: c.path.clone(),
+                                    });
+                                }
+                            }
                         }
                     }
-                    d.affected_packages()
-                        .closure_changed
-                        .iter()
-                        .cloned()
-                        .collect()
+                    let affected = d.affected_packages();
+                    (
+                        affected.closure_changed.iter().cloned().collect(),
+                        affected
+                            .removed_identities
+                            .iter()
+                            .filter_map(|id| o.package(id))
+                            .map(|lp| (lp.name.clone(), lp.version.clone()))
+                            .collect(),
+                    )
                 }
                 // A new lockfile: everything it locks is new.
-                None => new.packages().iter().map(|p| p.id.clone()).collect(),
+                None => (
+                    new.packages().iter().map(|p| p.id.clone()).collect(),
+                    Vec::new(),
+                ),
             };
+            let same =
+                |a: &str, b: &str| a == b || a.trim_start_matches('v') == b.trim_start_matches('v');
             let mut n = 0usize;
+            let mut changed_names: BTreeSet<&str> = BTreeSet::new();
             for id in &ids {
                 let Some(lp) = new.package(id) else { continue };
+                changed_names.insert(lp.name.as_str());
                 let Some(list) = ext.get(&(eco.to_owned(), canon(eco, &lp.name))) else {
                     continue;
                 };
                 for (v, p) in list {
-                    if *v == lp.version
-                        || v.trim_start_matches('v') == lp.version.trim_start_matches('v')
-                    {
+                    if same(v, &lp.version) {
                         n += 1;
                         fx.packages.push(PackageChange {
                             package: *p,
@@ -967,6 +1012,39 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
                     }
                 }
             }
+            // The graph's node of a package is the one that is installed. When
+            // nothing was installed since the lockfile changed, that is the old
+            // lockfile's package: a node at a version the lockfile had and no longer
+            // has for that name, or at a version of a changed name that neither
+            // side holds (an install that follows neither), is changed as well.
+            let mut stale = 0usize;
+            if let Some(o) = &old {
+                for (name, _) in &gone {
+                    changed_names.insert(name.as_str());
+                }
+                for name in changed_names {
+                    let Some(list) = ext.get(&(eco.to_owned(), canon(eco, name))) else {
+                        continue;
+                    };
+                    for (v, p) in list {
+                        let in_new = new.packages_named(name).any(|lp| same(v, &lp.version));
+                        let in_old = o.packages_named(name).any(|lp| same(v, &lp.version));
+                        let removed = gone
+                            .iter()
+                            .any(|(gone_name, version)| gone_name == name && same(v, version));
+                        if removed || !(in_new || in_old) {
+                            stale += 1;
+                            fx.packages.push(PackageChange {
+                                package: *p,
+                                importers: importers.clone(),
+                                source: c.path.clone(),
+                                reason: "lockfile diff, installed at another version",
+                            });
+                        }
+                    }
+                }
+            }
+            n += stale;
             fx.notes.push(format!(
                 "{}: {} package(s) with a changed closure, {} in the graph",
                 c.path,
@@ -1051,12 +1129,31 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
                     names.insert(k.split_once(':').map_or(k.as_str(), |x| x.1));
                 }
             }
+            // The manifest's package, and the packages below its directory that do
+            // not declare the name themselves: they resolve it through this
+            // manifest (a runner declared in the root manifest alone).
+            let below: Vec<(PackageId, BTreeMap<String, String>)> = first
+                .iter()
+                .filter(|(r, p)| *p != importer && under(dir, r))
+                .map(|(r, p)| (*p, deps(read_new(&format!("{r}/package.json")))))
+                .collect();
             for n in &names {
                 if let Some(list) = ext.get(&("npm".to_owned(), (*n).to_owned())) {
+                    let mut scope = vec![importer];
+                    scope.extend(
+                        below
+                            .iter()
+                            .filter(|(_, declared)| {
+                                !declared
+                                    .keys()
+                                    .any(|k| k.split_once(':').is_some_and(|x| x.1 == *n))
+                            })
+                            .map(|(p, _)| *p),
+                    );
                     for (_, p) in list {
                         fx.packages.push(PackageChange {
                             package: *p,
-                            importers: vec![importer],
+                            importers: scope.clone(),
                             source: c.path.clone(),
                             reason: "package.json range",
                         });
