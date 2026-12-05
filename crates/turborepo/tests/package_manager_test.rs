@@ -171,6 +171,164 @@ fn test_vlt_catalog_dependencies_on_workspaces() {
     assert_ne!(app["hashOfExternalDependencies"], json!(""));
 }
 
+// vlt can satisfy a registry package's dependency with a local workspace
+// (`app -> is-odd (registry) -> is-number (workspace) -> base (workspace)`).
+// Changing `is-number` or `base` must select `app` under `--affected` and
+// establish task/input dependencies even though `app/package.json` never names
+// either workspace.
+#[test]
+fn test_vlt_transitive_workspace_link_selects_consumer_in_affected() {
+    use serde_json::json;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    let write = |path: &str, contents: String| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    let write_json = |path: &str, contents: serde_json::Value| {
+        write(path, contents.to_string());
+    };
+
+    write_json(
+        "package.json",
+        json!({"name": "vlt-peer-workspace", "private": true, "packageManager": "vlt@1.9.0"}),
+    );
+    write_json("vlt.json", json!({"workspaces": ["packages/*"]}));
+    write_json(
+        "turbo.json",
+        json!({"tasks": {"build": {"dependsOn": ["^build"]}}}),
+    );
+    write_json(
+        "vlt-lock.json",
+        json!({
+            "lockfileVersion": 1,
+            "options": {},
+            "nodes": {
+                "~npm~is-odd@3.0.1": [0, "is-odd"]
+            },
+            "edges": {
+                "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+                "~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number",
+                "workspace~packages+is-number base": "prod workspace:* workspace~packages+base"
+            }
+        }),
+    );
+
+    write_json(
+        "packages/app/package.json",
+        json!({
+            "name": "app",
+            "version": "1.0.0",
+            "scripts": {"build": "echo build"},
+            "dependencies": {"is-odd": "^3.0.1"}
+        }),
+    );
+    write_json(
+        "packages/is-number/package.json",
+        json!({
+            "name": "is-number",
+            "version": "6.0.0",
+            "scripts": {"build": "echo build"},
+            "dependencies": {"base": "workspace:*"}
+        }),
+    );
+    write_json(
+        "packages/base/package.json",
+        json!({
+            "name": "base",
+            "version": "1.0.0",
+            "scripts": {"build": "echo build"}
+        }),
+    );
+    write_json(
+        "packages/other/package.json",
+        json!({
+            "name": "other",
+            "version": "1.0.0",
+            "scripts": {"build": "echo build"}
+        }),
+    );
+    write(
+        "packages/is-number/index.js",
+        "export const n = 1;\n".into(),
+    );
+    write("packages/base/index.js", "export const b = 1;\n".into());
+
+    common::git(dir, &["init", "-b", "main"]);
+    common::git(dir, &["config", "user.email", "test@example.com"]);
+    common::git(dir, &["config", "user.name", "Test"]);
+    common::git(dir, &["add", "."]);
+    common::git(dir, &["commit", "-m", "initial"]);
+
+    // Modify only `packages/is-number/index.js`: `app` must be selected by
+    // `--affected`.
+    write(
+        "packages/is-number/index.js",
+        "export const n = 2;\n".into(),
+    );
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "build", "--affected", "--dry=json"],
+        &[("TURBO_LOG_VERBOSITY", "off")],
+    );
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages: Vec<&str> = report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        packages.contains(&"is-number"),
+        "expected is-number in affected packages: {packages:?}"
+    );
+    assert!(
+        packages.contains(&"app"),
+        "expected app in affected packages: {packages:?}"
+    );
+    assert!(
+        !packages.contains(&"other"),
+        "did not expect unrelated package in affected packages: {packages:?}"
+    );
+    let app_task = report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "app#build")
+        .unwrap();
+    assert_eq!(app_task["dependencies"], json!(["is-number#build"]));
+
+    // Revert `is-number` and modify only `packages/base/index.js`:
+    // transitive chain `app -> is-odd (registry) -> is-number -> base` must also
+    // select `app`.
+    write(
+        "packages/is-number/index.js",
+        "export const n = 1;\n".into(),
+    );
+    write("packages/base/index.js", "export const b = 2;\n".into());
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "build", "--affected", "--dry=json"],
+        &[("TURBO_LOG_VERBOSITY", "off")],
+    );
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages: Vec<&str> = report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        packages.contains(&"base") && packages.contains(&"is-number") && packages.contains(&"app"),
+        "expected base, is-number, and app in affected packages: {packages:?}"
+    );
+    assert!(!packages.contains(&"other"));
+}
+
 #[test]
 fn test_errors_without_package_manager_declaration() {
     let tempdir = tempfile::tempdir().unwrap();

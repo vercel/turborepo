@@ -96,6 +96,19 @@ pub struct Package {
     pub version: String,
 }
 
+/// A workspace linked by the lockfile as a dependency of a single consumer
+/// workspace (for example, when a registry package's dependency resolves to
+/// a local workspace).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkedWorkspace {
+    /// Relative unix path of the linked workspace (e.g.
+    /// `"packages/is-number"`).
+    pub path: String,
+    /// `true` when every lockfile path from the consumer to this workspace
+    /// crosses a `dev` dependency edge.
+    pub dev_only: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageSource {
     Registry,
@@ -190,6 +203,19 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// `subgraph` needs them among its `workspace_packages`. Most formats
     /// only link the workspaces that manifests declare, hence the default.
     fn linked_workspaces(&self, _workspace_packages: &[String]) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
+    }
+
+    /// Workspaces the lockfile links as dependencies of a single consumer
+    /// workspace `workspace_path` (or `""` for the repository root), including
+    /// links reached through external packages.
+    ///
+    /// Unlike [`Lockfile::linked_workspaces`], this is scoped strictly to
+    /// `workspace_path` and does not implicitly include the root importer.
+    fn workspace_linked_workspaces(
+        &self,
+        _workspace_path: &str,
+    ) -> Result<Vec<LinkedWorkspace>, Error> {
         Ok(Vec::new())
     }
 

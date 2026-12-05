@@ -32,7 +32,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::{Lockfile, Package, PackageSource};
+use super::{LinkedWorkspace, Lockfile, Package, PackageSource};
 
 /// The only `lockfileVersion` vlt reads or writes.
 const LOCKFILE_VERSION: u64 = 1;
@@ -435,6 +435,49 @@ impl Lockfile for VltLockfile {
         linked.sort_unstable();
         linked.dedup();
         Ok(linked)
+    }
+
+    fn workspace_linked_workspaces(
+        &self,
+        consumer_workspace_path: &str,
+    ) -> Result<Vec<LinkedWorkspace>, crate::Error> {
+        let importer = importer_id(consumer_workspace_path);
+        let single_importer = HashSet::from([importer.clone()]);
+        let reached_all = self.reachable_without(&single_importer, &[]);
+        let reached_non_dev = self.reachable_without(&single_importer, &[EDGE_DEV]);
+
+        // Map linked workspace unix path -> whether at least one non-dev path reaches
+        // it.
+        let mut linked: BTreeMap<String, bool> = BTreeMap::new();
+        for edge in &self.edges {
+            let from_importer = edge.from() == importer;
+            if !from_importer && !reached_all.contains(edge.from()) {
+                continue;
+            }
+            if edge.to() == importer {
+                continue;
+            }
+            let Some(target_path) = workspace_path(edge.to()) else {
+                continue;
+            };
+            let non_dev = if from_importer {
+                edge.kind() != EDGE_DEV
+            } else {
+                reached_non_dev.contains(edge.from()) && edge.kind() != EDGE_DEV
+            };
+            linked
+                .entry(target_path)
+                .and_modify(|has_non_dev| *has_non_dev |= non_dev)
+                .or_insert(non_dev);
+        }
+
+        Ok(linked
+            .into_iter()
+            .map(|(path, has_non_dev)| LinkedWorkspace {
+                path,
+                dev_only: !has_non_dev,
+            })
+            .collect())
     }
 
     /// The lockfile `vlt install` writes for a project that is left with
@@ -1120,6 +1163,62 @@ mod test {
                 .linked_workspaces(&workspaces(importers))
                 .unwrap(),
             workspaces(expected)
+        );
+    }
+
+    #[test]
+    fn test_workspace_linked_workspaces_scoped_per_consumer() {
+        let lockfile = VltLockfile::load(
+            br#"{
+                "lockfileVersion": 1,
+                "nodes": {
+                    "~npm~is-odd@3.0.1": [0, "is-odd"],
+                    "~npm~dev-runner@1.0.0": [2, "dev-runner"],
+                    "~npm~root-tool@1.0.0": [2, "root-tool"]
+                },
+                "edges": {
+                    "file~_d root-tool": "dev ^1.0.0 ~npm~root-tool@1.0.0",
+                    "~npm~root-tool@1.0.0 root-helper": "prod ^1.0.0 workspace~packages+root-helper",
+                    "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+                    "workspace~packages+app dev-runner": "dev ^1.0.0 ~npm~dev-runner@1.0.0",
+                    "~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number",
+                    "~npm~dev-runner@1.0.0 test-helper": "prod ^1.0.0 workspace~packages+test-helper"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Non-root consumer sees its own prod and dev-only transitive workspace links,
+        // and does NOT inherit root's linked workspaces.
+        assert_eq!(
+            lockfile
+                .workspace_linked_workspaces("packages/app")
+                .unwrap(),
+            vec![
+                LinkedWorkspace {
+                    path: "packages/is-number".to_owned(),
+                    dev_only: false,
+                },
+                LinkedWorkspace {
+                    path: "packages/test-helper".to_owned(),
+                    dev_only: true,
+                },
+            ]
+        );
+        // Root sees only its own linked workspaces.
+        assert_eq!(
+            lockfile.workspace_linked_workspaces("").unwrap(),
+            vec![LinkedWorkspace {
+                path: "packages/root-helper".to_owned(),
+                dev_only: true,
+            }]
+        );
+        // Unrelated workspace sees none.
+        assert_eq!(
+            lockfile
+                .workspace_linked_workspaces("packages/other")
+                .unwrap(),
+            vec![]
         );
     }
 
