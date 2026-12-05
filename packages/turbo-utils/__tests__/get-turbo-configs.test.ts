@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
@@ -5,6 +7,7 @@ import { ensureDirSync, writeJsonSync } from "fs-extra";
 import JSON5 from "json5";
 import type { TurboConfigs } from "../src/get-turbo-configs";
 import { getTurboConfigs } from "../src/get-turbo-configs";
+import { readVltConfigFile } from "../src/vlt";
 
 describe("getTurboConfigs", () => {
   const { useFixture } = setupTestFixtures({
@@ -295,6 +298,28 @@ describe("getTurboConfigs", () => {
     expect(() => getTurboConfigs(root)).toThrow(
       /Found both turbo\.json and turbo\.jsonc in the same directory/
     );
+  });
+
+  it("rejects symlinked and oversized vlt.json files", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-vlt-cfg-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-vlt-out-"));
+    try {
+      const target = path.join(outsideDir, "external.json");
+      fs.writeFileSync(target, JSON.stringify({ workspaces: ["apps/*"] }));
+
+      const symlinkPath = path.join(tmpDir, "vlt.json");
+      fs.symlinkSync(target, symlinkPath);
+      expect(() => readVltConfigFile(symlinkPath)).toThrow(/symlink/i);
+
+      const largePath = path.join(tmpDir, "large.json");
+      fs.writeFileSync(largePath, JSON.stringify({ workspaces: ["apps/*"] }));
+      expect(() => readVltConfigFile(largePath, { maxBytes: 8 })).toThrow(
+        /exceeds maximum size/i
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 

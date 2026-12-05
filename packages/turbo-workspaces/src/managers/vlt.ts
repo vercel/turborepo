@@ -23,6 +23,8 @@ import {
   setPackageManagerDeclaration,
   removePackageManagerDeclaration,
   getVltJson,
+  writeVltJsonSafe,
+  removeVltJsonSafe,
   getVltWorkspaces,
   removeLockFile
 } from "../utils";
@@ -130,14 +132,13 @@ async function create(args: CreateArgs): Promise<void> {
     // workspaces field
     logger.rootStep(`adding "workspaces" field to "${WORKSPACE_CONFIG}"`);
     if (!options?.dry) {
-      fs.writeJSONSync(
-        workspaceConfig,
-        {
+      writeVltJsonSafe({
+        workspaceRoot: project.paths.root,
+        vltJson: {
           ...getVltJson({ workspaceRoot: project.paths.root }),
           workspaces: project.workspaceData.globs
-        },
-        { spaces: 2 }
-      );
+        }
+      });
     }
   }
 
@@ -189,9 +190,12 @@ async function remove(args: RemoveArgs): Promise<void> {
         delete vltJson.workspaces;
         // keep vlt.json when it holds more than the workspaces
         if (Object.keys(vltJson).length > 0) {
-          fs.writeJSONSync(workspaceConfig, vltJson, { spaces: 2 });
+          writeVltJsonSafe({
+            workspaceRoot: project.paths.root,
+            vltJson
+          });
         } else {
-          fs.rmSync(workspaceConfig, { force: true });
+          removeVltJsonSafe({ workspaceRoot: project.paths.root });
         }
       }
     } else if (project.paths.workspaceConfig) {

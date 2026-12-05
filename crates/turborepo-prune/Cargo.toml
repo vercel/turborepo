@@ -27,6 +27,9 @@ turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-turbo-json = { workspace = true }
 turborepo-ui = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

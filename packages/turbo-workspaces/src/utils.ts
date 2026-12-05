@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import nodeFs from "node:fs";
 import path from "node:path";
 import execa from "execa";
 import {
@@ -7,6 +9,7 @@ import {
   rmSync,
   writeFile
 } from "fs-extra";
+import { readVltConfigFile } from "@turbo/utils";
 import { sync as globSync } from "fast-glob";
 import yaml from "js-yaml";
 import semver from "semver";
@@ -388,21 +391,127 @@ function getYamlWorkspaces({
 
 function getVltJson({ workspaceRoot }: { workspaceRoot: string }): VltJson {
   const vltJsonPath = path.join(workspaceRoot, "vlt.json");
-  if (existsSync(vltJsonPath)) {
-    try {
-      const vltJson: unknown = readJsonSync(vltJsonPath, "utf8");
-      // validate it's the type we expect
-      if (vltJson instanceof Object && !Array.isArray(vltJson)) {
-        return vltJson as VltJson;
-      }
-    } catch (err) {
-      throw new ConvertError(`failed to parse ${vltJsonPath}`, {
-        type: "vlt-workspace_parse_error"
-      });
+  try {
+    const vltJson = readVltConfigFile(vltJsonPath);
+    if (vltJson === undefined) {
+      return {};
     }
+    // validate it's the type we expect
+    if (vltJson instanceof Object && !Array.isArray(vltJson)) {
+      return vltJson as VltJson;
+    }
+  } catch (err) {
+    throw new ConvertError(`failed to parse ${vltJsonPath}`, {
+      type: "vlt-workspace_parse_error"
+    });
   }
 
   return {};
+}
+
+function assertSafeVltConfigPath({
+  workspaceRoot,
+  targetPath
+}: {
+  workspaceRoot: string;
+  targetPath: string;
+}): void {
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const resolvedTarget = path.resolve(targetPath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  if (
+    relative === "" ||
+    relative.startsWith("..") ||
+    path.isAbsolute(relative)
+  ) {
+    throw new ConvertError(
+      `Refusing to modify vlt.json outside workspace root: ${targetPath}`,
+      { type: "vlt-workspace_parse_error" }
+    );
+  }
+
+  const rootStat = nodeFs.lstatSync(resolvedRoot);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new ConvertError(
+      `Refusing to modify vlt.json under non-directory or symlinked root: ${workspaceRoot}`,
+      { type: "vlt-workspace_parse_error" }
+    );
+  }
+
+  let cursor = resolvedRoot;
+  for (const segment of relative.split(path.sep)) {
+    cursor = path.join(cursor, segment);
+    try {
+      if (nodeFs.lstatSync(cursor).isSymbolicLink()) {
+        throw new ConvertError(`Refusing to follow symlink at ${cursor}`, {
+          type: "vlt-workspace_parse_error"
+        });
+      }
+    } catch (err) {
+      if (
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "ENOENT"
+      ) {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
+function writeVltJsonSafe({
+  workspaceRoot,
+  vltJson
+}: {
+  workspaceRoot: string;
+  vltJson: VltJson;
+}): void {
+  const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+  assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+
+  const noFollow = nodeFs.constants.O_NOFOLLOW ?? 0;
+  const tmpName = `.vlt.json.turbo-tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const tmpPath = path.join(workspaceRoot, tmpName);
+  const serialized = `${JSON.stringify(vltJson, null, 2)}\n`;
+
+  let fd: number | undefined;
+  try {
+    /* eslint-disable no-bitwise -- POSIX open(2) flags bitmask */
+    const openFlags =
+      nodeFs.constants.O_WRONLY |
+      nodeFs.constants.O_CREAT |
+      nodeFs.constants.O_EXCL |
+      noFollow;
+    /* eslint-enable no-bitwise */
+    fd = nodeFs.openSync(tmpPath, openFlags, 0o666);
+    nodeFs.writeFileSync(fd, serialized, "utf8");
+    nodeFs.closeSync(fd);
+    fd = undefined;
+    assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+    nodeFs.renameSync(tmpPath, vltJsonPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        nodeFs.closeSync(fd);
+      } catch {
+        // ignore close failure on error path
+      }
+    }
+    try {
+      nodeFs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+function removeVltJsonSafe({ workspaceRoot }: { workspaceRoot: string }): void {
+  const vltJsonPath = path.join(workspaceRoot, "vlt.json");
+  assertSafeVltConfigPath({ workspaceRoot, targetPath: vltJsonPath });
+  rmSync(vltJsonPath, { force: true });
 }
 
 /**
@@ -739,6 +848,8 @@ export {
   getAubeWorkspaces,
   getPnpmWorkspaces,
   getVltJson,
+  writeVltJsonSafe,
+  removeVltJsonSafe,
   getVltWorkspaces,
   getUnderlyingLockfileManager,
   getUnderlyingLockfileName,

@@ -8558,6 +8558,7 @@ name = "turborepo-prune"
 version = "0.1.0"
 dependencies = [
  "globwalk",
+ "libc",
  "miette",
  "serde_json",
  "tempfile",
@@ -8647,6 +8648,7 @@ dependencies = [
  "globwalk",
  "insta",
  "itertools 0.14.0",
+ "libc",
  "miette",
  "node-semver",
  "petgraph 0.8.3",

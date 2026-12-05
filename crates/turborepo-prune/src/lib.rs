@@ -11,9 +11,13 @@
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::ErrorKind,
+    fs::OpenOptions,
+    io::{self, ErrorKind, Write},
     str::FromStr,
-    sync::{LazyLock, OnceLock},
+    sync::{
+        LazyLock, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use globwalk::{ValidatedGlob, WalkType};
@@ -471,12 +475,11 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             for (path, contents) in plan.root_files {
                 let rel = RelativeUnixPath::new(&path)?.to_anchored_system_path_buf();
                 let full_path = prune.full_directory.resolve(&rel);
-                full_path.ensure_dir()?;
-                full_path.create_with_contents(&contents)?;
+                write_output_file(&prune.full_directory, &full_path, contents.as_bytes())?;
                 if docker {
-                    let docker_path = prune.docker_directory().resolve(&rel);
-                    docker_path.ensure_dir()?;
-                    docker_path.create_with_contents(&contents)?;
+                    let docker_dir = prune.docker_directory();
+                    let docker_path = docker_dir.resolve(&rel);
+                    write_output_file(&docker_dir, &docker_path, contents.as_bytes())?;
                 }
             }
             for path in plan.copy_paths {
@@ -487,7 +490,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         prune.copy_file_dependencies(&workspace_names)?;
 
         trace!("new workspaces: {}", workspace_paths.join(", "));
-        trace!("lockfile keys: {}", lockfile_keys.join(", "));
+        trace!("lockfile key count: {}", lockfile_keys.len());
 
         // Files carried into every pruned repository regardless of toolchain.
         // These do not depend on the JavaScript lockfile subgraph, so they run
@@ -532,6 +535,151 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         }
     }
 
+    Ok(())
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Reject a prune output directory that is a symlink so we never traverse or
+/// write outside the intended output root.
+fn verify_output_dir(dir: &AbsoluteSystemPath) -> Result<(), Error> {
+    match dir.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::other(format!(
+            "refusing to write into symlinked prune output directory: {dir}"
+        ))
+        .into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.is_io_error(ErrorKind::NotFound) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Verify that `dest` is contained within `root` and that neither `root`, any
+/// existing intermediate directory component inside `root`, nor `dest` itself
+/// is a symlink.
+fn verify_output_destination(
+    root: &AbsoluteSystemPath,
+    dest: &AbsoluteSystemPath,
+) -> Result<(), Error> {
+    if !root.contains(dest) {
+        return Err(io::Error::other(format!(
+            "prune output path escapes output directory: {dest}"
+        ))
+        .into());
+    }
+    verify_output_dir(root)?;
+
+    let relative = root.anchor(dest)?;
+    let mut cursor = root.to_owned();
+    for component in relative.components() {
+        let piece = component.as_os_str().to_string_lossy();
+        cursor = cursor.join_component(&piece);
+        match cursor.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "refusing to overwrite or traverse symlink in prune output directory: {cursor}"
+                ))
+                .into());
+            }
+            Ok(_) => {}
+            Err(error) if error.is_io_error(ErrorKind::NotFound) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn create_staging_file(
+    parent: &AbsoluteSystemPath,
+    prefix: &str,
+) -> Result<(AbsoluteSystemPathBuf, std::fs::File), Error> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".{prefix}.turbo-tmp-{pid}-{seq}");
+        let candidate = parent.join_component(&name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        match options.open(candidate.as_std_path()) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "unable to allocate staging file in prune output directory",
+    )
+    .into())
+}
+
+/// Atomically write `contents` to `dest` under `root` without following
+/// symlinks at any path component.
+fn write_output_file(
+    root: &AbsoluteSystemPath,
+    dest: &AbsoluteSystemPath,
+    contents: &[u8],
+) -> Result<(), Error> {
+    verify_output_destination(root, dest)?;
+    dest.ensure_dir()?;
+    verify_output_destination(root, dest)?;
+
+    let parent = dest.parent().ok_or_else(|| {
+        io::Error::other(format!("prune output path has no parent directory: {dest}"))
+    })?;
+    let file_name = dest.file_name().unwrap_or("prune");
+    let (staging_path, mut file) = create_staging_file(parent, file_name)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(contents)?;
+        drop(file);
+        std::fs::rename(staging_path.as_std_path(), dest.as_std_path())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(staging_path.as_std_path());
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Copy `from` to `dest` under `root` without following symlinks at any
+/// component of `dest`.
+fn copy_output_file(
+    root: &AbsoluteSystemPath,
+    from: &AbsoluteSystemPath,
+    dest: &AbsoluteSystemPath,
+) -> Result<(), Error> {
+    verify_output_destination(root, dest)?;
+    dest.ensure_dir()?;
+    verify_output_destination(root, dest)?;
+
+    let metadata = from.symlink_metadata()?;
+    if metadata.file_type().is_symlink() {
+        turborepo_fs::copy_file(from, dest)?;
+        return Ok(());
+    }
+
+    let parent = dest.parent().ok_or_else(|| {
+        io::Error::other(format!("prune output path has no parent directory: {dest}"))
+    })?;
+    let file_name = dest.file_name().unwrap_or("prune");
+    let (staging_path, mut out_file) = create_staging_file(parent, file_name)?;
+    let result = (|| -> io::Result<()> {
+        let mut src_file = std::fs::File::open(from.as_std_path())?;
+        io::copy(&mut src_file, &mut out_file)?;
+        let permissions = src_file.metadata()?.permissions();
+        out_file.set_permissions(permissions)?;
+        drop(out_file);
+        std::fs::rename(staging_path.as_std_path(), dest.as_std_path())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(staging_path.as_std_path());
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -643,17 +791,13 @@ fn validate_prune_targets(package_graph: &PackageGraph, scope: &[String]) -> Res
         trace!("target: {}", context.package());
         trace!("workspace directory: {}", context.directory());
         trace!("workspace definition: {definition_path}");
-        let declarations: Vec<_> = package_graph
-            .external_declarations(context.package())
-            .iter()
-            .map(|declaration| {
-                (
-                    declaration.package_name().to_string(),
-                    declaration.specifier().to_string(),
-                )
-            })
-            .collect();
-        trace!("external dependencies: {:?}", declarations);
+        trace!(
+            "external dependency count: {}",
+            package_graph
+                .external_declarations(context.package())
+                .iter()
+                .count()
+        );
     }
     Ok(())
 }
@@ -723,9 +867,13 @@ impl<'a> Prune<'a> {
                 .shared_workspace_lockfile
                 == Some(false);
 
+        verify_output_dir(&out_directory)?;
+        verify_output_dir(&full_directory)?;
         full_directory.create_dir_all()?;
         if input.docker {
-            out_directory.join_component("json").create_dir_all()?;
+            let docker_dir = out_directory.join_component("json");
+            verify_output_dir(&docker_dir)?;
+            docker_dir.create_dir_all()?;
         }
 
         Ok(Self {
@@ -792,10 +940,10 @@ impl<'a> Prune<'a> {
             return Ok(());
         }
         let full_to = self.full_directory.resolve(path);
-        turborepo_fs::copy_file(&from_path, full_to)?;
+        copy_output_file(&self.full_directory, &from_path, &full_to)?;
         if matches!(destination, Some(CopyDestination::All)) {
             let out_to = self.out_directory.resolve(path);
-            turborepo_fs::copy_file(&from_path, out_to)?;
+            copy_output_file(&self.out_directory, &from_path, &out_to)?;
         }
         if self.docker
             && matches!(
@@ -803,8 +951,9 @@ impl<'a> Prune<'a> {
                 Some(CopyDestination::Docker) | Some(CopyDestination::All)
             )
         {
-            let docker_to = self.docker_directory().resolve(path);
-            turborepo_fs::copy_file(&from_path, docker_to)?;
+            let docker_dir = self.docker_directory();
+            let docker_to = docker_dir.resolve(path);
+            copy_output_file(&docker_dir, &from_path, &docker_to)?;
         }
         Ok(())
     }
@@ -821,9 +970,10 @@ impl<'a> Prune<'a> {
         let Some(source) = source else {
             return Ok(());
         };
-        turborepo_fs::copy_file(&source, full_to)?;
+        copy_output_file(&self.full_directory, &source, &full_to)?;
         if let Some(docker_to) = docker_to {
-            turborepo_fs::copy_file(&source, docker_to)?;
+            let docker_dir = self.docker_directory();
+            copy_output_file(&docker_dir, &source, &docker_to)?;
         }
         Ok(())
     }
@@ -876,22 +1026,20 @@ impl<'a> Prune<'a> {
                 // lockfile as-is (it only contains root-level dependencies).
                 let original_root_lockfile = self.root.join_component(rendered.lockfile_name);
                 let out_lockfile = self.out_directory.join_component(rendered.lockfile_name);
-                turborepo_fs::copy_file(&original_root_lockfile, &out_lockfile)?;
+                copy_output_file(&self.out_directory, &original_root_lockfile, &out_lockfile)?;
                 if self.docker {
-                    turborepo_fs::copy_file(
-                        &original_root_lockfile,
-                        self.docker_directory()
-                            .join_component(rendered.lockfile_name),
-                    )?;
+                    let docker_dir = self.docker_directory();
+                    let docker_lockfile = docker_dir.join_component(rendered.lockfile_name);
+                    copy_output_file(&docker_dir, &original_root_lockfile, &docker_lockfile)?;
                 }
             }
             JavaScriptPruneLockfileArtifact::Encoded(lockfile_contents) => {
                 let lockfile_path = self.out_directory.join_component(rendered.lockfile_name);
-                lockfile_path.create_with_contents(lockfile_contents)?;
+                write_output_file(&self.out_directory, &lockfile_path, lockfile_contents)?;
                 if self.docker {
-                    self.docker_directory()
-                        .join_component(rendered.lockfile_name)
-                        .create_with_contents(lockfile_contents)?;
+                    let docker_dir = self.docker_directory();
+                    let docker_lockfile = docker_dir.join_component(rendered.lockfile_name);
+                    write_output_file(&docker_dir, &docker_lockfile, lockfile_contents)?;
                 }
             }
         }
@@ -900,7 +1048,11 @@ impl<'a> Prune<'a> {
             let original = self.root.resolve(root_definition);
             let permissions = original.symlink_metadata()?.permissions();
             let new_package_json_path = self.full_directory.resolve(root_definition);
-            new_package_json_path.create_with_contents(pruned_json_contents)?;
+            write_output_file(
+                &self.full_directory,
+                &new_package_json_path,
+                pruned_json_contents.as_bytes(),
+            )?;
             #[cfg(unix)]
             new_package_json_path.set_mode(permissions.mode())?;
             #[cfg(windows)]
@@ -908,10 +1060,9 @@ impl<'a> Prune<'a> {
                 new_package_json_path.set_readonly()?
             }
             if self.docker {
-                turborepo_fs::copy_file(
-                    new_package_json_path,
-                    self.docker_directory().resolve(root_definition),
-                )?;
+                let docker_dir = self.docker_directory();
+                let docker_package_json = docker_dir.resolve(root_definition);
+                copy_output_file(&docker_dir, &new_package_json_path, &docker_package_json)?;
             }
         } else {
             self.copy_file(root_definition, Some(CopyDestination::Docker))?;
@@ -924,12 +1075,25 @@ impl<'a> Prune<'a> {
         if let Some(workspace_config) = &rendered.workspace_config {
             let ws_path = AnchoredSystemPathBuf::from_raw(workspace_config.path)?;
             let out_ws = self.out_directory.resolve(&ws_path);
-            out_ws.create_with_contents(&workspace_config.contents)?;
+            write_output_file(
+                &self.out_directory,
+                &out_ws,
+                workspace_config.contents.as_bytes(),
+            )?;
             let full_ws = self.full_directory.resolve(&ws_path);
-            full_ws.create_with_contents(&workspace_config.contents)?;
+            write_output_file(
+                &self.full_directory,
+                &full_ws,
+                workspace_config.contents.as_bytes(),
+            )?;
             if self.docker {
-                let docker_ws = self.docker_directory().resolve(&ws_path);
-                docker_ws.create_with_contents(&workspace_config.contents)?;
+                let docker_dir = self.docker_directory();
+                let docker_ws = docker_dir.resolve(&ws_path);
+                write_output_file(
+                    &docker_dir,
+                    &docker_ws,
+                    workspace_config.contents.as_bytes(),
+                )?;
             }
         }
 
@@ -2685,5 +2849,87 @@ mod tests {
             "ADDITIONAL_FILES changed — update this snapshot and the prune integration tests \
              (prune_test.rs) accordingly"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_rejects_preexisting_output_symlinks_with_and_without_docker() {
+        let cases: &[(&str, bool)] = &[
+            ("out/vlt-lock.json", false),
+            ("out/vlt.json", false),
+            ("out/vlt-lock.json", true),
+            ("out/json/vlt-lock.json", true),
+            ("out/full/vlt.json", true),
+            ("out/json/vlt.json", true),
+            ("out/json", true),
+        ];
+
+        for &(symlink_rel, docker) in cases {
+            let repo_dir = tempfile::tempdir().unwrap();
+            let outside_dir = tempfile::tempdir().unwrap();
+            let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+            let external_target = outside_dir.path().join("protected.txt");
+            std::fs::write(&external_target, "do-not-overwrite").unwrap();
+
+            repo_root
+                .join_component("package.json")
+                .create_with_contents(r#"{"name": "root", "packageManager": "vlt@1.9.0"}"#)
+                .unwrap();
+            repo_root
+                .join_component("vlt.json")
+                .create_with_contents(r#"{"workspaces": ["apps/*"]}"#)
+                .unwrap();
+            repo_root
+                .join_component("turbo.json")
+                .create_with_contents(r#"{"tasks": {"build": {}}}"#)
+                .unwrap();
+            repo_root
+                .join_component("vlt-lock.json")
+                .create_with_contents(
+                    r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {},
+  "edges": {}
+}
+"#,
+                )
+                .unwrap();
+            let app_dir = repo_root.join_components(&["apps", "web"]);
+            app_dir.create_dir_all().unwrap();
+            app_dir
+                .join_component("package.json")
+                .create_with_contents(r#"{"name": "web", "version": "1.0.0"}"#)
+                .unwrap();
+
+            let link_path = repo_dir.path().join(symlink_rel);
+            if let Some(parent) = link_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&external_target, &link_path).unwrap();
+
+            let input = PruneInput {
+                repo_root: repo_root.clone(),
+                scope: vec!["web".to_string()],
+                docker,
+                output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+                use_gitignore: false,
+                production: false,
+                allow_missing_package_manager: false,
+                future_flags: FutureFlags::default(),
+                color_config: ColorConfig::new(true),
+                root_turbo_json_path: repo_root.join_component("turbo.json"),
+            };
+            let result = crate::prune(input, CommandEventBuilder::new("prune")).await;
+            assert!(
+                result.is_err(),
+                "expected prune (docker={docker}) to reject symlink at {symlink_rel}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&external_target).unwrap(),
+                "do-not-overwrite",
+                "external symlink target was modified for {symlink_rel} (docker={docker})"
+            );
+        }
     }
 }

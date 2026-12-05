@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
-    io::ErrorKind,
+    fs::OpenOptions,
+    io::{self, ErrorKind, Read},
 };
 
 use serde::Deserialize;
@@ -14,6 +14,8 @@ pub const LOCKFILE: &str = "vlt-lock.json";
 /// vlt's project configuration. Besides `workspaces` it holds settings an
 /// install depends on, such as registries, catalogs and graph modifiers.
 pub const WORKSPACE_CONFIGURATION_PATH: &str = "vlt.json";
+/// Upper bound for reading `vlt.json` / `package.json` during discovery.
+const MAX_CONFIG_BYTES: usize = 10 * 1024 * 1024;
 
 pub struct VltDetector<'a> {
     repo_root: &'a AbsoluteSystemPath,
@@ -105,11 +107,62 @@ pub struct ConfiguredWorkspaces {
 }
 
 fn read(repo_root: &AbsoluteSystemPath, file: &str) -> Result<Option<String>, Error> {
-    match fs::read_to_string(repo_root.join_component(file)) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    read_with_limit(repo_root, file, MAX_CONFIG_BYTES)
+}
+
+fn read_with_limit(
+    repo_root: &AbsoluteSystemPath,
+    file: &str,
+    limit: usize,
+) -> Result<Option<String>, Error> {
+    let path = repo_root.join_component(file);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+
+    let opened = match options.open(path.as_std_path()) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(invalid(file, "must be a regular file, not a symlink"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let metadata = opened.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid(file, "must be a regular file, not a symlink"));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(invalid(file, "must be a regular file"));
+    }
+
+    let mut bytes = Vec::new();
+    opened.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid(
+            file,
+            format!("exceeds maximum configuration size of {limit} bytes"),
+        ));
+    }
+
+    let contents =
+        String::from_utf8(bytes).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    Ok(Some(contents))
 }
 
 fn invalid(file: &str, reason: impl std::fmt::Display) -> Error {
@@ -204,23 +257,18 @@ struct Catalogs {
 pub fn read_catalogs(repo_root: &AbsoluteSystemPath) -> Option<PnpmCatalogs> {
     let file = WORKSPACE_CONFIGURATION_PATH;
     let contents = read(repo_root, file).ok()??;
-    let Catalogs {
-        catalog,
-        mut catalogs,
-    } = serde_json::from_str(&contents)
+    let Catalogs { catalog, catalogs } = serde_json::from_str(&contents)
         .inspect_err(|e| debug!("unable to read catalogs of {file}: {e}"))
         .ok()?;
     if catalog.is_empty() && catalogs.is_empty() {
         return None;
     }
-    // `PnpmCatalogs` reads `catalog:default` from the default catalog, where
-    // vlt reads a catalog named `default`. Both end up in one map, with
-    // `catalog` first in line for a name the two define.
-    let mut default = catalogs.remove("default").unwrap_or_default();
-    default.extend(catalog);
+    // vlt keeps the unnamed `catalog` (`catalog:`) and a catalog named
+    // `default` (`catalog:default`) as separate namespaces.
     Some(PnpmCatalogs {
-        default,
+        default: catalog,
         named: catalogs,
+        alias_default_name: false,
     })
 }
 
@@ -337,9 +385,11 @@ mod tests {
 
     #[test_case("lib", "catalog:", Some("^1.0.0"); "default catalog")]
     #[test_case("ui", "catalog:", Some("workspace:*"); "workspace protocol")]
+    #[test_case("tool", "catalog:", None; "only in catalog named default")]
     #[test_case("lib", "catalog:legacy", Some("^0.5.0"); "named catalog")]
     #[test_case("tool", "catalog:default", Some("^2.0.0"); "catalog named default")]
-    #[test_case("lib", "catalog:default", Some("^1.0.0"); "defined by both")]
+    #[test_case("lib", "catalog:default", Some("^9.0.0"); "defined by both")]
+    #[test_case("ui", "catalog:default", None; "only in unnamed catalog")]
     #[test_case("ui", "catalog:legacy", None; "not in that catalog")]
     #[test_case("lib", "catalog:missing", None; "no such catalog")]
     #[test_case("lib", "^1.0.0", None; "not a catalog reference")]
@@ -357,6 +407,47 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(catalogs.resolve(name, specifier), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_vlt_json_is_rejected() {
+        let root = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(root.path()).unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("external.json");
+        std::fs::write(&target, r#"{"workspaces": ["packages/*"]}"#).unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            repo_root
+                .join_component(WORKSPACE_CONFIGURATION_PATH)
+                .as_std_path(),
+        )
+        .unwrap();
+
+        let err = get_configured_workspaces(&repo_root).unwrap_err();
+        assert!(
+            err.to_string().contains("vlt.json"),
+            "unexpected error: {err}"
+        );
+        assert!(read_catalogs(&repo_root).is_none());
+    }
+
+    #[test]
+    fn test_oversized_vlt_json_is_rejected() {
+        let root = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(root.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+
+        let err = read_with_limit(&repo_root, WORKSPACE_CONFIGURATION_PATH, 8).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum configuration size"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test_case(None; "no vlt.json")]

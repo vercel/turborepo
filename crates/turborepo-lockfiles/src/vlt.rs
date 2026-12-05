@@ -29,6 +29,7 @@ use serde::{
     ser::{SerializeMap, Serializer},
 };
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::{Lockfile, Package, PackageSource};
@@ -48,7 +49,9 @@ const KNOWN_KEYS: [&str; 4] = [LOCKFILE_VERSION_KEY, OPTIONS_KEY, NODES_KEY, EDG
 /// Slots of a node this module reads. The rest is carried as is.
 const NODE_FLAGS: usize = 0;
 const NODE_NAME: usize = 1;
+const NODE_INTEGRITY: usize = 2;
 const NODE_RESOLVED: usize = 3;
+const NODE_LOCATION: usize = 4;
 /// Bits of a node's flags. Any other bit (vlt has one for Brotli tarballs)
 /// is kept untouched.
 const FLAG_OPTIONAL: u64 = 1;
@@ -88,7 +91,13 @@ struct Edge {
 
 impl Edge {
     fn new(key: String, value: String) -> Result<Self, Error> {
-        let invalid = || Error::Invalid(format!("unexpected edge '{key}': '{value}'"));
+        let invalid = || {
+            Error::Invalid(format!(
+                "unexpected edge '{}': '{}'",
+                redact_url_bearing(&key),
+                redact_url_bearing(&value),
+            ))
+        };
         let from_len = key.find(' ').ok_or_else(invalid)?;
         let to_start = value.rfind(' ').ok_or_else(invalid)? + 1;
         Ok(Self {
@@ -162,7 +171,10 @@ impl VltLockfile {
                         .into_iter()
                         .map(|(key, value)| match value {
                             Value::String(value) => Edge::new(key, value),
-                            _ => Err(Error::Invalid(format!("edge '{key}' must be a string"))),
+                            _ => Err(Error::Invalid(format!(
+                                "edge '{}' must be a string",
+                                redact_url_bearing(&key)
+                            ))),
                         })
                         .collect::<Result<_, _>>()?;
                 }
@@ -193,7 +205,8 @@ impl VltLockfile {
             let flags = node.get(NODE_FLAGS).and_then(Value::as_u64);
             if !node.is_array() || flags.is_none() {
                 return Err(Error::Invalid(format!(
-                    "node '{id}' must be an array that starts with its flags"
+                    "node '{}' must be an array that starts with its flags",
+                    redact_url_bearing(id)
                 ))
                 .into());
             }
@@ -357,7 +370,7 @@ impl Serialize for Edges<'_> {
 }
 
 impl Lockfile for VltLockfile {
-    #[tracing::instrument(skip(self, _version))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         workspace_path: &str,
@@ -377,7 +390,7 @@ impl Lockfile for VltLockfile {
             .and_then(|edge| self.package(edge.to())))
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,
@@ -461,7 +474,7 @@ impl Lockfile for VltLockfile {
                     continue;
                 }
                 return Err(Error::MissingWorkspace {
-                    from: edge.from().to_owned(),
+                    from: redact_url_bearing(edge.from()).into_owned(),
                     workspace: workspace_path(to).unwrap_or_else(|| to.to_owned()),
                 }
                 .into());
@@ -503,14 +516,22 @@ impl Lockfile for VltLockfile {
 
     fn turbo_version(&self) -> Option<String> {
         let edge = self.importer_edge(ROOT_IMPORTER, "turbo")?;
-        let version = self.package(edge.to())?.version;
+        if !self.nodes.contains_key(edge.to()) {
+            return None;
+        }
+        let version = id_version(edge.to());
         semver::Version::parse(&version).ok()?;
         Some(version)
     }
 
     fn human_name(&self, package: &Package) -> Option<String> {
         let name = self.nodes.get(&package.key)?.get(NODE_NAME)?.as_str()?;
-        Some(format!("{name}@{}", package.version))
+        let version = if package.key.starts_with("remote~") {
+            package.version.clone()
+        } else {
+            id_version(&package.key)
+        };
+        Some(format!("{name}@{version}"))
     }
 
     fn package_source(&self, package: &Package) -> PackageSource {
@@ -660,16 +681,87 @@ fn decode_id_part(part: &str) -> String {
     out
 }
 
-/// The version of a node: what its id says, except for a git dependency.
-/// A git id only names the ref it was asked for (`main`), the commit that ref
-/// was locked to is in `resolved`, and has to change the version with it.
-fn node_version(id: &str, node: &Value) -> String {
-    if id.starts_with("git~")
-        && let Some(resolved) = node.get(NODE_RESOLVED).and_then(Value::as_str)
-    {
-        return resolved.to_owned();
+/// Redact URL-bearing identifiers or edge text before formatting into errors
+/// so signed tarball URLs or credentials are never disclosed in diagnostics.
+fn redact_url_bearing(value: &str) -> Cow<'_, str> {
+    if value.contains("remote~") || value.contains("://") || value.contains("_c++") {
+        let mut hasher = Sha256::new();
+        hasher.update(b"vlt-redacted-v1\0");
+        hasher.update(value.as_bytes());
+        Cow::Owned(format!("<redacted#{}>", hex_prefix(hasher.finalize(), 8)))
+    } else {
+        Cow::Borrowed(value)
     }
-    id_version(id)
+}
+
+fn hex_prefix(digest: impl AsRef<[u8]>, bytes: usize) -> String {
+    let slice = &digest.as_ref()[..bytes.min(digest.as_ref().len())];
+    let mut out = String::with_capacity(slice.len() * 2);
+    for byte in slice {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn hash_optional_json(hasher: &mut Sha256, value: Option<&Value>) {
+    match value {
+        None | Some(Value::Null) => hasher.update([0u8]),
+        Some(Value::String(s)) => {
+            hasher.update([1u8]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Some(other) => {
+            let encoded = other.to_string();
+            hasher.update([2u8]);
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(encoded.as_bytes());
+        }
+    }
+}
+
+/// Canonical fingerprint of the installer-relevant node metadata (`integrity`,
+/// `resolved`, `location`). Returns `None` when none of those slots are set.
+fn node_metadata_fingerprint(node: &Value) -> Option<String> {
+    let integrity = node.get(NODE_INTEGRITY);
+    let resolved = node.get(NODE_RESOLVED);
+    let location = node.get(NODE_LOCATION);
+    let has_any = [integrity, resolved, location]
+        .iter()
+        .any(|slot| !matches!(slot, None | Some(Value::Null)));
+    if !has_any {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"vlt-node-meta-v1\0");
+    hash_optional_json(&mut hasher, integrity);
+    hash_optional_json(&mut hasher, resolved);
+    hash_optional_json(&mut hasher, location);
+    Some(hex_prefix(hasher.finalize(), 16))
+}
+
+/// The version identity of a node for lockfile hashing and affected checks:
+/// combines the version from its id with a canonical SHA-256 fingerprint of
+/// `integrity`, `resolved`, and `location` so replacing tarball bytes or a
+/// download source under the same id always invalidates task cache keys
+/// without exposing signed URLs or credentials.
+fn node_version(id: &str, node: &Value) -> String {
+    if id.starts_with("remote~") {
+        let mut hasher = Sha256::new();
+        hasher.update(b"vlt-remote-v1\0");
+        hasher.update((id.len() as u64).to_le_bytes());
+        hasher.update(id.as_bytes());
+        hash_optional_json(&mut hasher, node.get(NODE_INTEGRITY));
+        hash_optional_json(&mut hasher, node.get(NODE_RESOLVED));
+        hash_optional_json(&mut hasher, node.get(NODE_LOCATION));
+        return format!("remote#{}", hex_prefix(hasher.finalize(), 16));
+    }
+    let base = id_version(id);
+    match node_metadata_fingerprint(node) {
+        Some(fp) => format!("{base}#{fp}"),
+        None => base,
+    }
 }
 
 /// The version a dependency id points at: the semver version of a registry
@@ -792,12 +884,18 @@ mod test {
     #[test_case("apps/web", "~npm~is-odd@0.1.2", Some(("~npm~is-odd@0.1.2", "0.1.2")); "dependency id")]
     fn test_resolve_package(workspace: &str, name: &str, expected: Option<(&str, &str)>) {
         let package = lockfile().resolve_package(workspace, name, "*").unwrap();
-        assert_eq!(
-            package
-                .as_ref()
-                .map(|p| (p.key.as_str(), p.version.as_str())),
-            expected
-        );
+        match (package, expected) {
+            (Some(pkg), Some((expected_key, expected_base))) => {
+                assert_eq!(pkg.key, expected_key);
+                assert!(
+                    pkg.version.starts_with(&format!("{expected_base}#")),
+                    "expected version starting with '{expected_base}#', got '{}'",
+                    pkg.version
+                );
+            }
+            (None, None) => {}
+            (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
+        }
     }
 
     #[test]
@@ -806,10 +904,13 @@ mod test {
         let dependencies = lockfile
             .all_dependencies("~npm~is-even@1.0.0")
             .unwrap()
-            .unwrap();
-        assert_eq!(
-            dependencies.into_owned(),
-            BTreeMap::from([("~npm~is-odd@0.1.2".to_owned(), "0.1.2".to_owned())])
+            .unwrap()
+            .into_owned();
+        assert_eq!(dependencies.len(), 1);
+        let version = dependencies.get("~npm~is-odd@0.1.2").unwrap();
+        assert!(
+            version.starts_with("0.1.2#"),
+            "expected version starting with '0.1.2#', got '{version}'"
         );
         // optional dependencies are followed as well
         assert_eq!(
@@ -1265,11 +1366,86 @@ mod test {
         let before = package("1111111111111111111111111111111111111111");
         let after = package("2222222222222222222222222222222222222222");
         assert_eq!(before.key, after.key);
-        assert_eq!(
-            before.version,
-            "git+ssh://git@github.com/a/b.git#1111111111111111111111111111111111111111"
-        );
+        assert!(before.version.starts_with("main#"));
+        assert!(!before.version.contains("git+ssh://"));
         assert_ne!(before.version, after.version);
+    }
+
+    #[test]
+    fn test_node_identity_changes_on_integrity_or_resolved_replacement() {
+        let resolve = |integrity: &str, resolved: &str| {
+            let lf = VltLockfile::load(
+                format!(
+                    r#"{{
+                        "lockfileVersion": 1,
+                        "nodes": {{"~npm~left-pad@1.3.0": [0, "left-pad", "{integrity}", "{resolved}"]}},
+                        "edges": {{"file~_d left-pad": "prod ^1.3.0 ~npm~left-pad@1.3.0"}}
+                    }}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            lf.resolve_package("", "left-pad", "^1.3.0")
+                .unwrap()
+                .unwrap()
+        };
+
+        let original = resolve(
+            "sha512-original==",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+        );
+        let replaced_integrity = resolve(
+            "sha512-tampered==",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+        );
+        let replaced_source = resolve(
+            "sha512-original==",
+            "https://evil.example.com/left-pad-1.3.0.tgz",
+        );
+
+        assert_eq!(original.key, replaced_integrity.key);
+        assert_eq!(original.key, replaced_source.key);
+        assert_ne!(original.version, replaced_integrity.version);
+        assert_ne!(original.version, replaced_source.version);
+        assert_ne!(replaced_integrity.version, replaced_source.version);
+    }
+
+    #[test]
+    fn test_remote_signed_urls_are_redacted() {
+        let secret = "super-secret-signature-token";
+        let remote_id = format!("remote~https_c++private.example.com+pkg.tgz_mtoken={secret}");
+        let lf = VltLockfile::load(
+            format!(
+                r#"{{
+                    "lockfileVersion": 1,
+                    "nodes": {{"{remote_id}": [0, "pkg", "sha512-abc", "https://private.example.com/pkg.tgz?token={secret}"]}},
+                    "edges": {{"file~_d pkg": "prod https://private.example.com/pkg.tgz?token={secret} {remote_id}"}}
+                }}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let pkg = lf.resolve_package("", "pkg", "*").unwrap().unwrap();
+        assert!(!pkg.version.contains(secret));
+        assert!(!pkg.version.contains("private.example.com"));
+        let human = lf.human_name(&pkg).unwrap();
+        assert!(!human.contains(secret));
+        assert!(!human.contains("private.example.com"));
+
+        // Invalid edge and node errors must also redact URL-bearing ids.
+        let bad_node_err = VltLockfile::load(
+            format!(r#"{{"lockfileVersion": 1, "nodes": {{"{remote_id}": "bad"}}}}"#).as_bytes(),
+        )
+        .unwrap_err();
+        assert!(!bad_node_err.to_string().contains(secret));
+        assert!(!bad_node_err.to_string().contains("private.example.com"));
+
+        let bad_edge_err = VltLockfile::load(
+            format!(r#"{{"lockfileVersion": 1, "edges": {{"{remote_id}": "prod"}}}}"#).as_bytes(),
+        )
+        .unwrap_err();
+        assert!(!bad_edge_err.to_string().contains(secret));
+        assert!(!bad_edge_err.to_string().contains("private.example.com"));
     }
 
     #[test]

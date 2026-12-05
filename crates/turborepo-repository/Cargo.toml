@@ -44,6 +44,9 @@ wax = { workspace = true }
 which = { workspace = true }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 insta = { workspace = true }
 pretty_assertions = { workspace = true }

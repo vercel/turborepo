@@ -761,4 +761,75 @@ describe("vlt", () => {
       ).toBeUndefined();
     });
   });
+
+  describe("symlink safety", () => {
+    it("refuses to read or overwrite a symlinked vlt.json during conversion", async () => {
+      const outsideDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "turbo-vlt-outside-")
+      );
+      try {
+        const externalFile = path.join(outsideDir, "external.json");
+        fs.writeJSONSync(externalFile, { untouched: true });
+
+        const workspaceRoot = makeWorkspace({
+          "package.json": {
+            name: "npm-project",
+            workspaces: ["packages/*"],
+            packageManager: "npm@10.0.0"
+          },
+          "packages/ui/package.json": { name: "ui" }
+        });
+        fs.symlinkSync(externalFile, path.join(workspaceRoot, "vlt.json"));
+
+        const project = await MANAGERS.npm.read({ workspaceRoot });
+        await expect(
+          MANAGERS.vlt.create({
+            project,
+            to: { name: "vlt", version: "1.9.0" },
+            logger: new Logger({ dry: false, interactive: false })
+          })
+        ).rejects.toThrow(/failed to parse|symlink/i);
+
+        expect(fs.readJSONSync(externalFile)).toEqual({ untouched: true });
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses to overwrite or remove a symlinked vlt.json when removing vlt workspaces", async () => {
+      const outsideDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "turbo-vlt-outside-")
+      );
+      try {
+        const externalFile = path.join(outsideDir, "external.json");
+        fs.writeJSONSync(externalFile, { untouched: true });
+
+        const workspaceRoot = makeWorkspace({
+          "package.json": {
+            name: "vlt-project",
+            packageManager: "vlt@1.9.0"
+          },
+          "vlt.json": { workspaces: ["packages/*"] },
+          "packages/ui/package.json": { name: "ui" }
+        });
+        const project = await MANAGERS.vlt.read({ workspaceRoot });
+
+        // Replace vlt.json with a symlink before remove runs
+        fs.rmSync(path.join(workspaceRoot, "vlt.json"));
+        fs.symlinkSync(externalFile, path.join(workspaceRoot, "vlt.json"));
+
+        await expect(
+          MANAGERS.vlt.remove({
+            project,
+            to: { name: "npm", version: "10.0.0" },
+            logger: new Logger({ dry: false, interactive: false })
+          })
+        ).rejects.toThrow(/failed to parse|symlink/i);
+
+        expect(fs.readJSONSync(externalFile)).toEqual({ untouched: true });
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+  });
 });

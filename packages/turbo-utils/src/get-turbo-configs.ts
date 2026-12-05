@@ -12,6 +12,7 @@ import type {
 } from "@turbo/types";
 import * as logger from "./logger";
 import { getTurboRoot, clearTurboRootCache } from "./get-turbo-root";
+import { readVltConfigFile } from "./vlt";
 import type { PackageJson, PNPMWorkspaceConfig, VltConfig } from "./types";
 
 const ROOT_GLOB = "{turbo.json,turbo.jsonc}";
@@ -121,10 +122,15 @@ const workspaceConfigCache: Record<string, Array<WorkspaceConfig>> = {};
 function getWorkspaceGlobs(root: string): Array<string> {
   try {
     // vlt reads the "workspaces" field of vlt.json before any other workspace config
-    if (fs.existsSync(path.join(root, "vlt.json"))) {
-      const { workspaces } = JSON.parse(
-        fs.readFileSync(path.join(root, "vlt.json"), "utf8")
-      ) as VltConfig;
+    const vltConfig = readVltConfigFile(path.join(root, "vlt.json")) as
+      | VltConfig
+      | undefined;
+    if (
+      vltConfig &&
+      typeof vltConfig === "object" &&
+      !Array.isArray(vltConfig)
+    ) {
+      const { workspaces } = vltConfig;
 
       if (typeof workspaces === "string") {
         return [workspaces];

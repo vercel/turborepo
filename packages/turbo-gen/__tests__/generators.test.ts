@@ -1,6 +1,6 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { DependencyGroups, PackageJson } from "@turbo/utils";
-import { logger } from "@turbo/utils";
+import { logger, readVltConfigFile } from "@turbo/utils";
 import fs from "fs-extra";
 import { gatherAddRequirements } from "../src/utils/gather-add-requirements";
 import { generate as copyGenerate } from "../src/generators/copy";
@@ -30,7 +30,8 @@ jest.mock("@turbo/utils", () => ({
     turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
     turboGradient: jest.fn((s: string) => s)
   },
-  createProject: jest.fn()
+  createProject: jest.fn(),
+  readVltConfigFile: jest.fn()
 }));
 
 jest.mock("picocolors", () => ({
@@ -41,6 +42,7 @@ jest.mock("picocolors", () => ({
 jest.mock("../src/utils/gather-add-requirements");
 
 const mockedGather = jest.mocked(gatherAddRequirements);
+const mockedReadVltConfigFile = jest.mocked(readVltConfigFile);
 
 // fs-extra has overloaded method signatures that jest.mocked can't resolve,
 // so we cast the individual methods we need.
@@ -228,6 +230,9 @@ describe("copy generator — external workspace root detection", () => {
     mockedExistsSync.mockImplementation((file) => files.has(file as string));
     mockedReadJSON.mockImplementation((file) =>
       Promise.resolve(structuredClone(files.get(file as string)))
+    );
+    mockedReadVltConfigFile.mockImplementation((file) =>
+      structuredClone(files.get(file))
     );
     mockedWriteJSON.mockResolvedValue(undefined);
     mockedRm.mockResolvedValue(undefined);

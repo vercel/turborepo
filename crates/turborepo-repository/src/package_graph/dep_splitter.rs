@@ -546,6 +546,7 @@ mod test {
                     )
                 })
                 .collect(),
+            alias_default_name: true,
         }
     }
 
