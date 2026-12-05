@@ -12,9 +12,9 @@ use std::{
 };
 
 fn manifest_dir() -> PathBuf {
-    // Prefer the runtime env var, which nextest sets when using --workspace-remap
-    // (e.g. running archived tests on a different machine). Fall back to the
-    // compile-time value for normal `cargo test` runs.
+    // Prefer the runtime env var, which cargo sets when it runs the tests. Fall
+    // back to the compile-time value for a test binary that is started
+    // directly.
     match std::env::var("CARGO_MANIFEST_DIR") {
         Ok(dir) => PathBuf::from(dir),
         Err(_) => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
@@ -367,10 +367,11 @@ pub fn corepack_dir_for_test_dir(target_dir: &Path) -> PathBuf {
     ))
 }
 
+/// One Corepack home per checkout, named by where the checkout's fixtures are.
 pub fn corepack_home() -> PathBuf {
     std::env::temp_dir().join(format!(
         "turborepo-test-corepack-{:x}",
-        stable_hash(workspace_root().as_os_str().as_encoded_bytes())
+        stable_hash(fixtures_dir().as_os_str().as_encoded_bytes())
     ))
 }
 

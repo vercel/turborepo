@@ -115,28 +115,29 @@ fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>,
         return Ok(None);
     }
     let args = cli::Args::parse_args(words)?;
-    // Exec, watch and the discovery commands follow run's local CLI policy:
-    // validate before any handoff.
     let guarded = discovers_only(args.command.as_ref())
         || matches!(
             args.command,
-            Some(cli::Command::Run { .. } | cli::Command::Exec { .. } | cli::Command::Watch { .. })
+            Some(
+                cli::Command::Run { .. }
+                    | cli::Command::Exec { .. }
+                    | cli::Command::Watch { .. }
+                    | cli::Command::Query { .. }
+            )
         );
     Ok((!args.version && guarded).then_some(args))
 }
 
-/// Commands that discover the repository, which may probe its toolchains,
-/// without running tasks. `turbo trace` discovers only while its gate is on,
-/// exactly like `turbo query`; off, [`managed_run_args`] sees `turbo run
-/// trace`, and a `trace` command that is left (no command word after the
-/// leading flags) refuses before reading the repository.
 fn discovers_only(command: Option<&cli::Command>) -> bool {
     match command {
         Some(
             cli::Command::Ls { .. }
-            | cli::Command::Query { .. }
             | cli::Command::Boundaries { .. }
-            | cli::Command::Devtools { .. },
+            | cli::Command::Devtools { .. }
+            | cli::Command::Query {
+                subcommand: Some(cli::QuerySubcommand::Ls(_)),
+                ..
+            },
         ) => true,
         Some(cli::Command::Trace { .. }) => crate::commands::trace::enabled(),
         _ => false,
@@ -318,7 +319,9 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     #[cfg(not(feature = "heap-dhat"))]
     if !is_setup && args.heap_profile_file().is_some() {
-        eprintln!("turbo: --heap requires a binary built with the heap-dhat feature");
+        turborepo_stdio::stderrln!(
+            "turbo: --heap requires a binary built with the heap-dhat feature"
+        );
     }
 
     let color_config = args.color_config();
@@ -354,7 +357,7 @@ mod tests {
     use tempfile::TempDir;
     use turbopath::AbsoluteSystemPathBuf;
 
-    use super::{managed_run_args, read_no_update_notifier_from_turbo_json};
+    use super::{discovers_only, managed_run_args, read_no_update_notifier_from_turbo_json};
 
     fn words(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
@@ -405,10 +408,26 @@ mod tests {
             &["turbo", "ls"],
             &["turbo", "query", "query { packages { items { name } } }"],
             &["turbo", "query", "affected"],
+            &["turbo", "query", "ls"],
             &["turbo", "boundaries"],
             &["turbo", "devtools", "--no-open"],
         ] {
             assert!(managed_run_args(words(args)).unwrap().is_some(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn query_requires_managed_selection_except_for_query_ls() {
+        for args in [
+            &["turbo", "query", "query { packages { items { name } } }"][..],
+            &["turbo", "query", "affected"],
+        ] {
+            let parsed = managed_run_args(words(args)).unwrap().unwrap();
+            assert!(!discovers_only(parsed.command.as_ref()), "{args:?}");
+        }
+        for args in [&["turbo", "ls"][..], &["turbo", "query", "ls"]] {
+            let parsed = managed_run_args(words(args)).unwrap().unwrap();
+            assert!(discovers_only(parsed.command.as_ref()), "{args:?}");
         }
     }
 

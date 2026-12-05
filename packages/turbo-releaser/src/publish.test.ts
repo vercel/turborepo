@@ -1,41 +1,87 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import path from "node:path";
-import { describe, it, mock } from "node:test";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, it, mock } from "node:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { releasePackages, supportedPlatforms } from "./config";
-import { publishRelease } from "./publish";
-import type { packAndPublish } from "./packager";
+import { getNativePackageName } from "./native";
+import { packRelease, publishRelease } from "./publish";
+import { releasePackageNames } from "./release-state";
+import type operations from "./operations";
 import type { publishWithRetries } from "./npm";
 
-describe("publishRelease", () => {
-  it("builds and packs every package during a dry run", async () => {
-    const root = path.join(tmpdir(), "turbo-releaser-publish-test");
-    await rm(root, { recursive: true, force: true });
-    await mkdir(root, { recursive: true });
-    await writeFile(path.join(root, "version.txt"), "1.2.3\ncanary\n");
+const tempDirectories: Array<string> = [];
 
-    const run = mock.fn(
-      (_command: string, _args: Array<string>, _options: object) => undefined
-    );
-    const pack = mock.fn((_options: Parameters<typeof packAndPublish>[0]) =>
-      Promise.resolve()
-    );
-    const publish = mock.fn(
-      (_options: Parameters<typeof publishWithRetries>[0]) => Promise.resolve()
-    );
+afterEach(async () => {
+  await Promise.all(
+    tempDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true }))
+  );
+});
 
-    await publishRelease({
-      repoRoot: root,
-      artifactsDir: "release-artifacts",
-      versionPath: "version.txt",
-      skipPublish: true,
-      dependencies: {
-        run,
-        packAndPublish: pack,
-        publishWithRetries: publish
+// Packs a release whose build tools are replaced by ones that write a small
+// file wherever the real tool would leave a tarball.
+async function packFixture(versionFile = "1.2.3\ncanary\n") {
+  const root = await mkdtemp(path.join(tmpdir(), "turbo-releaser-publish-"));
+  tempDirectories.push(root);
+  await writeFile(path.join(root, "version.txt"), versionFile);
+  const version = versionFile.split("\n")[0];
+
+  const run = mock.fn(
+    (command: string, _args: Array<string>, options: { cwd: string }) => {
+      if (command !== "pnpm") {
+        return;
       }
-    });
+      const releasePackage = releasePackages.find(
+        ({ directory }) => path.join(root, directory) === options.cwd
+      );
+      assert.ok(releasePackage);
+      return writeFile(
+        path.join(root, `${releasePackage.tarball}-${version}.tgz`),
+        `${releasePackage.name} tarball`
+      );
+    }
+  );
+  const pack = mock.fn(
+    async ({ platform }: Parameters<typeof operations.packPlatform>[0]) => {
+      const packageName = getNativePackageName("@turbo", platform);
+      const tarball = path.join(
+        root,
+        `turbo-${platform.os}-${platform.arch}-${version}.tar.gz`
+      );
+      await writeFile(tarball, `${packageName} tarball`);
+      return { packageName, version, tarball };
+    }
+  );
+
+  const manifest = await packRelease({
+    repoRoot: root,
+    artifactsDir: "release-artifacts",
+    versionPath: "version.txt",
+    outDir: "release-tarballs",
+    dependencies: { run, packPlatform: pack }
+  });
+
+  return {
+    root,
+    tarballsDir: path.join(root, "release-tarballs"),
+    manifest,
+    run,
+    pack
+  };
+}
+
+function recordPublishes() {
+  return mock.fn((_options: Parameters<typeof publishWithRetries>[0]) =>
+    Promise.resolve()
+  );
+}
+
+describe("packRelease", () => {
+  it("builds and packs every package", async () => {
+    const { root, run, pack } = await packFixture();
 
     assert.deepEqual(run.mock.calls[0].arguments.slice(0, 2), [
       "turbo",
@@ -53,50 +99,100 @@ describe("publishRelease", () => {
         "--filter=@turbo/types"
       ]
     ]);
-    assert.equal(pack.mock.callCount(), 1);
+    assert.deepEqual(
+      pack.mock.calls.map(({ arguments: args }) => args[0].platform),
+      supportedPlatforms
+    );
     assert.equal(
       pack.mock.calls[0].arguments[0].srcDir,
       path.join(root, "release-artifacts")
     );
+    assert.equal(run.mock.callCount(), releasePackages.length + 1);
+  });
+
+  it("records every tarball in publish order with its integrity", async () => {
+    const { tarballsDir, manifest } = await packFixture();
+
     assert.deepEqual(
-      pack.mock.calls[0].arguments[0].platforms,
-      supportedPlatforms
+      JSON.parse(
+        await readFile(path.join(tarballsDir, "manifest.json"), "utf8")
+      ),
+      manifest
     );
-    assert.equal(run.mock.callCount(), releasePackages.length + 2);
+    assert.equal(manifest.version, "1.2.3");
+    assert.equal(manifest.npmTag, "canary");
+    assert.deepEqual(
+      manifest.packages.map(({ packageName }) => packageName),
+      releasePackageNames()
+    );
+    for (const { tarball, integrity } of manifest.packages) {
+      const contents = await readFile(path.join(tarballsDir, tarball));
+      assert.equal(
+        integrity,
+        `sha512-${createHash("sha512").update(new Uint8Array(contents)).digest("base64")}`
+      );
+    }
+  });
+});
+
+describe("publishRelease", () => {
+  it("publishes the packed tarballs in order, turbo last", async () => {
+    const { tarballsDir } = await packFixture();
+    const publish = recordPublishes();
+
+    await publishRelease({
+      tarballsDir,
+      dependencies: { publishWithRetries: publish }
+    });
+
+    const published = publish.mock.calls.map(({ arguments: args }) => args[0]);
+    assert.deepEqual(
+      published.map(({ packageName }) => packageName),
+      releasePackageNames()
+    );
+    assert.equal(published.at(-1)?.packageName, "turbo");
+    assert.equal(
+      published.at(-1)?.tarball,
+      path.join(tarballsDir, "turbo-1.2.3.tgz")
+    );
+    assert.ok(
+      published.every(
+        ({ version, npmTag }) => version === "1.2.3" && npmTag === "canary"
+      )
+    );
+    // Native packages are scoped and need public access; the rest keep the
+    // access their package.json asks for.
+    assert.deepEqual(
+      published.map(({ accessPublic }) => accessPublic),
+      releasePackageNames().map((_, index) => index < supportedPlatforms.length)
+    );
+  });
+
+  it("verifies the tarballs without publishing during a dry run", async () => {
+    const { tarballsDir } = await packFixture();
+    const publish = recordPublishes();
+
+    await publishRelease({
+      tarballsDir,
+      skipPublish: true,
+      dependencies: { publishWithRetries: publish }
+    });
+
     assert.equal(publish.mock.callCount(), 0);
   });
 
-  it("publishes JavaScript packages in configured order", async () => {
-    const root = path.join(tmpdir(), "turbo-releaser-publish-order-test");
-    await rm(root, { recursive: true, force: true });
-    await mkdir(root, { recursive: true });
-    await writeFile(path.join(root, "version.txt"), "1.2.3\nlatest\n");
+  it("publishes nothing when a tarball changed after it was packed", async () => {
+    const { tarballsDir } = await packFixture();
+    const publish = recordPublishes();
+    await writeFile(path.join(tarballsDir, "turbo-1.2.3.tgz"), "rebuilt");
 
-    const run = mock.fn(
-      (_command: string, _args: Array<string>, _options: object) => undefined
+    await assert.rejects(
+      publishRelease({
+        tarballsDir,
+        dependencies: { publishWithRetries: publish }
+      }),
+      /turbo-1\.2\.3\.tgz does not match the integrity recorded for turbo/
     );
-    const publish = mock.fn(
-      (_options: Parameters<typeof publishWithRetries>[0]) => Promise.resolve()
-    );
-
-    await publishRelease({
-      repoRoot: root,
-      artifactsDir: "release-artifacts",
-      versionPath: "version.txt",
-      skipPublish: false,
-      dependencies: {
-        run,
-        packAndPublish: mock.fn(
-          (_options: Parameters<typeof packAndPublish>[0]) => Promise.resolve()
-        ),
-        publishWithRetries: publish
-      }
-    });
-
-    assert.deepEqual(
-      publish.mock.calls.map(({ arguments: args }) => args[0].packageName),
-      releasePackages.map(({ name }) => name)
-    );
-    assert.equal(publish.mock.calls.at(-1)?.arguments[0].packageName, "turbo");
+    assert.equal(publish.mock.callCount(), 0);
   });
 });

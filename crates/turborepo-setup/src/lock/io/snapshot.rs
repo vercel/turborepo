@@ -5,14 +5,19 @@ use std::{
     sync::Arc,
 };
 
+use turborepo_turbo_json::SetupRegistry;
+
 use super::{
     DeclarationMap, Ecosystems, Error, LOCK_NAME, Lock, MAX_LOCK_BYTES, MAX_TOOLCHAIN_BYTES,
     NATIVE, RUST_TOOLCHAIN_FILES, StorageError, WriteOutcome, WriterStorage, probe_native_with,
-    read_optional, records, rust_toolchain,
+    read_nested, read_optional, records, rust_toolchain,
 };
 use crate::{
     go_discovery::{GO_MOD, GO_WORK, GoRequirements, MAX_MANIFEST_BYTES as GO_LIMIT},
-    lock::{Tool, additional},
+    lock::{
+        Tool,
+        additional::{self, CatalogRequest},
+    },
     python_discovery::PythonRequirement,
     uv_discovery::{self, UvRequirement},
 };
@@ -41,7 +46,10 @@ pub struct Snapshot {
     inputs: Inputs,
     native: DeclarationMap,
     ecosystems: Ecosystems,
+    registries: Vec<SetupRegistry>,
     additional: BTreeMap<String, Tool>,
+    unresolved: BTreeMap<String, CatalogRequest>,
+    incomplete: BTreeMap<String, CatalogRequest>,
 }
 
 // Raw manifests may contain unrelated secrets. Never print snapshot contents.
@@ -118,7 +126,12 @@ impl Snapshot {
                 native.insert("python".into(), vec![python.declaration()]);
             }
         }
-        let additional = project_additional(&captured)?;
+        let additional::Projection {
+            registries,
+            tools: additional,
+            unresolved,
+            incomplete,
+        } = project_additional(&captured, previous.as_ref())?;
         // Fail closed on a change observed during unlocked read-only capture.
         // Publication validates again under the stable writer guard.
         if same_file::Handle::from_path(&root)? != *root_identity
@@ -135,7 +148,10 @@ impl Snapshot {
             inputs: captured,
             native,
             ecosystems,
+            registries,
             additional,
+            unresolved,
+            incomplete,
         })
     }
 
@@ -169,10 +185,71 @@ impl Snapshot {
         read_python(&self.inputs)
     }
 
-    /// Exact `setup.additionalTools` lock entries projected from the captured
-    /// root configuration. They never need resolution.
+    /// Exact `setup.additionalTools` lock entries: projected from the captured
+    /// root configuration, reused from the captured lock for catalog
+    /// declarations it records, or supplied to `with_catalog_tools`.
     pub fn additional_tools(&self) -> &BTreeMap<String, Tool> {
         &self.additional
+    }
+
+    /// `setup.registries` from the captured root configuration, in the order
+    /// the registries are asked. A recorded catalog entry is reused only
+    /// while its registry is among them.
+    pub fn registries(&self) -> &[SetupRegistry] {
+        &self.registries
+    }
+
+    /// A repository file that is not part of the captured state, such as a
+    /// registry file, by its portable path relative to the root. No link on
+    /// the way can lead the read outside the repository. `None` when the file
+    /// does not exist, and a `FileTooLarge` error when it has more than
+    /// `limit` bytes.
+    pub fn read_repository_file(&self, path: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        read_nested(&self.root, path, limit)
+    }
+
+    /// Catalog declarations that the captured lock does not record or whose
+    /// recorded registry is no longer declared, in ID order. Only `turbo
+    /// setup` resolves them; to every other consumer they are drift.
+    pub fn catalog_requests(&self) -> impl Iterator<Item = &CatalogRequest> {
+        self.unresolved.values()
+    }
+
+    /// Catalog declarations whose recorded entry lacks a platform that hosts
+    /// install on, in ID order: the catalog had no installable download for
+    /// it when the entry was resolved. The recorded entry stands for every
+    /// consumer. Only `turbo setup --update-lock` resolves these again.
+    pub fn incomplete_catalog_requests(&self) -> impl Iterator<Item = &CatalogRequest> {
+        self.incomplete.values()
+    }
+
+    /// This snapshot with `tools` as the lock entries of its unresolved or
+    /// incomplete catalog declarations. Each entry must be the one its
+    /// declaration asks for, under the rule that reuses an entry from the
+    /// lock, so a resolver cannot lock another tool, version, registry entry,
+    /// or artifact shape, or an entry from a registry that is not declared.
+    /// No two additional tools may then install one command on a platform.
+    pub fn with_catalog_tools(&self, tools: BTreeMap<String, Tool>) -> Result<Self, StorageError> {
+        let mut resolved = self.clone();
+        for (id, tool) in tools {
+            let request = resolved.unresolved.remove(&id);
+            let request = request.or_else(|| resolved.incomplete.remove(&id));
+            if !request.is_some_and(|request| request.records(&tool, &resolved.registries)) {
+                return Err(Error::Invalid(
+                    "resolved catalog tool does not match its setup.additionalTools declaration",
+                )
+                .into());
+            }
+            resolved.additional.insert(id, tool);
+        }
+        if let Some(collision) = additional::collision(&resolved.additional) {
+            return Err(StorageError::Collision {
+                tool: collision.tool.into(),
+                other: collision.other.into(),
+                executable: collision.executable.into(),
+            });
+        }
+        Ok(resolved)
     }
 
     /// Whether `lock` records exactly the declared additional tools.
@@ -181,7 +258,8 @@ impl Snapshot {
     }
 
     /// Additional tool IDs whose locked entry differs from the declaration,
-    /// including added and removed declarations.
+    /// including added and removed declarations and every unresolved catalog
+    /// declaration.
     pub fn additional_drift(&self, lock: &Lock) -> BTreeSet<String> {
         let locked: BTreeMap<_, _> = lock
             .tools()
@@ -190,6 +268,7 @@ impl Snapshot {
             .collect();
         let ids = locked.keys().copied().chain(self.additional.keys());
         ids.filter(|id| locked.get(*id).copied() != self.additional.get(*id))
+            .chain(self.unresolved.keys())
             .cloned()
             .collect()
     }
@@ -209,7 +288,7 @@ impl Snapshot {
                 })
                 .map_err(|error| crate::NodeDiscoveryError::Read(file, error))
         })
-        .map_err(|_| StorageError::Declarations)
+        .map_err(StorageError::Node)
     }
 
     /// Version-manager files at this root, with Volta read from the captured
@@ -404,16 +483,19 @@ impl Snapshot {
     }
 }
 
-/// Additional tools come from the same captured root configuration bytes as
-/// the CAS, never from a separate read of current disk state.
-fn project_additional(inputs: &Inputs) -> Result<BTreeMap<String, Tool>, StorageError> {
+/// Additional tools come from the same captured root configuration and lock
+/// bytes as the CAS, never from a separate read of current disk state.
+fn project_additional(
+    inputs: &Inputs,
+    previous: Option<&Lock>,
+) -> Result<additional::Projection, StorageError> {
     let mut configs = turborepo_types::CONFIG_FILES
         .iter()
         .filter_map(|file| Some((*file, inputs.get(file)?.as_deref()?)));
     match (configs.next(), configs.next()) {
-        (None, _) => Ok(BTreeMap::new()),
+        (None, _) => Ok(additional::Projection::default()),
         (Some((file, bytes)), None) => {
-            additional::project(file, bytes).ok_or(StorageError::Declarations)
+            additional::project(file, bytes, previous).ok_or(StorageError::Declarations)
         }
         // turbo rejects ambiguous root configuration.
         (Some(_), Some(_)) => Err(StorageError::Declarations),

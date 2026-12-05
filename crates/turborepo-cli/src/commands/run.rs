@@ -56,10 +56,7 @@ pub async fn run(
     subscriber: &TurboSubscriber,
     verbosity: u8,
 ) -> Result<i32, run::Error> {
-    let managed = managed::select(&base)?;
-    if let Some(tools) = &managed {
-        managed::activate_probes(tools)?;
-    }
+    let managed = managed::activate(&base)?;
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
@@ -112,6 +109,10 @@ pub async fn run(
     if let Some(qs) = query_server {
         run_builder = run_builder.with_query_server(qs);
     }
+    // The inferred test tasks run the tests the change can affect.
+    run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
+        crate::commands::affected_tests::TraceAffectedTests::new(repo_root.clone()),
+    ));
 
     let result = execute_run(run_builder, &handler, telemetry, sinks, subscriber).await;
 
@@ -222,7 +223,7 @@ async fn run_with_ui(
 
     if let Some(path) = subscriber.stderr_redirect_path() {
         subscriber.restore_stderr();
-        println!("Verbose logs written to {path}");
+        turborepo_stdio::stdoutln!("Verbose logs written to {path}");
     }
 
     // `turbo run` ends the process right after this returns (see
@@ -250,8 +251,8 @@ fn create_structured_sink(
     if let Some(path) = file_path {
         builder = builder.file_path(path.as_std_path());
         // Warn that structured logs capture ALL output including potential secrets.
-        // This fires before the logger is initialized so we use eprintln.
-        eprintln!(
+        // This fires before the logger is initialized so we write to stderr directly.
+        turborepo_stdio::stderrln!(
             "turbo: structured logs will capture all output (including potential secrets) to {}",
             path
         );
@@ -265,8 +266,8 @@ fn create_structured_sink(
         Ok(sink) => Some(Arc::new(sink)),
         Err(e) => {
             // Structured logging is best-effort. This fires before the
-            // global logger is initialized, so use eprintln directly.
-            eprintln!("turbo: failed to set up structured logging: {e}");
+            // global logger is initialized, so write to stderr directly.
+            turborepo_stdio::stderrln!("turbo: failed to set up structured logging: {e}");
             None
         }
     }

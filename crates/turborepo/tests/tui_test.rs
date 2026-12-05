@@ -65,10 +65,6 @@ fn launch_tui_with(
         ),
         ("TURBO_GLOBAL_WARNING_DISABLED".to_owned(), "1".to_owned()),
         ("TURBO_PRINT_VERSION_DISABLED".to_owned(), "1".to_owned()),
-        (
-            "TURBO_TELEMETRY_MESSAGE_DISABLED".to_owned(),
-            "1".to_owned(),
-        ),
     ]);
     for key in ["HOME", "LANG", "PATH", "SHELL", "TMPDIR", "USER"] {
         if let Ok(value) = std::env::var(key) {

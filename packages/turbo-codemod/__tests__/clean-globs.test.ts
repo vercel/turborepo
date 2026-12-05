@@ -1,3 +1,5 @@
+import path from "node:path";
+import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
 import { transformer, fixGlobPattern } from "../src/transforms/clean-globs";
@@ -26,8 +28,8 @@ describe("clean-globs", () => {
       {
         "turbo.json": {
           "action": "modified",
-          "additions": 6,
-          "deletions": 6,
+          "additions": 4,
+          "deletions": 4,
         },
       }
     `);
@@ -137,6 +139,32 @@ describe("clean-globs", () => {
       "../../app-store/**/*prefix*/**"
     );
     expect(fixGlobPattern("**/**/prefix**")).toBe("**/prefix*/**");
+  });
+
+  it("should not treat the negation of a glob as a folder name prefix", () => {
+    expect(fixGlobPattern("!**/dist")).toBe("!**/dist");
+    expect(fixGlobPattern("!**/node_modules")).toBe("!**/node_modules");
+    expect(fixGlobPattern("!**/generated")).toBe("!**/generated");
+  });
+
+  it("should clean the body of a negated glob and keep the negation", () => {
+    expect(fixGlobPattern("!pre**")).toBe("!pre*/**");
+    expect(fixGlobPattern("!**md")).toBe("!**/*md");
+    expect(fixGlobPattern("!**/**/result.json")).toBe("!**/result.json");
+  });
+
+  it("keeps negated root-matching inputs and outputs unchanged", () => {
+    const { root } = useFixture({ fixture: "clean-globs" });
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    const { pipeline } = fs.readJsonSync(path.join(root, "turbo.json"));
+    expect(pipeline.case_2.inputs).toEqual(["!**/dist", "!**/node_modules"]);
+    expect(pipeline.case_2.outputs).toEqual(["!**/dist", "!**/node_modules"]);
   });
 
   it("should not modify valid glob patterns", () => {

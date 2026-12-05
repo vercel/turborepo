@@ -12,7 +12,7 @@ use turborepo_setup::{
 use turborepo_tool_install::{Reuse, Selection};
 
 use super::{
-    Error,
+    Error, cleanup,
     output::{Note, ToolOutcome, ToolReport, ToolRow},
     provision, root,
     trust::TrustStore,
@@ -180,6 +180,12 @@ pub(super) fn run(
         checked()?;
         Ok(trust.publish(env, Some(recorded))?)
     })?;
+    cleanup::after_growth(
+        trust.store(),
+        &ensured.installed,
+        false,
+        std::time::SystemTime::now(),
+    );
     let mut report = ToolReport {
         previous: previous_versions,
         downloaded_bytes: prepared_node

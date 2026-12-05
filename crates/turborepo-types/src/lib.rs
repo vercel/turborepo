@@ -1108,6 +1108,13 @@ pub struct TaskDefinition {
     // per-toolchain map defaults have already been fanned out to their
     // packages by the engine builder.
     pub command: Option<TaskCommandOverride>,
+
+    // Arguments the run adds to the command the toolchain resolves, after the
+    // command's own arguments and before the pass-through arguments: what
+    // narrows `cargo test --workspace` to the crates whose tests a change can
+    // affect. Never from turbo.json, and never with an argv `command`. Part
+    // of the task's hash.
+    pub added_args: Vec<String>,
 }
 
 /// A task's resolved `command` override.
@@ -1142,6 +1149,7 @@ impl Default for TaskDefinition {
             with: Default::default(),
             experimental_ci: Default::default(),
             command: Default::default(),
+            added_args: Default::default(),
         }
     }
 }
@@ -1544,6 +1552,11 @@ pub trait TaskDefinitionHashInfo {
     /// in the task hash: changing what a task runs must invalidate its
     /// cached results.
     fn command(&self) -> Option<&TaskCommandOverride>;
+    /// Returns the arguments the run adds to the command the toolchain
+    /// resolves. Participates in the task hash, as `command` does.
+    fn added_args(&self) -> &[String] {
+        &[]
+    }
     /// Returns the resolved experimental CI configuration, if any.
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig>;
     /// Returns the pass-through environment variables
@@ -1563,6 +1576,10 @@ impl TaskDefinitionHashInfo for TaskDefinition {
 
     fn command(&self) -> Option<&TaskCommandOverride> {
         self.command.as_ref()
+    }
+
+    fn added_args(&self) -> &[String] {
+        &self.added_args
     }
 
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig> {

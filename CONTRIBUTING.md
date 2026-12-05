@@ -4,6 +4,7 @@ Thank you for your interest in contributing to Turborepo!
 - [Optional dependencies](#optional-dependencies)
 - [Structure of the repository](#structure-of-the-repository)
 - [Building Turborepo](#building-turborepo)
+  - [Managed tools](#managed-tools)
   - [TLS Implementation](#tls-implementation)
 - [Running tests](#running-tests)
 - [Running Rust checks](#running-rust-checks)
@@ -29,7 +30,6 @@ You will need to have these dependencies installed on your machine to work on th
 - [Node.js](https://nodejs.org/en) v24
 - [pnpm](https://pnpm.io/) v12
 - [protoc](https://grpc.io/docs/protoc-installation/)
-- [capnp](https://capnproto.org)
 - [Zig](https://ziglang.org/download/) 0.17.x — required to build `libghostty-vt` for the TUI (`libghostty-vt-sys`). The `zig` binary must be on your `PATH` when running `cargo build`.
 
 ### Optional dependencies
@@ -61,6 +61,12 @@ dependencies, skipping the workspace's other top-level targets (such as the
 LSP, schema generator, and N-API addon) that you don't need for CLI
 development. Use a plain `cargo build` when you want to build and verify every
 workspace member.
+
+### Managed tools
+
+This repository commits `turbo.lock`, so `turbo run` uses the Node.js, pnpm, Rust, `uv`, `protoc`, `zig`, and `cargo-deny` versions that `turbo.lock` records. Install `turbo` globally, then run `turbo setup` at the root of the repository after you clone it. Run `turbo setup` again when `turbo.lock` changes.
+
+Until you run `turbo setup`, `turbo run` exits with `managed setup validation failed`. The pre-push hook runs `turbo run format check:toml`, so `git push` fails the same way.
 
 ### TLS Implementation
 
@@ -239,10 +245,10 @@ devturbo run build --ui=tui --skip-infer 2> ~/tmp/logs.txt
 On Linux, the black-box Terminal UI tests run as part of the standard Rust suite. Run them directly with:
 
 ```bash
-cargo nextest run --package turbo --test tui_test
+cargo test --package turbo --test tui_test
 ```
 
-Known TUI regressions are marked ignored. Reproduce them with `--run-ignored ignored-only`.
+Known TUI regressions are marked ignored. Reproduce them with `-- --ignored`.
 
 ## Publishing `turbo` to the npm registry
 

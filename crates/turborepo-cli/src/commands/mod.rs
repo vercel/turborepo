@@ -13,6 +13,7 @@ use crate::{
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
 };
 
+pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
 pub(crate) mod config;
@@ -104,9 +105,13 @@ impl CommandBase {
         })
     }
 
-    /// The run builder input for a command that discovers the repository
-    /// without running tasks. Like `turbo run`, managed tools are selected
-    /// and activated for turbo's own probes before any discovery.
+    pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+        let managed = managed::activate(self)?;
+        let mut input = self.run_builder_input()?;
+        input.managed_environment = managed;
+        Ok(input)
+    }
+
     pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::activate_for_discovery(self)?;
         let mut input = self.run_builder_input()?;

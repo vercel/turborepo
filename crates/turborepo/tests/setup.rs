@@ -1834,6 +1834,11 @@ fn native_local_tools_only_rejects_unsupported_inputs_before_writers() {
     for (node, package, expected) in [
         (None, "{}", "a native Node declaration is required"),
         (
+            Some("stable"),
+            "{}",
+            "invalid .nvmrc: malformed or unsupported npm version request",
+        ),
+        (
             Some("24.x"),
             r#"{"packageManager":"pnpm@10.0.0","devEngines":{"packageManager":{"name":"npm","version":"11.6.1","onFail":"error"}}}"#,
             "invalid native setup declarations",
@@ -1950,11 +1955,10 @@ fn setup_telemetry_is_standard_opt_out_redacted_and_never_changes_the_result() {
         assert!(diagnostic_contains(stderr, diagnostic), "{stderr}");
     };
 
-    // On by default: the one-time notice, then aggregate events only.
     let config = temp.path().join("config");
     let (code, stdout, stderr, _) = invoke_with_telemetry(&root, &config, &words, None);
     unchanged(code, &stderr);
-    assert!(stderr.contains(NOTICE), "{stderr}");
+    assert!(!stderr.contains(NOTICE), "{stderr}");
     let events = telemetry_events(&stdout);
     let mut setup: Vec<String> = events
         .iter()

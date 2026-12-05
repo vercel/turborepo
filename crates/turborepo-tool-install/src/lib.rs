@@ -7,7 +7,8 @@
 //! without reading trees. The store is NOT authorization: callers bind a
 //! repository to an environment with their own user-owned evidence. Managed
 //! paths reject symlinks; staging is private. Windows exports are `.exe`
-//! hard links or generated `.cmd` forwarders found through PATHEXT.
+//! hard links, generated `.exe` launchers or generated `.cmd` forwarders,
+//! found through PATHEXT.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,11 +19,14 @@ use std::{
 
 #[cfg(windows)]
 pub mod dacl;
+mod launcher;
+mod reclaim;
 mod repo_turbo;
 mod selection;
 mod store;
 mod user_store;
 
+pub use reclaim::{Live, Reclaimed};
 pub use selection::{Export, Launch, LaunchArg, ManagedVar, TreeRef, VarValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -114,13 +118,6 @@ impl Tool {
             .map(|(name, export)| shim_name(name, export))
             .collect()
     }
-}
-
-/// Entry count and apparent bytes, for reporting disk use.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DiskUse {
-    pub entries: usize,
-    pub bytes: u64,
 }
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
@@ -327,7 +324,9 @@ fn windows_kind(path: &str) -> Result<&'static str, Error> {
 fn shim_name(name: &str, export: &Export) -> Result<String, Error> {
     #[cfg(windows)]
     return Ok(match export {
-        Export::File(path) => format!("{name}.{}", windows_kind(path)?),
+        Export::File(path) | Export::InPlace { in_place: path } => {
+            format!("{name}.{}", windows_kind(path)?)
+        }
         Export::Launch(_) => format!("{name}.cmd"),
     });
     #[cfg(not(windows))]
@@ -359,6 +358,20 @@ fn create_directory(path: &Path, existing: fn(&Path) -> Result<(), Error>) -> Re
 
 fn directory(path: &Path) -> Result<(), Error> {
     create_directory(path, real_directory)
+}
+
+/// A [`real_directory`] that other users cannot read either. The Cargo homes
+/// below it hold private dependency sources and credentials.
+fn owner_only_directory(path: &Path) -> Result<(), Error> {
+    real_directory(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(path)?.mode() & 0o077 != 0 {
+            return Err(Error::UnsafePath);
+        }
+    }
+    Ok(())
 }
 
 /// A new directory only this user can access: mode 0700, or a protected
@@ -587,6 +600,11 @@ fn sync_tree(root: &Path) -> Result<(), Error> {
     rustix::fs::fcntl_fullfsync(File::open(root)?).map_err(io::Error::from)?;
     Ok(())
 }
+
+/// A program that exits 7 only when it runs from inside its own tree, built
+/// from `windows/probe.rs` for the Windows tests here and in `turborepo-cli`.
+#[cfg(all(windows, feature = "test-support"))]
+pub const IN_PLACE_PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.exe"));
 
 #[cfg(all(test, unix))]
 mod tests;

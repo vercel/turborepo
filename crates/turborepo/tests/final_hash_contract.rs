@@ -194,6 +194,10 @@ fn turbo_lock_without_setup_flag_keeps_hashes_and_flagged_runs_require_setup() {
             for args in [
                 &["run", "build", "--dry=json"][..],
                 &["run", "build", "--force"],
+                &[
+                    "query",
+                    "query { packages { items { tasks { items { fullName hash } } } } }",
+                ],
             ] {
                 let output = common::run_turbo(dir, args);
                 let stderr = String::from_utf8_lossy(&output.stderr);

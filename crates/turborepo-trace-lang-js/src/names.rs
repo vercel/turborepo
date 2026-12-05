@@ -640,6 +640,7 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
             rel: rel.into(),
             pattern: turborepo_trace_core::names::EVERYTHING_BELOW.into(),
             conditional: false,
+            raised: false,
         });
         return;
     }

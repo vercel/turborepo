@@ -87,6 +87,20 @@ Turborepo natively registers tasks that are common to all Cargo workspaces.
 
 You can use [`--filter`](/docs/reference/run#--filter-string) to target a specific crate in the workspace.
 
+### Affected tests
+
+The workspace package's `test` task runs the tests of the crates that your changes can affect. Turborepo adds `--exclude <crate>` for every other crate, and the task does not run when your changes can affect no test. Without changes, as on a clean checkout of `main`, the task runs every test.
+
+```bash title="Terminal"
+turbo run test
+```
+
+```txt title="Output (stderr)"
+affected tests: acme-rust#test runs the tests of 2 of 14 crates
+```
+
+[Visit the `turbo trace` reference to learn how the tests are selected](/docs/reference/trace#in-turbo-run).
+
 ### Pass Cargo flags
 
 Arguments after Turborepo's `--` are passed to the mapped command. Build flags that select a supported output layout participate in hashing and automatic output detection:

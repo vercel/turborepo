@@ -2,30 +2,33 @@
   "name": "@repo/typeorm-service",
   "version": "0.0.0",
   "private": true,
+  "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },
   "scripts": {
-    "lint": "eslint src/ --max-warnings 0",
+    "lint": "eslint . --max-warnings 0",
     "test:watch": "vitest",
     "test": "vitest run",
     "check-types": "tsc --noEmit"
   },
   "peerDependencies": {
-    "typeorm": "^0.3.20"
+    "typeorm": "1.1.3"
   },
   "dependencies": {
-    "reflect-metadata": "^0.2.2",
-    "sql.js": "^1.10.3",
-    "typeorm": "^0.3.20"
+    "reflect-metadata": "0.2.2",
+    "sql.js": "1.17.0",
+    "typeorm": "1.1.3"
   },
   "devDependencies": {
     "@repo/eslint-config": "workspace:*",
     "@repo/typescript-config": "workspace:*",
-    "@types/node": "^20.11.24",
-    "eslint": "^8.57.0",
-    "typescript": "5.5.4",
-    "unplugin-swc": "^1.4.5",
-    "vitest": "^1.5.0"
+    "@swc/core": "1.16.22",
+    "@types/node": "26.6.11",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "eslint": "10.16.0",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "unplugin-swc": "2.0.0",
+    "vitest": "5.1.2"
   }
 }

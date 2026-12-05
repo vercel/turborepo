@@ -21,7 +21,7 @@ mod process_tree;
 
 use std::{
     collections::HashMap,
-    io::{self, IsTerminal},
+    io,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -76,8 +76,8 @@ pub fn spawn_child(
 pub fn hand_off(mut command: std::process::Command) -> io::Result<std::process::ExitStatus> {
     use std::{io::Write, os::unix::process::CommandExt};
     // Nothing buffered may be lost with the process image.
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    let _ = turborepo_stdio::stdout().flush();
+    let _ = turborepo_stdio::stderr().flush();
     Err(command.exec())
 }
 
@@ -211,7 +211,7 @@ impl ProcessManager {
     pub fn infer() -> Self {
         // Only use PTY if we're not on windows and we're currently hooked up to a
         // in a TTY
-        let use_pty = !cfg!(windows) && std::io::stdout().is_terminal();
+        let use_pty = !cfg!(windows) && turborepo_stdio::stdout().is_terminal();
         Self::new(use_pty)
     }
 
@@ -479,8 +479,7 @@ mod test {
 
     #[cfg(unix)]
     fn process_exists(pid: libc::pid_t) -> bool {
-        let result = unsafe { libc::kill(pid, 0) };
-        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        crate::child::handle::is_pid_alive(pid)
     }
 
     #[cfg(unix)]

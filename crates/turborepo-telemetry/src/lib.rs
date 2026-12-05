@@ -85,7 +85,9 @@ pub fn telem(event: events::TelemetryEvent) {
         None => {
             // If we're in debug mode - log a warning
             if cfg!(debug_assertions) && !cfg!(test) {
-                println!("\n[DEVELOPMENT ERROR] telemetry sender not initialized\n");
+                turborepo_stdio::stdoutln!(
+                    "\n[DEVELOPMENT ERROR] telemetry sender not initialized\n"
+                );
             }
             debug!("telemetry sender not initialized");
         }
@@ -93,7 +95,7 @@ pub fn telem(event: events::TelemetryEvent) {
 }
 
 fn init(
-    mut config: TelemetryConfig,
+    config: TelemetryConfig,
     client: impl telemetry::TelemetryClient + Clone + Send + Sync + 'static,
     color_config: ColorConfig,
 ) -> Result<(TelemetryHandle, TelemetrySender, bool), Box<dyn std::error::Error>> {
@@ -102,7 +104,6 @@ fn init(
         return Ok((TelemetryHandle { worker: None }, tx, false));
     }
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    config.show_alert(color_config);
     let enabled = true;
 
     let session_id = Uuid::new_v4();
@@ -271,7 +272,7 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
             for event in &events {
                 let pretty_event = serde_json::to_string_pretty(&event)
                     .unwrap_or("Error serializing event".to_string());
-                println!(
+                turborepo_stdio::stdoutln!(
                     "\n{}\n{}\n",
                     color!(self.color_config, BOLD, "{}", "[telemetry event]"),
                     color!(self.color_config, GREY, "{}", pretty_event)
@@ -408,7 +409,6 @@ mod tests {
                     .args(["--exact", "tests::test_telemetry_state", "--nocapture"])
                     .env_remove("DO_NOT_TRACK")
                     .env_remove("TURBO_TELEMETRY_DISABLED")
-                    .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
                     .env("TURBO_CONFIG_DIR_PATH", dir.as_str())
                     .env("TURBO_TELEMETRY_TEST_SCENARIO", scenario);
                 if let Some(value) = scenario.strip_prefix("dnt-") {
@@ -418,6 +418,12 @@ mod tests {
                 }
                 let output = command.output().unwrap();
                 assert!(output.status.success(), "{scenario}: {output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !stderr.contains("Attention:")
+                        && !stderr.contains("turborepo.dev/docs/telemetry"),
+                    "{scenario} unexpectedly printed telemetry notice: {stderr}"
+                );
             }
             return;
         };

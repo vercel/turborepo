@@ -2,24 +2,27 @@
 #
 # This release consists of a few steps
 #
-# 1. Create a staging branch (acts as a lock to prevent concurrent releases)
-# 2. Run some smoke tests on that branch
+# 1. Pick the version and create a staging branch for it
+# 2. Run some smoke tests on that commit
 # 3. Build the Rust binary
 # 4. Sign and notarize macOS binaries
-# 5. Publish JS packages to npm
-# 6. Create the git tag (only after npm publish succeeds)
-# 7. Publish the VS Code extension from the release tag
-# 8. Alias versioned docs (e.g., v2-5-4.turborepo.dev)
-# 9. Create a release branch and open a PR, even if VS Code publishing fails
-# 10. On failure before npm publishing starts, cleanup the staging branch
+# 5. Pack every npm tarball and save them as an artifact
+# 6. Publish those tarballs to npm
+# 7. Create the git tag (only after npm publish succeeds)
+# 8. Publish the VS Code extension from the release tag
+# 9. Alias versioned docs (e.g., v2-5-4.turborepo.dev)
+# 10. Create a release branch and open a PR, even if VS Code publishing fails
 #
 # Canary releases run on an hourly schedule.
 # Manual releases are triggered via workflow_dispatch.
 # GitHub's manual-run branch selector cannot be restricted, so entry jobs are
 # gated to refs/heads/main. All release jobs depend on stage succeeding.
 #
-# RECOVERY: If a release fails and cleanup doesn't work, use the
-# 'clear-staging-branch' input to manually clear the stale staging branch.
+# RECOVERY: Re-run the failed jobs. Every job checks out the commit that stage
+# created, and publishing sends the tarballs saved in step 5, so a re-run
+# repeats nothing that already finished. A failed run keeps its staging branch.
+# Starting a new run instead replaces the staging branch of a release that
+# never reached npm, and moves a canary past a version that did.
 
 name: Release
 
@@ -74,35 +77,12 @@ on:
         required: false
         type: string
         default: ""
-      clear-staging-branch:
-        # ┌─────────────────────────────────────────────────────────────────────────────┐
-        # │ ⚠️  DANGER ZONE - READ CAREFULLY BEFORE USING                               │
-        # ├─────────────────────────────────────────────────────────────────────────────┤
-        # │                                                                             │
-        # │ This option deletes the staging branch for the version being released,     │
-        # │ allowing the release to proceed when a previous release attempt failed.    │
-        # │                                                                             │
-        # │ ❌ DO NOT USE IF:                                                           │
-        # │   • A release workflow is currently running (check the Actions tab!)       │
-        # │   • You're unsure why the staging branch exists                            │
-        # │   • The npm package for this version was already published                 │
-        # │                                                                             │
-        # │ ✅ USE ONLY IF:                                                             │
-        # │   • A previous release workflow failed or was cancelled                    │
-        # │   • No release workflow is currently running for this version              │
-        # │   • You've verified the npm package was NOT published (check npm)          │
-        # │                                                                             │
-        # │ HOW TO VERIFY IT'S SAFE:                                                   │
-        # │   1. Check Actions tab - no running release workflows                      │
-        # │   2. Run: npm view turbo@<version> - should return "not found"             │
-        # │   3. Check git tags: git ls-remote --tags origin | grep <version>          │
-        # │      - If tag exists, version was released successfully                    │
-        # │                                                                             │
-        # └─────────────────────────────────────────────────────────────────────────────┘
-        description: "⚠️ DANGER: Delete stale staging branch from a failed release. Only use if previous release failed AND no release is in progress. See workflow file for details."
-        type: boolean
-        default: false
 
+# One release run at a time. stage relies on this when it replaces a staging
+# branch: it treats the branch of a version with no tag and nothing on npm as
+# left over, not as another run's work in progress. If two runs ever did
+# overlap, npm still accepts only one set of contents per version, and the
+# publish step refuses to continue when the contents differ.
 concurrency:
   group: turborepo-release
   cancel-in-progress: false
@@ -143,6 +123,7 @@ jobs:
       contents: write
     outputs:
       stage-branch: ${{ steps.stage.outputs.stage-branch }}
+      stage-sha: ${{ steps.stage.outputs.commit-sha }}
       base-sha: ${{ steps.base-sha.outputs.sha }}
       version: ${{ steps.version.outputs.version }}
       previous-tag: ${{ steps.previous-tag.outputs.tag }}
@@ -203,42 +184,6 @@ jobs:
       - name: Build release tool
         run: pnpm --filter @turbo/releaser build
 
-      - name: Clear stale staging branch (if requested)
-        if: ${{ inputs.clear-staging-branch }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INCREMENT: ${{ github.event_name == 'schedule' && 'prerelease' || inputs.increment }}
-          TAG_OVERRIDE: ${{ inputs.tag-override }}
-        run: |
-          echo "::warning::clear-staging-branch was enabled. This should only be used to recover from a failed release."
-          echo ""
-
-          # Calculate what version we're about to release so we know which staging branch to delete
-          VERSION_ARGS=(--version-path version.txt --increment "$INCREMENT")
-          if [ -n "$TAG_OVERRIDE" ]; then
-            VERSION_ARGS+=(--tag-override "$TAG_OVERRIDE")
-          fi
-          packages/turbo-releaser/dist/index.js version "${VERSION_ARGS[@]}"
-          VERSION=$(head -n 1 version.txt)
-
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
-            echo "::error::Invalid version format produced: $VERSION"
-            exit 1
-          fi
-
-          echo "Checking for stale staging branch: staging-${VERSION}"
-
-          if git ls-remote --exit-code --heads origin "staging-${VERSION}" >/dev/null 2>&1; then
-            echo "::warning::Deleting staging branch staging-${VERSION}..."
-            gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/staging-${VERSION}"
-            echo "Deleted staging branch staging-${VERSION}"
-          else
-            echo "No staging branch found for staging-${VERSION}"
-          fi
-
-          # Reset version.txt so the Version step can run cleanly
-          git checkout version.txt
-
       - name: Version
         id: version
         env:
@@ -251,7 +196,10 @@ jobs:
             exit 1
           fi
 
-          VERSION_ARGS=(--version-path version.txt --increment "$INCREMENT")
+          # --check-registry fails before anything is built if a release
+          # package does not exist on npm, and moves a canary past versions
+          # that a stopped release already left there.
+          VERSION_ARGS=(--version-path version.txt --increment "$INCREMENT" --check-registry)
           if [ -n "$TAG_OVERRIDE" ]; then
             VERSION_ARGS+=(--tag-override "$TAG_OVERRIDE")
           fi
@@ -282,6 +230,28 @@ jobs:
       - name: Prepare stage branch
         run: packages/turbo-releaser/dist/index.js prepare-stage --repo-root . --version-path version.txt
 
+      # The Version step verified that this version, and every version skipped
+      # to reach it, has no release tag, and that this version has nothing on
+      # npm. Their staging branches were left by releases that stopped.
+      # Deleting them also keeps those runs from being resumed.
+      - name: Remove stale staging branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SKIPPED_VERSIONS: ${{ steps.version.outputs.skipped-versions }}
+        run: |
+          for STALE_VERSION in $SKIPPED_VERSIONS "$(head -n 1 version.txt)"; do
+            if [[ ! "$STALE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+              echo "::error::Refusing to delete the staging branch of unexpected version: $STALE_VERSION"
+              exit 1
+            fi
+            STALE_BRANCH="staging-${STALE_VERSION}"
+            REMOTE_HEAD=$(git ls-remote --heads origin "refs/heads/${STALE_BRANCH}")
+            if [ -n "$REMOTE_HEAD" ]; then
+              echo "::warning::Deleting ${STALE_BRANCH}, left by a release that stopped."
+              gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${STALE_BRANCH}"
+            fi
+          done
+
       - name: Commit stage branch
         id: stage
         env:
@@ -304,7 +274,7 @@ jobs:
   #   steps:
   #     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
   #       with:
-  #         ref: ${{ needs.stage.outputs.stage-branch }}
+  #         ref: ${{ needs.stage.outputs.stage-sha }}
   #
   #     - name: Setup Environment
   #       uses: ./.github/actions/setup-environment
@@ -312,14 +282,9 @@ jobs:
   #         github-token: ${{ secrets.GITHUB_TOKEN }}
   #         node: "false"
   #
-  #     - name: Install cargo-nextest
-  #       uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
-  #       with:
-  #         tool: nextest
-  #
   #     - name: Run tests
   #       timeout-minutes: 30
-  #       run: cargo nextest run --workspace
+  #       run: cargo test --workspace
 
   js-smoke-test:
     name: JS Package Tests
@@ -330,7 +295,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.stage.outputs.stage-branch }}
+          ref: ${{ needs.stage.outputs.stage-sha }}
           filter: blob:none
           persist-credentials: false
 
@@ -347,7 +312,11 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
         with:
-          turbo-version: ${{ inputs.ci-tag-override || '' }}
+          # Default to canary until a stable release includes #15124 and #15128.
+          turbo-version: ${{ inputs.ci-tag-override || 'canary' }}
+
+      - name: Install managed tools
+        run: turbo setup --tools-only
 
       - name: Run JS Package Tests
         run: turbo run check-types test --filter="./packages/*" --filter="!@turbo/repository" --color
@@ -383,23 +352,19 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.stage.outputs.stage-branch }}
+          ref: ${{ needs.stage.outputs.stage-sha }}
           filter: blob:none
           persist-credentials: false
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       - name: Setup Protoc
         uses: ./.github/actions/setup-protoc
         with:
           version: "26.x"
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
 
       - name: Rust Setup
         uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 # v1
@@ -533,7 +498,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.stage.outputs.stage-branch }}
+          ref: ${{ needs.stage.outputs.stage-sha }}
           filter: blob:none
           persist-credentials: false
 
@@ -563,25 +528,16 @@ jobs:
             standalone-artifacts/SHA256SUMS
           if-no-files-found: error
 
-  npm-publish:
-    name: "Publish To NPM"
+  pack:
+    name: "Pack npm Tarballs"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write # Required for npm Trusted Publishing using OIDC
-    env:
-      NPM_CONFIG_PROVENANCE: "true"
-    # TODO: Add rust-smoke-test back to needs and if-condition when re-enabled.
-    needs: [stage, build-rust, js-smoke-test, standalone-archives]
-    if: ${{ always() && needs.stage.result == 'success' && needs.build-rust.result == 'success' && needs.js-smoke-test.result == 'success' && needs.standalone-archives.result == 'success' }}
-    outputs:
-      publish-started: ${{ steps.publish-state.outputs.started }}
+    needs: [stage, build-rust]
+    if: ${{ always() && needs.stage.result == 'success' && needs.build-rust.result == 'success' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.stage.outputs.stage-branch }}
-          fetch-depth: 2
+          ref: ${{ needs.stage.outputs.stage-sha }}
           filter: blob:none
           persist-credentials: false
 
@@ -599,7 +555,8 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
         with:
-          turbo-version: ${{ inputs.ci-tag-override || '' }}
+          # Default to canary until a stable release includes #15124 and #15128.
+          turbo-version: ${{ inputs.ci-tag-override || 'canary' }}
 
       - name: Move Rust artifacts into place
         run: |
@@ -611,17 +568,79 @@ jobs:
           mv rust-artifacts/turbo-x86_64-apple-darwin release-artifacts/dist-darwin-x64
           mv rust-artifacts/turbo-x86_64-pc-windows-msvc release-artifacts/dist-windows-x64
 
-      - name: Ensure npm version
-        run: npm install -g npm@11.5.1
+      - name: Install managed tools
+        run: turbo setup --tools-only
 
       - name: Build release tool
         run: turbo run build --filter=@turbo/releaser
 
-      - name: Mark publishing started
-        if: ${{ !inputs.dry_run }}
-        id: publish-state
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - name: Pack release
+        run: |
+          packages/turbo-releaser/dist/index.js pack \
+            --repo-root . \
+            --artifacts-dir release-artifacts \
+            --version-path version.txt \
+            --out-dir release-tarballs
 
+      # Publishing reads these tarballs instead of building its own, so a
+      # re-run of the publish job sends exactly what the first attempt sent.
+      # Leave `overwrite` off: replacing tarballs that are partly published
+      # would make the rest of the release impossible to finish.
+      - name: Upload npm tarballs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-tarballs
+          path: release-tarballs
+          if-no-files-found: error
+
+  # Keep this job to what publishing needs: it installs dependencies and builds
+  # the release tool, but leaves turbo, its managed tools, and the package
+  # builds to the pack job. Fewer steps here means fewer ways to fail right
+  # before the one step that cannot be undone.
+  npm-publish:
+    name: "Publish To NPM"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # Required for npm Trusted Publishing using OIDC
+    env:
+      NPM_CONFIG_PROVENANCE: "true"
+    # TODO: Add rust-smoke-test back to needs and if-condition when re-enabled.
+    needs: [stage, build-rust, js-smoke-test, standalone-archives, pack]
+    if: ${{ always() && needs.stage.result == 'success' && needs.build-rust.result == 'success' && needs.js-smoke-test.result == 'success' && needs.standalone-archives.result == 'success' && needs.pack.result == 'success' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.stage.outputs.stage-sha }}
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Verify staging commit
+        uses: ./.github/actions/verify-release-stage
+        with:
+          stage-branch: ${{ needs.stage.outputs.stage-branch }}
+          stage-sha: ${{ needs.stage.outputs.stage-sha }}
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-node
+        with:
+          extra-flags: "--no-frozen-lockfile"
+
+      - name: Build release tool
+        run: pnpm --filter @turbo/releaser build
+
+      - name: Download npm tarballs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: npm-tarballs
+          path: release-tarballs
+
+      - name: Ensure npm version
+        run: npm install -g npm@11.5.1
+
+      # Packages already on npm with matching contents are skipped, so this
+      # step picks up where a failed attempt stopped.
       - name: Perform Release
         run: |
           RELEASE_ARGS=()
@@ -629,17 +648,8 @@ jobs:
             RELEASE_ARGS+=("--skip-publish")
           fi
           packages/turbo-releaser/dist/index.js publish \
-            --repo-root . \
-            --artifacts-dir release-artifacts \
-            --version-path version.txt \
+            --tarballs-dir release-tarballs \
             "${RELEASE_ARGS[@]}"
-
-      # Upload published artifacts in case they are needed for debugging later
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: turbo-combined
-          path: release-artifacts/dist
 
   create-release-tag:
     name: "Create Release Tag"
@@ -652,9 +662,15 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.stage.outputs.stage-branch }}
+          ref: ${{ needs.stage.outputs.stage-sha }}
           filter: blob:none
           persist-credentials: false
+
+      - name: Verify staging commit
+        uses: ./.github/actions/verify-release-stage
+        with:
+          stage-branch: ${{ needs.stage.outputs.stage-branch }}
+          stage-sha: ${{ needs.stage.outputs.stage-sha }}
 
       - uses: ./.github/actions/setup-node
         with:
@@ -780,10 +796,10 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       docs_url: ${{ steps.alias.outputs.docs_url }}
     steps:
-      - name: Checkout staging branch
+      - name: Checkout staged commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.stage.outputs.stage-branch }}
+          ref: ${{ needs.stage.outputs.stage-sha }}
           filter: blob:none
           persist-credentials: false
 
@@ -930,6 +946,9 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # This job commits to the staging branch, so it checks out the branch
+      # rather than the staged commit. A re-run then sees the commits an
+      # earlier attempt already made and does not repeat them.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ needs.stage.outputs.stage-branch }}
@@ -1031,12 +1050,24 @@ jobs:
         run: |
           VERSION="${{ needs.stage.outputs.version }}"
           STAGE_BRANCH="${{ needs.stage.outputs.stage-branch }}"
+          REPOSITORY="${{ github.repository }}"
 
-          PR_URL=$(gh pr create \
-            --title "chore: Release Turborepo ${VERSION}" \
-            --body-file pr-body.md \
-            --head "${STAGE_BRANCH}" \
-            --base main)
+          # A re-run picks up the PR an earlier attempt opened. Opening a
+          # second PR for the same branch would fail.
+          PR_URL=$(gh api --method GET "repos/${REPOSITORY}/pulls" \
+            -f head="${REPOSITORY%%/*}:${STAGE_BRANCH}" \
+            -f base=main \
+            -f state=open \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and .user.id == 41898282)][0].html_url // empty')
+          if [ -n "$PR_URL" ]; then
+            echo "Continuing with open release PR ${PR_URL}"
+          else
+            PR_URL=$(gh pr create \
+              --title "chore: Release Turborepo ${VERSION}" \
+              --body-file pr-body.md \
+              --head "${STAGE_BRANCH}" \
+              --base main)
+          fi
 
           echo "url=$PR_URL" >> $GITHUB_OUTPUT
           PR_NUM=$(echo "$PR_URL" | grep -oE '[0-9]+$')
@@ -1058,6 +1089,7 @@ jobs:
               RUN_ID=$(gh api --method GET \
                 "repos/${{ github.repository }}/actions/workflows/${WORKFLOW}/runs" \
                 -f event=pull_request \
+                -f head_sha="${HEAD_SHA}" \
                 -f per_page=20 \
                 --jq "[.workflow_runs[] | select(.event == \"pull_request\" and .head_sha == \"${HEAD_SHA}\" and .head_branch == \"${STAGE_BRANCH}\" and .head_repository.full_name == \"${{ github.repository }}\" and .actor.login == \"github-actions[bot]\" and .triggering_actor.login == \"github-actions[bot]\" and .created_at >= \"${PR_CREATED_AT}\" and (([.pull_requests[].number] | length) == 0 or ([.pull_requests[].number] | index(${PR_NUM})) != null))][0].id // \"\"")
               if [ -n "$RUN_ID" ]; then
@@ -1091,66 +1123,23 @@ jobs:
             echo "::error::Release PR metadata changed after validation"
             exit 1
           fi
-          gh pr merge "$PR_NUM" --squash --match-head-commit "$HEAD_SHA"
+          if gh pr merge "$PR_NUM" --squash --match-head-commit "$HEAD_SHA"; then
+            exit 0
+          fi
 
-  cleanup-on-failure:
-    name: "Cleanup Failed Release"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    # TODO: Add rust-smoke-test back to needs and if-condition when re-enabled.
-    needs:
-      [
-        stage,
-        build-rust,
-        js-smoke-test,
-        npm-publish,
-        create-release-tag,
-        create-release-pr
-      ]
-    if: >-
-      ${{
-        always()
-        && needs.stage.result == 'success'
-        && needs.npm-publish.outputs.publish-started != 'true'
-        && (
-          needs.build-rust.result == 'failure'
-          || needs.js-smoke-test.result == 'failure'
-          || needs.npm-publish.result == 'failure'
-          || needs.create-release-tag.result == 'failure'
-          || needs.create-release-pr.result == 'failure'
-        )
-      }}
-    steps:
-      - name: Delete staging branch
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          STAGE_BRANCH="${{ needs.stage.outputs.stage-branch }}"
-          if [[ ! "$STAGE_BRANCH" =~ ^staging-[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
-            echo "::error::Refusing to delete unexpected staging branch: $STAGE_BRANCH"
+          if [ "$(gh pr view "$PR_NUM" --json reviewDecision --jq '.reviewDecision')" != "REVIEW_REQUIRED" ]; then
+            echo "::error::Unable to merge release PR ${PR_URL}"
             exit 1
           fi
-          echo "::warning::Release failed. Cleaning up staging branch ${STAGE_BRANCH}..."
-          gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${STAGE_BRANCH}" || echo "Branch may already be deleted or not exist"
 
-      - name: Delete release tag if it exists
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VERSION="${{ needs.stage.outputs.version }}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
-            echo "::error::Refusing to delete unexpected release tag version: $VERSION"
-            exit 1
-          fi
-          echo "::warning::Cleaning up release tag v${VERSION} if it exists..."
-          HTTP_STATUS=$(gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/v${VERSION}" 2>&1) && echo "Tag deleted." || {
-            if echo "$HTTP_STATUS" | grep -q "Reference does not exist"; then
-              echo "Tag does not exist, nothing to clean up."
-            else
-              echo "::error::Failed to delete tag v${VERSION}: ${HTTP_STATUS}"
-              exit 1
-            fi
-          }
-          echo "Cleanup complete. You can retry the release without using clear-staging-branch."
+          # npm, the tag, and the GitHub release are done. Branch policy asks
+          # for a review this workflow cannot give, so hand the PR to a
+          # maintainer instead of failing a release that has shipped.
+          echo "::warning title=Release PR needs a maintainer::${PR_URL} passed validation and its required checks, but branch policy requires a review before it can merge. Merge it to finish releasing ${VERSION}. The next release fails until it is merged."
+          {
+            echo "### Release PR needs a maintainer"
+            echo ""
+            echo "${VERSION} is published. ${PR_URL} passed validation and its required checks, but branch policy requires a review before it can merge."
+            echo ""
+            echo "Merge it to finish the release. The next release fails until it is merged."
+          } >> "$GITHUB_STEP_SUMMARY"

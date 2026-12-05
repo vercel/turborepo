@@ -23,8 +23,15 @@ This Turborepo includes the following packages/apps:
 
 ### Apps
 
-- `docs`: a [SvelteKit](https://svelte.dev/docs/kit) app
-- `web`: another [SvelteKit](https://svelte.dev/docs/kit) app
+- `docs`: a [SvelteKit 3](https://svelte.dev/docs/kit) app
+- `web`: another [SvelteKit 3](https://svelte.dev/docs/kit) app
+
+App configuration lives in `vite.config.ts`. Both apps use Node subpath imports (`#lib`) for their `src/lib` directory.
+
+SvelteKit still uses the TypeScript 6 JavaScript compiler API to validate `tsconfig.json` and generate route types, which
+TypeScript 7 no longer ships. The root `.pnpmfile.mjs` gives `@sveltejs/kit` the official side-by-side
+[`@typescript/typescript6`](https://www.npmjs.com/package/@typescript/typescript6) package, so the workspace can use
+TypeScript 7 for type checking.
 
 ### Packages
 
@@ -39,7 +46,7 @@ A package containing a shared `tsconfig` file.
 #### `ui`
 
 A stub Svelte component library shared by both `web` and `docs` applications. The package supports Svelte components and
-runes in `.svelte.ts` files, which are not supported in the SvelteKit-generated `tsconfig`.
+runes in `.svelte.ts` files and uses the shared TypeScript configuration without depending on SvelteKit.
 
 See the Svelte documentation's [packaging](https://svelte.dev/docs/kit/packaging) page for more information about Svelte
 component libraries.
@@ -64,4 +71,5 @@ This Turborepo has tools already set up for you:
 - [TypeScript 7](https://www.typescriptlang.org/) for static type checking
 - [ESLint 10](https://eslint.org/) for code linting
 - [Prettier](https://prettier.io) for code formatting
-- [Vitest](https://vitest.dev/) for unit and component testing
+- [Vitest 5](https://vitest.dev/) for unit and component testing (component tests run in Chromium through Playwright;
+  install it with `pnpm exec playwright install chromium`)

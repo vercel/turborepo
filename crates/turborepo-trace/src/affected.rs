@@ -142,6 +142,9 @@ pub struct AffectedCmd {
     /// Print a readable reason for these entries instead of the list (they are
     /// checked as entries too). Repeatable.
     pub explain: Vec<String>,
+    /// `why`: the witnesses of one entry, link by link, or the constructs that
+    /// select the entries, instead of the list (`crate::witness`).
+    pub why: Option<crate::witness::WhyOpts>,
     /// Exit 0 if nothing is affected, 1 if an entry is affected, 2 if one is
     /// unknown.
     pub exit_code: bool,
@@ -168,6 +171,62 @@ pub struct AffectedCmd {
     /// layer), instead of `changed`, `changed_from` and `since`; the
     /// source's base is the base revision.
     pub change_source: Option<std::sync::Arc<dyn turborepo_trace_graph::ChangeSource>>,
+    /// The host's cache directories (`turbo trace`: turbo's local cache
+    /// directory, which the graph's transport writes): the cache entries in
+    /// them ([`is_cache_entry`]) that git does not track are not part of a
+    /// source's changes.
+    pub cache_dirs: Vec<PathBuf>,
+}
+
+/// Whether `name` is a file of an entry of turbo's local cache: the archive
+/// or one of its sidecars (`<hash>.tar.zst`, `<hash>-meta.json`,
+/// `<hash>-manifest.json`, the hash being 16 hexadecimal digits), or the
+/// temporary file one of them is written as (`.<its name>.<...>.tmp`).
+fn is_cache_entry(name: &str) -> bool {
+    let name = name.strip_prefix('.').unwrap_or(name);
+    let Some((hash, rest)) = name.split_at_checked(16) else {
+        return false;
+    };
+    hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && [".tar.zst", "-meta.json", "-manifest.json"]
+            .iter()
+            .any(|s| rest == *s || (rest.starts_with(s) && rest.ends_with(".tmp")))
+}
+
+/// Those of `paths` (relative to `root`) that git does not track: neither in
+/// the index, nor in `HEAD`, nor in a base the working tree is compared with
+/// (`bases`). None when git cannot say.
+fn untracked_among(
+    root: &Path,
+    paths: &[String],
+    bases: &[String],
+) -> std::collections::HashSet<String> {
+    let listed = |args: &[&str]| -> Option<std::collections::HashSet<String>> {
+        let mut args: Vec<&str> = args.to_vec();
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+        let out = lockdiff::git(root, &args).ok()?;
+        Some(
+            out.split('\0')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    };
+    let Some(mut tracked) = listed(&["ls-files", "-z"]) else {
+        return Default::default();
+    };
+    for rev in std::iter::once("HEAD").chain(bases.iter().map(String::as_str)) {
+        match listed(&["ls-tree", "-r", "-z", "--name-only", rev]) {
+            Some(at) => tracked.extend(at),
+            None => return Default::default(),
+        }
+    }
+    paths
+        .iter()
+        .filter(|p| !tracked.contains(*p))
+        .cloned()
+        .collect()
 }
 
 /// The selection document of an `affected` run, handed over in process.
@@ -225,6 +284,7 @@ impl Default for AffectedCmd {
             full_package: Default::default(),
             no_fail_open: Default::default(),
             explain: Default::default(),
+            why: None,
             exit_code: Default::default(),
             loc: Default::default(),
             steering: Default::default(),
@@ -233,6 +293,7 @@ impl Default for AffectedCmd {
             no_refresh: Default::default(),
             stats: Default::default(),
             change_source: None,
+            cache_dirs: Vec::new(),
         }
     }
 }
@@ -603,6 +664,20 @@ impl std::fmt::Display for DiffUnreadable {
     }
 }
 
+/// The line of `--explain` that says which test frameworks take the file as
+/// a test (the `framework` of its items in the `--json` document).
+fn write_test_frameworks(
+    g: &turborepo_trace_store::Graph,
+    n: turborepo_trace_graph::NodeId,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let frameworks = g.test_frameworks(n);
+    if !frameworks.is_empty() {
+        writeln!(out, "  a test of: {}", frameworks.join(", "))?;
+    }
+    Ok(())
+}
+
 /// The lines of `--explain` for the readings from the repository root that the
 /// per-test working-directory layer did not take for `entry`
 /// (`turborepo_trace_store::Graph::cwd_assumed`): the assumption, where it
@@ -625,6 +700,34 @@ fn write_cwd_assumed(
             out,
             "  assumed: the same for {} more path(s)",
             notes.len() - 5
+        )?;
+    }
+    Ok(())
+}
+
+/// The uncertainty notes of one explained entry (at most 20). A note that an
+/// entry explained before it printed is not printed again: with several
+/// entries, the line that says why each is selected stays easy to find.
+fn write_notes_once(
+    g: &Graph,
+    notes: &[turborepo_trace_graph::UncertaintyNote],
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    turborepo_trace_graph::output::write_uncertainty_notes(g, notes, 20, &mut buf)?;
+    let mut repeated = 0;
+    for line in String::from_utf8_lossy(&buf).lines() {
+        if line.starts_with("  … and ") || seen.insert(line.to_owned()) {
+            writeln!(out, "{line}")?;
+        } else {
+            repeated += 1;
+        }
+    }
+    if repeated > 0 {
+        writeln!(
+            out,
+            "  … and {repeated} uncertaintie(s) listed above for another entry"
         )?;
     }
     Ok(())
@@ -658,7 +761,7 @@ pub(crate) fn cmd_affected_for(
     // the full set runs and why.
     let (mode, mode_source, note) = crate::selection::resolve_mode(cmd.mode);
     if let Some(n) = note {
-        eprintln!("turbo trace: {n}");
+        turborepo_stdio::stderrln!("turbo trace: {n}");
     }
     let base = cmd.since.clone().filter(|s| !s.is_empty());
     let frameworks = cmd.tests.clone();
@@ -686,7 +789,9 @@ pub(crate) fn cmd_affected_for(
             );
             emit_selection(doc, sink.as_ref(), out)?;
             if fail_open {
-                eprintln!("turbo trace: the selection failed, the full set runs: {e:#}");
+                turborepo_stdio::stderrln!(
+                    "turbo trace: the selection failed, the full set runs: {e:#}"
+                );
                 Ok(ExitCode::SUCCESS)
             } else {
                 out.flush()?;
@@ -696,8 +801,12 @@ pub(crate) fn cmd_affected_for(
     }
 }
 
-fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Result<ExitCode> {
+fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Result<ExitCode> {
     let t0 = Instant::now();
+    // The test `why` explains is an entry, as one of `--explain` is.
+    if let Some(test) = cmd.why.as_ref().and_then(|w| w.test.clone()) {
+        cmd.explain = vec![test];
+    }
     turborepo_trace_core::timing::mark("affected: start");
     let (root, _) = cmd.loc.resolve()?;
     let root = std::fs::canonicalize(&root).unwrap_or(root);
@@ -707,6 +816,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
         && cmd.tests.is_empty()
         && cmd.tasks.is_empty()
         && cmd.explain.is_empty()
+        && cmd.why.is_none()
     {
         bail!(
             "no entries: pass files or globs, --entries-from <file>, --tests <framework> or \
@@ -735,7 +845,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
         .as_ref()
         .filter(|g| !g.exact && cmd.change_source.is_none() && host.is_none())
     {
-        eprintln!("turbo trace: {}", g.describe());
+        turborepo_stdio::stderrln!("turbo trace: {}", g.describe());
     }
     // The revision as given, and the commit it resolved to.
     let since_given = since;
@@ -826,7 +936,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                             Err(_) => Default::default(),
                         };
                         if stats {
-                            eprintln!(
+                            turborepo_stdio::stderrln!(
                                 "git diff {} ms, lockfile parse (old and new) {} ms",
                                 t_diff.as_millis(),
                                 (t0.elapsed() - t_diff).as_millis()
@@ -878,18 +988,46 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
         }
     }
     // The graph directory is not part of a source's changes either (an untracked
-    // `.turbotrace` is an added path to git).
+    // `.turbotrace` is an added path to git), and neither are the entries of the
+    // host's cache directories: the command itself writes both (the graph, and
+    // the cache entry of the graph's transport) before the changes are read.
     if cmd.change_source.is_some() {
+        let below = |dir: &Path| {
+            std::fs::canonicalize(dir)
+                .unwrap_or_else(|_| dir.to_path_buf())
+                .strip_prefix(&root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        };
         let (_, out_dir) = cmd.loc.resolve()?;
-        if let Some(p) = std::fs::canonicalize(&out_dir)
-            .unwrap_or(out_dir)
-            .strip_prefix(&root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .filter(|p| !p.is_empty())
-        {
+        if let Some(p) = below(&out_dir).filter(|p| !p.is_empty()) {
             let o = format!("{p}/");
             changes.retain(|c| !c.path.starts_with(&o));
+        }
+        // Only a file git does not track is one the command wrote: a file named
+        // like a cache entry that is tracked (in the index, in `HEAD` or at the
+        // base) is a file of the repository, and its change stays.
+        let mut entries: Vec<String> = Vec::new();
+        for dir in &cmd.cache_dirs {
+            if let Some(p) = below(dir) {
+                let o = if p.is_empty() { p } else { format!("{p}/") };
+                entries.extend(
+                    changes
+                        .iter()
+                        .filter(|c| {
+                            c.kind == ChangeKind::Added
+                                && c.path
+                                    .strip_prefix(&o)
+                                    .is_some_and(|name| !name.contains('/') && is_cache_entry(name))
+                        })
+                        .map(|c| c.path.clone()),
+                );
+            }
+        }
+        if !entries.is_empty() {
+            let bases = git.as_ref().map_or(&[][..], |g| g.bases.as_slice());
+            let written = untracked_among(&root, &entries, bases);
+            changes.retain(|c| !written.contains(&c.path));
         }
     }
     changes.extend(turbo_section_changes(&root, &changes, git.as_ref()));
@@ -958,7 +1096,17 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
     let wf = if cmd.no_workflows {
         crate::workflows::Effects::default()
     } else {
-        crate::workflows::effects(&g, &engine, &root, &kept, git.as_ref())
+        let mut wf = crate::workflows::effects(&g, &engine, &root, &kept, git.as_ref());
+        // Package scripts whose command changed select the tests they start.
+        crate::workflows::script_effects(
+            &g,
+            &root,
+            &kept,
+            git.as_ref(),
+            &|p| steer.is_steering(p),
+            &mut wf,
+        );
+        wf
     };
     turborepo_trace_core::timing::mark("affected: workflows");
     let mut fx = fx;
@@ -1167,9 +1315,17 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
         ..
     } = outcome;
     turborepo_trace_core::timing::mark("affected: evaluate (barrels, erase, modes, passes)");
+    // For `why`: what each mechanism below selects by itself (crate::witness).
+    let mut alone = crate::witness::Alone::new(cmd.why.is_some());
+    if let Some(r) = alone.layer(&report) {
+        r.entries.clone_from(&report.entries);
+    }
     // What the steering changes reach through explicit references.
     let steering_reach = crate::steering::reach(&engine, &steer, &steering_changes);
     crate::steering::merge(&g, &steering_reach, &entries.set, &mut report);
+    if let Some(r) = alone.layer(&report) {
+        crate::steering::merge(&g, &steering_reach, &entries.set, r);
+    }
     if steering_only {
         // The loads of steering files are open here, as before: nothing else changed,
         // so no package is affected that could bound them (crate::loads).
@@ -1187,10 +1343,16 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
     }
     // Changed workflow jobs and the tests they run (crate::workflows).
     wf.apply(&g, &entries.set, &mut report);
+    if let Some(r) = alone.layer(&report) {
+        wf.apply(&g, &entries.set, r);
+    }
     // Tests of tasks that start a changed service before running them
     // (crate::services).
     let svc = crate::services::effects(&g, &engine, &cs, &eval_opts);
     svc.apply(&g, &entries.set, &mut report);
+    if let Some(r) = alone.layer(&report) {
+        svc.apply(&g, &entries.set, r);
+    }
     // Tests whose Next.js config loads something the change affects
     // (crate::nextconfigdiff). The config and what it loads are evaluated as
     // entries of their own here; the names and the loads layer below run for
@@ -1252,7 +1414,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 .iter()
                 .flat_map(|r| r.entries.iter().copied())
                 .collect();
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "names report: {} file(s) name a changed path and select {} entr(ies) between \
                  them, {} of those not selected by a change; entries selected by each \
                  (inclusive), of those not selected by a change (new), and entries no other name \
@@ -1261,10 +1423,12 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 union.len(),
                 union.iter().filter(|e| !already.contains(e)).count()
             );
-            eprintln!("  inclusive      new  exclusive  file:line  names (a changed path)");
+            turborepo_stdio::stderrln!(
+                "  inclusive      new  exclusive  file:line  names (a changed path)"
+            );
             for r in rows.iter().take(top) {
                 let new = r.entries.iter().filter(|e| !already.contains(e)).count();
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "  {:9} {:8} {:10}  {}:{}  {} ({})",
                     r.inclusive,
                     new,
@@ -1296,7 +1460,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             let mut counts: Vec<u32> = per_entry.values().copied().collect();
             counts.sort_unstable();
             let pct = |p: usize| counts.get(counts.len() * p / 100).copied().unwrap_or(0);
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "names sites: {} file(s) with a named read are paired with a name; files with a \
                  named read per selected entry: min {} median {} p90 {} max {}",
                 rows.len(),
@@ -1305,9 +1469,14 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 pct(90),
                 counts.last().copied().unwrap_or(0)
             );
-            eprintln!("  inclusive  exclusive  file with the named read(s)");
+            turborepo_stdio::stderrln!("  inclusive  exclusive  file with the named read(s)");
             for r in rows.iter().take(top) {
-                eprintln!("  {:9} {:10}  {}", r.inclusive, r.exclusive, g.path(r.node));
+                turborepo_stdio::stderrln!(
+                    "  {:9} {:10}  {}",
+                    r.inclusive,
+                    r.exclusive,
+                    g.path(r.node)
+                );
             }
         }
         // The same for what Next.js configs load (crate::nextconfigdiff), when a read
@@ -1328,7 +1497,22 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             &aopts,
             &mut report,
             also,
+            &cmd.tests,
         );
+        if let Some(r) = alone.layer(&report) {
+            crate::names::apply(
+                &g,
+                &engine,
+                &layer,
+                &named_changes,
+                &entries.set,
+                &runtime,
+                &aopts,
+                r,
+                None,
+                &cmd.tests,
+            );
+        }
         format!(
             "names: {} name(s) of {} source file(s) and {} data file(s) ({} rescanned) checked \
              against the changed paths in {:.1} ms, {} can name one; {} entr(ies) selected \
@@ -1378,6 +1562,19 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 &mut p.bounded,
             );
         }
+        if let Some(r) = alone.layer(&report) {
+            crate::loads::apply(
+                &engine,
+                &root,
+                &cs,
+                &load_paths,
+                &base,
+                &entries.set,
+                &runtime,
+                &eval_opts,
+                r,
+            );
+        }
         crate::loads::apply(
             &engine,
             &root,
@@ -1395,10 +1592,28 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
     if let Some(p) = next_loads {
         let loaded = p.finish(&engine, &cs, &aopts, &eval_opts);
         loaded.apply(&g, &entries.set, &mut report);
+        if let Some(r) = alone.layer(&report) {
+            loaded.apply(&g, &entries.set, r);
+        }
         fx.notes.extend(loaded.notes);
     }
     let t_eval = t_eval0.elapsed();
     turborepo_trace_core::timing::mark("affected: steering + workflow runs");
+    // For `why`: the selection without a change, which holds whatever changes.
+    alone.no_change(|| {
+        let none = ChangeSet::new();
+        crate::barrel::evaluate(
+            &engine,
+            &root,
+            &none,
+            &entries.set,
+            &eval_opts,
+            None,
+            None,
+            None,
+        )
+        .report
+    });
     // Entries that exist but are not in the graph cannot be cleared.
     let missing_verdict = match policy {
         Policy::Affected => Some(Verdict::Affected),
@@ -1407,7 +1622,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
     };
 
     if cmd.stats {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "affected: {} change(s) ({} dropped as diffed lockfiles), {} changed package link(s); \
              {} entr(ies); {} seed(s), {} reached; changes+graph {} ms, lockfiles+indexes {} ms \
              (lockfiles {} ms | tables {} ms, engine indexes {} ms), entries {} ms, eval {:.1} \
@@ -1428,26 +1643,26 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             t0.elapsed().as_millis()
         );
         for n in &fx.notes {
-            eprintln!("  {n}");
+            turborepo_stdio::stderrln!("  {n}");
         }
         for r in &cfx.reports {
-            eprintln!("  {}", config_note(r));
+            turborepo_stdio::stderrln!("  {}", config_note(r));
         }
         if cfx.env_readers > 0 {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "  version: {} source file(s) name npm_package_version, seeded",
                 cfx.env_readers
             );
         }
         if !fx.importer_deps.is_empty() {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "  lockfile: {} direct dependenc(ies) re-resolved for their importer, {} linking \
                  node(s) seeded",
                 fx.importer_deps.len(),
                 cfx.lock_links
             );
         }
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "steering: {} of {} change(s) are repo steering files (they count only through \
              explicit references; {} node(s) reached{})",
             steering_changes.len(),
@@ -1460,12 +1675,15 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             }
         );
         let u = engine.uncertainty_counts(&aopts);
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "uncertainty: {} open, {} covered (by a scope or, for {} unresolved specifier(s), by \
              resolution probes; not counted), {} ignored by default (--strict counts them)",
-            u.open, u.covered, u.probed, u.ignored
+            u.open,
+            u.covered,
+            u.probed,
+            u.ignored
         );
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "barrels: {} candidate(s), {} modified JS file(s) not skippable, {} deferred, {} \
              entr(ies) skipped, {} shape(s) scanned, {:.1} ms",
             barrel_candidates.len(),
@@ -1476,13 +1694,13 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             barrel_elapsed.as_secs_f64() * 1e3
         );
         if !pruning_stats.is_empty() {
-            eprintln!("{pruning_stats}");
+            turborepo_stdio::stderrln!("{pruning_stats}");
         }
         if !names_stats.is_empty() {
-            eprintln!("{names_stats}");
+            turborepo_stdio::stderrln!("{names_stats}");
         }
         if let Some(l) = &loads_applied {
-            eprintln!("{}", l.stats_line());
+            turborepo_stdio::stderrln!("{}", l.stats_line());
         }
     }
 
@@ -1501,16 +1719,14 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
         _ => {}
     }
 
-    if !cmd.explain.is_empty() {
-        let by_path: BTreeMap<&str, &turborepo_trace_graph::EntryResult> = report
-            .entries
-            .iter()
-            .map(|e| (g.path(e.entry), e))
-            .collect();
-        // `--explain` makes the files it names entries. The selection, which runs
-        // without them, lists a file that looks like a test and is no entry as an
-        // unknown test: it always runs, whatever its trace would say.
-        let unknown_tests: NodeSet = {
+    let mut why_code = ExitCode::SUCCESS;
+    // `--explain` and `why` make the files they name entries. The selection, which
+    // runs without them, lists a file that looks like a test and is no entry as
+    // an unknown test: it always runs, whatever its trace would say.
+    let (unknown_tests, selection_entries): (NodeSet, NodeSet) =
+        if cmd.explain.is_empty() && cmd.why.is_none() {
+            (NodeSet::new(0), NodeSet::new(0))
+        } else {
             let mut plain = cmd.entries.clone();
             plain.extend(cmd.entries_opt.iter().cloned());
             let mut selection = collect_entries(&g, &root, &plain, &cmd.entries_from, &cmd.tests)?;
@@ -1526,8 +1742,48 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             for n in crate::selection::unknown_tests(&g, &selection.set, &cmd.tests, &not_tests) {
                 unknown.insert(n);
             }
-            unknown
+            (unknown, selection.set)
         };
+    if let Some(w) = &cmd.why {
+        let test = cmd
+            .explain
+            .first()
+            .map(|x| rel_to_root(&root, &cwd, x).unwrap_or_else(|| x.clone()));
+        // The entries the selection lists; the explained test is one for `why`.
+        let mut listed = selection_entries;
+        if let Some(n) = test.as_deref().and_then(|t| g.node_by_path(t))
+            && !unknown_tests.contains(n)
+        {
+            listed.insert(n);
+        }
+        let missing: &[String] = match missing_verdict {
+            Some(_) => &entries.missing,
+            None => &[],
+        };
+        why_code = crate::witness::write(
+            &crate::witness::Input {
+                root: &root,
+                g: &g,
+                dg: &dg,
+                report: &report,
+                alone: &alone,
+                entries: &listed,
+                missing,
+                unknown: &unknown_tests,
+                changes: &changes,
+                lint: &|| crate::lint::load_costs(&root, &g, &dg, &engine, &aopts, &listed),
+            },
+            w,
+            test.as_deref(),
+            out,
+        )?;
+    } else if !cmd.explain.is_empty() {
+        let by_path: BTreeMap<&str, &turborepo_trace_graph::EntryResult> = report
+            .entries
+            .iter()
+            .map(|e| (g.path(e.entry), e))
+            .collect();
+        let mut seen_notes = std::collections::HashSet::new();
         for x in &cmd.explain {
             let rel = rel_to_root(&root, &cwd, x).unwrap_or_else(|| x.clone());
             if g.node_by_path(&rel)
@@ -1568,7 +1824,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                         export_notes.write_assumption(&engine, &pruned, e.entry, out)?;
                     }
                     let notes = engine.uncertainty_notes(e.entry, &aopts);
-                    turborepo_trace_graph::output::write_uncertainty_notes(&g, &notes, 20, out)?;
+                    write_notes_once(&g, &notes, &mut seen_notes, out)?;
                     turborepo_trace_graph::output::write_names_assumption(
                         &g, e.entry, &notes, &aopts, out,
                     )?;
@@ -1582,6 +1838,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                     if let Some(note) = crate::lint::above_root_note(&root, &rel) {
                         writeln!(out, "  assumed: {note}")?;
                     }
+                    write_test_frameworks(&g, e.entry, out)?;
                 }
                 None if entries.missing.contains(&rel) => writeln!(
                     out,
@@ -1598,9 +1855,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                         pruned.write_reasons(&engine, n, out)?;
                         export_notes.write_assumption(&engine, &pruned, n, out)?;
                         let notes = engine.uncertainty_notes(n, &aopts);
-                        turborepo_trace_graph::output::write_uncertainty_notes(
-                            &g, &notes, 20, out,
-                        )?;
+                        write_notes_once(&g, &notes, &mut seen_notes, out)?;
                         turborepo_trace_graph::output::write_names_assumption(
                             &g, n, &notes, &aopts, out,
                         )?;
@@ -1613,6 +1868,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                         if let Some(note) = crate::lint::above_root_note(&root, &rel) {
                             writeln!(out, "  assumed: {note}")?;
                         }
+                        write_test_frameworks(&g, n, out)?;
                     }
                 }
                 None => {
@@ -1695,7 +1951,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
                 if !unknown.is_empty()
                     || (missing_verdict == Some(Verdict::Unknown) && !entries.missing.is_empty())
                 {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "note: {} entr(ies) unknown (uncertain dependencies); see --format json",
                         n_unk
                     );
@@ -1805,7 +2061,7 @@ fn affected(cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Resul
             0
         }));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(why_code)
 }
 
 /// For every changed turbo config (`turbo.json`, `turbo.jsonc`), the sections
@@ -1834,4 +2090,35 @@ fn turbo_section_changes(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cache_entry;
+
+    #[test]
+    fn cache_entries_by_name() {
+        for name in [
+            "0123456789abcdef.tar.zst",
+            "0123456789abcdef-meta.json",
+            "0123456789abcdef-manifest.json",
+            ".0123456789abcdef-meta.json.4711.tmp",
+            ".0123456789abcdef.tar.zst.4711.3.tmp",
+        ] {
+            assert!(is_cache_entry(name), "{name}");
+        }
+        for name in [
+            "notes.txt",
+            "0123456789abcdef",
+            "0123456789abcdef.json",
+            "0123456789abcdef.tar.zst.bak",
+            "0123456789abcdeg.tar.zst",
+            "123456789abcdef.tar.zst",
+            "00123456789abcdef.tar.zst",
+            "é123456789abcdef.tar.zst",
+            "meta.json",
+        ] {
+            assert!(!is_cache_entry(name), "{name}");
+        }
+    }
 }

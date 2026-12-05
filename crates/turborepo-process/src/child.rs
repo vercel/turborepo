@@ -17,7 +17,7 @@
 
 #[path = "child/io.rs"]
 mod child_io;
-mod handle;
+pub(crate) mod handle;
 mod shutdown;
 mod state;
 #[cfg(test)]

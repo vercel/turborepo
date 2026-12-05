@@ -277,6 +277,17 @@ pub mod affected {
         /// are checked as entries too). Repeatable.
         #[usage(long, value_name = "ENTRY")]
         pub explain: Vec<String>,
+        /// Print the witnesses of this entry, link by link (`turbo trace why
+        /// <test>`), instead of the list.
+        #[usage(long, value_name = "ENTRY")]
+        pub why: Option<String>,
+        /// Print the constructs that select the entries, ranked (`turbo trace
+        /// why --summary`), instead of the list.
+        #[usage(long)]
+        pub why_summary: bool,
+        /// With --why or --why-summary: JSON.
+        #[usage(long)]
+        pub why_json: bool,
         /// Exit 0 if nothing is affected, 1 if an entry is affected, 2 if one
         /// is unknown.
         #[usage(long)]
@@ -333,6 +344,14 @@ pub mod affected {
                 full_package: c.full_package,
                 no_fail_open: c.no_fail_open,
                 explain: c.explain,
+                why: (c.why.is_some() || c.why_summary).then_some(
+                    turborepo_trace::commands::WhyOpts {
+                        test: c.why,
+                        summary: c.why_summary,
+                        json: c.why_json,
+                        top: 0,
+                    },
+                ),
                 exit_code: c.exit_code,
                 loc: c.loc.into(),
                 steering: c.steering,
@@ -341,6 +360,7 @@ pub mod affected {
                 no_refresh: c.no_refresh,
                 stats: c.stats,
                 change_source: None,
+                cache_dirs: Vec::new(),
             }
         }
     }
@@ -887,6 +907,7 @@ fn floor(
     Ok(turborepo_trace::ExitCode::SUCCESS)
 }
 
+#[allow(clippy::disallowed_methods, clippy::print_stderr)]
 fn main() -> std::process::ExitCode {
     use std::io::Write;
 
