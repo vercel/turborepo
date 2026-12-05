@@ -75,6 +75,123 @@ impl SCM {
         let Self::Git(git) = self else {
             return Ok(HashSet::new());
         };
+        if changed_files.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        // Fast path: check `.git/index` in-process via `gix-index` so normal
+        // edits to tracked files need zero `git` subprocesses. Only candidate
+        // paths absent from the index (untracked files or staged `git rm
+        // --cached` deletions) need a targeted `HEAD` check.
+        const MAX_PATHSPEC_BATCH: usize = 500;
+        const MAX_DIRECT_PATHS: usize = 1000;
+        if changed_files.len() <= MAX_DIRECT_PATHS {
+            let mut by_git_rel: std::collections::HashMap<String, AnchoredSystemPathBuf> =
+                std::collections::HashMap::with_capacity(changed_files.len());
+            let mut pathspecs = Vec::with_capacity(changed_files.len());
+            for file in changed_files {
+                let abs = turbo_root.resolve(file);
+                if let Ok(anchored) = git.root.anchor(&abs) {
+                    let unix = anchored.to_unix().to_string();
+                    if !unix.is_empty() && !unix.starts_with("..") {
+                        by_git_rel.insert(unix.clone(), file.clone());
+                        pathspecs.push(unix);
+                    }
+                }
+            }
+            if pathspecs.is_empty() {
+                return Ok(HashSet::new());
+            }
+
+            let mut result = HashSet::with_capacity(pathspecs.len());
+            let mut remaining = Vec::new();
+            let used_gix_index = crate::worktree::resolve_git_dir(&git.root)
+                .ok()
+                .and_then(|git_dir| {
+                    let index_path = git_dir.join_component("index");
+                    gix_index::File::at(
+                        index_path.as_std_path(),
+                        gix_index::hash::Kind::Sha1,
+                        true,
+                        gix_index::decode::Options::default(),
+                    )
+                    .ok()
+                })
+                .filter(|index| !index.is_sparse())
+                .map(|index| {
+                    for unix in &pathspecs {
+                        if index.entry_index_by_path(unix.as_bytes().into()).is_ok() {
+                            if let Some(orig) = by_git_rel.get(unix) {
+                                result.insert(orig.clone());
+                            }
+                        } else {
+                            remaining.push(unix.as_str());
+                        }
+                    }
+                })
+                .is_some();
+
+            if used_gix_index {
+                if remaining.is_empty() {
+                    return Ok(result);
+                }
+                for chunk in remaining.chunks(MAX_PATHSPEC_BATCH) {
+                    let mut command = crate::git_command(git.bin.as_std_path());
+                    command
+                        .args([
+                            "--literal-pathspecs",
+                            "ls-tree",
+                            "-z",
+                            "--name-only",
+                            "-r",
+                            "HEAD",
+                            "--",
+                        ])
+                        .args(chunk)
+                        .current_dir(&git.root);
+                    let output = command.output()?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                        return Err(Error::Git(stderr, Backtrace::capture()));
+                    }
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    for line in stdout.split('\0') {
+                        if let Some(orig) = by_git_rel.get(line) {
+                            result.insert(orig.clone());
+                        }
+                    }
+                }
+                return Ok(result);
+            }
+
+            for chunk in pathspecs.chunks(MAX_PATHSPEC_BATCH) {
+                let mut command = crate::git_command(git.bin.as_std_path());
+                command
+                    .args([
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "--cached",
+                        "--with-tree=HEAD",
+                        "-z",
+                        "--",
+                    ])
+                    .args(chunk)
+                    .current_dir(&git.root);
+                let output = command.output()?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                    return Err(Error::Git(stderr, Backtrace::capture()));
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.split('\0') {
+                    if let Some(orig) = by_git_rel.get(line) {
+                        result.insert(orig.clone());
+                    }
+                }
+            }
+            return Ok(result);
+        }
+
         let pathspec = git.root.anchor(turbo_root)?;
         let pathspec = if pathspec.as_str().is_empty() {
             String::new()

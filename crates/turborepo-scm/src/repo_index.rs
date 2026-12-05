@@ -23,6 +23,13 @@ pub struct RepoGitIndex {
     /// Untracked symlink paths used by package hashing and dirty-hash
     /// provenance.
     untracked_symlinks: Vec<RelativeUnixPathBuf>,
+    /// Sorted tracked symlink paths (index mode `SYMLINK` or working-tree
+    /// symlink for tracked entries) discovered when reading `.git/index`.
+    tracked_symlinks: Vec<RelativeUnixPathBuf>,
+    /// True when `tracked_symlinks` covers every tracked entry (gix-index
+    /// path). False for subprocess/testing indexes where symlink modes were
+    /// not recorded.
+    tracked_symlinks_known: bool,
     unsupported_paths: Vec<UnsupportedGitPath>,
     untracked_entries_populated: bool,
     /// True when some condition prevents proving that `git diff HEAD` would
@@ -53,6 +60,8 @@ impl RepoGitIndex {
             status_entries,
             unsupported_paths: Vec::new(),
             untracked_symlinks: Vec::new(),
+            tracked_symlinks: Vec::new(),
+            tracked_symlinks_known: false,
             untracked_entries_populated: true,
             diff_skip_blocked: true,
             eol_sensitive: false,
@@ -186,11 +195,13 @@ impl RepoGitIndex {
                     };
 
                     #[cfg(windows)]
-                    if let Some(fs_stat) = &listed_stats[_entry_index]
+                    if let Some((fs_stat, is_disk_symlink)) = &listed_stats[_entry_index]
                         && e.stat.matches(fs_stat, stat_opts)
                         && !e.stat.is_racy(index_timestamp, stat_opts)
                     {
-                        return clean_entry(e, rel_path);
+                        let is_symlink =
+                            e.mode == gix_index::entry::Mode::SYMLINK || *is_disk_symlink;
+                        return clean_entry(e, rel_path, is_symlink);
                     }
 
                     // Git index paths are normalized repo-relative paths, so avoid
@@ -199,6 +210,8 @@ impl RepoGitIndex {
 
                     match gix_index::fs::Metadata::from_path_no_follow(abs_path.as_std_path()) {
                         Ok(fs_meta) => {
+                            let is_symlink =
+                                e.mode == gix_index::entry::Mode::SYMLINK || fs_meta.is_symlink();
                             let fs_stat =
                                 gix_index::entry::Stat::from_fs(&fs_meta).map_err(|err| {
                                     Error::git_error(format!(
@@ -218,11 +231,11 @@ impl RepoGitIndex {
                                     _ => crate::crlf::TextAttr::Unspecified,
                                 };
                                 return Ok(verify_candidate(
-                                    e, rel_path, &abs_path, &fs_meta, text_attr,
+                                    e, rel_path, &abs_path, &fs_meta, text_attr, is_symlink,
                                 ));
                             }
 
-                            clean_entry(e, rel_path)
+                            clean_entry(e, rel_path, is_symlink)
                         }
                         Err(_) => Ok(EntryClassification::Deleted { path: rel_path }),
                     }
@@ -232,6 +245,7 @@ impl RepoGitIndex {
 
         let mut ls_tree_hashes = SortedGitHashes::with_capacity(num_entries);
         let mut status_entries = Vec::new();
+        let mut tracked_symlinks = Vec::new();
         let mut unsupported_paths = Vec::new();
         let mut diff_skip_blocked = has_special_entries;
         let mut diff_unsafe_count = 0usize;
@@ -243,6 +257,7 @@ impl RepoGitIndex {
                     path,
                     oid,
                     diff_safe,
+                    is_symlink,
                 } => {
                     match diff_safe {
                         DiffSafety::Safe => {}
@@ -255,9 +270,15 @@ impl RepoGitIndex {
                             }
                         }
                     }
+                    if is_symlink {
+                        tracked_symlinks.push(path.clone());
+                    }
                     ls_tree_hashes.push((path, oid));
                 }
-                EntryClassification::Modified { path } => {
+                EntryClassification::Modified { path, is_symlink } => {
+                    if is_symlink {
+                        tracked_symlinks.push(path.clone());
+                    }
                     status_entries.push(RepoStatusEntry {
                         path,
                         is_delete: false,
@@ -287,6 +308,7 @@ impl RepoGitIndex {
         // (sorted). Sort once now so find_untracked_files can binary search
         // directly on &[RepoStatusEntry] without cloning paths into Strings.
         status_entries.sort_by(|a, b| a.path.cmp(&b.path));
+        tracked_symlinks.sort();
         unsupported_paths.sort();
         unsupported_paths.dedup();
 
@@ -308,6 +330,8 @@ impl RepoGitIndex {
             status_entries,
             unsupported_paths,
             untracked_symlinks: Vec::new(),
+            tracked_symlinks,
+            tracked_symlinks_known: true,
             untracked_entries_populated: false,
             diff_skip_blocked,
             eol_sensitive: eol_sensitive_count > 0,
@@ -439,6 +463,8 @@ impl RepoGitIndex {
             status_entries,
             unsupported_paths,
             untracked_symlinks: Vec::new(),
+            tracked_symlinks: Vec::new(),
+            tracked_symlinks_known: false,
             untracked_entries_populated: true,
             // The subprocess path has no per-entry verification or
             // cache-tree access; the dirty hash always runs the diff.
@@ -721,6 +747,237 @@ impl RepoGitIndex {
         self.ls_tree_hashes
             .binary_search_by(|(entry_path, _)| entry_path.cmp(path))
             .is_ok()
+    }
+
+    pub(crate) fn tracked_symlinks_known(&self) -> bool {
+        self.tracked_symlinks_known
+    }
+
+    pub(crate) fn has_tracked_symlinks(&self) -> bool {
+        !self.tracked_symlinks.is_empty()
+    }
+
+    /// Checks whether `pkg_prefix/rel_path` (or `rel_path` when `pkg_prefix` is
+    /// empty) is a known tracked symlink without allocating.
+    pub(crate) fn is_tracked_symlink_joined(&self, pkg_prefix: &str, rel_path: &str) -> bool {
+        if self.tracked_symlinks.is_empty() {
+            return false;
+        }
+        if pkg_prefix.is_empty() {
+            return self
+                .tracked_symlinks
+                .binary_search_by(|p| p.as_str().cmp(rel_path))
+                .is_ok();
+        }
+        self.tracked_symlinks
+            .binary_search_by(|p| compare_joined_path(p.as_str(), pkg_prefix, rel_path))
+            .is_ok()
+    }
+
+    /// Returns `true` if any known tracked symlink could affect matching under
+    /// `prefix` (either as an ancestor of `prefix`, equal to `prefix`, or
+    /// starting with `prefix`).
+    pub(crate) fn has_tracked_symlink_overlapping_prefix(
+        &self,
+        prefix: &str,
+        exact_or_dir: bool,
+    ) -> bool {
+        if !self.tracked_symlinks_known {
+            return true;
+        }
+        if self.tracked_symlinks.is_empty() {
+            return false;
+        }
+        if prefix.is_empty() {
+            return true;
+        }
+        // Check strict ancestors of `prefix` and `prefix` itself.
+        for (idx, byte) in prefix.bytes().enumerate() {
+            if byte == b'/'
+                && self
+                    .tracked_symlinks
+                    .binary_search_by(|p| p.as_str().cmp(&prefix[..idx]))
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        if self
+            .tracked_symlinks
+            .binary_search_by(|p| p.as_str().cmp(prefix))
+            .is_ok()
+        {
+            return true;
+        }
+        // Check symlinks at or below `prefix`.
+        if exact_or_dir {
+            let dir_lo = self
+                .tracked_symlinks
+                .partition_point(|p| cmp_with_trailing_slash(p.as_str(), prefix).is_lt());
+            self.tracked_symlinks
+                .get(dir_lo)
+                .is_some_and(|p| is_nested_path(p.as_str(), prefix))
+        } else {
+            let lo = self
+                .tracked_symlinks
+                .partition_point(|p| p.as_str() < prefix);
+            self.tracked_symlinks
+                .get(lo)
+                .is_some_and(|p| p.as_str().starts_with(prefix))
+        }
+    }
+
+    /// Returns `true` if at least one non-deleted tracked entry matches
+    /// `(prefix, exact_or_dir)`.
+    pub(crate) fn has_tracked_entry_for_prefix(&self, prefix: &str, exact_or_dir: bool) -> bool {
+        if prefix.is_empty() {
+            return !self.ls_tree_hashes.is_empty()
+                || self
+                    .status_entries
+                    .iter()
+                    .any(|e| !e.is_untracked && !e.is_delete);
+        }
+        if exact_or_dir {
+            if self
+                .ls_tree_hashes
+                .binary_search_by(|(p, _)| p.as_str().cmp(prefix))
+                .is_ok()
+            {
+                return true;
+            }
+            let ls_lo = self
+                .ls_tree_hashes
+                .partition_point(|(p, _)| cmp_with_trailing_slash(p.as_str(), prefix).is_lt());
+            if self
+                .ls_tree_hashes
+                .get(ls_lo)
+                .is_some_and(|(p, _)| is_nested_path(p.as_str(), prefix))
+            {
+                return true;
+            }
+            if let Ok(idx) = self
+                .status_entries
+                .binary_search_by(|e| e.path.as_str().cmp(prefix))
+                && !self.status_entries[idx].is_untracked
+                && !self.status_entries[idx].is_delete
+            {
+                return true;
+            }
+            let st_lo = self
+                .status_entries
+                .partition_point(|e| cmp_with_trailing_slash(e.path.as_str(), prefix).is_lt());
+            for entry in &self.status_entries[st_lo..] {
+                if !is_nested_path(entry.path.as_str(), prefix) {
+                    break;
+                }
+                if !entry.is_untracked && !entry.is_delete {
+                    return true;
+                }
+            }
+            false
+        } else {
+            let ls_lo = self
+                .ls_tree_hashes
+                .partition_point(|(p, _)| p.as_str() < prefix);
+            if self
+                .ls_tree_hashes
+                .get(ls_lo)
+                .is_some_and(|(p, _)| p.as_str().starts_with(prefix))
+            {
+                return true;
+            }
+            let st_lo = self
+                .status_entries
+                .partition_point(|e| e.path.as_str() < prefix);
+            for entry in &self.status_entries[st_lo..] {
+                if !entry.path.as_str().starts_with(prefix) {
+                    break;
+                }
+                if !entry.is_untracked && !entry.is_delete {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Invokes `f` for every non-deleted tracked entry matching
+    /// `(prefix, exact_or_dir)`. Requires `tracked_symlinks_known()` (where
+    /// `ls_tree_hashes` and `status_entries` are disjoint).
+    pub(crate) fn for_each_tracked_entry_for_prefix<'a>(
+        &'a self,
+        prefix: &str,
+        exact_or_dir: bool,
+        mut f: impl FnMut(&'a RelativeUnixPathBuf),
+    ) {
+        if prefix.is_empty() {
+            for (path, _) in &self.ls_tree_hashes {
+                f(path);
+            }
+            for entry in &self.status_entries {
+                if !entry.is_untracked && !entry.is_delete {
+                    f(&entry.path);
+                }
+            }
+            return;
+        }
+        if exact_or_dir {
+            if let Ok(idx) = self
+                .ls_tree_hashes
+                .binary_search_by(|(p, _)| p.as_str().cmp(prefix))
+            {
+                f(&self.ls_tree_hashes[idx].0);
+            }
+            let ls_lo = self
+                .ls_tree_hashes
+                .partition_point(|(p, _)| cmp_with_trailing_slash(p.as_str(), prefix).is_lt());
+            for (path, _) in &self.ls_tree_hashes[ls_lo..] {
+                if !is_nested_path(path.as_str(), prefix) {
+                    break;
+                }
+                f(path);
+            }
+            if let Ok(idx) = self
+                .status_entries
+                .binary_search_by(|e| e.path.as_str().cmp(prefix))
+                && !self.status_entries[idx].is_untracked
+                && !self.status_entries[idx].is_delete
+            {
+                f(&self.status_entries[idx].path);
+            }
+            let st_lo = self
+                .status_entries
+                .partition_point(|e| cmp_with_trailing_slash(e.path.as_str(), prefix).is_lt());
+            for entry in &self.status_entries[st_lo..] {
+                if !is_nested_path(entry.path.as_str(), prefix) {
+                    break;
+                }
+                if !entry.is_untracked && !entry.is_delete {
+                    f(&entry.path);
+                }
+            }
+        } else {
+            let ls_lo = self
+                .ls_tree_hashes
+                .partition_point(|(p, _)| p.as_str() < prefix);
+            for (path, _) in &self.ls_tree_hashes[ls_lo..] {
+                if !path.as_str().starts_with(prefix) {
+                    break;
+                }
+                f(path);
+            }
+            let st_lo = self
+                .status_entries
+                .partition_point(|e| e.path.as_str() < prefix);
+            for entry in &self.status_entries[st_lo..] {
+                if !entry.path.as_str().starts_with(prefix) {
+                    break;
+                }
+                if !entry.is_untracked && !entry.is_delete {
+                    f(&entry.path);
+                }
+            }
+        }
     }
 
     /// Partition a set of existing git-root-relative file paths into:
@@ -1284,46 +1541,63 @@ fn find_untracked_files(
 
 #[derive(Debug, Clone)]
 struct UntrackedScope {
-    prefixes: Vec<String>,
+    prefixes: std::collections::HashSet<Box<[u8]>>,
+    ancestors: std::collections::HashSet<Box<[u8]>>,
     is_full_walk: bool,
 }
 
 impl UntrackedScope {
     fn new(prefixes: Option<&[RelativeUnixPathBuf]>) -> Self {
+        use std::collections::HashSet;
+
         let Some(prefixes) = prefixes else {
             return Self {
-                prefixes: Vec::new(),
+                prefixes: HashSet::new(),
+                ancestors: HashSet::new(),
                 is_full_walk: true,
             };
         };
 
         if prefixes.iter().any(|prefix| prefix.as_str().is_empty()) {
             return Self {
-                prefixes: Vec::new(),
+                prefixes: HashSet::new(),
+                ancestors: HashSet::new(),
                 is_full_walk: true,
             };
         }
 
         let mut normalized = prefixes
             .iter()
-            .map(|prefix| prefix.as_str().to_string())
+            .map(|prefix| prefix.as_str().as_bytes())
             .collect::<Vec<_>>();
         normalized.sort_unstable();
         normalized.dedup();
 
-        let mut scoped: Vec<String> = Vec::with_capacity(normalized.len());
+        let mut selected: HashSet<Box<[u8]>> = HashSet::with_capacity(normalized.len());
+        let mut ancestors: HashSet<Box<[u8]>> = HashSet::new();
+
         for prefix in normalized {
-            if scoped
-                .iter()
-                .any(|existing| prefix == *existing || is_nested_path(&prefix, existing))
-            {
+            let mut has_selected_ancestor = false;
+            for (idx, &byte) in prefix.iter().enumerate() {
+                if byte == b'/' && selected.contains(&prefix[..idx]) {
+                    has_selected_ancestor = true;
+                    break;
+                }
+            }
+            if has_selected_ancestor {
                 continue;
             }
-            scoped.push(prefix);
+            for (idx, &byte) in prefix.iter().enumerate() {
+                if byte == b'/' {
+                    ancestors.insert(Box::from(&prefix[..idx]));
+                }
+            }
+            selected.insert(Box::from(prefix));
         }
 
         Self {
-            prefixes: scoped,
+            prefixes: selected,
+            ancestors,
             is_full_walk: false,
         }
     }
@@ -1338,12 +1612,7 @@ impl UntrackedScope {
             return true;
         }
 
-        self.prefixes.iter().any(|prefix| {
-            let prefix = prefix.as_bytes();
-            rel_path == prefix
-                || is_nested_path_bytes(rel_path, prefix)
-                || is_nested_path_bytes(prefix, rel_path)
-        })
+        self.ancestors.contains(rel_path) || self.is_within_selected_prefix_bytes(rel_path)
     }
 
     #[cfg(test)]
@@ -1368,11 +1637,65 @@ impl UntrackedScope {
         if self.is_full_walk {
             return true;
         }
+        if self.prefixes.contains(rel_path) {
+            return true;
+        }
+        for (idx, &byte) in rel_path.iter().enumerate() {
+            if byte == b'/' && self.prefixes.contains(&rel_path[..idx]) {
+                return true;
+            }
+        }
+        false
+    }
+}
 
-        self.prefixes.iter().any(|prefix| {
-            let prefix = prefix.as_bytes();
-            rel_path == prefix || is_nested_path_bytes(rel_path, prefix)
-        })
+fn compare_joined_path(candidate: &str, prefix: &str, suffix: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let c = candidate.as_bytes();
+    let p = prefix.as_bytes();
+    let s = suffix.as_bytes();
+
+    let min_p = c.len().min(p.len());
+    match c[..min_p].cmp(&p[..min_p]) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    if c.len() == p.len() {
+        return Ordering::Less;
+    }
+    if c.len() < p.len() {
+        return Ordering::Less;
+    }
+    match c[p.len()].cmp(&b'/') {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    c[p.len() + 1..].cmp(s)
+}
+
+fn cmp_with_trailing_slash(candidate: &str, prefix: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let c = candidate.as_bytes();
+    let p = prefix.as_bytes();
+    let min_p = c.len().min(p.len());
+    match c[..min_p].cmp(&p[..min_p]) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    if c.len() <= p.len() {
+        return Ordering::Less;
+    }
+    match c[p.len()].cmp(&b'/') {
+        Ordering::Equal => {
+            if c.len() == p.len() + 1 {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }
+        }
+        ord => ord,
     }
 }
 
@@ -1531,9 +1854,11 @@ enum EntryClassification {
         /// `Safe` for stat-fresh entries (git trusts the same stat cache);
         /// verified entries carry the safety of their content match.
         diff_safe: DiffSafety,
+        is_symlink: bool,
     },
     Modified {
         path: RelativeUnixPathBuf,
+        is_symlink: bool,
     },
     Deleted {
         path: RelativeUnixPathBuf,
@@ -1545,6 +1870,7 @@ enum EntryClassification {
 fn clean_entry(
     entry: &gix_index::Entry,
     rel_path: RelativeUnixPathBuf,
+    is_symlink: bool,
 ) -> Result<EntryClassification, Error> {
     let mut hex_buf = [0u8; 40];
     hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).map_err(|err| {
@@ -1554,6 +1880,7 @@ fn clean_entry(
         path: rel_path,
         oid: OidHash::from_hex_buf(hex_buf),
         diff_safe: DiffSafety::Safe,
+        is_symlink,
     })
 }
 
@@ -1565,7 +1892,7 @@ fn clean_entry(
 fn listed_stats(
     root: &turbopath::AbsoluteSystemPath,
     index: &gix_index::File,
-) -> Vec<Option<gix_index::entry::Stat>> {
+) -> Vec<Option<(gix_index::entry::Stat, bool)>> {
     use std::collections::HashMap;
 
     use rayon::prelude::*;
@@ -1584,7 +1911,7 @@ fn listed_stats(
         by_dir.entry(dir).or_default().push(i);
     }
 
-    let listed: Vec<(usize, gix_index::entry::Stat)> = by_dir
+    let listed: Vec<(usize, gix_index::entry::Stat, bool)> = by_dir
         .par_iter()
         .flat_map_iter(|(dir, indices)| {
             let mut found = Vec::new();
@@ -1597,20 +1924,22 @@ fn listed_stats(
             };
             // `DirEntry::metadata` comes from the listing itself on Windows and,
             // like `symlink_metadata`, describes links rather than their targets.
-            let listing: HashMap<std::ffi::OsString, gix_index::entry::Stat> = read_dir
+            let listing: HashMap<std::ffi::OsString, (gix_index::entry::Stat, bool)> = read_dir
                 .flatten()
                 .filter_map(|dir_entry| {
-                    let stat = listed_stat(&dir_entry.metadata().ok()?)?;
-                    Some((dir_entry.file_name(), stat))
+                    let meta = dir_entry.metadata().ok()?;
+                    let is_symlink = meta.file_type().is_symlink();
+                    let stat = listed_stat(&meta)?;
+                    Some((dir_entry.file_name(), (stat, is_symlink)))
                 })
                 .collect();
             for &i in indices {
                 let path: &[u8] = entries[i].path(index);
                 let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
                 if let Ok(name) = std::str::from_utf8(name)
-                    && let Some(stat) = listing.get(std::ffi::OsStr::new(name))
+                    && let Some(&(stat, is_symlink)) = listing.get(std::ffi::OsStr::new(name))
                 {
-                    found.push((i, *stat));
+                    found.push((i, stat, is_symlink));
                 }
             }
             found
@@ -1618,8 +1947,8 @@ fn listed_stats(
         .collect();
 
     let mut stats = vec![None; entries.len()];
-    for (i, stat) in listed {
-        stats[i] = Some(stat);
+    for (i, stat, is_symlink) in listed {
+        stats[i] = Some((stat, is_symlink));
     }
     stats
 }
@@ -1650,10 +1979,11 @@ fn verify_candidate(
     abs_path: &turbopath::AbsoluteSystemPath,
     fs_meta: &gix_index::fs::Metadata,
     text_attr: crate::crlf::TextAttr,
+    is_symlink: bool,
 ) -> EntryClassification {
     use gix_index::entry::Mode;
 
-    let modified = |path| EntryClassification::Modified { path };
+    let modified = |path| EntryClassification::Modified { path, is_symlink };
 
     let mut hex_buf = [0u8; 40];
     if hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).is_err() {
@@ -1686,6 +2016,7 @@ fn verify_candidate(
                     // Symlink blobs are the target string; no filters or
                     // mode bits can diverge once type and target match.
                     diff_safe: DiffSafety::Safe,
+                    is_symlink: true,
                 },
                 _ => modified(rel_path),
             }
@@ -1758,6 +2089,7 @@ fn verify_candidate(
                 path: rel_path,
                 oid,
                 diff_safe,
+                is_symlink,
             }
         }
         // Anything exotic (sparse dir entries, unexpected modes) stays
@@ -1806,6 +2138,8 @@ mod tests {
             status_entries,
             unsupported_paths: Vec::new(),
             untracked_symlinks: Vec::new(),
+            tracked_symlinks: Vec::new(),
+            tracked_symlinks_known: false,
             untracked_entries_populated: true,
             diff_skip_blocked: true,
             eol_sensitive: false,
@@ -2485,7 +2819,7 @@ mod tests {
         assert!(!scope.is_full_walk);
         // packages/a/sub is nested under packages/a, so only packages/a should remain
         assert_eq!(scope.prefixes.len(), 1);
-        assert_eq!(scope.prefixes[0], "packages/a");
+        assert!(scope.prefixes.contains(b"packages/a".as_slice()));
     }
 
     #[test]
