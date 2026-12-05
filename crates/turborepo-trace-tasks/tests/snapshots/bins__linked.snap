@@ -548,6 +548,11 @@ expression: "dump(&root, &set)"
     ],
     "memberships": [
       {
+        "dir": "packages/app",
+        "pattern": "**",
+        "reason": "outputs written by a script"
+      },
+      {
         "dir": "packages/app/src",
         "pattern": "**/*",
         "reason": "tsconfig include"

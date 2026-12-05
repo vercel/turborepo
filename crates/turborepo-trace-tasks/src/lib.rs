@@ -40,6 +40,7 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
+pub mod entries;
 pub mod fallback;
 pub mod format;
 pub mod glob;
@@ -445,6 +446,11 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 if o.links_producer() && spec::unplaced(&o.path, &ws.root) {
                     o.kind = spec::OutputKind::Unplaced;
                 }
+            }
+            if entries::script_writes_outputs(&spec, &commands) {
+                // What a script reads while it writes the outputs is not in its imports:
+                // the package, as for a command the registry cannot read.
+                spec.membership(pkg.dir.clone(), "**", entries::SCRIPT_REASON);
             }
             // A task that produces outputs does not depend on a formatting script it calls.
             format::drop_in_place_deps(&mut spec);

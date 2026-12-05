@@ -74,7 +74,8 @@ pub fn mark(out: &TaskSpec) -> Mark {
 /// entries they add are the program the task executes (not configs written in
 /// code, and not what commands inside a shell script add; shell scripts record
 /// themselves when inlined).
-const SCRIPT_RUNNERS: &[&str] = &["node", "python", "deno", "go", "script-file", "bin-package"];
+pub(crate) const SCRIPT_RUNNERS: &[&str] =
+    &["node", "python", "deno", "go", "script-file", "bin-package"];
 
 /// What a launch word stands for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
