@@ -47,11 +47,11 @@ use turborepo_trace_core::{
 };
 
 use crate::{
-    ASSET_RULES, GoOptions, GoRoot,
+    ASSET_RULES, Environment, GoOptions,
     constraint::BuildContext,
     embed,
     extract::{CGO_SYSTEM_BASE, IMPORT_BASE},
-    modules::{self, Ctx, PkgLoc, VendorMode, has_go_files, is_bundled_std, is_std_like},
+    modules::{self, Ctx, PkgLoc, VendorMode, is_bundled_std, is_std_like},
     package::{FileClass, PackageFiles, package_files},
 };
 
@@ -60,6 +60,8 @@ pub struct GoResolver {
     bcx: BuildContext,
     modcache: PathBuf,
     goroot: Option<PathBuf>,
+    /// [`Environment::extra_std`], sorted.
+    extra_std: Arc<Vec<String>>,
     vendor: VendorMode,
     workspace: bool,
     base: PathBuf,
@@ -70,7 +72,6 @@ pub struct GoResolver {
     primary: Memo<(), Option<Arc<Ctx>>>,
     packages: Memo<PathBuf, Arc<PackageFiles>>,
     imports: Memo<(PathBuf, String), Arc<PkgLoc>>,
-    goroot_std: Memo<String, bool>,
     /// `go.sum` hashes of the trace base's module or workspace, for identities.
     sums: std::sync::OnceLock<(turborepo_trace_lockfile::gosum::GoSum, Vec<PathBuf>)>,
 }
@@ -79,31 +80,21 @@ impl GoResolver {
     /// Creates the resolver from the tracer configuration and the language
     /// options.
     pub fn new(project: &ProjectCx<'_>, opts: &GoOptions) -> Self {
+        Self::with_environment(project, opts, &Environment::of(opts))
+    }
+
+    /// [`GoResolver::new`] with the environment already read
+    /// ([`Environment::of`]): the one the language's
+    /// [`turborepo_trace_core::Language::config_key`] names.
+    pub fn with_environment(project: &ProjectCx<'_>, opts: &GoOptions, env: &Environment) -> Self {
         let platform = project.options.platform();
         let host = turborepo_trace_core::Platform::host();
-        let env_cgo = std::env::var("CGO_ENABLED").ok();
-        let cgo = opts.cgo.unwrap_or_else(|| match env_cgo.as_deref() {
-            Some("0") => false,
-            Some("1") => true,
+        let cgo = env.cgo.unwrap_or_else(|| {
             // Go enables cgo for native builds and disables it when cross-compiling.
-            _ => platform.go_os() == host.go_os() && platform.go_arch() == host.go_arch(),
+            platform.go_os() == host.go_os() && platform.go_arch() == host.go_arch()
         });
-        let mut tags = opts.tags.clone();
-        let mut vendor = opts.vendor;
-        if let Ok(flags) = std::env::var("GOFLAGS") {
-            for f in flags.split_ascii_whitespace() {
-                if let Some(t) = f.strip_prefix("-tags=") {
-                    tags.extend(t.split(',').filter(|t| !t.is_empty()).map(String::from));
-                }
-                if opts.vendor == VendorMode::Auto {
-                    match f {
-                        "-mod=vendor" => vendor = VendorMode::On,
-                        "-mod=mod" | "-mod=readonly" => vendor = VendorMode::Off,
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let tags = env.tags.clone();
+        let vendor = env.vendor;
         let bcx = BuildContext {
             platform,
             tags,
@@ -111,14 +102,6 @@ impl GoResolver {
             go_minor: opts.go_minor.unwrap_or(crate::constraint::LATEST_GO_MINOR),
             all_targets: project.options.all_targets,
         };
-        let goroot = match &opts.goroot {
-            GoRoot::Auto => modules::default_goroot(),
-            GoRoot::Path(p) => Some(normalize(p)),
-            GoRoot::None => None,
-        };
-        let workspace = opts
-            .workspace
-            .unwrap_or_else(|| std::env::var("GOWORK").map_or(true, |v| v != "off"));
         GoResolver {
             bcx,
             modcache: normalize(
@@ -127,9 +110,10 @@ impl GoResolver {
                     .clone()
                     .unwrap_or_else(modules::default_modcache),
             ),
-            goroot,
+            goroot: env.goroot.clone(),
+            extra_std: env.extra_std.clone(),
             vendor,
-            workspace,
+            workspace: env.workspace,
             base: project.options.base.clone(),
             externals: project.options.externals,
             module_roots: Memo::new(),
@@ -138,7 +122,6 @@ impl GoResolver {
             primary: Memo::new(),
             packages: Memo::new(),
             imports: Memo::new(),
-            goroot_std: Memo::new(),
             sums: std::sync::OnceLock::new(),
         }
     }
@@ -246,11 +229,12 @@ impl GoResolver {
         self.module_root(fs, dir).map(|r| r.join("go.mod"))
     }
 
-    fn is_goroot_std(&self, fs: &DirCache, import: &str) -> bool {
-        let Some(g) = &self.goroot else { return false };
-        self.goroot_std.get(fs, &import.to_owned(), || {
-            record::pause(|| has_go_files(fs, &g.join("src").join(import)))
-        })
+    /// Whether `import` is a standard library package that only the installed
+    /// toolchain knows ([`Environment::extra_std`]).
+    fn is_goroot_std(&self, import: &str) -> bool {
+        self.extra_std
+            .binary_search_by(|p| p.as_str().cmp(import))
+            .is_ok()
     }
 
     /// Where `import`, written in a file in `from_dir`, is.
@@ -265,7 +249,7 @@ impl GoResolver {
                 go_mod: None,
             });
         }
-        if is_std_like(import) && self.is_goroot_std(fs, import) {
+        if is_std_like(import) && self.is_goroot_std(import) {
             return Arc::new(PkgLoc::Std);
         }
         let Some(ctx) = self.ctx_for(fs, from_dir) else {
@@ -690,7 +674,6 @@ impl Resolver for GoResolver {
         self.primary.clear();
         self.packages.clear();
         self.imports.clear();
-        self.goroot_std.clear();
     }
 }
 
