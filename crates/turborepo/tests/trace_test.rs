@@ -4733,3 +4733,136 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// A tsconfig that extends a package that is not installed: the `tsc` task
+// reads its whole package. `lint` reports it with the tests it costs, and
+// `--explain` and `why` name it on the path.
+
+/// `trace_jest` with `math` built by `tsc` into `dist`, which `app` loads; the
+/// tsconfig takes everything but the emit directory from a base package that
+/// is not installed.
+#[cfg(unix)]
+fn missing_tsconfig_base_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "turbo.json",
+            "{\n  \"$schema\": \"https://turborepo.dev/schema.json\",\n  \"tasks\": {\n    \
+             \"build\": { \"outputs\": [\"dist/**\"] },\n    \"test\": { \"dependsOn\": \
+             [\"^build\"] }\n  }\n}\n",
+        ),
+        (
+            "packages/math/package.json",
+            "{\n  \"name\": \"math\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \
+             \"main\": \"dist/index.js\",\n  \"scripts\": { \"build\": \"tsc\", \"test\": \
+             \"jest\" },\n  \"devDependencies\": { \"jest\": \"29.7.0\" }\n}\n",
+        ),
+        (
+            "packages/math/tsconfig.json",
+            "{\n  \"extends\": \"@acme/tsconfig/base.json\",\n  \"compilerOptions\": { \
+             \"outDir\": \"dist\" }\n}\n",
+        ),
+        ("packages/math/notes.txt", "notes\n"),
+        (".gitignore", "node_modules/\n.turbo\ndist/\n"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tsconfig_base_that_is_not_installed_is_reported_and_named() {
+    let dir = missing_tsconfig_base_fixture();
+    let base = "tsconfig base `@acme/tsconfig/base.json` not found";
+    let notes = "packages/math/notes.txt";
+
+    // The task reads the whole package: a file no source loads selects the test
+    // that loads the build output.
+    let selected = affected(dir.path(), &["--changed", notes]);
+    assert_selects(&selected, &[JEST_TOTAL], &[JEST_GREET]);
+
+    // `lint` reports the tsconfig at the line of its `extends`, with the tests
+    // that depend on the task, and does not fail for it.
+    let output = trace(dir.path(), &["lint"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}{}", stderr(&output));
+    assert!(
+        text.contains("tsconfig-base-not-found")
+            && text.contains("packages/math/tsconfig.json:2")
+            && text
+                .contains("tsconfig base not found: `@acme/tsconfig/base.json` is not installed")
+            && text.contains(
+                "reached by 1 test, each selected when a file of the task's package changes"
+            )
+            && text.contains("Run turbo trace after the package manager's install"),
+        "{text}"
+    );
+    let output = trace(dir.path(), &["lint", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let finding = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule"] == "tsconfig-base-not-found")
+        .unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(finding["file"], "packages/math/tsconfig.json");
+    assert_eq!(
+        finding["cost"],
+        serde_json::json!({ "reached": 1, "exclusive": 1, "package": true })
+    );
+
+    // `--explain` names it on the path.
+    let output = trace(
+        dir.path(),
+        &["affected", "--changed", notes, "--explain", JEST_TOTAL],
+    );
+    let text = stdout(&output);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        text.contains(base) && text.contains("run after an install"),
+        "{text}"
+    );
+
+    // So does `why`, for the test and in the summary.
+    let output = trace(dir.path(), &["why", JEST_TOTAL, "--changed", notes]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("a tsconfig base is not installed") && text.contains(base),
+        "{text}{}",
+        stderr(&output)
+    );
+    let output = trace(dir.path(), &["why", "--summary", "--changed", notes]);
+    let text = stdout(&output);
+    assert!(
+        text.contains(base)
+            && text.contains("a tsconfig base is not installed")
+            && text.contains("packages/math/tsconfig.json:2")
+            && text.contains(
+                "turbo trace lint: 1 test(s) reach it, 1 only it (a task that reads its whole \
+                 package)"
+            ),
+        "{text}{}",
+        stderr(&output)
+    );
+
+    // With the base installed nothing is reported, and the file selects nothing.
+    let installed = dir.path().join("node_modules/@acme/tsconfig");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(
+        installed.join("package.json"),
+        "{ \"name\": \"@acme/tsconfig\", \"version\": \"1.0.0\" }\n",
+    )
+    .unwrap();
+    fs::write(installed.join("base.json"), "{ \"include\": [\"src\"] }\n").unwrap();
+    let output = trace(dir.path(), &["lint"]);
+    let text = stdout(&output);
+    assert!(!text.contains("tsconfig-base-not-found"), "{text}");
+    let selected = affected(dir.path(), &["--changed", notes]);
+    assert_selects(&selected, &[], &[JEST_TOTAL]);
+}

@@ -49,6 +49,9 @@ struct LintCost {
     reached: usize,
     exclusive: usize,
     bounded: bool,
+    /// The tests depend on a task that reads its whole package.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    package: bool,
 }
 
 #[derive(Serialize)]
@@ -97,6 +100,18 @@ impl Input<'_> {
             (Some(Cause::Modified { path } | Cause::Deleted { path }), _) => {
                 if first == path && e.witness.len() == 1 {
                     ("the test file itself".to_owned(), None)
+                } else if let Some((task, detail)) = self.missing_base(e) {
+                    // Whatever file of the package changed: the task reads all of them.
+                    let base = output::missing_tsconfig_base(&detail).unwrap_or_default();
+                    // Where `turbo trace lint` reports it: the line of the `extends`.
+                    let at = crate::lint::tsbase::extending(self.root, g, task, base);
+                    (
+                        format!(
+                            "{} reads its whole package: tsconfig base `{base}` not found",
+                            g.path(task)
+                        ),
+                        (at.1 > 0).then_some(at),
+                    )
                 } else if first == path {
                     (path.clone(), None)
                 } else {
@@ -229,6 +244,7 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
                 reached: c.reached,
                 exclusive: c.exclusive,
                 bounded: c.bounded,
+                package: c.package,
             });
         }
     }
@@ -276,7 +292,13 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
                 "                turbo trace lint: {} test(s) reach it, {} only it{}",
                 l.reached,
                 l.exclusive,
-                if l.bounded { " (a bounded load)" } else { "" }
+                if l.bounded {
+                    " (a bounded load)"
+                } else if l.package {
+                    " (a task that reads its whole package)"
+                } else {
+                    ""
+                }
             )?;
         }
         writeln!(
