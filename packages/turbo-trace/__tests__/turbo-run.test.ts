@@ -51,6 +51,10 @@ const tools: Record<string, string> = {
   // Preloads a module of an installed package by the absolute path that
   // the binary's own package resolves it to.
   "jest-wrapped": `${spawn}process.env.NODE_OPTIONS = \`--require \${require.resolve("observe/register")}\`;\nprocess.exit(spawnSync('jest', process.argv.slice(2), ${exit}`,
+  // Adds a reporter of its own package to every run, by a path it joins
+  // to its own location; and one whose name it computes.
+  "jest-reported": `${spawn}const path = require('node:path');\nconst reporter = path.join(__dirname, '..', 'reporters', 'summary.js');\nprocess.exit(spawnSync('jest', ['--reporters=default', \`--reporters=\${reporter}\`, ...process.argv.slice(2)], ${exit}`,
+  "jest-unreported": `${spawn}const path = require('node:path');\nconst reporter = path.join(__dirname, '..', 'reporters', ['other', 'js'].join('.'));\nprocess.exit(spawnSync('jest', ['--reporters=default', \`--reporters=\${reporter}\`, ...process.argv.slice(2)], ${exit}`,
   // Hands vitest its words as they are.
   "vitest-forward": `${spawn}process.exit(spawnSync('vitest', process.argv.slice(2), ${exit}`,
   // Starts vitest, with options of its own that vitest never sees.
@@ -134,6 +138,46 @@ const packages: Record<string, Package> = {
       "reporters: ['default', '<rootDir>/support/reporter.js']"
     ),
     files: { "support/reporter.js": "module.exports = class {};\n" }
+  },
+  // A reporter that the binary of another package adds to the run: the
+  // selection reads it from the binary's source, or cannot.
+  reported: { script: "jest-reported", runner: "jest" },
+  unreported: { script: "jest-unreported", runner: "jest" },
+  // A transformer of the package that is handed directories of the
+  // project in its options, as a framework's configuration does; and one
+  // whose options name a file.
+  transformed: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "transform: { '\\\\.js$': ['<rootDir>/support/transformer.js', { pagesDir: path.join(__dirname, 'pages'), jsConfig: { compilerOptions: { paths: { '@/*': ['./pages/*'] } } } }] }"
+    ),
+    files: {
+      "support/transformer.js":
+        "module.exports = { process: (source) => ({ code: source }) };\n",
+      "pages/index.js": "module.exports = 1;\n"
+    }
+  },
+  optioned: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "transform: { '\\\\.js$': ['<rootDir>/support/transformer.js', { plugin: path.join(__dirname, 'support/plugin.js') }] }"
+    ),
+    files: {
+      "support/transformer.js":
+        "module.exports = { process: (source) => ({ code: source }) };\n",
+      "support/plugin.js": "module.exports = 1;\n"
+    }
+  },
+  // The root of the repository in the options of the test environment,
+  // where a program that reports on runs puts it.
+  rooted: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "testEnvironmentOptions: { repositoryRoot: path.resolve(__dirname, '../..') }"
+    )
   },
   // An alias to the entry of a package of the workspace, which is build
   // output that git ignores: the selection reads it.
@@ -383,6 +427,12 @@ const logOf = (output: string, name: string): string =>
       })
     );
     write("packages/tools/bin/pre.js", "process.env.PRELOADED = '1';\n");
+    for (const name of ["summary", "other"]) {
+      write(
+        `packages/tools/reporters/${name}.js`,
+        "module.exports = class {\n  onRunComplete() {}\n};\n"
+      );
+    }
     // An installed package: `node_modules` is no part of the repository.
     write("node_modules/observe/register.js", "process.env.OBSERVED = '1';\n");
     const observe = JSON.stringify({ name: "observe", version: "1.0.0" });
@@ -512,6 +562,11 @@ const logOf = (output: string, name: string): string =>
       wrapped: narrowed,
       nodepath: every,
       reporter: every,
+      reported: narrowed,
+      unreported: every,
+      transformed: narrowed,
+      optioned: every,
+      rooted: narrowed,
       mapped: narrowed,
       condition: every,
       forwarded: vitestSees ? narrowed : every,
@@ -581,6 +636,15 @@ const logOf = (output: string, name: string): string =>
       expect(logOf(output, "reporter")).toContain(
         "turbo trace: `reporters` names packages/reporter/support/reporter.js, which the selection did not read from the configuration: running every test"
       );
+      expect(logOf(output, "reported")).not.toContain("running every test");
+      expect(logOf(output, "unreported")).toContain(
+        "turbo trace: `reporters` names packages/tools/reporters/other.js, which the selection did not read from the configuration: running every test"
+      );
+      expect(logOf(output, "transformed")).not.toContain("running every test");
+      expect(logOf(output, "optioned")).toContain(
+        "turbo trace: `transform` names packages/optioned/support/plugin.js, which the selection did not read from the configuration: running every test"
+      );
+      expect(logOf(output, "rooted")).not.toContain("running every test");
       expect(logOf(output, "condition")).toContain(
         "turbo trace: a package of the repository has the condition `special` in its `exports`, which this run resolves with, unlike the selection: running every test"
       );

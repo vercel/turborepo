@@ -82,6 +82,13 @@ pub struct RunnerRun {
 pub struct ScriptRuns {
     /// One run for each framework, sorted by framework.
     pub runs: Vec<RunnerRun>,
+    /// The files that define how the script runs what it starts, by the task
+    /// model (`TaskSpec::definition`): the source of a binary of a workspace
+    /// package that the script runs, with the files of the binary's package
+    /// that it imports or names by a path from its own location. A change of
+    /// one of them selects every test the script starts. Empty for a script
+    /// that is not analyzed (its text starts with the runner).
+    pub definition: Vec<PathBuf>,
 }
 
 /// What the trace reads of a run's configuration and command, as paths
@@ -110,14 +117,26 @@ pub struct RunReading {
 }
 
 /// The reading of `run`, the run of the script with the text `script` in the
-/// package in `dir` (relative to `root`, empty for the root package).
+/// package in `dir` (relative to `root`, empty for the root package), which
+/// the files `definition` define ([`ScriptRuns::definition`]).
+///
+/// The files of `definition` are inputs of the run: the selection takes
+/// every test the script starts when one of them changes. A program that
+/// wraps the runner hands it files of its own package (a reporter); the
+/// plugin accepts one that is listed here.
 ///
 /// It is the adapter's reading (`Framework::load`), which is what the graph
 /// is built from, with the files the commands of the package's scripts
 /// name. A module that is named as a package (a preset, an environment of a
 /// workspace package) is not resolved here and is not listed: when it is
 /// code of the repository, the plugin keeps every test.
-pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> RunReading {
+pub fn run_reading(
+    root: &Path,
+    dir: &str,
+    run: &RunnerRun,
+    script: &str,
+    definition: &[PathBuf],
+) -> RunReading {
     let Some(framework) = turborepo_trace_frameworks::framework(&run.framework) else {
         return RunReading::default();
     };
@@ -139,6 +158,17 @@ pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> Run
     }
     let config = root.join(&run.config);
     add!(&config);
+    for file in definition {
+        // (A manifest or a lockfile defines a run by the fields the script
+        // reads of it, not as a file.)
+        let by_field = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| DEFINED_BY_FIELD.contains(&name));
+        if !by_field && let Some((path, false)) = in_repository(&real_root, file) {
+            inputs.insert(path);
+        }
+    }
     let loaded = framework.load(&config);
     let resolver = SimpleResolver::default();
     if let Some(file) = &loaded.config_file {
@@ -214,6 +244,21 @@ pub fn run_reading(root: &Path, dir: &str, run: &RunnerRun, script: &str) -> Run
         preloads: preloads.into_iter().collect(),
     }
 }
+
+/// Files that define a task by a part of their content: a change of the
+/// file as such does not select every test of the task.
+const DEFINED_BY_FIELD: [&str; 10] = [
+    "package.json",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "bun.lock",
+    "Cargo.lock",
+    "go.sum",
+    "uv.lock",
+    "poetry.lock",
+];
 
 /// Characters with which a string of a configuration is a pattern or a
 /// template and not a path (the plugin has the same list).
@@ -448,7 +493,7 @@ pub fn selection_runs(
 
 /// The directory of a package, and the frameworks its scripts start in it,
 /// by script name.
-type PackageRuns<'a> = (&'a str, Vec<(String, Vec<String>)>);
+type PackageRuns<'a> = (&'a str, Vec<(String, Vec<String>, Vec<PathBuf>)>);
 
 fn selection_runs_in(
     root: &Path,
@@ -502,7 +547,7 @@ fn selection_runs_in(
             continue;
         };
         match framework {
-            Some(framework) => out[i] = script_runs(runs, &[framework.to_owned()]),
+            Some(framework) => out[i] = script_runs(runs, &[framework.to_owned()], &[]),
             None => analyzed.push(i),
         }
     }
@@ -526,21 +571,21 @@ fn selection_runs_in(
         let started = of_dirs
             .iter()
             .find(|(dir, _)| *dir == script.dir)
-            .and_then(|(_, runs)| runs.iter().find(|(name, _)| name == script.name))
-            .map(|(_, frameworks)| frameworks.as_slice());
+            .and_then(|(_, runs)| runs.iter().find(|(name, ..)| name == script.name))
+            .map(|(_, frameworks, definition)| (frameworks.as_slice(), definition.as_slice()));
         let vitest_only = hands_a_binary_the_run_word(script.text, binaries());
         out[i] = started
             .zip(modelled(script.dir))
-            .and_then(|(started, runs)| {
+            .and_then(|((started, definition), runs)| {
                 if vitest_only {
                     let started: Vec<String> = started
                         .iter()
                         .filter(|framework| *framework == "vitest")
                         .cloned()
                         .collect();
-                    script_runs(runs, &started)
+                    script_runs(runs, &started, definition)
                 } else {
-                    script_runs(runs, started)
+                    script_runs(runs, started, definition)
                 }
             });
     }
@@ -568,19 +613,27 @@ fn modelled_runs(root: &Path, dir: &str) -> Vec<RunnerRun> {
 }
 
 /// Those of `modelled` whose framework is among `started`.
-fn script_runs(modelled: &[RunnerRun], started: &[String]) -> Option<ScriptRuns> {
+fn script_runs(
+    modelled: &[RunnerRun],
+    started: &[String],
+    definition: &[PathBuf],
+) -> Option<ScriptRuns> {
     let runs: Vec<RunnerRun> = modelled
         .iter()
         .filter(|run| started.contains(&run.framework))
         .cloned()
         .collect();
-    (!runs.is_empty()).then_some(ScriptRuns { runs })
+    (!runs.is_empty()).then(|| ScriptRuns {
+        runs,
+        definition: definition.to_vec(),
+    })
 }
 
 /// The frameworks that the scripts of the package in `dir` (empty: the root)
 /// start in the package's own directory, by the task model: its scripts
-/// analyzed as the graph store analyzes them.
-fn analyze(workspace: &Workspace, dir: &str) -> Vec<(String, Vec<String>)> {
+/// analyzed as the graph store analyzes them. With each, the files that
+/// define how the script runs ([`ScriptRuns::definition`]).
+fn analyze(workspace: &Workspace, dir: &str) -> Vec<(String, Vec<String>, Vec<PathBuf>)> {
     let rel = if dir.is_empty() { "." } else { dir };
     let Some(package) = workspace.packages.iter().find(|package| package.rel == rel) else {
         return Vec::new();
@@ -588,9 +641,11 @@ fn analyze(workspace: &Workspace, dir: &str) -> Vec<(String, Vec<String>)> {
     turborepo_trace_tasks::analyze_package(workspace, package, &Options::default())
         .iter()
         .filter_map(|task| match &task.id {
-            TaskId::Script { package: of, name } if of == rel => {
-                Some((name.clone(), started_here(task, &package.dir)))
-            }
+            TaskId::Script { package: of, name } if of == rel => Some((
+                name.clone(),
+                started_here(task, &package.dir),
+                task.spec.definition.clone(),
+            )),
             _ => None,
         })
         .collect()
@@ -844,7 +899,16 @@ mod tests {
                 text,
             })
             .collect();
+        // What defines a script is asked for by the tests of the reading.
         selection_runs_in(&root, &members, &scripts, &|| true)
+            .into_iter()
+            .map(|runs| {
+                runs.map(|runs| ScriptRuns {
+                    definition: Vec::new(),
+                    ..runs
+                })
+            })
+            .collect()
     }
 
     /// The run of `framework` in the package `name`, with the configuration
@@ -860,6 +924,7 @@ mod tests {
                 framework: framework.to_owned(),
                 config: format!("packages/{name}/{config}"),
             }],
+            definition: Vec::new(),
         })
     }
 
@@ -1184,8 +1249,12 @@ mod tests {
         let workspace = Workspace::from_roots(&root, &members);
         for ((script, _), member) in scripts.iter().zip(&members) {
             let framework = starts_with_the_runner(script).unwrap();
+            let analyzed: Vec<(String, Vec<String>)> = analyze(&workspace, member)
+                .into_iter()
+                .map(|(name, frameworks, _)| (name, frameworks))
+                .collect();
             assert_eq!(
-                analyze(&workspace, member),
+                analyzed,
                 [("test".to_owned(), vec![framework.to_owned()])],
                 "{script}"
             );
@@ -1227,6 +1296,7 @@ mod tests {
                 config: "packages/math/jest.config.js".to_owned(),
             },
             script,
+            &[],
         )
     }
 
@@ -1317,6 +1387,81 @@ mod tests {
         }
     }
 
+    /// A binary of a workspace package that starts the runner with a
+    /// reporter of its own package: the binary's source and the files it
+    /// names by a path are inputs of the run. A file whose path the binary
+    /// computes otherwise is not.
+    #[test]
+    fn the_reading_lists_the_files_of_the_binary_that_starts_the_runner() {
+        let dir = repository(&[("math", "jest-report --ci", JEST)]);
+        let root = fs::canonicalize(dir.path()).unwrap();
+        write(
+            &root,
+            "packages/reporting/package.json",
+            "{\"name\":\"reporting\",\"version\":\"1.0.0\",\"bin\":{\"jest-report\":\"bin/\
+             jest-report.js\"}}\n",
+        );
+        write(
+            &root,
+            "packages/reporting/bin/jest-report.js",
+            "#!/usr/bin/env node\nconst { spawnSync } = require(\"node:child_process\");\nconst \
+             path = require(\"node:path\");\nconst { flags } = \
+             require(\"../src/flags.js\");\nconst reporter = path.join(__dirname, \"..\", \
+             \"reporters\", \"summary.js\");\nconst other = path.join(__dirname, \"..\", \
+             \"reporters\", process.env.REPORTER ?? \"none\");\nconst result = \
+             spawnSync(\"jest\", [`--reporters=${reporter}`, `--reporters=${other}`, ...flags, \
+             ...process.argv.slice(2)], { stdio: \"inherit\" });\nprocess.exit(result.status ?? \
+             1);\n",
+        );
+        write(
+            &root,
+            "packages/reporting/src/flags.js",
+            "module.exports = { flags: [] };\n",
+        );
+        write(
+            &root,
+            "packages/reporting/reporters/summary.js",
+            "const { format } = require(\"./format.js\");\nmodule.exports = class {};\n",
+        );
+        write(
+            &root,
+            "packages/reporting/reporters/format.js",
+            "module.exports = {};\n",
+        );
+        write(
+            &root,
+            "packages/reporting/reporters/computed.js",
+            "module.exports = class {};\n",
+        );
+        let members = vec!["packages/math".to_owned(), "packages/reporting".to_owned()];
+        let text = "jest-report --ci";
+        let scripts = [Script {
+            dir: "packages/math",
+            name: "test",
+            text,
+        }];
+        let runs = selection_runs_in(&root, &members, &scripts, &|| true)
+            .remove(0)
+            .expect("the script starts jest");
+        let read = run_reading(
+            &root,
+            "packages/math",
+            &runs.runs[0],
+            text,
+            &runs.definition,
+        );
+        assert_eq!(
+            read.inputs,
+            owned(&[
+                "packages/math/jest.config.js",
+                "packages/reporting/bin/jest-report.js",
+                "packages/reporting/reporters/format.js",
+                "packages/reporting/reporters/summary.js",
+                "packages/reporting/src/flags.js",
+            ])
+        );
+    }
+
     /// `require.resolve("<package>")` as the target of an alias: the entry of
     /// a package of the workspace, also when nothing built it yet.
     #[test]
@@ -1366,6 +1511,7 @@ mod tests {
                     config: "packages/math/jest.config.js".to_owned(),
                 },
                 "jest",
+                &[],
             );
             assert_eq!(
                 read.inputs,

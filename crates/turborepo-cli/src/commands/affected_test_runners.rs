@@ -108,6 +108,9 @@ pub(crate) struct RunnerTask<'a> {
     /// The runs of the script that the selection speaks for: one for each
     /// framework of `turbo trace` (`jest`, `vitest`) whose tests it runs.
     pub(crate) runs: Vec<RunnerRun>,
+    /// The files that define how the script runs what it starts
+    /// (`turborepo_trace::ScriptRuns::definition`).
+    pub(crate) definition: Vec<std::path::PathBuf>,
     /// The directory of the task's package, relative to the repository root
     /// and `/`-separated (empty: the root).
     pub(crate) dir: String,
@@ -215,9 +218,11 @@ pub(crate) fn runner_tasks<'a>(
         .iter()
         .zip(runs)
         .filter_map(|((task, dir), runs)| {
+            let runs = runs?;
             Some(RunnerTask {
                 id: task.id,
-                runs: runs?.runs,
+                runs: runs.runs,
+                definition: runs.definition,
                 dir: dir.clone(),
                 script: task,
             })
@@ -432,21 +437,25 @@ fn read_runs(root: &Path, packages: &PackageDirs, planned: &mut [(&RunnerTask<'_
     let (conditions, condition_names) = turborepo_rayon_compat::block_in_place(|| {
         turborepo_trace::repository_conditions(root, &members)
     });
-    let asked: Vec<(&str, &str, &RunnerRun)> = planned
+    let asked: Vec<(&RunnerTask<'_>, &RunnerRun)> = planned
         .iter()
         .flat_map(|(task, document)| {
             task.runs
                 .iter()
                 .filter(|run| document.assumptions.contains_key(&run.framework))
-                .map(|run| (task.dir.as_str(), task.script.script, run))
+                .map(|run| (*task, run))
         })
         .collect();
     let mut readings = turborepo_rayon_compat::block_in_place(|| {
         asked
             .par_iter()
-            .map(|(dir, script, run)| {
-                let dir = if *dir == "." { "" } else { dir };
-                turborepo_trace::run_reading(root, dir, run, script)
+            .map(|(task, run)| {
+                let dir = if task.dir == "." {
+                    ""
+                } else {
+                    task.dir.as_str()
+                };
+                turborepo_trace::run_reading(root, dir, run, task.script.script, &task.definition)
             })
             .collect::<Vec<_>>()
     })
@@ -704,6 +713,7 @@ mod tests {
         };
         let task = RunnerTask {
             id: &id,
+            definition: Vec::new(),
             runs: frameworks
                 .iter()
                 .map(|framework| RunnerRun {
