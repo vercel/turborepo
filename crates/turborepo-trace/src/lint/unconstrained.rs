@@ -145,6 +145,98 @@ pub fn unresolved_references(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     ))
 }
 
+const MODULE_READ: &str = "unexpanded-module-read";
+const MODULE_READ_FIX: &str = "name the files (`require.resolve('pkg/assets/a.json')`), or read a \
+                               directory of a package of the repository (it is expanded), or of a \
+                               package that the file's own package declares and the lockfile pins";
+
+/// `unexpanded-module-read`: a read of a directory, or of a pattern, next to a
+/// module that `require.resolve` or `import.meta.resolve` found, whose files
+/// are neither expanded nor taken to stay in an installed package
+/// (`turborepo_trace_core::located::is_unbounded_read`). Nothing the code
+/// spells says where such a path goes: the record is open, or bounded only by
+/// the names of the code loaded with it, which do not name it.
+///
+/// The cost is the tests that reach the file, and of those the ones that reach
+/// no other such file and no open one.
+pub fn module_reads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+    let g = ctx.derived;
+    let of_rule = |n: NodeId| {
+        g.uncertainties(n)
+            .filter(move |u| {
+                u.effect == Effect::Read
+                    && turborepo_trace_core::located::is_unbounded_read(u.detail)
+                    && matches!(
+                        ctx.engine.disposition_of(n, u, ctx.options),
+                        Disposition::Named | Disposition::Open
+                    )
+            })
+            .collect::<Vec<_>>()
+    };
+    let sites: Vec<NodeId> = (0..g.node_count())
+        .map(NodeId)
+        .filter(|&n| g.lang(n).is_some() && !g.is_external(n) && !of_rule(n).is_empty())
+        .collect();
+    if sites.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reaching = |nodes: &mut dyn Iterator<Item = NodeId>| {
+        let from = turborepo_trace_graph::NodeSet::from_iter_in(g.node_count(), nodes);
+        let mut r = ctx.engine.rdeps(&from, None);
+        r.intersect_with(ctx.entries);
+        r
+    };
+    let reached: Vec<_> = sites
+        .iter()
+        .map(|&s| reaching(&mut std::iter::once(s)))
+        .collect();
+    // The files that are open for another reason.
+    let unbounded = |r: &FloorRecord| turborepo_trace_core::located::is_unbounded_read(&r.detail);
+    let open = reaching(
+        &mut ctx
+            .floor()
+            .sites
+            .iter()
+            .filter(|s| !s.records.iter().all(unbounded))
+            .map(|s| s.node),
+    );
+    let mut out = Vec::new();
+    for (i, &site) in sites.iter().enumerate() {
+        let mut only = reached[i].clone();
+        only.difference_with(&open);
+        for (j, other) in reached.iter().enumerate() {
+            if j != i {
+                only.difference_with(other);
+            }
+        }
+        for u in of_rule(site) {
+            let bounded = ctx.engine.disposition_of(site, &u, ctx.options) == Disposition::Named;
+            out.push(Finding {
+                rule: MODULE_READ,
+                file: g.path(site).to_owned(),
+                line: u.line,
+                key: format!("{}/{}: {}", u.kind, u.origin, u.detail),
+                message: format!(
+                    "{}{}",
+                    short(u.detail, 320),
+                    if bounded {
+                        ": only the names of the code loaded with it bound the read"
+                    } else {
+                        ""
+                    }
+                ),
+                cost: Some(Cost {
+                    reached: reached[i].len(),
+                    exclusive: only.len(),
+                    bounded,
+                }),
+                fix: format!("{MODULE_READ_FIX}\n{LAST_RESORT}"),
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn unresolved(r: &FloorRecord) -> bool {
     r.class.kind == UncertaintyKind::UnresolvedSpecifier
 }

@@ -26,9 +26,10 @@ use std::path::Path;
 use rkyv::{Archive, Deserialize, Serialize, util::AlignedVec};
 
 /// Version of the shard layout. Bump on any change to the types in this module.
-/// (45: the key of a file that imports a workspace package through a lockfile
-/// link has the config chain that governs the link's resolution.)
-pub const FORMAT_VERSION: u32 = 45;
+/// (46: a read of a directory next to a located module has the edges and the
+/// record of where the directory really is, and the directory of a located
+/// module is no parent step of a file's names.)
+pub const FORMAT_VERSION: u32 = 46;
 
 const MAGIC: &[u8; 8] = b"DTSHARD\0";
 const HEADER: usize = 32;
