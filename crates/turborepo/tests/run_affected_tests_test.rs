@@ -1596,3 +1596,295 @@ fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run_of_a_task_left
         assert!(full.contains("cache miss"), "named={named}: {full}");
     }
 }
+
+/// The configuration of jest in `packages/math`, with `rest` as further
+/// keys of the object handed to the plugin.
+fn jest_config(rest: &str) -> String {
+    format!(
+        "{JEST_WITH_PLUGIN}const path = require(\"node:path\");\nconst fs = \
+         require(\"node:fs\");\nmodule.exports = withTurboTrace({{ testEnvironment: \"node\", \
+         testMatch: [\"<rootDir>/test/**/*.test.js\"], {rest} }});\n"
+    )
+}
+
+/// The configuration of vitest in `packages/colors`, with `rest` as further
+/// keys of `test`.
+fn vitest_config(rest: &str) -> String {
+    format!(
+        "import {{ readdirSync }} from \"node:fs\";\nimport {{ turboTrace }} from \
+         \"@turbo/trace/vitest\";\nimport {{ defineConfig }} from \"vitest/config\";\nexport \
+         default defineConfig({{ plugins: [turboTrace()], test: {{ include: \
+         [\"test/**/*.test.ts\"], {rest} }} }});\n"
+    )
+}
+
+/// A configuration spreads the object of a file it requires, and that file
+/// joins the path of a setup file from the parts of an array. Jest runs
+/// the setup file in every test: no test file is dropped for a change of it.
+#[test]
+#[ignore = "a lost test: a setup file whose path a required configuration file joins with a spread \
+            array is not read, and nothing says so"]
+fn a_setup_file_joined_from_a_spread_array_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/jest.config.js",
+        &format!(
+            "{JEST_WITH_PLUGIN}const base = require(\"./config/jest.base.js\");\nmodule.exports = \
+             withTurboTrace({{ ...base }});\n"
+        ),
+    );
+    write(
+        dir,
+        "packages/math/config/jest.base.js",
+        "const path = require(\"node:path\");\nconst dir = [\"..\", \"support\"];\nmodule.exports \
+         = { testEnvironment: \"node\", testMatch: [\"<rootDir>/test/**/*.test.js\"], setupFiles: \
+         [path.join(__dirname, ...dir, \"setup.js\")] };\n",
+    );
+    write(
+        dir,
+        "packages/math/support/setup.js",
+        "global.MODE = \"good\";\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/support/setup.js",
+        "global.MODE = \"bad\";\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// The setup files of vitest are the files of a directory, listed when the
+/// configuration is read. No test file is dropped for a change of one.
+#[test]
+#[ignore = "a lost test: setup files that a vitest configuration lists from a directory are not \
+            selected for, now that the plugin is a known one"]
+fn the_setup_files_of_a_directory_run_the_tests_of_vitest() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/colors/vitest.config.ts",
+        &vitest_config("setupFiles: readdirSync(\"support\").map((name) => \"./support/\" + name)"),
+    );
+    write(
+        dir,
+        "packages/colors/support/setup.ts",
+        "(globalThis as any).MODE = \"good\";\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/colors/support/setup.ts",
+        "(globalThis as any).MODE = \"bad\";\n",
+    );
+
+    assert_eq!(dropped(dir, "colors#test", &[]), Vec::<String>::new());
+}
+
+/// The setup file of vitest is named by an environment variable. The
+/// plugin compares the run with what the same configuration gives in the
+/// same environment, so only the selection can keep the tests.
+#[test]
+#[ignore = "a lost test: a setup file that a vitest configuration takes from an environment \
+            variable is not selected for"]
+fn a_setup_file_named_by_a_variable_runs_the_tests_of_vitest() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/colors/vitest.config.ts",
+        &vitest_config("setupFiles: process.env.SETUP_FILE ? [process.env.SETUP_FILE] : []"),
+    );
+    write(
+        dir,
+        "packages/colors/support/setup.ts",
+        "(globalThis as any).MODE = \"good\";\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/colors/support/setup.ts",
+        "(globalThis as any).MODE = \"bad\";\n",
+    );
+
+    assert_eq!(
+        dropped(dir, "colors#test", &[("SETUP_FILE", "./support/setup.ts")]),
+        Vec::<String>::new()
+    );
+}
+
+/// Jest finds a module without a path in the directories of `modulePaths`
+/// and `moduleDirectories`. A test that requires such a module runs for a
+/// change of it.
+#[test]
+#[ignore = "a lost test: a module that jest finds through modulePaths or moduleDirectories is not \
+            a dependency of the test that requires it"]
+fn a_module_of_a_configured_directory_runs_the_test_that_requires_it() {
+    for key in [
+        "modulePaths: [\"<rootDir>/support\"]",
+        "moduleDirectories: [\"node_modules\", \"support\"]",
+    ] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        write(dir, "packages/math/jest.config.js", &jest_config(key));
+        write(
+            dir,
+            "packages/math/support/flagmod.js",
+            "module.exports = \"good\";\n",
+        );
+        write(
+            dir,
+            "packages/math/test/flag.test.js",
+            "test(\"flag\", () => { expect(require(\"flagmod\")).toBe(\"good\"); });\n",
+        );
+        commit(dir);
+        write(
+            dir,
+            "packages/math/support/flagmod.js",
+            "module.exports = \"bad\";\n",
+        );
+
+        let dropped = dropped(dir, "math#test", &[]);
+        assert!(
+            !dropped.contains(&"packages/math/test/flag.test.js".to_owned()),
+            "{key}: {dropped:?}"
+        );
+    }
+}
+
+/// Jest loads a snapshot serializer of the configuration into every test.
+#[test]
+#[ignore = "a lost test: a snapshot serializer of a jest configuration is not a dependency of the \
+            tests"]
+fn a_changed_snapshot_serializer_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/jest.config.js",
+        &jest_config("snapshotSerializers: [\"<rootDir>/support/serializer.js\"]"),
+    );
+    write(
+        dir,
+        "packages/math/support/serializer.js",
+        "module.exports = { test: () => false, print: () => \"\" };\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/support/serializer.js",
+        "throw new Error(\"bad\");\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// Babel reads a `.babelrc.js` in the directory of a file it compiles. In
+/// a directory of the package it is a changed file that nothing in the
+/// graph reads: every test runs, as for one at the top of the package.
+#[test]
+#[ignore = "a lost test: a changed file that nothing reads keeps the tests only at the top of the \
+            package, not in a directory of it"]
+fn a_changed_babel_configuration_in_a_directory_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/src/.babelrc.js",
+        "module.exports = {};\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/src/.babelrc.js",
+        "module.exports = { plugins: [() => ({ visitor: { NumericLiteral(path) { path.node.value \
+         += 1; } } })] };\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// The same for a `.babelrc.js` that the change adds.
+#[test]
+#[ignore = "a lost test: a new file that nothing reads keeps the tests only at the top of the \
+            package, not in a directory of it"]
+fn a_new_babel_configuration_in_a_directory_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/src/.babelrc.js",
+        "module.exports = { plugins: [() => ({ visitor: { NumericLiteral(path) { path.node.value \
+         += 1; } } })] };\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// A module that is preloaded from an installed package reads a file of
+/// the package it runs in (`config/values.json`). The plugin accepts the
+/// preloaded module, so only the selection can keep the tests.
+#[test]
+#[ignore = "a lost test: a data file in a directory of the package, read by a preloaded module of \
+            an installed package, keeps no test"]
+fn a_changed_file_that_a_preloaded_package_reads_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "packages/math/package.json",
+        "\"test\": \"jest\"",
+        "\"test\": \"NODE_OPTIONS=--require=envload jest\"",
+    );
+    write(
+        dir,
+        "packages/math/config/values.json",
+        "{ \"VALUE\": \"good\" }\n",
+    );
+    commit(dir);
+    write(
+        dir,
+        "packages/math/config/values.json",
+        "{ \"VALUE\": \"bad\" }\n",
+    );
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}
+
+/// A package manager copies a `file:` dependency on a directory of the
+/// repository into `node_modules`: its real path is an installed one, and
+/// its code is the repository's. The plugin accepts it as a preloaded
+/// module, so a change of the directory must keep the tests.
+#[test]
+#[ignore = "a lost test: a preloaded module of a file: dependency on a directory of the repository \
+            changes without a lockfile change, and keeps no test"]
+fn a_changed_directory_dependency_that_is_preloaded_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "packages/math/package.json",
+        "\"test\": \"jest\"",
+        "\"test\": \"NODE_OPTIONS=--require=pre jest\"",
+    );
+    replace(
+        dir,
+        "packages/math/package.json",
+        "\"devDependencies\": {",
+        "\"devDependencies\": {\n    \"pre\": \"file:../../vendor/pre\",",
+    );
+    write(
+        dir,
+        "vendor/pre/package.json",
+        "{ \"name\": \"pre\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n",
+    );
+    write(dir, "vendor/pre/index.js", "process.env.PRE = \"good\";\n");
+    commit(dir);
+    write(dir, "vendor/pre/index.js", "process.env.PRE = \"bad\";\n");
+
+    assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+}

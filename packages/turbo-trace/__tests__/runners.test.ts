@@ -746,3 +746,66 @@ describe("turbo-trace-has-work", () => {
     });
   }
 );
+
+// Runs in which the plugin drops test files and the result is not the one
+// of the run as it is. Each fails today: `TURBO_TRACE_PROBES=1` runs them.
+const probe = process.env.TURBO_TRACE_PROBES ? it : it.skip;
+
+(jestVersion ? describe : describe.skip)(
+  "jest, a result that differs from the run as it is",
+  () => {
+    // `withTurboTrace` sets `passWithNoTests` before the run is compared.
+    probe("fails as jest does when the command's pattern matches no test file", () => {
+      const { status } = run("jest", ["no-such-directory"], {
+        TURBO_TRACE_SELECTION: "run.json"
+      });
+      expect(status).toBe(1);
+    });
+
+    // Coverage is measured over the files that ran: with fewer of them a
+    // threshold is met or missed differently.
+    probe("keeps every file when a coverage threshold is checked", () => {
+      const { ran } = run(
+        "jest",
+        ["--coverage", '--coverageThreshold={"global":{"statements":1}}'],
+        { TURBO_TRACE_SELECTION: "run.json" }
+      );
+      expect(ran).toContain("b.test.js");
+    });
+  }
+);
+
+(vitestVersion ? describe : describe.skip)(
+  "vitest, a result that differs from the run as it is",
+  () => {
+    // `passWithNoTests` is set although no test file was dropped.
+    probe("fails as vitest does when the command's filter matches no test file", () => {
+      const { status } = run("vitest", ["run", "no-such-directory"], {
+        TURBO_TRACE_SELECTION: "run.json"
+      });
+      expect(status).toBe(1);
+    });
+
+    // Vitest 3.2 lists a setup file twice in `server.deps.inlineFiles` of
+    // the run (as a path and as a file URL), and once in the configuration
+    // that is resolved to compare. Vitest 4 passes.
+    probe("drops the unselected files with a setup file of the configuration", () => {
+      writeFileSync(
+        join(repo, "vitest/setup.config.mjs"),
+        "import { turboTrace } from '@turbo/trace/vitest';\nexport default { plugins: [turboTrace()], test: { setupFiles: ['./setup.mjs'] } };\n"
+      );
+      writeFileSync(join(repo, "vitest/setup.mjs"), "globalThis.SETUP = true;\n");
+      writeFileSync(
+        join(repo, "run-setup.json"),
+        JSON.stringify(run3(null, "vitest/setup.config.mjs"))
+      );
+      const { ran, output } = run(
+        "vitest",
+        ["run", "--config", "setup.config.mjs"],
+        { TURBO_TRACE_SELECTION: "run-setup.json" }
+      );
+      expect(output).not.toMatch(/running every test/);
+      expect(ran).not.toContain("b.test.mjs");
+    });
+  }
+);
