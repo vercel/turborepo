@@ -86,6 +86,91 @@ fn test_detect_vlt_from_dev_engines_package_manager() {
     assert_eq!(get_package_manager(tempdir.path()), "vlt");
 }
 
+// vlt links a workspace for a `catalog:` dependency whose catalog entry is a
+// range the workspace satisfies or the `workspace:` protocol, so tasks have
+// to follow those workspaces.
+#[test]
+fn test_vlt_catalog_dependencies_on_workspaces() {
+    use serde_json::json;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    let write = |path: &str, contents: serde_json::Value| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents.to_string()).unwrap();
+    };
+    write(
+        "package.json",
+        json!({"name": "vlt-catalogs", "private": true, "packageManager": "vlt@1.9.0"}),
+    );
+    write(
+        "vlt.json",
+        json!({
+            "workspaces": ["packages/*"],
+            "catalog": {"lib": "^1.0.0", "left-pad": "^1.3.0"},
+            "catalogs": {"internal": {"ui": "workspace:*"}}
+        }),
+    );
+    write(
+        "turbo.json",
+        json!({"tasks": {"build": {"dependsOn": ["^build"]}}}),
+    );
+    // as `vlt install` writes it
+    write(
+        "vlt-lock.json",
+        json!({
+            "lockfileVersion": 1,
+            "options": {
+                "catalog": {"lib": "^1.0.0", "left-pad": "^1.3.0"},
+                "catalogs": {"internal": {"ui": "workspace:*"}}
+            },
+            "nodes": {"~npm~left-pad@1.3.0": [0, "left-pad"]},
+            "edges": {
+                "workspace~packages+app left-pad": "prod catalog: ~npm~left-pad@1.3.0",
+                "workspace~packages+app lib": "prod catalog: workspace~packages+lib",
+                "workspace~packages+app ui": "prod catalog:internal workspace~packages+ui"
+            }
+        }),
+    );
+    for (name, dependencies) in [
+        (
+            "app",
+            json!({"lib": "catalog:", "ui": "catalog:internal", "left-pad": "catalog:"}),
+        ),
+        ("lib", json!({})),
+        ("ui", json!({})),
+        ("other", json!({})),
+    ] {
+        write(
+            &format!("packages/{name}/package.json"),
+            json!({
+                "name": name,
+                "version": "1.0.0",
+                "scripts": {"build": "echo build"},
+                "dependencies": dependencies
+            }),
+        );
+    }
+
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "build", "--filter=app", "--dry=json"],
+        &[("TURBO_LOG_VERBOSITY", "off")],
+    );
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let app = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "app#build")
+        .unwrap();
+    assert_eq!(app["dependencies"], json!(["lib#build", "ui#build"]));
+    // the catalog entry that is not a workspace stays an external dependency
+    assert_ne!(app["hashOfExternalDependencies"], json!(""));
+}
+
 #[test]
 fn test_errors_without_package_manager_declaration() {
     let tempdir = tempfile::tempdir().unwrap();

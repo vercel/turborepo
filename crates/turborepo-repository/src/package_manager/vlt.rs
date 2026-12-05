@@ -1,9 +1,14 @@
-use std::{collections::BTreeMap, fs, io::ErrorKind};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::ErrorKind,
+};
 
 use serde::Deserialize;
+use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 
-use crate::package_manager::{Error, PackageManager, pnpm};
+use crate::package_manager::{Error, PackageManager, pnpm, pnpm::PnpmCatalogs};
 
 pub const LOCKFILE: &str = "vlt-lock.json";
 /// vlt's project configuration. Besides `workspaces` it holds settings an
@@ -180,6 +185,45 @@ pub fn get_configured_workspaces(
     )
 }
 
+/// The catalogs of `vlt.json`: `catalog` is what a bare `catalog:` reads,
+/// `catalogs` holds the named ones.
+#[derive(Debug, Deserialize)]
+struct Catalogs {
+    #[serde(default)]
+    catalog: HashMap<String, String>,
+    #[serde(default)]
+    catalogs: HashMap<String, HashMap<String, String>>,
+}
+
+/// Catalog definitions from `vlt.json`, for telling whether a `catalog:`
+/// dependency names a workspace. vlt links one for a catalog entry the same
+/// way it does for a range written in the manifest.
+///
+/// Returns `None` if there are none or the file can't be read (non-fatal:
+/// `get_configured_workspaces` is what reports a `vlt.json` vlt would refuse).
+pub fn read_catalogs(repo_root: &AbsoluteSystemPath) -> Option<PnpmCatalogs> {
+    let file = WORKSPACE_CONFIGURATION_PATH;
+    let contents = read(repo_root, file).ok()??;
+    let Catalogs {
+        catalog,
+        mut catalogs,
+    } = serde_json::from_str(&contents)
+        .inspect_err(|e| debug!("unable to read catalogs of {file}: {e}"))
+        .ok()?;
+    if catalog.is_empty() && catalogs.is_empty() {
+        return None;
+    }
+    // `PnpmCatalogs` reads `catalog:default` from the default catalog, where
+    // vlt reads a catalog named `default`. Both end up in one map, with
+    // `catalog` first in line for a name the two define.
+    let mut default = catalogs.remove("default").unwrap_or_default();
+    default.extend(catalog);
+    Some(PnpmCatalogs {
+        default,
+        named: catalogs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -277,6 +321,51 @@ mod tests {
     fn test_invalid_configuration(vlt_json: Option<&str>, package_json: &str, expected: &str) {
         let error = configured(vlt_json, package_json, Some(PNPM_WORKSPACE)).unwrap_err();
         assert_eq!(error.to_string(), expected);
+    }
+
+    fn catalogs(vlt_json: Option<&str>) -> Option<PnpmCatalogs> {
+        let root = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(root.path()).unwrap();
+        if let Some(vlt_json) = vlt_json {
+            repo_root
+                .join_component(WORKSPACE_CONFIGURATION_PATH)
+                .create_with_contents(vlt_json)
+                .unwrap();
+        }
+        read_catalogs(&repo_root)
+    }
+
+    #[test_case("lib", "catalog:", Some("^1.0.0"); "default catalog")]
+    #[test_case("ui", "catalog:", Some("workspace:*"); "workspace protocol")]
+    #[test_case("lib", "catalog:legacy", Some("^0.5.0"); "named catalog")]
+    #[test_case("tool", "catalog:default", Some("^2.0.0"); "catalog named default")]
+    #[test_case("lib", "catalog:default", Some("^1.0.0"); "defined by both")]
+    #[test_case("ui", "catalog:legacy", None; "not in that catalog")]
+    #[test_case("lib", "catalog:missing", None; "no such catalog")]
+    #[test_case("lib", "^1.0.0", None; "not a catalog reference")]
+    fn test_read_catalogs(name: &str, specifier: &str, expected: Option<&str>) {
+        let catalogs = catalogs(Some(
+            &json!({
+                "workspaces": ["packages/*"],
+                "catalog": {"lib": "^1.0.0", "ui": "workspace:*"},
+                "catalogs": {
+                    "legacy": {"lib": "^0.5.0"},
+                    "default": {"lib": "^9.0.0", "tool": "^2.0.0"}
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(catalogs.resolve(name, specifier), expected);
+    }
+
+    #[test_case(None; "no vlt.json")]
+    #[test_case(Some(r#"{"workspaces": ["packages/*"]}"#); "no catalogs")]
+    #[test_case(Some(r#"{"catalog": {}, "catalogs": {}}"#); "empty catalogs")]
+    #[test_case(Some(r#"{"catalog": {"lib": 1}}"#); "wrong type")]
+    #[test_case(Some(r#"{"catalog": {"lib": "^1.0.0"},}"#); "unreadable")]
+    fn test_read_catalogs_without_any(vlt_json: Option<&str>) {
+        assert!(catalogs(vlt_json).is_none());
     }
 
     #[test]

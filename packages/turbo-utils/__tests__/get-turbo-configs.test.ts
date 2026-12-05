@@ -263,6 +263,33 @@ describe("getTurboConfigs", () => {
     expect(configs).toHaveLength(3);
   });
 
+  it("supports vlt repos with package.json workspaces declared as a single glob", () => {
+    const { root, write } = useFixture({ fixture: "workspace-configs" });
+    write(
+      "package.json",
+      JSON.stringify(
+        {
+          private: true,
+          packageManager: "vlt@1.9.0",
+          workspaces: "{apps,packages}/*"
+        },
+        null,
+        2
+      )
+    );
+
+    const configs = getTurboConfigs(root, { cache: false });
+    const configPaths = configs.map(({ turboConfigPath }) =>
+      path.relative(root, turboConfigPath)
+    );
+
+    expect(configPaths.sort()).toEqual([
+      "apps/web/turbo.json",
+      "packages/ui/turbo.json",
+      "turbo.json"
+    ]);
+  });
+
   it("throws when both turbo.json and turbo.jsonc exist", () => {
     const { root } = useFixture({ fixture: "both-configs" });
     expect(() => getTurboConfigs(root)).toThrow(

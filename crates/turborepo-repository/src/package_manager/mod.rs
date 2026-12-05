@@ -1505,10 +1505,11 @@ impl PackageManager {
         }
     }
 
-    /// Read catalog definitions from the package manager's configuration.
-    /// Currently only pnpm supports catalogs in pnpm-workspace.yaml.
+    /// Read catalog definitions from the package manager's configuration:
+    /// pnpm-workspace.yaml for pnpm, vlt.json for vlt.
     pub fn read_catalogs(&self, repo_root: &AbsoluteSystemPath) -> Option<pnpm::PnpmCatalogs> {
         match self.lockfile_manager() {
+            PackageManager::Vlt => vlt::read_catalogs(repo_root),
             PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
                 if matches!(self, PackageManager::Aube { .. })
                     && repo_root
