@@ -418,6 +418,22 @@ pub fn prefetch_requests(
     }
 }
 
+/// Whether `changes` may hold a change: `false` only when they are read
+/// and there is none, and then [`affected_by_changes`] makes no selection.
+/// Changes that cannot be read are for [`affected_by_changes`] to report.
+/// The changed files are listed as it lists them, and nothing else is read:
+/// a caller asks this before it prepares what only a selection needs.
+pub(crate) fn has_changes(repo: &Repo<'_>, changes: &Changes) -> bool {
+    match changes {
+        Changes::Files(files) => !files.is_empty(),
+        Changes::Scm { base, head } => {
+            ScmChanges::new(repo.root, repo.scm, base.as_deref(), head.as_deref())
+                .changes()
+                .map_or(true, |list| !list.changes.is_empty())
+        }
+    }
+}
+
 /// Selects the tests a change affects.
 #[tracing::instrument(skip_all)]
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {

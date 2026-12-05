@@ -66,7 +66,7 @@ pub use api::{
 };
 pub use error::Error;
 pub use graph::evict_graph;
-pub use runnertasks::{Script, ScriptRuns, selection_runs};
+pub use runnertasks::{RunnerRun, Script, ScriptRuns, selection_runs};
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
 /// give `1` and `2` their meanings.

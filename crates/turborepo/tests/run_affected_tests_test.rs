@@ -21,8 +21,11 @@
 //!
 //! No package is installed. The runners are stand-ins that print the
 //! directory they run in and the document `TURBO_TRACE_SELECTION` names:
-//! which test files a runner drops for a document is the plugin's part, and
-//! which document a task gets is the part tested here. The tasks of `colors`
+//! which document a task gets is the part tested here. Which test files a
+//! runner drops for a document is the plugin's part: it drops them only in
+//! the run the document says it was made for, and the tests of the package
+//! `@turbo/trace` show that with the real runners, also for the scripts
+//! here whose run is another one (`run_differs` below). The tasks of `colors`
 //! and `shapes` are planned (`--dry-run`) and not started. `turbo trace`
 //! selects the tests, so this is Unix only.
 
@@ -306,25 +309,75 @@ fn a_change_narrows_the_tasks_whose_runner_loads_the_plugin() {
     let log = combined(&output);
     assert!(output.status.success(), "run failed: {log}");
     for line in [
-        "runner=jest dir=math \
-         selection={\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[\"packages/math/\
-         test/add.test.js\"],\"unselected\":[\"packages/math/test/mul.test.js\"],\"total\":2}",
-        "runner=jest dir=dates \
-         selection={\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[],\"unselected\":[\"\
-         packages/dates/test/day.test.js\",\"packages/dates/test/week.test.js\"],\"total\":2}",
-        "runner=vitest dir=text selection=none",
-        "runner=vitest dir=plain selection=none",
-        "checked",
+        format!(
+            "runner=jest dir=math selection={}",
+            document(
+                "jest",
+                "packages/math",
+                "jest.config.js",
+                &["packages/math/test/add.test.js"],
+                &["packages/math/test/mul.test.js"],
+            )
+        ),
+        format!(
+            "runner=jest dir=dates selection={}",
+            document(
+                "jest",
+                "packages/dates",
+                "jest.config.js",
+                &[],
+                &[
+                    "packages/dates/test/day.test.js",
+                    "packages/dates/test/week.test.js"
+                ],
+            )
+        ),
+        "runner=vitest dir=text selection=none".to_owned(),
+        "runner=vitest dir=plain selection=none".to_owned(),
+        "checked".to_owned(),
     ] {
-        assert!(log.contains(line), "{line}: {log}");
+        assert!(log.contains(&line), "{line}: {log}");
     }
     // A task without a selected test file starts its runner all the same:
     // the runner drops the files the document lists and runs any other.
-    let line = "runner=vitest dir=web \
-                selection={\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[],\"\
-                unselected\":[\"apps/web/test/format.test.ts\",\"apps/web/test/title.test.ts\"],\"\
-                total\":2}";
-    assert!(log.contains(line), "{line}: {log}");
+    let line = format!(
+        "runner=vitest dir=web selection={}",
+        document(
+            "vitest",
+            "apps/web",
+            "vitest.config.ts",
+            &[],
+            &[
+                "apps/web/test/format.test.ts",
+                "apps/web/test/title.test.ts"
+            ],
+        )
+    );
+    assert!(log.contains(&line), "{line}: {log}");
+}
+
+/// The document of a task of the package in `dir` whose script starts
+/// `runner` with the configuration file `config` of the package: its
+/// selected and its other test files, and the run it is made for.
+fn document(runner: &str, dir: &str, config: &str, files: &[&str], unselected: &[&str]) -> String {
+    let list = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|path| format!("\"{path}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let total = files.len() + unselected.len();
+    [
+        "{\"version\":3,\"runAll\":false,".to_owned(),
+        format!("\"runWhole\":{{\"{runner}\":[]}},"),
+        format!("\"files\":[{}],", list(files)),
+        format!("\"unselected\":[{}],", list(unselected)),
+        format!("\"total\":{total},"),
+        format!("\"assumptions\":{{\"{runner}\":{{\"cwd\":\"{dir}\","),
+        format!("\"config\":\"{dir}/{config}\",\"preloads\":[]}}}}}}"),
+    ]
+    .concat()
 }
 
 /// Without a change, with a base that cannot be read and when the selection
@@ -477,73 +530,89 @@ fn a_runner_behind_a_workspace_binary_is_narrowed() {
     }
 }
 
-/// A changed manifest, lockfile or `turbo.json` can change what every test
-/// runs with (another version of the runner, another script): no script is
-/// narrowed then.
+/// Another version of the runner (in the manifest that declares it, in the
+/// lockfile) and another entry of the task in `turbo.json` change what
+/// every test of the task runs with. The selection follows them: no test
+/// file of such a task is dropped. A change of a manifest that reaches no
+/// test narrows as any other change.
 #[test]
-fn a_changed_manifest_lockfile_or_turbo_json_narrows_nothing() {
+fn a_changed_runner_version_or_task_entry_runs_the_tests() {
+    let jest_tasks = ["math#test", "dates#test"];
+    for (file, from, to, tasks) in [
+        (
+            "packages/math/package.json",
+            "\"jest\": \"29.7.0\"",
+            "\"jest\": \"29.6.0\"",
+            &["math#test"][..],
+        ),
+        (
+            "package-lock.json",
+            "\"node_modules/jest\": {\n      \"version\": \"29.7.0\"",
+            "\"node_modules/jest\": {\n      \"version\": \"29.6.0\"",
+            &jest_tasks[..],
+        ),
+        (
+            "turbo.json",
+            "\"test\": {}",
+            "\"test\": { \"outputs\": [] }",
+            &TASKS[..],
+        ),
+    ] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        replace(dir, file, from, to);
+        for task in tasks {
+            assert_eq!(
+                dropped(dir, task, &[]),
+                Vec::<String>::new(),
+                "{file}: {task}"
+            );
+        }
+    }
+
     let fixture = fixture();
     let dir = fixture.path();
     edit(dir, "packages/math/src/add.js");
-    assert!(!plan(dir, &[]).selections.is_empty());
-    for file in [
-        "package.json",
+    replace(
+        dir,
         "packages/text/package.json",
-        "package-lock.json",
-        "turbo.json",
-    ] {
-        let path = dir.join(file);
-        let text = fs::read_to_string(&path).unwrap();
-        let changed = if file == "turbo.json" {
-            text.replace("\"test\": {}", "\"test\": { \"outputs\": [] }")
-        } else {
-            // One more key at the end of the object.
-            format!(
-                "{},\n  \"description\": \"changed\"\n}}\n",
-                text.trim_end().trim_end_matches('}').trim_end()
-            )
-        };
-        assert_ne!(changed, text, "{file}");
-        fs::write(&path, changed).unwrap();
-        let full = full_plan(dir);
-        let planned = plan(dir, &[]);
-        assert!(
-            planned.stderr.contains(&format!(
-                "affected tests: {file} changed; every test of the jest and vitest tasks runs"
-            )),
-            "{file}: {}",
-            planned.stderr
-        );
-        assert!(planned.selections.is_empty(), "{file}");
-        for task in TASKS {
-            assert_eq!(planned.hash(task), full.hash(task), "{file} {task}");
-        }
-        fs::write(&path, text).unwrap();
-    }
-    assert!(!plan(dir, &[]).selections.is_empty());
+        "\"private\": true,",
+        "\"private\": true,\n  \"description\": \"changed\",",
+    );
+    assert_eq!(
+        dropped(dir, "math#test", &[]),
+        ["packages/math/test/mul.test.js"]
+    );
 }
 
 /// Pass-through arguments reach the runner and can make it another run
-/// (`--config`): no script is narrowed with them. The switch
-/// `TURBO_AFFECTED_TESTS=0` leaves every task alone too.
+/// (`--config`): they are part of the task's hash, and the task is handed
+/// the document of the run the selection speaks for, which the plugin
+/// compares with the run it is in. The switch `TURBO_AFFECTED_TESTS=0`
+/// leaves every task alone.
 #[test]
-fn pass_through_arguments_and_the_switch_narrow_nothing() {
+fn pass_through_arguments_keep_the_document_and_the_switch_narrows_nothing() {
     let fixture = fixture();
     let dir = fixture.path();
     edit(dir, "packages/math/src/add.js");
-    assert!(!plan(dir, &[]).selections.is_empty());
+    let plain = plan(dir, &[]);
+    assert!(!plain.selections.is_empty());
 
     let with_arguments = plan_with(dir, &["--ci"], &[]);
     let full = plan_with(dir, &["--ci"], &[("TURBO_AFFECTED_TESTS", "0")]);
-    assert!(with_arguments.selections.is_empty());
-    assert!(
-        !with_arguments.stderr.contains("affected tests:"),
-        "{}",
-        with_arguments.stderr
-    );
-    for task in TASKS {
-        assert_eq!(with_arguments.hash(task), full.hash(task), "{task}");
+    // The same document: it says nothing of the arguments.
+    assert_eq!(with_arguments.selections, plain.selections);
+    for task in plain.selections.keys() {
+        assert_ne!(with_arguments.hash(task), full.hash(task), "{task}");
+        assert_ne!(with_arguments.hash(task), plain.hash(task), "{task}");
     }
+    assert_eq!(
+        run_differs(dir, "math#test", &["--config", "jest.e2e.config.js"]),
+        Some((
+            "packages/math".to_owned(),
+            "packages/math/jest.config.js".to_owned()
+        ))
+    );
     for off in ["0", "false", "off"] {
         let switched = plan(dir, &[("TURBO_AFFECTED_TESTS", off)]);
         assert!(switched.selections.is_empty(), "{off}");
@@ -1052,6 +1121,53 @@ fn dropped(dir: &Path, task: &str, env: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
+/// The run that the document of `task` says it was made for, in a dry run
+/// of `turbo run test` with the pass-through arguments `arguments`: the
+/// directory and the configuration file of the one runner of the task.
+/// `None` when the task is handed no document.
+///
+/// A script that starts another run (another configuration, a setup file
+/// or a preloaded module the document does not list) keeps every test
+/// file: the plugin compares, in the runner. The tests of `@turbo/trace`
+/// run these scripts with the real runners.
+fn run_differs(dir: &Path, task: &str, arguments: &[&str]) -> Option<(String, String)> {
+    let mut args = vec!["run", "test", "--dry-run=json"];
+    if !arguments.is_empty() {
+        args.push("--");
+        args.extend_from_slice(arguments);
+    }
+    let output = turbo(dir, &args, &[]);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    let planned = json["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|planned| planned["taskId"] == task)
+        .unwrap_or_else(|| panic!("no task {task}"));
+    let path = planned["testSelection"]["path"].as_str()?;
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(document["version"], 3, "{document}");
+    let assumptions = document["assumptions"].as_object().expect("assumptions");
+    assert_eq!(assumptions.len(), 1, "{document}");
+    let run = assumptions.values().next().unwrap();
+    assert_eq!(run["preloads"], serde_json::json!([]), "{document}");
+    Some((
+        run["cwd"].as_str().unwrap().to_owned(),
+        run["config"].as_str().unwrap().to_owned(),
+    ))
+}
+
+/// The run of jest in `packages/math` with the package's own configuration.
+fn the_run_of_math() -> Option<(String, String)> {
+    Some((
+        "packages/math".to_owned(),
+        "packages/math/jest.config.js".to_owned(),
+    ))
+}
+
 /// Replaces `from` with `to` in `file`.
 fn replace(dir: &Path, file: &str, from: &str, to: &str) {
     let text = fs::read_to_string(dir.join(file)).unwrap();
@@ -1078,17 +1194,23 @@ fn second_configuration(dir: &Path) {
     );
 }
 
-/// The script names another configuration in a way jest reads and the
-/// reader of the command does not: bundled short options, `-c=`, a quoted
-/// option. Such a task runs as it is, with the hash it has without the
-/// plugin. With real jest 29.7.0 a change of the second configuration's
-/// setup file that fails every test left the task green: 0 of 3 files ran.
+/// The script names another configuration, in any way jest reads: bundled
+/// short options, `-c=`, a quoted option, the long option. With real jest
+/// 29.7.0 a change of the second configuration's setup file that fails
+/// every test left a task green that was narrowed for the package's own
+/// configuration: 0 of 3 files ran.
+///
+/// No test file is dropped for that change. And the words of the script
+/// are not what keeps them: for any change, the document says which run it
+/// was made for, the package's own configuration, and the plugin drops
+/// nothing in another run.
 #[test]
-fn another_configuration_named_in_other_ways_narrows_nothing() {
+fn another_configuration_named_in_the_script_is_not_the_run_of_the_document() {
     for script in [
         "jest -ic jest.alt.config.js",
         "jest -c=jest.alt.config.js",
         "jest \\\"--config\\\" jest.alt.config.js",
+        "jest --config jest.alt.config.js",
     ] {
         let fixture = fixture();
         let dir = fixture.path();
@@ -1101,26 +1223,28 @@ fn another_configuration_named_in_other_ways_narrows_nothing() {
         second_configuration(dir);
         commit(dir);
         write(dir, "packages/math/alt-setup.js", "global.ALT = \"bad\";\n");
-
-        let narrowed = plan(dir, &[]);
-        let full = full_plan(dir);
-        assert!(
-            !narrowed.selections.contains_key("math#test"),
-            "{script}: {:?}",
-            narrowed.selections
-        );
         assert_eq!(
-            narrowed.hash("math#test"),
-            full.hash("math#test"),
+            dropped(dir, "math#test", &[]),
+            Vec::<String>::new(),
+            "{script}"
+        );
+
+        commit(dir);
+        edit(dir, "packages/math/src/add.js");
+        assert_eq!(
+            run_differs(dir, "math#test", &[]),
+            the_run_of_math(),
             "{script}"
         );
     }
 }
 
 /// The script hands jest a setup file (`--setupFilesAfterEnv`): every test
-/// file of the package runs with it. `turbo run -- --setupFilesAfterEnv x`
-/// narrows nothing; the same argument in the script does. With real jest a
-/// change of the setup file that fails every test left the task green.
+/// file of the package runs with it, and so it does with the argument after
+/// `--`. With real jest a change of the setup file that fails every test
+/// left the task green. No test file is dropped for that change, and for
+/// any other change the document is made for the run without the setup
+/// file.
 #[test]
 fn a_changed_setup_file_of_the_command_runs_the_tests() {
     let fixture = fixture();
@@ -1142,11 +1266,24 @@ fn a_changed_setup_file_of_the_command_runs_the_tests() {
         "packages/math/extra-setup.js",
         "global.EXTRA = \"bad\";\n",
     );
-
     assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+
+    commit(dir);
+    edit(dir, "packages/math/src/add.js");
+    assert_eq!(run_differs(dir, "math#test", &[]), the_run_of_math());
+    assert_eq!(
+        run_differs(
+            dir,
+            "math#test",
+            &["--setupFilesAfterEnv", "./extra-setup.js"]
+        ),
+        the_run_of_math()
+    );
 }
 
 /// The script preloads a module into the runner (`NODE_OPTIONS=--require`).
+/// No test file is dropped for a change of the module, and for any other
+/// change the document lists no preloaded module.
 #[test]
 fn a_changed_preloaded_module_runs_the_tests() {
     let fixture = fixture();
@@ -1168,8 +1305,93 @@ fn a_changed_preloaded_module_runs_the_tests() {
         "packages/math/pre.js",
         "process.env.PRELOADED = \"bad\";\n",
     );
-
     assert_eq!(dropped(dir, "math#test", &[]), Vec::<String>::new());
+
+    commit(dir);
+    edit(dir, "packages/math/src/add.js");
+    assert_eq!(run_differs(dir, "math#test", &[]), the_run_of_math());
+}
+
+/// The words of a script do not decide whether its task is narrowed:
+/// variables in front of the runner, the package's own configuration by
+/// name, a flag with a value, a report. Each of these scripts starts jest
+/// in its package, and its task gets the document of the package.
+#[test]
+fn a_script_with_words_of_its_own_is_narrowed() {
+    for script in [
+        "TS_NODE_PROJECT=tsconfig.test.json DEBUG=1 jest",
+        "jest --config jest.config.js",
+        "jest --coverage --maxWorkers=50%",
+        "jest --ci --reporters=default --testTimeout 10000 test/add.test.js",
+    ] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        replace(
+            dir,
+            "packages/math/package.json",
+            "\"test\": \"jest\"",
+            &format!("\"test\": \"{script}\""),
+        );
+        commit(dir);
+        edit(dir, "packages/math/src/add.js");
+
+        assert_eq!(
+            run_differs(dir, "math#test", &[]),
+            the_run_of_math(),
+            "{script}"
+        );
+        assert_eq!(
+            dropped(dir, "math#test", &[]),
+            ["packages/math/test/mul.test.js"],
+            "{script}"
+        );
+    }
+}
+
+/// A script of the root package that runs the tasks of the packages
+/// (`turbo run test`), and a package whose script starts a runner the
+/// selection lists no test files of, leave the jest and vitest tasks of
+/// the other packages narrowed: a directory runs whole for the runner that
+/// cannot be narrowed there, not for every runner.
+#[test]
+fn a_root_script_and_another_runner_leave_the_other_tasks_narrowed() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    replace(
+        dir,
+        "package.json",
+        "\"private\": true,",
+        "\"private\": true,\n  \"scripts\": { \"test\": \"turbo run test\", \"unit-test\": \
+         \"turbo run test\" },",
+    );
+    replace(
+        dir,
+        "packages/plain/package.json",
+        "\"test\": \"vitest run\"",
+        "\"test\": \"mocha\"",
+    );
+    replace(
+        dir,
+        "packages/dates/package.json",
+        "\"test\": \"echo checked && jest\"",
+        "\"test\": \"jest && playwright test\"",
+    );
+    commit(dir);
+    edit(dir, "packages/math/src/add.js");
+
+    assert_eq!(
+        dropped(dir, "math#test", &[]),
+        ["packages/math/test/mul.test.js"]
+    );
+    // A Playwright run next to the jest run of one script.
+    assert_eq!(
+        dropped(dir, "dates#test", &[]),
+        [
+            "packages/dates/test/day.test.js",
+            "packages/dates/test/week.test.js"
+        ]
+    );
+    assert_eq!(dropped(dir, "web#test", &[]).len(), 2);
 }
 
 /// jest transforms every file with babel-jest, which reads the package's

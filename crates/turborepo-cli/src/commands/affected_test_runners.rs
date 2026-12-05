@@ -6,50 +6,56 @@
 //! `turboTrace()` for vitest). The plugin reads the document named by
 //! `TURBO_TRACE_SELECTION` and drops the test files the document lists as
 //! not selected; every other file runs. So the opt-in is the plugin: a task
-//! is narrowed only when
+//! is handed a document when
 //!
 //! - a package of the repository declares `@turbo/trace`,
-//! - everything its script starts is jest or vitest in its own package,
-//!   directly or through a binary of a workspace package that starts only the
-//!   runner,
-//! - every word of the command that starts the runner is understood: flags that
-//!   cannot change which test files the runner collects or what code it loads,
-//! - the configuration in the package loads the plugin, and
-//! - the run has no pass-through arguments: they reach the runner.
+//! - the configuration that jest or vitest finds in the task's package loads
+//!   the plugin, and
+//! - the script starts that runner in its own package.
 //!
-//! All but the first and the last are answered by `turbo trace`
-//! (`turborepo_trace::selection_runs`): by its task model, and by the words
-//! of the script.
+//! The last two are answered by `turbo trace`
+//! (`turborepo_trace::selection_runs`), by its task model. Neither is what
+//! keeps a narrowed run sound.
+//!
+//! # The run a document is made for
+//!
+//! `turbo trace` selects the tests of a package for one run of its runner:
+//! the runner, started in the package's directory, with the configuration
+//! it finds there, and nothing else. A script can start another run: with
+//! another configuration, a setup file on the command line, a module
+//! preloaded through `NODE_OPTIONS`, through a binary that adds any of
+//! these, with arguments after `--`. The words of a command do not say
+//! which run it is, so they are not read here. The document says which run
+//! it was made for ([`Assumptions`]), and the plugin, in the runner, on the
+//! configuration the runner resolved, drops a test file only when the run
+//! is that one. For any other run it keeps every file and says why.
 //!
 //! | The selection, for the test files of the task's package | The task |
 //! |---|---|
 //! | Lists some test files as not selected | Runs with a document of its own test files ([`Narrowed::Selection`]): the runner drops those files, also when that is every file the document lists |
-//! | Lists no file as not selected, covers the package by a directory that runs whole, or selects every test | Runs as it is |
+//! | Lists no file as not selected, covers the package by a directory that runs whole for its runner, or selects every test | Runs as it is |
 //!
 //! A task is never left out: what a script does besides running the test
 //! files the selection knows (a `pretest` script, a binary that checks
 //! something first, test files of another configuration or outside the
 //! package) is not for the selection to say.
 //!
-//! No task is narrowed when a changed file steers what every test runs with
-//! and the selection does not follow it yet: a `package.json`, a lockfile of
-//! a JavaScript package manager, a `turbo.json` ([`steering_change`]). And a
-//! task runs every test when a change reaches it in a way the selection
-//! cannot speak for ([`left_alone`]): a changed file that nothing in the
-//! graph reads, in its package or in the root directory, and a changed file
-//! of a package whose task results it takes.
+//! A task runs every test when a change reaches it in a way the selection
+//! does not follow yet ([`super::affected_test_gaps`]).
 //!
 //! # The document of a task
 //!
 //! A task gets the selection of its own package, not that of the repository
 //! ([`SelectionIndex::task_document`]): the test files whose nearest package
-//! is the task's. What the plugin drops is a function of the bytes it reads,
-//! so the digest of these bytes says what the task runs, and it is the part
-//! of the task's hash that a selection adds
-//! (`TaskDefinition::test_selection`). A change elsewhere in the repository
-//! leaves the document as it is, and the task's hash with it. A test file of
-//! another package, or outside the package directory, is one the document
-//! does not list, and the plugin runs every file it does not find there.
+//! is the task's. What the plugin drops is a function of the bytes it reads
+//! and of the run, so the digest of these bytes is the part of the task's
+//! hash that a selection adds (`TaskDefinition::test_selection`). A run in
+//! which the plugin keeps every file, under the hash of the document, ran
+//! more than the document asks for: its result holds for every run of that
+//! hash. A change elsewhere in the repository leaves the document as it is,
+//! and the task's hash with it. A test file of another package, or outside
+//! the package directory, is one the document does not list, and the plugin
+//! runs every file it does not find there.
 //!
 //! The documents are files of the graph directory (`.turbo/trace`), which is
 //! never a change of the repository, named by their digest.
@@ -63,18 +69,21 @@
 //! ([`user_selection`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     env, fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use turborepo_repository::package_graph::{PackageName, PackageNode};
+use turborepo_repository::package_graph::PackageName;
 use turborepo_run::affected_tests::{AffectedTestsContext, Narrowed, PackageScript};
 use turborepo_task_id::TaskId;
-use turborepo_trace::{Repo, RunnerSelection, Script};
+use turborepo_trace::{Changes, Repo, RunnerRun, Script};
 use turborepo_types::{TEST_SELECTION_ENV_VAR, TestSelection};
+
+use super::affected_test_gaps;
 
 /// The package of the runner plugins.
 const PLUGIN_PACKAGE: &str = "@turbo/trace";
@@ -89,32 +98,68 @@ const MANY_TASKS: usize = 10;
 /// A document nothing wrote or read for this long is removed.
 const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The version of the document of a task: the `--for-runners` document of
+/// `turbo trace affected` (version 2) with the run it was made for.
+const DOCUMENT_VERSION: u32 = 3;
+
 /// A task whose script starts a test runner that loads the plugin.
 pub(crate) struct RunnerTask<'a> {
     pub(crate) id: &'a TaskId<'static>,
-    /// `jest`, `vitest`: the frameworks of `turbo trace` whose tests it runs.
-    pub(crate) frameworks: Vec<String>,
+    /// The runs of the script that the selection speaks for: one for each
+    /// framework of `turbo trace` (`jest`, `vitest`) whose tests it runs.
+    pub(crate) runs: Vec<RunnerRun>,
     /// The directory of the task's package, relative to the repository root
     /// and `/`-separated (empty: the root).
-    dir: String,
-    script: &'a PackageScript<'a>,
+    pub(crate) dir: String,
+    pub(crate) script: &'a PackageScript<'a>,
+}
+
+/// What a document says of the run it was made for, for one runner. The
+/// plugin of that runner compares it with the run it is in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Assumptions {
+    /// The directory the runner starts in: that of the task's package,
+    /// relative to the repository root (empty: the root).
+    cwd: String,
+    /// The configuration file the runner reads, relative to the repository
+    /// root.
+    config: String,
+    /// The modules preloaded into the runner (`node --require`), relative
+    /// to the repository root. The selection knows of none.
+    preloads: Vec<String>,
+}
+
+/// The selection of one task, as the plugins of its runners read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskDocument {
+    version: u32,
+    run_all: bool,
+    /// For each runner of the task that may drop test files: the
+    /// directories below which it runs every test all the same (none). A
+    /// runner without an entry runs every test.
+    run_whole: BTreeMap<String, Vec<String>>,
+    /// The selected test files, relative to the repository root.
+    files: Vec<String>,
+    /// The known test files that are not selected.
+    unselected: Vec<String>,
+    total: usize,
+    /// For each runner of `run_whole`: the run the selection was made for.
+    assumptions: BTreeMap<String, Assumptions>,
 }
 
 /// The tasks of `scripts` whose runner applies a selection: see the module
-/// docs. Empty, with nothing read, when no package declares the plugins and
-/// when the run has pass-through arguments.
+/// docs. Empty, with nothing read, when no package declares the plugins,
+/// and with no configuration read when `changes` are read and hold no
+/// change: there is no selection to hand a task then.
 pub(crate) fn runner_tasks<'a>(
     cx: &AffectedTestsContext<'_>,
     repo: &Repo<'_>,
+    changes: &Changes,
     scripts: &'a [PackageScript<'a>],
 ) -> Vec<RunnerTask<'a>> {
     if scripts.is_empty() {
-        return Vec::new();
-    }
-    if !cx.pass_through_args.is_empty() {
-        tracing::debug!(
-            "affected tests: the run has pass-through arguments; the scripts run as they are"
-        );
         return Vec::new();
     }
     let declared = std::iter::once(PackageName::Root)
@@ -147,15 +192,16 @@ pub(crate) fn runner_tasks<'a>(
         })
         .collect();
     // Synchronous file reads, on several threads.
-    let runs =
-        turborepo_rayon_compat::block_in_place(|| turborepo_trace::selection_runs(repo, &asked));
+    let runs = turborepo_rayon_compat::block_in_place(|| {
+        turborepo_trace::selection_runs(repo, changes, &asked)
+    });
     let mut tasks: Vec<RunnerTask<'a>> = located
         .iter()
         .zip(runs)
         .filter_map(|((task, dir), runs)| {
             Some(RunnerTask {
                 id: task.id,
-                frameworks: runs?.frameworks,
+                runs: runs?.runs,
                 dir: dir.clone(),
                 script: task,
             })
@@ -240,64 +286,11 @@ fn declares(env: &[String], name: &str) -> bool {
     })
 }
 
-/// File names that steer what every test of a package, or of the
-/// repository, runs with: the manifests, the lockfiles of the JavaScript
-/// package managers, and turbo's configuration.
-const STEERING_FILES: &[&str] = &[
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-    "turbo.json",
-    "turbo.jsonc",
-];
-
-/// The first of the changed paths that is one of [`STEERING_FILES`], in any
-/// directory. With such a change (another version of the runner, another
-/// script, another task configuration) the scripts run as they are.
-pub(crate) fn steering_change(changed_paths: &[String]) -> Option<&str> {
-    changed_paths
-        .iter()
-        .map(String::as_str)
-        .find(|path| STEERING_FILES.contains(&path.rsplit(['/', '\\']).next().unwrap_or(path)))
-}
-
-/// File names and extensions of documentation and of settings of git and
-/// editors: a change of one, with no reader in the graph, is no reason to
-/// run every test.
-const NOT_READ_BY_TESTS: &[&str] = &[
-    ".md",
-    ".mdx",
-    ".txt",
-    ".rst",
-    "LICENSE",
-    "NOTICE",
-    "CODEOWNERS",
-    ".gitignore",
-    ".gitattributes",
-    ".editorconfig",
-];
-
-/// Whether a changed file that the graph knows no reader of can still be
-/// read by a test run: every file but those of [`NOT_READ_BY_TESTS`]. The
-/// configuration of a tool the trace does not model (`babel.config.js`,
-/// `.swcrc`, `.npmrc`, `.env`) is such a file.
-fn unmodelled(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    !NOT_READ_BY_TESTS
-        .iter()
-        .any(|known| name == *known || (known.starts_with('.') && name.ends_with(known)))
-}
-
 /// The directories of the repository's packages, for the nearest package
 /// of a path.
-struct PackageDirs {
+pub(crate) struct PackageDirs {
     /// Directory (relative, `/`-separated) to package name.
-    names: BTreeMap<String, PackageName>,
+    pub(crate) names: BTreeMap<String, PackageName>,
 }
 
 impl PackageDirs {
@@ -314,7 +307,7 @@ impl PackageDirs {
 
     /// The directory of the nearest package around `path` (empty: the root
     /// package).
-    fn nearest<'p>(&self, path: &'p str) -> &'p str {
+    pub(crate) fn nearest<'p>(&self, path: &'p str) -> &'p str {
         let mut directory = path;
         while let Some((parent, _)) = directory.rsplit_once('/') {
             if self.names.contains_key(parent) {
@@ -324,86 +317,6 @@ impl PackageDirs {
         }
         ""
     }
-
-    /// The directories of the packages that `task` takes results of: the
-    /// packages its package depends on when it depends on tasks of them
-    /// (`^build`), and the packages of the tasks it names (`ui#build`).
-    fn upstream(&self, cx: &AffectedTestsContext<'_>, task: &RunnerTask<'_>) -> BTreeSet<&str> {
-        let definition = task.script.definition;
-        let own = PackageName::from(task.id.package());
-        let mut packages: std::collections::HashSet<PackageName> = definition
-            .task_dependencies
-            .iter()
-            .filter_map(|dependency| dependency.as_inner().package())
-            .map(PackageName::from)
-            .collect();
-        if !definition.topological_dependencies.is_empty() {
-            packages.extend(
-                cx.package_graph
-                    .dependencies(&PackageNode::Workspace(own.clone()))
-                    .into_iter()
-                    .filter_map(|node| match node {
-                        PackageNode::Workspace(name) => Some(name.clone()),
-                        PackageNode::Root => None,
-                    }),
-            );
-        }
-        packages.remove(&own);
-        self.names
-            .iter()
-            .filter(|(_, name)| packages.contains(name))
-            .map(|(directory, _)| directory.as_str())
-            .collect()
-    }
-}
-
-/// Why `task` runs every test although the selection is made, if it does:
-/// a change the selection cannot speak for.
-///
-/// - A changed file that nothing in the graph reads, where a tool can read it
-///   without an import ([`unmodelled`]): a file directly in the task's package
-///   directory or in the root directory (`babel.config.js`, `.swcrc`, `.env`),
-///   and a file anywhere in the package that is no source file of the graph (a
-///   data file). A source file further down that no test loads is not one: a
-///   page, a script.
-/// - A changed file of a package whose task results the task takes (a
-///   `dependsOn` of `^build`): a test can load what that task builds, and the
-///   graph follows source files, not build outputs.
-fn left_alone(
-    cx: &AffectedTestsContext<'_>,
-    selection: &turborepo_trace::AffectedTests,
-    packages: &PackageDirs,
-    task: &RunnerTask<'_>,
-) -> Option<String> {
-    // Directly in the root directory, or directly in the task's package.
-    let at_the_top = |path: &str| match path.rsplit_once('/') {
-        None => true,
-        Some((directory, _)) => directory == task.dir,
-    };
-    let unread = selection
-        .unmatched_changes
-        .iter()
-        .filter(|path| at_the_top(path) || packages.nearest(path) == task.dir)
-        .chain(
-            selection
-                .unread_changes
-                .iter()
-                .filter(|path| at_the_top(path)),
-        )
-        .find(|path| unmodelled(path));
-    if let Some(path) = unread {
-        return Some(format!("{path} changed, and nothing says what reads it"));
-    }
-    let upstream = packages.upstream(cx, task);
-    if upstream.is_empty() {
-        return None;
-    }
-    selection
-        .changed_paths
-        .iter()
-        .map(|path| packages.nearest(path))
-        .find(|directory| upstream.contains(directory))
-        .map(|directory| format!("it depends on a task of {directory}, which has changes"))
 }
 
 /// Narrows `tasks` with `selection`, and says so. A task that is left out
@@ -418,12 +331,6 @@ pub(crate) fn narrow(
     if tasks.is_empty() {
         return;
     }
-    if let Some(path) = steering_change(&selection.changed_paths) {
-        note(format!(
-            "affected tests: {path} changed; every test of the jest and vitest tasks runs"
-        ));
-        return;
-    }
     let directory = cx.repo_root.as_std_path().join(SELECTIONS_DIR);
     remove_old_documents(&directory);
     let packages = PackageDirs::new(cx);
@@ -434,14 +341,14 @@ pub(crate) fn narrow(
     let mut none_selected: Vec<(&TaskId<'static>, usize)> = Vec::new();
     let mut every_test: Vec<(&TaskId<'static>, String)> = Vec::new();
     for task in tasks {
-        let Some(document) = index.task_document(&task.id.to_string(), &task.dir) else {
+        let Some(document) = index.task_document(task) else {
             tracing::debug!(
                 "affected tests: no test file of {} can be left out; it runs as it is",
                 task.id
             );
             continue;
         };
-        if let Some(why) = left_alone(cx, selection, &packages, task) {
+        if let Some(why) = affected_test_gaps::trace_gaps(cx, selection, &packages, task) {
             every_test.push((task.id, why));
             continue;
         }
@@ -520,36 +427,49 @@ impl<'s> SelectionIndex<'s> {
         Self { selection, files }
     }
 
-    /// The selection as the runner of the task `id`, whose package is in
-    /// `dir`, reads it: the test files whose nearest package is that
-    /// package. The test files of a package inside it, or of every package
-    /// for the root, are not listed: the task's runner may collect them
-    /// too, with a configuration of its own, and the selection speaks for
-    /// them as tests of their own package only. A file the document does
-    /// not list always runs.
+    /// The selection as the runners of `task` read it: the test files
+    /// whose nearest package is the task's, and the run of each runner that
+    /// the selection was made for. The test files of a package inside it, or
+    /// of every package for the root, are not listed: the task's runner may
+    /// collect them too, with a configuration of its own, and the selection
+    /// speaks for them as tests of their own package only. A file the
+    /// document does not list always runs.
     ///
     /// `None` when the task runs as it is: every test is selected, the
-    /// package is below a directory whose tests all run, the task is one
-    /// whose tests cannot be mapped to files, or no test file of the package
-    /// is left out.
-    fn task_document(&self, id: &str, dir: &str) -> Option<RunnerSelection> {
+    /// package is below a directory whose tests all run for each of the
+    /// task's runners (a task there starts the runner in a way that cannot
+    /// be mapped to files), or no test file of the package is left out.
+    fn task_document(&self, task: &RunnerTask<'_>) -> Option<TaskDocument> {
         let selection = self.selection;
-        if selection.run_all || selection.uncovered_tasks.iter().any(|task| task.task == id) {
+        if selection.run_all {
             return None;
         }
-        let dir = if dir == "." { "" } else { dir };
+        let dir = if task.dir == "." {
+            ""
+        } else {
+            task.dir.as_str()
+        };
         let prefix = if dir.is_empty() {
             String::new()
         } else {
             format!("{dir}/")
         };
         // A directory that runs whole and holds the package (the empty one
-        // holds every package), or is in it.
-        if selection
-            .run_whole
+        // holds every package), or is in it. A runner the selection has no
+        // list for runs whole.
+        let whole = |framework: &str| {
+            selection.run_whole.get(framework).is_none_or(|whole| {
+                whole.iter().any(|whole| {
+                    prefix.starts_with(whole.as_str()) || whole.starts_with(prefix.as_str())
+                })
+            })
+        };
+        let runs: Vec<&RunnerRun> = task
+            .runs
             .iter()
-            .any(|whole| prefix.starts_with(whole.as_str()) || whole.starts_with(prefix.as_str()))
-        {
+            .filter(|run| !whole(&run.framework))
+            .collect();
+        if runs.is_empty() {
             return None;
         }
         let (files, unselected) = self.files.get(dir)?;
@@ -557,19 +477,35 @@ impl<'s> SelectionIndex<'s> {
             return None;
         }
         let owned = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
-        Some(RunnerSelection {
-            version: 1,
+        Some(TaskDocument {
+            version: DOCUMENT_VERSION,
             run_all: false,
-            run_whole: Vec::new(),
+            run_whole: runs
+                .iter()
+                .map(|run| (run.framework.clone(), Vec::new()))
+                .collect(),
             total: files.len() + unselected.len(),
             files: owned(files),
             unselected: owned(unselected),
+            assumptions: runs
+                .iter()
+                .map(|run| {
+                    (
+                        run.framework.clone(),
+                        Assumptions {
+                            cwd: dir.to_owned(),
+                            config: run.config.clone(),
+                            preloads: Vec::new(),
+                        },
+                    )
+                })
+                .collect(),
         })
     }
 }
 
 /// Writes `document` into `directory`, named by the digest of its bytes.
-fn write_document(directory: &Path, document: &RunnerSelection) -> std::io::Result<TestSelection> {
+fn write_document(directory: &Path, document: &TaskDocument) -> std::io::Result<TestSelection> {
     let mut bytes = serde_json::to_vec(document).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -627,7 +563,7 @@ fn remove_old_documents(directory: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace::{AffectedTest, Reason, UncoveredTask};
+    use turborepo_trace::{AffectedTest, Reason};
 
     use super::*;
 
@@ -646,7 +582,10 @@ mod tests {
             items,
             uncovered_tasks: Vec::new(),
             run_all: false,
-            run_whole: Vec::new(),
+            run_whole: ["jest", "vitest", "node-test"]
+                .into_iter()
+                .map(|runner| (runner.to_owned(), Vec::new()))
+                .collect(),
             unselected: unselected.iter().map(|path| (*path).to_owned()).collect(),
             changed_paths: Vec::new(),
             unmatched_changes: Vec::new(),
@@ -671,12 +610,57 @@ mod tests {
         }
     }
 
+    /// The document of the task `id` in `dir`, whose script starts
+    /// `framework` with the configuration file of its package.
+    fn document_of(
+        selection: &turborepo_trace::AffectedTests,
+        id: &str,
+        dir: &str,
+        frameworks: &[&str],
+    ) -> Option<TaskDocument> {
+        let id = TaskId::try_from(id).unwrap().into_owned();
+        let definition = turborepo_types::TaskDefinition::default();
+        let script = PackageScript {
+            id: &id,
+            script: "test",
+            definition: &definition,
+        };
+        let task = RunnerTask {
+            id: &id,
+            runs: frameworks
+                .iter()
+                .map(|framework| RunnerRun {
+                    framework: (*framework).to_owned(),
+                    config: format!("{dir}/{framework}.config.js"),
+                })
+                .collect(),
+            dir: dir.to_owned(),
+            script: &script,
+        };
+        SelectionIndex::new(selection, &package_dirs()).task_document(&task)
+    }
+
     fn task_document(
         selection: &turborepo_trace::AffectedTests,
         id: &str,
         dir: &str,
-    ) -> Option<RunnerSelection> {
-        SelectionIndex::new(selection, &package_dirs()).task_document(id, dir)
+    ) -> Option<TaskDocument> {
+        document_of(selection, id, dir, &["jest"])
+    }
+
+    fn jest_run(dir: &str) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Assumptions>) {
+        (
+            [("jest".to_owned(), Vec::new())].into(),
+            [(
+                "jest".to_owned(),
+                Assumptions {
+                    cwd: dir.to_owned(),
+                    config: format!("{dir}/jest.config.js"),
+                    preloads: Vec::new(),
+                },
+            )]
+            .into(),
+        )
     }
 
     fn sample() -> turborepo_trace::AffectedTests {
@@ -700,12 +684,14 @@ mod tests {
     #[test]
     fn the_document_of_a_task_lists_the_files_of_its_package() {
         let document = task_document(&sample(), "math#test", "packages/math").unwrap();
+        let (run_whole, assumptions) = jest_run("packages/math");
         assert_eq!(
             document,
-            RunnerSelection {
-                version: 1,
+            TaskDocument {
+                version: 3,
                 run_all: false,
-                run_whole: Vec::new(),
+                run_whole,
+                assumptions,
                 files: vec![
                     "packages/math/test/add.test.js".to_owned(),
                     "packages/math/test/mul.test.js".to_owned(),
@@ -753,32 +739,6 @@ mod tests {
             ("packages/math", ""),
         ] {
             assert_eq!(packages.nearest(path), directory, "{path}");
-        }
-    }
-
-    #[test]
-    fn a_changed_file_without_a_reader() {
-        for path in [
-            "packages/math/babel.config.js",
-            "packages/math/.babelrc",
-            ".npmrc",
-            "packages/math/.env.test",
-            "packages/math/data/rates.csv",
-            ".swcrc",
-        ] {
-            assert!(unmodelled(path), "{path}");
-        }
-        for path in [
-            "README.md",
-            "packages/math/README.md",
-            "docs/guide.mdx",
-            "LICENSE",
-            "packages/math/notes.txt",
-            ".gitignore",
-            "packages/math/.gitignore",
-            "CODEOWNERS",
-        ] {
-            assert!(!unmodelled(path), "{path}");
         }
     }
 
@@ -842,45 +802,92 @@ mod tests {
         let mut run_all = sample();
         run_all.run_all = true;
         assert_eq!(task_document(&run_all, "math#test", "packages/math"), None);
-        // The package runs whole: its own directory, one around it, the root.
+        // The package runs whole for its runner: its own directory, one
+        // around it, the root.
         for whole in ["packages/math/", "packages/", ""] {
             let mut selection = sample();
-            selection.run_whole = vec![whole.to_owned()];
+            selection
+                .run_whole
+                .insert("jest".to_owned(), vec![whole.to_owned()]);
             assert_eq!(
                 task_document(&selection, "math#test", "packages/math"),
                 None,
                 "{whole:?}"
             );
         }
-        // The task's tests cannot be mapped to files.
-        let mut uncovered = sample();
-        uncovered.uncovered_tasks = vec![UncoveredTask {
-            task: "math#test".to_owned(),
-            package: "math".to_owned(),
-            description: String::new(),
-        }];
+        // A runner the selection has no list for.
+        let mut unlisted = sample();
+        unlisted.run_whole.remove("jest");
+        assert_eq!(task_document(&unlisted, "math#test", "packages/math"), None);
+    }
+
+    /// A directory that runs whole for another runner (a Playwright script
+    /// next to the jest script, a `node --test` script the selection cannot
+    /// map) leaves the runs of jest and vitest to their plugins.
+    #[test]
+    fn a_directory_that_runs_whole_for_another_runner_is_narrowed() {
+        for whole in ["packages/math/", ""] {
+            let mut selection = sample();
+            for runner in ["playwright", "node-test"] {
+                selection
+                    .run_whole
+                    .insert(runner.to_owned(), vec![whole.to_owned()]);
+            }
+            let document = task_document(&selection, "math#test", "packages/math").unwrap();
+            assert_eq!(document.unselected, ["packages/math/test/sub.test.js"]);
+        }
+    }
+
+    /// A script that starts two runners: each has its entry, and the one
+    /// whose directory runs whole has none, so its plugin keeps every file.
+    #[test]
+    fn a_task_of_two_runners_has_an_entry_for_each_that_may_be_narrowed() {
+        let both =
+            document_of(&sample(), "math#test", "packages/math", &["jest", "vitest"]).unwrap();
         assert_eq!(
-            task_document(&uncovered, "math#test", "packages/math"),
-            None
+            both.run_whole.keys().collect::<Vec<_>>(),
+            ["jest", "vitest"]
         );
+        assert_eq!(
+            both.assumptions.keys().collect::<Vec<_>>(),
+            ["jest", "vitest"]
+        );
+        let mut selection = sample();
+        selection
+            .run_whole
+            .insert("vitest".to_owned(), vec!["packages/math/".to_owned()]);
+        let one = document_of(
+            &selection,
+            "math#test",
+            "packages/math",
+            &["jest", "vitest"],
+        )
+        .unwrap();
+        assert_eq!(one.run_whole.keys().collect::<Vec<_>>(), ["jest"]);
+        assert_eq!(one.assumptions.keys().collect::<Vec<_>>(), ["jest"]);
     }
 
     #[test]
     fn a_directory_that_runs_whole_elsewhere_or_below() {
         let mut selection = sample();
-        selection.run_whole = vec![
-            "apps/legacy/".to_owned(),
-            "packages/math/vendor/".to_owned(),
-        ];
+        selection.run_whole.insert(
+            "jest".to_owned(),
+            vec![
+                "apps/legacy/".to_owned(),
+                "packages/math/vendor/".to_owned(),
+            ],
+        );
         // A directory in the package that runs whole: the package does.
         assert_eq!(
             task_document(&selection, "math#test", "packages/math"),
             None
         );
         // `packages/math-extra` is not below `packages/math`.
-        selection.run_whole = vec!["packages/math-extra/".to_owned()];
+        selection
+            .run_whole
+            .insert("jest".to_owned(), vec!["packages/math-extra/".to_owned()]);
         let document = task_document(&selection, "math#test", "packages/math").unwrap();
-        assert!(document.run_whole.is_empty());
+        assert_eq!(document.run_whole["jest"], Vec::<String>::new());
     }
 
     #[test]
@@ -889,34 +896,6 @@ mod tests {
         let document = task_document(&none, "math#test", "packages/math").unwrap();
         assert!(document.files.is_empty());
         assert_eq!(document.total, 1);
-    }
-
-    #[test]
-    fn a_changed_file_that_steers_every_test() {
-        let paths = |paths: &[&str]| -> Vec<String> {
-            paths.iter().map(|path| (*path).to_owned()).collect()
-        };
-        for path in [
-            "package.json",
-            "packages/math/package.json",
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "yarn.lock",
-            "bun.lock",
-            "turbo.json",
-            "apps/web/turbo.jsonc",
-        ] {
-            let changed = paths(&["packages/math/src/add.js", path]);
-            assert_eq!(steering_change(&changed), Some(path), "{path}");
-        }
-        let changed = paths(&[
-            "packages/math/src/add.js",
-            "packages/math/src/package.json.js",
-            "docs/turbo.json.md",
-            "packages/math/tsconfig.json",
-        ]);
-        assert_eq!(steering_change(&changed), None);
-        assert_eq!(steering_change(&[]), None);
     }
 
     #[test]
@@ -937,9 +916,10 @@ mod tests {
         let text = fs::read_to_string(&first.path).unwrap();
         assert_eq!(
             text,
-            "{\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[\"packages/math/test/add.\
-             test.js\",\"packages/math/test/mul.test.js\"],\"unselected\":[\"packages/math/test/\
-             sub.test.js\"],\"total\":3}\n"
+            "{\"version\":3,\"runAll\":false,\"runWhole\":{\"jest\":[]},\"files\":[\"packages/\
+             math/test/add.test.js\",\"packages/math/test/mul.test.js\"],\"unselected\":[\"\
+             packages/math/test/sub.test.js\"],\"total\":3,\"assumptions\":{\"jest\":{\"cwd\":\"\
+             packages/math\",\"config\":\"packages/math/jest.config.js\",\"preloads\":[]}}}\n"
         );
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
     }

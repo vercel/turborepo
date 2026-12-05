@@ -11,9 +11,10 @@
 //! A crate with one selected test runs all of its tests: the selection is by
 //! test file, the narrowing by crate.
 //!
-//! A script of a package keeps its command. When it starts jest or vitest
-//! and the runner loads the plugin of `@turbo/trace`, the task is handed its
-//! selected test files, and it does not run when it has none
+//! A script of a package keeps its command and always runs. When it starts
+//! jest or vitest and the runner loads the plugin of `@turbo/trace`, the
+//! task is handed its selected test files and the run they were selected
+//! for, which the plugin compares with its own
 //! ([`super::affected_test_runners`]).
 //!
 //! Every other task runs as it is. So does every task when there is nothing
@@ -94,21 +95,27 @@ impl AffectedTests for TraceAffectedTests {
             root_turbo_json: cx.root_turbo_json,
             cache_dir: cx.cache_dir,
         };
-        // The scripts whose test runner applies a selection itself.
         let started = std::time::Instant::now();
-        let mut runners = affected_test_runners::runner_tasks(cx, &repo, scripts);
+        let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+        let changes = Changes::Scm {
+            base: env_ref("TURBO_SCM_BASE"),
+            head: env_ref("TURBO_SCM_HEAD"),
+        };
+        // A selection of the user's: the runners read that one, and its
+        // digest says what they run. Else the scripts whose test runner
+        // applies a selection itself.
+        let runners = if let Some(path) = affected_test_runners::user_selection_path() {
+            affected_test_runners::user_selection(cx, &path, scripts, &mut narrowed);
+            Vec::new()
+        } else {
+            affected_test_runners::runner_tasks(cx, &repo, &changes, scripts)
+        };
         tracing::debug!(
             "affected tests: {} of {} scripts start a runner with the plugin ({:?})",
             runners.len(),
             scripts.len(),
             started.elapsed()
         );
-        // A selection of the user's: the runners read that one, and its
-        // digest says what they run.
-        if let Some(path) = affected_test_runners::user_selection_path() {
-            affected_test_runners::user_selection(cx, &path, scripts, &mut narrowed);
-            runners.clear();
-        }
         if cargo.is_empty() && runners.is_empty() {
             return narrowed;
         }
@@ -117,17 +124,13 @@ impl AffectedTests for TraceAffectedTests {
         if !cargo.is_empty() {
             tests.push(CARGO_TEST.to_owned());
         }
-        for framework in runners.iter().flat_map(|task| &task.frameworks) {
-            if !tests.contains(framework) {
-                tests.push(framework.clone());
+        for run in runners.iter().flat_map(|task| &task.runs) {
+            if !tests.contains(&run.framework) {
+                tests.push(run.framework.clone());
             }
         }
-        let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
         let request = AffectedRequest {
-            changes: Changes::Scm {
-                base: env_ref("TURBO_SCM_BASE"),
-                head: env_ref("TURBO_SCM_HEAD"),
-            },
+            changes,
             tests,
             strict: false,
             packages: None,
