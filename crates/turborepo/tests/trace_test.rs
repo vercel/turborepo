@@ -2236,6 +2236,286 @@ fn a_base_that_moved_on_is_compared_at_the_merge_base() {
     assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[JEST_GREET]);
 }
 
+// ---------------------------------------------------------------------------
+// A runner declared in the root manifest alone, and a task's definition in
+// `turbo.json`.
+
+/// The jest fixture with jest declared in the root manifest alone and
+/// installed there (`node_modules/jest`, which git ignores): the packages
+/// run the root's jest.
+#[cfg(unix)]
+fn root_jest_fixture() -> tempfile::TempDir {
+    let dir = fixture("trace_jest");
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{
+  "name": "trace-jest",
+  "private": true,
+  "packageManager": "npm@10.5.0",
+  "workspaces": ["packages/*"],
+  "devDependencies": {
+    "jest": "29.7.0"
+  }
+}
+"#,
+    );
+    for (name, extra) in [
+        ("math", ""),
+        ("app", ",\n  \"dependencies\": { \"math\": \"*\" }"),
+    ] {
+        write(
+            &format!("packages/{name}/package.json"),
+            &format!(
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \
+                 \"main\": \"src/index.js\",\n  \"scripts\": {{ \"test\": \"jest\" }}{extra}\n}}\n"
+            ),
+        );
+    }
+    write("package-lock.json", &root_jest_lockfile("29.7.0"));
+    write(
+        "node_modules/jest/package.json",
+        "{ \"name\": \"jest\", \"version\": \"29.7.0\", \"main\": \"build/index.js\" }\n",
+    );
+    write("node_modules/jest/build/index.js", "module.exports = {};\n");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "jest at the root"]);
+    dir
+}
+
+/// The lockfile of [`root_jest_fixture`] with jest at `version`.
+#[cfg(unix)]
+fn root_jest_lockfile(version: &str) -> String {
+    format!(
+        r#"{{
+  "name": "trace-jest",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{
+      "name": "trace-jest",
+      "workspaces": ["packages/*"],
+      "devDependencies": {{
+        "jest": "{version}"
+      }}
+    }},
+    "node_modules/app": {{
+      "resolved": "packages/app",
+      "link": true
+    }},
+    "node_modules/jest": {{
+      "version": "{version}",
+      "resolved": "https://registry.npmjs.org/jest/-/jest-{version}.tgz",
+      "dev": true
+    }},
+    "node_modules/math": {{
+      "resolved": "packages/math",
+      "link": true
+    }},
+    "packages/app": {{
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {{
+        "math": "*"
+      }}
+    }},
+    "packages/math": {{
+      "name": "math",
+      "version": "1.0.0"
+    }}
+  }}
+}}
+"#
+    )
+}
+
+#[cfg(unix)]
+const JEST_ALL: [&str; 4] = [JEST_GREET, JEST_TOTAL, JEST_ADD, JEST_MUL];
+
+/// The selected tests with the kind of their reason, for the working tree
+/// against HEAD.
+#[cfg(unix)]
+fn selected_with_reasons(dir: &Path, args: &[&str]) -> BTreeMap<String, String> {
+    let output = trace(
+        dir,
+        &[&["affected", "--base", "HEAD", "--json"][..], args].concat(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().unwrap().to_owned(),
+                item["reason"]["__typename"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The version of a runner that only the root manifest declares changes: in
+/// the lockfile while the installed package is still the old one, in the
+/// lockfile with the new one installed, and in the root manifest alone. Each
+/// selects the tests of every package that runs the root's jest, also under
+/// `--strict`.
+#[cfg(unix)]
+#[test]
+fn a_runner_declared_at_the_root_selects_the_tests_of_the_packages_that_run_it() {
+    let dir = root_jest_fixture();
+    let restore = || git(dir.path(), &["checkout", "--quiet", "."]);
+    let installed = dir.path().join("node_modules/jest/package.json");
+    let installed_at = |version: &str| {
+        fs::write(
+            &installed,
+            format!(
+                "{{ \"name\": \"jest\", \"version\": \"{version}\", \"main\": \"build/index.js\" \
+                 }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let all = |selected: &BTreeMap<String, String>, what: &str| {
+        assert_eq!(
+            selected.keys().map(String::as_str).collect::<Vec<_>>(),
+            JEST_ALL,
+            "{what}: {selected:?}"
+        );
+    };
+    // Nothing changed: nothing is selected.
+    assert!(selected_with_reasons(dir.path(), &[]).is_empty());
+
+    // The lockfile, with the old jest still installed.
+    fs::write(
+        dir.path().join("package-lock.json"),
+        root_jest_lockfile("29.7.1"),
+    )
+    .unwrap();
+    for args in [&[][..], &["--strict"][..]] {
+        all(
+            &selected_with_reasons(dir.path(), args),
+            "the lockfile, not installed",
+        );
+    }
+    // The lockfile, and the new jest installed.
+    installed_at("29.7.1");
+    all(
+        &selected_with_reasons(dir.path(), &[]),
+        "the lockfile, installed",
+    );
+    installed_at("29.7.0");
+    restore();
+
+    // The root manifest alone.
+    edit(dir.path(), "package.json", "29.7.0", "29.6.0");
+    for args in [&[][..], &["--strict"][..]] {
+        all(
+            &selected_with_reasons(dir.path(), args),
+            "the root manifest",
+        );
+    }
+    restore();
+
+    // A package that declares the runner itself does not run the root's: a
+    // change of the root manifest's range selects the tests of the others.
+    edit(
+        dir.path(),
+        "packages/math/package.json",
+        "\"private\": true,",
+        "\"private\": true,\n  \"devDependencies\": { \"jest\": \"28.1.3\" },",
+    );
+    let nested = dir.path().join("packages/math/node_modules/jest");
+    fs::create_dir_all(nested.join("build")).unwrap();
+    fs::write(
+        nested.join("package.json"),
+        "{ \"name\": \"jest\", \"version\": \"28.1.3\", \"main\": \"build/index.js\" }\n",
+    )
+    .unwrap();
+    fs::write(nested.join("build/index.js"), "module.exports = {};\n").unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "math has its own jest"],
+    );
+    edit(dir.path(), "package.json", "29.7.0", "29.6.0");
+    let selected = selected_with_reasons(dir.path(), &[]);
+    assert_eq!(
+        selected.keys().map(String::as_str).collect::<Vec<_>>(),
+        [JEST_GREET, JEST_TOTAL],
+        "{selected:?}"
+    );
+}
+
+/// A change of a test task's definition in `turbo.json` (the variables it
+/// gets, what it depends on, what it reads) selects the tests the task
+/// starts, as `turbo run` runs the task again. A change of another task, or
+/// of how turbo shows a run, selects none.
+#[cfg(unix)]
+#[test]
+fn a_changed_task_definition_in_turbo_json_selects_the_tests_of_the_task() {
+    let dir = fixture("trace_jest");
+    let config = |text: &str| fs::write(dir.path().join("turbo.json"), text).unwrap();
+    let task_changed = |what: &str| {
+        let selected = selected_with_reasons(dir.path(), &[]);
+        assert_eq!(
+            selected.keys().map(String::as_str).collect::<Vec<_>>(),
+            JEST_ALL,
+            "{what}: {selected:?}"
+        );
+        for (path, reason) in &selected {
+            assert_eq!(reason, "TaskChanged", "{what}: {path}");
+        }
+    };
+    let nothing = |what: &str| {
+        let selected = selected_with_reasons(dir.path(), &[]);
+        assert!(selected.is_empty(), "{what}: {selected:?}");
+    };
+    let schema = "\"$schema\": \"https://turborepo.dev/schema.json\"";
+    for (what, tasks) in [
+        ("env", r#""test": { "env": ["API_URL"] }"#),
+        ("dependsOn", r#""test": { "dependsOn": ["^build"] }"#),
+        ("inputs", r#""test": { "inputs": ["src/**", "test/**"] }"#),
+        ("passThroughEnv", r#""test": { "passThroughEnv": ["CI"] }"#),
+        (
+            "a package's entry",
+            r#""test": {}, "math#test": { "env": ["A"] }"#,
+        ),
+    ] {
+        config(&format!(
+            "{{\n  {schema},\n  \"tasks\": {{ {tasks} }}\n}}\n"
+        ));
+        task_changed(what);
+    }
+    // The variables of every task.
+    config(&format!(
+        "{{\n  {schema},\n  \"globalEnv\": [\"NODE_ENV\"],\n  \"tasks\": {{ \"test\": {{}} \
+         }}\n}}\n"
+    ));
+    task_changed("globalEnv");
+    // The reason names the config.
+    let output = trace(dir.path(), &["affected", "--base", "HEAD", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["affectedTests"]["items"][0]["reason"]["filePath"], "turbo.json",
+        "{json}"
+    );
+    // Another task, formatting, and how turbo shows the run: no test task changed.
+    config(&format!(
+        "{{\n  {schema},\n  \"tasks\": {{ \"test\": {{}}, \"lint\": {{ \"env\": [\"A\"] }} \
+         }}\n}}\n"
+    ));
+    nothing("another task");
+    config(
+        "{ \"$schema\": \"https://turbo.build/schema.json\", \"ui\": \"tui\", \"tasks\": { \
+         \"test\": {  } } }\n",
+    );
+    nothing("the schema and the ui");
+}
+
 /// The configuration `turbo trace` ships in, in a pull request's CI run: no
 /// debug variable, the base from GitHub Actions (`GITHUB_BASE_REF`) resolved by
 /// turbo's SCM layer and compared at the merge base, the caches in the user's
