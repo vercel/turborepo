@@ -79,6 +79,12 @@ function recordPublishes() {
   );
 }
 
+function trustAll() {
+  return mock.fn((_packageNames: Array<string>) =>
+    Promise.resolve("verified" as const)
+  );
+}
+
 describe("packRelease", () => {
   it("builds and packs every package", async () => {
     const { root, run, pack } = await packFixture();
@@ -96,7 +102,8 @@ describe("packRelease", () => {
         "--filter=@turbo/gen",
         "--filter=eslint-plugin-turbo",
         "--filter=eslint-config-turbo",
-        "--filter=@turbo/types"
+        "--filter=@turbo/types",
+        "--filter=@turbo/trace"
       ]
     ]);
     assert.deepEqual(
@@ -142,7 +149,10 @@ describe("publishRelease", () => {
 
     await publishRelease({
       tarballsDir,
-      dependencies: { publishWithRetries: publish }
+      dependencies: {
+        publishWithRetries: publish,
+        verifyTrustedPublishers: trustAll()
+      }
     });
 
     const published = publish.mock.calls.map(({ arguments: args }) => args[0]);
@@ -175,9 +185,53 @@ describe("publishRelease", () => {
     await publishRelease({
       tarballsDir,
       skipPublish: true,
-      dependencies: { publishWithRetries: publish }
+      dependencies: {
+        publishWithRetries: publish,
+        verifyTrustedPublishers: trustAll()
+      }
     });
 
+    assert.equal(publish.mock.callCount(), 0);
+  });
+
+  it("checks the trusted publisher of every package, also during a dry run", async () => {
+    const { tarballsDir } = await packFixture();
+
+    for (const skipPublish of [false, true]) {
+      const verify = trustAll();
+      await publishRelease({
+        tarballsDir,
+        skipPublish,
+        dependencies: {
+          publishWithRetries: recordPublishes(),
+          verifyTrustedPublishers: verify
+        }
+      });
+
+      assert.deepEqual(
+        verify.mock.calls.map(({ arguments: args }) => args[0]),
+        [releasePackageNames()]
+      );
+    }
+  });
+
+  it("publishes nothing when npm would refuse one of the packages", async () => {
+    const { tarballsDir } = await packFixture();
+    const publish = recordPublishes();
+
+    await assert.rejects(
+      publishRelease({
+        tarballsDir,
+        dependencies: {
+          publishWithRetries: publish,
+          verifyTrustedPublishers: () =>
+            Promise.reject(
+              new Error("not a trusted publisher of: @turbo/trace")
+            )
+        }
+      }),
+      /not a trusted publisher of: @turbo\/trace/
+    );
     assert.equal(publish.mock.callCount(), 0);
   });
 
@@ -189,7 +243,10 @@ describe("publishRelease", () => {
     await assert.rejects(
       publishRelease({
         tarballsDir,
-        dependencies: { publishWithRetries: publish }
+        dependencies: {
+          publishWithRetries: publish,
+          verifyTrustedPublishers: trustAll()
+        }
       }),
       /turbo-1\.2\.3\.tgz does not match the integrity recorded for turbo/
     );
