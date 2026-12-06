@@ -336,3 +336,52 @@ emptyTasksRuleTester.run(
     ]
   }
 );
+
+// Test that the `global` block is read when `futureFlags.globalConfiguration` is enabled
+const globalConfigurationCwd = path.join(
+  __dirname,
+  "../../../../__fixtures__/configs/global-configuration"
+);
+const globalConfigurationOptions = () => ({
+  options: [{ cwd: globalConfigurationCwd }]
+});
+
+const globalConfigurationRuleTester = new RuleTester({
+  languageOptions: { ecmaVersion: 2020, sourceType: "script" }
+});
+
+globalConfigurationRuleTester.run(
+  `${RULES.noUndeclaredEnvVars} (futureFlags.globalConfiguration)`,
+  rule,
+  {
+    valid: [
+      {
+        code: "var x = process.env.GLOBAL_BLOCK_ENV_KEY;",
+        ...globalConfigurationOptions()
+      },
+      {
+        code: "var x = process.env.NODE_ENV;",
+        ...globalConfigurationOptions()
+      },
+      {
+        code: "var x = process.env.GLOBAL_BLOCK_PASS_THROUGH_TOKEN;",
+        ...globalConfigurationOptions()
+      },
+      {
+        code: "var x = process.env.TASK_ENV_KEY;",
+        ...globalConfigurationOptions()
+      }
+    ],
+    invalid: [
+      {
+        code: "var x = process.env.NOT_DECLARED;",
+        ...globalConfigurationOptions(),
+        errors: [
+          {
+            message: "NOT_DECLARED is not listed as a dependency in turbo.json"
+          }
+        ]
+      }
+    ]
+  }
+);
