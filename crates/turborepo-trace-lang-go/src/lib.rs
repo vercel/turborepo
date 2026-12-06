@@ -146,18 +146,124 @@ pub struct GoOptions {
     pub workspace: Option<bool>,
 }
 
+/// What of the machine a Go trace depends on besides the tree and the
+/// options: the values that unset [`GoOptions`] fall back to, and what the
+/// installed toolchain knows beyond the bundled standard library list.
+///
+/// Read once per language ([`Environment::of`]) and named in
+/// [`Language::config_key`] ([`Environment::key`]), so a graph built in one
+/// environment is not reused in another: without it, installing or removing a
+/// toolchain, or setting `GOFLAGS`, changed what a fresh graph holds while a
+/// stored one kept its old answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment {
+    /// `GOROOT` ([`GoOptions::goroot`]): where it is. No part of the key: a
+    /// toolchain at another place that holds the same packages gives the same
+    /// graph.
+    pub goroot: Option<PathBuf>,
+    /// The standard library packages of that `GOROOT` that the bundled list
+    /// does not hold ([`modules::extra_std`]), sorted. Empty without a
+    /// toolchain and with one the list covers, so the two give the same graph;
+    /// an import of a package that only a newer toolchain holds resolves with
+    /// it and stays unresolved (an open uncertainty, never a smaller answer)
+    /// without it.
+    pub extra_std: Arc<Vec<String>>,
+    /// `CGO_ENABLED` ([`GoOptions::cgo`], else the environment); `None` is
+    /// Go's default for the target.
+    pub cgo: Option<bool>,
+    /// Build tags: [`GoOptions::tags`] and the `-tags=` of `GOFLAGS`.
+    pub tags: Vec<String>,
+    /// Vendoring: [`GoOptions::vendor`], else the `-mod=` of `GOFLAGS`.
+    pub vendor: VendorMode,
+    /// Whether `go.work` files count: [`GoOptions::workspace`], else unless
+    /// `GOWORK=off`.
+    pub workspace: bool,
+}
+
+impl Environment {
+    /// The environment of this process for `opts`.
+    pub fn of(opts: &GoOptions) -> Self {
+        let cgo = opts
+            .cgo
+            .or_else(|| match std::env::var("CGO_ENABLED").ok().as_deref() {
+                Some("0") => Some(false),
+                Some("1") => Some(true),
+                _ => None,
+            });
+        let mut tags = opts.tags.clone();
+        let mut vendor = opts.vendor;
+        if let Ok(flags) = std::env::var("GOFLAGS") {
+            for f in flags.split_ascii_whitespace() {
+                if let Some(t) = f.strip_prefix("-tags=") {
+                    tags.extend(t.split(',').filter(|t| !t.is_empty()).map(String::from));
+                }
+                if opts.vendor == VendorMode::Auto {
+                    match f {
+                        "-mod=vendor" => vendor = VendorMode::On,
+                        "-mod=mod" | "-mod=readonly" => vendor = VendorMode::Off,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let goroot = match &opts.goroot {
+            GoRoot::Auto => modules::default_goroot(),
+            GoRoot::Path(p) => Some(turborepo_trace_core::fs::normalize(p)),
+            GoRoot::None => None,
+        };
+        let extra_std = goroot
+            .as_deref()
+            .map(modules::extra_std)
+            .unwrap_or_default();
+        let workspace = opts
+            .workspace
+            .unwrap_or_else(|| std::env::var("GOWORK").map_or(true, |v| v != "off"));
+        Environment {
+            goroot,
+            extra_std,
+            cgo,
+            tags,
+            vendor,
+            workspace,
+        }
+    }
+
+    /// What of the environment decides a graph, for
+    /// [`Language::config_key`]: everything but the place of the toolchain.
+    pub fn key(&self) -> String {
+        format!(
+            "std+{:?} cgo={:?} tags={:?} mod={:?} work={}",
+            self.extra_std, self.cgo, self.tags, self.vendor, self.workspace
+        )
+    }
+}
+
 /// The Go language.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GoLanguage {
     opts: Arc<GoOptions>,
+    env: Arc<Environment>,
+}
+
+impl Default for GoLanguage {
+    fn default() -> Self {
+        GoLanguage::new(GoOptions::default())
+    }
 }
 
 impl GoLanguage {
-    /// Go with the given options.
+    /// Go with the given options, in the environment of this process
+    /// ([`Environment::of`]).
     pub fn new(opts: GoOptions) -> Self {
         GoLanguage {
+            env: Arc::new(Environment::of(&opts)),
             opts: Arc::new(opts),
         }
+    }
+
+    /// The environment the language was created in.
+    pub fn environment(&self) -> &Environment {
+        &self.env
     }
 
     /// The options.
@@ -197,10 +303,53 @@ impl Language for GoLanguage {
     }
 
     fn config_key(&self) -> String {
-        format!("facts-{FACTS_VERSION}/{:?}", self.opts)
+        format!("facts-{FACTS_VERSION}/{:?}/{}", self.opts, self.env.key())
     }
 
     fn resolver(&self, project: &ProjectCx<'_>) -> Box<dyn Resolver> {
-        Box::new(GoResolver::new(project, &self.opts))
+        Box::new(GoResolver::with_environment(project, &self.opts, &self.env))
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    /// The key names what the toolchain adds to the bundled list, not where
+    /// the toolchain is: no toolchain and one the list covers are the same
+    /// environment.
+    #[test]
+    fn the_key_names_what_a_toolchain_adds() {
+        let goroot = |packages: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for package in ["fmt", "syscall/js", "internal/abi", "cmd/go"]
+                .iter()
+                .chain(packages)
+            {
+                let src = dir.path().join("src").join(package);
+                std::fs::create_dir_all(&src).unwrap();
+                std::fs::write(src.join("doc.go"), "package doc\n").unwrap();
+            }
+            std::fs::write(dir.path().join("src/fmt/fmt_test.go"), "package fmt\n").unwrap();
+            dir
+        };
+        let env = |goroot: GoRoot| {
+            Environment::of(&GoOptions {
+                goroot,
+                cgo: Some(false),
+                workspace: Some(true),
+                vendor: VendorMode::Off,
+                ..GoOptions::default()
+            })
+        };
+        let none = env(GoRoot::None);
+        let covered = goroot(&[]);
+        let covered = env(GoRoot::Path(covered.path().to_path_buf()));
+        assert!(covered.extra_std.is_empty(), "{:?}", covered.extra_std);
+        assert_eq!(none.key(), covered.key());
+        let newer = goroot(&["newstd/thing", "newstd/internal/x", "newstd/testdata"]);
+        let newer = env(GoRoot::Path(newer.path().to_path_buf()));
+        assert_eq!(*newer.extra_std, ["newstd/thing"]);
+        assert_ne!(none.key(), newer.key());
     }
 }

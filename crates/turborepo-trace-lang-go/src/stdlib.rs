@@ -1,6 +1,11 @@
-//! Standard library import paths, bundled for when no `GOROOT` is found.
+//! Standard library import paths, bundled so that what is in the standard
+//! library does not depend on a Go toolchain on the machine.
 //!
-//! Generated from `go list std` (go1.27.3, `vendor/` paths excluded). Sorted,
+//! Generated from `go list std` (go1.27.3, `vendor/` paths excluded), plus the
+//! packages that command leaves out on the platform it runs on because a build
+//! constraint (an operating system, an experiment, a tag) excludes each of
+//! their files: `crypto/boring`, `crypto/tls/fipsonly`, `runtime/asan`,
+//! `runtime/msan`, `runtime/secret`, `simd/archsimd` and `syscall/js`. Sorted,
 //! for binary search.
 
 /// Every standard library package import path.
@@ -21,6 +26,7 @@ pub const STD_PACKAGES: &[&str] = &[
     "context",
     "crypto",
     "crypto/aes",
+    "crypto/boring",
     "crypto/cipher",
     "crypto/des",
     "crypto/dsa",
@@ -98,6 +104,7 @@ pub const STD_PACKAGES: &[&str] = &[
     "crypto/sha512",
     "crypto/subtle",
     "crypto/tls",
+    "crypto/tls/fipsonly",
     "crypto/tls/internal/fips140tls",
     "crypto/x509",
     "crypto/x509/pkix",
@@ -328,14 +335,18 @@ pub const STD_PACKAGES: &[&str] = &[
     "regexp",
     "regexp/syntax",
     "runtime",
+    "runtime/asan",
     "runtime/cgo",
     "runtime/coverage",
     "runtime/debug",
     "runtime/metrics",
+    "runtime/msan",
     "runtime/pprof",
     "runtime/race",
     "runtime/race/internal/amd64v1",
+    "runtime/secret",
     "runtime/trace",
+    "simd/archsimd",
     "slices",
     "sort",
     "strconv",
@@ -344,6 +355,7 @@ pub const STD_PACKAGES: &[&str] = &[
     "sync",
     "sync/atomic",
     "syscall",
+    "syscall/js",
     "testing",
     "testing/cryptotest",
     "testing/fstest",
