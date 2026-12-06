@@ -375,3 +375,49 @@ fn a_script_file_names_the_runner_by_its_installed_binary() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// `vp test` (vite-plus) starts vitest with the words after `test`: the run
+/// is vitest's, where vitest would start it. `vp` with another command starts
+/// no tests.
+#[test]
+fn vp_test_runs_vitest() {
+    let config = (
+        "vite.config.ts",
+        "import { defineConfig } from 'vite-plus';\nexport default defineConfig({ test: { \
+         include: ['src/**/*.test.ts'] } });\n",
+    );
+    let test = (
+        "src/add.test.ts",
+        "import { expect, test } from 'vite-plus/test';\ntest('add', () => expect(1 + \
+         1).toBe(2));\n",
+    );
+    let forms: &[(&str, &str, &[&str])] = &[
+        ("a", "vp test run", &["tests:vitest:services/a"]),
+        ("b", "vp test", &["tests:vitest:services/b"]),
+        (
+            "c",
+            "pnpm exec vp test run --reporter dot",
+            &["tests:vitest:services/c"],
+        ),
+        (
+            "d",
+            "vp test run --dir src",
+            &["tests:vitest:services/d", "tests:vitest:services/d/src"],
+        ),
+        ("e", "vp build", &[]),
+        ("f", "vp lint && vp fmt --check", &[]),
+    ];
+    let scripts: Vec<(&str, &str)> = forms
+        .iter()
+        .map(|(dir, script, _)| (*dir, *script))
+        .collect();
+    let (root, set) = packages("vp-test", &scripts, &[config, test]);
+    for (dir, script, want) in forms {
+        assert_eq!(
+            runs(&set, &root, &format!("services/{dir}")),
+            *want,
+            "{script}"
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

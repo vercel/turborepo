@@ -774,6 +774,55 @@ fn vitest_json_is_byte_stable() {
     assert!(json["affectedTests"]["items"].is_array(), "{json}");
 }
 
+/// A script that runs `vp test run` (vite-plus) starts vitest: the tests of the
+/// package have the script as their task, and a change of the script selects
+/// them.
+#[cfg(unix)]
+#[test]
+fn vp_test_is_a_vitest_run() {
+    let dir = fixture("trace_vitest");
+    let core = dir.path().join("packages/core/package.json");
+    let manifest = fs::read_to_string(&core).unwrap();
+    assert!(manifest.contains("\"test\": \"vitest run\""), "{manifest}");
+    fs::write(
+        &core,
+        manifest.replace("\"test\": \"vitest run\"", "\"test\": \"vp test run\""),
+    )
+    .unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "vite-plus"]);
+    let selection = affected_json(dir.path(), &["--changed", "packages/core/src/slug.ts"]);
+    assert!(selection.uncovered.is_empty(), "{:?}", selection.uncovered);
+    assert_eq!(
+        selection
+            .tests
+            .get("packages/core/test/slug.test.ts")
+            .map(String::as_str),
+        Some("core#test"),
+        "{:?}",
+        selection.tests
+    );
+    // The script is how the tests run: an edit of it selects them.
+    fs::write(
+        &core,
+        fs::read_to_string(&core)
+            .unwrap()
+            .replace("vp test run", "vp test run --retry 2"),
+    )
+    .unwrap();
+    let selection = affected_json(dir.path(), &["--base", "HEAD"]);
+    for test in [
+        "packages/core/test/slug.test.ts",
+        "packages/core/test/clamp.test.ts",
+    ] {
+        assert_eq!(
+            selection.tests.get(test).map(String::as_str),
+            Some("core#test"),
+            "{test}: {:?}",
+            selection.tests
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Gate on: selection across languages (`trace_polyglot`).
 //

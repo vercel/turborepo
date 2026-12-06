@@ -5,7 +5,7 @@
 //! | Program | Config | Adapter |
 //! |---|---|---|
 //! | `jest` | `-c/--config`, else `jest.config.*` / `package.json#jest` up from the cwd | [`turborepo_trace_frameworks::jest`] |
-//! | `vitest` | `-c/--config`, `--root`, else `vitest.config.*` / `vite.config.*` | [`turborepo_trace_frameworks::vitest`] |
+//! | `vitest`, `vp test` (vite-plus) | `-c/--config`, `--root`, else `vitest.config.*` / `vite.config.*` | [`turborepo_trace_frameworks::vitest`] |
 //! | `pytest`, `py.test` | `-c`, else the nearest `pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg` | [`turborepo_trace_frameworks::pytest`] |
 //! | `playwright test` | `-c/--config`, else `playwright.config.*` | [`turborepo_trace_frameworks::playwright`] |
 //! | `go test`, `gotestsum`, `go tool gotestsum` | packages (`./...`), `testdata/**`, in the directory of `-C` | none (package directories) |
@@ -275,82 +275,109 @@ const VITEST_CONFIGS: &[&str] = &[
     "vite.config.cjs",
 ];
 
-/// `vitest`.
+/// `vitest`, and `vp test` (vite-plus), which starts vitest with the words
+/// after `test`: `vp test run --dir src` is `vitest run --dir src`, with the
+/// configuration vitest would read. The other commands of `vp` (`vp run`, `vp
+/// build`, `vp dev`) are not this recognizer's.
 pub struct Vitest;
+
+/// Whether `cmd` is `vp test ...`.
+fn is_vp_test(cmd: &Command) -> bool {
+    cmd.program_name() == Some("vp")
+        && cmd
+            .argv
+            .get(1)
+            .is_some_and(|w| w.is_static() && w.text == "test")
+}
 
 impl Recognizer for Vitest {
     fn id(&self) -> &'static str {
         "vitest"
     }
     fn programs(&self) -> &'static [&'static str] {
-        &["vitest"]
+        &["vitest", "vp"]
+    }
+    fn matches(&self, cmd: &Command) -> bool {
+        cmd.program_name() == Some("vitest") || is_vp_test(cmd)
     }
     fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
-        out.tool("npm", "vitest");
-        let args = Args::new(
-            cmd,
-            0,
-            &[
-                "-c",
-                "--config",
-                "-r",
-                "--root",
-                "--dir",
-                "--project",
-                "--workspace",
-                "--outputFile",
-                "--reporter",
-                "--environment",
-                "--pool",
-                "--shard",
-                "-t",
-                "--testNamePattern",
-                "--mode",
-                "--coverage.reportsDirectory",
-            ],
-        )
-        .collect_all();
-        if let Some(o) = opt(&args, &["--outputFile"]) {
-            out.output(cmd.path(o));
+        if is_vp_test(cmd) {
+            // `vp test <rest>` is `vitest <rest>`.
+            out.tool("npm", "vite-plus");
+            let mut vitest = cmd.shifted(1);
+            vitest.argv[0] = crate::spec::Word::lit("vitest");
+            return vitest_run(&vitest, out);
         }
-        let root = opt(&args, &["-r", "--root"])
-            .map(|r| cmd.path(r))
-            .unwrap_or_else(|| cmd.cwd.clone());
-        let config = match opt(&args, &["-c", "--config"]) {
-            Some(c) => Some(cmd.path(c)),
-            None => find_config(&root, VITEST_CONFIGS),
-        };
-        for n in VITEST_CONFIGS {
-            out.input(root.join(n));
-        }
-        match config {
-            Some(c) => {
-                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c);
-                let complete = add_framework_inputs(&fi, out);
-                if let Some(d) = opt(&args, &["--dir"]) {
-                    out.test_run("vitest", cmd.path(d));
-                    out.membership(cmd.path(d), "**", "vitest --dir");
-                }
-                if complete {
-                    Recognition::Full
-                } else {
-                    Recognition::Partial
-                }
+        vitest_run(cmd, out)
+    }
+}
+
+/// What a `vitest` command line reads and runs.
+fn vitest_run(cmd: &Command, out: &mut TaskSpec) -> Recognition {
+    out.tool("npm", "vitest");
+    let args = Args::new(
+        cmd,
+        0,
+        &[
+            "-c",
+            "--config",
+            "-r",
+            "--root",
+            "--dir",
+            "--project",
+            "--workspace",
+            "--outputFile",
+            "--reporter",
+            "--environment",
+            "--pool",
+            "--shard",
+            "-t",
+            "--testNamePattern",
+            "--mode",
+            "--coverage.reportsDirectory",
+        ],
+    )
+    .collect_all();
+    if let Some(o) = opt(&args, &["--outputFile"]) {
+        out.output(cmd.path(o));
+    }
+    let root = opt(&args, &["-r", "--root"])
+        .map(|r| cmd.path(r))
+        .unwrap_or_else(|| cmd.cwd.clone());
+    let config = match opt(&args, &["-c", "--config"]) {
+        Some(c) => Some(cmd.path(c)),
+        None => find_config(&root, VITEST_CONFIGS),
+    };
+    for n in VITEST_CONFIGS {
+        out.input(root.join(n));
+    }
+    match config {
+        Some(c) => {
+            let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c);
+            let complete = add_framework_inputs(&fi, out);
+            if let Some(d) = opt(&args, &["--dir"]) {
+                out.test_run("vitest", cmd.path(d));
+                out.membership(cmd.path(d), "**", "vitest --dir");
             }
-            None => {
-                out.test_run("vitest", root.clone());
-                out.membership(
-                    root,
-                    "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
-                    "vitest default test files",
-                );
-                out.membership(
-                    cmd.cwd.clone(),
-                    "**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,snap}",
-                    "vitest default sources",
-                );
+            if complete {
                 Recognition::Full
+            } else {
+                Recognition::Partial
             }
+        }
+        None => {
+            out.test_run("vitest", root.clone());
+            out.membership(
+                root,
+                "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+                "vitest default test files",
+            );
+            out.membership(
+                cmd.cwd.clone(),
+                "**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,snap}",
+                "vitest default sources",
+            );
+            Recognition::Full
         }
     }
 }
