@@ -1605,13 +1605,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         let task_contract_knowledge = Arc::new({
             let root_engines = root_package_json
                 .as_ref()
-                .and_then(|package_json| package_json.engines())
-                .map(|engines| {
-                    engines
-                        .into_iter()
-                        .map(|(key, value)| (key.to_string(), value.to_string()))
-                        .collect()
-                })
+                .map(PackageJson::hashable_engines)
                 .unwrap_or_default();
             crate::task_contracts::TaskContractKnowledge::build_with_engines(
                 task_contract_observations,
@@ -2092,13 +2086,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
         let task_contract_knowledge = Arc::new({
             let root_engines = root_package_json
                 .as_ref()
-                .and_then(|package_json| package_json.engines())
-                .map(|engines| {
-                    engines
-                        .into_iter()
-                        .map(|(key, value)| (key.to_string(), value.to_string()))
-                        .collect()
-                })
+                .map(PackageJson::hashable_engines)
                 .unwrap_or_default();
             crate::task_contracts::TaskContractKnowledge::build_with_engines(
                 task_contract_observations,

@@ -377,8 +377,9 @@ impl ScopeTaskContract {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskContractKnowledge {
     by_scope: BTreeMap<String, ScopeTaskContract>,
-    /// Root `package.json` `engines` captured at observation time for global
-    /// hashing. Empty when there is no root JavaScript package.json.
+    /// Root `package.json` `engines` and `devEngines.runtime` captured at
+    /// observation time for global hashing. Empty when there is no root
+    /// JavaScript package.json.
     root_engines: BTreeMap<String, String>,
 }
 

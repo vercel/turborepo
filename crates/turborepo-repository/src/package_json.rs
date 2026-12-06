@@ -172,6 +172,47 @@ impl PackageJson {
                 .collect(),
         )
     }
+
+    /// The declarations that decide which runtime executes this package's
+    /// tasks, keyed the way the global hash reports them: every `engines`
+    /// entry, plus `devEngines.runtime`, which Turbo treats as the runtime
+    /// request whenever it is declared.
+    pub fn hashable_engines(&self) -> BTreeMap<String, String> {
+        let mut engines = self
+            .engines()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(runtime) = self.dev_engines_runtime() {
+            engines.insert("devEngines.runtime".to_string(), runtime);
+        }
+        engines
+    }
+
+    /// `devEngines.runtime` rendered in declaration order, since alternatives
+    /// are tried in the order they are listed. `onFail` and the other policy
+    /// fields do not change what runs, so they stay out of it.
+    fn dev_engines_runtime(&self) -> Option<String> {
+        fn render(entry: &serde_json::Value) -> Option<String> {
+            let name = entry.get("name")?.as_str()?;
+            Some(
+                match entry.get("version").and_then(|version| version.as_str()) {
+                    Some(version) => format!("{name}@{version}"),
+                    None => name.to_string(),
+                },
+            )
+        }
+
+        let runtime = self.dev_engines.as_ref()?.value.get("runtime")?;
+        match runtime {
+            serde_json::Value::Array(entries) => {
+                let rendered = entries.iter().filter_map(render).collect::<Vec<_>>();
+                (!rendered.is_empty()).then(|| rendered.join(","))
+            }
+            entry => render(entry),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +250,27 @@ mod test {
     #[test_case("{\"dependencies\": {\"turbo\": \"" ; "quote at eof")]
     fn test_unterminated_string_reports_parse_error(contents: &str) {
         assert!(PackageJson::load_from_str(contents, "package.json").is_err());
+    }
+
+    #[test_case(json!({}), json!({}) ; "no engines declared")]
+    #[test_case(json!({ "engines": { "node": ">=18", "pnpm": "9" } }), json!({ "node": ">=18", "pnpm": "9" }) ; "engines only")]
+    #[test_case(
+        json!({ "devEngines": { "runtime": { "name": "node", "version": "24.11.0", "onFail": "download" } } }),
+        json!({ "devEngines.runtime": "node@24.11.0" }) ; "dev engines runtime only")]
+    #[test_case(
+        json!({ "engines": { "node": ">=18" }, "devEngines": { "runtime": { "name": "node", "version": "24.11.0" } } }),
+        json!({ "node": ">=18", "devEngines.runtime": "node@24.11.0" }) ; "engines and dev engines runtime")]
+    #[test_case(
+        json!({ "devEngines": { "runtime": [{ "name": "node", "version": "24.x" }, { "name": "deno", "version": "2.0.0" }] } }),
+        json!({ "devEngines.runtime": "node@24.x,deno@2.0.0" }) ; "runtime alternatives keep their order")]
+    #[test_case(
+        json!({ "devEngines": { "runtime": { "name": "node" }, "packageManager": { "name": "pnpm", "version": "9.12.3" } } }),
+        json!({ "devEngines.runtime": "node" }) ; "runtime without a version")]
+    #[test_case(json!({ "devEngines": null }), json!({}) ; "dev engines null")]
+    fn hashable_engines(json: serde_json::Value, expected: serde_json::Value) {
+        let package_json: PackageJson = PackageJson::from_value(json).unwrap();
+        let expected: BTreeMap<String, String> = serde_json::from_value(expected).unwrap();
+        assert_eq!(package_json.hashable_engines(), expected);
     }
 
     #[test]

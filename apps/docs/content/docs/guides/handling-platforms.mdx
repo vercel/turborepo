@@ -12,7 +12,7 @@ related:
 
 ## Node.js versions
 
-To account for Node.js versions, use [the engines key in package.json](https://docs.npmjs.com/cli/v10/configuring-npm/package-json#engines). Turborepo will account for changes to this field and miss cache accordingly.
+To account for Node.js versions, use [the engines key in package.json](https://docs.npmjs.com/cli/v10/configuring-npm/package-json#engines). Turborepo will account for changes to this field and miss cache accordingly. The `devEngines.runtime` version is hashed the same way, so a repository that pins its Node.js version there misses cache when that version changes.
 
 ## Operating systems, architecture, and other arbitrary conditions
 
