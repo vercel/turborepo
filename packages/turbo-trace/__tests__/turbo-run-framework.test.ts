@@ -32,6 +32,11 @@ import { afterAll, beforeAll, describe, expect, it } from "@jest/globals";
 // That run is narrowed. Each application next to it differs in one thing
 // that the selection does not account for, and keeps every test file.
 //
+// Two more applications have an alias of their `jsconfig.json` that leads
+// into another package of the workspace, which the framework hands the
+// transformer in its options: one keeps every test file, the other vouches
+// for its transformer and is narrowed.
+//
 // `TURBO_TRACE_TEST_TURBO` names the `turbo` binary; without it these tests
 // are skipped.
 const turbo = process.env.TURBO_TRACE_TEST_TURBO;
@@ -116,10 +121,15 @@ const apps: Record<string, string> = {
   web: "wrap-jest",
   computed: "wrap-jest-computed",
   copied: "wrap-jest-copied",
-  transform: "wrap-jest-transform"
+  transform: "wrap-jest-transform",
+  aliased: "wrap-jest",
+  vouching: "wrap-jest"
 };
 
-const config = `const nextJest = require('next/jest');
+/** The applications with an alias into the package `ui`. */
+const aliased = ["aliased", "vouching"];
+
+const config = (more = "") => `const nextJest = require('next/jest');
 const { withTurboTrace } = require('@turbo/trace/jest');
 
 const createJestConfig = nextJest({ dir: __dirname });
@@ -138,7 +148,7 @@ module.exports = withTurboTrace(
       }
     };
   },
-  { preloads: ['observe', 'copied'] }
+  { preloads: ['observe', 'copied']${more} }
 );
 `;
 
@@ -233,7 +243,15 @@ snapshots:
       // The framework: a factory of jest configurations that adds its
       // transformer with options that name directories of the project.
       const next = store("next@1.0.0", "next", {
-        "jest.js": `const path = require('node:path');
+        "jest.js": `const fs = require('node:fs');
+const path = require('node:path');
+// The paths of the project's jsconfig.json, as they are written there.
+const paths = (dir) => {
+  const file = path.join(dir, 'jsconfig.json');
+  return fs.existsSync(file)
+    ? JSON.parse(fs.readFileSync(file, 'utf8')).compilerOptions.paths
+    : { '@/*': ['./pages/*'] };
+};
 module.exports = ({ dir }) => (custom) => async () => ({
   ...custom,
   testPathIgnorePatterns: ['/node_modules/', '/.next/', ...(custom.testPathIgnorePatterns ?? [])],
@@ -243,7 +261,7 @@ module.exports = ({ dir }) => (custom) => async () => ({
       {
         pagesDir: path.join(dir, 'pages'),
         resolvedBaseUrl: { baseUrl: dir, isImplicit: true },
-        jsConfig: { compilerOptions: { paths: { '@/*': ['./pages/*'] } } }
+        jsConfig: { compilerOptions: { paths: paths(dir) } }
       }
     ],
     ...custom.transform
@@ -302,6 +320,7 @@ module.exports = ({ dir }) => (custom) => async () => ({
       );
       write("packages/ui/index.js", "module.exports = 1;\n");
       write("packages/ui/browser.js", "module.exports = 1;\n");
+      write("packages/ui/src/theme.js", "module.exports = 1;\n");
       link("node_modules/ui", "packages/ui");
 
       let importers = "";
@@ -328,7 +347,28 @@ module.exports = ({ dir }) => (custom) => async () => ({
         link(`${dir}/node_modules/jest-environment-jsdom`, jsdom);
         link(`${dir}/node_modules/ui`, "packages/ui");
         link(`${dir}/node_modules/wrap`, "packages/wrap");
-        write(`${dir}/jest.config.js`, config);
+        write(
+          `${dir}/jest.config.js`,
+          config(
+            name === "vouching"
+              ? ", transformers: ['<rootDir>/tools/jest-transformer.js']"
+              : ""
+          )
+        );
+        if (aliased.includes(name)) {
+          write(
+            `${dir}/jsconfig.json`,
+            JSON.stringify({
+              compilerOptions: {
+                baseUrl: ".",
+                paths: {
+                  "@/*": ["./pages/*"],
+                  "@ui/*": ["../../packages/ui/src/*"]
+                }
+              }
+            })
+          );
+        }
         write(
           `${dir}/tools/jest-transformer.js`,
           "const inner = require('next/dist/build/swc/jest-transformer');\nmodule.exports = {\n  createTransformer: (options) => inner.createTransformer(options)\n};\n"
@@ -414,7 +454,9 @@ module.exports = ({ dir }) => (custom) => async () => ({
           web: ["a"],
           computed: ["a", "b"],
           copied: ["a", "b"],
-          transform: ["a", "b"]
+          transform: ["a", "b"],
+          aliased: ["a", "b"],
+          vouching: ["a"]
         }
       });
       for (const name of Object.keys(apps)) {
@@ -432,23 +474,42 @@ module.exports = ({ dir }) => (custom) => async () => ({
       expect(logOf("transform")).toMatch(
         /turbo trace: jest resolved another `transform` than apps\/transform\/jest\.config\.js alone gives: running every test/
       );
+      // The alias into another package, in the options of the transformer.
+      expect(logOf("aliased")).toContain(
+        "turbo trace: `transform` names packages/ui/src, which the selection did not read from the configuration (the `transformers` option of the plugin can vouch for the transformer apps/aliased/tools/jest-transformer.js): running every test"
+      );
+      expect(logOf("vouching")).toContain(
+        "turbo trace: running 1 of 2 test files"
+      );
+      expect(logOf("vouching")).not.toContain("running every test");
     });
 
-    it("keeps every file when a file of the directory of pages changes", () => {
+    it("keeps every file when a file of the directory of pages changes, unless the transformer is vouched for", () => {
       // The options that the framework hands the transformer name the
       // directory of the pages. A change outside it narrows the run (the
       // test above); with a change of a page, what the transformer reads
-      // there is not what it read before.
+      // there is not what it read before. The application that vouches
+      // for its transformer says that it reads nothing there: no test
+      // file imports the page, and none runs.
       git("stash", "--quiet");
       try {
-        writeFileSync(
-          join(repo, "apps/web/pages/index.js"),
-          "module.exports = 2;\n"
-        );
+        for (const name of ["web", "vouching"]) {
+          writeFileSync(
+            join(repo, `apps/${name}/pages/index.js`),
+            "module.exports = 2;\n"
+          );
+        }
         rmSync(join(repo, "ran"), { force: true });
         const result = spawnSync(
           turbo ?? "turbo",
-          ["run", "test", "--filter=web", "--force", "--output-logs=full"],
+          [
+            "run",
+            "test",
+            "--filter=web",
+            "--filter=vouching",
+            "--force",
+            "--output-logs=full"
+          ],
           {
             cwd: repo,
             encoding: "utf8",
@@ -468,16 +529,24 @@ module.exports = ({ dir }) => (custom) => async () => ({
           ? readFileSync(join(repo, "ran"), "utf8")
               .trim()
               .split("\n")
-              .map((line) => /test\/([ab])\.test/.exec(line)?.[1])
+              .map((line) =>
+                /apps\/([^/]+)\/test\/([ab])\.test/
+                  .exec(line)
+                  ?.slice(1)
+                  .join(" ")
+              )
               .sort()
           : [];
         expect({ status: result.status, ran }).toEqual({
           status: 0,
-          ran: ["a", "b"]
+          ran: ["web a", "web b"]
         });
-        expect(output).toContain(
-          "affected tests: web#test runs 0 of 2 test files"
-        );
+        for (const name of ["web", "vouching"]) {
+          expect(output).toContain(
+            `affected tests: ${name}#test runs 0 of 2 test files`
+          );
+        }
+        expect(output).toContain("turbo trace: running 0 of 2 test files");
         expect(output).toContain(
           "turbo trace: the options of the transformer apps/web/tools/jest-transformer.js name the directory apps/web/pages, and apps/web/pages/index.js below it changed: running every test"
         );
@@ -488,13 +557,15 @@ module.exports = ({ dir }) => (custom) => async () => ({
       }
     });
 
-    it("runs every test of the applications for a change of the reporter and of the file for browsers", () => {
+    it("runs every test of the applications for a change of the reporter, of the file for browsers and of a transformer that is vouched for", () => {
       git("stash", "--quiet");
       const narrowed: Record<string, string | undefined> = {};
       try {
-        for (const file of [
-          "packages/wrap/reporters/summary.js",
-          "packages/ui/browser.js"
+        for (const [file, name] of [
+          ["packages/wrap/reporters/summary.js", "web"],
+          ["packages/ui/browser.js", "web"],
+          // The transformer is an input of every test of the run.
+          ["apps/vouching/tools/jest-transformer.js", "vouching"]
         ]) {
           // A change of the code: one of a comment changes no module.
           writeFileSync(
@@ -503,7 +574,7 @@ module.exports = ({ dir }) => (custom) => async () => ({
           );
           const result = spawnSync(
             turbo ?? "turbo",
-            ["run", "test", "--filter=web", "--dry=json"],
+            ["run", "test", `--filter=${name}`, "--dry=json"],
             {
               cwd: repo,
               encoding: "utf8",
@@ -516,7 +587,7 @@ module.exports = ({ dir }) => (custom) => async () => ({
               }
             }
           );
-          narrowed[file] = /web#test runs \d of 2 test files/.exec(
+          narrowed[file] = /\w+#test runs \d of 2 test files/.exec(
             result.stderr
           )?.[0];
           git("checkout", "--quiet", ".");

@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import {
   BASE_SEQUENCER,
   VOUCHED_PRELOADS,
+  VOUCHED_TRANSFORMERS,
   defaultSequencer
 } from "./jest/host";
 import { keepEverything } from "./selection";
@@ -52,6 +53,18 @@ export interface TurboTraceOptions {
    * reads nothing of the repository that a test depends on.
    */
   preloads?: string[];
+  /**
+   * Transformers of the repository (`transform` of the configuration) whose
+   * options are not looked at: paths of their files, from the root
+   * directory of the project (`test/transformer.cjs`,
+   * `<rootDir>/test/transformer.cjs`) or absolute. Naming one says that it
+   * reads no file that only its options name, such as the files of a
+   * directory it is handed: a transformer that hands its options on to the
+   * transformer of a framework, which finds modules by them. The file must
+   * be one the selection read as a transformer, so that a change of it or
+   * of what it imports runs every test.
+   */
+  transformers?: string[];
 }
 
 function apply<T>(config: T, options: TurboTraceOptions): T {
@@ -62,6 +75,9 @@ function apply<T>(config: T, options: TurboTraceOptions): T {
     return config;
   }
   process.env[VOUCHED_PRELOADS] = JSON.stringify(options.preloads ?? []);
+  process.env[VOUCHED_TRANSFORMERS] = JSON.stringify(
+    options.transformers ?? []
+  );
   // With few selected files jest runs them in its own process, and an
   // open handle then keeps it alive: workers are killed, this process is not.
   return {

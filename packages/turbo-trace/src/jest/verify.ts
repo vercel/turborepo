@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import type { Assumptions, Selection } from "../selection";
 import {
   conditionsDiffer,
@@ -21,7 +21,8 @@ import {
   loadedJestConfig,
   optionValues,
   switchedOn,
-  vouchedPreloads
+  vouchedPreloads,
+  vouchedTransformers
 } from "./host";
 
 /**
@@ -130,15 +131,53 @@ const atOrBelow = (path: string, dir: string): boolean =>
   dir === "" || path === dir || path.startsWith(`${dir}/`);
 
 /**
+ * The files of the repository that `vouched` names, the transformers of
+ * `withTurboTrace(config, { transformers })`: each a path from the root
+ * directory of the project `config` (`<rootDir>` stands for it) or an
+ * absolute one, as real paths relative to the root of the repository.
+ */
+function vouchedFiles(
+  vouched: readonly string[],
+  config: Record<string, unknown>,
+  reading: Parameters<typeof unread>[2]
+): Set<string> {
+  const rootDir = String(config.rootDir ?? process.cwd());
+  const files = new Set<string>();
+  for (const text of vouched) {
+    const written = text.replace(/^<rootDir>/, rootDir);
+    // A path that is not there names nothing (not the directory in front
+    // of a special character, which `namedPaths` gives for a pattern).
+    for (const { path, directory } of namedPaths(
+      resolve(rootDir, written),
+      reading
+    )) {
+      if (!directory) {
+        files.add(path);
+      }
+    }
+  }
+  return files;
+}
+
+/**
  * `config` in the form whose strings are looked at for files the selection
  * did not read: without what the options of a transformer say and no
  * module is loaded through. `why` is set when the options of a transformer
- * name a directory with a change below it.
+ * name a directory with a change below it. `unvouched` are the places in
+ * `transform` of the transformers of the repository that the selection
+ * read and nobody vouched for, with their files.
  *
  * - The installed transformer of Next.js: its options of
  *   [`NEXT_TRANSFORMER_NOT_READ`].
  * - A transformer that is a file of the repository which the selection
- *   read (`inputs` of the document). Its options are values handed to its
+ *   read (`inputs` of the document) and that the configuration vouches for
+ *   (`vouched`, [`vouchedFiles`]): none of its options. The user says that
+ *   its code reads nothing that only the options name; the code itself and
+ *   what it imports are inputs of every test of the run. A file that
+ *   `vouched` names and that is not the transformer jest resolved, or not
+ *   in `inputs`, vouches for nothing.
+ * - Any other transformer that is a file of the repository which the
+ *   selection read. Its options are values handed to its
  *   code, and jest loads nothing through them, but the code can read the
  *   files of a directory they name, which no analysis of the code shows.
  *   A directory that only the options name is accepted when
@@ -157,13 +196,20 @@ const atOrBelow = (path: string, dir: string): boolean =>
  */
 function walked(
   config: Record<string, unknown>,
-  reading: Parameters<typeof unread>[2]
-): { config: Record<string, unknown>; why?: string } {
+  reading: Parameters<typeof unread>[2],
+  vouched: readonly string[]
+): {
+  config: Record<string, unknown>;
+  why?: string;
+  unvouched: Map<number, string>;
+} {
+  const unvouched = new Map<number, string>();
   if (!Array.isArray(config.transform)) {
-    return { config };
+    return { config, unvouched };
   }
+  const vouchedFor = vouchedFiles(vouched, config, reading);
   let why: string | undefined;
-  const transform = config.transform.map((entry: unknown) => {
+  const transform = config.transform.map((entry: unknown, index: number) => {
     if (!Array.isArray(entry) || typeof entry[2] !== "object" || !entry[2]) {
       return entry;
     }
@@ -186,10 +232,15 @@ function walked(
       files.length === 0 ||
       files.some(
         ({ path, directory }) => directory || !reading.inputs.has(path)
-      ) ||
-      reading.package === undefined ||
-      reading.changed === undefined
+      )
     ) {
+      return entry;
+    }
+    if (files.every(({ path }) => vouchedFor.has(path))) {
+      return [entry[0], entry[1]];
+    }
+    unvouched.set(index, files[0].path);
+    if (reading.package === undefined || reading.changed === undefined) {
       return entry;
     }
     const own = reading.package;
@@ -231,7 +282,7 @@ function walked(
     });
     return [entry[0], entry[1], named];
   });
-  return { config: { ...config, transform }, why };
+  return { config: { ...config, transform }, why, unvouched };
 }
 
 /**
@@ -418,7 +469,8 @@ export function exportConditionsDiffer(
  */
 export function readingDiffers(
   config: Record<string, unknown>,
-  reading: Parameters<typeof unread>[2]
+  reading: Parameters<typeof unread>[2],
+  vouched: readonly string[] = []
 ): string | undefined {
   const directories = config.moduleDirectories;
   const other = Array.isArray(directories)
@@ -436,7 +488,7 @@ export function readingDiffers(
       return `jest finds modules in ${inside.path || "."} (\`modulePaths\`), which the selection does not follow`;
     }
   }
-  const options = walked(config, reading);
+  const options = walked(config, reading, vouched);
   if (options.why !== undefined) {
     return options.why;
   }
@@ -445,9 +497,23 @@ export function readingDiffers(
     NOT_READ_KEYS,
     reading
   );
-  return missed
-    ? `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration`
-    : undefined;
+  if (!missed) {
+    return undefined;
+  }
+  // What the options of a transformer of the repository name: the
+  // configuration can vouch for the transformer.
+  let hint = "";
+  if (missed.key === "transform") {
+    const entries = options.config.transform as unknown[];
+    for (const [index, transformer] of options.unvouched) {
+      const named = unread({ transform: [entries[index]] }, new Set(), reading);
+      if (named?.path === missed.path) {
+        hint = ` (the \`transformers\` option of the plugin can vouch for the transformer ${transformer})`;
+        break;
+      }
+    }
+  }
+  return `\`${missed.key}\` names ${missed.path}, which the selection did not read from the configuration${hint}`;
 }
 
 /** Keys of jest's global configuration that name code run for every test. */
@@ -530,6 +596,7 @@ export async function runDiffers(
   globalConfig: Record<string, unknown> | undefined
 ): Promise<string | undefined> {
   const run = processDiffers(selection, "jest", vouchedPreloads());
+  const transformers = vouchedTransformers();
   if (run.why !== undefined) {
     return run.why;
   }
@@ -578,7 +645,8 @@ export async function runDiffers(
         readingOf(selection, run.assumptions, [
           String(real.rootDir ?? process.cwd()),
           process.cwd()
-        ])
+        ]),
+        transformers
       ) ??
       typesChecked(real) ??
       exportConditionsDiffer(

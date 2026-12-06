@@ -161,10 +161,18 @@ export function switchedOn(
  */
 export const VOUCHED_PRELOADS = "TURBO_TRACE_JEST_PRELOADS";
 
-/** The packages of [`VOUCHED_PRELOADS`]. */
-export function vouchedPreloads(): string[] {
+/**
+ * The variable that carries the transformers of the repository whose
+ * options the configuration vouches for
+ * (`withTurboTrace(config, { transformers })`) to the sequencer, as the
+ * configuration wrote them.
+ */
+export const VOUCHED_TRANSFORMERS = "TURBO_TRACE_JEST_TRANSFORMERS";
+
+/** The strings of the list that the variable `name` carries. */
+function vouchedList(name: string): string[] {
   try {
-    const list: unknown = JSON.parse(process.env[VOUCHED_PRELOADS] ?? "[]");
+    const list: unknown = JSON.parse(process.env[name] ?? "[]");
     return Array.isArray(list)
       ? list.filter((item): item is string => typeof item === "string")
       : [];
@@ -172,3 +180,10 @@ export function vouchedPreloads(): string[] {
     return [];
   }
 }
+
+/** The packages of [`VOUCHED_PRELOADS`]. */
+export const vouchedPreloads = (): string[] => vouchedList(VOUCHED_PRELOADS);
+
+/** The transformers of [`VOUCHED_TRANSFORMERS`]. */
+export const vouchedTransformers = (): string[] =>
+  vouchedList(VOUCHED_TRANSFORMERS);

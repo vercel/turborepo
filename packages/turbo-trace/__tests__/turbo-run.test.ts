@@ -723,15 +723,18 @@ const logOf = (output: string, name: string): string =>
       );
       expect(logOf(output, "macrosheld")).not.toContain("running every test");
       expect(logOf(output, "rootschema")).toContain(
-        "turbo trace: `transform` names schema, which the selection did not read from the configuration: running every test"
+        "turbo trace: `transform` names schema, which the selection did not read from the configuration (the `transformers` option of the plugin can vouch for the transformer packages/rootschema/support/reads.js): running every test"
       );
-      for (const name of ["sharedschema", "wrapping"]) {
+      for (const [name, transformer] of [
+        ["sharedschema", "reads.js"],
+        ["wrapping", "wraps.js"]
+      ]) {
         expect(logOf(output, name)).toContain(
-          "turbo trace: `transform` names packages/shared/defs, which the selection did not read from the configuration: running every test"
+          `turbo trace: \`transform\` names packages/shared/defs, which the selection did not read from the configuration (the \`transformers\` option of the plugin can vouch for the transformer packages/${name}/support/${transformer}): running every test`
         );
       }
       expect(logOf(output, "optioned")).toContain(
-        "turbo trace: `transform` names packages/optioned/support/plugin.js, which the selection did not read from the configuration: running every test"
+        "turbo trace: `transform` names packages/optioned/support/plugin.js, which the selection did not read from the configuration (the `transformers` option of the plugin can vouch for the transformer packages/optioned/support/transformer.js): running every test"
       );
       expect(logOf(output, "rooted")).not.toContain("running every test");
       expect(logOf(output, "condition")).not.toContain("running every test");

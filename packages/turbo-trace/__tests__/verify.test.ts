@@ -17,6 +17,7 @@ import {
   it,
   jest
 } from "@jest/globals";
+import { withTurboTrace } from "../src/jest";
 import { commandLine, loadedJestConfig, switchedOn } from "../src/jest/host";
 import { HARMLESS_PROJECT_KEYS, runDiffers } from "../src/jest/verify";
 import type { JestTest } from "../src/jest/verify";
@@ -861,6 +862,61 @@ describe("a run of jest", () => {
     ).resolves.toBe(
       `jest resolved another \`${key}\` than packages/a/jest.config.js alone gives`
     );
+  });
+
+  it("does not look at the options of a transformer that the configuration vouches for", async () => {
+    mkdirSync(join(repo, "packages/b/src"), { recursive: true });
+    mkdirSync(join(repo, "packages/a/test"), { recursive: true });
+    writeFileSync(join(repo, "packages/a/test/transformer.cjs"), "");
+    const one = project({
+      transform: [
+        [
+          "\\.[jt]sx?$",
+          join(repo, "packages/a/test/transformer.cjs"),
+          { dir: join(repo, "packages/b/src") }
+        ]
+      ]
+    });
+    reads([one]);
+    const selection = () =>
+      select("jest", {
+        assumptions: {
+          jest: {
+            ...document().assumptions.jest,
+            inputs: [
+              "packages/a/jest.config.js",
+              "packages/a/test/transformer.cjs"
+            ],
+            changed: []
+          }
+        }
+      });
+    const configured = { rootDir: join(repo, "packages/a") };
+    try {
+      const chosen = selection();
+      withTurboTrace(configured);
+      await expect(runDiffers(chosen, tests(one), global)).resolves.toBe(
+        "`transform` names packages/b/src, which the selection did not read from the configuration (the `transformers` option of the plugin can vouch for the transformer packages/a/test/transformer.cjs)"
+      );
+      withTurboTrace(configured, { transformers: ["test/other.cjs"] });
+      await expect(runDiffers(chosen, tests(one), global)).resolves.toContain(
+        "`transform` names packages/b/src"
+      );
+      withTurboTrace(configured, {
+        transformers: ["<rootDir>/test/transformer.cjs"]
+      });
+      await expect(
+        runDiffers(chosen, tests(one), global)
+      ).resolves.toBeUndefined();
+      // The configuration without the option takes it back.
+      withTurboTrace(configured);
+      await expect(runDiffers(chosen, tests(one), global)).resolves.toContain(
+        "`transform` names packages/b/src"
+      );
+    } finally {
+      delete process.env.TURBO_TRACE_JEST_TRANSFORMERS;
+      delete process.env.TURBO_TRACE_JEST_PRELOADS;
+    }
   });
 
   it("is another run with a project the file alone does not give", async () => {
@@ -1983,6 +2039,123 @@ describe("what the selection does not follow, in a run", () => {
         jestReadingDiffers({ ...config(directories), [key]: value }, read([]))
       ).toContain(`\`${key}\``);
     }
+  });
+
+  it("is nothing in the options of a transformer that the configuration vouches for and the selection read", () => {
+    mkdirSync(join(dir(), "components"), { recursive: true });
+    mkdirSync(join(repo, "packages/b/src"), { recursive: true });
+    file("packages/a/test/transformer.cjs");
+    file("packages/a/test/other.cjs");
+    file("packages/a/test/plugin.js");
+    const transformer = join(dir(), "test/transformer.cjs");
+    const options = {
+      pagesDir: join(dir(), "components"),
+      jsConfig: {
+        compilerOptions: {
+          paths: { "@b/*": [join(repo, "packages/b/src/*")] }
+        }
+      },
+      resolvedBaseUrl: { baseUrl: realpathSync(repo), isImplicit: false },
+      plugin: join(dir(), "test/plugin.js")
+    };
+    const config = (module = transformer) => ({
+      rootDir: dir(),
+      roots: [dir()],
+      transform: [["\\.tsx?$", module, options]]
+    });
+    const listed = ["packages/a/test/transformer.cjs"];
+    // Every change: in a directory of the package that the options name,
+    // elsewhere, none.
+    const changes = [
+      [],
+      ["packages/a/src/index.js"],
+      ["packages/a/components/button.js"]
+    ];
+    // Not vouched for: the directory of another package keeps every test,
+    // and the line says what can be done.
+    for (const changed of changes) {
+      expect(
+        jestReadingDiffers(config(), reading(listed, [], changed))
+      ).toMatch(
+        /^`transform` names (packages\/b\/src|\.|packages\/a\/test\/plugin\.js), which the selection did not read from the configuration \(the `transformers` option of the plugin can vouch for the transformer packages\/a\/test\/transformer\.cjs\)$|^the options of the transformer packages\/a\/test\/transformer\.cjs name the directory packages\/a\/components, and packages\/a\/components\/button\.js below it changed$/
+      );
+    }
+    // Vouched for, however the path is written, and listed: nothing of the
+    // options is looked at, whatever changed.
+    symlinkSync(transformer, join(dir(), "test/link.cjs"));
+    for (const vouched of [
+      "<rootDir>/test/transformer.cjs",
+      "test/transformer.cjs",
+      "./test/transformer.cjs",
+      transformer,
+      "<rootDir>/test/link.cjs"
+    ]) {
+      for (const changed of [...changes, undefined]) {
+        expect(
+          jestReadingDiffers(config(), reading(listed, [], changed), [vouched])
+        ).toBeUndefined();
+      }
+    }
+    // Vouched for, but the selection did not read it as a transformer: a
+    // change of its code would run no test. Its options and the file itself
+    // are looked at.
+    expect(
+      jestReadingDiffers(config(), reading([], [], []), [
+        "<rootDir>/test/transformer.cjs"
+      ])
+    ).toMatch(
+      /^`transform` names packages\/a\/[a-z/.]+, which the selection did not read from the configuration$/
+    );
+    // Another file than the transformer jest resolved, a file that is not
+    // there, a directory, the name of a package: nothing is vouched for.
+    for (const vouched of [
+      "<rootDir>/test/other.cjs",
+      "<rootDir>/test/missing.cjs",
+      "<rootDir>/test",
+      "<rootDir>",
+      "transformer.cjs",
+      "next"
+    ]) {
+      expect(
+        jestReadingDiffers(config(), reading(listed, [], []), [vouched])
+      ).toContain("`transform` names ");
+      expect(
+        jestReadingDiffers(
+          config(),
+          reading(listed, [], ["packages/a/components/button.js"]),
+          [vouched]
+        )
+      ).toBeDefined();
+    }
+    // The transformer that is vouched for is not the one of this entry:
+    // the options of the other one are looked at.
+    expect(
+      jestReadingDiffers(
+        config(join(dir(), "test/other.cjs")),
+        reading([...listed, "packages/a/test/other.cjs"], [], []),
+        ["<rootDir>/test/transformer.cjs"]
+      )
+    ).toContain(
+      "(the `transformers` option of the plugin can vouch for the transformer packages/a/test/other.cjs)"
+    );
+    // Only the options of the transformer: the same directory under
+    // another key is looked at.
+    expect(
+      jestReadingDiffers(
+        { ...config(), modulePaths: [join(repo, "packages/b/src")] },
+        reading(listed, [], []),
+        ["<rootDir>/test/transformer.cjs"]
+      )
+    ).toContain("`modulePaths`");
+    expect(
+      jestReadingDiffers(
+        { ...config(), setupFiles: [join(dir(), "test/plugin.js")] },
+        reading(listed, [], []),
+        ["<rootDir>/test/transformer.cjs"]
+      )
+    ).toBe(
+      "`setupFiles` names packages/a/test/plugin.js, which the selection did not read from the configuration"
+    );
   });
 
   it("is not the directory of the run in the options of the test environment", () => {
