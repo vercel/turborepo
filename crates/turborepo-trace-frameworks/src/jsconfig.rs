@@ -615,7 +615,11 @@ fn eval_file(
     cx: Cx<'_>,
 ) -> ConfigModule {
     let state = cx.state;
-    let is_json = file.extension().is_some_and(|e| e == "json");
+    // JSON by extension, and the configuration files that are JSON by name.
+    let is_json = file.extension().is_some_and(|e| e == "json")
+        || file
+            .file_name()
+            .is_some_and(|n| n == ".babelrc" || n == ".swcrc" || n == ".postcssrc");
     {
         let mut st = state.borrow_mut();
         st.files.push(file.to_path_buf());

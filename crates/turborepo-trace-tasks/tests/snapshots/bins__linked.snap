@@ -329,6 +329,14 @@ expression: "dump(&root, &set)"
   ],
   "spec": {
     "inputs": [
+      "packages/app/.browserslistrc",
+      "packages/app/babel.config.cjs",
+      "packages/app/babel.config.cts",
+      "packages/app/babel.config.js",
+      "packages/app/babel.config.json",
+      "packages/app/babel.config.mjs",
+      "packages/app/babel.config.ts",
+      "packages/app/browserslist",
       "packages/app/jest.config.cjs",
       "packages/app/jest.config.cts",
       "packages/app/jest.config.js",
@@ -367,6 +375,11 @@ expression: "dump(&root, &set)"
         "dir": "packages/app",
         "pattern": "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,node}",
         "reason": "jest test files"
+      },
+      {
+        "dir": "packages/app",
+        "pattern": "**/.babelrc*",
+        "reason": "file-relative Babel configuration"
       },
       {
         "dir": "packages/app",
