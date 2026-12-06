@@ -3547,34 +3547,79 @@ fn carry_link_file(
 }
 
 impl TargetCx<'_> {
-    /// The record of a load next to a module that is not installed
-    /// ([`turborepo_trace_core::located`]), when the lockfile links the
-    /// importer to a package of the repository: the open record (a path
-    /// next to that package is a file of the repository, which the edge
-    /// does not have). `None` when the resolver's record stands:
-    /// the load is taken to stay in the tree of a registry package, or nothing
-    /// links the name (it cannot be resolved until something is installed,
-    /// which the `node_modules` probes and the lockfile link see).
+    /// The record of a reference next to a located module
+    /// ([`turborepo_trace_core::located`]) when the lockfile entry of the
+    /// importer says something else about the module than the resolver's
+    /// record assumes. `None` when the resolver's record stands.
     ///
-    /// The lockfile's answer is an observation of the shard. For the file's own
-    /// package the bare module edge of the same reference made the link
-    /// ([`TargetCx::via_lockfile`]); for a search that started in another
-    /// package of the repository the link of that importer is recorded
-    /// here, without an identity (the key and the per-file reuse check
-    /// a lock link by its location).
+    /// **A module that is not installed**
+    /// ([`turborepo_trace_core::located::spec`]): the record holds for a
+    /// registry package (the reference is taken to stay in its tree) and
+    /// for a name nothing links (it cannot be resolved until something is
+    /// installed, which the `node_modules` probes and the lockfile
+    /// link see). When the lockfile links the importer to a package of the
+    /// repository, a path next to it is a file of the repository, which the
+    /// edge does not have: a module load gets the open record; a read gets a
+    /// record whose scope is that package's directory (every file the read
+    /// can name is below it).
+    ///
+    /// **A directory of an installed package**
+    /// ([`turborepo_trace_core::located::installed_spec`], reads only): the
+    /// record holds when the lockfile entry pins the contents of the package
+    /// with a content hash. An entry that names a directory of the repository
+    /// (a workspace link next to an installed copy, pnpm's `file:` and injected
+    /// workspace packages) gives the record that directory as its scope: the
+    /// installed copy is made from it. With any other entry, or none, what the
+    /// installed directory holds is not known from the lockfile, and the record
+    /// is open.
+    ///
+    /// The lockfile's answer is an observation of the shard. For a module that
+    /// is not installed, searched from the file's own package, the bare module
+    /// edge of the same reference made the link ([`TargetCx::via_lockfile`]);
+    /// otherwise the link of the importer is recorded here, without an identity
+    /// (the key and the per-file reuse check a lock link by its location).
     fn located_in_repository(
         &self,
         edge: &turborepo_trace_core::Edge,
         u: &Uncertainty,
+        effect: u8,
         acc: &mut ObsAcc,
     ) -> Option<Uncertainty> {
-        use turborepo_trace_core::UncertaintyKind as K;
+        use turborepo_trace_core::{UncertaintyKind as K, located};
+
+        use crate::identity::LockContents;
         if u.kind != K::UnresolvedSpecifier {
             return None;
         }
-        let (package, from) = turborepo_trace_core::located::parse(&edge.spec)?;
+        let read = effect == crate::shard::EFFECT_READ;
+        let (package, from, installed) = match located::parse(&edge.spec) {
+            Some((package, from)) => (package, from, false),
+            None => (
+                located::parse_installed(&edge.spec).filter(|_| read)?,
+                None,
+                true,
+            ),
+        };
         let cx = self.cx;
-        let own = self.own?;
+        let head = || {
+            let d = &*u.detail;
+            d.rfind(located::STAYS).map_or(d, |i| &d[..i]).to_owned()
+        };
+        let not_known = || {
+            let mut open = u.clone();
+            open.kind = K::ConditionalResolution;
+            open.detail = format!(
+                "{}; the lockfile does not pin what the installed package '{package}' holds, {}",
+                head(),
+                located::NOT_PINNED
+            )
+            .into();
+            open
+        };
+        let Some(own) = self.own else {
+            // A file of a traced third-party package reads inside installed trees.
+            return None;
+        };
         let importer = match from {
             None => own,
             Some(dir) => {
@@ -3584,9 +3629,9 @@ impl TargetCx<'_> {
         };
         let def = &cx.ws.packages[importer];
         if def.name.contains(':') {
-            return None;
+            return installed.then(not_known);
         }
-        if importer != own {
+        if importer != own || installed {
             acc.links.insert(LinkRec {
                 location: format!("{LOCK_LINK}{}:{package}", def.root),
                 name: package.to_owned(),
@@ -3595,14 +3640,35 @@ impl TargetCx<'_> {
                 root: String::new(),
             });
         }
-        match cx.ids.lock_resolve(&def.root, package) {
-            Some(crate::identity::LockTarget::Workspace(_)) => {
+        // A read of files of a directory of the repository: the directory bounds it.
+        let below = |dir: &str| {
+            let abs = if dir.is_empty() {
+                cx.repo.clone()
+            } else {
+                cx.repo.join(dir)
+            };
+            let mut scoped = u.clone();
+            scoped.kind = K::PatternTooBroad;
+            scoped.detail = format!(
+                "{}; the lockfile says that '{package}' is the directory {} of the repository, \
+                 which bounds the read",
+                head(),
+                if dir.is_empty() { "." } else { dir }
+            )
+            .into();
+            scoped.scope = Some(turborepo_trace_core::UncertaintyScope::below(abs));
+            scoped
+        };
+        match cx.ids.lock_contents(&def.root, package) {
+            LockContents::Directory(dir) if read => Some(below(&dir)),
+            LockContents::Directory(_) => {
                 let mut open = u.clone();
                 open.kind = K::ComputedSpecifier;
-                open.detail = turborepo_trace_core::located::open_detail(&u.detail).into();
+                open.detail = located::open_detail(&u.detail).into();
                 Some(open)
             }
-            _ => None,
+            LockContents::Pinned => None,
+            LockContents::Unknown => installed.then(not_known),
         }
     }
 
@@ -4194,7 +4260,7 @@ pub(crate) fn assemble(
                 }
                 if let Some(u) = &e.edge.uncertainty {
                     let effect = crate::convert::effect_of(e.edge.kind);
-                    match tcx.located_in_repository(&e.edge, u, &mut acc) {
+                    match tcx.located_in_repository(&e.edge, u, effect, &mut acc) {
                         Some(open) => push_unc(&open, line, effect, &mut uncs),
                         None => push_unc(u, line, effect, &mut uncs),
                     }
