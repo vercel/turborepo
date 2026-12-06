@@ -16,6 +16,13 @@ fn tests(n: usize) -> String {
 fn cost_line(c: Cost) -> String {
     if c.reached == 0 {
         "holds no test on the floor (no test reaches this file)".to_owned()
+    } else if c.package {
+        format!(
+            "reached by {}, each selected when a file of the task's package changes ({} reach no \
+             other such task)",
+            tests(c.reached),
+            c.exclusive
+        )
     } else if c.bounded {
         format!(
             "reached by {}, each selected when the change affects a package the load can reach \
@@ -205,6 +212,9 @@ pub fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
                     if c.bounded {
                         v["bounded"] = json!(true);
                     }
+                    if c.package {
+                        v["package"] = json!(true);
+                    }
                     v
                 }),
                 "fix": f.fix,
@@ -287,7 +297,9 @@ pub fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
         ));
         let mut msg = format!("{}.", f.message);
         match f.cost {
-            Some(c) if c.bounded => msg.push_str(&format!(" Reached by {}.", tests(c.reached))),
+            Some(c) if c.bounded || c.package => {
+                msg.push_str(&format!(" Reached by {}.", tests(c.reached)))
+            }
             Some(c) => msg.push_str(&format!(" Holds {}.", tests(c.reached))),
             None => {}
         }
@@ -346,7 +358,8 @@ mod tests {
             cost_line(Cost {
                 reached: 3,
                 exclusive: 2,
-                bounded: false
+                bounded: false,
+                package: false
             }),
             "holds 3 tests on the floor (2 only this site)"
         );
@@ -354,7 +367,8 @@ mod tests {
             cost_line(Cost {
                 reached: 3,
                 exclusive: 1,
-                bounded: true
+                bounded: true,
+                package: false
             }),
             "reached by 3 tests, each selected when the change affects a package the load can \
              reach (1 reach no other unconstrained site)"
@@ -363,7 +377,8 @@ mod tests {
             cost_line(Cost {
                 reached: 0,
                 exclusive: 0,
-                bounded: false
+                bounded: false,
+                package: false
             }),
             "holds no test on the floor (no test reaches this file)"
         );

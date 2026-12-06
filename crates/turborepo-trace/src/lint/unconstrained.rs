@@ -176,6 +176,7 @@ fn open_records(
             reached: site.reached,
             exclusive: site.exclusive,
             bounded: false,
+            package: false,
         };
         for rec in site.records.iter().filter(|r| keep(r)) {
             out.push(Finding {
@@ -223,6 +224,7 @@ fn bounded_loads(ctx: &Ctx<'_, '_>) -> Vec<Finding> {
             reached: site.reached,
             exclusive: site.exclusive,
             bounded: true,
+            package: false,
         };
         for rec in site.records.iter().filter(|r| is_load(r) && declared(r)) {
             let sites = by_node.get_or_insert_with(|| {
