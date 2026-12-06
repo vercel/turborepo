@@ -2236,6 +2236,286 @@ fn a_base_that_moved_on_is_compared_at_the_merge_base() {
     assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[JEST_GREET]);
 }
 
+// ---------------------------------------------------------------------------
+// A runner declared in the root manifest alone, and a task's definition in
+// `turbo.json`.
+
+/// The jest fixture with jest declared in the root manifest alone and
+/// installed there (`node_modules/jest`, which git ignores): the packages
+/// run the root's jest.
+#[cfg(unix)]
+fn root_jest_fixture() -> tempfile::TempDir {
+    let dir = fixture("trace_jest");
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{
+  "name": "trace-jest",
+  "private": true,
+  "packageManager": "npm@10.5.0",
+  "workspaces": ["packages/*"],
+  "devDependencies": {
+    "jest": "29.7.0"
+  }
+}
+"#,
+    );
+    for (name, extra) in [
+        ("math", ""),
+        ("app", ",\n  \"dependencies\": { \"math\": \"*\" }"),
+    ] {
+        write(
+            &format!("packages/{name}/package.json"),
+            &format!(
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \
+                 \"main\": \"src/index.js\",\n  \"scripts\": {{ \"test\": \"jest\" }}{extra}\n}}\n"
+            ),
+        );
+    }
+    write("package-lock.json", &root_jest_lockfile("29.7.0"));
+    write(
+        "node_modules/jest/package.json",
+        "{ \"name\": \"jest\", \"version\": \"29.7.0\", \"main\": \"build/index.js\" }\n",
+    );
+    write("node_modules/jest/build/index.js", "module.exports = {};\n");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "jest at the root"]);
+    dir
+}
+
+/// The lockfile of [`root_jest_fixture`] with jest at `version`.
+#[cfg(unix)]
+fn root_jest_lockfile(version: &str) -> String {
+    format!(
+        r#"{{
+  "name": "trace-jest",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{
+      "name": "trace-jest",
+      "workspaces": ["packages/*"],
+      "devDependencies": {{
+        "jest": "{version}"
+      }}
+    }},
+    "node_modules/app": {{
+      "resolved": "packages/app",
+      "link": true
+    }},
+    "node_modules/jest": {{
+      "version": "{version}",
+      "resolved": "https://registry.npmjs.org/jest/-/jest-{version}.tgz",
+      "dev": true
+    }},
+    "node_modules/math": {{
+      "resolved": "packages/math",
+      "link": true
+    }},
+    "packages/app": {{
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {{
+        "math": "*"
+      }}
+    }},
+    "packages/math": {{
+      "name": "math",
+      "version": "1.0.0"
+    }}
+  }}
+}}
+"#
+    )
+}
+
+#[cfg(unix)]
+const JEST_ALL: [&str; 4] = [JEST_GREET, JEST_TOTAL, JEST_ADD, JEST_MUL];
+
+/// The selected tests with the kind of their reason, for the working tree
+/// against HEAD.
+#[cfg(unix)]
+fn selected_with_reasons(dir: &Path, args: &[&str]) -> BTreeMap<String, String> {
+    let output = trace(
+        dir,
+        &[&["affected", "--base", "HEAD", "--json"][..], args].concat(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().unwrap().to_owned(),
+                item["reason"]["__typename"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The version of a runner that only the root manifest declares changes: in
+/// the lockfile while the installed package is still the old one, in the
+/// lockfile with the new one installed, and in the root manifest alone. Each
+/// selects the tests of every package that runs the root's jest, also under
+/// `--strict`.
+#[cfg(unix)]
+#[test]
+fn a_runner_declared_at_the_root_selects_the_tests_of_the_packages_that_run_it() {
+    let dir = root_jest_fixture();
+    let restore = || git(dir.path(), &["checkout", "--quiet", "."]);
+    let installed = dir.path().join("node_modules/jest/package.json");
+    let installed_at = |version: &str| {
+        fs::write(
+            &installed,
+            format!(
+                "{{ \"name\": \"jest\", \"version\": \"{version}\", \"main\": \"build/index.js\" \
+                 }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let all = |selected: &BTreeMap<String, String>, what: &str| {
+        assert_eq!(
+            selected.keys().map(String::as_str).collect::<Vec<_>>(),
+            JEST_ALL,
+            "{what}: {selected:?}"
+        );
+    };
+    // Nothing changed: nothing is selected.
+    assert!(selected_with_reasons(dir.path(), &[]).is_empty());
+
+    // The lockfile, with the old jest still installed.
+    fs::write(
+        dir.path().join("package-lock.json"),
+        root_jest_lockfile("29.7.1"),
+    )
+    .unwrap();
+    for args in [&[][..], &["--strict"][..]] {
+        all(
+            &selected_with_reasons(dir.path(), args),
+            "the lockfile, not installed",
+        );
+    }
+    // The lockfile, and the new jest installed.
+    installed_at("29.7.1");
+    all(
+        &selected_with_reasons(dir.path(), &[]),
+        "the lockfile, installed",
+    );
+    installed_at("29.7.0");
+    restore();
+
+    // The root manifest alone.
+    edit(dir.path(), "package.json", "29.7.0", "29.6.0");
+    for args in [&[][..], &["--strict"][..]] {
+        all(
+            &selected_with_reasons(dir.path(), args),
+            "the root manifest",
+        );
+    }
+    restore();
+
+    // A package that declares the runner itself does not run the root's: a
+    // change of the root manifest's range selects the tests of the others.
+    edit(
+        dir.path(),
+        "packages/math/package.json",
+        "\"private\": true,",
+        "\"private\": true,\n  \"devDependencies\": { \"jest\": \"28.1.3\" },",
+    );
+    let nested = dir.path().join("packages/math/node_modules/jest");
+    fs::create_dir_all(nested.join("build")).unwrap();
+    fs::write(
+        nested.join("package.json"),
+        "{ \"name\": \"jest\", \"version\": \"28.1.3\", \"main\": \"build/index.js\" }\n",
+    )
+    .unwrap();
+    fs::write(nested.join("build/index.js"), "module.exports = {};\n").unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "math has its own jest"],
+    );
+    edit(dir.path(), "package.json", "29.7.0", "29.6.0");
+    let selected = selected_with_reasons(dir.path(), &[]);
+    assert_eq!(
+        selected.keys().map(String::as_str).collect::<Vec<_>>(),
+        [JEST_GREET, JEST_TOTAL],
+        "{selected:?}"
+    );
+}
+
+/// A change of a test task's definition in `turbo.json` (the variables it
+/// gets, what it depends on, what it reads) selects the tests the task
+/// starts, as `turbo run` runs the task again. A change of another task, or
+/// of how turbo shows a run, selects none.
+#[cfg(unix)]
+#[test]
+fn a_changed_task_definition_in_turbo_json_selects_the_tests_of_the_task() {
+    let dir = fixture("trace_jest");
+    let config = |text: &str| fs::write(dir.path().join("turbo.json"), text).unwrap();
+    let task_changed = |what: &str| {
+        let selected = selected_with_reasons(dir.path(), &[]);
+        assert_eq!(
+            selected.keys().map(String::as_str).collect::<Vec<_>>(),
+            JEST_ALL,
+            "{what}: {selected:?}"
+        );
+        for (path, reason) in &selected {
+            assert_eq!(reason, "TaskChanged", "{what}: {path}");
+        }
+    };
+    let nothing = |what: &str| {
+        let selected = selected_with_reasons(dir.path(), &[]);
+        assert!(selected.is_empty(), "{what}: {selected:?}");
+    };
+    let schema = "\"$schema\": \"https://turborepo.dev/schema.json\"";
+    for (what, tasks) in [
+        ("env", r#""test": { "env": ["API_URL"] }"#),
+        ("dependsOn", r#""test": { "dependsOn": ["^build"] }"#),
+        ("inputs", r#""test": { "inputs": ["src/**", "test/**"] }"#),
+        ("passThroughEnv", r#""test": { "passThroughEnv": ["CI"] }"#),
+        (
+            "a package's entry",
+            r#""test": {}, "math#test": { "env": ["A"] }"#,
+        ),
+    ] {
+        config(&format!(
+            "{{\n  {schema},\n  \"tasks\": {{ {tasks} }}\n}}\n"
+        ));
+        task_changed(what);
+    }
+    // The variables of every task.
+    config(&format!(
+        "{{\n  {schema},\n  \"globalEnv\": [\"NODE_ENV\"],\n  \"tasks\": {{ \"test\": {{}} \
+         }}\n}}\n"
+    ));
+    task_changed("globalEnv");
+    // The reason names the config.
+    let output = trace(dir.path(), &["affected", "--base", "HEAD", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["affectedTests"]["items"][0]["reason"]["filePath"], "turbo.json",
+        "{json}"
+    );
+    // Another task, formatting, and how turbo shows the run: no test task changed.
+    config(&format!(
+        "{{\n  {schema},\n  \"tasks\": {{ \"test\": {{}}, \"lint\": {{ \"env\": [\"A\"] }} \
+         }}\n}}\n"
+    ));
+    nothing("another task");
+    config(
+        "{ \"$schema\": \"https://turbo.build/schema.json\", \"ui\": \"tui\", \"tasks\": { \
+         \"test\": {  } } }\n",
+    );
+    nothing("the schema and the ui");
+}
+
 /// The configuration `turbo trace` ships in, in a pull request's CI run: no
 /// debug variable, the base from GitHub Actions (`GITHUB_BASE_REF`) resolved by
 /// turbo's SCM layer and compared at the merge base, the caches in the user's
@@ -4017,6 +4297,96 @@ fn the_source_of_a_bin_a_test_script_runs_selects_the_tests_of_the_script() {
     }
 }
 
+/// A first-party bin that hands the runner a file of its own package by a
+/// path it builds (`--reporters=<file>`, a preloaded module) loads that file
+/// into the run of every test it starts: a change of the file, or of what
+/// the file imports, selects the tests of the scripts that run the bin.
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_bin_names_by_a_path_selects_the_tests_of_the_script() {
+    let dir = fixture("trace_jest");
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "packages/jest-ci/package.json",
+        "{\n  \"name\": \"jest-ci\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"bin\": \
+         { \"jest-ci\": \"./bin/jest-ci.js\" }\n}\n",
+    );
+    write(
+        "packages/jest-ci/bin/jest-ci.js",
+        "#!/usr/bin/env node\nconst { spawnSync } = require('node:child_process');\nconst path = \
+         require('node:path');\n\nconst reporter = path.join(__dirname, '..', 'reporters', \
+         'summary.js');\nprocess.env.NODE_OPTIONS = `--require \
+         ${__dirname}/../support/pre.js`;\nconst result = spawnSync('jest', \
+         [`--reporters=${reporter}`, \
+         `--testResultsProcessor=${require.resolve('../support/results.js')}`, \
+         ...process.argv.slice(2)], { stdio: 'inherit' });\nprocess.exit(result.status ?? 1);\n",
+    );
+    write(
+        "packages/jest-ci/reporters/summary.js",
+        "const { format } = require('./format.js');\nmodule.exports = class { onRunComplete() { \
+         format(); } };\n",
+    );
+    write(
+        "packages/jest-ci/reporters/format.js",
+        "module.exports = { format() {} };\n",
+    );
+    write(
+        "packages/jest-ci/support/pre.js",
+        "process.env.PRE = '1';\n",
+    );
+    write(
+        "packages/jest-ci/support/results.js",
+        "module.exports = (results) => results;\n",
+    );
+    // A file of the package that nothing names.
+    write(
+        "packages/jest-ci/support/unused.js",
+        "module.exports = 1;\n",
+    );
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    fs::write(
+        &math,
+        manifest
+            .replace("\"test\": \"jest\"", "\"test\": \"jest-ci\"")
+            .replace(
+                "\"jest\": \"29.7.0\"",
+                "\"jest\": \"29.7.0\",\n    \"jest-ci\": \"*\"",
+            ),
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a jest wrapper with a reporter"],
+    );
+    for changed in [
+        "packages/jest-ci/reporters/summary.js",
+        "packages/jest-ci/reporters/format.js",
+        "packages/jest-ci/support/pre.js",
+        "packages/jest-ci/support/results.js",
+    ] {
+        let selection = affected_json(dir.path(), &["--changed", changed]);
+        let selected = test_paths(&selection);
+        assert!(
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+            "{changed}: {selected:?}"
+        );
+    }
+    let selection = affected_json(
+        dir.path(),
+        &["--changed", "packages/jest-ci/support/unused.js"],
+    );
+    assert!(
+        !selection.tests.keys().any(|path| path == JEST_ADD),
+        "a file nothing names selects no test"
+    );
+}
+
 /// What can change a `node --test` run from outside its command line: the
 /// environment, env files, an `.npmrc`, a build before the run, files that
 /// share a process, a bin in front of the runner. Each case asks that the
@@ -4488,7 +4858,7 @@ fn for_runners(dir: &Path, args: &[&str], dirs: &[(&str, &str)]) -> serde_json::
             "total"
         ]
     );
-    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["version"], 2);
     let items = json["affectedTests"]["items"].as_array().unwrap();
     let paths: Vec<&serde_json::Value> = items.iter().map(|item| &item["path"]).collect();
     assert_eq!(
@@ -4513,14 +4883,18 @@ fn for_runners(dir: &Path, args: &[&str], dirs: &[(&str, &str)]) -> serde_json::
             }
         })
         .collect();
-    assert_eq!(
-        doc["runWhole"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .collect::<Vec<_>>(),
-        whole.iter().collect::<Vec<_>>()
-    );
+    // Each runner whose tests are listed has a list, and the lists name
+    // directories of uncovered tasks only.
+    let lists = doc["runWhole"].as_object().unwrap();
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert!(lists[runner].is_array(), "{runner}: {doc}");
+    }
+    let listed: BTreeSet<String> = lists
+        .values()
+        .flat_map(|prefixes| prefixes.as_array().unwrap())
+        .map(|prefix| prefix.as_str().unwrap().to_owned())
+        .collect();
+    assert!(listed.is_subset(&whole), "{doc}");
     let unselected = doc["unselected"].as_array().unwrap();
     assert!(
         unselected.iter().all(|path| !paths.contains(&path)),
@@ -4542,9 +4916,15 @@ fn for_runners_lists_the_selected_and_the_unselected_tests() {
     assert_eq!(
         doc,
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "runAll": false,
-            "runWhole": [],
+            "runWhole": {
+                "cargo-test": [],
+                "gotest": [],
+                "jest": [],
+                "node-test": [],
+                "vitest": [],
+            },
             "files": [JEST_TOTAL, JEST_MUL],
             "unselected": [JEST_GREET, JEST_ADD],
             "total": 4,
@@ -4610,11 +4990,53 @@ fn for_runners_says_when_every_test_runs() {
     }
 }
 
+/// The lists of `runWhole` of a `--for-runners` document, by runner.
+#[cfg(unix)]
+fn run_whole(doc: &serde_json::Value) -> BTreeMap<&str, Vec<&str>> {
+    doc["runWhole"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(runner, prefixes)| {
+            let prefixes = prefixes.as_array().unwrap();
+            (
+                runner.as_str(),
+                prefixes.iter().map(|p| p.as_str().unwrap()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// `text` in place of `"private": true,` in the root manifest of the jest
+/// fixture.
+#[cfg(unix)]
+fn root_manifest_with(dir: &Path, text: &str) {
+    let root = dir.join("package.json");
+    let manifest = fs::read_to_string(&root).unwrap();
+    assert!(manifest.contains("\"private\": true,"), "{manifest}");
+    fs::write(
+        &root,
+        manifest.replace(
+            "\"private\": true,",
+            &format!("\"private\": true,\n  {text}"),
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+const JEST_ROOT_DIRS: &[(&str, &str)] = &[
+    ("//", ""),
+    ("math", "packages/math"),
+    ("app", "packages/app"),
+];
+
 /// A task of a runner the trace does not cover: its package's directory runs
-/// whole, whatever the lists say about the files below it.
+/// whole for that runner. The runs of jest are not that task's, so the plugin
+/// of jest has nothing to keep there.
 #[cfg(unix)]
 #[test]
-fn for_runners_names_the_directory_of_an_uncovered_task() {
+fn for_runners_names_the_directory_of_an_uncovered_task_for_its_runner() {
     let dir = fixture("trace_jest");
     let math = dir.path().join("packages/math/package.json");
     let manifest = fs::read_to_string(&math).unwrap();
@@ -4625,37 +5047,183 @@ fn for_runners_names_the_directory_of_an_uncovered_task() {
         &["--changed", "packages/app/src/greet.js"],
         JEST_DIRS,
     );
-    assert_eq!(doc["runWhole"], serde_json::json!(["packages/math/"]));
+    let whole = run_whole(&doc);
+    assert_eq!(whole["mocha"], ["packages/math/"], "{doc}");
+    assert_eq!(whole["jest"], [""; 0], "{doc}");
     assert_eq!(doc["runAll"], false);
 }
 
-/// A task of the root package that the trace does not cover: the directory
-/// that runs whole is the repository, written as the empty prefix. A plugin
-/// then drops nothing, though the lists still say what was selected.
+/// A script of the root package that starts Playwright, as a command, through
+/// a shell script, and next to a covered jest script of a package: the root's
+/// directory is every path, and it is in Playwright's list alone. The jest
+/// runs of the packages keep their selection.
 #[cfg(unix)]
 #[test]
-fn for_runners_runs_everything_for_an_uncovered_task_of_the_root_package() {
+fn for_runners_keeps_a_root_playwright_script_out_of_the_other_runners() {
     let dir = fixture("trace_jest");
-    let root = dir.path().join("package.json");
-    let manifest = fs::read_to_string(&root).unwrap();
-    let scripts = "\"private\": true,\n  \"scripts\": { \"test\": \"mocha\" },";
-    fs::write(&root, manifest.replace("\"private\": true,", scripts)).unwrap();
-    let doc = for_runners(
+    root_manifest_with(
         dir.path(),
-        &["--changed", "packages/app/src/greet.js"],
-        &[
-            ("//", ""),
-            ("math", "packages/math"),
-            ("app", "packages/app"),
-        ],
+        "\"scripts\": { \"e2e\": \"playwright test\", \"e2e:ci\": \"./scripts/e2e.sh\" },",
     );
-    assert_eq!(doc["runWhole"], serde_json::json!([""]), "{doc}");
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/e2e.sh"),
+        "#!/usr/bin/env bash\nset -e\ncd packages/app\nexec playwright test \"$@\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("scripts/e2e.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // A package with a covered jest script and a Playwright script of its own.
+    let app = dir.path().join("packages/app/package.json");
+    let manifest = fs::read_to_string(&app).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &app,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"test\": \"jest\",\n    \"test:e2e\": \"playwright test\"",
+        ),
+    )
+    .unwrap();
+    let args = ["--changed", "packages/app/src/greet.js"];
+    let doc = for_runners(dir.path(), &args, JEST_ROOT_DIRS);
+    let whole = run_whole(&doc);
+    assert_eq!(whole["playwright"], ["", "packages/app/"], "{doc}");
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], [""; 0], "{runner}: {doc}");
+    }
     assert_eq!(doc["runAll"], false);
     assert_eq!(doc["files"], serde_json::json!([JEST_GREET]));
     assert_eq!(
         doc["unselected"],
         serde_json::json!([JEST_TOTAL, JEST_ADD, JEST_MUL])
     );
+    // The tasks are still listed as tasks that run whole.
+    let output = trace(dir.path(), &[&["affected", "--json"][..], &args].concat());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let uncovered: Vec<&str> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(uncovered, ["//#e2e", "//#e2e:ci", "app#test:e2e"], "{json}");
+}
+
+/// A task of the root package that does not say which runner it starts (a
+/// script whose text runs a package manager with a test task): a run of any
+/// runner may be its run, and the root's directory is every path. Each plugin
+/// then drops nothing, though the lists still say what was selected.
+#[cfg(unix)]
+#[test]
+fn for_runners_runs_everything_for_a_root_task_of_no_known_runner() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"test:some\": \"node scripts/some.mjs\" },",
+    );
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/some.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test', \
+         '--workspace', process.argv[2]], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_ROOT_DIRS,
+    );
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], [""], "{runner}: {doc}");
+    }
+    assert_eq!(doc["runAll"], false);
+    assert_eq!(doc["files"], serde_json::json!([JEST_GREET]));
+    assert_eq!(
+        doc["unselected"],
+        serde_json::json!([JEST_TOTAL, JEST_ADD, JEST_MUL])
+    );
+}
+
+/// A root script that runs the script of a package through turbo, where that
+/// script starts tests no runner is known for: both tasks run whole, and the
+/// directory that runs whole is the package's. The launch is the package
+/// script's, wherever it is started from, so the root's directory (every
+/// path) is not listed for it.
+#[cfg(unix)]
+#[test]
+fn for_runners_counts_an_uncovered_task_for_the_package_of_its_launch() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"check\": \"turbo run test:some\" },",
+    );
+    let app = dir.path().join("packages/app/package.json");
+    let manifest = fs::read_to_string(&app).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &app,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"test\": \"jest\",\n    \"test:some\": \"node scripts/some.mjs\"",
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("packages/app/scripts")).unwrap();
+    fs::write(
+        dir.path().join("packages/app/scripts/some.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test', '--', \
+         process.argv[2]], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    let args = ["--changed", "packages/math/src/mul.js"];
+    let doc = for_runners(dir.path(), &args, JEST_ROOT_DIRS);
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], ["packages/app/"], "{runner}: {doc}");
+    }
+    let output = trace(dir.path(), &[&["affected", "--json"][..], &args].concat());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let uncovered: Vec<&str> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(uncovered, ["//#check", "app#test:some"], "{json}");
+}
+
+/// A script whose text starts Playwright and, on another line, a package
+/// manager with a test task: the second launch may be of any runner, so the
+/// task counts for every runner, not for Playwright alone.
+#[cfg(unix)]
+#[test]
+fn for_runners_counts_every_launch_of_a_script() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"check\": \"node scripts/check.mjs\" },",
+    );
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/check.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('playwright', ['test'], { \
+         stdio: 'inherit' });\nspawnSync('npm', ['run', 'test', '--workspaces'], { stdio: \
+         'inherit' });\n",
+    )
+    .unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_ROOT_DIRS,
+    );
+    let whole = run_whole(&doc);
+    assert_eq!(whole["jest"], [""], "{doc}");
+    assert_eq!(whole["vitest"], [""], "{doc}");
 }
 
 /// A test the trace does not know (jest's defaults, no config) always runs:
@@ -4728,8 +5296,899 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         &[&args[..], &["--tests", "gotest"]].concat(),
         &dirs,
     );
+    // The tasks of the frameworks that were not asked for run whole, each for
+    // its own runner.
+    let whole = run_whole(&doc);
+    assert_eq!(whole["vitest"], ["apps/web/"], "{doc}");
+    assert_eq!(whole["cargo-test"], ["crates/rates/"], "{doc}");
+    assert_eq!(whole["gotest"], [""; 0], "{doc}");
+}
+
+/// The runner plugins of `@turbo/trace` in a configuration change nothing
+/// about which files are tests: a configuration wrapped in `withTurboTrace`
+/// and one with the `turboTrace()` plugin are read as before, and the
+/// selection is the one without them.
+#[cfg(unix)]
+#[test]
+fn the_runner_plugins_in_a_configuration_do_not_change_the_selection() {
+    let dir = fixture("trace_jest");
+    let before = affected(dir.path(), &["--changed", "packages/math/src/mul.js"]);
     assert_eq!(
-        doc["runWhole"],
-        serde_json::json!(["apps/web/", "crates/rates/"])
+        before,
+        BTreeSet::from([JEST_MUL.to_owned(), JEST_TOTAL.to_owned()])
     );
+    for package in ["math", "app"] {
+        fs::write(
+            dir.path()
+                .join("packages")
+                .join(package)
+                .join("jest.config.js"),
+            "const { withTurboTrace } = require(\"@turbo/trace/jest\");\n\nmodule.exports = \
+             withTurboTrace({\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n});\n",
+        )
+        .unwrap();
+    }
+    git(dir.path(), &["commit", "--quiet", "-am", "plugins"]);
+    let after = affected(dir.path(), &["--changed", "packages/math/src/mul.js"]);
+    assert_eq!(after, before);
+
+    let dir = fixture("trace_vitest");
+    let before = affected(dir.path(), &["--changed", "packages/web/src/format.ts"]);
+    assert_eq!(before, BTreeSet::from([VITEST_FORMAT.to_owned()]));
+    for package in ["core", "web"] {
+        fs::write(
+            dir.path()
+                .join("packages")
+                .join(package)
+                .join("vitest.config.ts"),
+            "import { turboTrace } from \"@turbo/trace/vitest\";\nimport { defineConfig } from \
+             \"vitest/config\";\n\nexport default defineConfig({\n  plugins: [turboTrace()],\n  \
+             test: {\n    include: [\"test/**/*.test.ts\"],\n  },\n});\n",
+        )
+        .unwrap();
+    }
+    git(dir.path(), &["commit", "--quiet", "-am", "plugins"]);
+    let after = affected(dir.path(), &["--changed", "packages/web/src/format.ts"]);
+    assert_eq!(after, before);
+}
+
+// ---------------------------------------------------------------------------
+// Files that the command of a script makes the runner load.
+
+/// A fixture (`trace_jest`, `trace_vitest`) with the `test` script of one
+/// package replaced and files added to it, committed on `main`.
+#[cfg(unix)]
+fn script_fixture(
+    name: &str,
+    package: &str,
+    script: &str,
+    files: &[(&str, &str)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture(name, dir.path()).unwrap();
+    let root = dir.path().join("packages").join(package);
+    let manifest = root.join("package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    json["scripts"]["test"] = serde_json::Value::String(script.to_owned());
+    fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    for (path, text) in files {
+        fs::write(root.join(path), text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+/// A setup file, a global setup or teardown module, or a module preloaded
+/// through `NODE_OPTIONS`, named by the script that starts jest and not by the
+/// configuration: a change of the file, or of a module it imports, selects
+/// the tests of the package the script runs, and no test of another package.
+#[cfg(unix)]
+#[test]
+fn a_file_named_by_the_jest_command_selects_the_tests_of_its_run() {
+    let files = [
+        (
+            "extra.js",
+            "require(\"./helper\");\nglobal.EXTRA = \"good\";\n",
+        ),
+        ("helper.js", "global.HELPER = 1;\n"),
+    ];
+    for script in [
+        "jest --setupFilesAfterEnv ./extra.js",
+        "jest --setupFiles=./extra.js --ci",
+        "jest --ci --setup-files-after-env extra.js",
+        "jest --globalSetup ./extra.js",
+        "jest --globalTeardown=./extra.js",
+        "NODE_OPTIONS=--require=./extra.js jest",
+        "NODE_OPTIONS='-r ./extra.js --max-old-space-size=4096' jest --ci",
+        "NODE_OPTIONS='--import ./extra.js' jest",
+        "cross-env NODE_OPTIONS=--require=./extra.js jest",
+        "export NODE_OPTIONS=--require=./extra.js && jest",
+    ] {
+        let dir = script_fixture("trace_jest", "math", script, &files);
+        for changed in ["packages/math/extra.js", "packages/math/helper.js"] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+                    "{script}: {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(!selected.contains(JEST_GREET), "{script}: {selected:?}");
+        }
+    }
+}
+
+/// Another configuration named by the script, in every spelling jest reads:
+/// the tests of the package depend on it, on the setup file it names and on
+/// what that file imports.
+#[cfg(unix)]
+#[test]
+fn a_configuration_named_by_the_jest_command_governs_the_tests_of_its_run() {
+    let files = [
+        (
+            "jest.ci.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  setupFilesAfterEnv: \
+             [\"<rootDir>/ci-setup.js\"],\n};\n",
+        ),
+        (
+            "ci-setup.js",
+            "require(\"./helper\");\nglobal.CI_SETUP = \"good\";\n",
+        ),
+        ("helper.js", "global.HELPER = 1;\n"),
+    ];
+    for script in [
+        "jest --config jest.ci.config.js",
+        "jest --config=jest.ci.config.js",
+        "jest -c jest.ci.config.js",
+        "jest -c=jest.ci.config.js",
+        "jest -ic jest.ci.config.js",
+        "jest \"--config\" jest.ci.config.js",
+        "jest '--config=./jest.ci.config.js'",
+        "jest --runInBand --config ./jest.ci.config.js",
+    ] {
+        let dir = script_fixture("trace_jest", "math", script, &files);
+        for changed in [
+            "packages/math/jest.ci.config.js",
+            "packages/math/ci-setup.js",
+            "packages/math/helper.js",
+        ] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+                    "{script}: {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(!selected.contains(JEST_GREET), "{script}: {selected:?}");
+        }
+    }
+}
+
+/// The same for vitest: another configuration, and a module preloaded through
+/// `NODE_OPTIONS`.
+#[cfg(unix)]
+#[test]
+fn a_file_named_by_the_vitest_command_selects_the_tests_of_its_run() {
+    let files = [
+        (
+            "vitest.ci.config.ts",
+            "import { defineConfig } from \"vitest/config\";\n\nexport default defineConfig({\n  \
+             test: {\n    include: [\"test/**/*.test.ts\"],\n    setupFiles: [\"./extra.mjs\"],\n  \
+             },\n});\n",
+        ),
+        (
+            "extra.mjs",
+            "import \"./helper.mjs\";\nglobalThis.EXTRA = \"good\";\n",
+        ),
+        ("helper.mjs", "globalThis.HELPER = 1;\n"),
+    ];
+    for script in [
+        "vitest run --config vitest.ci.config.ts",
+        "vitest run --config=./vitest.ci.config.ts",
+        "vitest run -c vitest.ci.config.ts",
+        "NODE_OPTIONS='--import ./extra.mjs' vitest run",
+        "NODE_OPTIONS=--require=./extra.mjs vitest run",
+    ] {
+        let dir = script_fixture("trace_vitest", "core", script, &files);
+        for changed in ["packages/core/extra.mjs", "packages/core/helper.mjs"] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(VITEST_SLUG) && selected.contains(VITEST_CLAMP),
+                    "{script}: {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(!selected.contains(VITEST_FORMAT), "{script}: {selected:?}");
+        }
+    }
+}
+
+/// A script of the root manifest that runs a package's configuration with
+/// one more setup file: the file is an input of that package's tests.
+#[cfg(unix)]
+#[test]
+fn a_root_script_that_names_a_package_configuration_adds_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let manifest = dir.path().join("package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    json["scripts"] = serde_json::json!({
+        "test:math": "jest --config packages/math/jest.config.js --setupFiles ./packages/math/extra.js"
+    });
+    fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    fs::write(
+        dir.path().join("packages/math/extra.js"),
+        "global.EXTRA = \"good\";\n",
+    )
+    .unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    for args in [&[][..], &["--strict"][..]] {
+        let args = [&["--changed", "packages/math/extra.js"], args].concat();
+        let selected = affected(dir.path(), &args);
+        assert!(
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+            "{args:?}: {selected:?}"
+        );
+    }
+    let selected = affected(dir.path(), &["--changed", "packages/math/extra.js"]);
+    assert!(!selected.contains(JEST_GREET), "{selected:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Values of a runner's configuration that are computed, or that name
+// directories modules are found in.
+
+/// A fixture (`trace_jest`, `trace_vitest`) with files of one package
+/// written or replaced, in directories of their own too, committed on
+/// `main`.
+#[cfg(unix)]
+fn package_fixture(name: &str, package: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture(name, dir.path()).unwrap();
+    let root = dir.path().join("packages").join(package);
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+/// Asserts that a change of `changed` selects the two tests of the package
+/// `math` of `trace_jest`, with and without `--strict`.
+#[cfg(unix)]
+#[track_caller]
+fn assert_selects_the_jest_tests(dir: &Path, changed: &str, case: &str) {
+    for args in [&[][..], &["--strict"][..]] {
+        let args = [&["--changed", changed], args].concat();
+        let selected = affected(dir, &args);
+        assert!(
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+            "{case}: {args:?}: {selected:?}"
+        );
+    }
+}
+
+/// A setup file whose path a required configuration file joins from the
+/// parts of an array (`path.join(__dirname, ...dir, "setup.js")`): jest runs
+/// it in every test, and a change of it selects the tests.
+#[cfg(unix)]
+#[test]
+fn a_jest_setup_file_joined_from_a_spread_array_selects_the_tests() {
+    let dir = package_fixture(
+        "trace_jest",
+        "math",
+        &[
+            (
+                "jest.config.js",
+                "const base = require(\"./config/jest.base.js\");\nmodule.exports = { ...base };\n",
+            ),
+            (
+                "config/jest.base.js",
+                "const path = require(\"node:path\");\nconst dir = [\"..\", \
+                 \"support\"];\nmodule.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+                 [\"<rootDir>/test/**/*.test.js\"],\n  setupFiles: [path.join(__dirname, ...dir, \
+                 \"setup.js\")],\n};\n",
+            ),
+            ("support/setup.js", "global.MODE = \"good\";\n"),
+        ],
+    );
+    assert_selects_the_jest_tests(dir.path(), "packages/math/support/setup.js", "spread");
+}
+
+/// A snapshot serializer of the configuration is loaded into every test.
+#[cfg(unix)]
+#[test]
+fn a_jest_snapshot_serializer_selects_the_tests() {
+    let dir = package_fixture(
+        "trace_jest",
+        "math",
+        &[
+            (
+                "jest.config.js",
+                "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+                 [\"<rootDir>/test/**/*.test.js\"],\n  snapshotSerializers: \
+                 [\"<rootDir>/support/serializer.js\"],\n};\n",
+            ),
+            (
+                "support/serializer.js",
+                "const helper = require(\"./helper\");\nmodule.exports = { test: () => false, \
+                 print: () => helper };\n",
+            ),
+            ("support/helper.js", "module.exports = \"\";\n"),
+        ],
+    );
+    for changed in [
+        "packages/math/support/serializer.js",
+        "packages/math/support/helper.js",
+    ] {
+        assert_selects_the_jest_tests(dir.path(), changed, "serializer");
+    }
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/support/serializer.js"],
+    );
+    assert!(!selected.contains(JEST_GREET), "{selected:?}");
+}
+
+/// Jest finds a module that is asked for by a name in the directories of
+/// `modulePaths` and in the directories named by `moduleDirectories`: the
+/// test that requires it depends on it.
+#[cfg(unix)]
+#[test]
+#[ignore = "the graph does not resolve imports through modulePaths and moduleDirectories: a module \
+            found there is not a dependency of its importer. `turbo run` hands such a run every \
+            test (the plugin checks the resolved configuration); `turbo trace affected` alone \
+            misses the test"]
+fn a_module_of_jest_module_paths_or_directories_selects_its_importer() {
+    for key in [
+        "modulePaths: [\"<rootDir>/support\"]",
+        "moduleDirectories: [\"node_modules\", \"support\"]",
+    ] {
+        let dir = package_fixture(
+            "trace_jest",
+            "math",
+            &[
+                (
+                    "jest.config.js",
+                    &format!(
+                        "module.exports = {{\n  testEnvironment: \"node\",\n  testMatch: \
+                         [\"<rootDir>/test/**/*.test.js\"],\n  {key},\n}};\n"
+                    ),
+                ),
+                ("support/flagmod.js", "module.exports = \"good\";\n"),
+                (
+                    "test/add.test.js",
+                    "test(\"flag\", () => { expect(require(\"flagmod\")).toBe(\"good\"); });\n",
+                ),
+            ],
+        );
+        let selected = affected(
+            dir.path(),
+            &["--changed", "packages/math/support/flagmod.js"],
+        );
+        assert!(selected.contains(JEST_ADD), "{key}: {selected:?}");
+    }
+}
+
+/// Setup files of vitest that the configuration computes: the files of a
+/// directory, a file named by an environment variable, the files of a base
+/// configuration that is merged in. Nothing says which files they are, so a
+/// change in the package selects its tests, whatever plugins the
+/// configuration has: a plugin that is known to load nothing makes no other
+/// value of the configuration known.
+#[cfg(unix)]
+#[test]
+fn computed_setup_files_of_vitest_select_the_tests() {
+    let plugins = [
+        ("", ""),
+        (
+            "import { turboTrace } from \"@turbo/trace/vitest\";\n",
+            "plugins: [turboTrace()], ",
+        ),
+        (
+            "import react from \"@vitejs/plugin-react\";\n",
+            "plugins: [react()], ",
+        ),
+    ];
+    let forms = [
+        (
+            "listed",
+            "import { readdirSync } from \"node:fs\";\n",
+            "defineConfig({ PLUGINS test: { include: [\"test/**/*.test.ts\"], setupFiles: \
+             readdirSync(\"support\").map((name) => \"./support/\" + name) } })",
+        ),
+        (
+            "named by a variable",
+            "",
+            "defineConfig({ PLUGINS test: { include: [\"test/**/*.test.ts\"], setupFiles: \
+             process.env.SETUP_FILE ? [process.env.SETUP_FILE] : [] } })",
+        ),
+        (
+            "merged",
+            "import { mergeConfig } from \"vitest/config\";\nimport base from \"./config/base\";\n",
+            "mergeConfig(base, defineConfig({ PLUGINS test: { include: [\"test/**/*.test.ts\"] } \
+             }))",
+        ),
+    ];
+    for (import, plugin) in plugins {
+        for (case, imports, config) in forms {
+            let dir = package_fixture(
+                "trace_vitest",
+                "core",
+                &[
+                    (
+                        "vitest.config.ts",
+                        &format!(
+                            "{imports}{import}import {{ defineConfig }} from \
+                             \"vitest/config\";\nexport default {};\n",
+                            config.replace("PLUGINS ", plugin)
+                        ),
+                    ),
+                    (
+                        "config/base.ts",
+                        "import path from \"node:path\";\nconst dir = [\"..\", \
+                         \"support\"];\nexport default { test: { setupFiles: \
+                         [path.join(__dirname, ...dir, \"setup.ts\")] } };\n",
+                    ),
+                    ("support/setup.ts", "(globalThis as any).MODE = \"good\";\n"),
+                ],
+            );
+            let selected = affected(dir.path(), &["--changed", "packages/core/support/setup.ts"]);
+            assert!(
+                selected.contains(VITEST_SLUG) && selected.contains(VITEST_CLAMP),
+                "{case}, plugins `{plugin}`: {selected:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A test that loads the build output of a workspace dependency.
+
+/// `trace_jest` where `math` is entered through build output that git
+/// ignores: `manifest` is its `package.json`, `build_task` the `build` entry
+/// of `turbo.json`, and `built` says whether a build has left the output in
+/// the tree.
+#[cfg(unix)]
+fn built_dependency_fixture(manifest: &str, build_task: &str, built: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(".gitignore", "node_modules/\n.turbo\n.npmrc\ndist/\n");
+    write(
+        "turbo.json",
+        &format!(
+            "{{\n  \"$schema\": \"https://turborepo.dev/schema.json\",\n  \"tasks\": {{\n    \
+             \"build\": {build_task},\n    \"test\": {{ \"dependsOn\": [\"^build\"] }}\n  }}\n}}\n"
+        ),
+    );
+    write("packages/math/package.json", manifest);
+    write(
+        "packages/math/build.js",
+        "const fs = require(\"node:fs\");\nfs.mkdirSync(\"dist\", { recursive: true });\nfor \
+         (const name of fs.readdirSync(\"src\")) {\n  fs.copyFileSync(`src/${name}`, \
+         `dist/${name}`);\n}\n",
+    );
+    write(
+        "packages/math/tsconfig.json",
+        "{ \"compilerOptions\": { \"outDir\": \"dist\", \"rootDir\": \"src\", \"allowJs\": true \
+         }, \"include\": [\"src\"] }\n",
+    );
+    write("packages/math/notes.txt", "notes\n");
+    if built {
+        for name in ["index.js", "add.js", "mul.js"] {
+            let text = fs::read_to_string(dir.path().join("packages/math/src").join(name)).unwrap();
+            write(&format!("packages/math/dist/{name}"), &text);
+        }
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+/// A package whose manifest names build output as its entry (`main`,
+/// `exports`, `module` and `types`), git-ignored, missing in a fresh checkout
+/// or left there by a build: a change of the package's sources selects the
+/// test of the package that loads it, whether a script builds the output, with
+/// or without declared outputs, or the manifest has no build script at all.
+/// The test of the importing package that does not load it is not selected.
+#[cfg(unix)]
+#[test]
+fn a_test_that_loads_the_build_output_of_a_dependency_follows_its_sources() {
+    let script = r#""scripts": { "build": "node build.js", "test": "jest" }"#;
+    let head = r#""name": "math", "version": "1.0.0", "private": true"#;
+    let declared = r#"{ "outputs": ["dist/**"] }"#;
+    for (what, manifest, build_task) in [
+        (
+            "main, a build script, declared outputs",
+            format!("{{ {head}, \"main\": \"dist/index.js\", {script} }}\n"),
+            declared,
+        ),
+        (
+            "main, a build script, no outputs",
+            format!("{{ {head}, \"main\": \"dist/index.js\", {script} }}\n"),
+            "{}",
+        ),
+        (
+            "exports, a build script, declared outputs",
+            format!(
+                "{{ {head}, \"exports\": {{ \".\": {{ \"types\": \"./dist/index.d.ts\", \
+                 \"default\": \"./dist/index.js\" }} }}, {script} }}\n"
+            ),
+            declared,
+        ),
+        (
+            "module and types, no build script",
+            format!(
+                "{{ {head}, \"main\": \"dist/index.js\", \"module\": \"dist/index.mjs\", \
+                 \"types\": \"dist/index.d.ts\", \"scripts\": {{ \"test\": \"jest\" }} }}\n"
+            ),
+            declared,
+        ),
+    ] {
+        for built in [false, true] {
+            let dir = built_dependency_fixture(&manifest, build_task, built);
+            let what = format!("{what}, built: {built}");
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", "packages/math/src/add.js"], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_TOTAL),
+                    "{what} {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+            assert!(!selected.contains(JEST_GREET), "{what}: {selected:?}");
+            // An edit in the working tree, as a run in a checkout sees it.
+            fs::write(
+                dir.path().join("packages/math/src/mul.js"),
+                "module.exports = { mul: (a, b) => b * a };\n",
+            )
+            .unwrap();
+            let selected = affected(dir.path(), &["--base", "HEAD"]);
+            assert!(selected.contains(JEST_TOTAL), "{what}: {selected:?}");
+        }
+    }
+}
+
+/// A build that the trace reads (`tsc` with its `outDir`) stays the producer
+/// of the entry: its sources select the importing test, a file it does not
+/// read does not.
+#[cfg(unix)]
+#[test]
+fn a_dependency_built_by_tsc_selects_through_the_project_alone() {
+    let manifest = "{ \"name\": \"math\", \"version\": \"1.0.0\", \"private\": true, \"main\": \
+                    \"dist/index.js\", \"scripts\": { \"build\": \"tsc\", \"test\": \"jest\" } }\n";
+    for built in [false, true] {
+        let dir = built_dependency_fixture(manifest, r#"{ "outputs": ["dist/**"] }"#, built);
+        let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+        assert_selects(&selected, &[JEST_TOTAL], &[JEST_GREET]);
+        let selected = affected(dir.path(), &["--changed", "packages/math/notes.txt"]);
+        assert_selects(&selected, &[], &[JEST_TOTAL, JEST_GREET]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conditional `exports` and `imports` of a workspace package: which branch a
+// run takes is decided by its environment (`jsdom` adds `browser`), by
+// `customExportConditions`, by a docblock, by vite's `resolve.conditions`. An
+// import of the package depends on the file behind every branch.
+
+/// `trace_jest` with `math` exporting one file per condition, and `app`
+/// loading a `#platform` of its own by condition. With `linked`, the
+/// workspace is installed (the package manager's link to `math`).
+#[cfg(unix)]
+fn conditional_exports_fixture(linked: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let edit = |path: &str, f: &dyn Fn(&mut serde_json::Value)| {
+        let path = dir.path().join(path);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        f(&mut json);
+        fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    };
+    edit("packages/math/package.json", &|json| {
+        json["exports"] = serde_json::json!({
+            ".": {
+                "types": "./dist/index.d.ts",
+                "browser": "./src/browser.js",
+                "special": { "import": "./src/special.mjs", "default": "./src/special.js" },
+                "default": "./src/index.js"
+            }
+        });
+    });
+    edit("packages/app/package.json", &|json| {
+        json["imports"] = serde_json::json!({
+            "#platform": { "browser": "./src/platform.browser.js", "default": "./src/platform.js" }
+        });
+    });
+    for (path, text) in [
+        (
+            "packages/math/src/browser.js",
+            "module.exports = require(\"./index.js\");\n",
+        ),
+        (
+            "packages/math/src/special.js",
+            "module.exports = require(\"./index.js\");\n",
+        ),
+        (
+            "packages/math/src/special.mjs",
+            "export * from \"./index.js\";\n",
+        ),
+        (
+            "packages/app/src/platform.js",
+            "module.exports = \"node\";\n",
+        ),
+        (
+            "packages/app/src/platform.browser.js",
+            "module.exports = \"browser\";\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    let greet = dir.path().join("packages/app/src/greet.js");
+    let text = fs::read_to_string(&greet).unwrap();
+    fs::write(&greet, format!("require(\"#platform\");\n{text}")).unwrap();
+    if linked {
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math"))
+            .unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_an_export_condition_of_a_workspace_package_selects_its_importers() {
+    for linked in [true, false] {
+        let dir = conditional_exports_fixture(linked);
+        for changed in [
+            "packages/math/src/browser.js",
+            "packages/math/src/special.js",
+            "packages/math/src/special.mjs",
+            "packages/math/src/index.js",
+        ] {
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(
+                selected.contains(JEST_TOTAL),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+            assert!(
+                !selected.contains(JEST_GREET),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_an_import_condition_of_a_package_selects_its_importers() {
+    let dir = conditional_exports_fixture(true);
+    for changed in [
+        "packages/app/src/platform.browser.js",
+        "packages/app/src/platform.js",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL, JEST_ADD]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A workspace package without `exports` is entered through a field of its
+// manifest: node and jest take `main`, a bundler the first field of a list of
+// its configuration (vite's `resolve.mainFields`). An import of the package
+// depends on the file behind each of these fields, and on what a `browser`
+// object puts in the place of a file.
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_a_main_field_of_a_workspace_package_selects_its_importers() {
+    for linked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        setup::copy_fixture("trace_jest", dir.path()).unwrap();
+        let manifest = dir.path().join("packages/math/package.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        json["module"] = "./src/module.mjs".into();
+        json["browser"] = "./src/browser.js".into();
+        json["jsnext:main"] = "./src/next.js".into();
+        json["jsnext"] = "./src/old.js".into();
+        fs::write(&manifest, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        for (path, text) in [
+            (
+                "packages/math/src/module.mjs",
+                "export * from \"./index.js\";\n",
+            ),
+            (
+                "packages/math/src/browser.js",
+                "module.exports = require(\"./index.js\");\n",
+            ),
+            (
+                "packages/math/src/next.js",
+                "module.exports = require(\"./index.js\");\n",
+            ),
+            (
+                "packages/math/src/old.js",
+                "module.exports = require(\"./index.js\");\n",
+            ),
+            // No field names it.
+            ("packages/math/src/other.js", "module.exports = 1;\n"),
+        ] {
+            fs::write(dir.path().join(path), text).unwrap();
+        }
+        if linked {
+            fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+            std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math"))
+                .unwrap();
+        }
+        setup::setup_git(dir.path()).unwrap();
+        for changed in [
+            "packages/math/src/module.mjs",
+            "packages/math/src/browser.js",
+            "packages/math/src/next.js",
+            "packages/math/src/old.js",
+            "packages/math/src/index.js",
+        ] {
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(
+                selected.contains(JEST_TOTAL),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+            assert!(
+                !selected.contains(JEST_GREET),
+                "linked {linked}, {changed}: {selected:?}"
+            );
+        }
+        let selected = affected(dir.path(), &["--changed", "packages/math/src/other.js"]);
+        assert!(
+            !selected.contains(JEST_TOTAL),
+            "linked {linked}: {selected:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_browser_field_puts_in_the_place_of_another_selects_its_importers() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let manifest = dir.path().join("packages/math/package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    json["browser"] = serde_json::json!({
+        "./src/index.js": "./src/index.browser.js",
+        "./src/mul": "./src/mul.browser.js",
+        "./src/none.js": false
+    });
+    fs::write(&manifest, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    for (path, text) in [
+        (
+            "packages/math/src/index.browser.js",
+            "module.exports = require(\"./add.js\");\n",
+        ),
+        ("packages/math/src/mul.browser.js", "module.exports = 1;\n"),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    // The entry of the package, for the test of another package.
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/src/index.browser.js"],
+    );
+    assert!(selected.contains(JEST_TOTAL), "{selected:?}");
+    assert!(!selected.contains(JEST_GREET), "{selected:?}");
+    // A file of the package, for the package's own test that imports the
+    // file it replaces by a path.
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/src/mul.browser.js"],
+    );
+    assert!(selected.contains(JEST_MUL), "{selected:?}");
+    assert!(!selected.contains(JEST_ADD), "{selected:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A reporter that is a file of the repository runs in the runner with every
+// test of the project, and one that throws fails the run: the file and what it
+// imports are inputs of the project's tests.
+
+#[cfg(unix)]
+#[test]
+fn a_reporter_file_of_the_repository_selects_the_tests_of_a_jest_project() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "packages/math/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  reporters: [\"default\", \
+             [\"<rootDir>/tools/reporter.js\", { verbose: true }]],\n  testResultsProcessor: \
+             \"./tools/processor.js\",\n};\n",
+        ),
+        (
+            "packages/math/tools/reporter.js",
+            "const { label } = require(\"./label\");\nmodule.exports = class {\n  onRunComplete() \
+             {\n    console.log(label);\n  }\n};\n",
+        ),
+        (
+            "packages/math/tools/label.js",
+            "module.exports = { label: \"done\" };\n",
+        ),
+        (
+            "packages/math/tools/processor.js",
+            "module.exports = (results) => results;\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    for changed in [
+        "packages/math/tools/reporter.js",
+        "packages/math/tools/label.js",
+        "packages/math/tools/processor.js",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert!(
+            [JEST_ADD, JEST_MUL].iter().all(|t| selected.contains(*t)),
+            "{changed}: {selected:?}"
+        );
+        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reporter_file_of_the_repository_selects_the_tests_of_a_vitest_project() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_vitest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "packages/web/vitest.config.ts",
+            "import { defineConfig } from \"vitest/config\";\n\nexport default defineConfig({\n  \
+             test: {\n    include: [\"test/**/*.test.ts\"],\n    reporters: [\"default\", \
+             \"./tools/reporter.ts\"],\n  },\n});\n",
+        ),
+        (
+            "packages/web/tools/reporter.ts",
+            "import { label } from \"./label\";\n\nexport default class {\n  onFinished() {\n    \
+             console.log(label);\n  }\n}\n",
+        ),
+        (
+            "packages/web/tools/label.ts",
+            "export const label = \"done\";\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    for changed in [
+        "packages/web/tools/reporter.ts",
+        "packages/web/tools/label.ts",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[VITEST_FORMAT], &[VITEST_SLUG, VITEST_CLAMP]);
+    }
 }

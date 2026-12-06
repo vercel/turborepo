@@ -237,6 +237,11 @@ pub enum InputRole {
     Resolver,
     /// jest `testRunner`.
     TestRunner,
+    /// A reporter (jest `reporters`, `testResultsProcessor`; vitest
+    /// `test.reporters`) that is a file of the repository: the runner runs it
+    /// with the tests, and one that throws fails the run. A data edge: what
+    /// the reporter cannot be seen to read does not make the tests uncertain.
+    Reporter,
     /// The runner package itself (`jest`, `vitest`), as the project resolves
     /// it: which instance of the package runs the tests decides what it
     /// loads for them. vitest imports its built-in environments (`jsdom`,
@@ -639,14 +644,57 @@ impl FrameworkUncertainty {
     /// that is loaded instead comes from somewhere, and the rule for such
     /// loads says from where (the test's package and the packages it
     /// declares; `turborepo_trace_graph::loads`).
+    ///
+    /// So is a record that says a value which names modules the runner loads
+    /// into every test could not be read (`setupFiles` listed from a
+    /// directory, named by an environment variable, joined from parts the
+    /// evaluator does not follow): the runner loads a module nothing names.
+    /// It is no read of the test's code, and the strings of that code say
+    /// nothing about it.
     pub fn is_load(&self) -> bool {
-        self.kind == UncertaintyKind::ConditionalResolution
-            && matches!(
-                self.field.as_deref(),
-                Some("plugins" | "resolver" | "resolve.alias" | "test.alias")
-            )
+        let field = |names: &[&str]| {
+            self.field
+                .as_deref()
+                .is_some_and(|fields| fields.split(", ").any(|field| names.contains(&field)))
+        };
+        match self.kind {
+            UncertaintyKind::ConditionalResolution => {
+                field(&["plugins", "resolver", "resolve.alias", "test.alias"])
+            }
+            UncertaintyKind::ComputedSpecifier | UncertaintyKind::EnvDependent => {
+                field(LOADED_INTO_TESTS)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `field` is one whose values name modules that the runner
+    /// loads into every test, or runs around them.
+    pub fn names_loaded_modules(field: &str) -> bool {
+        LOADED_INTO_TESTS.contains(&field)
     }
 }
+
+/// The fields of a runner's configuration whose values name modules that the
+/// runner loads into every test, or that it runs around them (jest's and
+/// vitest's).
+const LOADED_INTO_TESTS: &[&str] = &[
+    "setupFiles",
+    "setupFilesAfterEnv",
+    "globalSetup",
+    "globalTeardown",
+    "testEnvironment",
+    "transform",
+    "snapshotResolver",
+    "snapshotSerializers",
+    "resolver",
+    "testRunner",
+    "runner",
+    "preset",
+    "test.setupFiles",
+    "test.globalSetup",
+    "test.environment",
+];
 
 fn ser_kind<S: Serializer>(k: &UncertaintyKind, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(k.as_str())

@@ -128,6 +128,13 @@ impl TracerBuilder {
         self
     }
 
+    /// Follow every condition branch of a first-party package's `exports` and
+    /// `imports` (default: false).
+    pub fn first_party_branches(mut self, yes: bool) -> Self {
+        self.options.first_party_branches = yes;
+        self
+    }
+
     /// Sets the build target (see [`crate::Platform::parse`] for accepted
     /// forms).
     pub fn target(mut self, t: impl Into<String>) -> Self {

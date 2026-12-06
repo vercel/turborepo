@@ -185,7 +185,10 @@ impl Framework for Vitest {
     }
 
     fn load(&self, config: &Path) -> FrameworkInputs {
-        load_config(config)
+        let mut inputs = load_config(config);
+        // What the scripts that start this configuration's runs add to them.
+        crate::cmdline::apply(self, config, &load_config, &mut inputs);
+        inputs
     }
 
     fn test_inputs(
@@ -679,6 +682,8 @@ fn build_project(
             }
         }
     }
+    // Reporters that are files of the repository.
+    crate::common::add_reporters(r.get("test.reporters").as_ref(), &root, &mut global);
     if let Some(env) = r.string("test.environment")
         && let Some(req) = env_request(&env)
         && let Some(t) = module_target(&Item::Str(req), &root, &root)

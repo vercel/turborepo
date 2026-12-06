@@ -72,6 +72,12 @@ impl Packages {
     }
 }
 
+/// The directories of the JavaScript members of `packages`, relative to the
+/// repository root.
+pub(crate) fn member_dirs(packages: &Packages) -> &[String] {
+    &packages.members
+}
+
 /// The JavaScript members of `packages` as the store's [`Members`].
 pub(crate) fn members(packages: &Packages) -> Members {
     Members(std::sync::Arc::new(ListedMembers(packages.members.clone())))

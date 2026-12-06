@@ -828,15 +828,22 @@ impl<'s> Ev<'_, 's> {
                     return Some(out);
                 }
                 TokKind::Ellipsis => {
-                    // `f(...xs)`: an unknown number of unknown arguments, kept as one
-                    // wildcard (nft does the same).
+                    // `f(...xs)`: the elements of an array that is known, each as
+                    // an argument (`path.join(__dirname, ...["..", "support"])` is a
+                    // path two steps away, not one). Else an unknown number of
+                    // unknown arguments, kept as one wildcard (nft does the same).
                     let a = self.pos;
                     self.pos += 1;
-                    self.expr()?;
+                    let spread = self.expr()?;
                     if out.len() >= MAX_LIST {
                         return None;
                     }
-                    out.push(self.unk(a));
+                    match spread {
+                        JsVal::Arr(elements) if out.len() + elements.len() <= MAX_LIST => {
+                            out.extend(elements);
+                        }
+                        _ => out.push(self.unk(a)),
+                    }
                     match self.kind() {
                         TokKind::Comma => self.pos += 1,
                         TokKind::RParen => {}

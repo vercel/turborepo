@@ -87,6 +87,12 @@ pub struct TaskHashable<'a> {
     // task narrowed to the tests a change can affect must not share a hash
     // with the task that runs every test.
     pub added_args: &'a [String],
+
+    // The digest of the selection of test files the run hands the task's
+    // test runner (`TaskDefinition::test_selection`). A task that runs some
+    // of its test files must not share a hash with the task that runs all of
+    // them, nor with one that runs other files.
+    pub test_selection: Option<&'a str>,
 }
 
 impl TaskHashable<'_> {
@@ -421,6 +427,11 @@ impl HashableMessage for TaskHashable<'_> {
                 added_args_builder.set(i as u32, arg);
             }
         }
+        // Unset without a selection: canonical form drops the field, and the
+        // hash is the one of a task the run leaves alone.
+        if let Some(test_selection) = task_hashable.test_selection {
+            builder.set_test_selection(test_selection);
+        }
 
         canonical_builder::<proto_capnp::task_hashable::Owned>(
             builder.total_size(),
@@ -558,6 +569,7 @@ mod test {
             command_opt_out: false,
             experimental_ci: None,
             added_args: &[],
+            test_selection: None,
         };
 
         assert_eq!(task_hashable.hash(), "1f8b13161f57fca1");
@@ -583,6 +595,7 @@ mod test {
                 command_opt_out: false,
                 experimental_ci,
                 added_args: &[],
+                test_selection: None,
             }
             .calculate_task_hash()
             .unwrap()
@@ -615,6 +628,7 @@ mod test {
                 command_opt_out: false,
                 experimental_ci: None,
                 added_args,
+                test_selection: None,
             }
             .calculate_task_hash()
             .unwrap()
@@ -643,8 +657,62 @@ mod test {
             command_opt_out: false,
             experimental_ci: None,
             added_args: &[],
+            test_selection: None,
         };
         assert_ne!(calculate(&one), command.calculate_task_hash().unwrap());
+    }
+
+    #[test]
+    fn a_test_selection_contributes_to_task_hash() {
+        let calculate = |added_args: &[String], test_selection: Option<&str>| {
+            TaskHashable {
+                global_hash: "global_hash",
+                task_dependency_hashes: vec![],
+                package_dir: None,
+                hash_of_files: "hash_of_files",
+                external_deps_hash: None,
+                task: "task",
+                outputs: TaskOutputs::default(),
+                pass_through_args: &[],
+                env: &[],
+                resolved_env_vars: vec![],
+                pass_through_env: &[],
+                env_mode: EnvMode::Strict,
+                command_override: &[],
+                command_opt_out: false,
+                experimental_ci: None,
+                added_args,
+                test_selection,
+            }
+            .calculate_task_hash()
+            .unwrap()
+        };
+
+        // Without a selection the hash is the one from before selections
+        // existed: `task_hashable` above pins it.
+        // A narrowed task is never the full task, and two selections differ.
+        assert_ne!(calculate(&[], None), calculate(&[], Some("digest-a")));
+        assert_ne!(
+            calculate(&[], Some("digest-a")),
+            calculate(&[], Some("digest-b"))
+        );
+        // The same selection is the same hash.
+        assert_eq!(
+            calculate(&[], Some("digest-a")),
+            calculate(&[], Some("digest-a"))
+        );
+        // A selection is not an added argument with the digest as its text.
+        let argument = ["digest-a".to_string()];
+        assert_ne!(calculate(&[], Some("digest-a")), calculate(&argument, None));
+        // Added arguments and a selection are both hashed.
+        assert_ne!(
+            calculate(&argument, Some("digest-a")),
+            calculate(&[], Some("digest-a"))
+        );
+        assert_ne!(
+            calculate(&argument, Some("digest-a")),
+            calculate(&argument, None)
+        );
     }
 
     #[test]
@@ -673,6 +741,7 @@ mod test {
             command_opt_out: false,
             experimental_ci: None,
             added_args: &[],
+            test_selection: None,
         };
 
         let hash = task_hashable.hash();
@@ -701,6 +770,7 @@ mod test {
                 command_opt_out: false,
                 experimental_ci: None,
                 added_args: &[],
+                test_selection: None,
             }
             .calculate_task_hash()
             .unwrap()

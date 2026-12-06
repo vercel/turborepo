@@ -231,6 +231,43 @@ pub fn changed_sections(old: Option<&str>, new: Option<&str>) -> Vec<String> {
     out
 }
 
+/// The keys of a turbo config outside its task table that say nothing about
+/// how a task runs or what it reads: the editor schema, how turbo shows a
+/// run, where it keeps and shares its cache, and the checks of `turbo
+/// boundaries`. Every other key counts ([`global_changes_tasks`]).
+const DISPLAY_KEYS: &[&str] = &[
+    "$schema",
+    "ui",
+    "daemon",
+    "cacheDir",
+    "remoteCache",
+    "noUpdateNotifier",
+    "boundaries",
+    "tags",
+];
+
+/// Whether the global section of a turbo config ([`GLOBAL_SECTION`]) differs
+/// between two versions of its text in a key that can change how the tasks it
+/// governs run: `globalEnv`, `globalDependencies`, `globalPassThroughEnv`,
+/// `envMode`, `extends`, and any key this does not know. `true` without both
+/// versions, or when one does not parse.
+pub fn global_changes_tasks(old: Option<&str>, new: Option<&str>) -> bool {
+    let parsed = |s: Option<&str>| s.and_then(parse_jsonc);
+    let (Some(old), Some(new)) = (parsed(old), parsed(new)) else {
+        return true;
+    };
+    let run_keys = |v: &Value| {
+        let mut v = global_value(v);
+        if let Some(o) = v.as_object_mut() {
+            for key in DISPLAY_KEYS {
+                o.remove(*key);
+            }
+        }
+        v
+    };
+    run_keys(&old) != run_keys(&new)
+}
+
 /// A canonical text of one section of a turbo config (for fingerprints): it
 /// changes exactly when [`changed_sections`] reports the section. `None` when
 /// the config does not parse.
@@ -711,6 +748,47 @@ mod tests {
     /// A turbo config edit concerns the tasks whose entries changed, or every
     /// task when anything outside the task table changed (or a side is
     /// missing or unreadable).
+    #[test]
+    fn display_keys_of_the_global_section_change_no_task() {
+        let base =
+            r#"{ "$schema": "a", "ui": "tui", "globalEnv": ["A"], "tasks": { "test": {} } }"#;
+        for (new, changes) in [
+            (
+                r#"{ "$schema": "b", "ui": "stream", "globalEnv": ["A"], "tasks": { "test": {} } }"#,
+                false,
+            ),
+            (
+                r#"{ "globalEnv": ["A"], "remoteCache": { "signature": true }, "tasks": {} }"#,
+                false,
+            ),
+            (
+                r#"{ "$schema": "a", "ui": "tui", "globalEnv": ["A", "B"], "tasks": { "test": {} } }"#,
+                true,
+            ),
+            (
+                r#"{ "$schema": "a", "ui": "tui", "globalEnv": ["A"], "globalDependencies": [".env"] }"#,
+                true,
+            ),
+            (
+                r#"{ "$schema": "a", "ui": "tui", "globalEnv": ["A"], "envMode": "loose" }"#,
+                true,
+            ),
+            (
+                r#"{ "$schema": "a", "ui": "tui", "globalEnv": ["A"], "someNewKey": 1 }"#,
+                true,
+            ),
+            ("{ not json", true),
+        ] {
+            assert_eq!(
+                global_changes_tasks(Some(base), Some(new)),
+                changes,
+                "{new}"
+            );
+        }
+        assert!(global_changes_tasks(None, Some(base)));
+        assert!(global_changes_tasks(Some(base), None));
+    }
+
     #[test]
     fn config_edits_are_per_section() {
         let base = r#"{

@@ -695,6 +695,7 @@ mod tests {
                     error: None,
                     exit_code: Some(0),
                 }),
+                test_selection: None,
             },
         };
 

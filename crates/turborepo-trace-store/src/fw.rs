@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-21";
+pub const INTEGRATION_VERSION: &str = "frameworks-28";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -235,12 +235,20 @@ impl ConfigPaths {
             })
             .map(|(path, runs)| {
                 runs.get_or_init(|| {
-                    let runs =
-                        turborepo_trace_frameworks::nodetest::manifest_runs(&self.repo.join(path));
-                    if runs.is_empty() {
-                        return String::new();
+                    let manifest = self.repo.join(path);
+                    let runs = turborepo_trace_frameworks::nodetest::manifest_runs(&manifest);
+                    // What a script's command adds to a jest or vitest run
+                    // (`turborepo_trace_frameworks::cmdline`), read the same way.
+                    let commands =
+                        turborepo_trace_frameworks::cmdline::manifest_commands(&manifest);
+                    match (runs.is_empty(), commands.is_empty()) {
+                        (true, true) => String::new(),
+                        (false, true) => {
+                            format!("{path}: {runs:?}").replace(&*self.repo.to_string_lossy(), "")
+                        }
+                        _ => format!("{path}: {runs:?} {commands:?}")
+                            .replace(&*self.repo.to_string_lossy(), ""),
                     }
-                    format!("{path}: {runs:?}").replace(&*self.repo.to_string_lossy(), "")
                 })
                 .as_str()
             })
@@ -1984,6 +1992,10 @@ impl<'a> Fw<'a> {
                         // `<framework>:config <path>`: loaded by the runner, not by the
                         // test.
                         Some(label) if label.ends_with(":config") => RefFlags::CONFIG,
+                        // `<framework>:reporter <path>`: the runner runs it to report
+                        // results and no test executes it. It stays an input, with what
+                        // it imports; uncertainty below it is not the tests'.
+                        Some(label) if label.ends_with(":reporter") => RefFlags::DATA,
                         // A crate that cargo links into the tests of the file's crate (a
                         // dev-dependency of its unit tests): a crate that depends on the
                         // file's crate is built without it.

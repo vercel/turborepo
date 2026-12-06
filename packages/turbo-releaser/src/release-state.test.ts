@@ -23,7 +23,7 @@ describe("releasePackageNames", () => {
   it("lists native packages first and turbo last", () => {
     const names = releasePackageNames();
 
-    assert.equal(names.length, 15);
+    assert.equal(names.length, 16);
     assert.equal(names[0], "@turbo/darwin-64");
     assert.equal(names.at(-1), "turbo");
   });

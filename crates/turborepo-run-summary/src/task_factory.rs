@@ -196,6 +196,12 @@ where
             dependents,
             with,
             env_mode: self.global_env_mode,
+            test_selection: task_definition.test_selection.as_ref().map(|selection| {
+                crate::task::TaskTestSelectionSummary {
+                    path: selection.path.clone(),
+                    digest: selection.digest.clone(),
+                }
+            }),
             environment_variables: TaskEnvVarSummary::from_hash_tracker(
                 task_definition,
                 env_vars,

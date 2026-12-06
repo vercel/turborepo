@@ -1504,6 +1504,7 @@ impl RunBuilder {
                     scm,
                     root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
                     cache_dir: &cache_dir,
+                    pass_through_args: &self.opts.run_opts.pass_through_args,
                 },
                 &mut engine,
             );
@@ -3108,6 +3109,7 @@ mod task_io_context_tests {
             command_opt_out: false,
             experimental_ci: None,
             added_args: &[],
+            test_selection: None,
         }
         .calculate_task_hash()
         .unwrap()

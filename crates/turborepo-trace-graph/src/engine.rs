@@ -931,6 +931,23 @@ impl<'g, G: GraphView> Engine<'g, G> {
         let g = self.g;
         let rev = self.reverse();
         let (mut seeds, unmatched) = self.seeds(changes, opts.after_change, filter);
+        let unread: Vec<Change> = changes
+            .files
+            .iter()
+            .filter(|c| {
+                // Read by nothing but a task or the listing of a task's inputs
+                // (the pseudo-files of tasks, whose languages start with
+                // `task`): no file loads it.
+                g.node_by_path(&c.path).is_some_and(|n| {
+                    !entries.contains(n)
+                        && rev.neighbors(n).0.iter().all(|&reader| {
+                            g.lang(NodeId(reader))
+                                .is_some_and(|lang| lang.starts_with("task"))
+                        })
+                })
+            })
+            .cloned()
+            .collect();
         // Task mode (`crate::taskmode`): a byte read carries the read file's own change
         // one hop, and the walk skips byte reads and listing-only links.
         let base = filter;
@@ -1129,6 +1146,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             seed_count: seeds.len() + deferred.len(),
             reached_count,
             unmatched,
+            unread,
         };
         (report, pruned)
     }

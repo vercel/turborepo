@@ -56,6 +56,7 @@
 
 #[cfg(feature = "rust")]
 pub mod cargotest;
+pub mod cmdline;
 pub mod common;
 pub mod fsx;
 #[cfg(feature = "go")]
@@ -73,6 +74,7 @@ pub mod playwright;
 #[cfg(feature = "python")]
 pub mod pytest;
 pub mod scan;
+pub mod selectionplugin;
 pub mod viteplugins;
 pub mod vitest;
 

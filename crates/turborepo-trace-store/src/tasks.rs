@@ -63,7 +63,7 @@ pub const MEMBERS_LANG: &str = "task-members";
 /// builds).
 pub const PART_LANG: &str = "task-part";
 /// Version of the task integration, part of the options digest.
-pub const TASKS_VERSION: &str = "tasks-13";
+pub const TASKS_VERSION: &str = "tasks-15";
 
 /// The task workspace of one build, with name and root indexes for dependency
 /// closures.
@@ -538,6 +538,53 @@ impl<'a> Tasks<'a> {
         out
     }
 
+    /// Whether `rel` (repo-relative) is a walked file, or a directory with a
+    /// walked file below it.
+    fn walked(&self, rel: &str) -> bool {
+        let i = self.files.partition_point(|f| f.as_str() < rel);
+        self.files.get(i).is_some_and(|f| {
+            f.strip_prefix(rel)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        }) || {
+            // `rel/…` sorts after `rel.…` and `rel-…`: look where its files start.
+            let below = format!("{rel}/");
+            let i = self.files.partition_point(|f| f.as_str() < below.as_str());
+            self.files.get(i).is_some_and(|f| f.starts_with(&below))
+        }
+    }
+
+    /// Whether git ignores `path` (absolute, inside the repository; `dir`: as a
+    /// directory) by the `.gitignore` files from the repository root down to
+    /// its directory, the deepest file that says something first. The files
+    /// the walk obeys ([`crate::walk`]).
+    fn git_ignores(&self, path: &Path, dir: bool) -> bool {
+        let Ok(rel) = path.strip_prefix(self.repo) else {
+            return false;
+        };
+        let mut dirs: Vec<&Path> = rel.ancestors().skip(1).collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs {
+            let base = self.repo.join(d);
+            let Ok(text) = fsx::read_to_string(base.join(".gitignore")) else {
+                continue;
+            };
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(&base);
+            for line in text.lines() {
+                // A line that is no pattern is skipped, as git does.
+                let _ = builder.add_line(None, line);
+            }
+            let Ok(rules) = builder.build() else {
+                continue;
+            };
+            match rules.matched_path_or_any_parents(path, dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
+            }
+        }
+        false
+    }
+
     /// Discovers, recognizes and converts the tasks of the package rooted at
     /// `root` (repo-relative, `""` for the root).
     pub(crate) fn package_tasks(&self, root: &str, root_abs: &Path) -> PackageTasks {
@@ -566,9 +613,38 @@ impl<'a> Tasks<'a> {
             return out;
         };
         let frame = record::start();
+        let ignore_obs = std::cell::RefCell::new(Observations::default());
         let tasks: Vec<Task> = fsx::with_fs(self.tracer.fs_arc(), || {
-            turborepo_trace_tasks::analyze_package(self.ws, pkg, &Options::default())
+            let mut tasks =
+                turborepo_trace_tasks::analyze_package(self.ws, pkg, &Options::default());
+            // The build output that the manifest names as the package's entry and that
+            // no task writes (`turborepo_trace_tasks::entries`).
+            // Whether an entry is there and what the ignore files say decide whether the
+            // package has that task: asked into the key-only observations, not into
+            // the tasks' own.
+            let walked = |p: &Path| {
+                // (As a listing of exactly that name, or of everything below a
+                // directory: what the walk has there, whatever a build left.)
+                let (_, obs) = record::capture(|| {
+                    record::listing(p, "**");
+                    if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+                        record::listing(dir, &record::literal_pattern(&name.to_string_lossy()));
+                    }
+                });
+                ignore_obs.borrow_mut().extend(obs);
+                repo_rel(self.repo, p).is_some_and(|rel| self.walked(&rel))
+            };
+            let ignored = |p: &Path, dir: bool| {
+                let (ignored, obs) = record::capture(|| self.git_ignores(p, dir));
+                ignore_obs.borrow_mut().extend(obs);
+                ignored
+            };
+            tasks.extend(turborepo_trace_tasks::entries::entry_task(
+                pkg, &tasks, &walked, &ignored,
+            ));
+            tasks
         });
+        let ignore_obs = ignore_obs.into_inner();
         let shared_obs = frame.finish();
         for t in &tasks {
             out.discovery.extend_from(&t.decided_by);
@@ -576,8 +652,10 @@ impl<'a> Tasks<'a> {
         if tasks.is_empty() {
             // Nothing to attach the observations to: the shard keeps them key-only.
             out.discovery = shared_obs;
+            out.discovery.extend(ignore_obs);
             return out;
         }
+        out.discovery.extend(ignore_obs);
         // Toolchain npm packages, resolved once per package.
         let mut npm_tools: BTreeSet<String> = BTreeSet::new();
         for t in &tasks {
