@@ -985,6 +985,123 @@ pub fn script_effects(
     }
 }
 
+/// The tasks whose definition in a turbo config changed, added to `fx`: each
+/// selects the tests its command starts ([`Runs::of_command`]), as a changed
+/// script does ([`script_effects`]).
+///
+/// `changes` holds the sections of each changed config that differ
+/// (`turbo.json#tasks/test`, `turbo.json#global`), as
+/// `turborepo_trace_tasks::sources::turbo::changed_sections` tells them. A
+/// task's entry (`dependsOn`, `env`, `inputs`, `outputs`, `command`, any
+/// other key) is the definition of the tasks of that name in the packages
+/// the config governs: the root config every package, a package's config
+/// that package. What a task depends on, which variables it gets and what it
+/// reads can change the outcome of every test it starts, whether or not a
+/// file the tests load changed, and turbo runs the task again. The global
+/// section is the definition of every task the config governs, unless it
+/// differs only in keys that change no task
+/// (`turbo::global_changes_tasks`).
+///
+/// A task that another changed task depends on is not followed: what it
+/// writes reaches the tests that read it through the graph. `skip` names the
+/// changes that are handled elsewhere.
+pub fn turbo_effects(
+    g: &Graph,
+    root: &Path,
+    changes: &[Change],
+    git: Option<&Git>,
+    skip: &dyn Fn(&str) -> bool,
+    fx: &mut Effects,
+) {
+    use turborepo_trace_tasks::sources::turbo;
+    // (config directory, section, config path) of each section that changes tasks.
+    let mut sections: Vec<(&str, &str, &str)> = Vec::new();
+    for c in changes {
+        let Some((config, section)) = turbo::split_section(&c.path) else {
+            continue;
+        };
+        if skip(config) {
+            continue;
+        }
+        if section == turbo::GLOBAL_SECTION {
+            let old = git.and_then(|g| g.show(config));
+            let new = std::fs::read_to_string(root.join(config)).ok();
+            if !turbo::global_changes_tasks(old.as_deref(), new.as_deref()) {
+                continue;
+            }
+        }
+        let dir = config.rsplit_once('/').map_or("", |(dir, _)| dir);
+        sections.push((dir, section, config));
+    }
+    if sections.is_empty() {
+        return;
+    }
+    let mut runs = Runs::new(g);
+    let has_go_mod = go_mod_dirs(root);
+    let mut nodes: Vec<NodeId> = runs.tasks().collect();
+    nodes.sort_unstable();
+    let (mut tasks, mut tests) = (0usize, 0usize);
+    for task in nodes {
+        let Some((dir, name)) = g
+            .path(task)
+            .strip_prefix("task:")
+            .and_then(|rest| rest.rsplit_once('#'))
+        else {
+            continue;
+        };
+        let own = turbo::task_section(name);
+        let Some((_, _, config)) = sections.iter().find(|(config_dir, section, _)| {
+            under(config_dir, dir) && (*section == turbo::GLOBAL_SECTION || *section == own)
+        }) else {
+            continue;
+        };
+        let started = runs.of_command(task);
+        if !started.any() {
+            continue;
+        }
+        tasks += 1;
+        for t in started_tests(g, &mut runs, &started, &has_go_mod) {
+            if let std::collections::btree_map::Entry::Vacant(e) = fx.tests.entry(t) {
+                e.insert((task, (*config).to_owned()));
+                tests += 1;
+            }
+        }
+    }
+    if tasks > 0 {
+        fx.notes.push(format!(
+            "turbo config: {tasks} task(s) with a changed definition that start tests run {tests} \
+             test(s) more"
+        ));
+    }
+}
+
+/// The tests that the mapped launches of `started` run: those of each launch's
+/// framework where the launch starts them (`go test` stays in the module of
+/// the directory it starts in).
+fn started_tests(
+    g: &Graph,
+    runs: &mut Runs<'_>,
+    started: &JobRuns,
+    has_go_mod: &dyn Fn(&str) -> bool,
+) -> Vec<NodeId> {
+    let launches: Vec<(String, String)> = started
+        .launches()
+        .map(|(fw, d)| (fw.to_owned(), d.to_owned()))
+        .collect();
+    runs.mapped_tests_of(started)
+        .into_iter()
+        .filter(|&t| {
+            let path = g.path(t);
+            let frameworks = g.test_frameworks(t);
+            launches.iter().any(|(fw, d)| {
+                frameworks.contains(&fw.as_str())
+                    && launch_matches(fw, d, path)
+                    && (fw != "gotest" || go_test_runs(d, path, has_go_mod))
+            })
+        })
+        .collect()
+}
+
 impl Effects {
     /// Adds the verdicts to `report`: among `entries`, the changed jobs, the
     /// tests they run and the readers of dropped files are affected.
