@@ -185,11 +185,48 @@ Two kinds of strings in a resolved jest configuration are directories that no mo
   turbo trace: the options of the transformer apps/web/tools/jest-transformer.js name the directory apps/web/pages, and apps/web/pages/index.js below it changed: running every test
   ```
 
-  So an application whose transformer is told its own `pages` directory is narrowed for a change outside that directory, and runs every test for a change of a page. A directory outside the package (another package, the root of the repository) is not accepted this way: it must be in `directories`, like any directory of the resolved configuration, or every test file is kept. A file that the options name (a plugin, a schema) must be in `inputs`. Nothing else is accepted by the list of changes: a setup file, a resolver or a test environment is code, and must be listed.
+  So an application whose transformer is told its own `pages` directory is narrowed for a change outside that directory, and runs every test for a change of a page. A directory outside the package (another package, the root of the repository) is not accepted this way: it must be in `directories`, like any directory of the resolved configuration, or every test file is kept. The line then ends with what you can do:
 
-  The limit of the rule: a directory that is in `directories` is accepted as it is everywhere in the configuration, with or without a change below it. The configuration names such a directory elsewhere (the root directory, a root, the target of an alias), so the transformer has it from the configuration jest hands it, whatever its options say. A transformer that reads the files of such a directory by a computed path is bounded as `turbo trace` bounds any computed read: by the package of the file that makes it, and a changed file there that no file loads keeps the tests of that package only when it is a data file or is named like a tool's configuration. A transformer that is not in `inputs`, and an installed one other than the transformer of `next/jest`, have every string of their options looked at. A document without `changed` accepts no directory.
+  ```txt
+  turbo trace: `transform` names packages/ui/src, which the selection did not read from the configuration (the `transformers` option of the plugin can vouch for the transformer apps/web/test/transformer.cjs): running every test
+  ```
+
+A file that the options name (a plugin, a schema) must be in `inputs`. Nothing else is accepted by the list of changes: a setup file, a resolver or a test environment is code, and must be listed.
+
+The limit of the rule: a directory that is in `directories` is accepted as it is everywhere in the configuration, with or without a change below it. The configuration names such a directory elsewhere (the root directory, a root, the target of an alias), so the transformer has it from the configuration jest hands it, whatever its options say. A transformer that reads the files of such a directory by a computed path is bounded as `turbo trace` bounds any computed read: by the package of the file that makes it, and a changed file there that no file loads keeps the tests of that package only when it is a data file or is named like a tool's configuration. A transformer that is not in `inputs`, and an installed one other than the transformer of `next/jest`, have every string of their options looked at. A document without `changed` accepts no directory. A transformer you vouch for (below) has none of its options looked at.
 
 - **The directory of the run in `testEnvironmentOptions`.** A string there that is the project's `rootDir`, the working directory or the root of the repository names no file by itself, and tells the environment nothing its code does not have without it. Programs that report on test runs put the root of the repository there. Any other directory and any file in these options still keeps every test file.
+
+### A transformer you vouch for
+
+The rule above is made for a transformer that can do anything with its options. A common transformer does much less. A configuration built with `next/jest` computes options for the framework's transformer from your `tsconfig.json`: the targets of `paths` (directories of other packages of your workspace), the base URL, the directories of pages and of the app. An application that wraps that transformer in a file of its own hands them on:
+
+```js
+// apps/web/test/transformer.cjs
+const inner = require("next/dist/build/swc/jest-transformer");
+module.exports = {
+  createTransformer: (options) => inner.createTransformer(options)
+};
+```
+
+The framework's transformer rewrites aliased imports by these options and reads no file of the directories they name; the imports themselves are followed by `turbo trace`. But the plugin sees a file of your repository with options that name directories of other packages, and keeps every test file, for every change. When you know what your transformer does with its options, vouch for it:
+
+```js
+module.exports = withTurboTrace(config, {
+  transformers: ["<rootDir>/test/transformer.cjs"]
+});
+```
+
+Each entry is the path of a transformer file: from the root directory of the jest project, with or without `<rootDir>`, or absolute. It is compared with the transformer that jest resolved by its real path, after links. For a transformer that is named here and is in `inputs` of the document, no string of its options is looked at, for no change: neither directories nor files, inside your package or outside.
+
+What you vouch for, exactly: **the transformer, and the code it hands its options to, read no file that only the options name.** Not the files of a directory in the options (a transformer that inlines every `.graphql` file of `schemaDir` does), and not a file in the options (a plugin, a schema, a configuration file whose path is an option). A module that a transformed file imports through an alias of the options is not read "by the options": `turbo trace` follows that import from the file. If your transformer does read such a file, do not name it here; a change of that file would then run no test for it.
+
+What vouching does not change:
+
+- The transformer file must be in `inputs`: `turbo trace` read it from `transform` of the configuration, so a change of the file, or of a file of your repository that it imports, runs every test of the task. A file you name that `turbo trace` did not read as a transformer (its path is computed in a way the reading does not follow) vouches for nothing: its options are looked at, and the file itself keeps every test file.
+- An entry that is not the transformer jest resolved (another file, a file that is not there, a directory, the name of a package) vouches for nothing.
+- Only the options of that `transform` entry are left out. The same directory in another key (`modulePaths`, `roots`, `moduleNameMapper`) is looked at as before, and the resolved configuration, with the options, must still be what the configuration file alone gives.
+- The option is one of `withTurboTrace`. Vitest has no such case: a vite plugin is a function in the configuration, and the resolved configuration shows no options of it as strings.
 
 ### A binary of your workspace that starts the runner
 
@@ -200,6 +237,7 @@ A script can start the runner through a binary of a workspace package (`"test": 
 - `withTurboTrace` takes an object, a function or a promise, and returns the same kind. For an object it returns a plain object at once, so other configurations can spread it: `{ ...require("../../jest.config.js"), rootDir: __dirname }`. The environment is read when the configuration is evaluated, which happens in each jest process.
 - It sets [`testSequencer`](https://jestjs.io/docs/configuration#testsequencer-string) to a sequencer that drops the test files of the selection and then sorts as your sequencer does, or as jest's. It also sets `forceExit`: with few test files left, jest runs them in its own process, and a test that leaves a handle open then keeps jest alive. Both are set only while a selection is active.
 - Jest reads `testSequencer` from the configuration it is started with. Wrap the configuration that has `projects`, not only its entries. A `--testSequencer` on the command line replaces the plugin: every test runs.
+- Its second argument is an object of two optional lists: `preloads`, the installed packages you vouch for as preloaded modules ([Preloaded packages](#preloaded-packages)), and `transformers`, the transformer files of your repository whose options you vouch for ([A transformer you vouch for](#a-transformer-you-vouch-for)).
 - A `filter` of your configuration stays: jest applies it first.
 - `require("@turbo/trace/jest/filter")` is jest's `filter` for a selection you wrote yourself, for a package whose configuration you cannot edit: `jest --filter="$(node -p "require.resolve('@turbo/trace/jest/filter')")" --passWithNoTests`. A filter sees paths only, so it applies no selection that was made for one run (version 3).
 - `--shard` splits the files jest found, as without the plugin, and the plugin drops files in the shard: a test file runs in the shard it always ran in. `--testPathPattern`, paths and `--findRelatedTests` narrow what jest finds before the plugin drops files, and `--listTests` lists the files that are left.
