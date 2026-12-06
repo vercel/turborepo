@@ -79,7 +79,8 @@ pub struct GlobalFileHashInputs<'a> {
     reason = "retain structured global-hash errors"
 )]
 pub fn collect_global_file_hash_inputs<'a>(
-    // Root `engines` from task-contract knowledge (not a live PackageJson read).
+    // Root `engines` and `devEngines.runtime` from task-contract knowledge (not
+    // a live PackageJson read).
     root_engines: Option<&'a std::collections::BTreeMap<String, String>>,
     root_path: &AbsoluteSystemPath,
     // Absent for a pure Cargo workspace: there is no JavaScript package

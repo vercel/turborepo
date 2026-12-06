@@ -790,7 +790,8 @@ impl PackageGraph {
         }
     }
 
-    /// Root `engines` captured into task-contract knowledge at construction.
+    /// Root `engines` and `devEngines.runtime` captured into task-contract
+    /// knowledge at construction.
     pub fn root_engines(&self) -> &std::collections::BTreeMap<String, String> {
         self.task_contract_knowledge.root_engines()
     }
