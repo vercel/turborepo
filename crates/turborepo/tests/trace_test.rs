@@ -4658,6 +4658,67 @@ fn for_runners_runs_everything_for_an_uncovered_task_of_the_root_package() {
     );
 }
 
+/// A script that is a workspace bin which starts Playwright
+/// (`spawn('playwright', ['test', ...])`): the task is listed among those that
+/// run whole, in the root package and in a package, as a script that runs
+/// `playwright test` itself is.
+#[cfg(unix)]
+#[test]
+fn a_bin_that_starts_playwright_is_an_uncovered_task() {
+    let dir = fixture("trace_jest");
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "packages/e2e-runner/package.json",
+        "{\n  \"name\": \"e2e-runner\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \
+         \"bin\": { \"e2e-runner\": \"./bin/run.mjs\" }\n}\n",
+    );
+    write(
+        "packages/e2e-runner/bin/run.mjs",
+        "#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\n\nconst result = \
+         spawnSync('playwright', ['test', ...process.argv.slice(2)], { stdio: 'inherit' \
+         });\nprocess.exit(result.status ?? 1);\n",
+    );
+    let root = dir.path().join("package.json");
+    let manifest = fs::read_to_string(&root).unwrap();
+    assert!(manifest.contains("\"private\": true,"), "{manifest}");
+    fs::write(
+        &root,
+        manifest.replace(
+            "\"private\": true,",
+            "\"private\": true,\n  \"scripts\": { \"e2e:ci\": \"e2e-runner\", \"e2e:direct\": \
+             \"playwright test\" },",
+        ),
+    )
+    .unwrap();
+    let app = dir.path().join("packages/app/package.json");
+    let manifest = fs::read_to_string(&app).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &app,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"e2e:ci\": \"e2e-runner --project chromium\",\n    \"test\": \"jest\"",
+        ),
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "a playwright bin"]);
+    let selection = affected_json(dir.path(), &["--changed", "packages/app/src/greet.js"]);
+    assert_eq!(
+        selection.uncovered,
+        ["//#e2e:ci", "//#e2e:direct", "app#e2e:ci"]
+    );
+    // The jest tests keep their task and their selection.
+    assert_eq!(
+        selection.tests,
+        BTreeMap::from([(JEST_GREET.to_owned(), "app#test".to_owned())])
+    );
+}
+
 /// A test the trace does not know (jest's defaults, no config) always runs:
 /// it is among the files, never among the unselected ones.
 #[cfg(unix)]

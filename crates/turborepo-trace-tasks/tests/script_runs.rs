@@ -375,3 +375,90 @@ fn a_script_file_names_the_runner_by_its_installed_binary() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A script that is the name of a first-party bin, where the bin starts a test
+/// runner with a subcommand of its own (`spawn('playwright', ['test', ...])`):
+/// the runner's command with the script's arguments starts nothing
+/// (`playwright` without `test`), and the task still starts that runner's
+/// tests. A bin whose runner the arguments start (jest) is one run, as before.
+#[test]
+fn a_bin_that_adds_the_test_subcommand_starts_the_runner() {
+    let bin = |runner: &str, args: &str| {
+        format!(
+            "#!/usr/bin/env node\nimport {{ spawnSync }} from 'node:child_process';\nconst result \
+             = spawnSync('{runner}', [{args}...process.argv.slice(2)], {{ stdio: 'inherit' \
+             }});\nprocess.exit(result.status ?? 1);\n"
+        )
+    };
+    let tool = |name: &str| {
+        serde_json::json!({
+            "name": name, "version": "1.0.0", "private": true,
+            "bin": { name: "./bin/run.mjs" }
+        })
+        .to_string()
+    };
+    let forms: &[(&str, &str, &[&str])] = &[
+        ("web", "e2e-runner", &["tests:playwright:apps/web"]),
+        (
+            "admin",
+            "e2e-runner --project chromium",
+            &["tests:playwright:apps/admin"],
+        ),
+        ("api", "unit-runner", &["tests:jest:apps/api"]),
+        // A bin that starts no test runner starts no tests.
+        ("docs", "site-builder", &[]),
+    ];
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "package.json".into(),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#.into(),
+        ),
+        (
+            "packages/e2e-runner/package.json".into(),
+            tool("e2e-runner"),
+        ),
+        (
+            "packages/e2e-runner/bin/run.mjs".into(),
+            bin("playwright", "'test', "),
+        ),
+        (
+            "packages/unit-runner/package.json".into(),
+            tool("unit-runner"),
+        ),
+        (
+            "packages/unit-runner/bin/run.mjs".into(),
+            bin("jest", "'--ci', "),
+        ),
+        (
+            "packages/site-builder/package.json".into(),
+            tool("site-builder"),
+        ),
+        (
+            "packages/site-builder/bin/run.mjs".into(),
+            bin("tsc", "'-b', "),
+        ),
+    ];
+    for (dir, script, _) in forms {
+        files.push((format!("apps/{dir}/package.json"), manifest(dir, script)));
+    }
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let root = repo("bin-subcommand", &borrowed);
+    let mut rels: Vec<String> = forms
+        .iter()
+        .map(|(dir, _, _)| format!("apps/{dir}"))
+        .collect();
+    rels.extend(
+        ["e2e-runner", "unit-runner", "site-builder"]
+            .iter()
+            .map(|name| format!("packages/{name}")),
+    );
+    let rels: Vec<&str> = rels.iter().map(String::as_str).collect();
+    let set = tasks(&root, &rels);
+    for (dir, script, want) in forms {
+        assert_eq!(runs(&set, &root, &format!("apps/{dir}")), *want, "{script}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
