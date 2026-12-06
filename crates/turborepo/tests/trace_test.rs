@@ -4733,3 +4733,132 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// A test that loads the build output of a workspace dependency.
+
+/// `trace_jest` where `math` is entered through build output that git
+/// ignores: `manifest` is its `package.json`, `build_task` the `build` entry
+/// of `turbo.json`, and `built` says whether a build has left the output in
+/// the tree.
+#[cfg(unix)]
+fn built_dependency_fixture(manifest: &str, build_task: &str, built: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(".gitignore", "node_modules/\n.turbo\n.npmrc\ndist/\n");
+    write(
+        "turbo.json",
+        &format!(
+            "{{\n  \"$schema\": \"https://turborepo.dev/schema.json\",\n  \"tasks\": {{\n    \
+             \"build\": {build_task},\n    \"test\": {{ \"dependsOn\": [\"^build\"] }}\n  }}\n}}\n"
+        ),
+    );
+    write("packages/math/package.json", manifest);
+    write(
+        "packages/math/build.js",
+        "const fs = require(\"node:fs\");\nfs.mkdirSync(\"dist\", { recursive: true });\nfor \
+         (const name of fs.readdirSync(\"src\")) {\n  fs.copyFileSync(`src/${name}`, \
+         `dist/${name}`);\n}\n",
+    );
+    write(
+        "packages/math/tsconfig.json",
+        "{ \"compilerOptions\": { \"outDir\": \"dist\", \"rootDir\": \"src\", \"allowJs\": true \
+         }, \"include\": [\"src\"] }\n",
+    );
+    write("packages/math/notes.txt", "notes\n");
+    if built {
+        for name in ["index.js", "add.js", "mul.js"] {
+            let text = fs::read_to_string(dir.path().join("packages/math/src").join(name)).unwrap();
+            write(&format!("packages/math/dist/{name}"), &text);
+        }
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+/// A package whose manifest names build output as its entry (`main`,
+/// `exports`, `module` and `types`), git-ignored, missing in a fresh checkout
+/// or left there by a build: a change of the package's sources selects the
+/// test of the package that loads it, whether a script builds the output, with
+/// or without declared outputs, or the manifest has no build script at all.
+/// The test of the importing package that does not load it is not selected.
+#[cfg(unix)]
+#[test]
+fn a_test_that_loads_the_build_output_of_a_dependency_follows_its_sources() {
+    let script = r#""scripts": { "build": "node build.js", "test": "jest" }"#;
+    let head = r#""name": "math", "version": "1.0.0", "private": true"#;
+    let declared = r#"{ "outputs": ["dist/**"] }"#;
+    for (what, manifest, build_task) in [
+        (
+            "main, a build script, declared outputs",
+            format!("{{ {head}, \"main\": \"dist/index.js\", {script} }}\n"),
+            declared,
+        ),
+        (
+            "main, a build script, no outputs",
+            format!("{{ {head}, \"main\": \"dist/index.js\", {script} }}\n"),
+            "{}",
+        ),
+        (
+            "exports, a build script, declared outputs",
+            format!(
+                "{{ {head}, \"exports\": {{ \".\": {{ \"types\": \"./dist/index.d.ts\", \
+                 \"default\": \"./dist/index.js\" }} }}, {script} }}\n"
+            ),
+            declared,
+        ),
+        (
+            "module and types, no build script",
+            format!(
+                "{{ {head}, \"main\": \"dist/index.js\", \"module\": \"dist/index.mjs\", \
+                 \"types\": \"dist/index.d.ts\", \"scripts\": {{ \"test\": \"jest\" }} }}\n"
+            ),
+            declared,
+        ),
+    ] {
+        for built in [false, true] {
+            let dir = built_dependency_fixture(&manifest, build_task, built);
+            let what = format!("{what}, built: {built}");
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", "packages/math/src/add.js"], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_TOTAL),
+                    "{what} {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+            assert!(!selected.contains(JEST_GREET), "{what}: {selected:?}");
+            // An edit in the working tree, as a run in a checkout sees it.
+            fs::write(
+                dir.path().join("packages/math/src/mul.js"),
+                "module.exports = { mul: (a, b) => b * a };\n",
+            )
+            .unwrap();
+            let selected = affected(dir.path(), &["--base", "HEAD"]);
+            assert!(selected.contains(JEST_TOTAL), "{what}: {selected:?}");
+        }
+    }
+}
+
+/// A build that the trace reads (`tsc` with its `outDir`) stays the producer
+/// of the entry: its sources select the importing test, a file it does not
+/// read does not.
+#[cfg(unix)]
+#[test]
+fn a_dependency_built_by_tsc_selects_through_the_project_alone() {
+    let manifest = "{ \"name\": \"math\", \"version\": \"1.0.0\", \"private\": true, \"main\": \
+                    \"dist/index.js\", \"scripts\": { \"build\": \"tsc\", \"test\": \"jest\" } }\n";
+    for built in [false, true] {
+        let dir = built_dependency_fixture(manifest, r#"{ "outputs": ["dist/**"] }"#, built);
+        let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+        assert_selects(&selected, &[JEST_TOTAL], &[JEST_GREET]);
+        let selected = affected(dir.path(), &["--changed", "packages/math/notes.txt"]);
+        assert_selects(&selected, &[], &[JEST_TOTAL, JEST_GREET]);
+    }
+}
