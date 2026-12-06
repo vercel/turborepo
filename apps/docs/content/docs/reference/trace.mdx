@@ -100,7 +100,11 @@ packages/math/test/add.test.js
 
 <Callout type="warn">
   The comparison requires everything between base and head to exist in the
-  checkout. If the changes cannot be read, every test is selected.
+  checkout. If the changes cannot be read, every test is selected, and a line
+  on stderr says why: `turbo trace: every test is selected: ...`. A shallow or
+  partial clone can hold the base commit without its files. Fetch the base
+  with its files (`git fetch origin <base>`, or `fetch-depth: 0` with
+  `actions/checkout`) to select tests again.
 </Callout>
 
 ### `--base <ref>`
