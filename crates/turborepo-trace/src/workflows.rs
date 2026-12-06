@@ -186,6 +186,16 @@ impl JobRuns {
             .or_else(|| self.computed.as_deref().filter(|_| !self.tests.is_empty()))
     }
 
+    /// Whether a launch can't be mapped.
+    pub(crate) fn unknown(&self) -> bool {
+        self.unknown.is_some()
+    }
+
+    /// Whether a task runner is started with a computed task name.
+    pub(crate) fn computed(&self) -> bool {
+        self.computed.is_some()
+    }
+
     /// Whether the task runs any test.
     pub(crate) fn any(&self) -> bool {
         !self.tests.is_empty() || self.unknown.is_some()
