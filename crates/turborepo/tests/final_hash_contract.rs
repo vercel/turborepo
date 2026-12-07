@@ -506,6 +506,7 @@ fn lockfile_aware_contract(pm_name: &str) -> String {
         "pnpm" => ("pnpm-lock.yaml", "pnpm-lock.patch"),
         "yarn" | "berry" => ("yarn.lock", "yarn-lock.patch"),
         "bun" => ("bun.lock", "bun-lock.patch"),
+        "vlt" => ("vlt-lock.json", "vlt-lock.patch"),
         _ => unreachable!("unsupported package manager fixture"),
     };
 
@@ -536,7 +537,7 @@ fn lockfile_aware_contract(pm_name: &str) -> String {
 
 #[test]
 fn lockfile_aware_hashes() {
-    let contract = ["npm", "pnpm", "yarn", "berry", "bun"]
+    let contract = ["npm", "pnpm", "yarn", "berry", "bun", "vlt"]
         .map(|pm_name| format!("[{pm_name}]\n{}", lockfile_aware_contract(pm_name)))
         .join("\n\n");
     insta::assert_snapshot!("lockfile_aware_task_hashes", contract);

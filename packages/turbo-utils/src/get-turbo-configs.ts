@@ -12,7 +12,8 @@ import type {
 } from "@turbo/types";
 import * as logger from "./logger";
 import { getTurboRoot, clearTurboRootCache } from "./get-turbo-root";
-import type { PackageJson, PNPMWorkspaceConfig } from "./types";
+import { readVltConfigFile } from "./vlt";
+import type { PackageJson, PNPMWorkspaceConfig, VltConfig } from "./types";
 
 const ROOT_GLOB = "{turbo.json,turbo.jsonc}";
 const ROOT_WORKSPACE_GLOB = "package.json";
@@ -120,6 +121,30 @@ const workspaceConfigCache: Record<string, Array<WorkspaceConfig>> = {};
 // TODO: after @turbo/workspace-convert is merged, we can leverage those utils here
 function getWorkspaceGlobs(root: string): Array<string> {
   try {
+    // vlt reads the "workspaces" field of vlt.json before any other workspace config
+    const vltConfig = readVltConfigFile(path.join(root, "vlt.json")) as
+      | VltConfig
+      | undefined;
+    if (
+      vltConfig &&
+      typeof vltConfig === "object" &&
+      !Array.isArray(vltConfig)
+    ) {
+      const { workspaces } = vltConfig;
+
+      if (typeof workspaces === "string") {
+        return [workspaces];
+      }
+
+      if (Array.isArray(workspaces)) {
+        return workspaces;
+      }
+
+      // named workspace groups
+      if (workspaces) {
+        return Object.values(workspaces).flat();
+      }
+    }
     if (fs.existsSync(path.join(root, "pnpm-workspace.yaml"))) {
       const workspaceConfig = yaml.load(
         fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8")
@@ -131,6 +156,11 @@ function getWorkspaceGlobs(root: string): Array<string> {
       fs.readFileSync(path.join(root, "package.json"), "utf8")
     ) as PackageJson;
     if (packageJson.workspaces) {
+      // vlt also takes a single glob here, which the other package managers do not
+      if (typeof packageJson.workspaces === "string") {
+        return [packageJson.workspaces];
+      }
+
       // support nested packages workspace format
       if ("packages" in packageJson.workspaces) {
         return packageJson.workspaces.packages || [];
