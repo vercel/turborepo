@@ -352,7 +352,7 @@ fn confine_to_root(
     resolved: AbsoluteSystemPathBuf,
 ) -> Option<AbsoluteSystemPathBuf> {
     let repo_root = repo_root.collapse();
-    let resolved = resolved.collapse();
+    let resolved = resolved.clean().ok()?;
     if !repo_root.contains(&resolved) {
         return None;
     }
@@ -1107,6 +1107,20 @@ mod test {
         assert_eq!(
             std::fs::read_to_string(&outside).unwrap(),
             "do not truncate"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn log_file_path_ignores_traversal_above_filesystem_root() {
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+
+        let log_file_path = resolve_log_file(&repo_root, "/../outside.json");
+
+        assert_eq!(
+            log_file_path.parent().unwrap().as_std_path(),
+            repo_root.join_components(&[".turbo", "logs"]).as_std_path()
         );
     }
 
