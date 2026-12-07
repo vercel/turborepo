@@ -418,6 +418,23 @@ fn deep_nesting_does_not_overflow() {
 }
 
 #[test]
+fn deep_statement_nesting_does_not_overflow() {
+    // The statement walk follows nested `export` keywords one call per keyword.
+    // A small fixed stack makes a missing bound fail here instead of eating the
+    // test thread's 8 MiB.
+    let src = "export ".repeat(50_000);
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let s = scan_shape(src.as_bytes(), Dialect::JS);
+            assert!(!s.understood && !s.side_effect_free);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn arbitrary_bytes_never_panic() {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let alphabet: &[u8] = b"import export from as type * { } ( ) [ ] < > = => , ; : ? . ... ' \" ` ${ / \n const let class extends static function async await new require jest.mock x y 1 n @ # ! - + | &";

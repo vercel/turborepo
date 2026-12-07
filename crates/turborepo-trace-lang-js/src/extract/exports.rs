@@ -63,8 +63,9 @@
 //!      checker is deliberately incomplete: when in doubt, the file is not
 //!      side-effect free.
 //!
-//! Lexer errors and failed heuristic JSX make the whole shape unknown
-//! ([`Shape::understood`] false). Linear time; never panics.
+//! Lexer errors, failed heuristic JSX and nesting past [`MAX_NESTING`] in
+//! either walk make the whole shape unknown ([`Shape::understood`] false).
+//! Linear time; never panics.
 
 use std::collections::{HashMap, HashSet};
 
@@ -130,7 +131,8 @@ pub struct ReExport<'s> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shape<'s> {
     /// False when the lexer reported an error (or heuristic JSX failed on both
-    /// readings): nothing else in the shape may be relied on.
+    /// readings, or a walk nested past the limit it follows): nothing else in
+    /// the shape may be relied on.
     pub understood: bool,
     /// The file has `import` or `export` statements (an ES module, not a
     /// script).
@@ -261,7 +263,8 @@ pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
     s.shape
 }
 
-/// Maximum nesting of pure expressions the side-effect checker follows.
+/// Maximum nesting of statements and pure expressions the side-effect checker
+/// follows, which bounds its recursion depth.
 const MAX_NESTING: u32 = 256;
 
 fn lex_all(lx: &mut Lexer<'_>) -> Vec<Token> {
@@ -337,7 +340,8 @@ struct Scanner<'s> {
     /// side-effect pass parsed them (cross-checked against
     /// [`Shape::exports`]).
     decl_exports: Vec<&'s str>,
-    /// Current pure-expression nesting.
+    /// Current nesting of the statements and pure expressions the side-effect
+    /// checker follows.
     nesting: u32,
 }
 
@@ -1117,6 +1121,19 @@ impl<'s> Scanner<'s> {
     }
 
     fn statement(&mut self, i: usize) -> Option<usize> {
+        if self.nesting >= MAX_NESTING {
+            // `export` chains and other statement wrappers nest calls here. A
+            // file past the limit is not one the walk can answer for.
+            self.shape.understood = false;
+            return None;
+        }
+        self.nesting += 1;
+        let r = self.statement_inner(i);
+        self.nesting -= 1;
+        r
+    }
+
+    fn statement_inner(&mut self, i: usize) -> Option<usize> {
         let t = self.tok(i);
         match t.kind {
             TokKind::Semi => Some(i + 1),
