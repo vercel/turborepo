@@ -44,7 +44,7 @@ impl TaskEnvironmentRequirement {
 
 /// A public `command` map key supported by this scope's native command model.
 /// This is explicit behavior, separate from open-ended ecosystem provenance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandMapTarget {
     JavaScript,
     Rust,
@@ -303,6 +303,10 @@ impl ScopeTaskContract {
     pub fn with_command_map_target(mut self, target: CommandMapTarget) -> Self {
         self.command_map_target = Some(target);
         self
+    }
+
+    pub fn command_map_target(&self) -> Option<CommandMapTarget> {
+        self.command_map_target
     }
 
     pub fn command_map_argv(&self, entries: &[(String, Vec<String>)]) -> Option<Vec<String>> {

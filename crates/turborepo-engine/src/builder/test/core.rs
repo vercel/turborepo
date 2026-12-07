@@ -253,6 +253,126 @@ fn native_aggregate_execution_is_part_of_definition_memoization() {
     );
 }
 
+struct CommandMapContributor {
+    repo_root: AbsoluteSystemPathBuf,
+}
+
+impl RepositoryContributor for CommandMapContributor {
+    fn id(&self) -> ToolchainId {
+        ToolchainId::new("command-map-test")
+    }
+
+    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        Box::pin(async move {
+            let package = |name: &str, target| {
+                DiscoveredPackage::package(
+                    Some(name.to_string()),
+                    PackageJson {
+                        name: Some(Spanned::new(name.to_string())),
+                        ..Default::default()
+                    },
+                    self.repo_root
+                        .join_components(&["packages", name, "manifest"]),
+                )
+                .with_task_contract(
+                    turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                        .with_command_map_target(target),
+                )
+            };
+            Ok(DiscoveredPackages::new(
+                vec![
+                    package(
+                        "rust-pkg",
+                        turborepo_repository::task_contracts::CommandMapTarget::Rust,
+                    ),
+                    package(
+                        "go-pkg",
+                        turborepo_repository::task_contracts::CommandMapTarget::Go,
+                    ),
+                ],
+                vec![WorkspaceRoot::new(
+                    "command-map-test",
+                    self.repo_root.clone(),
+                )],
+            ))
+        })
+    }
+
+    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        Box::pin(async move {
+            let output = self.discover_packages().await?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                output.packages(),
+                output.workspace_roots(),
+            ))
+        })
+    }
+}
+
+#[test]
+fn command_map_target_is_part_of_definition_memoization() {
+    let repo = TempDir::new().unwrap();
+    let repo_root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let package_graph = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(
+            PackageGraph::builder(&repo_root, PackageJson::default())
+                .with_package_discovery(MockDiscovery)
+                .with_lockfile(Some(Box::new(MockLockfile)))
+                .with_package_jsons(Some(HashMap::new()))
+                .with_contributor(Arc::new(CommandMapContributor {
+                    repo_root: repo_root.clone(),
+                }))
+                .build(),
+        )
+        .unwrap();
+    let flags = FutureFlags {
+        experimental_cargo_workspaces: true,
+        experimental_go_workspaces: true,
+        experimental_task_command: true,
+        ..Default::default()
+    };
+    let mut root_config = turbo_json(json!({
+        "tasks": {
+            "custom-check": {
+                "command": {
+                    "rust": ["echo", "RUST_CUSTOM"],
+                    "go": ["echo", "GO_CUSTOM"]
+                }
+            }
+        }
+    }));
+    root_config.future_flags = flags;
+    let loader = TestTurboJsonLoader::new(HashMap::from([(PackageName::Root, root_config)]));
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(Some(Spanned::new(TaskName::from("custom-check"))))
+        .with_workspaces(vec![
+            PackageName::from("rust-pkg"),
+            PackageName::from("go-pkg"),
+        ])
+        .with_future_flags(flags)
+        .build()
+        .unwrap();
+
+    let command = |task_id| task_definition(&engine, task_id).command.clone();
+    assert_eq!(
+        command("rust-pkg#custom-check"),
+        Some(turborepo_types::TaskCommandOverride::Argv(vec![
+            "echo".to_string(),
+            "RUST_CUSTOM".to_string(),
+        ])),
+    );
+    assert_eq!(
+        command("go-pkg#custom-check"),
+        Some(turborepo_types::TaskCommandOverride::Argv(vec![
+            "echo".to_string(),
+            "GO_CUSTOM".to_string(),
+        ])),
+    );
+}
+
 #[test]
 fn native_aggregate_dependencies_use_normal_cycle_validation() {
     let repo = TempDir::new().unwrap();

@@ -5,6 +5,7 @@ use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
     package_graph::{PackageGraph, PackageName, PackageNode},
+    task_contracts::CommandMapTarget,
     toolchain::ToolchainId,
 };
 use turborepo_task_id::{TaskId, TaskName};
@@ -23,14 +24,15 @@ use crate::{
 /// Memo key for resolved task definitions: the turbo.json chain (by
 /// address; loader-owned for the duration of a build), the task name, and
 /// the package-dependent inputs that survive resolution: path to the repo
-/// root, native execution, and task-local contract facts. See
-/// `task_definition_cached`.
+/// root, native execution, the `command` map target, and task-local contract
+/// facts. See `task_definition_cached`.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct TaskDefMemoKey {
     chain: Vec<usize>,
     task_name: TaskName<'static>,
     path_to_root: turbopath::RelativeUnixPathBuf,
     native_execution: NativeTaskExecution,
+    command_map_target: Option<CommandMapTarget>,
     native_contract: Option<NativeTaskContract>,
     authored_task: bool,
     registered_task: bool,
@@ -372,6 +374,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 task_name: task_name.clone().into_owned(),
                 path_to_root: path_to_root.clone(),
                 native_execution: native_execution.clone(),
+                command_map_target: package_context
+                    .as_ref()
+                    .and_then(|context| context.task_contract().command_map_target()),
                 native_contract: native_contract.clone(),
                 authored_task,
                 registered_task,
