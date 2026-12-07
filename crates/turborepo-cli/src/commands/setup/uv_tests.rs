@@ -425,6 +425,45 @@ fn python_and_uv_lock_together_and_launchers_use_only_managed_python() {
 
 const UV_LOCK: &[u8] = b"version = 1\n";
 
+/// A read-only plan lists managed Python downloads only through a uv the tool
+/// store already holds. The checkout names the uv mirror, so fetching and
+/// running its uv during planning would let the checkout decide what executes.
+#[test]
+fn plans_list_python_through_an_installed_uv_only() {
+    let owned = fixture(PYTHON, ">=0.13");
+    fs::write(owned.root().join(".python-version"), "3.12\n").unwrap();
+    let u = python_upstream();
+    let archive = UvArtifact::for_platform(
+        &semver::Version::new(0, 13, 0),
+        provision::platform().unwrap(),
+    )
+    .unwrap()
+    .filename();
+    let served = |suffix: &str| {
+        u.requests()
+            .iter()
+            .filter(|path| path.ends_with(suffix))
+            .count()
+    };
+    let plan = &["--plan", "--tools-only", "--no-frozen", "--update-lock"][..];
+    let error = run(&owned, &u, plan).unwrap_err().to_string();
+    assert!(
+        error.contains("requires a uv installed in the tool store"),
+        "{error}"
+    );
+    assert_eq!(served(&archive), 0, "{:?}", u.requests());
+    assert!(locked(&owned).is_none());
+    // Setup installs uv, and the same plan then lists through the store.
+    assert_eq!(run(&owned, &u, LOCAL).unwrap(), 0);
+    assert_eq!(served(&archive), 1);
+    let checksums = served("SHA256SUMS");
+    assert_eq!(run(&owned, &u, plan).unwrap(), 0);
+    // The plan resolved Python again from the mirror's metadata, and listed
+    // its downloads without fetching the uv archive a second time.
+    assert!(served("SHA256SUMS") > checksums);
+    assert_eq!(served(&archive), 1, "{:?}", u.requests());
+}
+
 #[test]
 fn locked_uv_workspaces_sync_with_the_managed_uv_and_its_environment() {
     let owned = fixture(PYTHON, ">=0.12");

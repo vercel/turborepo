@@ -560,12 +560,14 @@ pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
 }
 
 /// The one candidate resolver behind setup's lock publication and `--plan`'s
-/// proposal. Callers run their own checks before calling it.
+/// proposal. Callers run their own checks before calling it, and say whether
+/// this run installs what it resolves.
 pub(super) fn resolve(
     runtime: &tokio::runtime::Runtime,
     request: turborepo_setup::lock::reconcile::Resolution<'_>,
     sources: &Transports,
     store: &turborepo_tool_install::UserStore,
+    uv_execution: turborepo_setup::native_resolution::UvExecution,
 ) -> Result<turborepo_setup::lock::Lock, turborepo_setup::lock::reconcile::Error> {
     runtime
         .block_on(
@@ -581,6 +583,7 @@ pub(super) fn resolve(
                         turborepo_setup::lock::reconcile::Error::Resolution(e.to_string())
                     })?,
                     store: Some(store),
+                    uv_execution,
                 },
                 &sources.rustup,
                 &sources.bun,
@@ -709,7 +712,13 @@ pub(super) fn run(
             false,
             |request| {
                 check().map_err(|e| reconcile::Error::Resolution(e.to_string()))?;
-                resolve(&runtime, request, &sources, trust.store())
+                resolve(
+                    &runtime,
+                    request,
+                    &sources,
+                    trust.store(),
+                    turborepo_setup::native_resolution::UvExecution::Downloaded,
+                )
             },
             |candidate| {
                 plans(&snapshot, candidate)
