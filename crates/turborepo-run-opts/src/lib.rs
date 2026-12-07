@@ -326,36 +326,46 @@ fn resolve_path_relative_to_root(
         }
     };
 
-    // Prevent path traversal outside the repo root. Canonicalization
-    // resolves `..` segments so we can compare prefixes reliably.
-    let repo_canonical = repo_root
-        .as_std_path()
-        .canonicalize()
-        .unwrap_or_else(|_| repo_root.as_std_path().to_path_buf());
-    let resolved_canonical = resolved
-        .as_std_path()
-        .canonicalize()
-        // If the file doesn't exist yet, canonicalize the parent.
-        .or_else(|_| {
-            resolved
-                .as_std_path()
-                .parent()
-                .and_then(|p| p.canonicalize().ok())
-                .ok_or(std::io::ErrorKind::NotFound)
-                .map(|parent| parent.join(resolved.as_std_path().file_name().unwrap_or_default()))
-        })
-        // Last resort: use the raw joined path for the prefix check.
-        .unwrap_or_else(|_| resolved.as_std_path().to_path_buf());
+    match confine_to_root(repo_root, resolved) {
+        Some(resolved) => resolved,
+        None => {
+            tracing::warn!(
+                "Structured log path '{}' escapes the repository root, using default location",
+                path
+            );
+            default_log_file_path(repo_root)
+        }
+    }
+}
 
-    if !resolved_canonical.starts_with(&repo_canonical) {
-        tracing::warn!(
-            "Structured log path '{}' escapes the repository root, using default location",
-            path
-        );
-        return default_log_file_path(repo_root);
+/// Normalizes `resolved` and confirms that it stays under `repo_root` once the
+/// filesystem resolves it.
+///
+/// The components are normalized before the comparison because a `..` can hide
+/// behind a directory that does not exist yet: `missing/../../outside` only
+/// becomes a traversal once `missing` is created. The deepest existing
+/// ancestor is then canonicalized, since that is the path a later
+/// `create_dir_all` and open actually resolve through, and a symlinked
+/// directory can point outside the repository.
+fn confine_to_root(
+    repo_root: &AbsoluteSystemPath,
+    resolved: AbsoluteSystemPathBuf,
+) -> Option<AbsoluteSystemPathBuf> {
+    let repo_root = repo_root.collapse();
+    let resolved = resolved.collapse();
+    if !repo_root.contains(&resolved) {
+        return None;
     }
 
-    resolved
+    let mut existing: &AbsoluteSystemPath = &resolved;
+    while !existing.exists() {
+        existing = existing.parent()?;
+    }
+
+    let repo_root_real = repo_root.to_realpath().ok()?;
+    let existing_real = existing.to_realpath().ok()?;
+
+    repo_root_real.contains(&existing_real).then_some(resolved)
 }
 
 fn default_log_file_path(repo_root: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
@@ -1047,6 +1057,94 @@ mod test {
         };
         let synthesized = opts.synthesize_command();
         assert_eq!(synthesized, expected);
+    }
+
+    fn resolve_log_file(
+        repo_root: &AbsoluteSystemPathBuf,
+        configured: &str,
+    ) -> AbsoluteSystemPathBuf {
+        Opts::new(
+            repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector {
+                log_file: Some(Some(configured.to_string())),
+                ..Default::default()
+            },
+            ConfigurationOptions::default(),
+        )
+        .unwrap()
+        .log_file_path
+        .expect("log file path is resolved")
+    }
+
+    /// Builds the sink the run sets up before any task executes, which creates
+    /// missing directories and truncates the file it opens.
+    fn create_log_file(path: &AbsoluteSystemPathBuf) {
+        turborepo_log::StructuredLogSink::builder()
+            .file_path(path.as_std_path())
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn log_file_path_ignores_traversal_through_missing_directory() {
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path().join("repo")).unwrap();
+        repo_root.create_dir_all().unwrap();
+        let outside = tempdir.path().join("outside.json");
+        std::fs::write(&outside, "do not truncate").unwrap();
+
+        let log_file_path = resolve_log_file(&repo_root, "missing/../../outside.json");
+        assert!(
+            log_file_path
+                .as_std_path()
+                .starts_with(repo_root.as_std_path()),
+            "log file path {} escaped the repository",
+            log_file_path
+        );
+
+        create_log_file(&log_file_path);
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "do not truncate"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn log_file_path_ignores_symlinked_directory_escape() {
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path().join("repo")).unwrap();
+        repo_root.create_dir_all().unwrap();
+        let outside_dir = tempdir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, repo_root.as_std_path().join("logs")).unwrap();
+
+        let log_file_path = resolve_log_file(&repo_root, "logs/run.json");
+        assert!(
+            log_file_path
+                .as_std_path()
+                .starts_with(repo_root.as_std_path()),
+            "log file path {} escaped the repository",
+            log_file_path
+        );
+
+        create_log_file(&log_file_path);
+        assert!(!outside_dir.join("run.json").exists());
+    }
+
+    #[test]
+    fn log_file_path_inside_repository_is_used() {
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path().join("repo")).unwrap();
+        repo_root.create_dir_all().unwrap();
+
+        let log_file_path = resolve_log_file(&repo_root, "logs/custom.json");
+
+        assert_eq!(
+            log_file_path,
+            repo_root.join_components(&["logs", "custom.json"])
+        );
     }
 
     #[allow(dead_code)]
