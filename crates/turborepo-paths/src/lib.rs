@@ -43,6 +43,8 @@ mod anchored_system_path;
 mod anchored_system_path_buf;
 mod file_realpath;
 pub use file_realpath::file_realpath;
+mod regular_file;
+pub use regular_file::read_regular_file_bounded;
 mod relative_unix_path;
 mod relative_unix_path_buf;
 
