@@ -13,7 +13,7 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EffectiveTaskInputs, TaskDefinition, TaskInputChanges, TaskInputs, TaskOutputs,
-    task_input_matching::CompiledEffectiveInputs,
+    task_input_matching::{CompiledEffectiveInputs, GlobCache},
 };
 
 use crate::{Built, Engine};
@@ -80,6 +80,7 @@ pub fn match_tasks_against_changed_files(
         .collect();
 
     let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), _> = HashMap::new();
+    let mut glob_cache = GlobCache::default();
 
     for task_id in engine.task_ids() {
         let pkg_name = PackageName::from(task_id.package());
@@ -102,13 +103,12 @@ pub fn match_tasks_against_changed_files(
 
         let cache_key = (pkg_str.clone(), inputs);
         if !compiled_cache.contains_key(&cache_key) {
-            let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_str).map_err(|error| {
-                AffectednessError::InvalidGlob {
+            let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_str, &mut glob_cache)
+                .map_err(|error| AffectednessError::InvalidGlob {
                     task: task_id.clone(),
                     glob: error.glob,
                     error: error.error.to_string(),
-                }
-            })?;
+                })?;
             compiled_cache.insert(cache_key.clone(), compiled);
         }
         let compiled = &compiled_cache[&cache_key];

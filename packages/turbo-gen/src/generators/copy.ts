@@ -5,6 +5,7 @@ import picocolors from "picocolors";
 import {
   createProject,
   logger,
+  readVltConfigFile,
   type DependencyGroups,
   type PackageJson
 } from "@turbo/utils";
@@ -50,6 +51,22 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
       if (fs.existsSync(path.join(location.absolute, "pnpm-workspace.yaml"))) {
         throw new Error(
           "New workspace root detected - unexpected pnpm-workspace.yaml"
+        );
+      }
+
+      // vlt.json also holds vlt's other config, so only its workspaces make a workspace root
+      const vltJsonPath = path.join(location.absolute, "vlt.json");
+      const vltJson = readVltConfigFile(vltJsonPath) as
+        | { workspaces?: unknown }
+        | null
+        | undefined;
+      if (
+        vltJson &&
+        typeof vltJson === "object" &&
+        vltJson.workspaces !== undefined
+      ) {
+        throw new Error(
+          "New workspace root detected - unexpected 'workspaces' field in vlt.json"
         );
       }
     } catch (err) {

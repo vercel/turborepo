@@ -639,6 +639,13 @@ fn detection() {
         detect("bun.lockb", ""),
         Err(Error::Unsupported(_))
     ));
+    assert!(matches!(
+        detect(
+            "vlt-lock.json",
+            r#"{"lockfileVersion": 1, "options": {}, "nodes": {}, "edges": {}}"#
+        ),
+        Err(Error::Unsupported(_))
+    ));
     assert_eq!(
         detect("old.yaml", "lockfileVersion: '9.0'\n").unwrap(),
         LockfileKind::Pnpm

@@ -142,10 +142,22 @@ function processGlobal(
   workspacePath: string,
   schema: RootSchemaV1 | RootSchemaV2
 ): EnvironmentConfig {
+  // With `futureFlags.globalConfiguration`, `global.env` and
+  // `global.passThroughEnv` replace `globalEnv` and `globalPassThroughEnv`.
+  const usesGlobalConfiguration =
+    "futureFlags" in schema && schema.futureFlags?.globalConfiguration === true;
+  const globalConfig = "global" in schema ? schema.global : undefined;
+
   return {
     legacyConfig: processLegacyConfig(schema.globalDependencies),
-    env: processEnv(schema.globalEnv),
-    passThroughEnv: processPassThroughEnv(schema.globalPassThroughEnv),
+    env: processEnv(
+      usesGlobalConfiguration ? globalConfig?.env : schema.globalEnv
+    ),
+    passThroughEnv: processPassThroughEnv(
+      usesGlobalConfiguration
+        ? globalConfig?.passThroughEnv
+        : schema.globalPassThroughEnv
+    ),
     dotEnv: processDotEnv(
       workspacePath,
       "globalDotEnv" in schema ? schema.globalDotEnv : undefined
