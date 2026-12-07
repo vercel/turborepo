@@ -347,22 +347,24 @@ fn resolve_path_relative_to_root(
 /// ancestor is then canonicalized, since that is the path a later
 /// `create_dir_all` and open actually resolve through, and a symlinked
 /// directory can point outside the repository.
+///
+/// Both sides are compared as the filesystem resolves them, never as they are
+/// spelled. The root arrives already resolved, because the caller resolves it
+/// (a macOS temporary directory is `/private/var` to the filesystem, and the
+/// CLI resolves the root on Windows), while a configured path keeps the
+/// spelling it was written with.
 fn confine_to_root(
     repo_root: &AbsoluteSystemPath,
     resolved: AbsoluteSystemPathBuf,
 ) -> Option<AbsoluteSystemPathBuf> {
-    let repo_root = repo_root.collapse();
     let resolved = resolved.clean().ok()?;
-    if !repo_root.contains(&resolved) {
-        return None;
-    }
+    let repo_root_real = repo_root.to_realpath().ok()?;
 
     let mut existing: &AbsoluteSystemPath = &resolved;
     while !existing.exists() {
         existing = existing.parent()?;
     }
 
-    let repo_root_real = repo_root.to_realpath().ok()?;
     let existing_real = existing.to_realpath().ok()?;
 
     repo_root_real.contains(&existing_real).then_some(resolved)
@@ -1158,6 +1160,27 @@ mod test {
         assert_eq!(
             log_file_path,
             repo_root.join_components(&["logs", "custom.json"])
+        );
+    }
+
+    /// The repository root reaches this code already resolved, while a
+    /// configured path keeps the spelling it was written with. Both name the
+    /// same directory, so the path stays inside the repository.
+    #[test]
+    #[cfg(unix)]
+    fn log_file_path_spelled_through_symlinked_root_is_used() {
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path().join("repo")).unwrap();
+        repo_root.create_dir_all().unwrap();
+        let linked_root = AbsoluteSystemPathBuf::try_from(tempdir.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(repo_root.as_std_path(), linked_root.as_std_path()).unwrap();
+
+        let configured = format!("{}/logs/custom.json", linked_root);
+        let log_file_path = resolve_log_file(&repo_root, &configured);
+
+        assert_eq!(
+            log_file_path,
+            linked_root.join_components(&["logs", "custom.json"])
         );
     }
 
