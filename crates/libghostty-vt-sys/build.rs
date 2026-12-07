@@ -576,6 +576,7 @@ fn zig_target(target: &str) -> String {
         "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
         "aarch64-unknown-linux-musl" => "aarch64-linux-musl",
         "x86_64-pc-windows-gnu" => "x86_64-windows-gnu",
+        "x86_64-pc-windows-gnullvm" => "x86_64-windows-gnu",
         "aarch64-pc-windows-gnullvm" => "aarch64-windows-gnu",
         "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
