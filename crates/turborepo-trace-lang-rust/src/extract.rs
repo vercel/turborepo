@@ -389,8 +389,8 @@ impl<'a> Rec<'a> {
     fn matching(&self, open: usize) -> usize {
         let mut depth = 0usize;
         let lim = (open + MAX_ARG_TOKENS).min(self.toks.len());
-        for j in open..lim {
-            match self.toks[j].kind {
+        for (j, tok) in self.toks.iter().enumerate().take(lim).skip(open) {
+            match tok.kind {
                 TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
                 TokKind::Punct(b')' | b']' | b'}') => {
                     depth = depth.saturating_sub(1);
@@ -409,8 +409,14 @@ impl<'a> Rec<'a> {
         let mut out = Vec::new();
         let mut depth = 0usize;
         let mut start = open + 1;
-        for j in open + 1..close.min(self.toks.len()) {
-            match self.toks[j].kind {
+        for (j, tok) in self
+            .toks
+            .iter()
+            .enumerate()
+            .take(close.min(self.toks.len()))
+            .skip(open + 1)
+        {
+            match tok.kind {
                 TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
                 TokKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
                 TokKind::Punct(b',') if depth == 0 => {
@@ -713,8 +719,14 @@ impl<'a> Rec<'a> {
     /// uncapped: the main loop skips the attribute, so this stays linear).
     fn attr_close(&self, open: usize) -> usize {
         let mut depth = 0usize;
-        for j in open..self.toks.len() {
-            match self.toks[j].kind {
+        for (j, tok) in self
+            .toks
+            .iter()
+            .enumerate()
+            .take(self.toks.len())
+            .skip(open)
+        {
+            match tok.kind {
                 TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
                 TokKind::Punct(b')' | b']' | b'}') => {
                     depth = depth.saturating_sub(1);
@@ -1008,8 +1020,8 @@ impl<'a> Rec<'a> {
         let mut depth = 0usize;
         let mut eq = None;
         let mut end = None;
-        for j in at + 1..lim {
-            match self.toks[j].kind {
+        for (j, tok) in self.toks.iter().enumerate().take(lim).skip(at + 1) {
+            match tok.kind {
                 TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
                 TokKind::Punct(b')' | b']' | b'}') => {
                     if depth == 0 {

@@ -127,6 +127,7 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
     Ok(())
 }
 
+#[allow(semicolon_in_expressions_from_non_local_macros)]
 #[test]
 fn test_boundaries() -> Result<(), anyhow::Error> {
     check_json_output!(
@@ -139,6 +140,7 @@ fn test_boundaries() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+#[allow(semicolon_in_expressions_from_non_local_macros)]
 #[test]
 fn test_boundaries_tags() -> Result<(), anyhow::Error> {
     check_json_output!(
@@ -151,6 +153,7 @@ fn test_boundaries_tags() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+#[allow(semicolon_in_expressions_from_non_local_macros)]
 #[test]
 fn test_boundaries_on_basic_monorepo() -> Result<(), anyhow::Error> {
     check_json_output!(
@@ -163,6 +166,7 @@ fn test_boundaries_on_basic_monorepo() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+#[allow(semicolon_in_expressions_from_non_local_macros)]
 #[test]
 fn test_boundaries_circular() -> Result<(), anyhow::Error> {
     check_json_output!(

@@ -184,7 +184,7 @@ impl CacheMultiplexer {
 
             return match http_result {
                 Err(CacheError::ApiClientError(
-                    box turborepo_api_client::Error::CacheDisabled { .. },
+                    deref!(turborepo_api_client::Error::CacheDisabled { .. }),
                     ..,
                 )) => {
                     warn!("failed to put to http cache: cache disabled");
@@ -231,7 +231,7 @@ impl CacheMultiplexer {
 
         match http_result {
             Some(Err(CacheError::ApiClientError(
-                box turborepo_api_client::Error::CacheDisabled { .. },
+                deref!(turborepo_api_client::Error::CacheDisabled { .. }),
                 ..,
             ))) => {
                 warn!("failed to put to http cache: cache disabled");

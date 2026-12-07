@@ -160,7 +160,7 @@ pub(crate) fn build_error_response(
         .header("Content-Type", "text/html; charset=utf-8")
         .body(
             Full::new(Bytes::from(html))
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                .map_err(|e| e as Box<dyn std::error::Error + Send + Sync>)
                 .boxed(),
         )
         .map_err(ProxyError::Http)?;
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn test_boxed_body_type() {
         let body = Full::new(Bytes::from("test"))
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .map_err(|e| e as Box<dyn std::error::Error + Send + Sync>)
             .boxed();
 
         assert_eq!(

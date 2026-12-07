@@ -1885,14 +1885,10 @@ fn control_watch_parents(
 
 #[cfg(not(feature = "manual_recursive_watch"))]
 fn non_mutating_ordinary_owner(repo_root: &Path, path: &Path) -> bool {
-    if path == repo_root {
-        return true;
+    cfg_select! {
+        feature = "watch_ancestors" => path == repo_root || repo_root.starts_with(path),
+        _ => path == repo_root,
     }
-    #[cfg(feature = "watch_ancestors")]
-    if repo_root.starts_with(path) {
-        return true;
-    }
-    false
 }
 
 #[cfg(not(target_os = "macos"))]

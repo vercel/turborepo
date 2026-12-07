@@ -1055,8 +1055,14 @@ impl<'a> Scan<'a> {
             let mut depth = 0usize;
             let mut open = None;
             let returns = self.punct(end + 1, b'-') && self.punct(end + 2, b'>');
-            for k in end + 1..(end + 257).min(self.toks.len()) {
-                match self.toks[k].kind {
+            for (k, tok) in self
+                .toks
+                .iter()
+                .enumerate()
+                .take((end + 257).min(self.toks.len()))
+                .skip(end + 1)
+            {
+                match tok.kind {
                     TokKind::Punct(b'(' | b'[') => depth += 1,
                     TokKind::Punct(b')' | b']') => depth = depth.saturating_sub(1),
                     TokKind::Punct(b'{') if depth == 0 => {
@@ -1574,8 +1580,8 @@ impl<'a> Scan<'a> {
         // The token that closes each group of the body.
         let mut closes: Vec<usize> = (from..=to).collect();
         let mut open: Vec<usize> = Vec::new();
-        for k in from..to {
-            match self.toks[k].kind {
+        for (k, tok) in self.toks.iter().enumerate().take(to).skip(from) {
+            match tok.kind {
                 TokKind::Punct(b'(' | b'[' | b'{') => open.push(k),
                 TokKind::Punct(b')' | b']' | b'}') => {
                     if let Some(o) = open.pop() {

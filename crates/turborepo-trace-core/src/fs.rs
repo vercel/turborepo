@@ -1242,12 +1242,7 @@ impl DirCache {
             let path = dir.join(e.name());
             let is_file = match e.kind {
                 EntryKind::File => true,
-                EntryKind::Dir => {
-                    if self.walk_into(&path, limit, out) {
-                        return true;
-                    }
-                    false
-                }
+                EntryKind::Dir => self.walk_into(&path, limit, out),
                 EntryKind::Symlink => {
                     matches!(
                         self.link_info(&path),
