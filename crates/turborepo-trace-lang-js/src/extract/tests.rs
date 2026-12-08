@@ -691,6 +691,35 @@ module.exports = (l) => require(path.join(DIR, l + EXT));
     );
 }
 
+/// A malformed chain of declarators is walked again from every `const`/`let`/
+/// `var` in it. The file-wide lookahead budget stops the walking and reports
+/// the file as incompletely parsed; the references in the chain are still
+/// found, because the main loop visits every token.
+#[test]
+fn malformed_declaration_chain_spends_a_bounded_lookahead() {
+    let mut src = String::from("const a = b,");
+    for _ in 0..200 {
+        src.push_str("x = const y = require('./m'),");
+    }
+    assert_eq!(refs_in(&src, Dialect::JS), ["require ./m"; 200]);
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert_eq!(ex.diagnostics.len(), 1);
+    assert_eq!(ex.diagnostics[0].kind, UncertaintyKind::ParseIncomplete);
+}
+
+/// The same chain, sized so that quadratic lookahead would take minutes.
+#[test]
+fn malformed_declaration_chain_stays_linear() {
+    let mut src = String::from("require('p');\nconst a = b,");
+    for _ in 0..8_000 {
+        src.push_str("x = y const z = w,");
+    }
+    let start = std::time::Instant::now();
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(ex.refs.len(), 1);
+}
+
 #[test]
 fn fs_apis_through_bindings() {
     let src = "
