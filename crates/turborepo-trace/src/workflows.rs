@@ -88,9 +88,12 @@ pub struct Effects {
     /// Tests the changed jobs (and changed test-launching scripts) run: the
     /// test, the job or script task that runs it, and the changed file.
     pub tests: BTreeMap<NodeId, (NodeId, String)>,
-    /// Entries that reach a dropped file through file-to-file edges: the chain
-    /// from the file to the entry, both inclusive.
-    pub readers: BTreeMap<NodeId, Vec<NodeId>>,
+    /// Files that reach a dropped file through file-to-file edges, each mapped
+    /// to its predecessor on the way back from the file (a dropped file
+    /// maps to itself). A witness is walked from this map only for an entry
+    /// that is asked for ([`Effects::apply`]), so a linear import chain
+    /// costs one entry per file rather than a whole path per file.
+    pub readers: BTreeMap<NodeId, NodeId>,
     /// Readable notes for `--format json` and `--stats`.
     pub notes: Vec<String>,
 }
@@ -737,44 +740,30 @@ pub fn effects(
     // Entries that read a dropped file through explicit references (file-to-file
     // edges).
     if !fx.drop.is_empty() {
-        // node → predecessor on the way from a dropped file (itself for the file).
-        let mut reach: HashMap<u32, u32> = HashMap::new();
-        let mut queue: std::collections::VecDeque<u32> = Default::default();
+        let reach = &mut fx.readers;
+        let mut queue: std::collections::VecDeque<NodeId> = Default::default();
         for c in changes.iter().filter(|c| fx.drop.contains(&c.path)) {
             if let Some(n) = g.node_by_path(&c.path)
                 && !is_pseudo(g, n)
-                && !reach.contains_key(&n.0)
+                && !reach.contains_key(&n)
             {
-                reach.insert(n.0, n.0);
-                queue.push_back(n.0);
+                reach.insert(n, n);
+                queue.push_back(n);
             }
         }
         while let Some(n) = queue.pop_front() {
-            let (preds, attrs) = rev.neighbors(NodeId(n));
+            let (preds, attrs) = rev.neighbors(n);
             for (&p, attr) in preds.iter().zip(attrs) {
                 let pn = NodeId(p);
                 if matches!(attr.kind(), RefKind::FsReadDir | RefKind::Manifest) {
                     continue;
                 }
-                if is_pseudo(g, pn) || g.is_external(pn) || reach.contains_key(&p) {
+                if is_pseudo(g, pn) || g.is_external(pn) || reach.contains_key(&pn) {
                     continue;
                 }
-                reach.insert(p, n);
-                queue.push_back(p);
+                reach.insert(pn, n);
+                queue.push_back(pn);
             }
-        }
-        for &n in reach.keys() {
-            let mut chain = vec![NodeId(n)];
-            let mut at = n;
-            while let Some(&prev) = reach.get(&at) {
-                if prev == at {
-                    break;
-                }
-                chain.push(NodeId(prev));
-                at = prev;
-            }
-            chain.reverse();
-            fx.readers.insert(NodeId(n), chain);
         }
     }
 
@@ -1025,11 +1014,23 @@ impl Effects {
         for (&t, (j, path)) in &self.tests {
             add(t, vec![*j, t], path);
         }
-        for (&n, chain) in &self.readers {
-            if let Some(first) = chain.first() {
-                let path = g.path(*first).to_owned();
-                add(n, chain.clone(), &path);
+        for &n in self.readers.keys() {
+            if !entries.contains(n) {
+                continue;
             }
+            // The path back from the dropped file, then the other way round.
+            let mut chain = vec![n];
+            let mut at = n;
+            while let Some(&prev) = self.readers.get(&at) {
+                if prev == at {
+                    break;
+                }
+                chain.push(prev);
+                at = prev;
+            }
+            chain.reverse();
+            let path = g.path(chain[0]).to_owned();
+            add(n, chain, &path);
         }
         report
             .entries

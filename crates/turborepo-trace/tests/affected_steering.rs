@@ -58,6 +58,7 @@ const X_TEST: &str = ".github/scripts/x.test.mjs";
 const READ_TEST: &str = ".github/scripts/read.test.js";
 const TOOL_DYN_TEST: &str = ".github/scripts/dyn.test.js";
 const ENTRIES: [&str; 5] = [APP_TEST, DYN_TEST, X_TEST, READ_TEST, TOOL_DYN_TEST];
+const CHAIN_TEST: &str = ".github/scripts/chain.test.js";
 
 /// A workspace with one package whose `build` script is a command the trace
 /// doesn't know (so the task's input is the whole package directory, approvers
@@ -307,6 +308,84 @@ fn workflow_and_tooling_edits_select_their_explicit_readers() {
     // A deleted tooling script: the importer that now fails to resolve it.
     std::fs::remove_file(r.join(".github/scripts/x.mjs")).unwrap();
     assert_eq!(since(r, &["--on-uncertain", "ignore"]), [X_TEST]);
+}
+
+#[test]
+fn a_workflow_read_through_a_chain_of_files_witnesses_every_hop() {
+    let d = repo();
+    let r = d.path();
+    // A workflow read, and the file that reads it required through `HOPS` files of
+    // their own: an import chain, not a direct reference.
+    const HOPS: usize = 32;
+    write(
+        r,
+        ".github/scripts/chain/h0.js",
+        "const fs = require('fs');\nconst path = require('path');\nmodule.exports = \
+         fs.readFileSync(path.join(__dirname, '../../workflows/ci.yml'), 'utf8');\n",
+    );
+    for i in 1..HOPS {
+        write(
+            r,
+            &format!(".github/scripts/chain/h{i}.js"),
+            &format!("module.exports = require('./h{}');\n", i - 1),
+        );
+    }
+    write(
+        r,
+        CHAIN_TEST,
+        &format!(
+            "const wf = require('./chain/h{}');\nrequire('node:test')('wf', () => {{ if \
+             (!wf.includes('jobs')) throw new Error(); }});\n",
+            HOPS - 1
+        ),
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "chain"]);
+
+    // The workflow modified, with the chain reading it: the entry at the end
+    // witnesses every file in between.
+    write(
+        r,
+        ".github/workflows/ci.yml",
+        "# ci\nname: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      \
+         - run: node .github/scripts/x.mjs\n",
+    );
+    let explain = ok(
+        r,
+        &[
+            "affected",
+            "--since",
+            "HEAD",
+            "--on-uncertain",
+            "ignore",
+            "--explain",
+            CHAIN_TEST,
+        ],
+    );
+    let mut chain = vec![".github/workflows/ci.yml".to_owned()];
+    chain.extend((0..HOPS).map(|i| format!(".github/scripts/chain/h{i}.js")));
+    chain.push(CHAIN_TEST.to_owned());
+    assert!(
+        explain.contains(&format!(
+            "affected {CHAIN_TEST}: modified {}",
+            chain.join(" → ")
+        )),
+        "{explain}"
+    );
+    // Only the entries that read the workflow are selected: the files the chain
+    // passes through are not entries of their own.
+    let mut args = vec![
+        "affected",
+        "--since",
+        "HEAD",
+        "--on-uncertain",
+        "ignore",
+        CHAIN_TEST,
+    ];
+    args.extend(ENTRIES);
+    let mut selected: Vec<String> = ok(r, &args).lines().map(str::to_owned).collect();
+    selected.sort();
+    assert_eq!(selected, [CHAIN_TEST, READ_TEST]);
 }
 
 #[test]
