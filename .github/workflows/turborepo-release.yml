@@ -138,8 +138,9 @@ jobs:
       - name: Validate SHA override
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sha != '' }}
         run: |
-          git fetch --filter=blob:none origin main
-          if ! git merge-base --is-ancestor HEAD origin/main; then
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
             echo "::error::sha override must be reachable from protected main."
             exit 1
           fi
@@ -775,6 +776,7 @@ jobs:
       publish: true
       dry_run: false
       ref: v${{ needs.stage.outputs.version }}
+      expected_sha: ${{ needs.stage.outputs.stage-sha }}
     secrets: inherit
 
   alias-versioned-docs:

@@ -240,6 +240,26 @@ fn declarator_names_are_cross_checked() {
 }
 
 #[test]
+fn unclosed_angle_brackets_are_comparisons() {
+    // Semicolon-free `1 < 2` never closes its `<`, and reading it as a
+    // type-argument list holds the `,` and newline rules back for every
+    // declaration after it, so the scan runs to the end of the file once per
+    // declarator (`ANGLE_LIMIT`). Where such a declarator ends is then not
+    // known: the export set is not complete.
+    let src: String = (0..1000)
+        .map(|i| format!("export const a{i} = 1 < 2\n"))
+        .collect();
+    let s = ts(&src);
+    assert!(s.understood);
+    assert!(s.exports_open, "{s:?}");
+
+    // A type-argument list that closes still hides its own `,`.
+    let s = ts("export const a: Map<string, number> = m, b = 1;\n");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports, ["a", "b"]);
+}
+
+#[test]
 fn executes_skips_type_only_loads() {
     let s = ts(
         "import type { A } from './t';\nimport { type B } from './b';\nexport type { X } from \
@@ -477,6 +497,9 @@ fn scan_is_linear() {
         "<<<<",
         "((((",
         "export const x = 1 < 2, y = 3 > 2;\n",
+        // Comparisons whose `<` never closes (see `ANGLE_LIMIT`).
+        "export const a = 1 < 2\n",
+        "export const a = 1 < 2,\n",
     ];
     for unit in units {
         let mut n = 64;

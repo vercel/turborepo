@@ -133,6 +133,9 @@ impl<'a> CacheReader<'a> {
         let mut restored_symlinks =
             Self::topologically_restore_symlinks(&mut dir_cache, anchor, &symlinks, new_manifest)?;
         restored.append(&mut restored_symlinks);
+        // Every entry has landed, so the link graph is final.
+        #[cfg(any(unix, windows))]
+        dir_cache.validate_restored_symlinks(anchor)?;
         Ok(())
     }
 
@@ -897,6 +900,52 @@ mod tests {
         assert!(
             !outside_file.exists(),
             "chained symlink restore must not write outside anchor"
+        );
+
+        Ok(())
+    }
+
+    /// A `..` component is resolved by the kernel after the symlink it
+    /// follows, so a link accepted through an ordinary directory is retargeted
+    /// when a later entry replaces that directory with a symlink. The link must
+    /// not survive the rest of the restore.
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_link_retargeted_by_later_directory_replacement() -> Result<()> {
+        let base_dir = tempdir()?;
+        let output_dir = base_dir.path().join("repo");
+        let host_file = base_dir.path().join("s");
+        fs::write(&host_file, b"host secret")?;
+        let tar = generate_raw_tar(&[
+            RawTarEntry::Directory { path: "d/x" },
+            RawTarEntry::File {
+                path: "d/s",
+                body: b"placeholder".to_vec(),
+            },
+            RawTarEntry::Symlink {
+                link_path: "d/link",
+                link_target: "x/../s",
+            },
+            RawTarEntry::Symlink {
+                link_path: "d/x",
+                link_target: "..",
+            },
+        ]);
+
+        let output_dir_path = output_dir.to_string_lossy();
+        let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
+        let mut reader = CacheReader::from_reader(&tar[..], false)?;
+
+        let result = reader.restore(anchor, None);
+
+        assert_ne!(
+            fs::read(output_dir.join("d/link")).ok().as_deref(),
+            Some(&b"host secret"[..]),
+            "restored link must not disclose a file outside the anchor"
+        );
+        assert!(
+            result.is_err(),
+            "a link retargeted by a later entry must reject the restore"
         );
 
         Ok(())
