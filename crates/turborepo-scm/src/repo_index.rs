@@ -952,7 +952,12 @@ fn add_gitignore_lines(builder: &mut ignore::gitignore::GitignoreBuilder, path: 
     let Ok(contents) = read_regular_file_bounded(path, MAX_CONFIG_FILE_BYTES) else {
         return;
     };
-    for line in contents.lines() {
+    for (i, line) in contents.lines().enumerate() {
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
         let _ = builder.add_line(None, line);
     }
 }
