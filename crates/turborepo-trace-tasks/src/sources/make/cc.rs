@@ -201,9 +201,10 @@ pub fn include_closure(
             out.uncertain(UncertaintyKind::PatternTooBroad, "too many #include files");
             return true;
         }
-        // A header comes from the checkout, so it is read as a regular file under
-        // a byte bound: the truncation below still caps what is scanned, and a
-        // link to a host stream is refused before any of it is read.
+        // A header is an observation of the trace even when it is read directly,
+        // and the read refuses a link to a host stream instead of following it to
+        // the end. The truncation below still caps what is scanned.
+        turborepo_trace_core::record::read(&f);
         let Ok(bytes) = read_regular_file_bounded_bytes(&f, MAX_METADATA_FILE_BYTES) else {
             continue;
         };
