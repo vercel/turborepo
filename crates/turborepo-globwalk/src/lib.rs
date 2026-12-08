@@ -369,6 +369,9 @@ impl Settings {
         self
     }
 
+    /// Follow a directory link to any target, wherever it resolves, entering
+    /// each canonical target once per walk. A further alias to a target this
+    /// walk already entered is yielded as an entry instead of walked again.
     pub fn follow_links(mut self) -> Self {
         self.links = LinkMode::Follow;
         self
@@ -707,7 +710,7 @@ where
 
 struct CompiledGlobs {
     base_path: PathBuf,
-    link_bound: Option<PathBuf>,
+    link_bound: Option<LinkBound>,
     include_patterns: Vec<Glob<'static>>,
     /// For each entry of `include_patterns`, the literal directory prefix
     /// when the pattern has the `<literal-prefix>/**/<tail>` shape (see
@@ -1195,9 +1198,13 @@ fn compile_globs<S: AsRef<str>>(
 
     deduplicate_recursive_all_prefixes(&mut recursive_all);
 
-    let link_bound = (settings.links == LinkMode::FollowWithinBase).then(|| {
-        std::fs::canonicalize(base_path).unwrap_or_else(|_| base_path.as_std_path().to_owned())
-    });
+    let link_bound = match settings.links {
+        LinkMode::Follow => Some(LinkBound::AnyTarget),
+        LinkMode::FollowWithinBase => Some(LinkBound::WithinBase(
+            std::fs::canonicalize(base_path).unwrap_or_else(|_| base_path.as_std_path().to_owned()),
+        )),
+        LinkMode::NoFollow => None,
+    };
 
     Ok(CompiledGlobs {
         base_path: base_path_new,
@@ -1430,7 +1437,7 @@ fn walk_compiled_globs(
                 plain_exclusions,
                 glob,
                 settings,
-                compiled.link_bound.as_deref(),
+                compiled.link_bound.as_ref(),
             )
         })
         .collect::<Result<HashSet<_>, _>>()?;
@@ -1769,7 +1776,7 @@ fn walk_glob(
     plain_exclusions: &[PlainExclusion],
     glob: &Glob<'static>,
     settings: Settings,
-    link_bound: Option<&Path>,
+    link_bound: Option<&LinkBound>,
 ) -> Vec<Result<AbsoluteSystemPathBuf, WalkError>> {
     let behavior = if settings.follows_links() {
         WalkBehavior {
@@ -1782,7 +1789,7 @@ fn walk_glob(
     let iter = glob
         .walk_with_behavior(base_path_new, behavior)
         .not_any(ex_filter);
-    let mut gate = link_bound.map(|root| LinkGate::new(base_path_new, root, &glob.to_string()));
+    let mut gate = link_bound.map(|bound| LinkGate::new(base_path_new, bound, &glob.to_string()));
     let record_link_cycles = gate.is_some();
     let mut unfollowed = Vec::new();
     // walkdir reports a link back to a directory the walk is inside as an
@@ -1863,29 +1870,41 @@ struct LinkGate {
     /// The walk base, as given: the logical root that `node_modules` is
     /// measured from.
     base: PathBuf,
-    root: PathBuf,
+    bound: LinkBound,
     /// The pattern this walk matches, used to tell a link a pattern names from
     /// one it only reaches through a wildcard.
     pattern: String,
     entered: HashSet<PathBuf>,
 }
 
+/// Which link targets a walk enters, and how often.
+#[derive(Clone)]
+enum LinkBound {
+    /// Any target, wherever it resolves, entered once.
+    AnyTarget,
+    /// Only a target inside this canonical root, entered once.
+    WithinBase(PathBuf),
+}
+
 impl LinkGate {
-    fn new(base: &Path, root: &Path, pattern: &str) -> Self {
+    fn new(base: &Path, bound: &LinkBound, pattern: &str) -> Self {
         Self {
             base: base.to_owned(),
-            root: root.to_owned(),
+            bound: bound.clone(),
             pattern: pattern.to_owned(),
             entered: HashSet::new(),
         }
     }
 
     fn classify(&mut self, link: &Path) -> LinkUse {
-        // Package managers own the links they create under `node_modules`, and
-        // the lockfile and the package graph already capture those
-        // dependencies. Such a link is not part of an input unless the pattern
-        // names it.
-        if package_manager_link(&self.base, link) && !pattern_names_path(&self.pattern, link) {
+        if matches!(self.bound, LinkBound::WithinBase(_))
+            && package_manager_link(&self.base, link)
+            && !pattern_names_path(&self.pattern, link)
+        {
+            // Package managers own the links they create under `node_modules`,
+            // and the lockfile and the package graph already capture those
+            // dependencies. Such a link is not part of an input unless the
+            // pattern names it.
             return LinkUse::Skip;
         }
         if self.enter(link) {
@@ -1895,18 +1914,27 @@ impl LinkGate {
         }
     }
 
+    /// Enter `link`'s target when the bound allows it and this walk has not
+    /// entered that target yet. A target reached through a second alias is
+    /// yielded as a link instead of walked again, so the walk costs one
+    /// traversal per real directory rather than one per route to it.
     fn enter(&mut self, link: &Path) -> bool {
-        std::fs::canonicalize(link).is_ok_and(|target| {
-            let inside = target.strip_prefix(&self.root).is_ok_and(|relative| {
+        let Ok(target) = std::fs::canonicalize(link) else {
+            return false;
+        };
+        if let LinkBound::WithinBase(root) = &self.bound
+            && !target.strip_prefix(root).is_ok_and(|relative| {
                 !relative.components().any(|component| {
                     component
                         .as_os_str()
                         .to_str()
                         .is_some_and(turbopath::is_git_metadata_component)
                 })
-            });
-            inside && self.entered.insert(target)
-        })
+            })
+        {
+            return false;
+        }
+        self.entered.insert(target)
     }
 }
 
@@ -3906,6 +3934,46 @@ mod test {
                     // An error from the cycle is also acceptable behavior
                 }
             }
+        }
+
+        /// Two aliases per level make a compact acyclic graph whose route count
+        /// doubles per level. Every real directory must be entered once, so a
+        /// single manifest is discovered rather than one per route.
+        #[test]
+        fn shared_symlink_targets_are_entered_once() {
+            const DEPTH: usize = 12;
+            let tmp = tempfile::TempDir::with_prefix("symlink-diamond").unwrap();
+            let root = tmp.path();
+            let level = |index: usize| root.join(format!("graph/l{index}"));
+            for index in 0..=DEPTH {
+                std::fs::create_dir_all(level(index)).unwrap();
+            }
+            std::fs::File::create(level(DEPTH).join("package.json")).unwrap();
+            for index in 0..DEPTH {
+                let target = format!("../l{}", index + 1);
+                std::os::unix::fs::symlink(&target, level(index).join("x")).unwrap();
+                std::os::unix::fs::symlink(&target, level(index).join("y")).unwrap();
+            }
+            std::fs::create_dir_all(root.join("packages")).unwrap();
+            std::os::unix::fs::symlink("../graph/l0", root.join("packages/entry")).unwrap();
+
+            let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
+            let include = ["packages/**/package.json"]
+                .into_iter()
+                .map(ValidatedGlob::from_str)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+
+            let results = globwalk_with_settings(
+                &root,
+                &include,
+                &[],
+                WalkType::Files,
+                Settings::default().follow_links(),
+            )
+            .unwrap();
+
+            assert_eq!(results.len(), 1, "found {} paths", results.len());
         }
     }
 }
