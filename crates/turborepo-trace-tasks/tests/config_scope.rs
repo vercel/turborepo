@@ -8,7 +8,9 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use turborepo_trace_tasks::{
@@ -24,6 +26,52 @@ const ENTRIES: usize = 1000;
 /// Ceiling for [`ENTRIES`]'s config, which costs about 2 MB with the enclosing
 /// config shared. A copy per value costs hundreds of megabytes at this size.
 const BUDGET: usize = 64 * 1024 * 1024;
+
+/// A directory of our own in the system temporary directory, removed when the
+/// test ends. `create_dir` refuses a path that exists, so a directory another
+/// local user prepared is never written into, and the mode keeps them from
+/// writing into ours.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let base = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for attempt in 0..1024 {
+            let dir = base.join(format!(
+                "tt-config-scope-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let private = std::fs::Permissions::from_mode(0o700);
+                        std::fs::set_permissions(&dir, private).unwrap();
+                    }
+                    return Self(dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create {}: {e}", dir.display()),
+            }
+        }
+        panic!("no unused name for a temporary directory in the system temp dir");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// The live heap, and its high-water mark, so one extraction can be measured.
 struct Counted;
@@ -75,8 +123,7 @@ static GLOBAL: Counted = Counted;
 
 #[test]
 fn a_large_config_is_extracted_without_copying_it_per_value() {
-    let dir = std::env::temp_dir().join(format!("tt-config-scope-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new();
     let mut config = String::from("version: \"2\"\nsql:\n");
     for i in 0..ENTRIES {
         config.push_str(&format!(
@@ -84,12 +131,14 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
              db/query-{i}.sql\n"
         ));
     }
-    std::fs::write(dir.join("sqlc.yaml"), config).unwrap();
+    std::fs::write(dir.path().join("sqlc.yaml"), config).unwrap();
     let env = BTreeMap::new();
-    let cmd = shell::parse("sqlc generate", &dir, &env).commands.remove(0);
+    let cmd = shell::parse("sqlc generate", dir.path(), &env)
+        .commands
+        .remove(0);
     let cx = RecognizeCx {
-        repo_root: &dir,
-        package_root: &dir,
+        repo_root: dir.path(),
+        package_root: dir.path(),
         env: &env,
         task_name: None,
         scripts: &[],
@@ -107,5 +156,4 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
         peak / (1024 * 1024),
         BUDGET / (1024 * 1024)
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
