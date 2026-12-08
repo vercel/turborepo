@@ -1465,7 +1465,8 @@ fn walk_compiled_globs(
             if follows_within_base && !walk_root_supported(prefix) {
                 return Ok(None);
             }
-            let links = follows_within_base.then(|| LinkScope::new(&compiled.base_path, raw));
+            let links =
+                follows_within_base.then(|| LinkScope::new(&compiled.base_path, prefix, raw));
             // Only exclusions that share a path with this subtree can match
             // anything in it.
             let relevant_exclusions: Vec<PlainExclusion> = plain_exclusions
@@ -1508,7 +1509,8 @@ fn walk_compiled_globs(
                     .cloned()
                     .collect(),
                 ex_filter: &compiled.ex_filter,
-                links: follows_within_base.then(|| LinkScope::new(&compiled.base_path, pattern)),
+                links: follows_within_base
+                    .then(|| LinkScope::new(&compiled.base_path, root, pattern)),
             };
             let found = walk.walk()?;
             Ok((!walk.links.as_ref().is_some_and(LinkScope::gave_up)).then_some(found))
@@ -1952,6 +1954,10 @@ fn walk_glob(
 /// other link makes them give up, and the pattern takes the wax walk.
 struct LinkScope<'a> {
     base: &'a Path,
+    /// The directory the fast walk starts at.
+    root: &'a Path,
+    #[cfg(not(unix))]
+    real_root: OnceLock<Option<PathBuf>>,
     pattern: &'a str,
     gave_up: AtomicBool,
 }
@@ -1966,9 +1972,12 @@ enum LinkVisit {
 }
 
 impl<'a> LinkScope<'a> {
-    fn new(base: &'a Path, pattern: &'a str) -> Self {
+    fn new(base: &'a Path, root: &'a Path, pattern: &'a str) -> Self {
         Self {
             base,
+            root,
+            #[cfg(not(unix))]
+            real_root: OnceLock::new(),
             pattern,
             gave_up: AtomicBool::new(false),
         }
@@ -1980,12 +1989,58 @@ impl<'a> LinkScope<'a> {
             Ok(target)
                 if target.is_dir()
                     && package_manager_link(self.base, link)
-                    && !pattern_names_path(self.pattern, link) =>
+                    && !pattern_names_path(self.pattern, link)
+                    && !self.may_loop(link, &target) =>
             {
                 LinkVisit::Prune
             }
             _ => LinkVisit::Unsettled,
         }
+    }
+
+    /// walkdir reports a link to a directory the walk is inside (the link's
+    /// directory or one above it, up to the walk root) as a loop before the
+    /// gate sees it, and the wax walk yields such a link even below
+    /// `node_modules`. Like walkdir, compare the target with each of those
+    /// directories; when in doubt, leave the link to wax.
+    #[cfg(unix)]
+    fn may_loop(&self, link: &Path, target: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut dir = link.parent();
+        while let Some(current) = dir {
+            match std::fs::metadata(current) {
+                Ok(meta) if meta.dev() == target.dev() && meta.ino() == target.ino() => {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+            if current == self.root {
+                return false;
+            }
+            dir = current.parent();
+        }
+        true
+    }
+
+    /// See the unix version. Without stable file ids, compare real paths: the
+    /// walk never descends through a link, so a directory below the root is
+    /// the root's real path plus its relative path. A target above the root
+    /// also counts here, which only sends more links to wax.
+    #[cfg(not(unix))]
+    fn may_loop(&self, link: &Path, _target: &std::fs::Metadata) -> bool {
+        let real_root = self
+            .real_root
+            .get_or_init(|| std::fs::canonicalize(self.root).ok());
+        let (Some(real_root), Some(Ok(relative)), Ok(target)) = (
+            real_root,
+            link.parent().map(|parent| parent.strip_prefix(self.root)),
+            std::fs::canonicalize(link),
+        ) else {
+            return true;
+        };
+        real_root.join(relative).starts_with(target)
     }
 
     fn give_up(&self) {
@@ -4900,6 +4955,11 @@ mod tree_walk_test {
         link(outside.path(), "pkg/src/outside-dir");
         link(Path::new("../.."), "pkg/src/inner/up");
         link(Path::new("cycle"), "pkg/src/cycle");
+        // Package manager links back to a directory the walk is inside, which
+        // walkdir reports as loops instead of handing them to the gate.
+        link(Path::new(".."), "pkg/node_modules/self");
+        link(Path::new("."), "plain/node_modules/here");
+        link(Path::new("../.."), "plain/node_modules/root");
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
 
         let cases: &[(&[&str], &[&str])] = &[
@@ -4955,7 +5015,7 @@ mod tree_walk_test {
         let prefix = tmp.path().join("pkg");
         let pattern = format!("{}/**", prefix.display());
 
-        let links = LinkScope::new(tmp.path(), &pattern);
+        let links = LinkScope::new(tmp.path(), &prefix, &pattern);
         let mut found = Vec::new();
         walk_recursive_all(
             &prefix,
@@ -4983,7 +5043,7 @@ mod tree_walk_test {
             walk_type: WalkType::Files,
             plain_exclusions: Vec::new(),
             ex_filter: &ex_filter,
-            links: Some(LinkScope::new(tmp.path(), &pattern)),
+            links: Some(LinkScope::new(tmp.path(), &prefix, &pattern)),
         };
         assert_eq!(walk.walk().unwrap().len(), found.len());
         assert!(!walk.links.as_ref().unwrap().gave_up());
