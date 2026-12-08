@@ -298,8 +298,8 @@ importers:
         specifier: 0.4.2
         version: 0.4.2(ai@7.0.83(zod@4.6.7))(eve@0.40.0(@azure/identity@4.13.1(supports-color@8.1.1))(@opentelemetry/api@1.9.0)(@vercel/blob@2.7.0)(@vercel/functions@3.9.5(@aws-sdk/credential-provider-web-identity@3.972.49)(ws@8.21.3))(ai@7.0.83(zod@4.6.7))(chokidar@5.0.0)(dotenv@17.4.2)(giget@3.3.1)(jiti@2.7.0)(lru-cache@11.3.3))
       '@vercel/oidc':
-        specifier: 3.8.0
-        version: 3.8.0
+        specifier: 5.0.1
+        version: 5.0.1
       '@vercel/sandbox':
         specifier: 3.1.0-beta.1
         version: 3.1.0-beta.1
@@ -6636,12 +6636,19 @@ packages:
   '@vercel/cli-config@0.2.4':
     resolution: {integrity: sha512-kZ5SojbrV06GHoU6QIWGwDXLov+s9rWZ7QqdqKfJfBGCNUieGfgaCjeeenNy8Y+QC0bwC0dZ2B4l5Hvdmrgpdw==}
 
+  '@vercel/cli-config@0.4.0':
+    resolution: {integrity: sha512-7+DnWjfcHA/u2FjiPMknhlqZFmJZZq1qS5ziIxNH+3zNBo2U4NQjkJABKDGMZlLBlBLK94RXuA2dceC4SCFumA==}
+
   '@vercel/cli-exec@1.0.0':
     resolution: {integrity: sha512-kQF8LGie/Hbdq9/psJxLE7owRTcqMQMhgybU04gCeR7cbQAr5t8OrjefDNColJv1QSSucFt4pLwRiARVmlOnug==}
     engines: {node: '>= 18'}
 
   '@vercel/cli-exec@1.0.1':
     resolution: {integrity: sha512-g9XerViJ/paZujufXYcu5XYI2vU2rtB4sgdpjUHde5RnOkdmpu0ngH46LCFGHoPXO/C+qDPSczIHIRN+8Q2YKQ==}
+    engines: {node: '>= 18'}
+
+  '@vercel/cli-exec@1.1.0':
+    resolution: {integrity: sha512-g7i9LUiBddzrXTi26DzMMbqcFGsKT++2f4ju+JjCVdpMFzVQz/K2eoossmvq0Ca7KryE4hpHcSAE2vY8fWct5Q==}
     engines: {node: '>= 18'}
 
   '@vercel/connect@0.4.2':
@@ -6706,6 +6713,10 @@ packages:
 
   '@vercel/oidc@3.8.5':
     resolution: {integrity: sha512-RwXYtnt6za+5UO4IaLywN/6B95AlLqynPRUWRJxeJ/qufwkcLUbZNUxYtzT0uMpuraWhlNcGqPNGkTnZr4BGBw==}
+    engines: {node: '>= 20'}
+
+  '@vercel/oidc@5.0.1':
+    resolution: {integrity: sha512-AaJchX1vXUOJy8WsBFRqJ0nANcCzyPebYE5tu4Ld6WC0O4/bMQM9C5EmZrI0lrFXdcGcy2QyVmTma8GcncmTTw==}
     engines: {node: '>= 20'}
 
   '@vercel/sandbox@2.5.0':
@@ -17322,6 +17333,11 @@ snapshots:
       zod: 4.1.11
     optional: true
 
+  '@vercel/cli-config@0.4.0':
+    dependencies:
+      xdg-app-paths: 5.1.0
+      zod: 4.6.7
+
   '@vercel/cli-exec@1.0.0':
     dependencies:
       execa: 5.1.1
@@ -17330,6 +17346,10 @@ snapshots:
     dependencies:
       execa: 5.1.1
     optional: true
+
+  '@vercel/cli-exec@1.1.0':
+    dependencies:
+      execa: 5.1.1
 
   '@vercel/connect@0.4.2(ai@7.0.83(zod@4.6.7))(eve@0.40.0(@azure/identity@4.13.1(supports-color@8.1.1))(@opentelemetry/api@1.9.0)(@vercel/blob@2.7.0)(@vercel/functions@3.9.5(@aws-sdk/credential-provider-web-identity@3.972.49)(ws@8.21.3))(ai@7.0.83(zod@4.6.7))(chokidar@5.0.0)(dotenv@17.4.2)(giget@3.3.1)(jiti@2.7.0)(lru-cache@11.3.3))':
     dependencies:
@@ -17437,6 +17457,11 @@ snapshots:
       '@vercel/cli-exec': 1.0.1
       jose: 5.10.0
     optional: true
+
+  '@vercel/oidc@5.0.1':
+    dependencies:
+      '@vercel/cli-config': 0.4.0
+      '@vercel/cli-exec': 1.1.0
 
   '@vercel/sandbox@2.5.0':
     dependencies:
