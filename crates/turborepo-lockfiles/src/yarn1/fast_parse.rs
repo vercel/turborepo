@@ -13,7 +13,7 @@
 //! as an error. Differential tests enforce agreement on everything the
 //! fast path accepts.
 
-use super::{Entry, Map};
+use super::{Entry, Map, de::Budget};
 
 /// Attempt to parse a yarn v1 lockfile. `None` means "outside the fast
 /// subset": the caller must use the nom parser, which either parses it or
@@ -22,6 +22,7 @@ pub(super) fn parse(input: &str) -> Option<Map<String, Entry>> {
     let mut parser = Parser {
         rest: input,
         line: None,
+        budget: Budget::of(input),
     };
     parser.parse_document()
 }
@@ -30,6 +31,8 @@ struct Parser<'a> {
     rest: &'a str,
     /// One-line lookahead: (indent, content).
     line: Option<(usize, &'a str)>,
+    /// Values the entries copied for multi-key lines may spend.
+    budget: Budget,
 }
 
 /// Characters that cannot begin an unquoted (pseudo)string.
@@ -56,6 +59,15 @@ impl<'a> Parser<'a> {
 
         let entry = self.parse_entry_body()?;
         let (last, firsts) = keys.split_last()?;
+        // Every key past the first gets its own copy of the entry, so charge
+        // those copies before making them. A document past the budget is left
+        // to the nom parser, which refuses it.
+        if !self
+            .budget
+            .charge(firsts.len().saturating_mul(1 + entry_values(&entry)))
+        {
+            return None;
+        }
         for key in firsts {
             // Multi-key lines assign the same entry to every key,
             // mirroring the value clone in the nom path.
@@ -157,6 +169,25 @@ impl<'a> Parser<'a> {
         self.line = None;
         Some(line)
     }
+}
+
+/// Values the entry holds, counted as the tree the general parser builds for
+/// it, which a multi-key line duplicates per key.
+fn entry_values(entry: &Entry) -> usize {
+    let scalars = [
+        &entry.name,
+        &entry.uid,
+        &entry.resolved,
+        &entry.integrity,
+        &entry.registry,
+    ]
+    .into_iter()
+    .filter(|field| field.is_some())
+    .count()
+        + 1;
+    let dependencies =
+        |map: &Option<Map<String, String>>| map.as_ref().map_or(0, |map| 1 + map.len());
+    1 + scalars + dependencies(&entry.dependencies) + dependencies(&entry.optional_dependencies)
 }
 
 fn assign_field(entry: &mut Entry, version: &mut Option<String>, key: &str, value: String) {
@@ -547,5 +578,26 @@ eslint-config-prettier@8.6.0:
         // The serde layer requires `version`; the fast path must let the
         // parser of record produce that error.
         assert_falls_back("foo@^1:\n  resolved \"https://x\"\n");
+    }
+
+    #[test]
+    fn test_multi_key_line_past_the_budget_falls_back() {
+        // Every key on a multi-key line gets its own copy of the entry, so a
+        // wide enough line over a large dependency map is a document of its own
+        // size multiplied out: it is left to the parser of record, which
+        // refuses it.
+        let wide = |keys: usize, dependencies: usize| {
+            let keys: Vec<String> = (0..keys).map(|key| format!("pkg{key}@^1.0.0")).collect();
+            let mut lockfile = format!(
+                "{}:\n  version \"1.0.0\"\n  dependencies:\n",
+                keys.join(", ")
+            );
+            for dependency in 0..dependencies {
+                lockfile.push_str(&format!("    dep{dependency} \"2.0.0\"\n"));
+            }
+            lockfile
+        };
+        assert_fast_matches_nom(&wide(10, 10));
+        assert_falls_back(&wide(2_000, 2_000));
     }
 }
