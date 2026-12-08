@@ -369,9 +369,9 @@ impl Settings {
         self
     }
 
-    /// Follow a directory link to any target, wherever it resolves, entering
-    /// each canonical target once per walk. A further alias to a target this
-    /// walk already entered is yielded as an entry instead of walked again.
+    /// Follow a directory link to any target, wherever it resolves. For
+    /// route-independent recursive patterns and exclusions, enter each
+    /// canonical target once and yield further aliases without walking them.
     pub fn follow_links(mut self) -> Self {
         self.links = LinkMode::Follow;
         self
@@ -1031,6 +1031,27 @@ fn tree_walk_split(pattern: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Canonical-target deduplication is only sound when the remaining matches
+/// and exclusions do not depend on the logical route used to reach a target.
+/// Keep other Follow walks on their original, route-preserving behavior.
+fn route_independent_link_walk(
+    glob: &Glob<'_>,
+    exclusions: &[PlainExclusion],
+    complex_exclusions: &[Glob<'_>],
+) -> bool {
+    let pattern = glob.to_string();
+    let Some((prefix, rest)) = tree_walk_split(&pattern) else {
+        return false;
+    };
+    let uniform_tail = rest == "**" || rest.strip_prefix("**/").is_some_and(plain_segment);
+    let prefix = simple_path(prefix);
+    uniform_tail
+        && complex_exclusions.is_empty()
+        && exclusions.iter().all(|exclusion| {
+            exclusion.segment.is_some() && prefix.starts_with(&exclusion.path)
+        })
+}
+
 /// Compile the complex include patterns, merging patterns that would walk
 /// the same subtree into a single wax alternation.
 ///
@@ -1437,7 +1458,10 @@ fn walk_compiled_globs(
                 plain_exclusions,
                 glob,
                 settings,
-                compiled.link_bound.as_ref(),
+                compiled.link_bound.as_ref().filter(|bound| {
+                    !matches!(bound, LinkBound::AnyTarget)
+                        || route_independent_link_walk(glob, plain_exclusions, ex_patterns)
+                }),
             )
         })
         .collect::<Result<HashSet<_>, _>>()?;
@@ -3933,6 +3957,60 @@ mod test {
                 Err(_) => {
                     // An error from the cycle is also acceptable behavior
                 }
+            }
+        }
+
+        #[test]
+        fn aliases_with_different_matching_contexts_remain_discoverable() {
+            for (pattern, exclusion, manifest, expected) in [
+                (
+                    "packages/[bz]/**/package.json",
+                    None,
+                    "package.json",
+                    "packages/b/package.json",
+                ),
+                (
+                    "packages/**/b/**/package.json",
+                    None,
+                    "package.json",
+                    "packages/b/package.json",
+                ),
+                (
+                    "packages/**/package.json",
+                    Some("packages/a/nested"),
+                    "nested/package.json",
+                    "packages/b/nested/package.json",
+                ),
+            ] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let root = tmp.path();
+                let manifest = root.join("target").join(manifest);
+                std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+                std::fs::File::create(manifest).unwrap();
+                std::fs::create_dir_all(root.join("packages")).unwrap();
+                for alias in ["a", "b"] {
+                    std::os::unix::fs::symlink("../target", root.join("packages").join(alias))
+                        .unwrap();
+                }
+                let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
+                let include = [ValidatedGlob::from_str(pattern).unwrap()];
+                let exclude = exclusion
+                    .map(|pattern| ValidatedGlob::from_str(pattern).unwrap())
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let results = globwalk_with_settings(
+                    &root,
+                    &include,
+                    &exclude,
+                    WalkType::Files,
+                    Settings::default().follow_links(),
+                )
+                .unwrap();
+                let expected_path = root.join_components(&expected.split('/').collect::<Vec<_>>());
+                assert!(
+                    results.contains(&expected_path),
+                    "missing {expected} for {pattern} excluding {exclusion:?}: {results:?}"
+                );
             }
         }
 
