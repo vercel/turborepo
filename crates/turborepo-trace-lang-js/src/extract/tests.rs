@@ -707,6 +707,39 @@ fn malformed_declaration_chain_spends_a_bounded_lookahead() {
     assert_eq!(ex.diagnostics[0].kind, UncertaintyKind::ParseIncomplete);
 }
 
+/// The lookahead charge can land exactly on zero, and every walk after that is
+/// refused. The declarations past that point are not tracked, so the file has
+/// to be reported as incompletely parsed instead of looking fully traced; the
+/// value of the declaration after the chain is the observable.
+#[test]
+fn declarations_past_an_exactly_spent_budget_are_reported() {
+    for spacer in 0..8 {
+        let mut src = String::from("require('p');\nconst a = b,");
+        for _ in 0..18 {
+            src.push_str("x = y const z = w,");
+        }
+        // The trailing bytes decide where the chain's walking lands, and one of
+        // these spacings lands it exactly on the budget.
+        src.push_str(";\nconst TAIL = './tail';\nrequire(TAIL);\n//");
+        src.push_str(&" ".repeat(spacer));
+        let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+        assert!(
+            ex.refs
+                .iter()
+                .any(|r| r.spec == Specifier::literal("./tail"))
+                || ex
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.kind == UncertaintyKind::ParseIncomplete),
+            "spacer {spacer}: declarations were dropped without a ParseIncomplete: {:?}",
+            ex.refs
+                .iter()
+                .map(|r| r.spec.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The same chain, sized so that quadratic lookahead would take minutes.
 #[test]
 fn malformed_declaration_chain_stays_linear() {

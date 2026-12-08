@@ -333,7 +333,7 @@ fn run<'s>(
         type_region_end: 0,
         url_suppress_until: 0,
         sites: Vec::new(),
-        decl_budget: src.len().saturating_mul(DECL_LOOKAHEAD_PER_BYTE),
+        decl_budget: Some(src.len().saturating_mul(DECL_LOOKAHEAD_PER_BYTE)),
     };
     r.run();
     if r.ts.lx.jsx_failed() {
@@ -538,8 +538,9 @@ struct Recognizer<'s, 'e> {
     url_suppress_until: u32,
     /// Evaluated sites, for the value-flow pass.
     sites: Vec<FlowSite>,
-    /// Declaration-lookahead tokens left (see [`DECL_LOOKAHEAD_PER_BYTE`]).
-    decl_budget: usize,
+    /// Declaration-lookahead tokens left, or `None` once the budget is spent
+    /// and the file reported incomplete (see [`DECL_LOOKAHEAD_PER_BYTE`]).
+    decl_budget: Option<usize>,
 }
 
 impl<'s> Recognizer<'s, '_> {
@@ -2274,19 +2275,23 @@ impl<'s> Recognizer<'s, '_> {
     /// incompletely parsed, because declarations past that point are not
     /// tracked.
     fn spend_decl_lookahead(&mut self, n: usize, at: &Token) -> bool {
-        let Some(rest) = self.decl_budget.checked_sub(n) else {
-            if self.decl_budget > 0 {
-                self.decl_budget = 0;
-                self.ex.diagnostics.push(Uncertainty::new(
-                    UncertaintyKind::ParseIncomplete,
-                    at.span(),
-                    "declaration lookahead budget exhausted; later declarations are not tracked"
-                        .to_owned(),
-                ));
-            }
+        let Some(left) = self.decl_budget else {
             return false;
         };
-        self.decl_budget = rest;
+        let Some(rest) = left.checked_sub(n) else {
+            // A charge that lands exactly on zero leaves the budget spent but
+            // unreported; the next one is the first to skip declarations, and
+            // it reports.
+            self.decl_budget = None;
+            self.ex.diagnostics.push(Uncertainty::new(
+                UncertaintyKind::ParseIncomplete,
+                at.span(),
+                "declaration lookahead budget exhausted; later declarations are not tracked"
+                    .to_owned(),
+            ));
+            return false;
+        };
+        self.decl_budget = Some(rest);
         true
     }
 
