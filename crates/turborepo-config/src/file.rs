@@ -1,4 +1,4 @@
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_auth::{
     TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE, VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE,
 };
@@ -57,7 +57,7 @@ impl ResolvedConfigurationOptions for ConfigFile {
     ) -> Result<ConfigurationOptions, Error> {
         let contents = self
             .path
-            .read_existing_to_string()
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
             .map_err(|error| Error::FailedToReadConfig {
                 config_path: self.path.clone(),
                 error,

@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
     NodeId, NodeSet, Policy, RefFlags, Verdict,
@@ -2083,7 +2084,7 @@ fn turbo_section_changes(
             .then(|| git.and_then(|g| g.show(&c.path)))
             .flatten();
         let new = (c.kind != ChangeKind::Deleted)
-            .then(|| std::fs::read_to_string(root.join(&c.path)).ok())
+            .then(|| read_regular_file_bounded(root.join(&c.path), MAX_CONFIG_FILE_BYTES).ok())
             .flatten();
         for s in turbo::changed_sections(old.as_deref(), new.as_deref()) {
             out.push(Change::new(ChangeKind::Modified, format!("{}{s}", c.path)));

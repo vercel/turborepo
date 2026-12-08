@@ -1,37 +1,62 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read},
     path::Path,
 };
 
-/// Reads a configuration file a checkout places at `path`, refusing to follow a
-/// link and refusing anything that is not a regular file.
+/// The most a configuration, manifest or preference file may hold.
 ///
-/// A checkout can commit a symlink where a configuration file is expected, and
-/// point it at a device, a FIFO or a socket: reading one of those never ends or
-/// blocks the open itself. The file is therefore opened without following links
-/// and without blocking, the handle is rechecked after the open, and at most
-/// `limit` bytes are buffered, so a file that keeps growing is refused instead
-/// of read in full.
+/// These are the files a checkout commits at a fixed name, and no repository
+/// keeps one near this size: `turbo.json`, a `package.json`, an `.npmrc`, a
+/// `tsconfig.json`.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most a lockfile, a checksum file, a cache manifest, or a source file a
+/// tracer reads may hold.
+///
+/// A large monorepo legitimately keeps a lockfile or a committed bundle at tens
+/// of megabytes.
+pub const MAX_METADATA_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The most a trace shard, the largest file turbo reads back, may hold.
+pub const MAX_TRACE_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Opens the file a checkout places at `path`, refusing anything the open did
+/// not land on as a regular file.
+///
+/// A checkout can commit a symlink where a file is expected and point it at a
+/// device, a FIFO or a socket. Reading one of those never ends, or blocks the
+/// open itself, so the file is opened without blocking and the opened handle is
+/// what decides: a link to a regular file is read as the regular file it names,
+/// and a link to a stream is refused.
+///
+/// The caller reads through the returned handle under its own bound, so a file
+/// that keeps growing is refused rather than read in full.
+pub fn open_regular_file(path: impl AsRef<Path>) -> io::Result<File> {
+    let path = path.as_ref();
+    let file = open_without_blocking(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(refused(path, "is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Reads the file a checkout places at `path`, refusing anything that is not a
+/// regular file and anything larger than `limit` bytes.
 ///
 /// A missing file is reported as [`io::ErrorKind::NotFound`] so a caller can
 /// treat an optional file as absent.
 pub fn read_regular_file_bounded(path: impl AsRef<Path>, limit: u64) -> io::Result<String> {
     let path = path.as_ref();
+    let bytes = read_regular_file_bounded_bytes(path, limit)?;
+    String::from_utf8(bytes).map_err(|_| refused(path, "is not valid UTF-8"))
+}
 
-    // Refuse before the open, so a FIFO is never opened even to be refused.
-    let linked = std::fs::symlink_metadata(path)?;
-    if !linked.is_file() {
-        return Err(refused(path, "is not a regular file"));
-    }
-
-    let file = open_without_following(path)?;
-    // The handle decides, not the path: a link swapped in since the check above
-    // fails this one too.
-    if !file.metadata()?.is_file() {
-        return Err(refused(path, "is not a regular file"));
-    }
-
+/// [`read_regular_file_bounded`] for a file whose bytes the caller parses
+/// itself.
+pub fn read_regular_file_bounded_bytes(path: impl AsRef<Path>, limit: u64) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    let file = open_regular_file(path)?;
     let mut bytes = Vec::new();
     (&file)
         .take(limit.saturating_add(1))
@@ -42,8 +67,7 @@ pub fn read_regular_file_bounded(path: impl AsRef<Path>, limit: u64) -> io::Resu
             format!("is larger than the {limit} byte limit"),
         ));
     }
-
-    String::from_utf8(bytes).map_err(|_| refused(path, "is not valid UTF-8"))
+    Ok(bytes)
 }
 
 fn refused(path: &Path, reason: impl std::fmt::Display) -> io::Error {
@@ -53,38 +77,31 @@ fn refused(path: &Path, reason: impl std::fmt::Display) -> io::Error {
     )
 }
 
-// `O_NOFOLLOW` refuses a link swapped in between the check above and the open,
-// and `O_NONBLOCK` keeps such a FIFO from blocking that open.
+// `O_NONBLOCK` keeps the open of a FIFO from blocking on a writer that never
+// comes; the handle check above then refuses it.
 #[cfg(unix)]
-fn open_without_following(path: &Path) -> io::Result<File> {
+fn open_without_blocking(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK)
         .open(path)
 }
 
-#[cfg(windows)]
-fn open_without_following(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(refused(path, "is not a regular file"));
-    }
-    Ok(file)
+// Windows opens the target of a link as it opens any other path, and a device
+// or a pipe is refused by the handle check above.
+#[cfg(not(unix))]
+fn open_without_blocking(path: &Path) -> io::Result<File> {
+    File::open(path)
 }
 
 #[cfg(test)]
 mod test {
-    use std::fs;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
 
     use tempfile::TempDir;
 
@@ -97,6 +114,10 @@ mod test {
         fs::write(&path, "setting: value\n")?;
 
         assert_eq!(read_regular_file_bounded(&path, 1024)?, "setting: value\n");
+        assert_eq!(
+            read_regular_file_bounded_bytes(&path, 1024)?,
+            b"setting: value\n"
+        );
         Ok(())
     }
 
@@ -129,8 +150,23 @@ mod test {
         Ok(())
     }
 
-    // The reported shape: a committed link to a host stream. It is refused
-    // before the open, so the read never starts.
+    // A repository may commit a manifest or a configuration as a link to
+    // another file it tracks, and that keeps working.
+    #[cfg(unix)]
+    #[test]
+    fn reads_a_link_to_a_regular_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let target = dir.path().join("real.yml");
+        fs::write(&target, "setting: value\n")?;
+        let link = dir.path().join("link.yml");
+        std::os::unix::fs::symlink(&target, &link)?;
+
+        assert_eq!(read_regular_file_bounded(&link, 1024)?, "setting: value\n");
+        Ok(())
+    }
+
+    // The reported shape: a committed link to a host stream. It is refused on
+    // the opened handle, so the read never starts.
     #[cfg(unix)]
     #[test]
     fn refuses_a_link_to_a_device() -> Result<(), Box<dyn std::error::Error>> {
@@ -141,20 +177,29 @@ mod test {
         let path = dir.path().join("config.yml");
         std::os::unix::fs::symlink("/dev/zero", &path)?;
 
+        let started = Instant::now();
         assert!(read_regular_file_bounded(&path, 1024).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
         Ok(())
     }
 
+    // A FIFO blocks a plain open until a writer appears; the open here asks for
+    // no blocking and the handle check refuses it.
     #[cfg(unix)]
     #[test]
-    fn refuses_a_link_to_a_regular_file() -> Result<(), Box<dyn std::error::Error>> {
+    fn refuses_a_fifo() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::with_prefix("turbo_regular_file")?;
-        let target = dir.path().join("real.yml");
-        fs::write(&target, "setting: value\n")?;
-        let link = dir.path().join("link.yml");
-        std::os::unix::fs::symlink(&target, &link)?;
+        let path = dir.path().join("config.yml");
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `name` is a valid NUL-terminated path, and the call only
+        // creates a FIFO at it.
+        let created = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(created, 0, "mkfifo failed");
 
-        assert!(read_regular_file_bounded(&link, 1024).is_err());
+        let started = Instant::now();
+        assert!(read_regular_file_bounded(&path, 1024).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
         Ok(())
     }
 }

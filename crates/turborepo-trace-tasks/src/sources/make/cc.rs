@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
 
@@ -200,7 +201,12 @@ pub fn include_closure(
             out.uncertain(UncertaintyKind::PatternTooBroad, "too many #include files");
             return true;
         }
-        let Ok(bytes) = fsx::read(&f) else { continue };
+        // A header comes from the checkout, so it is read as a regular file under
+        // a byte bound: the truncation below still caps what is scanned, and a
+        // link to a host stream is refused before any of it is read.
+        let Ok(bytes) = read_regular_file_bounded_bytes(&f, MAX_METADATA_FILE_BYTES) else {
+            continue;
+        };
         let src = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_SOURCE)]).into_owned();
         let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
         for inc in includes(&src) {
