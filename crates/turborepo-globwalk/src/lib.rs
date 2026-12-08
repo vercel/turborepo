@@ -1047,9 +1047,9 @@ fn route_independent_link_walk(
     let prefix = simple_path(prefix);
     uniform_tail
         && complex_exclusions.is_empty()
-        && exclusions.iter().all(|exclusion| {
-            exclusion.segment.is_some() && prefix.starts_with(&exclusion.path)
-        })
+        && exclusions
+            .iter()
+            .all(|exclusion| exclusion.segment.is_some() && prefix.starts_with(&exclusion.path))
 }
 
 /// Compile the complex include patterns, merging patterns that would walk
