@@ -701,8 +701,9 @@ const MAX_PROBES: usize = 4096;
 /// Adds `files` and every proto they import (transitively, through `includes`)
 /// as inputs.
 ///
-/// Lookups and probes share [`MAX_PROBES`]; past it the imports left unprobed
-/// are recorded as every `*.proto` below an include path, with an uncertainty.
+/// Lookups and probes share [`MAX_PROBES`]; past it every file below an
+/// include path is recorded instead of the individual imports, with an
+/// uncertainty.
 pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec) {
     // A script may name the same include path again: it resolves and probes the
     // same files.
@@ -757,10 +758,12 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
         }
     }
     if truncated {
-        // Every file the rest of the closure would add resolves inside an
-        // include path, so the directory membership covers it.
+        // Every file the rest of the closure would add is below an include
+        // path: a resolved import is found there. An import names a path, not a
+        // `*.proto` one (`protoc` reads `descriptor.protodevel` too), so the
+        // whole directory is the membership that covers what was not probed.
         for d in &includes {
-            out.membership(d.as_path(), "**/*.proto", "protoc include path");
+            out.membership(d.as_path(), "**", "protoc include path");
         }
         for f in todo {
             out.input(f);
@@ -768,8 +771,8 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
         out.uncertain(
             UncertaintyKind::PatternTooBroad,
             format!(
-                "more than {MAX_PROBES} include path probes; every `**/*.proto` below the include \
-                 paths is an input instead"
+                "more than {MAX_PROBES} include path probes; every file below an include path is \
+                 an input instead"
             ),
         );
     }
@@ -890,6 +893,45 @@ mod tests {
             1,
             "{:?}",
             out.uncertainties
+        );
+    }
+
+    /// An import names a path, not a `*.proto` one: `protoc` reads
+    /// `descriptor.protodevel` as well. A closure the budget cut short must
+    /// still cover a shared schema that other packages import.
+    #[test]
+    fn truncated_probes_cover_every_import_name() {
+        const DIRS: usize = 100;
+        const IMPORTS: usize = 100;
+        let mut src = String::from("syntax = \"proto3\";\n");
+        for i in 0..IMPORTS {
+            src.push_str(&format!("import \"m{i}.proto\";\n"));
+        }
+        // Past the budget: the imports below are never looked up.
+        src.push_str("import \"shared/descriptor.protodevel\";\n");
+        let root = tree("protodevel", &[("entry.proto", &src)]);
+        let includes: Vec<PathBuf> = (0..DIRS)
+            .map(|i| {
+                let d = root.join(format!("inc{i}"));
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            })
+            .collect();
+        let mut out = TaskSpec::default();
+        proto_closure(&[root.join("entry.proto")], &includes, &mut out);
+
+        assert_eq!(out.memberships.len(), DIRS);
+        let covers = out
+            .memberships
+            .iter()
+            .all(|m| crate::glob::matches(&m.pattern, "shared/descriptor.protodevel"));
+        assert!(
+            covers,
+            "{:?}",
+            out.memberships
+                .iter()
+                .map(|m| &m.pattern)
+                .collect::<Vec<_>>()
         );
     }
 
