@@ -64,7 +64,7 @@ const LIFTED_SETTINGS: [&str; 6] = [
 pub(super) fn sections(resolved: &Resolved<'_, '_>) -> Result<Sections, NextFormatError> {
     let graph = &resolved.graph;
     let doc = graph.doc;
-    let unbound = graph.unbound_peers();
+    let unbound = graph.unbound_peers()?;
     let mut snapshots = BTreeMap::new();
     for sid in 0..graph.keys.len() {
         let entry = snapshot_entry(resolved, sid, &unbound);
