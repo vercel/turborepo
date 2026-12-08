@@ -19,6 +19,7 @@ use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
 };
 
+#[cfg(not(any(unix, windows)))]
 use camino::Utf8Component;
 #[cfg(any(unix, windows))]
 use camino::Utf8Path;
@@ -58,6 +59,17 @@ pub fn restore_directory(
     Ok(processed_name)
 }
 
+#[cfg(any(unix, windows))]
+struct RestoredSymlink {
+    // Where the raw target resolved as of this entry, used to place entries
+    // written through the link.
+    target: AnchoredSystemPathBuf,
+    // The target exactly as written. Restoring it verbatim means the kernel,
+    // not this restore, decides where the link points once every entry has
+    // landed.
+    raw: String,
+}
+
 pub struct CachedDirTree {
     // Every supported platform derives restoration from a locked root directory.
     #[cfg(unix)]
@@ -75,10 +87,10 @@ pub struct CachedDirTree {
     // which symlinks it has created, since that can retarget a cached path.
     #[cfg(unix)]
     open_chain: RefCell<Vec<(String, Rc<File>)>>,
-    // Keys and targets are physical, root-relative locations. This preserves
+    // Keys are physical, root-relative locations. This preserves
     // archive-created internal symlinks without following their mutable paths.
     #[cfg(any(unix, windows))]
-    restored_symlinks: HashMap<AnchoredSystemPathBuf, AnchoredSystemPathBuf>,
+    restored_symlinks: HashMap<AnchoredSystemPathBuf, RestoredSymlink>,
     #[cfg(not(any(unix, windows)))]
     anchor_at_depth: Vec<AbsoluteSystemPathBuf>,
     #[cfg(not(any(unix, windows)))]
@@ -128,30 +140,25 @@ impl CachedDirTree {
     ) -> Result<AnchoredSystemPathBuf, CacheError> {
         let physical_path = self.physical_entry_path(&path)?;
         let physical_target = if Utf8Path::new(raw_target).is_absolute() {
-            logical_target
+            self.resolve_restored_symlinks(&logical_target)?
         } else {
+            // Parent components are resolved through the restored symlinks
+            // rather than removed lexically, because a symlink makes `..`
+            // cancel the link's parent instead of its own name.
             let raw_target = AnchoredSystemPath::new(raw_target)?;
-            match physical_path.parent() {
-                Some(parent) => parent.to_owned().join(raw_target).clean(),
-                None => raw_target.clean(),
-            }
+            let parent = physical_path
+                .parent()
+                .unwrap_or_else(|| AnchoredSystemPath::empty());
+            self.resolve_restored_symlinks(&parent.to_owned().join(raw_target))?
         };
 
-        if physical_target.components().any(|component| {
-            matches!(
-                component,
-                Utf8Component::ParentDir | Utf8Component::RootDir | Utf8Component::Prefix(_)
-            )
-        }) {
-            return Err(CacheError::LinkOutsideOfDirectory(
-                raw_target.to_owned(),
-                Backtrace::capture(),
-            ));
-        }
-
-        let physical_target = self.expand_restored_symlinks(&physical_target)?;
-        self.restored_symlinks
-            .insert(physical_path, physical_target.clone());
+        self.restored_symlinks.insert(
+            physical_path,
+            RestoredSymlink {
+                target: physical_target.clone(),
+                raw: raw_target.to_owned(),
+            },
+        );
         // The symlink about to be written may replace a directory held open
         // in the chain.
         #[cfg(unix)]
@@ -201,7 +208,7 @@ impl CachedDirTree {
         mode: u32,
     ) -> Result<(), CacheError> {
         validate_restore_path(processed_name)?;
-        let expanded = self.expand_restored_symlinks(processed_name)?;
+        let expanded = self.resolve_restored_symlinks(processed_name)?;
         validate_restore_path(&expanded)?;
         self.open_or_create_directory(&expanded, mode)?;
         Ok(())
@@ -223,7 +230,7 @@ impl CachedDirTree {
                 CacheError::InvalidFilePath(processed_name.to_string(), Backtrace::capture())
             })?;
         let expanded_parent = match processed_name.parent() {
-            Some(parent) => self.expand_restored_symlinks(parent)?,
+            Some(parent) => self.resolve_restored_symlinks(parent)?,
             None => AnchoredSystemPathBuf::default(),
         };
         validate_restore_path(&expanded_parent)?;
@@ -258,7 +265,7 @@ impl CachedDirTree {
             .and_then(|name| name.to_str())
             .ok_or_else(|| CacheError::InvalidFilePath(path.to_string(), Backtrace::capture()))?;
         let mut physical_path = match path.parent() {
-            Some(parent) => self.expand_restored_symlinks(parent)?,
+            Some(parent) => self.resolve_restored_symlinks(parent)?,
             None => AnchoredSystemPathBuf::default(),
         };
         physical_path.push(file_name);
@@ -267,7 +274,7 @@ impl CachedDirTree {
     }
 
     #[cfg(any(unix, windows))]
-    fn expand_restored_symlinks(
+    fn resolve_restored_symlinks(
         &self,
         path: &AnchoredSystemPath,
     ) -> Result<AnchoredSystemPathBuf, CacheError> {
@@ -279,8 +286,27 @@ impl CachedDirTree {
         let mut expansions = 0;
 
         while let Some(component) = pending.pop_front() {
-            expanded.push(component);
-            let Some(target) = self.restored_symlinks.get(&expanded) else {
+            match component.as_str() {
+                "." => continue,
+                // The kernel resolves `..` against the directory it reached, so
+                // it is applied to the expanded path, not the written one.
+                ".." => {
+                    expanded = expanded
+                        .parent()
+                        .ok_or_else(|| {
+                            CacheError::LinkOutsideOfDirectory(
+                                path.to_string(),
+                                Backtrace::capture(),
+                            )
+                        })?
+                        .to_owned();
+                    continue;
+                }
+                _ => {}
+            }
+
+            expanded.push(component.as_str());
+            let Some(link) = self.restored_symlinks.get(&expanded) else {
                 continue;
             };
 
@@ -291,7 +317,7 @@ impl CachedDirTree {
 
             let suffix = std::mem::take(&mut pending);
             pending.extend(
-                target
+                link.target
                     .components()
                     .map(|component| component.as_str().to_owned()),
             );
@@ -300,6 +326,48 @@ impl CachedDirTree {
         }
 
         Ok(expanded)
+    }
+
+    /// Resolves every link this restore wrote against the finished tree. A
+    /// later entry can replace a directory that an earlier link's target
+    /// climbed through, which retargets that accepted link, so only the
+    /// complete link graph says where each link really points. A link that
+    /// leaves the anchor is removed rather than left behind for the next
+    /// reader to follow.
+    #[cfg(any(unix, windows))]
+    pub fn validate_restored_symlinks(
+        &self,
+        anchor: &AbsoluteSystemPath,
+    ) -> Result<(), CacheError> {
+        let real_anchor = anchor.to_realpath()?;
+        let mut failure = None;
+
+        for (path, link) in &self.restored_symlinks {
+            let inside = if Utf8Path::new(&link.raw).is_absolute() {
+                let target = AbsoluteSystemPath::new(&link.raw)?;
+                match realpath_existing_prefix(target)? {
+                    Some(real_target) => real_target.starts_with(&real_anchor),
+                    None => true,
+                }
+            } else {
+                let target = AnchoredSystemPath::new(&link.raw)?;
+                let parent = path.parent().unwrap_or_else(|| AnchoredSystemPath::empty());
+                self.resolve_restored_symlinks(&parent.to_owned().join(target))
+                    .is_ok()
+            };
+
+            if !inside {
+                remove_restored_symlink(anchor, path);
+                failure.get_or_insert_with(|| {
+                    CacheError::LinkOutsideOfDirectory(link.raw.clone(), Backtrace::capture())
+                });
+            }
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     #[cfg(unix)]
@@ -444,6 +512,16 @@ impl CachedDirTree {
 
         Ok(())
     }
+}
+
+/// Removes a link the restore wrote, without following it. A link left behind
+/// by a failed restore is worse than a missing one, because it still points
+/// where it pointed when it was accepted.
+#[cfg(any(unix, windows))]
+fn remove_restored_symlink(anchor: &AbsoluteSystemPath, path: &AnchoredSystemPath) {
+    let link = anchor.resolve(path);
+    // A directory symlink only removes as a directory on Windows.
+    link.remove_file().or_else(|_| link.remove_dir()).ok();
 }
 
 #[cfg(unix)]

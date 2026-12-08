@@ -267,3 +267,88 @@ fn test_command_change_invalidates_cache() {
         "changed command must miss cache and run: {combined}"
     );
 }
+
+/// Two native members of different toolchains, neither with a package
+/// `turbo.json`, share the root config chain. Each must still resolve the
+/// unscoped per-toolchain `command` map against its own toolchain.
+#[test]
+fn test_per_toolchain_map_resolves_each_members_own_toolchain() {
+    if which::which("go").is_err() {
+        eprintln!("skipping: go is not on PATH");
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = tempdir.path();
+    write_fixture_file(
+        root,
+        "Cargo.toml",
+        r#"[workspace]
+resolver = "2"
+members = ["rust-pkg"]
+
+[workspace.metadata]
+name = "cargo-workspace"
+"#,
+    );
+    write_fixture_file(
+        root,
+        "rust-pkg/Cargo.toml",
+        r#"[package]
+name = "rust-pkg"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_fixture_file(root, "rust-pkg/src/lib.rs", "pub fn library() {}\n");
+    write_fixture_file(root, "go.work", "go 1.22\n\nuse ./go-pkg\n");
+    write_fixture_file(
+        root,
+        "go-pkg/go.mod",
+        "module example.com/go-pkg\n\ngo 1.22\n",
+    );
+    write_fixture_file(root, "go-pkg/main.go", "package main\n\nfunc main() {}\n");
+    write_fixture_file(
+        root,
+        "turbo.json",
+        r#"{
+            "futureFlags": {
+                "experimentalCargoWorkspaces": true,
+                "experimentalGoWorkspaces": true,
+                "experimentalTaskCommand": true
+            },
+            "tasks": {
+                "custom-check": {
+                    "command": {
+                        "rust": ["echo", "RUST_CUSTOM"],
+                        "go": ["echo", "GO_CUSTOM"]
+                    }
+                }
+            }
+        }"#,
+    );
+    setup::setup_git(root).unwrap();
+
+    let output = run_turbo(root, &["run", "custom-check", "--dry=json"]);
+    let combined = combined_output(&output);
+    assert!(output.status.success(), "dry run failed: {combined}");
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command = |task_id: &str| -> String {
+        summary["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["taskId"] == task_id)
+            .unwrap_or_else(|| panic!("{task_id} missing from dry run: {combined}"))["command"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(command("rust-pkg#custom-check"), "echo RUST_CUSTOM");
+    assert_eq!(command("go-pkg#custom-check"), "echo GO_CUSTOM");
+}
+
+fn write_fixture_file(dir: &std::path::Path, relative: &str, contents: &str) {
+    let path = dir.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
