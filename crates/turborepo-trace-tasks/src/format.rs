@@ -140,7 +140,7 @@ pub fn drop_in_place_deps(spec: &mut TaskSpec) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::Env;
+    use crate::{registry::Budget, shell::Env};
 
     fn only(line: &str) -> bool {
         let env = Env::new();
@@ -152,6 +152,8 @@ mod tests {
             env: &env,
             task_name: None,
             scripts: &scripts,
+            depth: 0,
+            budget: &Budget::default(),
         };
         format_only(line, root, &cx)
     }

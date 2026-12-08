@@ -812,6 +812,7 @@ pub fn env_refs(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::Budget;
 
     #[test]
     fn templates() {
@@ -870,6 +871,8 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
                 env: &env,
                 task_name: None,
                 scripts: &[],
+                depth: 0,
+                budget: &Budget::default(),
             };
             let mut out = TaskSpec::default();
             let r = spec.recognize(&cmd, &cx, &mut out);
