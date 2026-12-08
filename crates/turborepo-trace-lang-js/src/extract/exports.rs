@@ -386,6 +386,16 @@ fn ends_expr(t: &Token) -> bool {
     }
 }
 
+/// Tokens that may pass after an open `<` before it is read as a comparison
+/// rather than as the start of a type-argument list.
+///
+/// A type-argument list closes within a statement, and its arguments count one
+/// token each however deep their own brackets go, so a real list stays far
+/// inside this. The `,` and newline rules of
+/// [`Scanner::skip_expr_until_decl_end`] wait for the angle to close: a `<`
+/// that never closes makes every declarator's scan run to the end of the file.
+const ANGLE_LIMIT: usize = 256;
+
 impl<'s> Scanner<'s> {
     #[inline]
     fn tok(&self, i: usize) -> Token {
@@ -948,9 +958,11 @@ impl<'s> Scanner<'s> {
     }
 
     /// From inside a declarator, the index of the `,` separating it from the
-    /// next one, or of the token ending the statement.
+    /// next one, or of the token ending the statement. `None` when the end is
+    /// not known: the `<` being inside may be a comparison.
     fn skip_expr_until_decl_end(&self, mut k: usize) -> Option<usize> {
         let mut angle = 0u32;
+        let mut opened = 0usize;
         let start = k;
         loop {
             let t = self.tok(k);
@@ -963,13 +975,21 @@ impl<'s> Scanner<'s> {
                     return Some(k);
                 }
                 TokKind::Comma if angle == 0 => return Some(k),
-                TokKind::Lt => angle += 1,
+                TokKind::Lt => {
+                    if angle == 0 {
+                        opened = k;
+                    }
+                    angle += 1;
+                }
                 TokKind::Gt => angle = angle.saturating_sub(1),
                 TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
                     k = self.after_group(k)?;
                     continue;
                 }
                 _ => {}
+            }
+            if angle > 0 && k - opened > ANGLE_LIMIT {
+                return None;
             }
             if k > start
                 && t.flags & NEWLINE_BEFORE != 0
