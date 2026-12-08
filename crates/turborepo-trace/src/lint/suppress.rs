@@ -24,6 +24,8 @@
 
 use std::path::Path;
 
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
+
 use super::{Finding, INVALID_SUPPRESSION, UNUSED_SUPPRESSION, rule_names};
 
 /// The marker that starts a suppression inside a comment.
@@ -176,7 +178,7 @@ pub fn apply(root: &Path, findings: &[Finding], enabled: &dyn Fn(&str) -> Option
         let range = start..end;
         start = end;
         // A file that is gone or is not text has no comments.
-        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+        let Ok(text) = read_regular_file_bounded(root.join(file), MAX_METADATA_FILE_BYTES) else {
             continue;
         };
         out.files_read += 1;

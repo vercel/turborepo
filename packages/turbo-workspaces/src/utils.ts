@@ -2,14 +2,8 @@ import crypto from "node:crypto";
 import nodeFs from "node:fs";
 import path from "node:path";
 import execa from "execa";
-import {
-  readJsonSync,
-  existsSync,
-  readFileSync,
-  rmSync,
-  writeFile
-} from "fs-extra";
-import { readVltConfigFile } from "@turbo/utils";
+import { readJsonSync, existsSync, rmSync, writeFile } from "fs-extra";
+import { readRegularFile, readVltConfigFile } from "@turbo/utils";
 import { sync as globSync } from "fast-glob";
 import yaml from "js-yaml";
 import semver from "semver";
@@ -370,7 +364,9 @@ function getYamlWorkspaces({
   const workspaceFile = path.join(workspaceRoot, workspaceFileName);
   if (existsSync(workspaceFile)) {
     try {
-      const workspaceConfig = yaml.load(readFileSync(workspaceFile, "utf8"));
+      const workspaceConfig = yaml.load(
+        readRegularFile(workspaceFile).toString("utf8")
+      );
       // validate it's the type we expect
       if (
         workspaceConfig instanceof Object &&

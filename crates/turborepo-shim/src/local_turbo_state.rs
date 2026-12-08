@@ -8,7 +8,9 @@ use dunce::canonicalize as fs_canonicalize;
 use semver::Version;
 use serde::Deserialize;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES, read_regular_file_bounded,
+};
 use turborepo_repository::package_json::PackageJson;
 
 use crate::TurboState;
@@ -108,7 +110,17 @@ impl LocalTurboState {
             env::var("YARN_RC_FILENAME").unwrap_or_else(|_| String::from(".yarnrc.yml"));
         let yarn_rc_filepath = root_path.as_path().join(yarn_rc_filename);
 
-        let yarn_rc_yaml_string = fs::read_to_string(yarn_rc_filepath).unwrap_or_default();
+        // The rc file comes from the checkout, so it is read as a regular file
+        // under a byte bound: a committed link to a device or a FIFO is ignored
+        // instead of read until memory runs out.
+        let yarn_rc_yaml_string =
+            match read_regular_file_bounded(&yarn_rc_filepath, MAX_CONFIG_FILE_BYTES) {
+                Ok(contents) => contents,
+                Err(error) => {
+                    debug!("Not reading Yarn configuration: {error}");
+                    String::new()
+                }
+            };
         let yarn_rc: YarnRc = serde_yaml_ng::from_str(&yarn_rc_yaml_string).unwrap_or_default();
 
         root_path.as_path().join(yarn_rc.pnp_unplugged_folder)
@@ -488,6 +500,87 @@ mod test {
             panic!("local turbo state should be inferred");
         };
         assert_eq!(result.version(), "1.8.0");
+        Ok(())
+    }
+
+    fn write_yarn_rc(
+        root: &AbsoluteSystemPath,
+        contents: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        root.join_component(".yarnrc.yml")
+            .create_with_contents(contents)?;
+        Ok(())
+    }
+
+    fn default_unplugged_base_path(root: &AbsoluteSystemPath) -> Utf8PathBuf {
+        root.as_path().join(".yarn/unplugged")
+    }
+
+    #[test]
+    fn test_unplugged_base_path_honours_yarn_rc() -> Result<(), Box<dyn std::error::Error>> {
+        let tmpdir = TempDir::with_prefix("turbo_infer")?;
+        let root = AbsoluteSystemPath::from_std_path(tmpdir.path())?;
+        write_yarn_rc(root, "pnpUnpluggedFolder: .custom-unplugged\n")?;
+
+        assert_eq!(
+            LocalTurboState::get_unplugged_base_path(root),
+            root.as_path().join(".custom-unplugged")
+        );
+        Ok(())
+    }
+
+    // A repository may link `.yarnrc.yml` to another file it keeps, and that
+    // keeps working.
+    #[cfg(unix)]
+    #[test]
+    fn test_unplugged_base_path_follows_linked_yarn_rc() -> Result<(), Box<dyn std::error::Error>> {
+        let tmpdir = TempDir::with_prefix("turbo_infer")?;
+        let root = AbsoluteSystemPath::from_std_path(tmpdir.path())?;
+        let elsewhere = tmpdir.path().join("outside.yml");
+        std::fs::write(&elsewhere, "pnpUnpluggedFolder: .linked-unplugged\n")?;
+        std::os::unix::fs::symlink(&elsewhere, root.join_component(".yarnrc.yml").as_std_path())?;
+
+        assert_eq!(
+            LocalTurboState::get_unplugged_base_path(root),
+            root.as_path().join(".linked-unplugged")
+        );
+        Ok(())
+    }
+
+    // The reported shape: the checkout commits a link where `.yarnrc.yml`
+    // belongs and points it at a host stream, so nothing is read and the
+    // default applies.
+    #[cfg(unix)]
+    #[test]
+    fn test_unplugged_base_path_ignores_stream_linked_yarn_rc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmpdir = TempDir::with_prefix("turbo_infer")?;
+        let root = AbsoluteSystemPath::from_std_path(tmpdir.path())?;
+        std::os::unix::fs::symlink(
+            "/dev/zero",
+            root.join_component(".yarnrc.yml").as_std_path(),
+        )?;
+
+        assert_eq!(
+            LocalTurboState::get_unplugged_base_path(root),
+            default_unplugged_base_path(root)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unplugged_base_path_ignores_oversized_yarn_rc() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmpdir = TempDir::with_prefix("turbo_infer")?;
+        let root = AbsoluteSystemPath::from_std_path(tmpdir.path())?;
+        let mut contents = String::from("pnpUnpluggedFolder: .custom-unplugged\n");
+        contents.push_str(&"#".repeat(MAX_CONFIG_FILE_BYTES as usize + 1));
+        write_yarn_rc(root, &contents)?;
+
+        assert_eq!(
+            LocalTurboState::get_unplugged_base_path(root),
+            default_unplugged_base_path(root)
+        );
         Ok(())
     }
 

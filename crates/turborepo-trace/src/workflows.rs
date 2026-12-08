@@ -64,6 +64,7 @@ use std::{
     path::Path,
 };
 
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{
     AffectedReport, Cause, Change, ChangeKind, Engine, EntryResult, GraphView, NodeId, NodeSet,
     PackageId, PackageVersion, RefKind, Verdict,
@@ -566,7 +567,10 @@ pub fn effects(
             .iter()
             .any(|c| def::is_workflow_file(&c.path) || def::is_action_file(&c.path))
     {
-        let read_new = |p: &str| std::fs::read_to_string(root.join(p)).ok();
+        // A workflow or a local action is small configuration; a committed link
+        // to a host stream is refused rather than read to the end.
+        let read_new =
+            |p: &str| read_regular_file_bounded(root.join(p), MAX_CONFIG_FILE_BYTES).ok();
         let read_old = |p: &str| match changed.get(p) {
             Some(ChangeKind::Added) => None,
             Some(_) => git.and_then(|g| g.show(p)),

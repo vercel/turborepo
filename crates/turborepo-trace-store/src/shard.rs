@@ -24,6 +24,7 @@
 use std::path::Path;
 
 use rkyv::{Archive, Deserialize, Serialize, util::AlignedVec};
+use turbopath::{MAX_TRACE_ARTIFACT_BYTES, read_regular_file_bounded_bytes};
 
 /// Version of the shard layout. Bump on any change to the types in this module.
 /// (45: the key of a file that imports a workspace package through a lockfile
@@ -824,7 +825,7 @@ pub fn decode(bytes: &[u8], name: &str) -> Result<LoadedShard, ShardError> {
 /// file (the shard lives in the store's pack, [`Pack`]) is read from the pack.
 pub fn load(path: &Path) -> Result<LoadedShard, ShardError> {
     let name = path.display().to_string();
-    match std::fs::read(path) {
+    match read_regular_file_bounded_bytes(path, MAX_TRACE_ARTIFACT_BYTES) {
         Ok(bytes) => decode(&bytes, &name),
         Err(e) => {
             let packed = path

@@ -2,7 +2,7 @@ use std::io;
 
 use serde::Deserialize;
 use serde_yaml_ng;
-use turbopath::AbsoluteSystemPath;
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 
 pub const YARNRC_FILENAME: &str = ".yarnrc.yml";
 
@@ -68,7 +68,7 @@ impl YarnRc {
     pub fn from_file(repo_root: &AbsoluteSystemPath) -> Result<Self, Error> {
         let yarnrc_path = repo_root.join_component(YARNRC_FILENAME);
         let yarnrc = yarnrc_path
-            .read_existing_to_string()?
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)?
             .map(|contents| Self::from_reader(contents.as_bytes()))
             .transpose()?
             .unwrap_or_default();
