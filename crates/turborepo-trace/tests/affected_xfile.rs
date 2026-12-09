@@ -10,6 +10,7 @@ mod support;
 use std::{
     path::Path,
     process::{Command, Output},
+    time::{Duration, Instant},
 };
 
 fn write(root: &Path, rel: &str, content: &str) {
@@ -302,6 +303,77 @@ fn a_step_budget_that_runs_out_closes_nothing() {
     let (got, exhausted) = run("services/svc-b/src/routes.ts", "1");
     assert!(exhausted);
     assert_eq!(got, [A, B, C]);
+}
+
+/// A helper that loads a module by the key it is given, and `n` declarations of
+/// one import of it in one test file, each with its own alias and call.
+fn repeated_imports(n: usize) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(
+        r,
+        "packages/helpers/package.json",
+        r#"{"name":"helpers","version":"1.0.0"}"#,
+    );
+    write(
+        r,
+        "packages/helpers/start-service.ts",
+        "const TABLES = {\n  'svc-a': 'services/svc-a/src/routes',\n  'svc-b': \
+         'services/svc-b/src/routes',\n};\nexport type ServiceName = keyof typeof TABLES;\nexport \
+         function startService(name: ServiceName) {\n  const tablePath = TABLES[name];\n  return \
+         require(tablePath);\n}\n",
+    );
+    write(
+        r,
+        "packages/x/package.json",
+        r#"{"name":"x","version":"1.0.0"}"#,
+    );
+    write(r, "packages/x/jest.config.js", "module.exports = {};\n");
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!(
+            "import {{ startService as s{i} }} from '../../helpers/start-service';\n"
+        ));
+    }
+    for i in 0..n {
+        src.push_str(&format!("s{i}('svc-a');\n"));
+    }
+    write(r, "packages/x/test/repeated.test.ts", &src);
+    write(r, "README.md", "x\n");
+    d
+}
+
+const REPEATED: &str = "packages/x/test/repeated.test.ts";
+
+/// One query on a fixture of `n` repeated imports, timed from a fresh graph.
+fn repeated_imports_time(n: usize) -> Duration {
+    let d = repeated_imports(n);
+    let t = Instant::now();
+    let out = affected(d.path(), "packages/helpers/start-service.ts");
+    let took = t.elapsed();
+    assert!(out.contains(&REPEATED.to_owned()), "n={n}: {out:?}");
+    took
+}
+
+#[test]
+fn repeated_imports_do_not_cost_the_square_of_the_file() {
+    // Every declaration of the import is a user of the export, and following one
+    // costs the file's calls: the declarations of one file are followed as a whole
+    // up to `MAX_IMPORT_USES` (declaration, call) pairs, and past that the file is
+    // taken to do anything with the export (`Use::Opaque`), which keeps it
+    // selected. So a 16x larger file costs the size of it, not the square: the
+    // ratio of the same bound `scan_is_linear` uses.
+    let small = (0..3).map(|_| repeated_imports_time(512)).min().unwrap();
+    let big = (0..3)
+        .map(|_| repeated_imports_time(16 * 512))
+        .min()
+        .unwrap();
+    let ratio = big.as_secs_f64() / small.as_secs_f64().max(1e-9);
+    assert!(
+        ratio <= 24.0,
+        "a 16x larger file costs {ratio:.1}x the query ({small:?} then {big:?})"
+    );
 }
 
 #[test]
