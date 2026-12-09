@@ -1977,6 +1977,58 @@ describe("what the selection does not follow, in a run", () => {
     expect(
       jestReadingDiffers(config({ dir: join(dir(), "macros") }), read([]))
     ).toBeUndefined();
+    // A directory written as a word, or from the project's root: the
+    // transformer joins it to the root, so it is the directory, with a
+    // change below it and without one.
+    mkdirSync(join(dir(), "macros/deep"), { recursive: true });
+    for (const written of ["macros", "./macros", "macros/", "macros/deep"]) {
+      const named = written === "macros/deep" ? "macros/deep" : "macros";
+      expect(
+        jestReadingDiffers(
+          config({ dir: written }),
+          read(["packages/a/macros/deep/m.js"])
+        )
+      ).toBe(
+        `the options of the transformer packages/a/tools/transformer.js name the directory packages/a/${named}, and packages/a/macros/deep/m.js below it changed`
+      );
+      expect(
+        jestReadingDiffers(
+          config({ dir: written }),
+          read(["packages/a/src/index.js"])
+        )
+      ).toBeUndefined();
+      // A document that does not say what changed accepts no directory.
+      expect(jestReadingDiffers(config({ dir: written }), read())).toContain(
+        `\`transform\` names packages/a/${named}`
+      );
+    }
+    // A relative path of the package that is deleted with what it held.
+    for (const written of ["gone", "./gone", "gone/deep"]) {
+      expect(
+        jestReadingDiffers(
+          config({ dir: written }),
+          read(["packages/a/gone/deep/m.js"])
+        )
+      ).toBe(
+        `the options of the transformer packages/a/tools/transformer.js name packages/a/${written.replace("./", "")}, and packages/a/gone/deep/m.js changed`
+      );
+      expect(
+        jestReadingDiffers(config({ dir: written }), read([]))
+      ).toBeUndefined();
+    }
+    // A word that is no directory, a pattern, a URL and code name nothing.
+    expect(
+      jestReadingDiffers(
+        config({
+          mode: "test",
+          target: "node",
+          match: "^.+\\.tsx?$",
+          url: "https://example.com/macros",
+          banner: "first line\nmacros"
+        }),
+        read(["packages/a/macros/deep/m.js", "packages/a/src/index.js"])
+      )
+    ).toBeUndefined();
     // A document that does not say what changed accepts no directory.
     expect(jestReadingDiffers(config(directories), read())).toContain(
       "`transform` names packages/a/pages"

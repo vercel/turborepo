@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import type { Assumptions, Selection } from "../selection";
@@ -11,6 +11,7 @@ import {
   namedPaths,
   processDiffers,
   readingOf,
+  type Reading,
   same,
   startHolds,
   unread,
@@ -130,6 +131,35 @@ const NEXT_TRANSFORMER_NOT_READ = ["jsConfig", "pagesDir", "resolvedBaseUrl"];
 const atOrBelow = (path: string, dir: string): boolean =>
   dir === "" || path === dir || path.startsWith(`${dir}/`);
 
+const isDirectory = (path: string): boolean => {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The places that the string `text` of a transformer's options is the path
+ * of, there or not: itself when it is absolute, else from each directory a
+ * relative path of the configuration is taken from (`bases`: the project's
+ * root directory and the directory the run is in). None for a string that
+ * is no path: empty, of several lines, a URL.
+ */
+function written(text: string, reading: Reading): string[] {
+  if (
+    text === "" ||
+    text.length > 4096 ||
+    /[\0\n]/.test(text) ||
+    /^[A-Za-z][A-Za-z0-9+.-]+:/.test(text)
+  ) {
+    return [];
+  }
+  return isAbsolute(text)
+    ? [text]
+    : reading.bases.map((base) => resolve(base, text));
+}
+
 /**
  * The files of the repository that `vouched` names, the transformers of
  * `withTurboTrace(config, { transformers })`: each a path from the root
@@ -196,7 +226,7 @@ function vouchedFiles(
  */
 function walked(
   config: Record<string, unknown>,
-  reading: Parameters<typeof unread>[2],
+  reading: Reading,
   vouched: readonly string[]
 ): {
   config: Record<string, unknown>;
@@ -240,21 +270,33 @@ function walked(
       return [entry[0], entry[1]];
     }
     unvouched.set(index, files[0].path);
-    if (reading.package === undefined || reading.changed === undefined) {
-      return entry;
-    }
-    const own = reading.package;
-    const changed = reading.changed;
+    // A document that does not say what changed accepts no directory.
+    const own = reading.changed === undefined ? undefined : reading.package;
+    const changed = reading.changed ?? [];
     const below = (path: string): string | undefined =>
       changed.find((file) => atOrBelow(file, path));
     // What is still looked at: the files its options name, and the
     // directories that are not accepted here.
     const named: string[] = [];
     eachString(entry[2], (text) => {
-      const paths = namedPaths(text, reading);
+      const places = written(text, reading);
+      // A word without a separator (`macros`) that is a directory of the
+      // project's root or of the directory the run is in: elsewhere such a
+      // word is the name of a mode, but a transformer can join it to
+      // either, so here it is the directory.
+      const paths = [
+        ...namedPaths(text, reading),
+        ...places
+          .filter((place) => isDirectory(place))
+          .flatMap((place) => namedPaths(place, reading))
+      ].filter(
+        (one, index, all) =>
+          all.findIndex(({ path }) => path === one.path) === index
+      );
       for (const { path, directory } of paths) {
         if (
           !directory ||
+          own === undefined ||
           reading.directories.has(path) ||
           !atOrBelow(path, own)
         ) {
@@ -266,12 +308,14 @@ function walked(
           why ??= `the options of the transformer ${files[0].path} name the directory ${path || "."}, and ${file} below it changed`;
         }
       }
-      // A path of the package that is not there any more: what was below
-      // it is deleted, and that is a change of what the transformer reads.
-      if (paths.length === 0 && isAbsolute(text)) {
-        const gone = inRoot(reading.root, text);
+      // A path of the package that is not there any more, written from
+      // the root, the project's root or the directory the run is in: what
+      // was below it is deleted, and that is a change of what the
+      // transformer reads.
+      for (const place of paths.length === 0 ? places : []) {
+        const gone = inRoot(reading.root, place);
         const file =
-          !gone.startsWith("..") && atOrBelow(gone, own)
+          own !== undefined && !gone.startsWith("..") && atOrBelow(gone, own)
             ? below(gone)
             : undefined;
         if (file !== undefined) {
