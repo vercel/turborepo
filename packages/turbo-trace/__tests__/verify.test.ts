@@ -439,6 +439,29 @@ describe("a preloaded module of an installed package", () => {
     ).toContain(refused);
   });
 
+  // Skipped: only the entry of the vouched package itself is looked up. A
+  // dependency of it that an override links to a directory of the repository
+  // is code of the repository that the preload runs, and the package is
+  // accepted.
+  it.skip("is refused when a dependency of the package is a directory of the repository", () => {
+    const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
+    install(store, "linked");
+    symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
+    file("vendor/helper/index.js");
+    symlinkSync(
+      join(repo, "vendor/helper"),
+      join(repo, "node_modules/.pnpm/linked@1.0.0/node_modules/helper")
+    );
+    mkdirSync(cwd(), { recursive: true });
+    writeFileSync(
+      join(repo, "pnpm-lock.yaml"),
+      "lockfileVersion: '9.0'\n\noverrides:\n  helper: link:./vendor/helper\n\nimporters:\n\n  .:\n    dependencies:\n      linked:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  linked@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  linked@1.0.0:\n    dependencies:\n      helper: link:vendor/helper\n"
+    );
+    expect(
+      nodeOptions(["-r", "linked/register"], [], repo, cwd(), vouched)
+    ).toContain(refused);
+  });
+
   it("is refused for every way a patch is named", () => {
     const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
     install(store, "linked");
@@ -2122,6 +2145,88 @@ describe("what the selection does not follow, in a run", () => {
         jestReadingDiffers({ ...config(directories), [key]: value }, read([]))
       ).toContain(`\`${key}\``);
     }
+  });
+
+  // Skipped: a directory that the options name with jest's `<rootDir>` token
+  // is accepted with a change below it. Jest does not replace the token in
+  // the options of a transformer; the transformer does (as ts-jest does for
+  // `tsconfig`).
+  it.skip("is a changed directory that the options of a transformer name from `<rootDir>`", () => {
+    mkdirSync(join(dir(), "macros"), { recursive: true });
+    file("packages/a/tools/transformer.js");
+    const config = (written: string) => ({
+      rootDir: dir(),
+      roots: [dir()],
+      transform: [
+        ["\\.js$", join(dir(), "tools/transformer.js"), { dir: written }]
+      ]
+    });
+    const listed = ["packages/a/tools/transformer.js"];
+    for (const written of ["<rootDir>/macros", "<rootDir>/macros/*.js"]) {
+      expect(
+        jestReadingDiffers(
+          config(written),
+          reading(listed, [], ["packages/a/macros/m.js"])
+        )
+      ).toBe(
+        "the options of the transformer packages/a/tools/transformer.js name the directory packages/a/macros, and packages/a/macros/m.js below it changed"
+      );
+      expect(
+        jestReadingDiffers(
+          config(written),
+          reading(listed, [], ["packages/a/src/index.js"])
+        )
+      ).toBeUndefined();
+    }
+  });
+
+  // Skipped: the same for a file that the options name from `<rootDir>`: it
+  // is not looked at, so it need not be one the selection read.
+  it.skip("is a file that the options of a transformer name from `<rootDir>`", () => {
+    file("packages/a/tools/transformer.js");
+    file("packages/a/tools/plugin.js");
+    const config = {
+      rootDir: dir(),
+      roots: [dir()],
+      transform: [
+        [
+          "\\.js$",
+          join(dir(), "tools/transformer.js"),
+          { plugin: "<rootDir>/tools/plugin.js" }
+        ]
+      ]
+    };
+    expect(
+      jestReadingDiffers(
+        config,
+        reading(["packages/a/tools/transformer.js"], [], [])
+      )
+    ).toContain("`transform` names packages/a/tools/plugin.js");
+  });
+
+  // Skipped: a changed path that holds the directory is not taken as a
+  // change below it. Git lists a submodule with another commit by the path
+  // of the submodule alone, and the directory of the options is inside it.
+  it.skip("is a directory of the options inside a changed submodule of the package", () => {
+    mkdirSync(join(dir(), "vendor/macros"), { recursive: true });
+    file("packages/a/tools/transformer.js");
+    const config = {
+      rootDir: dir(),
+      roots: [dir()],
+      transform: [
+        [
+          "\\.js$",
+          join(dir(), "tools/transformer.js"),
+          { dir: join(dir(), "vendor/macros") }
+        ]
+      ]
+    };
+    expect(
+      jestReadingDiffers(
+        config,
+        reading(["packages/a/tools/transformer.js"], [], ["packages/a/vendor"])
+      )
+    ).toContain("packages/a/vendor");
   });
 
   it("is nothing in the options of a transformer that the configuration vouches for and the selection read", () => {

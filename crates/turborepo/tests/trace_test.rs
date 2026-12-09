@@ -6106,6 +6106,50 @@ fn a_file_that_a_browser_field_puts_in_the_place_of_another_selects_its_importer
     assert!(!selected.contains(JEST_ADD), "{selected:?}");
 }
 
+/// A directory inside a workspace package with a manifest of its own (the
+/// entry `math/fast` of a package that has no `exports`) is entered through
+/// a field of that manifest, like the package itself: a bundler whose list
+/// of main fields names `module` in front of `main` loads the file behind
+/// `module`.
+#[cfg(unix)]
+#[test]
+#[ignore = "the main fields of a manifest in a directory inside a workspace package, entered by a \
+            subpath of the package's name, are not followed: only `main` is"]
+fn a_file_behind_a_main_field_of_a_directory_inside_a_workspace_package_selects_its_importers() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    fs::create_dir_all(dir.path().join("packages/math/fast")).unwrap();
+    for (path, text) in [
+        (
+            "packages/math/fast/package.json",
+            "{ \"main\": \"./main.js\", \"module\": \"./esm.mjs\" }\n",
+        ),
+        (
+            "packages/math/fast/main.js",
+            "module.exports = require(\"../src/index.js\");\n",
+        ),
+        (
+            "packages/math/fast/esm.mjs",
+            "export * from \"../src/index.js\";\n",
+        ),
+        (
+            "packages/app/src/total.js",
+            "const { add, mul } = require(\"math/fast\");\nmodule.exports = { total: (price, \
+             count, shipping) => add(mul(price, count), shipping) };\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+    std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math")).unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    for changed in ["packages/math/fast/main.js", "packages/math/fast/esm.mjs"] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert!(selected.contains(JEST_TOTAL), "{changed}: {selected:?}");
+        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A reporter that is a file of the repository runs in the runner with every
 // test of the project, and one that throws fails the run: the file and what it
