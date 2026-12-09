@@ -8,6 +8,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
+    io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -64,6 +65,19 @@ impl TempDir {
 
     fn path(&self) -> &Path {
         &self.0
+    }
+
+    /// Writes `contents` to `name` in this directory. `create_new` refuses an
+    /// entry that is already there, so a link another local user planted is
+    /// never written through.
+    fn write_file(&self, name: &str, contents: &str) {
+        let path = self.0.join(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
     }
 }
 
@@ -131,7 +145,7 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
              db/query-{i}.sql\n"
         ));
     }
-    std::fs::write(dir.path().join("sqlc.yaml"), config).unwrap();
+    dir.write_file("sqlc.yaml", &config);
     let env = BTreeMap::new();
     let cmd = shell::parse("sqlc generate", dir.path(), &env)
         .commands
