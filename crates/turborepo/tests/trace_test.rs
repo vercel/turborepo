@@ -4743,6 +4743,85 @@ fn for_runners_keeps_a_root_playwright_script_out_of_the_other_runners() {
     assert_eq!(uncovered, ["//#e2e", "//#e2e:ci", "app#test:e2e"], "{json}");
 }
 
+/// A script whose text starts a runner and, in another command of the same
+/// line, a package manager with a test task: the second launch names no
+/// runner, so the root's directory runs whole for every runner, not for
+/// Playwright alone.
+#[cfg(unix)]
+#[test]
+fn for_runners_runs_everything_for_a_second_launch_on_the_line_of_a_runner() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"test:some\": \"node scripts/some.mjs\" },",
+    );
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/some.mjs"),
+        "import { execSync } from 'node:child_process';\nexecSync('playwright test && npm run \
+         test --workspace ' + process.argv[2], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_ROOT_DIRS,
+    );
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], [""], "{runner}: {doc}");
+    }
+    assert_eq!(doc["runAll"], false);
+}
+
+/// A script that starts a runner the trace does not cover through a Makefile
+/// target: the launch is in no package script, and the directory of the
+/// package whose script runs the target runs whole for that runner. A target
+/// that does not say which runner it starts makes it run whole for every
+/// runner.
+#[cfg(unix)]
+#[test]
+fn for_runners_names_the_directory_of_a_task_that_starts_tests_through_make() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &math,
+        manifest.replace("\"test\": \"jest\"", "\"test\": \"make check\""),
+    )
+    .unwrap();
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    fs::write(
+        dir.path().join("packages/math/Makefile"),
+        "check:\n\tmocha\n",
+    )
+    .unwrap();
+    let args = ["--changed", "packages/app/src/greet.js"];
+    let doc = for_runners(dir.path(), &args, JEST_DIRS);
+    let whole = run_whole(&doc);
+    assert_eq!(whole["mocha"], ["packages/math/"], "{doc}");
+    assert_eq!(whole["jest"], [""; 0], "{doc}");
+
+    fs::create_dir_all(dir.path().join("packages/math/scripts")).unwrap();
+    fs::write(
+        dir.path().join("packages/math/scripts/some.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test:all'], { \
+         stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("packages/math/Makefile"),
+        "check:\n\tnode scripts/some.mjs\n",
+    )
+    .unwrap();
+    let doc = for_runners(dir.path(), &args, JEST_DIRS);
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], ["packages/math/"], "{runner}: {doc}");
+    }
+}
+
 /// A task of the root package that does not say which runner it starts (a
 /// script whose text runs a package manager with a test task): a run of any
 /// runner may be its run, and the root's directory is every path. Each plugin

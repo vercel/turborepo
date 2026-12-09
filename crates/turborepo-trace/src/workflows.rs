@@ -355,17 +355,29 @@ impl<'g> Runs<'g> {
 
     /// What the command of the package script at `start` starts in its own
     /// package: its own records, and those of the scripts of the same package
-    /// that it runs (`pnpm run test:unit`). Not what the scripts of other
-    /// packages start (`turbo run test` in the root package).
+    /// that it runs (`pnpm run test:unit`). A task that is no package script
+    /// (a Makefile target, a recipe of a justfile, an image build) is of no
+    /// package: what a script reaches through it (`make test`) is started
+    /// where that script runs. Not what the scripts of other packages start
+    /// (`turbo run test` in the root package).
     pub(crate) fn of_own_command(&self, start: NodeId) -> JobRuns {
-        let package = |n: NodeId| {
-            let id = self.recs.get(&n)?.id.as_str();
+        let id = |n: NodeId| self.recs.get(&n).map(|rec| rec.id.as_str());
+        let package = |id: &'g str| {
             id.strip_prefix("task:")?
                 .rsplit_once('#')
                 .map(|(dir, _)| dir)
         };
-        let own = package(start);
-        self.walk_where(start, false, &|n| own.is_some() && package(n) == own)
+        let own = id(start).and_then(package);
+        self.walk_where(start, false, &|n| {
+            own.is_some()
+                && id(n).is_some_and(|id| {
+                    if id.starts_with("task:") {
+                        package(id) == own
+                    } else {
+                        !id.starts_with("gha:")
+                    }
+                })
+        })
     }
 
     /// [`Runs::of`]; with `own_deps` off, without the task dependencies of

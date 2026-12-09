@@ -29,8 +29,9 @@
 //! a pipeline task that depends on a test task: every test. Every word counts:
 //! text that names two runners starts the tests of both, and a task runner
 //! with a test task on a line that names no test runner counts next to them
-//! (on a line with one, `pnpm exec vitest run`, it is how that runner is
-//! started). Text that merely
+//! (in a command that names one, `pnpm exec vitest run`, it is how that runner
+//! is started; in a command of its own on that line, `jest && pnpm run
+//! test:e2e`, it counts). Text that merely
 //! names `turbo` or a package manager (a build, deploy or scoring script)
 //! starts no tests. This is the one assumption of the relation: tests are
 //! started by naming a test runner, or a task runner with a test task, in the
@@ -158,11 +159,51 @@ const WITH_TEST: &[(&str, Option<&str>)] = &[
     ("deno", None),
 ];
 
+/// Whether `line` names the task runner `word` in a command of its own that
+/// says `test` and names no test runner (`jest && pnpm run test:e2e`). The
+/// command of a word ends at `;`, `&`, `|`, a backtick, or the bracket that
+/// closes one opened before the word (`run('pnpm test'), run('jest')`). A
+/// command that names a test runner is how that runner is started (`pnpm exec
+/// vitest run`).
+fn starts_tests_alone(line: &str, word: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = line[from..].find(word) {
+        let at = from + i;
+        from = at + word.len();
+        if !is_word(line, at, word.len()) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = line.len();
+        for (j, c) in line[at..].bytes().enumerate() {
+            match c {
+                b';' | b'&' | b'|' | b'`' => {
+                    end = at + j;
+                    break;
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => {
+                    end = at + j;
+                    break;
+                }
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+        let command = &line[at..end];
+        if command.contains("test") && !RUNNERS.iter().any(|(r, _)| has_word(command, r)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Every launch word in `text`: a script that starts Playwright and then jest
-/// starts both, and one that starts a runner and, on another line, a task
-/// runner with a test task starts that runner's tests and tests nothing
-/// names. A task runner on a line that names a test runner is how that runner
-/// is started (`pnpm exec vitest run`), not a second launch.
+/// starts both, and one that starts a runner and, on another line or in
+/// another command of the same line, a task runner with a test task starts
+/// that runner's tests and tests nothing names. A task runner in a command
+/// that names a test runner is how that runner is started (`pnpm exec vitest
+/// run`), not a second launch.
 pub fn launch_words(text: &str) -> LaunchWords {
     let mut out = LaunchWords::default();
     let add = |out: &mut LaunchWords, word: &'static str, fw: &'static str| {
@@ -183,7 +224,9 @@ pub fn launch_words(text: &str) -> LaunchWords {
                 if has_word(line, w) {
                     match fw {
                         Some(fw) => add(&mut out, w, fw),
-                        None if out.any.is_none() && !runner => out.any = Some(w),
+                        None if out.any.is_none() && (!runner || starts_tests_alone(line, w)) => {
+                            out.any = Some(w)
+                        }
                         None => {}
                     }
                 }
@@ -625,6 +668,27 @@ mod tests {
         let words = super::launch_words("execSync('pnpm exec vitest run');\n");
         assert_eq!(words.frameworks, [("vitest", "vitest")]);
         assert_eq!(words.any, None);
+        let words = super::launch_words("spawn('pnpm', ['exec', 'vitest', 'run']);\n");
+        assert_eq!(words.any, None);
+        let words = super::launch_words("pnpm build && vitest run\n");
+        assert_eq!(words.any, None);
+        let words = super::launch_words("await $`pnpm --filter ${pkg} exec jest`;\n");
+        assert_eq!(words.any, None);
+        // A task runner with a test task in a command of its own, on the line of
+        // a runner: a second launch, of tests nothing names.
+        for line in [
+            "execSync('jest && pnpm run test:e2e');",
+            "execSync('pnpm run test:e2e; jest');",
+            "spawnSync('jest'); spawnSync('pnpm', ['run', 'test:e2e']);",
+            "await Promise.all([run('pnpm test:e2e'), run('jest')]);",
+            "await Promise.all([$`pnpm test:e2e`, $`jest`]);",
+            "pnpm --filter $(cat pkg) test:e2e | tee log; jest",
+            "pnpm exec jest && pnpm run test:e2e",
+        ] {
+            let words = super::launch_words(line);
+            assert_eq!(words.frameworks, [("jest", "jest")], "{line}");
+            assert_eq!(words.any, Some("pnpm"), "{line}");
+        }
         let mut out = TaskSpec::default();
         scan_text(
             "execa('playwright', ['test']);\nexeca('jest');\nexeca('pnpm', ['run', \
