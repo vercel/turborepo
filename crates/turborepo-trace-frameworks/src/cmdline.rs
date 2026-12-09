@@ -26,6 +26,12 @@
 //! projects of the discovered one: the same test files then run under either,
 //! and depend on both.
 //!
+//! What a command adds is only added. Another script, or a run that no script
+//! describes, starts the same tests without it, so a file that a command names
+//! takes nothing away from them: a mock that such a setup file registers does
+//! not stand in for the real module
+//! ([`crate::inputs::GlobalInputs::some_runs`]).
+//!
 //! The scripts are those of the manifests in the configuration's directory and
 //! above it, up to the repository. They are read without a record (a manifest
 //! changes with every dependency entry); whoever keeps what is computed from
@@ -579,8 +585,11 @@ pub fn apply(
                 });
             }
             for p in &mut out.projects {
+                // Only this command's runs load what it adds: an entry that the
+                // configuration does not name itself is one of some runs.
                 let mut add = |e: InputRef| {
                     if !p.global.entries.contains(&e) {
+                        p.global.some_runs.push(e.clone());
                         p.global.entries.push(e);
                     }
                 };

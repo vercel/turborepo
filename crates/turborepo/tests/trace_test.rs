@@ -4961,3 +4961,67 @@ fn a_root_script_that_names_a_package_configuration_adds_its_files() {
     let selected = affected(dir.path(), &["--changed", "packages/math/extra.js"]);
     assert!(!selected.contains(JEST_GREET), "{selected:?}");
 }
+
+/// A setup file that only one of a package's scripts names (`test:e2e`), with
+/// a mock of a module in it: the plain `test` script runs the same tests
+/// without that file, and there they load the real module. A change of the
+/// module selects the tests that import it. The same setup file named by the
+/// configuration is part of every run: its mock holds.
+#[cfg(unix)]
+#[test]
+fn a_mock_in_a_setup_file_of_one_script_keeps_the_tests_of_the_other_runs() {
+    let setup = "jest.mock(\"./src/add\", () => ({ add: () => 0 }));\n";
+    for script in [
+        "jest --setupFilesAfterEnv ./e2e-setup.js",
+        "jest --setupFiles ./e2e-setup.js",
+        "jest --config jest.e2e.config.js",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        setup::copy_fixture("trace_jest", dir.path()).unwrap();
+        let root = dir.path().join("packages/math");
+        let manifest = root.join("package.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        json["scripts"]["test:e2e"] = serde_json::Value::String(script.to_owned());
+        fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        fs::write(root.join("e2e-setup.js"), setup).unwrap();
+        fs::write(
+            root.join("jest.e2e.config.js"),
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  setupFilesAfterEnv: \
+             [\"<rootDir>/e2e-setup.js\"],\n};\n",
+        )
+        .unwrap();
+        setup::setup_git(dir.path()).unwrap();
+        for args in [&[][..], &["--strict"][..]] {
+            let args = [&["--changed", "packages/math/src/add.js"], args].concat();
+            let selected = affected(dir.path(), &args);
+            assert!(
+                selected.contains(JEST_ADD),
+                "{script}: {args:?}: {selected:?}"
+            );
+        }
+        // The setup file is still an input of the package's tests.
+        let selected = affected(dir.path(), &["--changed", "packages/math/e2e-setup.js"]);
+        assert!(
+            selected.contains(JEST_ADD) && selected.contains(JEST_MUL),
+            "{script}: {selected:?}"
+        );
+    }
+
+    // Named by the configuration, the file is loaded by every run.
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let root = dir.path().join("packages/math");
+    fs::write(root.join("e2e-setup.js"), setup).unwrap();
+    fs::write(
+        root.join("jest.config.js"),
+        "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+         [\"<rootDir>/test/**/*.test.js\"],\n  setupFilesAfterEnv: \
+         [\"<rootDir>/e2e-setup.js\"],\n};\n",
+    )
+    .unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+    assert!(!selected.contains(JEST_ADD), "{selected:?}");
+}

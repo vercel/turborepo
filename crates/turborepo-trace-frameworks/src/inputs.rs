@@ -90,6 +90,14 @@ pub struct GlobalInputs {
     /// Modules loaded for every test: setup files, global setup and teardown,
     /// the test environment, transformers, a snapshot resolver.
     pub entries: Vec<InputRef>,
+    /// The entries of [`GlobalInputs::entries`] that some runs of the project
+    /// load and others do not: a file that the command of one script names
+    /// ([`crate::cmdline`]), where another script starts the same tests
+    /// without it. They are inputs like the others, and what they import is;
+    /// a module they replace with a mock is still loaded by the runs without
+    /// them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub some_runs: Vec<InputRef>,
     /// Files every test depends on without importing them. Currently always
     /// empty: mocks registered in setup files are found by calling
     /// [`crate::Framework::test_inputs`] on each setup-file entry and

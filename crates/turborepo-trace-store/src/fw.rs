@@ -1250,6 +1250,11 @@ impl<'a> Fw<'a> {
                                 &mut obs,
                                 &mut st.uncertainties,
                             );
+                            // A setup file of some runs only: the other runs load
+                            // for real what it replaces with a mock.
+                            if p.global.some_runs.contains(e) {
+                                setup_edges.retain(|x| !x.spec.starts_with("mock:replaces "));
+                            }
                             st.edges.extend(setup_edges);
                         }
                     }
