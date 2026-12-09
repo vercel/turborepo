@@ -271,49 +271,59 @@ fn compile(p: &str) -> Result<Vec<Tok>, GlobError> {
 }
 
 fn match_toks(t: &[Tok], s: &[u8]) -> bool {
-    let Some((first, rest)) = t.split_first() else {
-        return s.is_empty();
-    };
-    match first {
-        Tok::Lit(l) => s.starts_with(l) && match_toks(rest, &s[l.len()..]),
-        Tok::Any => s.first().is_some_and(|&c| c != b'/') && match_toks(rest, &s[1..]),
-        Tok::Class { negated, ranges } => {
-            s.first().is_some_and(|&c| {
-                c != b'/' && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
-            }) && match_toks(rest, &s[1..])
-        }
-        Tok::Star => {
-            if rest.is_empty() {
-                return !s.contains(&b'/');
-            }
-            for i in 0..=s.len() {
-                if match_toks(rest, &s[i..]) {
-                    return true;
-                }
-                if i < s.len() && s[i] == b'/' {
-                    break;
+    let n = s.len();
+    let mut rows = vec![false; 2 * (n + 1)];
+    // `rest[j]`: the tokens after the current one match `s[j..]`. The two rows
+    // trade places at the end of every token.
+    let (mut rest, mut row) = rows.split_at_mut(n + 1);
+    rest[0] = true;
+    for tok in t {
+        row.fill(false);
+        match tok {
+            Tok::Lit(l) => {
+                for j in 0..=n {
+                    if rest[j] && s[j..].starts_with(l) {
+                        row[j + l.len()] = true;
+                    }
                 }
             }
-            false
-        }
-        Tok::DirStar => {
-            if match_toks(rest, s) {
-                return true;
-            }
-            for (i, &c) in s.iter().enumerate() {
-                if c == b'/' && match_toks(rest, &s[i + 1..]) {
-                    return true;
+            Tok::Any => {
+                for j in 1..=n {
+                    row[j] = s[j - 1] != b'/' && rest[j - 1];
                 }
             }
-            false
-        }
-        Tok::AnyAll => {
-            if rest.is_empty() {
-                return true;
+            Tok::Class { negated, ranges } => {
+                for j in 1..=n {
+                    let c = s[j - 1];
+                    row[j] = c != b'/'
+                        && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
+                        && rest[j - 1];
+                }
             }
-            (0..=s.len()).any(|i| match_toks(rest, &s[i..]))
+            Tok::Star => {
+                row[0] = rest[0];
+                for j in 1..=n {
+                    row[j] = rest[j] || (s[j - 1] != b'/' && row[j - 1]);
+                }
+            }
+            Tok::DirStar => {
+                let mut behind = false;
+                for j in 0..=n {
+                    row[j] = rest[j] || (j > 0 && s[j - 1] == b'/' && behind);
+                    behind |= rest[j];
+                }
+            }
+            Tok::AnyAll => {
+                let mut behind = false;
+                for j in 0..=n {
+                    row[j] = rest[j] || behind;
+                    behind |= rest[j];
+                }
+            }
         }
+        std::mem::swap(&mut row, &mut rest);
     }
+    rest[n]
 }
 
 #[cfg(test)]
@@ -394,6 +404,19 @@ mod tests {
             assert_eq!(literal(p), None, "{p}");
         }
         assert_eq!(literal("plain.json").as_deref(), Some("plain.json"));
+    }
+
+    #[test]
+    fn several_stars_and_a_name_that_fails_at_the_end() {
+        // Twenty stars against a name that never takes the `b`: a backtracking
+        // matcher retries an exponential number of splits here and does not
+        // finish, so this test is the guard against one coming back.
+        let stars = 20;
+        let pattern = format!("{}b", "*a".repeat(stars));
+        let name = "a".repeat(2 * stars);
+        assert!(!m(&pattern, &name));
+        assert!(m(&pattern, &format!("{name}b")));
+        assert!(m(&format!("{}*", "*a".repeat(stars)), &name));
     }
 
     #[test]
