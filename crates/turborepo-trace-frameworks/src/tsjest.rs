@@ -20,7 +20,9 @@
 //! Not when type errors do not fail a test: `diagnostics: false`, or
 //! `isolatedModules: true` (each file is transpiled alone, without the
 //! program), as an option of the transformer or of `globals['ts-jest']`.
-//! Anything else those options are set to counts as checking.
+//! Anything else those options are set to counts as checking. A key that the
+//! transformer's options do not set is read from `globals['ts-jest']`, and a
+//! `tsconfig` that the environment decides is each file it may be.
 //!
 //! Declaration files are entries (what they import or reference is an input
 //! too). Not modelled: an inline `tsconfig` object's own `files`, a wrapper
@@ -58,25 +60,78 @@ fn string(v: &ConfigVal) -> Option<&str> {
     }
 }
 
-/// Whether the `ts-jest` options `o` leave type errors failing a test, and
-/// the `tsconfig` they name.
-fn options(o: Option<&ConfigVal>) -> (bool, Option<String>) {
-    let Some(o) = o else { return (true, None) };
-    let mut checks = false;
-    let mut tsconfig = None;
-    for alt in o.alternatives() {
-        let off = matches!(alt.field("diagnostics"), Some(ConfigVal::Bool(false)))
-            || matches!(alt.field("isolatedModules"), Some(ConfigVal::Bool(true)));
-        checks |= !off;
-        if let Some(t) = alt.field("tsconfig").as_ref().and_then(string) {
-            tsconfig = Some(t.to_string());
+/// The known strings of `v`, each as a file; `None` for a part that is no
+/// known string.
+fn known_strings(v: &Value, out: &mut Vec<Option<String>>) {
+    match v {
+        Value::Alternatives(vs) => vs.iter().for_each(|x| known_strings(x, out)),
+        Value::Str(s) => out.push(Some(s.clone())),
+        _ => out.push(None),
+    }
+}
+
+/// The readings of `ts-jest` options given in `layers`, where an earlier
+/// layer sets a key before a later one (the options of the transformer before
+/// those of `globals['ts-jest']`): for each, whether type errors fail a test
+/// and the `tsconfig` it names (`None`: the one found from the project root).
+/// A value the environment decides (`process.env.CI ? 'a.json' : 'b.json'`)
+/// is one reading per alternative; an alternative that names no file (an
+/// inline object, a value that was not read) is the lookup from the root.
+fn options(layers: &[&ConfigVal], out: &mut Vec<(bool, Option<String>)>) {
+    fn go<'a>(
+        layers: &[&'a ConfigVal],
+        picked: &mut Vec<&'a ConfigVal>,
+        out: &mut Vec<(bool, Option<String>)>,
+    ) {
+        if let Some((first, rest)) = layers.split_first() {
+            for alt in first.alternatives() {
+                picked.push(alt);
+                go(rest, picked, out);
+                picked.pop();
+            }
+            return;
+        }
+        let field = |key: &str| picked.iter().find_map(|o| o.field(key));
+        let off = matches!(field("diagnostics"), Some(ConfigVal::Bool(false)))
+            || matches!(field("isolatedModules"), Some(ConfigVal::Bool(true)));
+        // A layer whose value was not read may leave the key to the next one.
+        let mut files = Vec::new();
+        let mut set = false;
+        for layer in picked.iter() {
+            let Some(v) = layer.field("tsconfig") else {
+                continue;
+            };
+            set = !matches!(v, ConfigVal::Unknown(_));
+            for alt in v.alternatives() {
+                match alt {
+                    ConfigVal::Str(s) => known_strings(s, &mut files),
+                    _ => files.push(None),
+                }
+            }
+            if set {
+                break;
+            }
+        }
+        if !set && !files.contains(&None) {
+            files.push(None);
+        }
+        for file in files {
+            let reading = (!off, file);
+            if !out.contains(&reading) {
+                out.push(reading);
+            }
         }
     }
-    (checks, tsconfig)
+    go(layers, &mut Vec::new(), out);
 }
 
 /// The `ts-jest` runs of a jest project: for each place `ts-jest` is
 /// configured, whether it type-checks and the `tsconfig` it is given.
+///
+/// With options of the transformer and `globals['ts-jest']` both set,
+/// `ts-jest` 29.1 and later read a key from the transformer's options and
+/// then from the globals; 29.0 reads the transformer's options alone. Both
+/// are readings.
 fn runs(r: &Reader<'_>) -> Vec<(bool, Option<String>)> {
     let mut out = Vec::new();
     let legacy = r.get("globals").and_then(|g| g.field("ts-jest"));
@@ -101,7 +156,14 @@ fn runs(r: &Reader<'_>) -> Vec<(bool, Option<String>)> {
                 };
                 if names_ts_jest(request) {
                     named = true;
-                    out.push(options(opts.or(legacy.as_ref())));
+                    match (opts, legacy.as_ref()) {
+                        (Some(opts), Some(legacy)) => {
+                            options(&[opts, legacy], &mut out);
+                            options(&[opts], &mut out);
+                        }
+                        (Some(o), None) | (None, Some(o)) => options(&[o], &mut out),
+                        (None, None) => options(&[], &mut out),
+                    }
                 }
             }
         }
@@ -113,7 +175,7 @@ fn runs(r: &Reader<'_>) -> Vec<(bool, Option<String>)> {
             .and_then(string)
             .is_some_and(names_ts_jest)
     {
-        out.push(options(legacy.as_ref()));
+        options(legacy.as_ref().as_slice(), &mut out);
     }
     out
 }

@@ -4818,6 +4818,72 @@ fn an_ambient_declaration_selects_the_tests_ts_jest_type_checks() {
     assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
 }
 
+/// Options of the transformer that name no `tsconfig`, next to
+/// `globals['ts-jest']` that names one: `ts-jest` reads the key from the
+/// globals, and the declarations of that configuration are inputs.
+#[cfg(unix)]
+#[test]
+fn an_ambient_declaration_of_the_tsconfig_in_the_globals_selects_the_tests() {
+    let dir = ts_jest_fixture();
+    fs::write(
+        dir.path().join("packages/math/jest.config.js"),
+        "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+         [\"<rootDir>/test/**/*.test.js\"],\n  transform: { \"^.+\\\\.[jt]sx?$\": [\"ts-jest\", { \
+         diagnostics: { ignoreCodes: [1343] } }] },\n  globals: { \"ts-jest\": { tsconfig: \
+         \"<rootDir>/tsconfig.test.json\" } },\n};\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("packages/math/tsconfig.test.json"),
+        "{ \"extends\": \"./tsconfig.json\", \"include\": [\"src\", \"test\", \"testing/**/*\"] \
+         }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("packages/math/testing")).unwrap();
+    fs::write(
+        dir.path().join("packages/math/testing/globals.d.ts"),
+        "declare const FIXTURE: string;\n",
+    )
+    .unwrap();
+    let changed = "packages/math/testing/globals.d.ts";
+    let selected = affected(dir.path(), &["--changed", changed]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
+/// A `tsconfig` option that the environment decides: the declarations of each
+/// configuration it may name are inputs.
+#[cfg(unix)]
+#[test]
+fn an_ambient_declaration_of_each_tsconfig_the_environment_picks_selects_the_tests() {
+    let dir = ts_jest_fixture();
+    fs::write(
+        dir.path().join("packages/math/jest.config.js"),
+        "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+         [\"<rootDir>/test/**/*.test.js\"],\n  transform: { \"^.+\\\\.[jt]sx?$\": [\"ts-jest\", { \
+         tsconfig: process.env.CI ? \"<rootDir>/tsconfig.ci.json\" : \"<rootDir>/tsconfig.json\" \
+         }] },\n};\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("packages/math/tsconfig.ci.json"),
+        "{ \"extends\": \"./tsconfig.json\", \"include\": [\"src\", \"test\", \"ci/**/*\"] }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("packages/math/ci")).unwrap();
+    fs::write(
+        dir.path().join("packages/math/ci/globals.d.ts"),
+        "declare const PIPELINE: string;\n",
+    )
+    .unwrap();
+    for changed in [
+        "packages/math/ci/globals.d.ts",
+        "packages/math/types/global.d.ts",
+    ] {
+        let selected = affected(dir.path(), &["--changed", changed]);
+        assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+    }
+}
+
 /// Without type-checking (`diagnostics: false`) a declaration file that no
 /// file imports is not read for the tests.
 #[cfg(unix)]
