@@ -753,6 +753,52 @@ fn all_conditions_adds_other_exports_targets() {
     assert!(run.has("node_modules/pkg-exports/legacy.js"));
 }
 
+/// A manifest that gains a condition after a trace: once the caches are
+/// dropped, the same tracer follows the file behind the new branch.
+#[test]
+fn first_party_branches_are_read_again_after_the_caches_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = normalize(&dir.path().canonicalize().unwrap());
+    let write = |rel: &str, text: &str| std::fs::write(root.join(rel), text).unwrap();
+    write(
+        "package.json",
+        r##"{ "name": "app", "imports": { "#impl": "./node.js" } }"##,
+    );
+    write("main.js", "module.exports = require('#impl');\n");
+    write("node.js", "module.exports = 'node';\n");
+    write("worker.js", "module.exports = 'worker';\n");
+    let tracer = Tracer::builder()
+        .language(JsLanguage)
+        .first_party_branches(true)
+        .base(&root)
+        .cwd(&root)
+        .build()
+        .expect("tracer");
+    let files = |tracer: &Tracer| -> BTreeSet<String> {
+        let trace = tracer.trace(&[root.join("main.js")]).expect("trace");
+        trace
+            .files()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    };
+    let before = files(&tracer);
+    assert!(before.contains("node.js"), "{before:?}");
+    assert!(!before.contains("worker.js"), "{before:?}");
+    write(
+        "package.json",
+        r##"{ "name": "app", "imports": { "#impl": { "worker": "./worker.js", "default": "./node.js" } } }"##,
+    );
+    tracer.clear_cache();
+    let after = files(&tracer);
+    assert!(after.contains("node.js"), "{after:?}");
+    assert!(after.contains("worker.js"), "{after:?}");
+}
+
 #[test]
 fn list_output_names_externals() {
     let root = fixtures().join("pnpm");

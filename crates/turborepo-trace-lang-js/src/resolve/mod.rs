@@ -1661,6 +1661,8 @@ impl Resolver for JsResolver {
         }
         self.reported_configs.clear();
         self.workspace_roots.clear();
+        // Read from manifests, which may have changed.
+        self.branch_sets.clear();
     }
 }
 
