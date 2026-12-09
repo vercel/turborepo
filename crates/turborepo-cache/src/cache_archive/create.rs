@@ -119,7 +119,7 @@ enum ArchiveSource {
 ///
 /// Uses process ID and an atomic counter to ensure uniqueness both across
 /// processes and within concurrent tasks in the same process.
-fn generate_temp_path(final_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
+pub(crate) fn generate_temp_path(final_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
     let file_name = final_path.file_name().unwrap_or("cache").to_string();
     let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), unique_id);

@@ -59,7 +59,7 @@ use serde::Serialize;
 
 pub use crate::spec::{Command, TaskRef};
 use crate::{
-    registry::{CommandReport, Recognition, RecognizeCx, registry},
+    registry::{Budget, CommandReport, Recognition, RecognizeCx, registry},
     sources::{Contribution, Package, SourceCx, Workspace},
     spec::{TaskId, TaskSpec},
 };
@@ -323,6 +323,8 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                             env: &env,
                             task_name: Some(&name),
                             scripts: &scripts,
+                            depth: 0,
+                            budget: &Budget::default(),
                         };
                         let before = (spec.parts.len(), footprint(&spec));
                         let rep = reg.recognize(cmd, &rcx, &mut spec);

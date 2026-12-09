@@ -38,7 +38,7 @@ use std::{
 
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_tasks::{
-    registry::{CommandReport, Recognition, RecognizeCx, Recognizer, WRAPPERS, registry},
+    registry::{Budget, CommandReport, Recognition, RecognizeCx, Recognizer, WRAPPERS, registry},
     shell,
     spec::{Command, Redirect, TaskSpec, Word},
 };
@@ -1099,6 +1099,8 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         env: &env,
         task_name: Some("build"),
         scripts: &repo.scripts,
+        depth: 0,
+        budget: &Budget::default(),
     };
     let confined = matches!(case.mode, Mode::Confined | Mode::Regression | Mode::Huge);
     let budget = max_call_time();
@@ -1364,6 +1366,8 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
             env: &env,
             task_name: None,
             scripts: &scripts,
+            depth: 0,
+            budget: &Budget::default(),
         };
         let reps = parsed
             .commands
