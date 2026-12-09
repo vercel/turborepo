@@ -269,6 +269,16 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
         package_source_from_identifier(&package.key)
     }
 
+    /// The artifact a lockfile entry installs, when the format records one.
+    ///
+    /// A key and version do not pin the bytes: an npm entry can point its
+    /// `resolved` tarball and `integrity` at different content while keeping
+    /// both. Resolution identities carry this so a substituted artifact
+    /// invalidates the workspaces that consume it.
+    fn artifact_identity(&self, _package: &Package) -> Option<String> {
+        None
+    }
+
     /// The package-manager-specific lockfile format version, when exposed by
     /// this lockfile implementation.
     fn format_version(&self) -> Option<String> {

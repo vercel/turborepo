@@ -140,9 +140,11 @@ impl<'a> PackageExternalDeclarations<'a> {
 
 /// An exact, opaque external package identity.
 ///
-/// Equality, ordering, and hashing are defined by `(key, version)` only.
+/// Equality, ordering, and hashing are defined by `(key, version, artifact)`.
 /// `human_name` is display metadata captured at observation time so query
-/// consumers do not re-read native lockfiles.
+/// consumers do not re-read native lockfiles; `artifact` is the bytes the
+/// entry installs, when the format records them, so a lockfile that keeps a
+/// name and version while swapping the artifact is a different identity.
 ///
 /// The fields live behind one shared allocation: resolution assembly clones
 /// an identity into every closure that contains it (workspaces x closure
@@ -158,6 +160,7 @@ struct IdentityFields {
     key: Arc<str>,
     version: Arc<str>,
     human_name: Option<Arc<str>>,
+    artifact: Option<Arc<str>>,
 }
 
 impl fmt::Debug for ExternalPackageIdentity {
@@ -166,6 +169,7 @@ impl fmt::Debug for ExternalPackageIdentity {
             .field("key", &self.inner.key)
             .field("version", &self.inner.version)
             .field("human_name", &self.inner.human_name)
+            .field("artifact", &self.inner.artifact)
             .finish()
     }
 }
@@ -173,7 +177,9 @@ impl fmt::Debug for ExternalPackageIdentity {
 impl PartialEq for ExternalPackageIdentity {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
-            || (self.inner.key == other.inner.key && self.inner.version == other.inner.version)
+            || (self.inner.key == other.inner.key
+                && self.inner.version == other.inner.version
+                && self.inner.artifact == other.inner.artifact)
     }
 }
 
@@ -190,7 +196,11 @@ impl Ord for ExternalPackageIdentity {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return std::cmp::Ordering::Equal;
         }
-        (&self.inner.key, &self.inner.version).cmp(&(&other.inner.key, &other.inner.version))
+        (&self.inner.key, &self.inner.version, &self.inner.artifact).cmp(&(
+            &other.inner.key,
+            &other.inner.version,
+            &other.inner.artifact,
+        ))
     }
 }
 
@@ -198,6 +208,7 @@ impl std::hash::Hash for ExternalPackageIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.inner.key.hash(state);
         self.inner.version.hash(state);
+        self.inner.artifact.hash(state);
     }
 }
 
@@ -208,6 +219,7 @@ impl ExternalPackageIdentity {
                 key: key.into(),
                 version: version.into(),
                 human_name: None,
+                artifact: None,
             }),
         }
     }
@@ -217,12 +229,29 @@ impl ExternalPackageIdentity {
         self
     }
 
+    pub fn with_artifact(mut self, artifact: impl Into<Arc<str>>) -> Self {
+        Arc::make_mut(&mut self.inner).artifact = Some(artifact.into());
+        self
+    }
+
     pub fn key(&self) -> &str {
         &self.inner.key
     }
 
     pub fn version(&self) -> &str {
         &self.inner.version
+    }
+
+    /// The string the resolution fingerprint hashes in place of the version.
+    ///
+    /// A consumer's cached result belongs to the bytes it was computed against,
+    /// so the artifact joins the hashed resolution and a substitution re-runs
+    /// the consumer instead of restoring that result.
+    fn hashed_resolution(&self) -> Cow<'_, str> {
+        match &self.inner.artifact {
+            Some(artifact) => Cow::Owned(format!("{}\u{1f}{artifact}", self.inner.version)),
+            None => Cow::Borrowed(&self.inner.version),
+        }
     }
 
     /// Prefer the producer-supplied display name; otherwise the opaque key.
@@ -361,10 +390,16 @@ impl PackageResolution {
     }
 
     fn compute_fingerprint(&self) -> Result<ResolutionFingerprint, ExternalResolutionError> {
+        let resolutions: Vec<Cow<'_, str>> = self
+            .identities
+            .iter()
+            .map(ExternalPackageIdentity::hashed_resolution)
+            .collect();
         let base = turborepo_lockfile_hash::hash(
             self.identities
                 .iter()
-                .map(|identity| (identity.key(), identity.version())),
+                .zip(&resolutions)
+                .map(|(identity, resolution)| (identity.key(), resolution.as_ref())),
         )
         .map_err(ExternalResolutionError::Fingerprint)?;
         let Some(files) = &self.file_inputs else {
