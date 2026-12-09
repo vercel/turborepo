@@ -12,6 +12,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use itertools::Itertools;
@@ -707,7 +711,7 @@ where
 
 struct CompiledGlobs {
     base_path: PathBuf,
-    link_bound: Option<PathBuf>,
+    link_bound: Option<LinkBound>,
     include_patterns: Vec<Glob<'static>>,
     /// For each entry of `include_patterns`, the literal directory prefix
     /// when the pattern has the `<literal-prefix>/**/<tail>` shape (see
@@ -726,9 +730,9 @@ struct CompiledGlobs {
     /// compilation.
     shallow_wildcards: Vec<(PathBuf, PathBuf)>,
     /// Include patterns classified from their raw strings as
-    /// `<literal-prefix>/**` shapes; they never went through wax
-    /// compilation.
-    recursive_all: Vec<PathBuf>,
+    /// `<literal-prefix>/**` shapes, with their raw pattern string for the
+    /// wax fallback. They never went through wax compilation.
+    recursive_all: Vec<(PathBuf, String)>,
     /// Exclusion patterns made only of plain segments (`<prefix>/**` trees
     /// and literal paths); matched by path comparison instead of wax. They
     /// are absent from `ex_patterns`/`ex_filter`.
@@ -845,9 +849,9 @@ fn excluded_by_plain(exclusions: &[PlainExclusion], candidate: &Path) -> bool {
 /// Repeated `<prefix>/**` patterns each walk the same tree only for the
 /// result set to deduplicate the files afterwards, so duplicate prefixes are
 /// pure repeated I/O. Keep the first occurrence of each prefix.
-fn deduplicate_recursive_all_prefixes(prefixes: &mut Vec<PathBuf>) {
+fn deduplicate_recursive_all_prefixes(prefixes: &mut Vec<(PathBuf, String)>) {
     let mut seen = HashSet::new();
-    prefixes.retain(|prefix| seen.insert(prefix.clone()));
+    prefixes.retain(|(prefix, _)| seen.insert(prefix.clone()));
 }
 
 /// A preprocessed include pattern classified from its raw string, without
@@ -1170,18 +1174,19 @@ fn compile_globs<S: AsRef<str>>(
         match classify_simple_pattern(&path) {
             SimplePattern::Literal(path) => literal_paths.push(path),
             SimplePattern::Shallow(prefix, suffix) => shallow_wildcards.push((prefix, suffix)),
-            // The manual RecursiveAll walker implements wax's default
-            // no-follow link behavior only. When a caller asks to follow
-            // symlinks, send the pattern through wax, which handles
-            // ReadTarget semantics including symlink-cycle detection.
-            SimplePattern::RecursiveAll(prefix) if !settings.follows_links() => {
-                recursive_all.push(prefix)
+            // The manual walkers implement wax's default no-follow link
+            // behavior. `follow_links` patterns go through wax, which handles
+            // ReadTarget semantics including symlink-cycle detection. Under
+            // `follow_links_within_base` they hand a pattern to wax only when
+            // they meet a link they can't settle (see `LinkScope`).
+            SimplePattern::RecursiveAll(prefix) if settings.links != LinkMode::Follow => {
+                recursive_all.push((prefix, path))
             }
             SimplePattern::RecursiveAll(_) => complex_paths.push(path),
             // The tree walker implements wax's default walk behavior only;
             // other settings keep the wax walk.
             SimplePattern::RecursiveChildren(prefix)
-                if !settings.follows_links() && !settings.ignore_nested_packages =>
+                if settings.links != LinkMode::Follow && !settings.ignore_nested_packages =>
             {
                 recursive_children.push((prefix, path))
             }
@@ -1195,9 +1200,8 @@ fn compile_globs<S: AsRef<str>>(
 
     deduplicate_recursive_all_prefixes(&mut recursive_all);
 
-    let link_bound = (settings.links == LinkMode::FollowWithinBase).then(|| {
-        std::fs::canonicalize(base_path).unwrap_or_else(|_| base_path.as_std_path().to_owned())
-    });
+    let link_bound =
+        (settings.links == LinkMode::FollowWithinBase).then(|| LinkBound::new(base_path));
 
     Ok(CompiledGlobs {
         base_path: base_path_new,
@@ -1323,18 +1327,27 @@ fn walk_compiled_globs(
     }
 
     // `<prefix>/**/<tail>` globs are read by the parallel tree walker when
-    // it reproduces wax's walk exactly (default walk behavior, and no
-    // symlinked ancestor that would move wax's walk root).
-    let tree_walks_supported = !settings.follows_links() && !settings.ignore_nested_packages;
-    let mut tree_walks: Vec<(&Path, TreeMatcher<'_>)> = Vec::new();
+    // it reproduces wax's walk exactly (default walk behavior or links
+    // followed within the base, and no symlinked ancestor that would move
+    // wax's walk root).
+    let tree_walks_supported =
+        settings.links != LinkMode::Follow && !settings.ignore_nested_packages;
+    // `LinkGate` never gates the walk root, so a linked prefix keeps the wax
+    // walk when links are followed.
+    let follows_within_base = compiled.link_bound.is_some();
+    let walk_root_supported = |prefix: &Path| {
+        !prefix_crosses_symlink(prefix, &compiled.base_path)
+            && !(follows_within_base && prefix.is_symlink())
+    };
+    let mut tree_walks: Vec<(&Path, TreeMatcher<'_>, Cow<'_, str>)> = Vec::new();
     // `<prefix>/**/*` patterns that cannot use the tree walker are compiled
     // here, on demand, for the wax walk.
     let mut fallback_globs: Vec<Glob<'static>> = Vec::new();
     for (prefix, raw) in &compiled.recursive_children {
-        if prefix_crosses_symlink(prefix, &compiled.base_path) {
-            fallback_globs.push(glob_with_contextual_error(raw)?);
+        if walk_root_supported(prefix) {
+            tree_walks.push((prefix, TreeMatcher::Children, Cow::Borrowed(raw)));
         } else {
-            tree_walks.push((prefix, TreeMatcher::Children));
+            fallback_globs.push(glob_with_contextual_error(raw)?);
         }
     }
     variant_globs.extend(fallback_globs.iter());
@@ -1351,9 +1364,13 @@ fn walk_compiled_globs(
             shallow_wildcards.push(decomposed);
         } else if let Some(prefix) = tree_prefix
             && tree_walks_supported
-            && !prefix_crosses_symlink(prefix, &compiled.base_path)
+            && walk_root_supported(prefix)
         {
-            tree_walks.push((prefix, TreeMatcher::Glob(glob)));
+            tree_walks.push((
+                prefix,
+                TreeMatcher::Glob(glob),
+                Cow::Owned(glob.to_string()),
+            ));
         } else {
             variant_globs.push(glob);
         }
@@ -1430,7 +1447,7 @@ fn walk_compiled_globs(
                 plain_exclusions,
                 glob,
                 settings,
-                compiled.link_bound.as_deref(),
+                compiled.link_bound.as_ref(),
             )
         })
         .collect::<Result<HashSet<_>, _>>()?;
@@ -1439,10 +1456,17 @@ fn walk_compiled_globs(
     // one per path dependency), so walk them in parallel. Results are
     // consumed in prefix order, so the first error reported is the same one
     // a sequential walk would have stopped at.
-    let recursive_results: Vec<Result<Vec<AbsoluteSystemPathBuf>, WalkError>> = compiled
+    // A fast walk under `follow_links_within_base` that meets a link it
+    // can't settle yields `None`, and its pattern takes the wax walk instead.
+    let recursive_results: Vec<Result<Option<Vec<AbsoluteSystemPathBuf>>, WalkError>> = compiled
         .recursive_all
         .par_iter()
-        .map(|prefix| {
+        .map(|(prefix, raw)| {
+            if follows_within_base && !walk_root_supported(prefix) {
+                return Ok(None);
+            }
+            let links =
+                follows_within_base.then(|| LinkScope::new(&compiled.base_path, prefix, raw));
             // Only exclusions that share a path with this subtree can match
             // anything in it.
             let relevant_exclusions: Vec<PlainExclusion> = plain_exclusions
@@ -1458,21 +1482,26 @@ fn walk_compiled_globs(
                 &relevant_exclusions,
                 &compiled.ex_patterns,
                 settings,
+                links.as_ref(),
                 &mut found,
             )?;
-            Ok(found)
+            Ok((!links.as_ref().is_some_and(LinkScope::gave_up)).then_some(found))
         })
         .collect();
-    for found in recursive_results {
-        results.extend(found?);
+    let mut unsettled_globs: Vec<Glob<'static>> = Vec::new();
+    for (found, (_, raw)) in recursive_results.into_iter().zip(&compiled.recursive_all) {
+        match found? {
+            Some(found) => results.extend(found),
+            None => unsettled_globs.push(glob_with_contextual_error(raw)?),
+        }
     }
 
-    let tree_results: Vec<Result<Vec<AbsoluteSystemPathBuf>, WalkError>> = tree_walks
-        .into_par_iter()
-        .map(|(root, matcher)| {
-            TreeWalk {
+    let tree_results: Vec<Result<Option<Vec<AbsoluteSystemPathBuf>>, WalkError>> = tree_walks
+        .par_iter()
+        .map(|(root, matcher, pattern)| {
+            let walk = TreeWalk {
                 root,
-                matcher,
+                matcher: *matcher,
                 walk_type,
                 plain_exclusions: plain_exclusions
                     .iter()
@@ -1480,13 +1509,41 @@ fn walk_compiled_globs(
                     .cloned()
                     .collect(),
                 ex_filter: &compiled.ex_filter,
-            }
-            .walk()
+                links: follows_within_base
+                    .then(|| LinkScope::new(&compiled.base_path, root, pattern)),
+            };
+            let found = walk.walk()?;
+            Ok((!walk.links.as_ref().is_some_and(LinkScope::gave_up)).then_some(found))
         })
         .collect();
-    for found in tree_results {
-        results.extend(found?);
+    let mut unsettled_tree_globs: Vec<&Glob<'static>> = Vec::new();
+    for (found, (_, matcher, pattern)) in tree_results.into_iter().zip(&tree_walks) {
+        match (found?, matcher) {
+            (Some(found), _) => results.extend(found),
+            (None, TreeMatcher::Glob(glob)) => unsettled_tree_globs.push(glob),
+            (None, TreeMatcher::Children) => {
+                unsettled_globs.push(glob_with_contextual_error(pattern)?)
+            }
+        }
     }
+    let unsettled_results = unsettled_globs
+        .iter()
+        .chain(unsettled_tree_globs)
+        .collect::<Vec<_>>()
+        .par_iter()
+        .flat_map_iter(|glob| {
+            walk_glob(
+                walk_type,
+                &compiled.base_path,
+                compiled.ex_filter.clone(),
+                plain_exclusions,
+                glob,
+                settings,
+                compiled.link_bound.as_ref(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    results.extend(unsettled_results);
 
     results.extend(literal_results);
     results.extend(shallow_results);
@@ -1501,12 +1558,15 @@ fn walk_compiled_globs(
 /// - symlinks are yielded as files and never followed (wax's default
 ///   `LinkBehavior::ReadFile`), except at the walk root, which walkdir follows
 ///   by default — patterns compiled with [`Settings::follow_links`] never reach
-///   this function, `compile_globs` routes them through wax instead;
+///   this function, `compile_globs` routes them through wax instead, and with
+///   `links` set the walk settles links the way the wax walk would or gives up
+///   (see [`LinkScope`]);
 /// - exclusions are matched per entry against the absolute slash path;
 /// - with `ignore_nested_packages`, any non-base directory containing a
 ///   `package.json` is discarded along with its subtree;
 /// - missing and permission-denied paths are skipped, other IO errors propagate
 ///   (EMFILE is retried by the caller via [`retry_on_emfile`]).
+#[allow(clippy::too_many_arguments)]
 fn walk_recursive_all(
     prefix: &Path,
     walk_type: WalkType,
@@ -1514,6 +1574,7 @@ fn walk_recursive_all(
     plain_exclusions: &[PlainExclusion],
     ex_patterns: &[Glob<'static>],
     settings: Settings,
+    links: Option<&LinkScope<'_>>,
     results: &mut Vec<AbsoluteSystemPathBuf>,
 ) -> Result<(), WalkError> {
     let excluded = |path: &Path| -> bool {
@@ -1593,6 +1654,21 @@ fn walk_recursive_all(
                 }
                 yield_entry(&path, false, false)?;
                 stack.push(path);
+            } else if let Some(links) = links.filter(|_| file_type.is_symlink()) {
+                // Plain exclusions prune before wax's link gate, while a
+                // complex one could only filter out the link itself and
+                // still let wax descend into its target.
+                if excluded_by_plain(plain_exclusions, &path) {
+                    continue;
+                }
+                match links.visit(&path) {
+                    LinkVisit::File => yield_entry(&path, true, true)?,
+                    LinkVisit::Prune if !excluded(&path) => {}
+                    LinkVisit::Prune | LinkVisit::Unsettled => {
+                        links.give_up();
+                        return Ok(());
+                    }
+                }
             } else {
                 yield_entry(&path, file_type.is_file(), file_type.is_symlink())?;
             }
@@ -1602,6 +1678,7 @@ fn walk_recursive_all(
 }
 
 /// How [`TreeWalk`] decides whether an entry below its root matches.
+#[derive(Clone, Copy)]
 enum TreeMatcher<'a> {
     /// `<root>/**/*`, which wax encodes as `^<root>(?:/|/(.*/))([^/]*)$`:
     /// every entry strictly below the root, except that the intermediate
@@ -1668,6 +1745,7 @@ struct TreeWalk<'a> {
     walk_type: WalkType,
     plain_exclusions: Vec<PlainExclusion>,
     ex_filter: &'a FilterAny,
+    links: Option<LinkScope<'a>>,
 }
 
 impl TreeWalk<'_> {
@@ -1708,6 +1786,9 @@ impl TreeWalk<'_> {
 
     fn walk_dir(&self, dir: &Path) -> Result<Vec<AbsoluteSystemPathBuf>, WalkError> {
         let mut found = Vec::new();
+        if self.links.as_ref().is_some_and(LinkScope::gave_up) {
+            return Ok(found);
+        }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if ignorable_walk_error(&e) => return Ok(found),
@@ -1728,7 +1809,23 @@ impl TreeWalk<'_> {
                 Err(e) => return Err(e.into()),
             };
             let path = entry.path();
-            match self.residue(&path) {
+            let residue = self.residue(&path);
+            if let Some(EntryResidue::Tree) = residue {
+                continue;
+            }
+            if let Some(links) = self.links.as_ref().filter(|_| file_type.is_symlink()) {
+                match links.visit(&path) {
+                    LinkVisit::File => {}
+                    // A `File` residue filters out the link itself but lets
+                    // wax descend into its target.
+                    LinkVisit::Prune if residue.is_none() => continue,
+                    LinkVisit::Prune | LinkVisit::Unsettled => {
+                        links.give_up();
+                        return Ok(found);
+                    }
+                }
+            }
+            match residue {
                 Some(EntryResidue::Tree) => continue,
                 Some(EntryResidue::File) => {}
                 None => {
@@ -1769,7 +1866,7 @@ fn walk_glob(
     plain_exclusions: &[PlainExclusion],
     glob: &Glob<'static>,
     settings: Settings,
-    link_bound: Option<&Path>,
+    link_bound: Option<&LinkBound>,
 ) -> Vec<Result<AbsoluteSystemPathBuf, WalkError>> {
     let behavior = if settings.follows_links() {
         WalkBehavior {
@@ -1849,6 +1946,112 @@ fn walk_glob(
     results
 }
 
+/// How a fast walker treats the links it meets when links are followed
+/// within the walk base. The wax walk reads each link's target: a link to a
+/// file is yielded like the file, and a directory link goes through
+/// [`LinkGate`]. The fast walkers settle what needs none of the gate's state
+/// (file links, and the package manager links the gate always skips); any
+/// other link makes them give up, and the pattern takes the wax walk.
+struct LinkScope<'a> {
+    base: &'a Path,
+    /// The directory the fast walk starts at.
+    root: &'a Path,
+    #[cfg(not(unix))]
+    real_root: OnceLock<Option<PathBuf>>,
+    pattern: &'a str,
+    gave_up: AtomicBool,
+}
+
+enum LinkVisit {
+    /// Yield the link like a file.
+    File,
+    /// Skip the link without yielding it.
+    Prune,
+    /// Only the wax walk can tell.
+    Unsettled,
+}
+
+impl<'a> LinkScope<'a> {
+    fn new(base: &'a Path, root: &'a Path, pattern: &'a str) -> Self {
+        Self {
+            base,
+            root,
+            #[cfg(not(unix))]
+            real_root: OnceLock::new(),
+            pattern,
+            gave_up: AtomicBool::new(false),
+        }
+    }
+
+    fn visit(&self, link: &Path) -> LinkVisit {
+        match std::fs::metadata(link) {
+            Ok(target) if target.is_file() => LinkVisit::File,
+            Ok(target)
+                if target.is_dir()
+                    && package_manager_link(self.base, link)
+                    && !pattern_names_path(self.pattern, link)
+                    && !self.may_loop(link, &target) =>
+            {
+                LinkVisit::Prune
+            }
+            _ => LinkVisit::Unsettled,
+        }
+    }
+
+    /// walkdir reports a link to a directory the walk is inside (the link's
+    /// directory or one above it, up to the walk root) as a loop before the
+    /// gate sees it, and the wax walk yields such a link even below
+    /// `node_modules`. Like walkdir, compare the target with each of those
+    /// directories; when in doubt, leave the link to wax.
+    #[cfg(unix)]
+    fn may_loop(&self, link: &Path, target: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut dir = link.parent();
+        while let Some(current) = dir {
+            match std::fs::metadata(current) {
+                Ok(meta) if meta.dev() == target.dev() && meta.ino() == target.ino() => {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+            if current == self.root {
+                return false;
+            }
+            dir = current.parent();
+        }
+        true
+    }
+
+    /// See the unix version. Without stable file ids, compare real paths: the
+    /// walk never descends through a link, so a directory below the root is
+    /// the root's real path plus its relative path. A target above the root
+    /// also counts here, which only sends more links to wax.
+    #[cfg(not(unix))]
+    fn may_loop(&self, link: &Path, _target: &std::fs::Metadata) -> bool {
+        let real_root = self
+            .real_root
+            .get_or_init(|| std::fs::canonicalize(self.root).ok());
+        let (Some(real_root), Some(Ok(relative)), Ok(target)) = (
+            real_root,
+            link.parent().map(|parent| parent.strip_prefix(self.root)),
+            std::fs::canonicalize(link),
+        ) else {
+            return true;
+        };
+        real_root.join(relative).starts_with(target)
+    }
+
+    fn give_up(&self) {
+        self.gave_up.store(true, Ordering::Relaxed);
+    }
+
+    fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::Relaxed)
+    }
+}
+
 /// What a walk does with a directory link it found below its root.
 enum LinkUse {
     /// Follow the link target.
@@ -1859,22 +2062,44 @@ enum LinkUse {
     Skip,
 }
 
-struct LinkGate {
+/// The real path of the walk base, which a directory link must resolve inside
+/// to be followed. Most walks never meet one, so the `realpath` is deferred
+/// until the first does.
+struct LinkBound {
+    base: PathBuf,
+    real: OnceLock<PathBuf>,
+}
+
+impl LinkBound {
+    fn new(base: &AbsoluteSystemPath) -> Self {
+        Self {
+            base: base.as_std_path().to_owned(),
+            real: OnceLock::new(),
+        }
+    }
+
+    fn real(&self) -> &Path {
+        self.real
+            .get_or_init(|| std::fs::canonicalize(&self.base).unwrap_or_else(|_| self.base.clone()))
+    }
+}
+
+struct LinkGate<'a> {
     /// The walk base, as given: the logical root that `node_modules` is
     /// measured from.
     base: PathBuf,
-    root: PathBuf,
+    root: &'a LinkBound,
     /// The pattern this walk matches, used to tell a link a pattern names from
     /// one it only reaches through a wildcard.
     pattern: String,
     entered: HashSet<PathBuf>,
 }
 
-impl LinkGate {
-    fn new(base: &Path, root: &Path, pattern: &str) -> Self {
+impl<'a> LinkGate<'a> {
+    fn new(base: &Path, root: &'a LinkBound, pattern: &str) -> Self {
         Self {
             base: base.to_owned(),
-            root: root.to_owned(),
+            root,
             pattern: pattern.to_owned(),
             entered: HashSet::new(),
         }
@@ -1897,7 +2122,7 @@ impl LinkGate {
 
     fn enter(&mut self, link: &Path) -> bool {
         std::fs::canonicalize(link).is_ok_and(|target| {
-            let inside = target.strip_prefix(&self.root).is_ok_and(|relative| {
+            let inside = target.strip_prefix(self.root.real()).is_ok_and(|relative| {
                 !relative.components().any(|component| {
                     component
                         .as_os_str()
@@ -3375,18 +3600,14 @@ mod test {
 
     #[test]
     fn recursive_all_prefixes_are_deduplicated() {
-        let mut prefixes = vec![
-            PathBuf::from("src"),
-            PathBuf::from("src"),
-            PathBuf::from("other"),
-            PathBuf::from("src"),
-        ];
+        let entry = |prefix: &str| (PathBuf::from(prefix), format!("{prefix}/**"));
+        let mut prefixes = vec![entry("src"), entry("src"), entry("other"), entry("src")];
 
         deduplicate_recursive_all_prefixes(&mut prefixes);
 
         // Each distinct prefix is walked once, no matter how often it is
         // declared.
-        assert_eq!(prefixes, vec![PathBuf::from("src"), PathBuf::from("other")]);
+        assert_eq!(prefixes, vec![entry("src"), entry("other")]);
     }
 
     #[test]
@@ -4583,9 +4804,25 @@ mod tree_walk_test {
         exclude: &[&str],
         walk_type: WalkType,
     ) -> HashSet<AbsoluteSystemPathBuf> {
-        let (base, includes, excludes) =
-            preprocess_paths_and_globs(root, &validated(include), &validated(exclude), false)
-                .unwrap();
+        wax_walk_with_settings(root, include, exclude, walk_type, Settings::default()).unwrap()
+    }
+
+    fn wax_walk_with_settings(
+        root: &AbsoluteSystemPath,
+        include: &[&str],
+        exclude: &[&str],
+        walk_type: WalkType,
+        settings: Settings,
+    ) -> Result<HashSet<AbsoluteSystemPathBuf>, WalkError> {
+        let link_bound =
+            (settings.links == LinkMode::FollowWithinBase).then(|| LinkBound::new(root));
+        let (base, includes, excludes) = preprocess_paths_and_globs(
+            root,
+            &validated(include),
+            &validated(exclude),
+            settings.follows_links(),
+        )
+        .unwrap();
         let ex_patterns: Vec<Glob<'static>> = excludes
             .into_iter()
             .map(glob_with_contextual_error)
@@ -4601,12 +4838,11 @@ mod tree_walk_test {
                     ex_filter.clone(),
                     &[],
                     &glob_with_contextual_error(pattern).unwrap(),
-                    Settings::default(),
-                    None,
+                    settings,
+                    link_bound.as_ref(),
                 )
             })
             .collect::<Result<HashSet<_>, _>>()
-            .unwrap()
     }
 
     #[test]
@@ -4676,5 +4912,140 @@ mod tree_walk_test {
             let expected = wax_walk(&root, include, &[], WalkType::Files);
             assert_eq!(actual, expected, "{include:?}");
         }
+    }
+
+    /// Input hashing follows links within the base. The fast walkers settle
+    /// file links and the package manager links the link gate skips, and
+    /// hand every other link to the wax walk.
+    #[test]
+    fn walks_following_links_within_base_match_wax_walks() {
+        let tmp = setup();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
+        for file in [
+            "pkg/node_modules/.bin/tool",
+            "pkg/node_modules/.pnpm/dep@1/node_modules/dep/index.js",
+            "plain/src/a.ts",
+            "plain/src/deep/b.ts",
+            "plain/node_modules/.pnpm/dep@1/node_modules/dep/index.js",
+            "plain/node_modules/.bin/real-file",
+        ] {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let link = |target: &Path, at: &str| {
+            std::os::unix::fs::symlink(target, tmp.path().join(at)).unwrap()
+        };
+        // Package manager links, which the gate skips unless named.
+        link(
+            Path::new(".pnpm/dep@1/node_modules/dep"),
+            "pkg/node_modules/dep",
+        );
+        link(
+            Path::new(".pnpm/dep@1/node_modules/dep"),
+            "plain/node_modules/dep",
+        );
+        link(&tmp.path().join("store"), "pkg/node_modules/store");
+        // File links, in and out of the base, and a broken one.
+        link(Path::new("a.ts"), "plain/src/link-to-a.ts");
+        link(&outside.path().join("secret.txt"), "pkg/src/outside-file");
+        link(Path::new("missing.ts"), "pkg/src/broken");
+        // Directory links: out of the base, to an ancestor, and a cycle.
+        link(outside.path(), "pkg/src/outside-dir");
+        link(Path::new("../.."), "pkg/src/inner/up");
+        link(Path::new("cycle"), "pkg/src/cycle");
+        // Package manager links back to a directory the walk is inside, which
+        // walkdir reports as loops instead of handing them to the gate.
+        link(Path::new(".."), "pkg/node_modules/self");
+        link(Path::new("."), "plain/node_modules/here");
+        link(Path::new("../.."), "plain/node_modules/root");
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["plain/**"], &[]),
+            (&["plain/**/*"], &[]),
+            (&["plain/src/**"], &["plain/src/deep/**"]),
+            (&["plain/**"], &["**/*.ts"]),
+            (&["plain/**/*.ts"], &[]),
+            (&["pkg/**"], &[]),
+            (&["pkg/**/*"], &[]),
+            (&["pkg/**"], &["pkg/src/**"]),
+            (&["pkg/**/*"], &["**/node_modules/**"]),
+            (&["pkg/**/*"], &["pkg/node_modules/dep"]),
+            (&["pkg/node_modules/dep/**"], &[]),
+            (&["pkg/src/**/*.ts"], &[]),
+            (&["store/**", "plain/**/*"], &["**/static"]),
+        ];
+        let settings = Settings::default().follow_links_within_base();
+        for walk_type in [WalkType::Files, WalkType::All] {
+            for (include, exclude) in cases {
+                let actual = globwalk_with_settings(
+                    &root,
+                    &validated(include),
+                    &validated(exclude),
+                    walk_type,
+                    settings,
+                )
+                .map_err(|err| err.to_string());
+                let expected = wax_walk_with_settings(&root, include, exclude, walk_type, settings)
+                    .map_err(|err| err.to_string());
+                assert_eq!(actual, expected, "{include:?} !{exclude:?} {walk_type:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn package_manager_and_file_links_keep_the_fast_walks() {
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "pkg/src/a.ts",
+            "pkg/node_modules/.pnpm/dep@1/node_modules/dep/index.js",
+        ] {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        std::os::unix::fs::symlink(
+            ".pnpm/dep@1/node_modules/dep",
+            tmp.path().join("pkg/node_modules/dep"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("a.ts", tmp.path().join("pkg/src/b.ts")).unwrap();
+        let prefix = tmp.path().join("pkg");
+        let pattern = format!("{}/**", prefix.display());
+
+        let links = LinkScope::new(tmp.path(), &prefix, &pattern);
+        let mut found = Vec::new();
+        walk_recursive_all(
+            &prefix,
+            WalkType::Files,
+            tmp.path(),
+            &[],
+            &[],
+            Settings::default().follow_links_within_base(),
+            Some(&links),
+            &mut found,
+        )
+        .unwrap();
+        assert!(!links.gave_up());
+        assert!(found.iter().any(|path| path.as_str().ends_with("src/b.ts")));
+        assert!(
+            !found
+                .iter()
+                .any(|path| path.as_str().ends_with("pkg/node_modules/dep/index.js"))
+        );
+
+        let ex_filter = FilterAny::any(Vec::<Glob<'static>>::new()).unwrap();
+        let walk = TreeWalk {
+            root: &prefix,
+            matcher: TreeMatcher::Children,
+            walk_type: WalkType::Files,
+            plain_exclusions: Vec::new(),
+            ex_filter: &ex_filter,
+            links: Some(LinkScope::new(tmp.path(), &prefix, &pattern)),
+        };
+        assert_eq!(walk.walk().unwrap().len(), found.len());
+        assert!(!walk.links.as_ref().unwrap().gave_up());
     }
 }
