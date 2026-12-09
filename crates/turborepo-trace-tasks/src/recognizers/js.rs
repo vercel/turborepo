@@ -235,6 +235,15 @@ fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
 /// (a solution tsconfig of a big workspace can reference a hundred or more).
 const MAX_TS_PROJECTS: usize = 1024;
 
+/// Excluding globs one project keeps across all of its `include` memberships.
+/// Every include's membership repeats the excludes that reach it and both lists
+/// come from the analyzed tsconfig, so a project of N includes and N excludes
+/// asks for N² globs; [`MAX_TS_PROJECTS`] bounds the projects, not this. Past
+/// this budget the memberships keep their pattern without the remaining
+/// excludes, which covers more files than `tsc` reads, never fewer, with an
+/// uncertainty. A real project keeps a few hundred pairs at most.
+const MAX_TS_MEMBERSHIP_EXCLUDES: usize = 4096;
+
 /// What one tsconfig project contributes to a task: its inputs, and what `tsc`
 /// writes for it.
 struct TsUnit {
@@ -246,6 +255,8 @@ struct TsUnit {
     packages: Vec<String>,
     /// Unreadable parts.
     problems: Vec<String>,
+    /// Breadth past a budget ([`MAX_TS_MEMBERSHIP_EXCLUDES`]).
+    broad: Vec<String>,
     /// `files`, and `include` entries that name a file.
     inputs: Vec<PathBuf>,
     /// Whether the project emits JavaScript: importers of its output then run
@@ -284,6 +295,7 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
         configs: p.configs.clone(),
         packages: p.packages.clone(),
         problems: p.problems.clone(),
+        broad: Vec::new(),
         inputs: Vec::new(),
         emits_js: false,
         memberships: Vec::new(),
@@ -319,13 +331,23 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
     {
         excludes.push((d.clone(), String::new()));
     }
+    // A pattern written twice is one exclusion (`tsc` reads it once).
+    let mut unique = std::collections::BTreeSet::new();
+    excludes.retain(|x| unique.insert(x.clone()));
     if let Some((d, pats)) = include {
+        let mut expanded = std::collections::BTreeSet::new();
+        let mut kept = 0usize;
+        let mut truncated = false;
         for pat in pats {
             let pat = if !crate::glob::is_glob(&pat) && Path::new(&pat).extension().is_none() {
                 format!("{}/**/*", pat.trim_end_matches('/'))
             } else {
                 pat
             };
+            // And a pattern written twice, or `src` and `src/**/*`, is one membership.
+            if !expanded.insert(pat.clone()) {
+                continue;
+            }
             let (prefix, rest) = crate::glob::split_static_prefix(&pat);
             let dir = fsx::join(&d, prefix);
             if rest.is_empty() {
@@ -334,6 +356,10 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
             }
             let mut m = Membership::new(dir.clone(), rest, "tsconfig include");
             for (ed, e) in &excludes {
+                if kept == MAX_TS_MEMBERSHIP_EXCLUDES {
+                    truncated = true;
+                    break;
+                }
                 let abs = if e.is_empty() {
                     ed.clone()
                 } else {
@@ -354,9 +380,16 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
                 } else {
                     continue;
                 };
+                kept += 1;
                 m.exclude.push(ex);
             }
             u.memberships.push(m);
+        }
+        if truncated {
+            u.broad.push(format!(
+                "more than {MAX_TS_MEMBERSHIP_EXCLUDES} tsconfig include/exclude pairs; the \
+                 includes keep no further excludes, so files `tsc` does not read are inputs too"
+            ));
         }
     }
     let declarations = |dir: &Path, outputs: &mut Vec<Output>| {
@@ -411,6 +444,9 @@ impl TsUnit {
         }
         for pr in &self.problems {
             out.uncertain(UncertaintyKind::ParseIncomplete, pr.clone());
+        }
+        for b in &self.broad {
+            out.uncertain(UncertaintyKind::PatternTooBroad, b.clone());
         }
         // The files the project names (`files`, an `include` entry such as `build.ts`):
         // compiled like its other sources, or only read (see `emits_js`).
@@ -1980,6 +2016,65 @@ mod tests {
                 out.memberships.len()
             );
         }
+        assert!(out.uncertainties.is_empty(), "{:?}", out.uncertainties);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every `include`'s membership repeats the excludes that reach it, and
+    /// both lists are the analyzed config's: 200 includes and 200 excludes
+    /// used to retain 40 000 excluding globs for the one project `tsc`
+    /// reads. Past the budget the memberships keep their pattern and drop
+    /// the remaining excludes, which covers more files than `tsc` reads,
+    /// never fewer.
+    #[test]
+    fn include_and_exclude_expansion_is_bounded() {
+        let n = 200;
+        let includes: Vec<String> = (0..n).map(|i| format!(r#""a{i}/**/*""#)).collect();
+        let excludes: Vec<String> = (0..n).map(|i| format!(r#""**/e{i}.ts""#)).collect();
+        let cfg = format!(
+            r#"{{ "include": [{}], "exclude": [{}] }}"#,
+            includes.join(", "),
+            excludes.join(", "),
+        );
+        let root = tree("expansion", &[("tsconfig.json", cfg.as_str())]);
+        let mut out = TaskSpec::default();
+        add_ts_project(
+            &root.join("tsconfig.json"),
+            false,
+            &mut out,
+            &mut Vec::new(),
+        );
+        // Sound: every include stays a membership, so no source is dropped.
+        assert_eq!(out.memberships.len(), n);
+        let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
+        assert!(kept <= MAX_TS_MEMBERSHIP_EXCLUDES, "{kept} excludes");
+        let broad: Vec<&str> = out
+            .uncertainties
+            .iter()
+            .filter(|u| u.kind == UncertaintyKind::PatternTooBroad)
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert_eq!(broad.len(), 1, "{:?}", out.uncertainties);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `tsc` reads a repeated pattern once, so repeating one costs one entry.
+    #[test]
+    fn repeated_include_and_exclude_patterns_collapse() {
+        let cfg = r#"{
+  "include": ["src/**/*", "src/**/*", "src/**/*"],
+  "exclude": ["**/*.test.ts", "**/*.test.ts"]
+}"#;
+        let root = tree("repeated", &[("tsconfig.json", cfg)]);
+        let mut out = TaskSpec::default();
+        add_ts_project(
+            &root.join("tsconfig.json"),
+            false,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(out.memberships.len(), 1, "{:?}", out.memberships);
+        assert_eq!(out.memberships[0].exclude, ["**/*.test.ts"]);
         assert!(out.uncertainties.is_empty(), "{:?}", out.uncertainties);
         let _ = std::fs::remove_dir_all(&root);
     }
