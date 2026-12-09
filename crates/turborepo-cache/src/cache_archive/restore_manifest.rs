@@ -1,9 +1,9 @@
-use std::{backtrace::Backtrace, collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
+use std::{collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath};
 
-use crate::CacheError;
+use crate::{CacheError, cache_archive::generate_temp_path};
 
 /// Version of what a manifest records. Only a manifest of this version
 /// records symlinks and directories as well as regular files (version 0
@@ -286,18 +286,19 @@ impl RestoreManifest {
     }
 
     pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), CacheError> {
-        let Some(parent) = path.parent() else {
-            return Err(CacheError::InvalidFilePath(
-                path.to_string(),
-                Backtrace::capture(),
-            ));
-        };
-        let tmp_path =
-            parent.join_component(&format!("{}.tmp", path.file_name().unwrap_or("manifest")));
-        let file = std::fs::File::create(tmp_path.as_path())?;
-        let writer = BufWriter::new(file);
-        serde_json::to_writer(writer, self)
+        // A restored archive can leave a link in the cache directory, naming
+        // Git metadata as its target. A fresh name, created exclusively, is
+        // what keeps this write off that link.
+        let tmp_path = generate_temp_path(path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path.as_path())?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, self)
             .map_err(|e| CacheError::InvalidManifest(e.to_string()))?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
         std::fs::rename(tmp_path.as_path(), path.as_path())?;
         Ok(())
     }
