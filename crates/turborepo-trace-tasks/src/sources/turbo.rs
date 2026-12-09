@@ -69,6 +69,19 @@ pub fn read_turbo(dir: &Path) -> Option<(PathBuf, Option<Value>)> {
     None
 }
 
+/// The packages whose turbo config the config in `dir` extends (`"extends":
+/// ["//", "shared-config"]`), by the names it gives them, without the root
+/// (`//`). Empty without a config that parses.
+pub fn extended_packages(dir: &Path) -> Vec<String> {
+    let Some((_, Some(v))) = read_turbo(dir) else {
+        return Vec::new();
+    };
+    str_list(v.get("extends"))
+        .into_iter()
+        .filter(|e| e != "//")
+        .collect()
+}
+
 /// Parses JSON with comments and trailing commas.
 pub fn parse_jsonc(s: &str) -> Option<Value> {
     let c: Vec<char> = s.chars().collect();

@@ -985,7 +985,35 @@ pub fn script_effects(
     }
 }
 
-/// The tasks whose definition in a turbo config changed, added to `fx`: each
+/// The directories of the packages whose turbo config the config of the
+/// package at `dir` extends, directly or through another package's config
+/// (`"extends": ["//", "shared-config"]`): the package inherits their task
+/// definitions. `package_roots` holds the workspace packages' directories by
+/// name; a name it does not hold is tried as a directory.
+fn extended_config_dirs(
+    root: &Path,
+    dir: &str,
+    package_roots: &HashMap<String, String>,
+) -> Vec<String> {
+    use turborepo_trace_tasks::sources::turbo;
+    let mut found: Vec<String> = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        for name in turbo::extended_packages(&root.join(&d)) {
+            let other = package_roots.get(&name).cloned().unwrap_or_else(|| {
+                name.trim_start_matches("./")
+                    .trim_end_matches('/')
+                    .to_owned()
+            });
+            if other != dir && !found.contains(&other) {
+                found.push(other.clone());
+                todo.push(other);
+            }
+        }
+    }
+    found
+}
+
 /// selects the tests its command starts ([`Runs::of_command`]), as a changed
 /// script does ([`script_effects`]).
 ///
@@ -995,11 +1023,11 @@ pub fn script_effects(
 /// task's entry (`dependsOn`, `env`, `inputs`, `outputs`, `command`, any
 /// other key) is the definition of the tasks of that name in the packages
 /// the config governs: the root config every package, a package's config
-/// that package. What a task depends on, which variables it gets and what it
-/// reads can change the outcome of every test it starts, whether or not a
-/// file the tests load changed, and turbo runs the task again. The global
-/// section is the definition of every task the config governs, unless it
-/// differs only in keys that change no task
+/// that package and the packages whose config extends it. What a task depends
+/// on, which variables it gets and what it reads can change the outcome of
+/// every test it starts, whether or not a file the tests load changed, and
+/// turbo runs the task again. The global section is the definition of every
+/// task the config governs, unless it differs only in keys that change no task
 /// (`turbo::global_changes_tasks`).
 ///
 /// A task that another changed task depends on is not followed: what it
@@ -1040,6 +1068,13 @@ pub fn turbo_effects(
     let has_go_mod = go_mod_dirs(root);
     let mut nodes: Vec<NodeId> = runs.tasks().collect();
     nodes.sort_unstable();
+    // A package's config governs the packages whose config extends it too.
+    let package_roots: HashMap<String, String> = runs
+        .names
+        .iter()
+        .map(|(root, name)| (name.clone(), root.clone()))
+        .collect();
+    let mut extended: HashMap<&str, Vec<String>> = HashMap::new();
     let (mut tasks, mut tests) = (0usize, 0usize);
     for task in nodes {
         let Some((dir, name)) = g
@@ -1051,7 +1086,13 @@ pub fn turbo_effects(
         };
         let own = turbo::task_section(name);
         let Some((_, _, config)) = sections.iter().find(|(config_dir, section, _)| {
-            under(config_dir, dir) && (*section == turbo::GLOBAL_SECTION || *section == own)
+            (*section == turbo::GLOBAL_SECTION || *section == own)
+                && (under(config_dir, dir)
+                    || extended
+                        .entry(dir)
+                        .or_insert_with(|| extended_config_dirs(root, dir, &package_roots))
+                        .iter()
+                        .any(|d| d == config_dir))
         }) else {
             continue;
         };

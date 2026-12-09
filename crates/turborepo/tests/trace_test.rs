@@ -2516,6 +2516,48 @@ fn a_changed_task_definition_in_turbo_json_selects_the_tests_of_the_task() {
     nothing("the schema and the ui");
 }
 
+/// A package's turbo config that extends another package's config inherits
+/// its task definitions: a changed entry there changes the task of both
+/// packages, although the extending package is not below the changed file.
+#[cfg(unix)]
+#[test]
+fn a_changed_task_definition_selects_the_tests_of_a_package_that_extends_the_config() {
+    let dir = fixture("trace_jest");
+    let shared = |tasks: &str| {
+        fs::write(
+            dir.path().join("packages/math/turbo.json"),
+            format!("{{\n  \"extends\": [\"//\"],\n  \"tasks\": {{ {tasks} }}\n}}\n"),
+        )
+        .unwrap()
+    };
+    shared(r#""test": { "env": ["A"] }, "lint": {}"#);
+    fs::write(
+        dir.path().join("packages/app/turbo.json"),
+        "{\n  \"extends\": [\"//\", \"math\"],\n  \"tasks\": {}\n}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "shared task config"],
+    );
+
+    shared(r#""test": { "env": ["A", "B"] }, "lint": {}"#);
+    let selected = selected_with_reasons(dir.path(), &[]);
+    assert_eq!(
+        selected.keys().map(String::as_str).collect::<Vec<_>>(),
+        JEST_ALL,
+        "{selected:?}"
+    );
+    for (path, reason) in &selected {
+        assert_eq!(reason, "TaskChanged", "{path}");
+    }
+    // Another task of the shared config: no test task changed.
+    shared(r#""test": { "env": ["A"] }, "lint": { "env": ["C"] }"#);
+    let selected = selected_with_reasons(dir.path(), &[]);
+    assert!(selected.is_empty(), "{selected:?}");
+}
+
 /// The configuration `turbo trace` ships in, in a pull request's CI run: no
 /// debug variable, the base from GitHub Actions (`GITHUB_BASE_REF`) resolved by
 /// turbo's SCM layer and compared at the merge base, the caches in the user's
