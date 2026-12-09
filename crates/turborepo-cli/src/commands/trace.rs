@@ -412,6 +412,7 @@ mod tests {
                 description: "runs\rpytest".into(),
             }],
             run_all: false,
+            run_all_reason: None,
             run_whole: vec![],
             unselected: vec![],
             items: vec![],
@@ -426,6 +427,7 @@ mod tests {
         AffectedTests {
             uncovered_tasks: vec![],
             run_all: false,
+            run_all_reason: None,
             run_whole: vec!["packages/c/".into()],
             unselected: vec!["packages/a/other.test.ts".into()],
             items: vec![
@@ -499,15 +501,17 @@ mod tests {
         let mut tests = sample();
         assert_eq!(all_tests_text(&tests), "");
         tests.run_all = true;
+        tests.run_all_reason = Some("the changes cannot be read:\nfatal".into());
         for item in &mut tests.items {
             item.reason = Reason::AllTestsChanged {
                 description: "the changes cannot be read:\nfatal".into(),
             };
         }
-        assert_eq!(
-            all_tests_text(&tests),
-            "turbo trace: every test is selected: the changes cannot be read:\\nfatal\n"
-        );
+        let line = "turbo trace: every test is selected: the changes cannot be read:\\nfatal\n";
+        assert_eq!(all_tests_text(&tests), line);
+        // A filter that leaves no test to list: a runner still runs everything.
+        tests.items.clear();
+        assert_eq!(all_tests_text(&tests), line);
     }
 
     #[test]
@@ -521,6 +525,7 @@ mod tests {
                 items: vec![],
                 uncovered_tasks: vec![],
                 run_all: false,
+                run_all_reason: None,
                 run_whole: vec![],
                 unselected: vec![],
             }),

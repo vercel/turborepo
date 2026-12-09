@@ -254,6 +254,7 @@ mod tests {
             items,
             uncovered_tasks: Vec::new(),
             run_all: false,
+            run_all_reason: None,
             run_whole: Vec::new(),
             unselected: Vec::new(),
         }

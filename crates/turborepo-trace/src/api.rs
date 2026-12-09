@@ -107,6 +107,10 @@ pub struct AffectedTests {
     /// Whether every test is selected (each item is
     /// [`Reason::AllTestsChanged`]).
     pub run_all: bool,
+    /// Why every test is selected, when `run_all` is set. It is kept apart
+    /// from `items`: the output filter and `--tests` can leave no item, and
+    /// a runner still runs everything.
+    pub run_all_reason: Option<String>,
     /// The directories of the packages of `uncovered_tasks`, as prefixes of
     /// paths relative to the repository root (`packages/legacy/`; empty: the
     /// root package, so every path), sorted.
@@ -120,14 +124,13 @@ pub struct AffectedTests {
 impl AffectedTests {
     /// Why every test is selected, when that is so ([`run_all`]): the
     /// description of [`Reason::AllTestsChanged`], for a line on stderr. A
-    /// base whose objects are not in the clone says so here.
+    /// base whose objects are not in the clone says so here. It does not
+    /// depend on an item being listed: `--for-runners` tells a runner to run
+    /// everything also when the filter leaves no test to list.
     ///
     /// [`run_all`]: AffectedTests::run_all
     pub fn all_tests_reason(&self) -> Option<&str> {
-        self.items.iter().find_map(|item| match &item.reason {
-            Reason::AllTestsChanged { description } if self.run_all => Some(description.as_str()),
-            _ => None,
-        })
+        self.run_all_reason.as_deref().filter(|_| self.run_all)
     }
 
     /// turbo's `--exit-code` contract: 0 when nothing must run, 1 when a test
@@ -692,6 +695,7 @@ fn report(
         items,
         uncovered_tasks: uncovered,
         run_all: all.is_some(),
+        run_all_reason: all.map(str::to_owned),
         run_whole,
         unselected,
     }

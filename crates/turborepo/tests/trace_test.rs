@@ -2298,6 +2298,25 @@ fn a_base_without_its_tree_selects_every_test_and_says_why() {
     said(&stderr(&output));
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(doc["runAll"], true, "{doc}");
+    // A filter that leaves no test to list (`--tests` of a runner the
+    // repository does not use): `runAll` still makes a runner run everything,
+    // so stderr still says why.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--base",
+            &base,
+            "--tests",
+            "gotest",
+            "--for-runners",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["runAll"], true, "{doc}");
+    assert_eq!(doc["files"], serde_json::json!([]), "{doc}");
+    said(&stderr(&output));
     // `--explain`: an error with the same sentence.
     let output = trace(
         dir.path(),
