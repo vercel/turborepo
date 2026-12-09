@@ -367,6 +367,63 @@ fn a_workspace_package_that_is_not_installed_bounds_the_read() {
     );
 }
 
+/// A relative part that climbs out of a package of the repository into the
+/// package next to it: the read is a read of that other package's files,
+/// with the package linked and with nothing installed, and under `--strict`
+/// as by default. The directory of the package the module is in does not
+/// bound it.
+#[test]
+fn a_path_that_leaves_a_workspace_package_is_not_bounded_by_it() {
+    for pkg in [Pkg::WorkspaceAbsent, Pkg::Workspace] {
+        let d = repo(pkg, &config("path.join(dir, '..', 'other-pkg', 'assets')"));
+        let r = d.path();
+        write(
+            r,
+            "packages/other-pkg/package.json",
+            r#"{"name":"other-pkg","version":"1.0.0"}"#,
+        );
+        write(r, "packages/other-pkg/assets/a.txt", "a\n");
+        for extra in [&[][..], &["--strict"][..]] {
+            assert_eq!(
+                affected_with(r, "packages/other-pkg/assets/a.txt", extra),
+                [TEST],
+                "{pkg:?} {extra:?}\n{}",
+                explain(r)
+            );
+        }
+        assert!(
+            !explain(r).contains("(scope packages/some-pkg/**)"),
+            "{pkg:?}\n{}",
+            explain(r)
+        );
+    }
+}
+
+/// A path next to the entry of a package of the repository that is not
+/// installed: where the entry is, is what the package's `main` says, so the
+/// directory of the package does not bound the read.
+#[test]
+fn a_path_next_to_the_entry_of_a_workspace_package_that_is_not_installed_is_open() {
+    let d = repo(
+        Pkg::WorkspaceAbsent,
+        &CONFIG.replace("some-pkg/package.json", "some-pkg"),
+    );
+    let r = d.path();
+    for extra in [&[][..], &["--strict"][..]] {
+        assert_eq!(
+            affected_with(r, "packages/some-pkg/assets/a.txt", extra),
+            [TEST],
+            "{extra:?}\n{}",
+            explain(r)
+        );
+    }
+    assert!(
+        !explain(r).contains("(scope packages/some-pkg/**)"),
+        "{}",
+        explain(r)
+    );
+}
+
 /// An installed copy of a directory of the repository (`file:`, an injected
 /// workspace package): the lockfile entry does not pin what the copy holds, it
 /// names the directory the copy is made from, and that directory bounds the

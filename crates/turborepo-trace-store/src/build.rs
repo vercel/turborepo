@@ -3561,7 +3561,9 @@ impl TargetCx<'_> {
     /// repository, a path next to it is a file of the repository, which the
     /// edge does not have: a module load gets the open record; a read gets a
     /// record whose scope is that package's directory (every file the read
-    /// can name is below it).
+    /// can name is below it), unless the resolver could not tell that the path
+    /// stays in the package ([`turborepo_trace_core::located::spec_leaving`]):
+    /// that read gets the open record too.
     ///
     /// **A directory of an installed package**
     /// ([`turborepo_trace_core::located::installed_spec`], reads only): the
@@ -3660,7 +3662,10 @@ impl TargetCx<'_> {
             scoped
         };
         match cx.ids.lock_contents(&def.root, package) {
-            LockContents::Directory(dir) if read => Some(below(&dir)),
+            // (A read that may leave the package is not below its directory: open.)
+            LockContents::Directory(dir) if read && !located::leaves(&edge.spec) => {
+                Some(below(&dir))
+            }
             LockContents::Directory(_) => {
                 let mut open = u.clone();
                 open.kind = K::ComputedSpecifier;

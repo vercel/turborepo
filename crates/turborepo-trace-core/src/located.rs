@@ -45,6 +45,46 @@ pub fn parse(spec: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
+const LEAVES: &str = " (not known to stay below the module's package)";
+
+/// [`spec`] for a read that is not known to stay below the directory of the
+/// module's package: its relative part climbs above the directory of the file
+/// the module is, or the request does not say that the file is below the
+/// package (the package's entry, a request with a parent step). For a package
+/// of the repository, the directory of the package does not bound such a read.
+pub fn spec_leaving(text: &str, package: &str, from: Option<&Path>) -> String {
+    spec(&format!("{text}{LEAVES}"), package, from)
+}
+
+/// Whether a specifier made for a module that is not installed is one of
+/// [`spec_leaving`].
+pub fn leaves(spec: &str) -> bool {
+    spec.rfind(MARK)
+        .is_some_and(|i| spec[..i].ends_with(LEAVES))
+}
+
+/// Whether the relative path `rel`, joined onto a file, names something that
+/// is not below the directory of that file: one parent step is the file's
+/// directory, a second one is above it (`/../assets` stays, `/../../assets`
+/// and `/../assets/../..` do not).
+pub fn climbs(rel: &str) -> bool {
+    // Levels below the file's directory; the file itself is one below it.
+    let mut depth: i32 = 1;
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
 const INSTALLED: &str = " (in the installed package: ";
 
 /// How the detail of a read next to a located module ends when it is neither
@@ -104,6 +144,35 @@ mod tests {
         assert_eq!(parse(&other), Some(("c", Some("/r/packages/p"))));
         assert_eq!(parse("require.resolve('c') (not installed)"), None);
         assert_eq!(parse("left-pad"), None);
+    }
+
+    #[test]
+    fn a_leaving_specifier_is_told_apart() {
+        let text = "require.resolve('@a/b/package.json')/../../c";
+        let s = spec_leaving(text, "@a/b", None);
+        assert_eq!(parse(&s), Some(("@a/b", None)));
+        assert!(leaves(&s));
+        let s = spec_leaving(text, "@a/b", Some(Path::new("/r/apps/web")));
+        assert_eq!(parse(&s), Some(("@a/b", Some("/r/apps/web"))));
+        assert!(leaves(&s));
+        assert!(!leaves(&spec(text, "@a/b", None)));
+        assert!(!leaves(&installed_spec(text, "@a/b")));
+    }
+
+    #[test]
+    fn a_second_parent_step_climbs() {
+        for rel in ["/../assets", "/..", "", "/../a/../b", "/../a/b/../.."] {
+            assert!(!climbs(rel), "{rel}");
+        }
+        for rel in [
+            "/../../other",
+            "/../..",
+            "/../a/../..",
+            "/../a/../../b",
+            "\\..\\..\\other",
+        ] {
+            assert!(climbs(rel), "{rel}");
+        }
     }
 
     #[test]
