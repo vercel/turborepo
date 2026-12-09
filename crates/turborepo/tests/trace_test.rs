@@ -4867,6 +4867,49 @@ fn a_spec_of_playwright_is_no_unknown_test() {
     );
     assert!(text.contains("packages/math"), "{text}");
 
+    // A configuration that spreads a value the trace cannot read (the export of
+    // a package that is not installed, or what a function of it returns): the
+    // spread may set `testDir`, `testMatch` or `projects`, so nothing says which
+    // files the configuration lists.
+    for (name, config) in [
+        (
+            "a spread of a package's export",
+            "import { defineConfig } from '@playwright/test';\nimport shared from \
+             '@acme/playwright-config';\n\nexport default defineConfig({ ...shared, retries: 1 \
+             });\n",
+        ),
+        (
+            "a spread of a call",
+            "import { defineConfig } from '@playwright/test';\nimport { shared } from \
+             '@acme/playwright-config';\n\nexport default defineConfig({ ...shared(), retries: 1 \
+             });\n",
+        ),
+    ] {
+        let dir = fixture("trace_jest");
+        playwright(dir.path(), "app");
+        script(dir.path(), "app", ",\n    \"e2e\": \"playwright test\"");
+        fs::write(dir.path().join("packages/app/playwright.config.ts"), config).unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "--quiet", "-m", name]);
+        assert_eq!(unknown(dir.path(), &[]), [SPEC, STRAY], "{name}");
+        let output = trace(
+            dir.path(),
+            &[
+                "affected",
+                "--changed",
+                "packages/math/src/mul.js",
+                "--explain",
+                STRAY,
+            ],
+        );
+        let text = stdout(&output);
+        assert!(
+            text.contains("not taken for a spec of Playwright")
+                && text.contains("could not be read in full"),
+            "{name}: {text}"
+        );
+    }
+
     // A script of the package that starts tests of no known runner.
     let dir = fixture("trace_jest");
     playwright(dir.path(), "app");

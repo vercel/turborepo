@@ -579,12 +579,16 @@ impl PlaywrightSpecs {
             // was read: the projects, and each one's `testDir`, `testMatch` and
             // `testIgnore`. A value of another field that was not read (`use`,
             // `webServer`, `workers`) changes no list. A problem that names no
-            // field is one of the configuration as a whole.
+            // field is one of the configuration as a whole. One problem behind
+            // several fields names them all (`globalSetup, testDir, testMatch`
+            // for a spread that was not read).
             let decides = |u: &turborepo_trace_frameworks::FrameworkUncertainty| {
-                u.field.as_deref().is_none_or(|f| {
-                    ["projects", "testDir", "testMatch", "testIgnore"]
-                        .iter()
-                        .any(|d| f == *d || f.ends_with(&format!(".{d}")))
+                u.field.as_deref().is_none_or(|fields| {
+                    fields.split(", ").any(|f| {
+                        ["projects", "testDir", "testMatch", "testIgnore"]
+                            .iter()
+                            .any(|d| f == *d || f.ends_with(&format!(".{d}")))
+                    })
                 })
             };
             let unread = inputs
