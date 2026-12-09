@@ -23,7 +23,8 @@
 //! when it selects every test.
 //!
 //! The selection is made once for the run, for the frameworks of the tasks
-//! it can narrow. `TURBO_AFFECTED_TESTS=0` switches all of it off for a run.
+//! it can narrow. `TURBO_AFFECTED_TESTS=0` switches all of it off for a run,
+//! a selection of the user's included: no task is handed one.
 //!
 //! The changes are those `turbo trace affected` reads without arguments: from
 //! `TURBO_SCM_BASE` (else the base of the pull request in GitHub Actions,
@@ -42,6 +43,7 @@ use turborepo_run::affected_tests::{
 };
 use turborepo_task_id::TaskId;
 use turborepo_trace::{AffectedRequest, Changes, Packages, Repo};
+use turborepo_types::affected_tests_switched_off as switched_off;
 
 use super::affected_test_runners;
 
@@ -49,15 +51,11 @@ use super::affected_test_runners;
 const CARGO_TEST: &str = "cargo-test";
 
 /// The environment variable that switches the narrowing off for a run:
-/// with `0`, `false` or `off`, every task runs every test.
-const SWITCH: &str = "TURBO_AFFECTED_TESTS";
-
-/// Whether `value`, the value of [`SWITCH`], switches the narrowing off.
-fn switched_off(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        ["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
-    })
-}
+/// with `0`, `false` or `off`, every task runs every test. A selection of
+/// the user's (`TURBO_TRACE_SELECTION`) is then not part of a task's hash,
+/// and it does not reach the task either: the run withholds the variable
+/// from every task, in every environment mode.
+const SWITCH: &str = turborepo_types::AFFECTED_TESTS_SWITCH_ENV_VAR;
 
 /// Narrows test tasks with the selection of `turbo trace affected`.
 pub(crate) struct TraceAffectedTests {

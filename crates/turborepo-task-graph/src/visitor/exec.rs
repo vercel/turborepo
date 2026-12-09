@@ -137,6 +137,16 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
                 turborepo_types::TEST_SELECTION_ENV_VAR.to_owned(),
                 selection.path.clone(),
             );
+        } else if turborepo_types::affected_tests_switched_off(
+            std::env::var(turborepo_types::AFFECTED_TESTS_SWITCH_ENV_VAR)
+                .ok()
+                .as_deref(),
+        ) {
+            // The run is one of every test, and no document is part of a
+            // task's hash: a selection of the user's must not reach a
+            // runner either, in loose mode or through `passThroughEnv`, or
+            // the result of some tests would be cached as that of all.
+            execution_env.remove(turborepo_types::TEST_SELECTION_ENV_VAR);
         }
         // Overlay only managed values AFTER normal strict/loose filtering.
         // Lookup sees the same freshly validated PATH as the task process.

@@ -1203,6 +1203,73 @@ fn a_result_of_the_users_selection_is_no_cache_hit_for_a_full_run() {
     );
 }
 
+/// `TURBO_AFFECTED_TESTS=0` makes a run of every test: no document is part
+/// of a task's hash. A selection of the user's (`TURBO_TRACE_SELECTION`)
+/// must then not reach the runner, in loose environment mode or through
+/// `passThroughEnv`, or the result of some of the tests would be replayed
+/// for a run of all of them.
+#[test]
+fn the_switch_withholds_the_users_selection_from_the_runner() {
+    for pass_through in [false, true] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        let mut args = vec!["run", "test", "--filter=math"];
+        if pass_through {
+            replace(
+                dir,
+                "turbo.json",
+                "\"test\": {}",
+                "\"test\": { \"passThroughEnv\": [\"TURBO_TRACE_SELECTION\"] }",
+            );
+            commit(dir);
+        } else {
+            args.push("--env-mode=loose");
+        }
+        let document = cache_home(dir).join("selection.json");
+        write(
+            dir,
+            ".git/trace-cache-home/selection.json",
+            "{\"version\":1,\"runAll\":false,\"runWhole\":[],\"files\":[\"packages/math/test/add.\
+             test.js\"],\"unselected\":[\"packages/math/test/mul.test.js\"],\"total\":2}\n",
+        );
+        let run = |env: &[(&str, &str)]| {
+            let output = turbo(dir, &args, env);
+            let log = combined(&output);
+            assert!(output.status.success(), "run failed: {log}");
+            log
+        };
+
+        // Without the switch the runner reads the user's selection.
+        let narrowed = run(&[("TURBO_TRACE_SELECTION", document.to_str().unwrap())]);
+        assert!(
+            narrowed.contains("\"unselected\":[\"packages/math/test/mul.test.js\"]"),
+            "pass_through={pass_through}: {narrowed}"
+        );
+        let switched = run(&[
+            ("TURBO_TRACE_SELECTION", document.to_str().unwrap()),
+            ("TURBO_AFFECTED_TESTS", "0"),
+        ]);
+        assert!(
+            switched.contains("cache miss"),
+            "pass_through={pass_through}: {switched}"
+        );
+        assert!(
+            switched.contains("runner=jest dir=math selection=none"),
+            "the runner is handed no selection: pass_through={pass_through}: {switched}"
+        );
+        // The same files and every test: the same run.
+        let full = run(&[("TURBO_AFFECTED_TESTS", "0")]);
+        assert!(
+            full.contains("cache hit"),
+            "pass_through={pass_through}: {full}"
+        );
+        assert!(
+            full.contains("runner=jest dir=math selection=none"),
+            "pass_through={pass_through}: {full}"
+        );
+    }
+}
+
 /// The test files that the document of `task` lists as not selected, in a
 /// dry run of `turbo run test` with `env`: the files its runner drops. Empty
 /// when the task is handed no document.

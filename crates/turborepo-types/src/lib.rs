@@ -1139,6 +1139,19 @@ pub struct TestSelection {
 /// The environment variable that names a task's [`TestSelection`] document.
 pub const TEST_SELECTION_ENV_VAR: &str = "TURBO_TRACE_SELECTION";
 
+/// The environment variable that switches the selection of affected tests
+/// off for a run: with `0`, `false`, `off` or `no`, every task runs every
+/// test, and no task is handed a [`TestSelection`], the run's or the user's.
+pub const AFFECTED_TESTS_SWITCH_ENV_VAR: &str = "TURBO_AFFECTED_TESTS";
+
+/// Whether `value`, the value of [`AFFECTED_TESTS_SWITCH_ENV_VAR`], switches
+/// the selection of affected tests off.
+pub fn affected_tests_switched_off(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        ["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
+    })
+}
+
 /// A task's resolved `command` override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskCommandOverride {
