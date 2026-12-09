@@ -1655,6 +1655,37 @@ describe("what the selection does not follow, in a run", () => {
     expect(unreadModule(undefined, reading())).toBeUndefined();
   });
 
+  it("is a reporter that is a package of the workspace, by its name", () => {
+    file("packages/reporter/package.json", '{"name":"@repo/reporter"}');
+    file("packages/reporter/index.js");
+    file("packages/reporter/dot.js");
+    file("node_modules/jest-junit/package.json", '{"name":"jest-junit"}');
+    file("node_modules/jest-junit/index.js");
+    mkdirSync(join(repo, "node_modules/@repo"), { recursive: true });
+    symlinkSync(
+      join(repo, "packages/reporter"),
+      join(repo, "node_modules/@repo/reporter")
+    );
+    // The runner finds the package through its link, in the repository.
+    expect(unreadModule(["default", "@repo/reporter"], reading())).toBe(
+      "packages/reporter/index.js"
+    );
+    expect(
+      unreadModule([["@repo/reporter/dot.js", { file: "out.txt" }]], reading())
+    ).toBe("packages/reporter/dot.js");
+    // A file of the package that is not there: the package.
+    expect(unreadModule("@repo/reporter/other", reading())).toBe(
+      "packages/reporter"
+    );
+    // The selection read it; an installed package; a name of the runner.
+    expect(
+      unreadModule(
+        ["@repo/reporter", "jest-junit", "default", "dot", "verbose"],
+        reading(["packages/reporter/index.js"])
+      )
+    ).toBeUndefined();
+  });
+
   it("is a module that code in a string of the configuration imports", () => {
     expect(codeImports("React")).toBeUndefined();
     expect(codeImports("important: from here on")).toBeUndefined();

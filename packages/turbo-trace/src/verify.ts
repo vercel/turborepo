@@ -980,8 +980,10 @@ export function unread(
  * a directory of the repository which the selection did not read:
  * `undefined` when there is none. The runner loads such a module into its
  * own process, where it can fail the run for a test's result, and a name
- * the runner knows (`default`) or an installed package is neither. The
- * options of a module are not looked at: they say where it writes.
+ * the runner knows (`default`) or an installed package is neither; a
+ * package of the workspace, which the runner finds through its link in
+ * `node_modules`, is a file of the repository. The options of a module are
+ * not looked at: they say where it writes.
  */
 export function unreadModule(
   modules: unknown,
@@ -992,14 +994,62 @@ export function unreadModule(
     if (typeof module !== "string") {
       continue;
     }
-    const missed = namedPaths(module, reading).find(
+    const paths = namedPaths(module, reading);
+    const missed = paths.find(
       ({ path, directory }) => directory || !reading.inputs.has(path)
     );
     if (missed) {
       return missed.path || ".";
     }
+    const linked = paths.length === 0 ? linkedModule(module, reading) : [];
+    if (linked.length > 0) {
+      return linked[0];
+    }
   }
   return undefined;
+}
+
+/**
+ * The files of the repository that the runner takes for the package
+ * request `request` (`@repo/reporter`, `tools/reporter`) and that the
+ * selection did not read: a package of the workspace is linked into
+ * `node_modules`, and its real path is in the repository. Each place node
+ * can take the package from counts, from each of `bases`. The file is the
+ * one node resolves the request to; a request node does not resolve is
+ * named by the directory of its package. Nothing for a path, for a URL and
+ * for an installed package.
+ */
+function linkedModule(request: string, reading: Reading): string[] {
+  if (isPath(request) || request.includes(":") || request.startsWith("<")) {
+    return [];
+  }
+  const missed: string[] = [];
+  for (const base of reading.bases) {
+    for (const place of preloadPlaces(request, base) ?? []) {
+      const directory = real(place);
+      const inside = relative(reading.root, directory);
+      if (
+        inside.startsWith("..") ||
+        isAbsolute(inside) ||
+        inside.split(sep).includes("node_modules")
+      ) {
+        continue;
+      }
+      let file = inside.split(sep).join("/") || ".";
+      try {
+        file = inRoot(
+          reading.root,
+          createRequire(join(base, "package.json")).resolve(request)
+        );
+      } catch {
+        // Not a module node finds: the package itself.
+      }
+      if (!reading.inputs.has(file) && !missed.includes(file)) {
+        missed.push(file);
+      }
+    }
+  }
+  return missed;
 }
 
 /** Every string below `value`, at any depth: `visit` returns what ends the walk. */
