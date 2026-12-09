@@ -1858,6 +1858,15 @@ mod tests {
     }
 
     #[test]
+    fn glob_validation_rejects_deeply_nested_expressions() {
+        // Validating a contributor's globs must report an error for an
+        // expression whose nesting would exhaust the stack instead of crashing.
+        let cache = GlobValidationCache::default();
+        let expression = format!("{}a{}", "{a,".repeat(10_000), "}".repeat(10_000));
+        assert!(cache.error(&expression).is_some());
+    }
+
+    #[test]
     fn glob_validation_cache_is_bounded() {
         let cache = GlobValidationCache::default();
         for i in 0..GLOB_VALIDATION_CACHE_LIMIT + 10 {
