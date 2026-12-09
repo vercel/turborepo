@@ -805,6 +805,11 @@ pub struct AffectedReport {
     pub reached_count: usize,
     /// Changes that matched no node, probe or membership.
     pub unmatched: Vec<Change>,
+    /// Changes of a node that no file of the graph reads (its only readers
+    /// are tasks and the listings of their inputs) and that is no entry of
+    /// the evaluation: a file the graph holds and knows no use of, such as
+    /// the configuration of a tool that no adapter models.
+    pub unread: Vec<Change>,
 }
 
 impl AffectedReport {

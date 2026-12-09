@@ -9,10 +9,22 @@
 //! | `cargo test --workspace --locked` | `--exclude <crate>` for every crate of the workspace without a selected test. The task does not run when no crate has one |
 //!
 //! A crate with one selected test runs all of its tests: the selection is by
-//! test file, the narrowing by crate. Every other task runs as it is. So does
-//! every task when there is nothing to select with: on a platform `turbo
-//! trace` does not support, without a change, when the changes cannot be
-//! read, when the selection fails, and when it selects every test.
+//! test file, the narrowing by crate.
+//!
+//! A script of a package keeps its command and always runs. When it starts
+//! jest or vitest and the runner loads the plugin of `@turbo/trace`, the
+//! task is handed its selected test files and the run they were selected
+//! for, which the plugin compares with its own
+//! ([`super::affected_test_runners`]).
+//!
+//! Every other task runs as it is. So does every task when there is nothing
+//! to select with: on a platform `turbo trace` does not support, without a
+//! change, when the changes cannot be read, when the selection fails, and
+//! when it selects every test.
+//!
+//! The selection is made once for the run, for the frameworks of the tasks
+//! it can narrow. `TURBO_AFFECTED_TESTS=0` switches all of it off for a run,
+//! a selection of the user's included: no task is handed one.
 //!
 //! The changes are those `turbo trace affected` reads without arguments: from
 //! `TURBO_SCM_BASE` (else the base of the pull request in GitHub Actions,
@@ -27,13 +39,23 @@ use std::{
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::affected_tests::{
-    AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
+    AffectedTests, AffectedTestsContext, InferredCommand, Narrowed, PackageScript,
 };
 use turborepo_task_id::TaskId;
 use turborepo_trace::{AffectedRequest, Changes, Packages, Repo};
+use turborepo_types::affected_tests_switched_off as switched_off;
+
+use super::affected_test_runners;
 
 /// The framework of `turbo trace` whose tests `cargo test` runs.
 const CARGO_TEST: &str = "cargo-test";
+
+/// The environment variable that switches the narrowing off for a run:
+/// with `0`, `false` or `off`, every task runs every test. A selection of
+/// the user's (`TURBO_TRACE_SELECTION`) is then not part of a task's hash,
+/// and it does not reach the task either: the run withholds the variable
+/// from every task, in every environment mode.
+const SWITCH: &str = turborepo_types::AFFECTED_TESTS_SWITCH_ENV_VAR;
 
 /// Narrows test tasks with the selection of `turbo trace affected`.
 pub(crate) struct TraceAffectedTests {
@@ -52,17 +74,20 @@ impl AffectedTests for TraceAffectedTests {
         &self,
         cx: &AffectedTestsContext<'_>,
         tasks: &[InferredCommand<'_>],
+        scripts: &[PackageScript<'_>],
     ) -> HashMap<TaskId<'static>, Narrowed> {
         let mut narrowed = HashMap::new();
+        if switched_off(env::var(SWITCH).ok().as_deref()) || turborepo_trace::supported().is_err() {
+            return narrowed;
+        }
         let cargo: Vec<&InferredCommand<'_>> = tasks
             .iter()
             .filter(|task| is_cargo_workspace_test(&task.argv))
             .collect();
-        if cargo.is_empty() || turborepo_trace::supported().is_err() {
-            return narrowed;
-        }
-
         let packages = Packages::new(cx.package_graph);
+        // Git is asked for the changes once: whether there is one, and then
+        // the selection, read the same working tree.
+        let read_changes = turborepo_trace::ChangesCache::default();
         let repo = Repo {
             root: cx.repo_root,
             cwd: &self.cwd,
@@ -70,14 +95,45 @@ impl AffectedTests for TraceAffectedTests {
             scm: cx.scm,
             root_turbo_json: cx.root_turbo_json,
             cache_dir: cx.cache_dir,
+            changes: Some(&read_changes),
         };
+        let started = std::time::Instant::now();
         let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+        let changes = Changes::Scm {
+            base: env_ref("TURBO_SCM_BASE"),
+            head: env_ref("TURBO_SCM_HEAD"),
+        };
+        // A selection of the user's: the runners read that one, and its
+        // digest says what they run. Else the scripts whose test runner
+        // applies a selection itself.
+        let runners = if let Some(path) = affected_test_runners::user_selection_path() {
+            affected_test_runners::user_selection(cx, &path, scripts, &mut narrowed);
+            Vec::new()
+        } else {
+            affected_test_runners::runner_tasks(cx, &repo, &changes, scripts)
+        };
+        tracing::debug!(
+            "affected tests: {} of {} scripts start a runner with the plugin ({:?})",
+            runners.len(),
+            scripts.len(),
+            started.elapsed()
+        );
+        if cargo.is_empty() && runners.is_empty() {
+            return narrowed;
+        }
+        // One selection for the run: the frameworks of the tasks it narrows.
+        let mut tests: Vec<String> = Vec::new();
+        if !cargo.is_empty() {
+            tests.push(CARGO_TEST.to_owned());
+        }
+        for run in runners.iter().flat_map(|task| &task.runs) {
+            if !tests.contains(&run.framework) {
+                tests.push(run.framework.clone());
+            }
+        }
         let request = AffectedRequest {
-            changes: Changes::Scm {
-                base: env_ref("TURBO_SCM_BASE"),
-                head: env_ref("TURBO_SCM_HEAD"),
-            },
-            tests: vec![CARGO_TEST.to_owned()],
+            changes,
+            tests,
             strict: false,
             packages: None,
         };
@@ -85,11 +141,13 @@ impl AffectedTests for TraceAffectedTests {
         let selection = turborepo_rayon_compat::block_in_place(|| {
             turborepo_trace::affected_by_changes(&repo, &request)
         });
+        tracing::debug!("affected tests: selection made ({:?})", started.elapsed());
         let selection = match selection {
             Ok(Some(selection)) => selection,
-            // Without a change there is nothing to select with, and asking
-            // for the tests means running them: a checkout of the default
-            // branch, a repository that is not git's, a clone without the
+            // Without a base to compare with there is nothing to select
+            // with, and asking for the tests means running them: a checkout
+            // of the default branch (the base is the commit that is checked
+            // out), a repository that is not git's, a clone without the
             // base.
             Ok(None) => return narrowed,
             Err(error) => {
@@ -98,6 +156,15 @@ impl AffectedTests for TraceAffectedTests {
             }
         };
 
+        // The base is another commit, and no file differs from it: said
+        // apart from the run without a base, which says nothing.
+        if selection.changed_paths.is_empty() && matches!(request.changes, Changes::Scm { .. }) {
+            note(
+                "affected tests: no file differs from the base of the changes, so no test is \
+                 affected by them"
+                    .to_owned(),
+            );
+        }
         for task in cargo {
             // The crates of the task's workspace: the packages with a manifest
             // below the directory of the task's package.
@@ -121,9 +188,13 @@ impl AffectedTests for TraceAffectedTests {
                     "affected tests: no test of {} is selected; it does not run",
                     task.id
                 )),
+                // An inferred command is narrowed by its arguments.
+                Narrowed::Selection(_) => {}
             }
             narrowed.insert(task.id.clone(), result);
         }
+        affected_test_runners::narrow(cx, &selection, &runners, &mut narrowed, &note);
+        tracing::debug!("affected tests: tasks narrowed ({:?})", started.elapsed());
         narrowed
     }
 }
@@ -254,9 +325,23 @@ mod tests {
             items,
             uncovered_tasks: Vec::new(),
             run_all: false,
-            run_whole: Vec::new(),
+            run_whole: Default::default(),
             unselected: Vec::new(),
+            changed_paths: Vec::new(),
+            unmatched_changes: Vec::new(),
+            unread_changes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_switch() {
+        for off in ["0", "false", "FALSE", "off", " no "] {
+            assert!(switched_off(Some(off)), "{off}");
+        }
+        for on in ["", "1", "true", "on", "yes"] {
+            assert!(!switched_off(Some(on)), "{on}");
+        }
+        assert!(!switched_off(None));
     }
 
     #[test]

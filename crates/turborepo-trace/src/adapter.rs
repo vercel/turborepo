@@ -72,6 +72,12 @@ impl Packages {
     }
 }
 
+/// The directories of the JavaScript members of `packages`, relative to the
+/// repository root.
+pub(crate) fn member_dirs(packages: &Packages) -> &[String] {
+    &packages.members
+}
+
 /// The JavaScript members of `packages` as the store's [`Members`].
 pub(crate) fn members(packages: &Packages) -> Members {
     Members(std::sync::Arc::new(ListedMembers(packages.members.clone())))
@@ -279,6 +285,26 @@ fn changed_paths(
         )),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The paths of the submodules of the repository that holds `root`, at or
+/// below `root` and relative to it: the entries of git's index that are
+/// commits of other repositories. Git lists the changes of files, and a
+/// file inside a submodule is none of this repository: a list of changed
+/// files says nothing of what a submodule holds.
+pub fn submodule_paths(root: &Path) -> Result<Vec<String>, String> {
+    // `<mode> SP <object> SP <stage> TAB <path>`
+    let entries = git(root, &["ls-files", "--stage", "-z"]).map_err(|e| format!("{e:#}"))?;
+    let mut paths: Vec<String> = entries
+        .split('\0')
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            meta.starts_with("160000 ").then(|| path.to_owned())
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 /// The status of each changed path: from its existence at each merge base of

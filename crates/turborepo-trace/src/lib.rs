@@ -44,6 +44,7 @@ mod loads;
 mod lockdiff;
 mod names;
 mod nextconfigdiff;
+mod runnertasks;
 mod rustnames;
 mod selection;
 mod services;
@@ -57,14 +58,18 @@ mod witness;
 mod workflows;
 mod xfile;
 
-pub use adapter::Packages;
+pub use adapter::{Packages, submodule_paths};
 pub use api::{
-    AffectedRequest, AffectedTest, AffectedTests, Changes, LintRequest, Reason, Repo,
+    AffectedRequest, AffectedTest, AffectedTests, Changes, ChangesCache, LintRequest, Reason, Repo,
     RunnerSelection, UncoveredTask, WhyRequest, affected, affected_by_changes, explain, lint,
     prefetch_requests, supported, why,
 };
 pub use error::Error;
 pub use graph::evict_graph;
+pub use runnertasks::{
+    FOLLOWED_MAIN_FIELDS, FOLLOWS_EVERY_CONDITION_BRANCH, RunReading, RunnerRun, Script,
+    ScriptRuns, repository_conditions, run_reading, selection_runs,
+};
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
 /// give `1` and `2` their meanings.

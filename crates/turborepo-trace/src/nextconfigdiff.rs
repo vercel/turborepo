@@ -951,6 +951,7 @@ pub fn prepare(
         seed_count: 0,
         reached_count: 0,
         unmatched: Vec::new(),
+        unread: Vec::new(),
     };
     // A loaded module that is itself modified is affected, whatever it exports (the
     // barrel rule defers a modified module to the entries that use its exports,

@@ -40,6 +40,36 @@ pub struct Repo<'a> {
     /// entries in it are no changes of the repository, as the graph
     /// directory's files are not.
     pub cache_dir: &'a AbsoluteSystemPath,
+    /// Where the changes of [`Changes::Scm`] are kept once they are read,
+    /// for a caller that asks for them more than once while the working
+    /// tree stays as it is (`turbo run`: whether there is a change, then
+    /// the selection). `None`: read for each question.
+    pub changes: Option<&'a ChangesCache>,
+}
+
+/// The changes of one [`Changes::Scm`], read once ([`Repo::changes`]). It
+/// holds what git said when it was first asked: make one for each run.
+#[derive(Debug, Default)]
+pub struct ChangesCache(std::sync::OnceLock<ReadChanges>);
+
+/// A base and a head, and the changes between them.
+type ReadChanges = (Option<String>, Option<String>, Arc<ScmChanges>);
+
+/// The changes from `base` to `head`: read from git, or those the cache of
+/// `repo` has for the same base and head.
+fn scm_source(repo: &Repo<'_>, base: Option<&str>, head: Option<&str>) -> Arc<ScmChanges> {
+    let read = || Arc::new(ScmChanges::new(repo.root, repo.scm, base, head));
+    let Some(cache) = repo.changes else {
+        return read();
+    };
+    let (of_base, of_head, source) = cache
+        .0
+        .get_or_init(|| (base.map(str::to_owned), head.map(str::to_owned), read()));
+    if of_base.as_deref() == base && of_head.as_deref() == head {
+        source.clone()
+    } else {
+        read()
+    }
 }
 
 /// Why the trace cannot read the repository's task configuration as turbo
@@ -107,14 +137,37 @@ pub struct AffectedTests {
     /// Whether every test is selected (each item is
     /// [`Reason::AllTestsChanged`]).
     pub run_all: bool,
-    /// The directories of the packages of `uncovered_tasks`, as prefixes of
-    /// paths relative to the repository root (`packages/legacy/`; empty: the
-    /// root package, so every path), sorted.
-    pub run_whole: Vec<String>,
+    /// Per test runner ([`RUNNERS`], and any other runner an uncovered task
+    /// names), the directories below which a run of that runner must run
+    /// whole: those of the packages of the `uncovered_tasks` that may start
+    /// that runner themselves, as prefixes of paths relative to the
+    /// repository root (`packages/legacy/`; empty: the root package, so every
+    /// path), sorted. A task that names its runner (`playwright test`) counts
+    /// for that runner alone; one that does not counts for every runner. A
+    /// task that is uncovered through a script of another package that it
+    /// runs (`turbo run e2e`) counts for that package, not for its own.
+    pub run_whole: BTreeMap<String, Vec<String>>,
     /// The test files the trace knows and did not select, sorted. Not part of
     /// `--json`; a file that is neither here nor in `items` is one the trace
     /// knows nothing about.
     pub unselected: Vec<String>,
+    /// The paths of the changed files the selection was made for, as the
+    /// change source lists them. Not part of `--json`; empty when every test
+    /// is selected because the changes could not be read.
+    #[serde(skip)]
+    pub changed_paths: Vec<String>,
+    /// Those of the changed files that the graph knows no reader of: no
+    /// node, no probe and no membership matched them. A documentation file
+    /// is one, and so is the configuration of a tool the trace does not
+    /// model. Not part of `--json`.
+    #[serde(skip)]
+    pub unmatched_changes: Vec<String>,
+    /// Those of the changed files that the graph holds as a file nothing
+    /// reads: a source file without an importer that is no test (a tool's
+    /// configuration in code, a script, an entry point). Not part of
+    /// `--json`.
+    #[serde(skip)]
+    pub unread_changes: Vec<String>,
 }
 
 impl AffectedTests {
@@ -128,7 +181,7 @@ impl AffectedTests {
     /// the same answer as `items` and `uncovered_tasks`, by path only.
     pub fn for_runners(&self) -> RunnerSelection {
         RunnerSelection {
-            version: 1,
+            version: RUNNERS_VERSION,
             run_all: self.run_all,
             run_whole: self.run_whole.clone(),
             files: self.items.iter().map(|t| t.path.clone()).collect(),
@@ -138,10 +191,18 @@ impl AffectedTests {
     }
 }
 
-/// What `turbo trace affected --for-runners` prints. A runner's plugin drops a
-/// test file only when it is in `unselected` and below no `run_whole` prefix,
-/// and nothing when `run_all` is set: a file the trace does not know always
-/// runs.
+/// The version of the `--for-runners` document. Version 2: `runWhole` is
+/// keyed by runner (version 1: one list for every runner).
+pub const RUNNERS_VERSION: u32 = 2;
+
+/// The runners whose test files `turbo trace` lists, so the runners a plugin
+/// can filter: each has an entry in [`RunnerSelection::run_whole`].
+pub const RUNNERS: &[&str] = &["jest", "vitest", "node-test", "gotest", "cargo-test"];
+
+/// What `turbo trace affected --for-runners` prints. The plugin of a runner
+/// drops a test file only when it is in `unselected` and below no prefix of
+/// its runner's `run_whole` list, and nothing when `run_all` is set or the
+/// list of its runner is missing: a file the trace does not know always runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerSelection {
@@ -149,10 +210,13 @@ pub struct RunnerSelection {
     pub version: u32,
     /// Every test must run.
     pub run_all: bool,
-    /// Directory prefixes (relative to the repository root, ending in `/`;
-    /// empty: everything) whose tests all run: a task there starts tests the
-    /// trace cannot map to files.
-    pub run_whole: Vec<String>,
+    /// Per runner (`jest`, `vitest`, ...), the directory prefixes (relative to
+    /// the repository root, ending in `/`; empty: everything) below which a
+    /// run of that runner runs every test: a task there may start that runner
+    /// in a way the trace cannot map to files. A task that starts another
+    /// runner (a Playwright script next to a jest script) is not in the list
+    /// of this one: the plugin of a runner filters that runner's own runs.
+    pub run_whole: BTreeMap<String, Vec<String>>,
     /// The selected test files, relative to the repository root.
     pub files: Vec<String>,
     /// The known test files that are not selected.
@@ -349,16 +413,21 @@ fn selection(mut cmd: AffectedCmd) -> Result<Document, Error> {
 /// to `head`, or to the working tree: turbo's `SCM::changed_files` lists
 /// them (from the merge base to `head`, and from `head` to the working tree),
 /// with the status layer of [`ScmChanges`]. An error here, or later in the
-/// diff, selects every test. Returns the number of changed files.
+/// diff, selects every test. Returns the paths of the changed files.
 fn scm_changes(
     repo: &Repo<'_>,
     cmd: &mut AffectedCmd,
     base: Option<&str>,
     head: Option<&str>,
-) -> Result<usize, String> {
-    let source = ScmChanges::new(repo.root, repo.scm, base, head);
-    let changed = source.changes()?.changes.len();
-    cmd.change_source = Some(Arc::new(source));
+) -> Result<Vec<String>, String> {
+    let source = scm_source(repo, base, head);
+    let changed = source
+        .changes()?
+        .changes
+        .iter()
+        .map(|change| change.path.clone())
+        .collect();
+    cmd.change_source = Some(source);
     Ok(changed)
 }
 
@@ -377,6 +446,56 @@ pub fn prefetch_requests(
         }
         Changes::Files(_) => Vec::new(),
     }
+}
+
+/// Whether [`affected_by_changes`] can make a selection of `changes`:
+/// `false` only when they are read, there is none, and the base they are
+/// read against is the commit they are read for ([`compares_two_commits`]).
+/// Changes that cannot be read are for [`affected_by_changes`] to report.
+/// The changed files are listed as it lists them, and nothing else is read:
+/// a caller asks this before it prepares what only a selection needs.
+pub(crate) fn has_changes(repo: &Repo<'_>, changes: &Changes) -> bool {
+    match changes {
+        Changes::Files(files) => !files.is_empty(),
+        Changes::Scm { base, head } => {
+            let source = scm_source(repo, base.as_deref(), head.as_deref());
+            source.changes().map_or(true, |list| {
+                !list.changes.is_empty() || compares_two_commits(repo, &source, head.as_deref())
+            })
+        }
+    }
+}
+
+/// Whether the base of `source` is another commit than the one its changes
+/// are read for (`head`, else `HEAD`).
+///
+/// Without a changed file there are two cases. The base is the commit that
+/// is checked out (the default branch, a build of the base itself): nothing
+/// was compared, and a caller that narrows what it runs has nothing to
+/// narrow with. Or the base is another commit and no file differs from it
+/// (a merge that brings nothing, a commit that was reverted): the
+/// comparison was made and says that no test is affected. `false` when
+/// either commit cannot be told.
+fn compares_two_commits(repo: &Repo<'_>, source: &ScmChanges, head: Option<&str>) -> bool {
+    let Some(base) = source.base() else {
+        return false;
+    };
+    let commit = |rev: &str| {
+        crate::lockdiff::git(
+            repo.root.as_std_path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ],
+        )
+        .ok()
+        .map(|out| out.trim().to_owned())
+        .filter(|out| !out.is_empty())
+    };
+    matches!((commit(&base), commit(head.unwrap_or("HEAD"))), (Some(base), Some(head)) if base != head)
 }
 
 /// Selects the tests a change affects.
@@ -431,7 +550,7 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
                 .iter()
                 .map(|f| abs(repo, f).to_string_lossy().into_owned())
                 .collect();
-            files.len()
+            files.clone()
         }
         Changes::Scm { base, head } => {
             match scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
@@ -444,8 +563,22 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
             }
         }
     };
-    if needs_change && changed == 0 {
-        return Ok(Selection::Unknown("there is no change".to_owned()));
+    if needs_change && changed.is_empty() {
+        // No changed file against another commit is a comparison that was
+        // made: no test is affected, and the selection says so.
+        let compared = match &req.changes {
+            Changes::Files(_) => false,
+            Changes::Scm { base, head } => compares_two_commits(
+                repo,
+                &scm_source(repo, base.as_deref(), head.as_deref()),
+                head.as_deref(),
+            ),
+        };
+        if !compared {
+            return Ok(Selection::Unknown(
+                "there is no change: the base is the commit that is checked out".to_owned(),
+            ));
+        }
     }
     let doc = selection(cmd)?;
     if doc.run == Run::All {
@@ -458,14 +591,13 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
             }
             return Err(Error::Failed(doc.reason.detail));
         }
-        return Ok(Selection::Tests(report(
-            repo,
-            req,
-            &doc,
-            Some(&doc.reason.detail),
-        )));
+        let mut tests = report(repo, req, &doc, Some(&doc.reason.detail));
+        tests.changed_paths = changed;
+        return Ok(Selection::Tests(tests));
     }
-    Ok(Selection::Tests(report(repo, req, &doc, None)))
+    let mut tests = report(repo, req, &doc, None);
+    tests.changed_paths = changed;
+    Ok(Selection::Tests(tests))
 }
 
 /// Every test, each with `AllTestsChanged { description }`.
@@ -500,7 +632,10 @@ fn report(
     let mut items = Vec::new();
     let mut uncovered = Vec::new();
     let mut unselected = Vec::new();
-    let mut run_whole = Vec::new();
+    let mut run_whole: BTreeMap<String, Vec<String>> = RUNNERS
+        .iter()
+        .map(|runner| ((*runner).to_owned(), Vec::new()))
+        .collect();
     // The scripts that start tests, by the directory of their package.
     let mut scripts: BTreeMap<&str, Vec<&crate::selection::Task>> = BTreeMap::new();
     for t in doc.packages.iter().flat_map(|pkg| &pkg.tasks) {
@@ -631,10 +766,29 @@ fn report(
                     package: package.clone(),
                     description: why.clone(),
                 });
-                run_whole.push(match pkg.dir.as_str() {
+                // The launch that can't be mapped is one of the task's own package:
+                // the runs below its directory are whole. A launch of a script of
+                // another package that the task runs counts there, for that script.
+                let Some(named) = &t.unmapped_here else {
+                    continue;
+                };
+                let prefix = match pkg.dir.as_str() {
                     "." | "" => String::new(),
                     dir => format!("{dir}/"),
-                });
+                };
+                // The task names the runners it starts: their runs are whole there.
+                // It names none: a run of any runner may be the task's.
+                let runners: Vec<&str> = if named.is_empty() {
+                    RUNNERS.to_vec()
+                } else {
+                    named.iter().map(String::as_str).collect()
+                };
+                for runner in runners {
+                    run_whole
+                        .entry(runner.to_owned())
+                        .or_default()
+                        .push(prefix.clone());
+                }
             }
         }
     }
@@ -644,8 +798,10 @@ fn report(
     items.dedup_by(|a, b| a.path == b.path && a.framework == b.framework);
     uncovered.sort_by(|a, b| a.task.cmp(&b.task));
     uncovered.dedup();
-    run_whole.sort();
-    run_whole.dedup();
+    for prefixes in run_whole.values_mut() {
+        prefixes.sort();
+        prefixes.dedup();
+    }
     // A file selected for one package and not for another is selected.
     unselected.retain(|p| items.binary_search_by(|i| i.path.as_str().cmp(p)).is_err());
     unselected.sort();
@@ -656,6 +812,9 @@ fn report(
         run_all: all.is_some(),
         run_whole,
         unselected,
+        changed_paths: Vec::new(),
+        unmatched_changes: doc.unmatched.clone(),
+        unread_changes: doc.unread.clone(),
     }
 }
 

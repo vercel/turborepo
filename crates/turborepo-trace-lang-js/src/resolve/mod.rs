@@ -145,6 +145,7 @@ mod overlay;
 mod tsconfig;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -299,6 +300,14 @@ pub struct JsResolver {
     /// Resolvers for `--all-conditions` and `module-sync`, by `(conditions,
     /// system is CJS, is TS)`.
     cond_variants: DashMap<(Vec<String>, bool, bool), Oxc>,
+    /// [`turborepo_trace_core::TraceOptions::first_party_branches`].
+    first_party_branches: bool,
+    /// The condition sets that reach each branch of the `exports` and of the
+    /// `imports` of a first-party manifest ([`JsResolver::every_branch`]).
+    branch_sets: DashMap<PathBuf, Arc<[Vec<Vec<String>>; 2]>>,
+    /// What each first-party manifest says of entry files besides `exports`
+    /// ([`JsResolver::every_main_field`]).
+    entry_fields: DashMap<PathBuf, Arc<EntryFields>>,
     /// `browser` is one of the conditions: apply `package.json` `browser`
     /// remappings.
     browser: bool,
@@ -406,6 +415,9 @@ impl JsResolver {
             reported_configs: DashMap::new(),
             workspace_roots: DashMap::new(),
             cond_variants: DashMap::new(),
+            first_party_branches: trace.first_party_branches,
+            branch_sets: DashMap::new(),
+            entry_fields: DashMap::new(),
             browser,
         }
     }
@@ -1077,6 +1089,15 @@ impl JsResolver {
         if self.all_conditions && is_package_spec(spec) {
             self.other_conditions(spec, system, cx, &mut res);
         }
+        if self.first_party_branches
+            && matches!(r.base, Base::FileDir)
+            && (is_package_spec(spec) || spec.starts_with('#'))
+        {
+            self.every_branch(spec, system, cx, &mut res);
+        }
+        if self.first_party_branches && matches!(r.base, Base::FileDir) {
+            self.every_main_field(spec, cx, &mut res);
+        }
         if (is_package_spec(spec) || spec.starts_with('#'))
             && res.targets.iter().any(|t| matches!(t, Target::File(_)))
             && self.mentions_module_sync(spec, &res, cx)
@@ -1163,6 +1184,292 @@ impl JsResolver {
                 }
             }
         }
+    }
+
+    /// A first-party package with conditions in its `exports` (or, for a
+    /// `#name`, in the `imports` of the importing file's package) has one file
+    /// per condition branch, and which branch a run takes is decided where the
+    /// resolver does not look: a jest environment (`jsdom` adds `browser`), its
+    /// `customExportConditions`, a docblock of the test file, vite's
+    /// `resolve.conditions`, `node --conditions`. A reference to such a package
+    /// therefore depends on the file behind **every** branch: `spec` is
+    /// resolved once more for each chain of conditions that leads to a target,
+    /// and each result is added. An installed package is not expanded: its
+    /// files change with the lockfile. A branch behind `types` is taken by the
+    /// type checker only: its file is added when it is in the tree, and not
+    /// looked for when it is not (a declaration that a build writes).
+    fn every_branch(&self, spec: &str, system: System, cx: &ResolveCx<'_>, res: &mut Resolution) {
+        let fs = cx.fs;
+        let imports = spec.starts_with('#');
+        let manifest = record::pause(|| {
+            if in_node_modules(fs, cx.from_path) {
+                return None;
+            }
+            if imports {
+                return self.nearest_package_json_memo(fs, cx.from_dir);
+            }
+            match assets::find_package_dir(cx, cx.from_dir, package_name(spec)) {
+                Some(dir) => (!self.is_third_party(&dir.join("package.json"), cx))
+                    .then(|| Arc::from(dir.join("package.json"))),
+                // A package that names itself.
+                None => self.nearest_package_json_memo(fs, cx.from_dir),
+            }
+        });
+        let Some(manifest) = manifest else { return };
+        let sets = match self.branch_sets.get(&*manifest) {
+            Some(s) => s.clone(),
+            None => {
+                let pj = record::pause(|| fs.read_manifest(&manifest))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                let of = |field: &str| {
+                    let mut out = Vec::new();
+                    if let Some(v) = pj.as_ref().and_then(|pj| pj.get(field)) {
+                        condition_chains(v, &mut Vec::new(), &mut out);
+                    }
+                    out.sort();
+                    out.dedup();
+                    // No condition anywhere: the one resolution is the only one.
+                    if out.iter().all(|c: &Vec<String>| c.is_empty()) {
+                        out.clear();
+                    }
+                    out
+                };
+                let s = Arc::new([of("exports"), of("imports")]);
+                self.branch_sets.insert(manifest.to_path_buf(), s.clone());
+                s
+            }
+        };
+        let ts = is_ts_file(cx.from_path);
+        let cjs = system == System::Cjs;
+        // As the reference itself is resolved: an alias of the governing config
+        // names the same file under every condition.
+        let governing = self.governing(cx);
+        let at = || At::File(cx.from_dir, governing.as_deref());
+        for set in &sets[usize::from(imports)] {
+            let key = (set.clone(), cjs, ts);
+            if !self.cond_variants.contains_key(&key) {
+                let mut o = self.oxc(system, cx.from_path).options().clone();
+                o.condition_names = set.clone();
+                let v = self.oxc[0][0].clone_with_options(o);
+                self.cond_variants.entry(key.clone()).or_insert(v);
+            }
+            let Some(oxc) = self.cond_variants.get(&key) else {
+                continue;
+            };
+            // `types` is the type checker's condition and no run's. Its branch is a
+            // declaration: one that is in the tree is followed with the types; one
+            // that a build writes is not looked for (the lookup would tie every
+            // importer to that build, and the source it is made from is behind
+            // the other branches).
+            let found = if set.iter().any(|c| c == "types") {
+                record::pause(|| oxc_resolve(&oxc, at(), spec, cx))
+            } else {
+                oxc_resolve(&oxc, at(), spec, cx)
+            };
+            let Ok(found) = found else { continue };
+            self.add_file_target(&normalize(found.path()), cx, res);
+        }
+    }
+
+    /// A first-party package without `exports` is entered through a field of
+    /// its manifest, and which field a run takes is decided by the runner:
+    /// node and jest take `main`, a bundler takes the first of a list of its
+    /// configuration that the manifest has (vite's `resolve.mainFields`:
+    /// `browser`, `module`, `jsnext:main`, `jsnext`). A reference to the name
+    /// of such a package, or to its directory by a path, therefore depends on
+    /// the file behind **each** of [`FIRST_PARTY_MAIN_FIELDS`] that the
+    /// manifest has. So does a reference to a directory inside such a package
+    /// that has a manifest of its own (`math/fast`, with
+    /// `math/fast/package.json`): node, jest and bundlers enter a directory
+    /// through its manifest wherever it is.
+    ///
+    /// A `browser` field that is an object replaces files and modules of the
+    /// package for a run that takes that field: a reference from a first-party
+    /// file also depends on what the object puts in the place of the file it
+    /// resolves to, and of the module it names. An installed package is not
+    /// expanded: its files change with the lockfile.
+    fn every_main_field(&self, spec: &str, cx: &ResolveCx<'_>, res: &mut Resolution) {
+        let fs = cx.fs;
+        if record::pause(|| in_node_modules(fs, cx.from_path)) {
+            return;
+        }
+        // The entry of a package, by each field: of the package that a link of
+        // the package manager leads to, of a directory with a manifest of its
+        // own inside such a package (`math/fast`), and of a directory with a
+        // manifest that a path names (a workspace that is not installed is
+        // entered that way, from a file of the package the lockfile links).
+        // `Err`: the request is none of these, or its package is not found by
+        // its name.
+        let named: Result<Option<PathBuf>, ()> = record::pause(|| {
+            if is_package_spec(spec) {
+                let name = package_name(spec);
+                let dir = assets::find_package_dir(cx, cx.from_dir, name).ok_or(())?;
+                let manifest = dir.join("package.json");
+                if self.is_third_party(&manifest, cx) {
+                    return Ok(None);
+                }
+                // The files of the package by their real paths.
+                let manifest = fs.canonicalize(&manifest).path.to_path_buf();
+                if name == spec {
+                    return Ok(Some(manifest));
+                }
+                let sub = spec[name.len()..].trim_start_matches('/');
+                let inner = manifest
+                    .parent()
+                    .map(|dir| normalize(&dir.join(sub)).join("package.json"));
+                Ok(inner.filter(|inner| fs.is_file(inner)))
+            } else if spec.starts_with('.') {
+                let manifest = normalize(&cx.from_dir.join(spec)).join("package.json");
+                Ok(fs.is_file(&manifest).then_some(manifest))
+            } else {
+                Err(())
+            }
+        });
+        let unknown = named.is_err();
+        let mut entered: Vec<PathBuf> = named.ok().flatten().into_iter().collect();
+        // A directory with a manifest that is reached another way (an alias,
+        // an absolute path, a package that is not installed): the reference
+        // resolved to the file its manifest names as the entry. A reference
+        // that names that file itself (`@fast/main`) is none.
+        if unknown && !spec.starts_with('#') {
+            let named = spec.rsplit(['/', '\\']).next().unwrap_or(spec);
+            let named = named.rsplit_once('.').map_or(named, |(stem, _)| stem);
+            let files: Vec<PathBuf> = res
+                .targets
+                .iter()
+                .filter_map(|t| match t {
+                    Target::File(id) => cx.interner.try_path(*id).map(|p| p.to_path_buf()),
+                    _ => None,
+                })
+                .collect();
+            for file in files {
+                let manifest = record::pause(|| {
+                    if in_node_modules(fs, &file) {
+                        return None;
+                    }
+                    self.nearest_package_json_memo(fs, file.parent()?)
+                        .map(|manifest| manifest.to_path_buf())
+                });
+                let Some(manifest) = manifest else { continue };
+                let Some(dir) = manifest.parent() else {
+                    continue;
+                };
+                let stem = file.file_stem().and_then(|stem| stem.to_str());
+                if stem == Some(named) && dir.file_name().and_then(|n| n.to_str()) != Some(named) {
+                    continue;
+                }
+                let fields = self.entry_fields_of(fs, &manifest);
+                if fields.main.is_empty() {
+                    continue;
+                }
+                let entry = normalize(&dir.join(fields.entry.as_deref().unwrap_or("index")));
+                if record::pause(|| main_field_file(fs, &entry)).as_ref() == Some(&file) {
+                    entered.push(manifest);
+                }
+            }
+        }
+        for manifest in entered {
+            let fields = self.entry_fields_of(fs, &manifest);
+            let dir = manifest.parent().unwrap_or(Path::new(""));
+            for value in &fields.main {
+                if let Some(found) = main_field_file(fs, &normalize(&dir.join(value))) {
+                    self.add_file_target(&found, cx, res);
+                }
+            }
+        }
+        if is_package_spec(spec) {
+            // The module that the importing package's `browser` object replaces.
+            let own = record::pause(|| self.nearest_package_json_memo(fs, cx.from_dir));
+            if let Some(own) = own {
+                let fields = self.entry_fields_of(fs, &own);
+                if let (Some(to), Some(dir)) = (fields.browser.get(spec), own.parent()) {
+                    let target = normalize(&dir.join(to));
+                    if fs.is_file(&target) {
+                        self.add_file_target(&target, cx, res);
+                    }
+                }
+            }
+        }
+        // The files that the `browser` object of a target's package replaces.
+        let files: Vec<PathBuf> = res
+            .targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::File(id) => cx.interner.try_path(*id).map(|p| p.to_path_buf()),
+                _ => None,
+            })
+            .collect();
+        for file in files {
+            let manifest = record::pause(|| {
+                if in_node_modules(fs, &file) {
+                    return None;
+                }
+                self.nearest_package_json_memo(fs, file.parent()?)
+            });
+            let Some(manifest) = manifest else { continue };
+            let fields = self.entry_fields_of(fs, &manifest);
+            if fields.browser.is_empty() {
+                continue;
+            }
+            let Some(dir) = manifest.parent() else {
+                continue;
+            };
+            let Ok(rel) = file.strip_prefix(dir) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy();
+            // As it is written, and without the extension.
+            let stem = rel.rsplit_once('.').map_or(&*rel, |(stem, _)| stem);
+            let keys = [
+                format!("./{rel}"),
+                rel.to_string(),
+                format!("./{stem}"),
+                stem.to_owned(),
+            ];
+            if let Some(to) = keys.iter().find_map(|k| fields.browser.get(k.as_str())) {
+                let target = normalize(&dir.join(to));
+                if fs.is_file(&target) {
+                    self.add_file_target(&target, cx, res);
+                }
+            }
+        }
+    }
+
+    /// The entry fields of the manifest at `manifest`, read once.
+    fn entry_fields_of(&self, fs: &DirCache, manifest: &Path) -> Arc<EntryFields> {
+        if let Some(found) = self.entry_fields.get(manifest) {
+            return found.clone();
+        }
+        let json = record::pause(|| fs.read_manifest(manifest))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let mut fields = EntryFields::default();
+        if let Some(json) = &json {
+            let main = json.get("main").and_then(|v| v.as_str());
+            fields.entry = main.map(str::to_owned);
+            // `exports` decide the entry of a package that has them.
+            if json.get("exports").is_none() {
+                for field in FIRST_PARTY_MAIN_FIELDS {
+                    let value = json.get(*field).and_then(|v| v.as_str());
+                    if let Some(value) =
+                        value.filter(|value| *field != "main" && Some(*value) != main)
+                    {
+                        fields.main.push(value.to_owned());
+                    }
+                }
+            }
+            if let Some(map) = json.get("browser").and_then(|v| v.as_object()) {
+                fields.browser = map
+                    .iter()
+                    .filter_map(|(from, to)| Some((from.clone(), to.as_str()?.to_owned())))
+                    .collect();
+            }
+        }
+        let fields = Arc::new(fields);
+        self.entry_fields
+            .insert(manifest.to_path_buf(), fields.clone());
+        fields
     }
 
     /// Whether the manifest that maps `spec` (the package root's for a bare
@@ -2071,6 +2378,73 @@ fn collect_conditions(v: &serde_json::Value, out: &mut Vec<String>) {
             }
         }
         serde_json::Value::Array(a) => a.iter().for_each(|v| collect_conditions(v, out)),
+        _ => {}
+    }
+}
+
+/// The manifest fields that name the entry file of a package without
+/// `exports`, each of which a reference to a first-party package follows
+/// ([`JsResolver::every_main_field`]): node's and jest's `main`, and the
+/// fields that bundlers put in front of it.
+pub const FIRST_PARTY_MAIN_FIELDS: &[&str] =
+    &["browser", "module", "jsnext:main", "jsnext", "main"];
+
+/// The extensions a file that a main field names can be written without.
+const MAIN_FIELD_EXTENSIONS: &[&str] =
+    &[".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"];
+
+/// The file that a main field names by the path `named`, as a bundler finds
+/// it: the path, with an extension, or the index of a directory.
+fn main_field_file(fs: &DirCache, named: &Path) -> Option<PathBuf> {
+    std::iter::once(named.to_path_buf())
+        .chain(MAIN_FIELD_EXTENSIONS.iter().flat_map(|extension| {
+            let mut with = named.to_path_buf().into_os_string();
+            with.push(extension);
+            [PathBuf::from(with), named.join(format!("index{extension}"))]
+        }))
+        .find(|candidate| fs.is_file(candidate))
+}
+
+/// What a manifest says of entry files besides `exports`.
+#[derive(Default)]
+struct EntryFields {
+    /// What the fields of [`FIRST_PARTY_MAIN_FIELDS`] other than `main` name,
+    /// when it is not what `main` names. Empty with `exports`.
+    main: Vec<String>,
+    /// What `main` names.
+    entry: Option<String>,
+    /// The `browser` object: what replaces a file or a module, by its key.
+    browser: HashMap<String, String>,
+}
+
+/// The chains of condition names that lead to a target in an `exports` or
+/// `imports` value: one chain per string behind at least one condition, the
+/// names of the nested condition objects on the way (subpath keys, which
+/// start with `.` or `#`, are no conditions). With exactly the names of a
+/// chain as the conditions, resolution takes that branch, unless an earlier
+/// branch needs a subset of them, and then no set of conditions reaches it.
+/// `default` always holds and is no part of a chain: the empty chain is the
+/// branch taken when no named condition holds.
+fn condition_chains(v: &serde_json::Value, chain: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match v {
+        serde_json::Value::String(_) => {
+            let mut c: Vec<String> = chain.iter().filter(|c| *c != "default").cloned().collect();
+            c.sort();
+            c.dedup();
+            out.push(c);
+        }
+        serde_json::Value::Object(m) => {
+            for (k, v) in m {
+                if k.starts_with(['.', '#']) {
+                    condition_chains(v, chain, out);
+                } else {
+                    chain.push(k.clone());
+                    condition_chains(v, chain, out);
+                    chain.pop();
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| condition_chains(v, chain, out)),
         _ => {}
     }
 }

@@ -119,6 +119,22 @@ pub struct SharedTaskSummary<T> {
     pub environment_variables: TaskEnvVarSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<TaskExecutionSummary>,
+    /// The selection of test files the run hands the task's test runner,
+    /// when it hands one over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_selection: Option<TaskTestSelectionSummary>,
+}
+
+/// The selection of test files a task's test runner reads: the tests a
+/// change can affect.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTestSelectionSummary {
+    /// The document, as the task's `TURBO_TRACE_SELECTION` names it.
+    pub path: String,
+    /// The digest of the document: the part of the task's hash that the
+    /// selection adds.
+    pub digest: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -315,6 +331,7 @@ impl From<SharedTaskSummary<TaskId<'static>>> for SharedTaskSummary<String> {
             env_mode,
             environment_variables,
             with,
+            test_selection,
             ..
         } = value;
         Self {
@@ -344,6 +361,7 @@ impl From<SharedTaskSummary<TaskId<'static>>> for SharedTaskSummary<String> {
             execution,
             env_mode,
             environment_variables,
+            test_selection,
         }
     }
 }
@@ -375,6 +393,8 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             // instead (see the task factory).
             command: _,
             added_args: _,
+            // Not part of the definition a user wrote: it shows in the hash.
+            test_selection: _,
         } = value;
 
         let mut outputs = inclusions;
@@ -653,6 +673,7 @@ mod test {
                     error: None,
                     exit_code: Some(0),
                 }),
+                test_selection: None,
             },
         };
 

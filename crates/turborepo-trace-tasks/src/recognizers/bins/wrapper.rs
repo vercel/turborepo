@@ -60,7 +60,22 @@ pub struct Scan {
     /// Whether the entry file forwards its arguments to the program named by
     /// the first one ([`super::forward`]).
     pub forwards: bool,
+    /// The files of the bin's package that a scanned file names by a path it
+    /// builds from its own location and does not import
+    /// (`path.join(__dirname, "reporter.js")`, `require.resolve("./pre.js")`,
+    /// `` `${__dirname}/pre.js` ``), with the files of the package that those
+    /// import or name in turn. A bin hands such a file to what it starts (a
+    /// reporter, a preloaded module): it is part of how the task runs.
+    pub named: Vec<PathBuf>,
 }
+
+/// Named files followed per bin ([`Scan::named`]). A bin that names more is
+/// one whose sources are not all read ([`Scan::capped`]).
+const MAX_NAMED: usize = 64;
+
+/// What stands in front of a literal that is joined to the location of its
+/// file (`path.join(__dirname, "x")`).
+const OWN_LOCATION: [&str; 3] = ["__dirname,", "import.meta.dirname,", "import.meta.url"];
 
 /// A string literal with the code right before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,11 +96,25 @@ pub struct Lexed {
     pub lits: Vec<Lit>,
     /// Code without comments; literals replaced by `""`.
     pub code: String,
+    /// The string literals inside the expressions of templates
+    /// (`` `--x=${require.resolve("./y.js")}` ``): read only for the files a
+    /// bin names ([`Scan::named`]), and no evidence of a tool.
+    pub inner: Vec<Lit>,
 }
+
+/// Templates inside the expressions of templates are read this deep. The
+/// text of a deeper expression is read without its templates: its quoted
+/// literals are still found.
+const MAX_TEMPLATE_DEPTH: usize = 16;
 
 /// Lexes JS/TS source well enough for literal scanning (no regex-literal
 /// detection).
 pub fn lex(src: &str) -> Lexed {
+    lex_expression(src, 0)
+}
+
+/// [`lex`], for the text `depth` template expressions deep.
+fn lex_expression(src: &str, depth: usize) -> Lexed {
     let b = src.as_bytes();
     let mut out = Lexed::default();
     let mut i = 0;
@@ -105,7 +134,7 @@ pub fn lex(src: &str) -> Lexed {
             i += 2;
             continue;
         }
-        if matches!(c, b'\'' | b'"' | b'`') {
+        if matches!(c, b'\'' | b'"') || (c == b'`' && depth < MAX_TEMPLATE_DEPTH) {
             let start = i + 1;
             let mut j = start;
             let mut interp = false;
@@ -120,6 +149,45 @@ pub fn lex(src: &str) -> Lexed {
                 j += 1;
             }
             let end = j.min(b.len());
+            if interp {
+                // `${__dirname}/x`: the path `./x` from the file's directory.
+                let text = &src[start..end];
+                for marker in ["${__dirname}/", "${import.meta.dirname}/"] {
+                    for (at, _) in text.match_indices(marker) {
+                        let rest = &text[at + marker.len()..];
+                        let stop = rest
+                            .find(|c: char| c.is_whitespace() || "$\"',`".contains(c))
+                            .unwrap_or(rest.len());
+                        if stop > 0 {
+                            out.inner.push(Lit {
+                                value: format!("./{}", &rest[..stop]),
+                                ctx: "__dirname,".to_string(),
+                                after: String::new(),
+                            });
+                        }
+                    }
+                }
+                // The literals of its expressions.
+                let mut from = 0;
+                while let Some(open) = text[from..].find("${").map(|at| from + at + 2) {
+                    let mut depth = 1usize;
+                    let close = text[open..]
+                        .char_indices()
+                        .find(|(_, c)| {
+                            match c {
+                                '{' => depth += 1,
+                                '}' => depth -= 1,
+                                _ => {}
+                            }
+                            depth == 0
+                        })
+                        .map_or(text.len(), |(at, _)| open + at);
+                    let expression = lex_expression(&text[open..close], depth + 1);
+                    out.inner.extend(expression.lits);
+                    out.inner.extend(expression.inner);
+                    from = close;
+                }
+            }
             if !interp {
                 let ctx_start = out.code.len().saturating_sub(48);
                 let mut cs = ctx_start;
@@ -344,6 +412,62 @@ fn relative_imports(lx: &Lexed, dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files that a lexed file in `dir` names by a path from its own
+/// location: a literal handed to `require.resolve` or `import.meta.resolve`
+/// that is a relative path, and the literals joined to `__dirname` (each
+/// literal that follows the first with a comma is one more part of the
+/// path). Only a file that is there counts.
+fn named_files(lx: &Lexed, dir: &Path) -> Vec<PathBuf> {
+    let mut out = named_by(&lx.lits, dir);
+    out.extend(named_by(&lx.inner, dir));
+    out
+}
+
+fn named_by(lits: &[Lit], dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lits.len() {
+        let l = &lits[i];
+        i += 1;
+        let relative = l.value.starts_with("./") || l.value.starts_with("../");
+        let mut path = if relative && ends_with_any(&l.ctx, &["require.resolve(", "meta.resolve("])
+        {
+            dir.join(&l.value)
+        } else if OWN_LOCATION.iter().any(|w| l.ctx.ends_with(w))
+            || (relative && ends_with_any(&l.ctx, &["new URL("]))
+        {
+            let mut path = dir.join(&l.value);
+            while let Some(next) = lits.get(i).filter(|n| n.ctx.ends_with("\"\",")) {
+                path.push(&next.value);
+                i += 1;
+            }
+            path
+        } else {
+            continue;
+        };
+        path = normal(&path);
+        if fsx::is_file(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// `path` without its `.` and `..` components.
+fn normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
 fn dedup(v: Vec<&'static str>) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for t in v {
@@ -363,6 +487,7 @@ pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
     let (mut entry_strong, mut entry_weak) = (Vec::new(), Vec::new());
     let (mut rest_strong, mut rest_weak) = (Vec::new(), Vec::new());
     let mut launch = false;
+    let mut named: Vec<PathBuf> = Vec::new();
     while let Some(f) = todo.pop() {
         if !seen.insert(f.clone()) {
             continue;
@@ -390,10 +515,35 @@ pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
         s.cwd |= reads_cwd(&lx);
         let dir = f.parent().unwrap_or(pkg_dir).to_path_buf();
         s.files.push(f);
+        named.extend(named_files(&lx, &dir));
         let mut next = relative_imports(&lx, &dir);
         next.reverse();
         todo.extend(next);
     }
+    // The files that the scanned ones name, with what those import and name:
+    // they say nothing of the tools the bin runs.
+    while let Some(f) = named.pop() {
+        if !f.starts_with(pkg_dir) || !fsx::is_file(&f) || !seen.insert(f.clone()) {
+            continue;
+        }
+        if s.named.len() >= MAX_NAMED {
+            s.capped = true;
+            break;
+        }
+        if matches!(
+            f.extension().and_then(|e| e.to_str()),
+            Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
+        ) && let Ok(bytes) = fsx::read(&f)
+        {
+            let src = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]);
+            let lx = lex(&src);
+            let dir = f.parent().unwrap_or(pkg_dir).to_path_buf();
+            named.extend(named_files(&lx, &dir));
+            named.extend(relative_imports(&lx, &dir));
+        }
+        s.named.push(f);
+    }
+    s.named.sort();
     let tiers: [(Vec<&'static str>, bool); 4] = [
         (entry_strong, false),
         (if launch { entry_weak } else { Vec::new() }, true),
@@ -415,6 +565,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_files_a_bin_names_by_a_path_from_its_own_location() {
+        let dir = std::env::temp_dir().join(format!("tt-bin-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tool/bin/run.js",
+            "const path = require('node:path');\nconst { spawnSync } = \
+             require('node:child_process');\nconst { flags } = require('../src/flags.js');\nconst \
+             reporter = path.join(__dirname, '..', 'reporters', 'summary.js');\nconst processor = \
+             `--testResultsProcessor=${require.resolve('../support/results.js')}`;\nprocess.env.\
+             NODE_OPTIONS = `--require ${__dirname}/../support/pre.js`;\nconst missing = \
+             path.join(__dirname, 'missing.js');\nconst outside = path.resolve(__dirname, \
+             '../../other/file.js');\nconst word = 'support/unused.js';\nspawnSync('jest', \
+             [`--reporters=${reporter}`, ...flags]);\n",
+        );
+        write("tool/src/flags.js", "module.exports = { flags: [] };\n");
+        write(
+            "tool/reporters/summary.js",
+            "const { format } = require('./format.js');\nconst data = \
+             require.resolve('./data.json');\n",
+        );
+        write("tool/reporters/format.js", "module.exports = {};\n");
+        write("tool/reporters/data.json", "{}\n");
+        write("tool/support/pre.js", "\n");
+        write("tool/support/results.js", "\n");
+        write("tool/support/unused.js", "\n");
+        write("other/file.js", "\n");
+        let scan = scan(&root.join("tool/bin/run.js"), &root.join("tool"));
+        let rel = |files: &[PathBuf]| -> Vec<String> {
+            files
+                .iter()
+                .map(|f| f.strip_prefix(&root).unwrap().to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(rel(&scan.files), ["tool/bin/run.js", "tool/src/flags.js"]);
+        assert_eq!(
+            rel(&scan.named),
+            [
+                "tool/reporters/data.json",
+                "tool/reporters/format.js",
+                "tool/reporters/summary.js",
+                "tool/support/pre.js",
+                "tool/support/results.js",
+            ]
+        );
+        assert_eq!(scan.tools, ["jest"]);
+        assert!(!scan.capped);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn lexer() {
         let lx = lex("// 'no'\nconst a = require('./x'); /* \"no\" */ spawn(`jest`, [`${y}`]);");
         let v: Vec<(&str, &str)> = lx
@@ -428,6 +635,21 @@ mod tests {
         assert_eq!(v[1].0, "jest");
         assert!(v[1].1.ends_with("spawn("));
         assert!(!lx.code.contains("no"));
+    }
+
+    #[test]
+    fn templates_nested_without_end_are_read_to_a_depth() {
+        // Each escaped backtick opens a template in the expression around
+        // it: as deep as the text is long.
+        let mut src = "`".to_owned();
+        src.push_str(&"${\\`".repeat(50_000));
+        src.push_str("require('./deep.js')");
+        let lx = lex(&src);
+        // The quoted literal below the depth that is read is still found.
+        assert!(lx.inner.iter().any(|l| l.value == "./deep.js"));
+        // A few levels deep, as before.
+        let lx = lex("spawn(`a ${f(\\`b ${g('./c.js')}\\`)}`)");
+        assert!(lx.inner.iter().any(|l| l.value == "./c.js"));
     }
 
     #[test]

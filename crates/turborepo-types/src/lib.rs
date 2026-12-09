@@ -1115,6 +1115,41 @@ pub struct TaskDefinition {
     // affect. Never from turbo.json, and never with an argv `command`. Part
     // of the task's hash.
     pub added_args: Vec<String>,
+
+    // The selection of test files the run hands the task's test runner: the
+    // tests a change can affect. Never from turbo.json, and never with a
+    // `command`. Its digest is part of the task's hash.
+    pub test_selection: Option<TestSelection>,
+}
+
+/// The test files of a task that a change can affect, as the run hands them
+/// to the task's test runner: a document that a plugin of the runner reads
+/// and applies. The task's command stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSelection {
+    /// The digest of the document's bytes. The document lists the test files
+    /// of this task only, so the digest changes exactly when what the task
+    /// runs does. Part of the task's hash.
+    pub digest: String,
+    /// The absolute path of the document: the value of the task's
+    /// [`TEST_SELECTION_ENV_VAR`]. Not part of the hash.
+    pub path: String,
+}
+
+/// The environment variable that names a task's [`TestSelection`] document.
+pub const TEST_SELECTION_ENV_VAR: &str = "TURBO_TRACE_SELECTION";
+
+/// The environment variable that switches the selection of affected tests
+/// off for a run: with `0`, `false`, `off` or `no`, every task runs every
+/// test, and no task is handed a [`TestSelection`], the run's or the user's.
+pub const AFFECTED_TESTS_SWITCH_ENV_VAR: &str = "TURBO_AFFECTED_TESTS";
+
+/// Whether `value`, the value of [`AFFECTED_TESTS_SWITCH_ENV_VAR`], switches
+/// the selection of affected tests off.
+pub fn affected_tests_switched_off(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        ["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
+    })
 }
 
 /// A task's resolved `command` override.
@@ -1150,6 +1185,7 @@ impl Default for TaskDefinition {
             experimental_ci: Default::default(),
             command: Default::default(),
             added_args: Default::default(),
+            test_selection: Default::default(),
         }
     }
 }
@@ -1557,6 +1593,13 @@ pub trait TaskDefinitionHashInfo {
     fn added_args(&self) -> &[String] {
         &[]
     }
+    /// Returns the digest of the selection of test files the run hands the
+    /// task's test runner. Participates in the task hash: a task that runs
+    /// some of its tests must not share a hash with the task that runs all
+    /// of them, nor with one that runs others.
+    fn test_selection(&self) -> Option<&str> {
+        None
+    }
     /// Returns the resolved experimental CI configuration, if any.
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig>;
     /// Returns the pass-through environment variables
@@ -1580,6 +1623,12 @@ impl TaskDefinitionHashInfo for TaskDefinition {
 
     fn added_args(&self) -> &[String] {
         &self.added_args
+    }
+
+    fn test_selection(&self) -> Option<&str> {
+        self.test_selection
+            .as_ref()
+            .map(|selection| selection.digest.as_str())
     }
 
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig> {

@@ -123,6 +123,7 @@ const MODELLED_FIELDS: &[&str] = &[
     "testEnvironment",
     "transform",
     "snapshotResolver",
+    "snapshotSerializers",
     "resolver",
     "testRunner",
     "preset",
@@ -195,7 +196,10 @@ impl Framework for Jest {
     }
 
     fn load(&self, config: &Path) -> FrameworkInputs {
-        load_config(config)
+        let mut inputs = load_config(config);
+        // What the scripts that start this configuration's runs add to them.
+        crate::cmdline::apply(self, config, &load_config, &mut inputs);
+        inputs
     }
 
     fn test_inputs(
@@ -724,6 +728,8 @@ fn build_project(
         InputRole::SnapshotResolver,
         &mut global,
     );
+    // Loaded into every test file, like a setup file.
+    add(r, "snapshotSerializers", InputRole::SetupFile, &mut global);
     add(r, "resolver", InputRole::Resolver, &mut global);
     add(r, "testRunner", InputRole::TestRunner, &mut global);
     // A custom resolver decides resolution. One that is the default resolver with
@@ -848,6 +854,10 @@ fn build_project(
                 other => r.report_unknown("transform", other),
             }
         }
+    }
+    // Reporters that are files of the repository.
+    for field in ["reporters", "testResultsProcessor"] {
+        crate::common::add_reporters(r.get(field).as_ref(), &root, &mut global);
     }
     // Resolution.
     let mut resolution = ResolutionOverrides {

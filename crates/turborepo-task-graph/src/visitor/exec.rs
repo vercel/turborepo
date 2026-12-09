@@ -40,7 +40,6 @@ pub struct ExecContextFactory<'a, R: TaskGraphRunOpts> {
     visitor: &'a Visitor<'a, R>,
     errors: Arc<Mutex<Vec<TaskError>>>,
     manager: ProcessManager,
-    #[allow(dead_code)]
     engine: &'a Arc<Engine>,
     command_factory: CommandFactory<'a>,
 }
@@ -125,6 +124,30 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
     ) -> Result<Option<ExecContext>, super::Error> {
         let task_id_for_display = self.visitor.display_task_id(&task_id);
         self.populate_env(&mut execution_env, &task_hash, &task_access);
+        // The selection of test files the run hands the task's test runner.
+        // Like TURBO_HASH it is set after Strict Mode filtering, so the task
+        // needs no `env` for it, and it replaces a value of the user's: the
+        // task's hash holds the digest of this document.
+        if let Some(selection) = self
+            .engine
+            .task_definition(&task_id)
+            .and_then(|definition| definition.test_selection.as_ref())
+        {
+            execution_env.insert(
+                turborepo_types::TEST_SELECTION_ENV_VAR.to_owned(),
+                selection.path.clone(),
+            );
+        } else if turborepo_types::affected_tests_switched_off(
+            std::env::var(turborepo_types::AFFECTED_TESTS_SWITCH_ENV_VAR)
+                .ok()
+                .as_deref(),
+        ) {
+            // The run is one of every test, and no document is part of a
+            // task's hash: a selection of the user's must not reach a
+            // runner either, in loose mode or through `passThroughEnv`, or
+            // the result of some tests would be cached as that of all.
+            execution_env.remove(turborepo_types::TEST_SELECTION_ENV_VAR);
+        }
         // Overlay only managed values AFTER normal strict/loose filtering.
         // Lookup sees the same freshly validated PATH as the task process.
         if let Some(tools) = &self.visitor.managed_environment {

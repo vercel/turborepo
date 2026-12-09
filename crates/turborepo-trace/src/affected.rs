@@ -1107,6 +1107,16 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
             &|p| steer.is_steering(p),
             &mut wf,
         );
+        // Tasks whose definition in a turbo config changed select the tests they
+        // start.
+        crate::workflows::turbo_effects(
+            &g,
+            &root,
+            &kept,
+            git.as_ref(),
+            &|p| steer.is_steering(p),
+            &mut wf,
+        );
         wf
     };
     turborepo_trace_core::timing::mark("affected: workflows");
@@ -1810,6 +1820,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
                         seed_count: report.seed_count,
                         reached_count: report.reached_count,
                         unmatched: Vec::new(),
+                        unread: Vec::new(),
                     };
                     turborepo_trace_graph::output::write_affected_explain(&dg, &single, out)?;
                     // Which exports changed, and which file reads one of them.
