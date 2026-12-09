@@ -102,9 +102,19 @@ pub struct Lexed {
     pub inner: Vec<Lit>,
 }
 
+/// Templates inside the expressions of templates are read this deep. The
+/// text of a deeper expression is read without its templates: its quoted
+/// literals are still found.
+const MAX_TEMPLATE_DEPTH: usize = 16;
+
 /// Lexes JS/TS source well enough for literal scanning (no regex-literal
 /// detection).
 pub fn lex(src: &str) -> Lexed {
+    lex_expression(src, 0)
+}
+
+/// [`lex`], for the text `depth` template expressions deep.
+fn lex_expression(src: &str, depth: usize) -> Lexed {
     let b = src.as_bytes();
     let mut out = Lexed::default();
     let mut i = 0;
@@ -124,7 +134,7 @@ pub fn lex(src: &str) -> Lexed {
             i += 2;
             continue;
         }
-        if matches!(c, b'\'' | b'"' | b'`') {
+        if matches!(c, b'\'' | b'"') || (c == b'`' && depth < MAX_TEMPLATE_DEPTH) {
             let start = i + 1;
             let mut j = start;
             let mut interp = false;
@@ -172,7 +182,7 @@ pub fn lex(src: &str) -> Lexed {
                             depth == 0
                         })
                         .map_or(text.len(), |(at, _)| open + at);
-                    let expression = lex(&text[open..close]);
+                    let expression = lex_expression(&text[open..close], depth + 1);
                     out.inner.extend(expression.lits);
                     out.inner.extend(expression.inner);
                     from = close;
@@ -625,6 +635,21 @@ mod tests {
         assert_eq!(v[1].0, "jest");
         assert!(v[1].1.ends_with("spawn("));
         assert!(!lx.code.contains("no"));
+    }
+
+    #[test]
+    fn templates_nested_without_end_are_read_to_a_depth() {
+        // Each escaped backtick opens a template in the expression around
+        // it: as deep as the text is long.
+        let mut src = "`".to_owned();
+        src.push_str(&"${\\`".repeat(50_000));
+        src.push_str("require('./deep.js')");
+        let lx = lex(&src);
+        // The quoted literal below the depth that is read is still found.
+        assert!(lx.inner.iter().any(|l| l.value == "./deep.js"));
+        // A few levels deep, as before.
+        let lx = lex("spawn(`a ${f(\\`b ${g('./c.js')}\\`)}`)");
+        assert!(lx.inner.iter().any(|l| l.value == "./c.js"));
     }
 
     #[test]
