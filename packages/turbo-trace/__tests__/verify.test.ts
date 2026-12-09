@@ -2147,11 +2147,9 @@ describe("what the selection does not follow, in a run", () => {
     }
   });
 
-  // Skipped: a directory that the options name with jest's `<rootDir>` token
-  // is accepted with a change below it. Jest does not replace the token in
-  // the options of a transformer; the transformer does (as ts-jest does for
-  // `tsconfig`).
-  it.skip("is a changed directory that the options of a transformer name from `<rootDir>`", () => {
+  // Jest does not replace `<rootDir>` in the options of a transformer; the
+  // transformer does (as ts-jest does for `tsconfig`).
+  it("is a changed directory that the options of a transformer name from `<rootDir>`", () => {
     mkdirSync(join(dir(), "macros"), { recursive: true });
     file("packages/a/tools/transformer.js");
     const config = (written: string) => ({
@@ -2180,9 +2178,9 @@ describe("what the selection does not follow, in a run", () => {
     }
   });
 
-  // Skipped: the same for a file that the options name from `<rootDir>`: it
-  // is not looked at, so it need not be one the selection read.
-  it.skip("is a file that the options of a transformer name from `<rootDir>`", () => {
+  // The same for a file that the options name from `<rootDir>`: it must be
+  // one the selection read.
+  it("is a file that the options of a transformer name from `<rootDir>`", () => {
     file("packages/a/tools/transformer.js");
     file("packages/a/tools/plugin.js");
     const config = {

@@ -13,6 +13,7 @@ import {
   readingOf,
   type Reading,
   same,
+  spellings,
   startHolds,
   unread,
   unreadModule
@@ -141,10 +142,11 @@ const isDirectory = (path: string): boolean => {
 
 /**
  * The places that the string `text` of a transformer's options is the path
- * of, there or not: itself when it is absolute, else from each directory a
- * relative path of the configuration is taken from (`bases`: the project's
- * root directory and the directory the run is in). None for a string that
- * is no path: empty, of several lines, a URL.
+ * of, there or not: in each of its spellings ([`spellings`]: `<rootDir>`
+ * stands for a directory), itself when it is absolute, else from each
+ * directory a relative path of the configuration is taken from (`bases`:
+ * the project's root directory and the directory the run is in). None for
+ * a string that is no path: empty, of several lines, a URL.
  */
 function written(text: string, reading: Reading): string[] {
   if (
@@ -155,9 +157,17 @@ function written(text: string, reading: Reading): string[] {
   ) {
     return [];
   }
-  return isAbsolute(text)
-    ? [text]
-    : reading.bases.map((base) => resolve(base, text));
+  const places: string[] = [];
+  for (const spelling of spellings(text, reading)) {
+    for (const place of isAbsolute(spelling)
+      ? [spelling]
+      : reading.bases.map((base) => resolve(base, spelling))) {
+      if (!places.includes(place)) {
+        places.push(place);
+      }
+    }
+  }
+  return places;
 }
 
 /**

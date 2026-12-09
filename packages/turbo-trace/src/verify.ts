@@ -869,15 +869,72 @@ export function readingOf(
 /** Characters with which a string is a pattern, or a template of a path. */
 const PATTERN = /[$*?()[\]{}|^+\\]/;
 
+/** Jest's word for the root directory of a project. */
+const ROOT_DIR = "<rootDir>";
+
+/**
+ * A word at the start of a path that a tool puts a directory in the place
+ * of: `<projectRoot>/macros`, `{workspaceRoot}/macros`, `${root}/macros`.
+ */
+const PLACEHOLDER = /^(?:<[\w.-]+>|\$?\{[\w.-]+\})(?=[\\/])/;
+
+/**
+ * What the string `text` of a resolved configuration can be the path of:
+ * itself, and what it is with a directory in the place of a word that
+ * stands for one.
+ *
+ * Jest replaces `<rootDir>` in the keys it knows to hold paths, and hands
+ * every other string through as it is written: the options of a
+ * transformer, of a test environment, `globals`. The code that gets such a
+ * string replaces the word itself (ts-jest does for `tsconfig`), so
+ * `<rootDir>/macros` names the directory `macros` of the project. The word
+ * counts anywhere in a string. Another word in brackets or braces counts
+ * at the start of a path: which directory its reader puts there is not
+ * known, so it stands for each directory a path can be taken from
+ * (`bases`), the package of the task and the root of the repository.
+ */
+export function spellings(text: string, reading: Reading): string[] {
+  const all = [text];
+  const add = (value: string) => {
+    if (!all.includes(value)) {
+      all.push(value);
+    }
+  };
+  const at = text.indexOf(ROOT_DIR);
+  const placeholder = PLACEHOLDER.exec(text)?.[0];
+  if (at === -1 && placeholder === undefined) {
+    return all;
+  }
+  const directories = [
+    ...reading.bases,
+    ...(reading.package === undefined
+      ? []
+      : [join(reading.root, reading.package)]),
+    reading.root
+  ];
+  for (const directory of directories) {
+    if (at !== -1) {
+      // The word after something else (`--config=<rootDir>/a.json`): the
+      // path starts at the word.
+      add(text.slice(at).split(ROOT_DIR).join(directory));
+    }
+    if (placeholder !== undefined) {
+      add(directory + text.slice(placeholder.length));
+    }
+  }
+  return all;
+}
+
 /**
  * The files and directories of the repository that the string `text` of a
  * resolved configuration names, as real paths relative to the root: `text`
- * as a path (a `file:` URL is one), absolute or from each of `bases`. A
- * pattern or template that is no path names the directory in front of its
- * first special character (`/repo/src/$1`, the target of an alias, names
- * `/repo/src`). Installed code (a `node_modules` directory in the real
- * path) and paths outside the repository are not named: they are not what
- * a change of the repository's files changes.
+ * as a path (a `file:` URL is one), absolute or from each of `bases`, in
+ * each of its [`spellings`]. A pattern or template that is no path names
+ * the directory in front of its first special character (`/repo/src/$1`,
+ * the target of an alias, names `/repo/src`). Installed code (a
+ * `node_modules` directory in the real path) and paths outside the
+ * repository are not named: they are not what a change of the repository's
+ * files changes.
  */
 export function namedPaths(
   text: string,
@@ -894,6 +951,22 @@ export function namedPaths(
   if (value === "" || value.length > 4096 || /[\0\n]/.test(value)) {
     return [];
   }
+  const named: { path: string; directory: boolean }[] = [];
+  for (const spelling of spellings(value, reading)) {
+    for (const one of namedBy(spelling, reading)) {
+      if (!named.some(({ path }) => path === one.path)) {
+        named.push(one);
+      }
+    }
+  }
+  return named;
+}
+
+/** [`namedPaths`] of one spelling of a string. */
+function namedBy(
+  value: string,
+  reading: Reading
+): { path: string; directory: boolean }[] {
   const existing = (path: string): string[] =>
     (isAbsolute(path)
       ? [path]

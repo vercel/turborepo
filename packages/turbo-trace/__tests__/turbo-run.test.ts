@@ -94,6 +94,12 @@ interface Package {
 // and puts what it read into the code it is handed.
 const reads =
   "const fs = require('node:fs');\nconst path = require('node:path');\nmodule.exports = {\n  process(source, file, options) {\n    const dir = options.transformerConfig.dir;\n    let read = '';\n    for (const name of fs.readdirSync(dir)) {\n      read += fs.readFileSync(path.join(dir, name), 'utf8').trim();\n    }\n    return { code: source.replace(/__READ__/g, read) };\n  }\n};\n";
+// The same for a directory that its options name from `<rootDir>`: the
+// transformer puts the root directory of the project in its place.
+const readsFromRoot = reads.replace(
+  "options.transformerConfig.dir;",
+  "options.transformerConfig.dir.replace('<rootDir>', options.config.rootDir);"
+);
 const reading = (dir: string, transformer = "support/reads.js") =>
   jestComputed(
     `transform: { '\\\\.js$': ['<rootDir>/${transformer}', { dir: path.resolve(__dirname, '${dir}') }] }`
@@ -190,6 +196,26 @@ const packages: Record<string, Package> = {
     runner: "jest",
     config: reading("macros"),
     files: { "support/reads.js": reads, "macros/m.js": "// one\n" }
+  },
+  // The directory written with jest's word for the root directory, which
+  // jest hands to the transformer as it is: with a change in it, and
+  // without one.
+  tokened: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "transform: { '\\\\.js$': ['<rootDir>/support/reads.js', { dir: '<rootDir>/macros' }] }"
+    ),
+    files: { "support/reads.js": readsFromRoot, "macros/m.js": "// one\n" },
+    changes: ["packages/tokened/macros/m.js"]
+  },
+  tokenedheld: {
+    script: "jest",
+    runner: "jest",
+    config: jestComputed(
+      "transform: { '\\\\.js$': ['<rootDir>/support/reads.js', { dir: '<rootDir>/macros' }] }"
+    ),
+    files: { "support/reads.js": readsFromRoot, "macros/m.js": "// one\n" }
   },
   rootschema: {
     script: "jest",
@@ -641,6 +667,8 @@ const logOf = (output: string, name: string): string =>
       // with a change in it, and one outside the package.
       macros: every,
       macrosheld: narrowed,
+      tokened: every,
+      tokenedheld: narrowed,
       rootschema: every,
       sharedschema: every,
       wrapping: every,
@@ -722,6 +750,10 @@ const logOf = (output: string, name: string): string =>
         "turbo trace: the options of the transformer packages/macros/support/reads.js name the directory packages/macros/macros, and packages/macros/macros/m.js below it changed: running every test"
       );
       expect(logOf(output, "macrosheld")).not.toContain("running every test");
+      expect(logOf(output, "tokened")).toContain(
+        "turbo trace: the options of the transformer packages/tokened/support/reads.js name the directory packages/tokened/macros, and packages/tokened/macros/m.js below it changed: running every test"
+      );
+      expect(logOf(output, "tokenedheld")).not.toContain("running every test");
       expect(logOf(output, "rootschema")).toContain(
         "turbo trace: `transform` names schema, which the selection did not read from the configuration (the `transformers` option of the plugin can vouch for the transformer packages/rootschema/support/reads.js): running every test"
       );
