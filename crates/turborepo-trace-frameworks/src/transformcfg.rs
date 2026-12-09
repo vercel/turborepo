@@ -190,9 +190,13 @@ pub fn compilers(tv: Option<&ConfigVal>, root: &Path, next_jest: bool) -> Compil
                             ConfigVal::Arr(xs) => (xs.first(), xs.get(1)),
                             a => (Some(a), None),
                         };
-                        let request = match module {
-                            Some(ConfigVal::Str(Value::Str(s))) => s.as_str(),
-                            Some(ConfigVal::Resolve { spec, .. }) => spec.as_str(),
+                        // A relative request is a file: jest resolves it from the
+                        // project root, `require.resolve` from its module.
+                        let (request, base) = match module {
+                            Some(ConfigVal::Str(Value::Str(s))) => (s.as_str(), root),
+                            Some(ConfigVal::Resolve { spec, from_dir }) => {
+                                (spec.as_str(), Path::new(from_dir.as_str()))
+                            }
                             _ => {
                                 out = Compilers::BOTH;
                                 continue;
@@ -206,6 +210,11 @@ pub fn compilers(tv: Option<&ConfigVal>, root: &Path, next_jest: bool) -> Compil
                             out.babel = true;
                         }
                         let local = PathBuf::from(crate::common::replace_root_dir(request, root));
+                        let local = if crate::common::is_path_request(request) {
+                            fsx::normalize(&base.join(&local))
+                        } else {
+                            local
+                        };
                         if local.is_absolute() && !fsx::in_node_modules(&local) {
                             let file = crate::jsconfig::resolve_local(&local).unwrap_or(local);
                             out = out.or(of_wrapper(&file));

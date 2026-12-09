@@ -4813,6 +4813,52 @@ fn a_browserslist_file_selects_the_tests_of_both_compilers() {
     );
 }
 
+/// A transformer of the repository that the `transform` table names by a
+/// relative path (jest resolves it from the project root) or through
+/// `require.resolve('./x')` (from the configuration's directory) hands the
+/// code to the compiler it loads, like one named with `<rootDir>`.
+#[cfg(unix)]
+#[test]
+fn a_local_transformer_named_by_a_relative_path_reads_its_compilers_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    for (path, text) in [
+        ("babel.config.js", "module.exports = { presets: [] };\n"),
+        ("packages/math/.swcrc", "{ \"jsc\": {} }\n"),
+        (
+            "packages/app/transform.js",
+            "const babelJest = require(\"babel-jest\");\n\nmodule.exports = \
+             babelJest.createTransformer({});\n",
+        ),
+        (
+            "packages/app/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  transform: { \"^.+\\\\.js$\": \
+             \"./transform.js\" },\n};\n",
+        ),
+        (
+            "packages/math/tools/transform.js",
+            "const swcJest = require(\"@swc/jest\");\n\nmodule.exports = \
+             swcJest.createTransformer({});\n",
+        ),
+        (
+            "packages/math/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  transform: { \"^.+\\\\.js$\": \
+             require.resolve(\"./tools/transform.js\") },\n};\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    let selected = affected(dir.path(), &["--changed", "babel.config.js"]);
+    assert_selects(&selected, &[JEST_GREET, JEST_TOTAL], &[JEST_ADD, JEST_MUL]);
+    let selected = affected(dir.path(), &["--changed", "packages/math/.swcrc"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
 /// A vitest project that processes style sheets (`test.css`) hands them to
 /// PostCSS, which finds its configuration by itself: the configuration is an
 /// input of that project's tests. Without the option a style sheet is an empty
