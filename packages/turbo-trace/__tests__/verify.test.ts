@@ -33,13 +33,16 @@ import {
   named,
   namedPaths,
   nodeOptions,
+  npmClosure,
+  pnpmClosure,
   pnpmDocuments,
   processDiffers,
   readingOf,
   same,
   unread,
   unreadModule,
-  words
+  words,
+  yarnClosure
 } from "../src/verify";
 import {
   exportConditionsDiffer,
@@ -355,7 +358,7 @@ describe("a preloaded module of an installed package", () => {
     symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
     mkdirSync(cwd(), { recursive: true });
     const document = (importers: string, packages: string) =>
-      `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n${importers}\npackages:\n\n${packages}\nsnapshots:\n\n  other@1.0.0: {}\n`;
+      `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n${importers}\npackages:\n\n${packages}\nsnapshots:\n\n  linked@1.0.0: {}\n`;
     // The first document is the lockfile of pnpm's own tooling.
     const tooling = (packages: string) =>
       document(
@@ -439,11 +442,9 @@ describe("a preloaded module of an installed package", () => {
     ).toContain(refused);
   });
 
-  // Skipped: only the entry of the vouched package itself is looked up. A
-  // dependency of it that an override links to a directory of the repository
-  // is code of the repository that the preload runs, and the package is
-  // accepted.
-  it.skip("is refused when a dependency of the package is a directory of the repository", () => {
+  // A dependency of the package that an override links to a directory of
+  // the repository is code of the repository that the preload runs.
+  it("is refused when a dependency of the package is a directory of the repository", () => {
     const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
     install(store, "linked");
     symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
@@ -460,6 +461,328 @@ describe("a preloaded module of an installed package", () => {
     expect(
       nodeOptions(["-r", "linked/register"], [], repo, cwd(), vouched)
     ).toContain(refused);
+  });
+
+  it("is refused by pnpm's lockfile for a dependency, at any depth, that no registry answers for", () => {
+    const registry = (key: string) =>
+      `  ${key}:\n    resolution: {integrity: sha512-x}\n`;
+    const lock = (packages: string[], snapshots: string) =>
+      `lockfileVersion: '9.0'\n\npackages:\n\n${packages.map(registry).join("\n")}\nsnapshots:\n\n${snapshots}`;
+    const all = ["linked@1.0.0", "helper@1.1.0", "'@scope/deep@2.0.0'"];
+    const chain = (helper: string, deep = "      '@scope/deep': 2.0.0\n") =>
+      `  linked@1.0.0:\n    dependencies:\n${helper}\n  helper@1.1.0(peer@3.0.0):\n    dependencies:\n${deep}    optionalDependencies:\n      peer: 3.0.0\n\n  '@scope/deep@2.0.0': {}\n\n  peer@3.0.0: {}\n`;
+    const walk = (text: string) => pnpmClosure(text, ["linked"], "1.0.0");
+    expect(
+      walk(
+        lock([...all, "peer@3.0.0"], chain("      helper: 1.1.0(peer@3.0.0)\n"))
+      )?.sort()
+    ).toEqual(["@scope/deep", "helper", "peer"]);
+    // Another package under the name of a dependency.
+    expect(
+      walk(
+        lock(
+          [...all, "peer@3.0.0"],
+          chain("      other: helper@1.1.0(peer@3.0.0)\n")
+        )
+      )?.sort()
+    ).toEqual(["@scope/deep", "helper", "other", "peer"]);
+    // No dependency at all.
+    expect(walk(lock(["linked@1.0.0"], "  linked@1.0.0: {}\n"))).toEqual([]);
+    for (const [helper, deep] of [
+      // A directory of the repository, a file, a patch, a git repository,
+      // the URL of an archive, straight below the package.
+      ["      helper: link:vendor/helper\n"],
+      ["      helper: file:vendor/helper\n"],
+      ["      helper: file:vendor/helper.tgz\n"],
+      ["      helper: workspace:*\n"],
+      ["      helper: 1.1.0(patch_hash=abc)\n"],
+      ["      helper: https://codeload.github.com/owner/helper/tar.gz/abc\n"],
+      ["      helper: git+https://github.com/owner/helper.git#abc\n"],
+      ["      helper: owner/helper#abc\n"],
+      ["      helper: https://example.com/helper-1.1.0.tgz\n"],
+      // An entry that is not there, and a line that names none.
+      ["      helper: 1.2.0\n"],
+      ["      - helper\n"],
+      // The same further down.
+      [
+        "      helper: 1.1.0(peer@3.0.0)\n",
+        "      '@scope/deep': link:../../vendor/deep\n"
+      ],
+      ["      helper: 1.1.0(peer@3.0.0)\n", "      '@scope/deep': 2.1.0\n"],
+      ["      helper: 1.1.0(peer@3.0.0)\n", "      missing: 1.0.0\n"]
+    ]) {
+      expect(walk(lock([...all, "peer@3.0.0"], chain(helper, deep)))).toBe(
+        undefined
+      );
+    }
+    // An entry of the walk that is no registry's.
+    expect(
+      walk(
+        `lockfileVersion: '9.0'\n\npackages:\n\n${registry("linked@1.0.0")}\n  helper@1.1.0:\n    resolution: {directory: vendor/helper, type: directory}\n\nsnapshots:\n\n  linked@1.0.0:\n    dependencies:\n      helper: 1.1.0\n\n  helper@1.1.0: {}\n`
+      )
+    ).toBeUndefined();
+    // The package itself has no entry.
+    expect(walk(lock(["other@1.0.0"], "  other@1.0.0: {}\n"))).toBeUndefined();
+    // Lockfiles of earlier versions of pnpm: the dependencies are with the
+    // entry of the package.
+    for (const [linked, helper, named] of [
+      ["/linked@1.0.0", "/helper@1.1.0(peer@3.0.0)", "1.1.0(peer@3.0.0)"],
+      ["/linked/1.0.0", "/helper/1.1.0_peer@3.0.0", "1.1.0_peer@3.0.0"],
+      ["/linked/1.0.0", "/helper/1.1.0", "/helper/1.1.0"]
+    ]) {
+      const old = (dependency: string) =>
+        `lockfileVersion: '6.0'\n\npackages:\n\n  ${linked}:\n    resolution: {integrity: sha512-x}\n    dependencies:\n      helper: ${dependency}\n    dev: true\n\n  ${helper}:\n    resolution: {integrity: sha512-x}\n    dev: true\n`;
+      expect(walk(old(named))).toEqual(["helper"]);
+      expect(walk(old("link:vendor/helper"))).toBeUndefined();
+      expect(walk(old("2.0.0"))).toBeUndefined();
+    }
+    // A walk without an end is given up.
+    const many = Array.from({ length: 20002 }, (_, index) => index);
+    expect(
+      walk(
+        lock(
+          ["linked@1.0.0", ...many.map((index) => `p${index}@1.0.0`)],
+          `  linked@1.0.0:\n    dependencies:\n      p0: 1.0.0\n\n${many
+            .map(
+              (index) =>
+                `  p${index}@1.0.0:\n    dependencies:\n      p${index + 1}: 1.0.0\n`
+            )
+            .join("\n")}\n  p20002@1.0.0: {}\n`
+        )
+      )
+    ).toBeUndefined();
+  });
+
+  it("is refused by npm's lockfile for a dependency, at any depth, that no registry answers for", () => {
+    const registry = (name: string, rest: Record<string, unknown> = {}) => ({
+      version: "1.0.0",
+      resolved: `https://registry.npmjs.org/${name}/-/${name}-1.0.0.tgz`,
+      integrity: "sha512-x",
+      ...rest
+    });
+    const packages = (
+      helper: Record<string, unknown> | undefined,
+      deep: Record<string, unknown> | undefined = registry("deep")
+    ) => ({
+      "": { name: "root", workspaces: ["packages/*"] },
+      "node_modules/observe": registry("observe", {
+        dependencies: { helper: "^1.0.0" },
+        optionalDependencies: { native: "^1.0.0" },
+        peerDependencies: { peer: "*" }
+      }),
+      "node_modules/helper": registry("helper", { version: "2.0.0" }),
+      // The copy that node finds from the package: its own.
+      "node_modules/observe/node_modules/helper": helper,
+      "node_modules/observe/node_modules/helper/node_modules/deep": deep,
+      "node_modules/deep": registry("deep", { version: "3.0.0" })
+    });
+    const helper = registry("helper", { dependencies: { deep: "^1.0.0" } });
+    expect(
+      npmClosure(packages(helper), "node_modules/observe")?.sort()
+    ).toEqual(["deep", "helper"]);
+    // The copy above, when the package has none of its own.
+    expect(
+      npmClosure(packages(undefined, undefined), "node_modules/observe")
+    ).toEqual(["helper"]);
+    // A package inside the archive of another.
+    expect(
+      npmClosure(
+        packages(helper, { version: "1.0.0", inBundle: true }),
+        "node_modules/observe"
+      )?.sort()
+    ).toEqual(["deep", "helper"]);
+    for (const [first, second] of [
+      [{ resolved: "packages/helper", link: true }],
+      [registry("helper", { resolved: "file:vendor/helper-1.0.0.tgz" })],
+      [
+        registry("helper", {
+          resolved: "git+ssh://git@github.com/owner/helper.git#abc"
+        })
+      ],
+      [{ version: "1.0.0" }],
+      [helper, { resolved: "vendor/deep", link: true }],
+      [helper, { version: "1.0.0" }]
+    ] as [Record<string, unknown>, Record<string, unknown> | undefined][]) {
+      expect(
+        npmClosure(
+          packages(first, second ?? registry("deep")),
+          "node_modules/observe"
+        )
+      ).toBeUndefined();
+    }
+    // A dependency that is asked for by the URL of an archive.
+    expect(
+      npmClosure(
+        {
+          "node_modules/observe": registry("observe", {
+            dependencies: { helper: "https://example.com/helper-1.0.0.tgz" }
+          }),
+          "node_modules/helper": registry("helper", {
+            resolved: "https://example.com/helper-1.0.0.tgz"
+          })
+        },
+        "node_modules/observe"
+      )
+    ).toBeUndefined();
+    // A dependency without an entry.
+    const all = packages(helper);
+    expect(
+      npmClosure(
+        {
+          ...all,
+          "node_modules/observe/node_modules/helper/node_modules/deep":
+            undefined,
+          "node_modules/deep": undefined
+        },
+        "node_modules/observe"
+      )
+    ).toBeUndefined();
+
+    // Through the options of node.
+    install("node_modules/observe", "observe");
+    mkdirSync(cwd(), { recursive: true });
+    const verdict = (entries: Record<string, unknown>) => {
+      writeFileSync(
+        join(repo, "package-lock.json"),
+        JSON.stringify({ lockfileVersion: 3, packages: entries })
+      );
+      return nodeOptions(["-r", "observe/register"], [], repo, cwd(), vouched);
+    };
+    expect(verdict(packages(helper))).toBeUndefined();
+    expect(
+      verdict(packages({ resolved: "packages/helper", link: true }))
+    ).toContain(refused);
+    // A patch of `patch-package` for a dependency of the package.
+    mkdirSync(join(repo, "patches"));
+    writeFileSync(join(repo, "patches/deep+1.0.0.patch"), "");
+    expect(verdict(packages(helper))).toContain(refused);
+  });
+
+  it("is refused by yarn's lockfile for a dependency, at any depth, that no registry answers for", () => {
+    const walk = (text: string) => yarnClosure(text, ["observe"], "1.0.0");
+    const classic = (helper: string, deep: string) =>
+      `# yarn lockfile v1\n\n\nobserve@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/observe/-/observe-1.0.0.tgz#abc"\n  integrity sha512-x\n  dependencies:\n    helper "^1.1.0"\n\n${helper}\n${deep}`;
+    const helper =
+      'helper@^1.1.0, helper@^1.0.0:\n  version "1.1.0"\n  resolved "https://registry.yarnpkg.com/helper/-/helper-1.1.0.tgz#abc"\n  integrity sha512-x\n  optionalDependencies:\n    "@scope/deep" "~2.0.0"\n';
+    const deep =
+      '"@scope/deep@~2.0.0":\n  version "2.0.0"\n  resolved "https://registry.yarnpkg.com/@scope/deep/-/deep-2.0.0.tgz#abc"\n  integrity sha512-x\n';
+    expect(walk(classic(helper, deep))?.sort()).toEqual([
+      "@scope/deep",
+      "helper"
+    ]);
+    for (const [first, second] of [
+      // `resolutions` to a directory, to a file, to a git repository: the
+      // entry keeps the range and has no archive of a registry.
+      ['helper@^1.1.0:\n  version "1.1.0"\n', deep],
+      [
+        'helper@^1.1.0:\n  version "1.1.0"\n  resolved "file:vendor/helper"\n',
+        deep
+      ],
+      [
+        'helper@^1.1.0:\n  version "1.1.0"\n  resolved "git+ssh://git@github.com/owner/helper.git#abc"\n',
+        deep
+      ],
+      // No entry for the range.
+      ["", deep],
+      [helper, ""],
+      [helper, '"@scope/deep@~2.0.0":\n  version "2.0.0"\n']
+    ]) {
+      expect(walk(classic(first, second))).toBeUndefined();
+    }
+
+    const modern = (helper: string, rest: string) =>
+      `__metadata:\n  version: 8\n\n"observe@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "observe@npm:1.0.0"\n  dependencies:\n    helper: "npm:^1.1.0"\n  checksum: abc\n  languageName: node\n  linkType: hard\n\n${helper}\n${rest}`;
+    const entry = (range: string, dependencies = "") =>
+      `"helper@${range}":\n  version: 1.1.0\n  resolution: "helper@npm:1.1.0"\n${dependencies}  checksum: abc\n  languageName: node\n  linkType: hard\n`;
+    const below =
+      '"@scope/deep@npm:~2.0.0":\n  version: 2.0.0\n  resolution: "@scope/deep@npm:2.0.0"\n  checksum: abc\n  languageName: node\n  linkType: hard\n';
+    expect(
+      walk(
+        modern(
+          entry(
+            "npm:^1.1.0, helper@npm:^1.0.0",
+            '  dependencies:\n    "@scope/deep": "npm:~2.0.0"\n'
+          ),
+          below
+        )
+      )?.sort()
+    ).toEqual(["@scope/deep", "helper"]);
+    for (const [first, second] of [
+      // `resolutions` write the entry under what they redirect to: a
+      // directory, a patch (next to the entry of the registry).
+      [
+        '"helper@link:./vendor/helper::locator=root%40workspace%3A.":\n  version: 0.0.0-use.local\n  resolution: "helper@link:./vendor/helper::locator=root%40workspace%3A."\n  languageName: node\n  linkType: soft\n',
+        ""
+      ],
+      [
+        entry("npm:1.1.0"),
+        '"helper@patch:helper@npm%3A1.1.0#./tools/helper.patch::locator=root%40workspace%3A.":\n  version: 1.1.0\n  resolution: "helper@patch:helper@npm%3A1.1.0#./tools/helper.patch::version=1.1.0&hash=abc&locator=root%40workspace%3A."\n  languageName: node\n  linkType: hard\n'
+      ],
+      // A package of the workspace, by the way it is asked for.
+      [
+        entry(
+          "npm:^1.1.0",
+          '  dependencies:\n    "@scope/deep": "workspace:*"\n'
+        ),
+        below
+      ],
+      // A patched package that the walk reaches by its registry entry.
+      [
+        entry(
+          "npm:^1.1.0",
+          '  dependencies:\n    "@scope/deep": "npm:~2.0.0"\n'
+        ),
+        `${below}\n"@scope/deep@patch:@scope/deep@npm%3A~2.0.0#./tools/deep.patch::locator=root%40workspace%3A.":\n  version: 2.0.0\n  resolution: "@scope/deep@patch:@scope/deep@npm%3A2.0.0#./tools/deep.patch::version=2.0.0&hash=abc&locator=root%40workspace%3A."\n  languageName: node\n  linkType: hard\n`
+      ]
+    ]) {
+      expect(walk(modern(first, second))).toBeUndefined();
+    }
+
+    // Through the options of node.
+    install("node_modules/observe", "observe");
+    mkdirSync(cwd(), { recursive: true });
+    const verdict = (text: string) => {
+      writeFileSync(join(repo, "yarn.lock"), text);
+      return nodeOptions(["-r", "observe/register"], [], repo, cwd(), vouched);
+    };
+    expect(verdict(classic(helper, deep))).toBeUndefined();
+    expect(
+      verdict(classic('helper@^1.1.0:\n  version "1.1.0"\n', deep))
+    ).toContain(refused);
+  });
+
+  it("is refused by pnpm's lockfile of two documents for a linked dependency, and for a patched one", () => {
+    const store = "node_modules/.pnpm/linked@1.0.0/node_modules/linked";
+    install(store, "linked");
+    symlinkSync(join(repo, store), join(repo, "node_modules/linked"));
+    mkdirSync(cwd(), { recursive: true });
+    const tooling =
+      "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n\npackages:\n\n  pnpm@12.0.0:\n    resolution: {integrity: sha512-p}\n\nsnapshots:\n\n  pnpm@12.0.0: {}\n";
+    const workspace = (helper: string, rest = "") =>
+      `lockfileVersion: '9.0'\n\n${rest}packages:\n\n  helper@1.1.0:\n    resolution: {integrity: sha512-x}\n\n  linked@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  helper@1.1.0: {}\n\n  linked@1.0.0:\n    dependencies:\n      helper: ${helper}\n`;
+    const verdict = (text: string) => {
+      writeFileSync(
+        join(repo, "pnpm-lock.yaml"),
+        `---\n${tooling}\n---\n${text}`
+      );
+      return nodeOptions(["-r", "linked/register"], [], repo, cwd(), vouched);
+    };
+    expect(verdict(workspace("1.1.0"))).toBeUndefined();
+    expect(verdict(workspace("link:vendor/helper"))).toContain(refused);
+    expect(
+      verdict(
+        workspace(
+          "1.1.0",
+          "patchedDependencies:\n  helper@1.1.0:\n    hash: abc\n    path: patches/helper@1.1.0.patch\n\n"
+        )
+      )
+    ).toContain(refused);
+    expect(verdict(workspace("1.1.0"))).toBeUndefined();
+    writeFileSync(
+      join(repo, "pnpm-workspace.yaml"),
+      "patchedDependencies:\n  helper: patches/helper.patch\n"
+    );
+    expect(verdict(workspace("1.1.0"))).toContain(refused);
   });
 
   it("is refused for every way a patch is named", () => {

@@ -254,6 +254,392 @@ export function yarnLocked(text: string, name: string): Locked[] {
   return entries;
 }
 
+/** The most lockfile entries a walk of dependencies looks at. */
+const CLOSURE_LIMIT = 20000;
+
+/**
+ * A dependency that the lockfile does not have from a registry by the way
+ * it is written: a directory or a file of the repository (`link:`, `file:`,
+ * `workspace:`, `portal:`), a patched package, a git repository, the URL
+ * of an archive.
+ */
+const REDIRECTED =
+  /^(?:link|file|workspace|portal|patch|exec|git|github|gitlab|bitbucket|gist|https?|ssh|git\+[a-z]+):|patch_hash|^[\w.-]+\/[\w.-]+(?:#|$)|:\/\//;
+
+/** An entry of `packages:` or `snapshots:` of a `pnpm-lock.yaml`. */
+interface PnpmEntry {
+  /** The text of `resolution`. */
+  resolution?: string;
+  /** `dependencies` and `optionalDependencies`: name and what it is locked to. */
+  dependencies: [string, string][];
+}
+
+/**
+ * The entries of the top-level block `section:` (`packages`, `snapshots`)
+ * of one document of a `pnpm-lock.yaml`, by key without a leading `/`.
+ */
+export function pnpmEntries(
+  text: string,
+  section: string
+): Map<string, PnpmEntry> {
+  const lines = text.split(/\r?\n/);
+  const entries = new Map<string, PnpmEntry>();
+  let index = lines.indexOf(`${section}:`);
+  if (index === -1) {
+    return entries;
+  }
+  let entry: PnpmEntry | undefined;
+  // The block of the entry that the lines are in, and its indentation.
+  let block: { name: string; indent: number } | undefined;
+  for (index += 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (/^\S/.test(line)) {
+      break;
+    }
+    if (line.trim() === "") {
+      continue;
+    }
+    const header = /^ {2}(\S.*?):\s*(\{\s*\})?\s*$/.exec(line);
+    if (header) {
+      entry = { dependencies: [] };
+      block = undefined;
+      entries.set(unquoted(header[1]).replace(/^\//, ""), entry);
+      continue;
+    }
+    if (!entry) {
+      continue;
+    }
+    const indent = /^ */.exec(line)?.[0].length ?? 0;
+    if (block && indent > block.indent) {
+      if (block.name === "resolution") {
+        entry.resolution += `\n${line}`;
+      } else {
+        const pair = /^ +(?:(['"])(.+?)\1|([^\s'":][^:]*?)):\s+(.*?)\s*$/.exec(
+          line
+        );
+        // A line that is not a name and a value: a dependency that cannot
+        // be looked up.
+        entry.dependencies.push(
+          pair ? [pair[2] ?? pair[3], unquoted(pair[4])] : [line.trim(), ""]
+        );
+      }
+      continue;
+    }
+    block = undefined;
+    const start =
+      /^ +(resolution|dependencies|optionalDependencies):(.*)$/.exec(line);
+    if (!start) {
+      continue;
+    }
+    if (start[1] === "resolution") {
+      entry.resolution = start[2];
+      block = { name: start[1], indent };
+    } else if (start[2].trim() === "") {
+      block = { name: start[1], indent };
+    } else if (!/^\s*\{\s*\}\s*$/.test(start[2])) {
+      // Dependencies written in one line: not what pnpm writes.
+      entry.dependencies.push([start[2].trim(), ""]);
+    }
+  }
+  return entries;
+}
+
+/** Whether the `resolution` of an entry of pnpm's lockfile is a registry's. */
+const pnpmRegistry = (resolution: string | undefined): boolean =>
+  resolution !== undefined &&
+  /\bintegrity:/.test(resolution) &&
+  !/\b(directory|type):/.test(resolution) &&
+  !/\btarball:\s*['"]?file:/.test(resolution);
+
+/**
+ * The name and the version of the key of an entry of pnpm's lockfile:
+ * `name@1.0.0`, `name@1.0.0(peer@2.0.0)`, `@scope/name@1.0.0`, and
+ * `name/1.0.0_peer@2.0.0` of the first lockfiles.
+ */
+function pnpmKey(key: string): { name: string; version: string } | undefined {
+  const old = /^((?:@[^/@]+\/)?[^/@]+)\/(\d[^_/(]*)(?:[_(].*)?$/.exec(key);
+  if (old) {
+    return { name: old[1], version: old[2] };
+  }
+  const plain = key.split("(")[0];
+  const at = plain.lastIndexOf("@");
+  return at > 0
+    ? { name: plain.slice(0, at), version: plain.slice(at + 1) }
+    : undefined;
+}
+
+/**
+ * The names of the packages that the copies of `names` at `version` depend
+ * on, at any depth, by the workspace's document `text` of a
+ * `pnpm-lock.yaml`: `undefined` when one of them is not an entry of a
+ * registry.
+ *
+ * A package runs the code of what it depends on, and an override can put a
+ * directory of the repository in the place of any of them (`link:`,
+ * `file:`), patch one, or take one from a git repository or the URL of an
+ * archive. Such a dependency is written where it is used: in the
+ * `dependencies` of an entry (of `snapshots`, or of `packages` before
+ * lockfile version 9). One that is not found, and a walk of more than
+ * [`CLOSURE_LIMIT`] entries, are refused too.
+ */
+export function pnpmClosure(
+  text: string,
+  names: string[],
+  version: string
+): string[] | undefined {
+  const packages = pnpmEntries(text, "packages");
+  const snapshots = text.split(/\r?\n/).includes("snapshots:")
+    ? pnpmEntries(text, "snapshots")
+    : packages;
+  const start = [...snapshots.keys()].filter((key) => {
+    const parsed = pnpmKey(key);
+    return (
+      parsed !== undefined &&
+      names.includes(parsed.name) &&
+      parsed.version === version
+    );
+  });
+  if (start.length === 0) {
+    return undefined;
+  }
+  const seen = new Set<string>(start);
+  const found = new Set<string>();
+  const queue = [...start];
+  for (let key = queue.pop(); key !== undefined; key = queue.pop()) {
+    for (const [name, locked] of snapshots.get(key)?.dependencies ?? []) {
+      if (locked === "" || REDIRECTED.test(locked)) {
+        return undefined;
+      }
+      // `1.0.0(peer@2.0.0)` of the name; another package under the name
+      // (`other@1.0.0`, `/other@1.0.0`, `/other/1.0.0`).
+      const next = [
+        `${name}@${locked}`,
+        `${name}/${locked}`,
+        locked.replace(/^\//, "")
+      ].find((candidate) => snapshots.has(candidate));
+      const parsed = next === undefined ? undefined : pnpmKey(next);
+      if (next === undefined || parsed === undefined) {
+        return undefined;
+      }
+      const resolution = (
+        packages.get(next) ?? packages.get(next.split("(")[0])
+      )?.resolution;
+      if (
+        next.includes("patch_hash") ||
+        !VERSION.test(parsed.version) ||
+        !pnpmRegistry(resolution)
+      ) {
+        return undefined;
+      }
+      found.add(name);
+      found.add(parsed.name);
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+        if (seen.size > CLOSURE_LIMIT) {
+          return undefined;
+        }
+      }
+    }
+  }
+  return [...found];
+}
+
+/** Whether an entry of `packages` of npm's lockfile is a registry's. */
+const npmRegistry = (entry: Record<string, unknown> | undefined): boolean =>
+  typeof entry?.integrity === "string" &&
+  entry.link !== true &&
+  (entry.resolved === undefined || /^https?:\/\//.test(String(entry.resolved)));
+
+/** The path `path` of a lockfile and each directory above it, the root (`""`) last. */
+function above(path: string): string[] {
+  const dirs = [path];
+  for (let dir = path; dir.includes("/");) {
+    dir = dir.slice(0, dir.lastIndexOf("/"));
+    dirs.push(dir);
+  }
+  return path === "" ? dirs : [...dirs, ""];
+}
+
+/**
+ * The same for the package at `path` (`node_modules/name`) of `packages`
+ * of npm's lockfile: each dependency is the entry that node finds from the
+ * package's directory, in a `node_modules` of it or of a directory above.
+ * A link (to a package of the workspace, to a `file:` directory), an entry
+ * without the checksum of a registry, a git repository, a dependency that
+ * is asked for by a path or a URL and one without an entry are refused. An optional or a peer dependency that has
+ * no entry is not installed.
+ */
+export function npmClosure(
+  packages: Record<string, Record<string, unknown> | undefined>,
+  path: string
+): string[] | undefined {
+  const seen = new Set<string>([path]);
+  const found = new Set<string>();
+  const queue = [path];
+  for (let at = queue.pop(); at !== undefined; at = queue.pop()) {
+    const entry = packages[at] ?? {};
+    for (const [key, needed] of [
+      ["dependencies", true],
+      ["optionalDependencies", false],
+      ["peerDependencies", false]
+    ] as const) {
+      const listed = entry[key];
+      for (const [name, range] of typeof listed === "object" && listed !== null
+        ? Object.entries(listed)
+        : []) {
+        if (typeof range === "string" && REDIRECTED.test(range)) {
+          return undefined;
+        }
+        const next = above(at)
+          .map((dir) => `${dir === "" ? "" : `${dir}/`}node_modules/${name}`)
+          .find((candidate) => packages[candidate] !== undefined);
+        if (next === undefined) {
+          if (needed) {
+            return undefined;
+          }
+          continue;
+        }
+        // A package that came inside the archive of another is that one's.
+        if (packages[next]?.inBundle !== true && !npmRegistry(packages[next])) {
+          return undefined;
+        }
+        found.add(name);
+        if (!seen.has(next)) {
+          seen.add(next);
+          queue.push(next);
+          if (seen.size > CLOSURE_LIMIT) {
+            return undefined;
+          }
+        }
+      }
+    }
+  }
+  return [...found];
+}
+
+/** An entry of a `yarn.lock`: what it is asked for by, and what it says. */
+interface YarnEntry {
+  specs: string[];
+  name: string;
+  version: string;
+  registry: boolean;
+  /** `dependencies` and `optionalDependencies`: name and range. */
+  dependencies: [string, string][];
+}
+
+/** The name of the package that the request `spec` (`name@^1.0.0`) of a `yarn.lock` asks for. */
+const yarnName = (spec: string): string =>
+  /^(@?[^@]+)@/.exec(spec)?.[1] ?? spec;
+
+/** The entries of a `yarn.lock`, of yarn 1 or later. */
+export function yarnEntries(text: string): YarnEntry[] {
+  const entries: YarnEntry[] = [];
+  for (const block of text.split(/\r?\n(?=\S)/)) {
+    const [header, ...body] = block.split(/\r?\n/);
+    if (!/:\s*$/.test(header) || header.startsWith("#")) {
+      continue;
+    }
+    const specs = header
+      .replace(/:\s*$/, "")
+      .replace(/^(['"])([^'"]*)\1$/, "$2")
+      .split(",")
+      .map((spec) => unquoted(spec.trim()));
+    const fields = new Map<string, string>();
+    const dependencies: [string, string][] = [];
+    let inside: string | undefined;
+    for (const line of body) {
+      const pair = /^( +)(?:(['"])(.+?)\2|([^\s'":]+)):?(?:\s+(.*?))?\s*$/.exec(
+        line
+      );
+      if (!pair) {
+        continue;
+      }
+      const key = pair[3] ?? pair[4];
+      const value = unquoted(pair[5] ?? "");
+      if (pair[1].length <= 2) {
+        fields.set(key, value);
+        inside = value === "" ? key : undefined;
+      } else if (
+        pair[1].length === 4 &&
+        (inside === "dependencies" || inside === "optionalDependencies")
+      ) {
+        dependencies.push([key, value]);
+      }
+    }
+    const name = yarnName(specs[0]);
+    const version = fields.get("version") ?? "";
+    const resolution = fields.get("resolution");
+    entries.push({
+      specs,
+      name,
+      version,
+      registry:
+        VERSION.test(version) &&
+        (resolution === undefined
+          ? /^https?:\/\//.test(fields.get("resolved") ?? "")
+          : resolution === `${name}@npm:${version}`),
+      dependencies
+    });
+  }
+  return entries;
+}
+
+/**
+ * The same for a `yarn.lock`: a dependency is the entry that is asked for
+ * by its name and its range (`name@^1.0.0`, `name@npm:^1.0.0`). Yarn writes
+ * a dependency that `resolutions` redirect under what it is redirected to
+ * (`name@link:./vendor/name`, `name@patch:...`), so its range has no entry:
+ * refused, as is every package of the walk that has an entry which is not
+ * a registry's.
+ */
+export function yarnClosure(
+  text: string,
+  names: string[],
+  version: string
+): string[] | undefined {
+  const entries = yarnEntries(text);
+  const bySpec = new Map<string, YarnEntry>();
+  for (const entry of entries) {
+    for (const spec of entry.specs) {
+      bySpec.set(spec, entry);
+    }
+  }
+  const start = entries.filter(
+    (entry) => names.includes(entry.name) && entry.version === version
+  );
+  if (start.length === 0) {
+    return undefined;
+  }
+  const seen = new Set<YarnEntry>(start);
+  const found = new Set<string>();
+  const queue = [...start];
+  for (let entry = queue.pop(); entry !== undefined; entry = queue.pop()) {
+    for (const [name, range] of entry.dependencies) {
+      if (REDIRECTED.test(range)) {
+        return undefined;
+      }
+      const next =
+        bySpec.get(`${name}@${range}`) ?? bySpec.get(`${name}@npm:${range}`);
+      if (!next?.registry) {
+        return undefined;
+      }
+      found.add(name);
+      found.add(next.name);
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+        if (seen.size > CLOSURE_LIMIT) {
+          return undefined;
+        }
+      }
+    }
+  }
+  return entries.some((entry) => found.has(entry.name) && !entry.registry)
+    ? undefined
+    : [...found];
+}
+
 /**
  * The keys of the top-level block `key:` of a YAML file as pnpm writes and
  * reads it (`patchedDependencies` of a lockfile or of
@@ -423,6 +809,12 @@ export function patched(
  * A package that is patched from a file of the repository ([`patched`]) is
  * refused too, with any package manager: its lockfile entry stays a
  * registry one. `from` are the directories the run is made in.
+ *
+ * The same holds for every package that the package depends on, at any
+ * depth ([`pnpmClosure`], [`npmClosure`], [`yarnClosure`]): the package
+ * runs their code, and an override can put a directory of the repository
+ * in the place of one of them while the entry of the package itself stays
+ * a registry one.
  */
 export function lockedFromRegistry(
   installed: Installed,
@@ -468,6 +860,15 @@ export function lockedFromRegistry(
     if (lockfile && patched(installed, names, dir, [installed.top, ...from])) {
       return false;
     }
+    // The packages that the package depends on, at any depth: all from a
+    // registry (`undefined` otherwise), and none of them patched.
+    const unpatched = (closure: string[] | undefined): boolean =>
+      closure !== undefined &&
+      (closure.length === 0 ||
+        !patched({ ...installed, store: undefined }, closure, dir, [
+          installed.top,
+          ...from
+        ]));
     const pnpm = read("pnpm-lock.yaml");
     if (pnpm !== undefined) {
       // A directory of the store is named by what it holds.
@@ -489,22 +890,20 @@ export function lockedFromRegistry(
         all(names.flatMap((name) => pnpmLocked(main, name))) &&
         names
           .flatMap((name) => pnpmLocked(environment ?? "", name))
-          .every((entry) => entry.registry)
+          .every((entry) => entry.registry) &&
+        unpatched(pnpmClosure(main, names, version))
       );
     }
     const npm = read("package-lock.json") ?? read("npm-shrinkwrap.json");
     if (npm !== undefined) {
       try {
-        const entry =
-          JSON.parse(npm).packages?.[
-            relative(dir, installed.dir).split(sep).join("/")
-          ];
+        const packages = JSON.parse(npm).packages;
+        const path = relative(dir, installed.dir).split(sep).join("/");
+        const entry = packages?.[path];
         return (
-          typeof entry?.integrity === "string" &&
-          entry.link !== true &&
+          npmRegistry(entry) &&
           entry.version === version &&
-          (entry.resolved === undefined ||
-            /^https?:\/\//.test(String(entry.resolved)))
+          unpatched(npmClosure(packages, path))
         );
       } catch {
         return false;
@@ -512,7 +911,10 @@ export function lockedFromRegistry(
     }
     const yarn = read("yarn.lock");
     if (yarn !== undefined) {
-      return all(names.flatMap((name) => yarnLocked(yarn, name)));
+      return (
+        all(names.flatMap((name) => yarnLocked(yarn, name))) &&
+        unpatched(yarnClosure(yarn, names, version))
+      );
     }
     if (dirname(dir) === dir) {
       return false;
