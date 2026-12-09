@@ -90,15 +90,19 @@ fn entry_fields(v: &serde_json::Value) -> Vec<String> {
 }
 
 /// The path below the package that an entry names, up to its first pattern
-/// (`dist/*.js` names `dist`). `None` for what names no place inside the
-/// package: an empty value, a path that climbs out, an absolute one.
-fn entry_path(written: &str) -> Option<PathBuf> {
+/// (`dist/*.js` names `dist`), and whether it is a directory: what is left of
+/// a pattern, and a value that ends in `/` (`"./lib/": "./dist/"`). `None` for
+/// what names no place inside the package: an empty value, a path that climbs
+/// out, an absolute one.
+fn entry_path(written: &str) -> Option<(PathBuf, bool)> {
     let mut out = PathBuf::new();
+    let mut dir = written.ends_with('/');
     for c in Path::new(written).components() {
         match c {
             Component::CurDir => {}
             Component::Normal(s) => {
                 if s.to_string_lossy().contains('*') {
+                    dir = true;
                     break;
                 }
                 out.push(s);
@@ -106,7 +110,7 @@ fn entry_path(written: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    (!out.as_os_str().is_empty()).then_some(out)
+    (!out.as_os_str().is_empty()).then_some((out, dir))
 }
 
 /// The task that stands for whatever builds the entries of `pkg` that git
@@ -124,11 +128,12 @@ pub fn entry_task(
     let value: serde_json::Value = serde_json::from_slice(&fsx::read(&manifest).ok()?).ok()?;
     let mut outputs: Vec<PathBuf> = Vec::new();
     for written in entry_fields(&value) {
-        let Some(rel) = entry_path(&written) else {
+        let Some((rel, is_dir)) = entry_path(&written) else {
             continue;
         };
         let path = pkg.dir.join(&rel);
-        if walked(&path) || !ignored(&path, false) {
+        // A directory is asked about as one: `dist/` ignores no file named `dist`.
+        if walked(&path) || !ignored(&path, is_dir) {
             continue;
         }
         let covered = tasks.iter().any(|t| {
@@ -190,8 +195,13 @@ mod tests {
 
     #[test]
     fn entry_paths_stop_at_a_pattern_and_stay_inside_the_package() {
-        assert_eq!(entry_path("./dist/index.js"), Some("dist/index.js".into()));
-        assert_eq!(entry_path("dist/*.js"), Some("dist".into()));
+        assert_eq!(
+            entry_path("./dist/index.js"),
+            Some(("dist/index.js".into(), false))
+        );
+        assert_eq!(entry_path("dist/*.js"), Some(("dist".into(), true)));
+        assert_eq!(entry_path("./dist/*/index.js"), Some(("dist".into(), true)));
+        assert_eq!(entry_path("./dist/"), Some(("dist".into(), true)));
         assert_eq!(entry_path("./*"), None);
         assert_eq!(entry_path("../other/index.js"), None);
         assert_eq!(entry_path("/abs/index.js"), None);

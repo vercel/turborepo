@@ -4846,6 +4846,48 @@ fn a_test_that_loads_the_build_output_of_a_dependency_follows_its_sources() {
     }
 }
 
+/// A manifest whose only entries are patterns (`"./*": "./dist/*.js"`) names
+/// the directory of the build output and no file of it: the directory is
+/// ignored as a directory (`dist/`), and a change of the package's sources
+/// selects the test that loads a module through the pattern.
+#[cfg(unix)]
+#[test]
+fn a_dependency_entered_through_a_pattern_of_build_output_follows_its_sources() {
+    let head = r#""name": "math", "version": "1.0.0", "private": true"#;
+    let exports = r#""exports": { "./*": "./dist/*.js" }"#;
+    for (what, scripts) in [
+        (
+            "a build script",
+            r#"{ "build": "node build.js", "test": "jest" }"#,
+        ),
+        ("no build script", r#"{ "test": "jest" }"#),
+    ] {
+        for built in [false, true] {
+            let manifest = format!("{{ {head}, {exports}, \"scripts\": {scripts} }}\n");
+            let dir = built_dependency_fixture(&manifest, "{}", built);
+            fs::write(
+                dir.path().join("packages/app/src/total.js"),
+                "const { add, mul } = require(\"math/index\");\n\nfunction total(price, count, \
+                 shipping) {\n  return add(mul(price, count), shipping);\n}\n\nmodule.exports = { \
+                 total };\n",
+            )
+            .unwrap();
+            git(dir.path(), &["commit", "--quiet", "-am", "a subpath"]);
+            let what = format!("{what}, built: {built}");
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", "packages/math/src/add.js"], args].concat();
+                let selected = affected(dir.path(), &args);
+                assert!(
+                    selected.contains(JEST_TOTAL),
+                    "{what} {args:?}: {selected:?}"
+                );
+            }
+            let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+            assert!(!selected.contains(JEST_GREET), "{what}: {selected:?}");
+        }
+    }
+}
+
 /// A build that the trace reads (`tsc` with its `outDir`) stays the producer
 /// of the entry: its sources select the importing test, a file it does not
 /// read does not.
