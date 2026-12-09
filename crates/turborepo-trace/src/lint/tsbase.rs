@@ -24,11 +24,29 @@ use super::{Cost, Ctx, Derived, Finding};
 const RULE: &str = "tsconfig-base-not-found";
 
 /// The tsconfig that extends `base` for the task `task`, and the line that
-/// says so: a `tsconfig*.json` of the task's package, or of a directory above
-/// it (a shared config that the package's own extends). The task itself,
-/// without a line, when none says so.
+/// says so: a configuration the task read (the one `-p` names, wherever it
+/// is, and the shared configs it extends, also outside the directories above
+/// the package); else a `tsconfig*.json` of the task's package, or of a
+/// directory above it. The task itself, without a line, when none says so.
 pub(crate) fn extending(root: &Path, g: &Derived<'_>, task: NodeId, base: &str) -> (String, u32) {
     let quoted = format!("\"{base}\"");
+    let mut read: Vec<&str> = g
+        .out_edges(task)
+        .filter_map(|e| e.to)
+        .map(|n| g.path(n))
+        .chain(g.inputs(task))
+        .filter(|p| p.ends_with(".json"))
+        .collect();
+    read.sort_unstable();
+    read.dedup();
+    for rel in read {
+        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        if let Some(i) = text.lines().position(|l| l.contains(&quoted)) {
+            return (rel.to_owned(), i as u32 + 1);
+        }
+    }
     // `task:<package directory>#<name>`.
     let id = g.path(task);
     let package = id
@@ -97,11 +115,15 @@ pub fn missing(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let reached: Vec<NodeSet> = sites
         .values()
         .map(|tasks| {
-            let mut tests = ctx.engine.rdeps(
-                &NodeSet::from_iter_in(universe, tasks.iter().copied()),
-                None,
-            );
+            let seeds = NodeSet::from_iter_in(universe, tasks.iter().copied());
+            let mut tests = ctx.engine.rdeps(&seeds, None);
             tests.intersect_with(ctx.entries);
+            // A test whose runner transpiles file by file does not follow a
+            // type-only import, and `affected` does not select it through one.
+            let mut by_types_only = tests.clone();
+            by_types_only.intersect_with(ctx.runtime_entries);
+            by_types_only.difference_with(&ctx.engine.runtime_rdeps(&seeds));
+            tests.difference_with(&by_types_only);
             tests
         })
         .collect();

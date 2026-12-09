@@ -4775,6 +4775,100 @@ fn missing_tsconfig_base_fixture() -> tempfile::TempDir {
     dir
 }
 
+/// The task names its tsconfig with `-p`, in a directory of its own, and that
+/// one extends a shared config outside the package, which names the base:
+/// the finding is at the shared config's `extends`, not at a tsconfig of the
+/// package that the task does not use.
+#[cfg(unix)]
+#[test]
+fn a_tsconfig_base_is_reported_at_the_configuration_the_task_reads() {
+    let dir = missing_tsconfig_base_fixture();
+    let manifest = dir.path().join("packages/math/package.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"build\": \"tsc\""), "{text}");
+    fs::write(
+        &manifest,
+        text.replace(
+            "\"build\": \"tsc\"",
+            "\"build\": \"tsc -p configs/tsconfig.build.json\"",
+        ),
+    )
+    .unwrap();
+    for (path, text) in [
+        (
+            "packages/math/configs/tsconfig.build.json",
+            "{\n  \"extends\": \"../../../tooling/ts/lib.json\",\n  \"compilerOptions\": { \
+             \"outDir\": \"../dist\" }\n}\n",
+        ),
+        (
+            "tooling/ts/lib.json",
+            "{\n  \"extends\": \"@acme/tsconfig/base.json\"\n}\n",
+        ),
+        // The editor's configuration: no task reads it.
+        (
+            "packages/math/tsconfig.json",
+            "{\n  \"compilerOptions\": { \"noEmit\": true },\n  \"extends\": \
+             \"@acme/tsconfig/base.json\"\n}\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "a shared config"]);
+    let output = trace(dir.path(), &["lint", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings: Vec<(&str, u64)> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"] == "tsconfig-base-not-found")
+        .map(|f| (f["file"].as_str().unwrap(), f["line"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(findings, [("tooling/ts/lib.json", 2)], "{json}");
+}
+
+/// A jest test that reaches the task through a type-only import alone is not
+/// selected when a file of the task's package changes (jest transpiles file
+/// by file), and the finding does not count it.
+#[cfg(unix)]
+#[test]
+fn a_tsconfig_base_costs_no_test_that_reaches_it_through_types_alone() {
+    let dir = missing_tsconfig_base_fixture();
+    const TYPED: &str = "packages/app/test/typed.test.ts";
+    for (path, text) in [
+        (
+            "packages/app/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.[jt]s\"],\n};\n",
+        ),
+        (
+            TYPED,
+            "import type { Total } from \"math\";\n\ntest(\"typed\", () => {\n  const total: \
+             Total = 1;\n  expect(total).toBe(1);\n});\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "a typed test"]);
+    let selected = affected(dir.path(), &["--changed", "packages/math/notes.txt"]);
+    assert_selects(&selected, &[JEST_TOTAL], &[TYPED, JEST_GREET]);
+    let output = trace(dir.path(), &["lint", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let finding = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule"] == "tsconfig-base-not-found")
+        .unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(
+        finding["cost"],
+        serde_json::json!({ "reached": 1, "exclusive": 1, "package": true })
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_tsconfig_base_that_is_not_installed_is_reported_and_named() {
