@@ -22,6 +22,10 @@ on:
       ref:
         type: string
         required: false
+      expected_sha:
+        description: "Commit the ref must resolve to, so a moved tag cannot substitute another commit."
+        type: string
+        required: false
   workflow_dispatch:
     inputs:
       publish:
@@ -45,8 +49,116 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-ref:
+    name: "Resolve Ref"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Resolve ref to a commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REQUESTED_REF: ${{ inputs.ref || github.ref }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PUBLISH: ${{ inputs.publish && !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          resolve_tag() {
+            local tag_name="$1"
+            local ref_object object_type object_sha hops=0
+
+            ref_object=$(gh api "repos/${REPOSITORY}/git/ref/tags/${tag_name}") || {
+              echo "::error::${tag_name} is not a tag in ${REPOSITORY}."
+              exit 1
+            }
+
+            if [ "$(jq -r --arg expected "refs/tags/${tag_name}" 'if type == "object" and .ref == $expected then "ok" else "bad" end' <<<"$ref_object")" != "ok" ]; then
+              echo "::error::${tag_name} did not resolve to an exact tag ref in ${REPOSITORY}."
+              exit 1
+            fi
+
+            object_type=$(jq -r '.object.type // ""' <<<"$ref_object")
+            object_sha=$(jq -r '.object.sha // ""' <<<"$ref_object")
+
+            while [ "$object_type" = "tag" ]; do
+              hops=$((hops + 1))
+              if [ "$hops" -gt 10 ]; then
+                echo "::error::Tag ${tag_name} exceeded maximum annotated tag depth."
+                exit 1
+              fi
+              ref_object=$(gh api "repos/${REPOSITORY}/git/tags/${object_sha}") || {
+                echo "::error::Could not dereference annotated tag ${tag_name}."
+                exit 1
+              }
+              object_type=$(jq -r '.object.type // ""' <<<"$ref_object")
+              object_sha=$(jq -r '.object.sha // ""' <<<"$ref_object")
+            done
+
+            if [ "$object_type" != "commit" ]; then
+              echo "::error::Tag ${tag_name} points to ${object_type}, not a commit."
+              exit 1
+            fi
+
+            SHA="$object_sha"
+          }
+
+          REF="${REQUESTED_REF#refs/tags/}"
+          if [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-canary\.[0-9]+)?$ ]]; then
+            # Version tags resolve under refs/tags/ alone, so a branch of the
+            # same name cannot stand in for the release tag.
+            resolve_tag "$REF"
+          elif [ "$PUBLISH" = "true" ]; then
+            echo "::error::Marketplace publishes must use a version tag like v1.2.3 or v1.2.3-canary.0."
+            exit 1
+          elif [[ "$REQUESTED_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            SHA=$(gh api "repos/${REPOSITORY}/commits/${REQUESTED_REF}" --jq '.sha') || {
+              echo "::error::Commit ${REQUESTED_REF} does not exist in ${REPOSITORY}."
+              exit 1
+            }
+          elif [[ "$REQUESTED_REF" == refs/tags/* ]]; then
+            TAG_NAME="${REQUESTED_REF#refs/tags/}"
+            if [[ "$TAG_NAME" == *".."* || "$TAG_NAME" =~ [[:space:]?#] || -z "$TAG_NAME" ]]; then
+              echo "::error::Invalid tag ref: ${REQUESTED_REF}."
+              exit 1
+            fi
+            resolve_tag "$TAG_NAME"
+          else
+            BRANCH_NAME="${REQUESTED_REF#refs/heads/}"
+            if [[ "$BRANCH_NAME" == *".."* || "$BRANCH_NAME" =~ [[:space:]?#] || -z "$BRANCH_NAME" ]]; then
+              echo "::error::Invalid branch ref: ${REQUESTED_REF}."
+              exit 1
+            fi
+            HEAD_OBJECT=$(gh api "repos/${REPOSITORY}/git/ref/heads/${BRANCH_NAME}") || {
+              echo "::error::${BRANCH_NAME} is not a branch in ${REPOSITORY}."
+              exit 1
+            }
+            if [ "$(jq -r --arg expected "refs/heads/${BRANCH_NAME}" 'if type == "object" and .ref == $expected and .object.type == "commit" then "ok" else "bad" end' <<<"$HEAD_OBJECT")" != "ok" ]; then
+              echo "::error::${BRANCH_NAME} did not resolve to an exact branch commit in ${REPOSITORY}."
+              exit 1
+            fi
+            SHA=$(jq -r '.object.sha' <<<"$HEAD_OBJECT")
+          fi
+
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve ${REQUESTED_REF} to a commit."
+            exit 1
+          fi
+
+          if [ -n "$EXPECTED_SHA" ] && [ "$SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::${REQUESTED_REF} resolves to ${SHA}, not the expected commit ${EXPECTED_SHA}."
+            exit 1
+          fi
+
+          echo "Resolved ${REQUESTED_REF} to ${SHA}."
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
   build-rust:
     name: "Build Rust"
+    needs: [resolve-ref]
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +187,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha }}
           persist-credentials: false
       - name: Prepare build environment
         if: ${{ matrix.settings.prepare }}
@@ -112,7 +224,7 @@ jobs:
     name: "Package VS Code Extension"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [build-rust]
+    needs: [resolve-ref, build-rust]
     outputs:
       version: ${{ steps.version.outputs.version }}
       pre_release: ${{ steps.version.outputs.pre_release }}
@@ -120,18 +232,8 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha }}
           persist-credentials: false
-
-      - name: Validate manual publish ref
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.dry_run }}
-        env:
-          PUBLISH_REF: ${{ inputs.ref || github.ref_name }}
-        run: |
-          if [[ ! "$PUBLISH_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-canary\.[0-9]+)?$ ]]; then
-            echo "::error::Marketplace publishes must use a version tag like v1.2.3 or v1.2.3-canary.0."
-            exit 1
-          fi
 
       - name: Setup Node
         uses: ./.github/actions/setup-node
@@ -226,9 +328,10 @@ jobs:
 
           const marketplaceVersion = `${marketplaceMajor}.${marketplaceMinor}.${marketplacePatch}`;
 
-          const releaseRef =
+          const releaseRef = (
             process.env.RELEASE_REF ||
-            (process.env.GITHUB_REF_TYPE === "tag" ? process.env.GITHUB_REF_NAME : "");
+            (process.env.GITHUB_REF_TYPE === "tag" ? process.env.GITHUB_REF_NAME : "")
+          ).replace(/^refs\/tags\//, "");
           if (releaseRef.startsWith("v")) {
             const tagVersion = releaseRef.slice(1);
             if (tagVersion !== version) {
@@ -298,14 +401,14 @@ jobs:
     name: "Publish VS Code Extension"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: [package-vscode]
+    needs: [resolve-ref, package-vscode]
     if: ${{ needs.package-vscode.result == 'success' && inputs.publish && !inputs.dry_run }}
     environment: vscode-marketplace
     steps:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha }}
           persist-credentials: false
 
       - name: Setup Node

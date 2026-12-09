@@ -9,7 +9,7 @@ use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
-use turbopath::AbsoluteSystemPath;
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 use turborepo_boundaries::BoundariesConfig;
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
@@ -1147,7 +1147,7 @@ impl RawTurboJson {
         path: &AbsoluteSystemPath,
         is_root: impl FnOnce() -> bool,
     ) -> Result<Option<RawTurboJson>, Error> {
-        let Some(contents) = path.read_existing_to_string()? else {
+        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
             return Ok(None);
         };
 
@@ -1221,4 +1221,43 @@ impl RawTurboJson {
     //         ..RawTurboJson::default()
     //     })
     // }
+}
+
+#[cfg(test)]
+mod test {
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPath;
+
+    use super::RawTurboJson;
+
+    // A checkout can commit `turbo.json` as a link to a host stream. Reading it
+    // is refused instead of read until memory runs out, and a command that found
+    // no configuration before the fix now reports the file it cannot read.
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_a_config_linked_to_a_device() -> Result<(), Box<dyn std::error::Error>> {
+        if !std::path::Path::new("/dev/zero").exists() {
+            return Ok(());
+        }
+        let dir = TempDir::with_prefix("turbo_raw_json")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+        std::os::unix::fs::symlink("/dev/zero", path.as_std_path())?;
+
+        let error = RawTurboJson::read(root, &path, true).expect_err("a stream is refused");
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_reports_a_missing_config_as_absent() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_raw_json")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+
+        assert!(RawTurboJson::read(root, &root.join_component("turbo.json"), true)?.is_none());
+        Ok(())
+    }
 }

@@ -47,7 +47,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
+};
 
 use crate::{
     change_knowledge::ChangeObservation,
@@ -2372,7 +2374,7 @@ fn static_manifest_document(
     manifest_path: &AbsoluteSystemPath,
 ) -> Result<toml_edit::DocumentMut, Error> {
     let contents = manifest_path
-        .read_to_string()
+        .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(Error::WorkspaceFileRead)?;
     contents
         .parse()

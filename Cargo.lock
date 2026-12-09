@@ -5146,6 +5146,7 @@ dependencies = [
  "rand 0.9.3",
  "tempfile",
  "thiserror 2.0.18",
+ "turbopath",
  "windows-sys 0.45.0",
 ]
 
@@ -8764,6 +8765,7 @@ dependencies = [
  "portable-pty",
  "shared_child",
  "sysinfo",
+ "tempfile",
  "test-case",
  "tokio",
  "tracing",
@@ -8789,6 +8791,7 @@ name = "turborepo-prune"
 version = "0.1.0"
 dependencies = [
  "globwalk",
+ "libc",
  "miette",
  "serde_json",
  "tempfile",
@@ -8880,6 +8883,7 @@ dependencies = [
  "globwalk",
  "insta",
  "itertools 0.14.0",
+ "libc",
  "miette",
  "node-semver",
  "petgraph 0.8.3",
@@ -9031,6 +9035,7 @@ dependencies = [
  "turborepo-cache",
  "turborepo-ci",
  "turborepo-config",
+ "turborepo-log",
  "turborepo-task-executor",
  "turborepo-task-graph",
  "turborepo-task-id",
@@ -9163,6 +9168,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
+ "turbopath",
  "turborepo-archive",
  "turborepo-download",
  "turborepo-package-manager",
@@ -9633,6 +9639,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "toml",
+ "turbopath",
  "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
@@ -9656,6 +9663,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "toml",
+ "turbopath",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-lang-js",

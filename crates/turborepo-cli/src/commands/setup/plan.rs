@@ -8,6 +8,7 @@ use std::{
 use turborepo_setup::{
     activation::ActivationPlan,
     lock::{Declaration, Installation, Platform, Snapshot, Tool, reconcile},
+    native_resolution::UvExecution,
     source_policy::ToolDownloadPolicy,
 };
 use turborepo_tool_install::{Export, UserStore};
@@ -212,8 +213,15 @@ fn propose(
         mode,
         request.offline,
         |resolution| {
-            // Setup's own resolver, so the proposal is the candidate it would write.
-            provision::resolve(&runtime, resolution, &upstream, &store)
+            // Setup's own resolver, so the proposal is the candidate it would
+            // write, except that planning runs only a uv the store holds.
+            provision::resolve(
+                &runtime,
+                resolution,
+                &upstream,
+                &store,
+                UvExecution::Installed,
+            )
         },
         |candidate| {
             provision::plans(&sources, candidate)

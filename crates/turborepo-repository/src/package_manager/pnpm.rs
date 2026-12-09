@@ -6,7 +6,7 @@ use std::{
 use node_semver::{Range, Version};
 use serde::Deserialize;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, RelativeUnixPath, RelativeUnixPathBuf};
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath, RelativeUnixPathBuf};
 
 use super::npmrc;
 use crate::{
@@ -134,7 +134,7 @@ pub fn prune_workspace_patches<R: AsRef<RelativeUnixPath>>(
     if !workspace_yaml_path.exists() {
         return Ok(());
     }
-    let contents = workspace_yaml_path.read_to_string()?;
+    let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
     let output = prune_workspace_patches_contents(&contents, patches)?;
     workspace_yaml_path.create_with_contents(output)?;
     Ok(())
@@ -172,7 +172,7 @@ pub fn patch_paths_for_keys(
     }
 
     let patch_keys: HashSet<&str> = patch_keys.iter().map(String::as_str).collect();
-    let contents = workspace_yaml_path.read_to_string()?;
+    let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
     let workspace: PnpmWorkspace = serde_yaml_ng::from_str(&contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
@@ -272,7 +272,7 @@ impl PnpmWorkspace {
         workspace_configuration_path: &str,
     ) -> Result<Arc<Self>, Error> {
         let workspace_yaml_path = repo_root.join_component(workspace_configuration_path);
-        let workspace_yaml = workspace_yaml_path.read_to_string()?;
+        let workspace_yaml = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
         if let Ok(last) = LAST_PARSED_WORKSPACE.lock()
             && let Some((contents, workspace)) = last.as_ref()
             && *contents == workspace_yaml
@@ -314,14 +314,19 @@ pub fn read_catalogs_from_path(
     Some(PnpmCatalogs {
         default: workspace.catalog.clone(),
         named: workspace.catalogs.clone(),
+        alias_default_name: true,
     })
 }
 
-/// Resolved catalog definitions from pnpm-workspace.yaml.
+/// Resolved catalog definitions from `pnpm-workspace.yaml` or `vlt.json`.
 #[derive(Debug, Default)]
 pub struct PnpmCatalogs {
     pub default: HashMap<String, String>,
     pub named: HashMap<String, HashMap<String, String>>,
+    /// Whether `catalog:default` aliases the unnamed `default` catalog.
+    /// pnpm treats `catalog:` and `catalog:default` as aliases; vlt treats
+    /// `catalog` and `catalogs.default` as separate namespaces.
+    pub alias_default_name: bool,
 }
 
 impl PnpmCatalogs {
@@ -330,11 +335,12 @@ impl PnpmCatalogs {
     /// reference or the package isn't found in the catalog.
     pub fn resolve<'a>(&'a self, name: &str, specifier: &str) -> Option<&'a str> {
         let catalog_name = specifier.strip_prefix("catalog:")?;
-        let catalog_map = if catalog_name.is_empty() || catalog_name == "default" {
-            Some(&self.default)
-        } else {
-            self.named.get(catalog_name)
-        };
+        let catalog_map =
+            if catalog_name.is_empty() || (self.alias_default_name && catalog_name == "default") {
+                Some(&self.default)
+            } else {
+                self.named.get(catalog_name)
+            };
         catalog_map.and_then(|m| m.get(name).map(|s| s.as_str()))
     }
 }
@@ -365,6 +371,7 @@ impl TryFrom<&'_ PackageManager> for PnpmVersion {
             | PackageManager::Yarn
             | PackageManager::Npm
             | PackageManager::Bun
+            | PackageManager::Vlt
             | PackageManager::Nub { .. }
             | PackageManager::Aube { .. } => Err(NotPnpmError {
                 package_manager: value.clone(),
@@ -617,6 +624,7 @@ catalogs:
                 .into_iter()
                 .collect(),
             named: HashMap::new(),
+            alias_default_name: true,
         };
         assert_eq!(catalogs.resolve("react", "catalog:"), Some("^18.2.0"));
         assert_eq!(
@@ -638,6 +646,7 @@ catalogs:
             )]
             .into_iter()
             .collect(),
+            alias_default_name: true,
         };
         assert_eq!(
             catalogs.resolve("pkg-b", "catalog:internal"),
@@ -654,6 +663,7 @@ catalogs:
                 .into_iter()
                 .collect(),
             named: HashMap::new(),
+            alias_default_name: true,
         };
         assert_eq!(catalogs.resolve("react", "^18.2.0"), None);
         assert_eq!(catalogs.resolve("react", "workspace:*"), None);

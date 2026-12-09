@@ -1660,10 +1660,11 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
 const PARALLEL_CLASSIFICATION_MIN_PACKAGES: usize = 32;
 
 impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T> {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, lockfile))]
     fn connect_internal_dependencies(
         &mut self,
         package_manager: Option<&PackageManager>,
+        lockfile: Option<&dyn Lockfile>,
     ) -> Result<(), Error> {
         let knowledge = self
             .knowledge
@@ -1727,7 +1728,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
                                 WorkspaceNameIndex::from_workspaces(&self.assembler.package_jsons)
                             })
                         };
-                    Relationships::classify(
+                    let mut relationships = Relationships::classify(
                         self.repo_root,
                         definition_path,
                         &self.assembler.package_jsons,
@@ -1736,7 +1737,63 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
                         &path_index,
                         source_name_index,
                         catalogs.as_ref(),
-                    )
+                    );
+                    if let Some(lockfile) = lockfile {
+                        let workspace_dir = if identity == "//" {
+                            String::new()
+                        } else {
+                            definition_path
+                                .parent()
+                                .map(|dir| dir.to_unix().to_string())
+                                .unwrap_or_default()
+                        };
+                        if let Ok(linked) = lockfile.workspace_linked_workspaces(&workspace_dir) {
+                            for linked_ws in linked {
+                                let Ok(rel) = turbopath::RelativeUnixPath::new(&linked_ws.path)
+                                else {
+                                    continue;
+                                };
+                                let anchored = rel.to_anchored_system_path_buf();
+                                let Some(target) = path_index.get(&anchored) else {
+                                    continue;
+                                };
+                                if *target == name {
+                                    continue;
+                                }
+                                let target_id = target.as_str();
+                                let already_internal = relationships.iter().any(|existing| {
+                                    matches!(
+                                        existing.target(),
+                                        RelationshipTarget::Internal(existing_target)
+                                            if existing_target == target_id
+                                    ) && matches!(
+                                        existing.kind(),
+                                        DependencyKind::Production
+                                            | DependencyKind::Optional
+                                            | DependencyKind::Development
+                                    )
+                                });
+                                if already_internal {
+                                    continue;
+                                }
+                                let kind = if linked_ws.dev_only {
+                                    DependencyKind::Development
+                                } else {
+                                    DependencyKind::Production
+                                };
+                                // Use a synthetic declaration name so a same-name
+                                // external declaration on this manifest cannot
+                                // shadow the lockfile-resolved workspace link in
+                                // relationship projections.
+                                relationships.push(Relationship::new(
+                                    format!("__lockfile_workspace__:{target_id}"),
+                                    kind,
+                                    RelationshipTarget::Internal(target_id.to_string()),
+                                ));
+                            }
+                        }
+                    }
+                    relationships
                 }
             };
             Ok(RelationshipGroup::new(identity, relationships))
@@ -1804,10 +1861,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             ),
             None => None,
         };
-        turborepo_rayon_compat::block_in_place(|| {
-            self.connect_internal_dependencies(package_manager.as_ref())
-        })?;
-
         if self.load_lockfile
             && let Some(handle) = lockfile_future
             && let Ok(Some(lockfile)) = handle.await
@@ -1839,6 +1892,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
         } else {
             None
         };
+
+        turborepo_rayon_compat::block_in_place(|| {
+            self.connect_internal_dependencies(package_manager.as_ref(), lockfile.as_deref())
+        })?;
 
         let Self {
             repo_root,

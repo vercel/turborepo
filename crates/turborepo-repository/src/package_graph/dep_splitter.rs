@@ -36,6 +36,10 @@ impl<'a> WorkspacePathIndex<'a> {
     ) -> Self {
         Self(directories.into_iter().collect())
     }
+
+    pub(crate) fn get(&self, path: &AnchoredSystemPath) -> Option<&PackageName> {
+        self.0.get(path)
+    }
 }
 
 /// Reverse index from package name to its entry in the workspaces map, built
@@ -546,6 +550,7 @@ mod test {
                     )
                 })
                 .collect(),
+            alias_default_name: true,
         }
     }
 

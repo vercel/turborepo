@@ -374,6 +374,7 @@ mod lock_updates {
                             .unwrap(),
                             platform,
                             store: None,
+                            uv_execution: crate::native_resolution::UvExecution::Downloaded,
                         },
                         &rustup,
                     ))

@@ -61,6 +61,7 @@ use std::{
     process::Command,
 };
 
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{Change, ChangeKind, GraphView, PackageId, PackageVersion};
 use turborepo_trace_lockfile::{LockDiff, Lockfile};
 use turborepo_trace_store::Graph;
@@ -903,7 +904,8 @@ pub fn preparse(root: &Path, changes: &[Change], git: Option<&Git>) -> PreParsed
                 let old = s
                     .spawn(move || git.and_then(|g| parse(name, g.show(&c.path).as_deref(), None)));
                 let new = s.spawn(move || {
-                    let text = std::fs::read_to_string(root.join(&c.path)).ok();
+                    let text =
+                        read_regular_file_bounded(root.join(&c.path), MAX_METADATA_FILE_BYTES).ok();
                     parse(name, text.as_deref(), None)
                 });
                 (c.path.clone(), old, new)
@@ -972,7 +974,8 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
             .collect::<Vec<PackageId>>()
     };
     let governed = |eco: &str, dir: &str| governed_with(eco, dir, &|_| false);
-    let read_new = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    let read_new =
+        |path: &str| read_regular_file_bounded(root.join(path), MAX_METADATA_FILE_BYTES).ok();
     // Whether the project in `dir` is installed by Yarn: its lockfile is there,
     // or is one of the changes (a lockfile that was removed).
     let yarn_project = |dir: &str| {

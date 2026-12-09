@@ -45,7 +45,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
+};
 
 use crate::{
     change_knowledge::ChangeObservation,
@@ -286,7 +288,7 @@ pub(crate) fn is_workspace_root(dir: &AbsoluteSystemPath) -> Result<bool, Error>
 
 impl PyProjectManifest {
     fn load(path: &AbsoluteSystemPath) -> Result<Option<Self>, Error> {
-        let contents = match path.read_to_string() {
+        let contents = match path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {

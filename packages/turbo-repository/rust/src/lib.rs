@@ -135,7 +135,7 @@ pub struct LockfilePackages {
     pub errors: Vec<LockfileError>,
     /// Absolute path to the lockfile used for resolution.
     pub lockfile_path: String,
-    /// Lockfile family, such as `npm`, `pnpm`, `yarn`, or `bun`.
+    /// Lockfile family, such as `npm`, `pnpm`, `yarn`, `bun`, or `vlt`.
     pub lockfile_format: String,
     /// Package-manager-specific lockfile format version, when parsing
     /// succeeded.

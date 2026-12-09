@@ -268,17 +268,21 @@ impl RestoreManifest {
         path: &AbsoluteSystemPath,
         max_bytes: u64,
     ) -> Result<Option<Self>, ManifestTooLarge> {
-        let Ok(mut file) = std::fs::File::open(path.as_path()) else {
+        // The manifest comes from the checkout: it is opened as a regular file
+        // and read one byte past the limit, so a link to a stream is refused and
+        // a file that keeps growing is too large instead of read in full.
+        let Ok(file) = turbopath::open_regular_file(path.as_path()) else {
             return Ok(None);
         };
-        if file.metadata().is_ok_and(|meta| meta.len() > max_bytes) {
-            return Err(ManifestTooLarge);
-        }
-        let mut contents = String::new();
-        if std::io::Read::read_to_string(&mut file, &mut contents).is_err() {
+        let mut contents = Vec::new();
+        let mut bounded = std::io::Read::take(&file, max_bytes.saturating_add(1));
+        if std::io::Read::read_to_end(&mut bounded, &mut contents).is_err() {
             return Ok(None);
         }
-        Ok(serde_json::from_str(&contents).ok())
+        if contents.len() as u64 > max_bytes {
+            return Err(ManifestTooLarge);
+        }
+        Ok(serde_json::from_slice(&contents).ok())
     }
 
     pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), CacheError> {
