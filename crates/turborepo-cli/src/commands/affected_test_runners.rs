@@ -71,8 +71,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     env, fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -380,7 +382,16 @@ pub(crate) fn narrow(
     if tasks.is_empty() {
         return;
     }
-    let directory = cx.repo_root.as_std_path().join(SELECTIONS_DIR);
+    let directory = match selections_directory(cx.repo_root.as_std_path()) {
+        Ok(directory) => directory,
+        Err(error) => {
+            note(format!(
+                "affected tests: no selection is written below {SELECTIONS_DIR} ({error}); every \
+                 test of the tasks runs"
+            ));
+            return;
+        }
+    };
     remove_old_documents(&directory);
     let packages = PackageDirs::new(cx);
     let index = SelectionIndex::new(selection, &packages);
@@ -653,38 +664,106 @@ impl<'s> SelectionIndex<'s> {
     }
 }
 
+/// The directory of the documents, when it and the directories above it
+/// below the repository root are directories or missing. A checkout can hold
+/// a link in the place of any of them, and documents are written and removed
+/// in this directory: none is, through a link.
+fn selections_directory(repo_root: &Path) -> std::io::Result<PathBuf> {
+    let mut directory = repo_root.to_path_buf();
+    for part in SELECTIONS_DIR.split('/') {
+        directory.push(part);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a directory",
+                    directory.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(directory)
+}
+
+/// Whether `name` is the name of a document, or of one that is being
+/// written.
+fn is_document_name(name: &str) -> bool {
+    let Some((digest, rest)) = name.split_once('.') else {
+        return false;
+    };
+    digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (rest == "json" || rest.ends_with(".tmp"))
+}
+
+/// The file at `path`, when it is a file of its own (no link) that holds
+/// `bytes`.
+fn document_holding(path: &Path, bytes: &[u8]) -> Option<fs::File> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() != bytes.len() as u64 {
+        return None;
+    }
+    let mut file = fs::File::options()
+        .read(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    let mut held = Vec::with_capacity(bytes.len());
+    (&mut file)
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut held)
+        .ok()?;
+    (held == bytes).then_some(file)
+}
+
 /// Writes `document` into `directory`, named by the digest of its bytes.
 fn write_document(directory: &Path, document: &TaskDocument) -> std::io::Result<TestSelection> {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let mut bytes = serde_json::to_vec(document).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     let digest = format!("{:x}", Sha256::digest(&bytes));
     let path = directory.join(format!("{digest}.json"));
-    // A document of this name holds these bytes: runs of the same selection
-    // share it.
-    // (Its length is looked at, not its bytes: the name is their digest.)
-    let existing = fs::metadata(&path)
-        .ok()
-        .filter(|existing| existing.len() == bytes.len() as u64);
-    if let Some(existing) = existing {
+    // A document of this name that holds these bytes is shared by the runs of
+    // the same selection. Its bytes are compared: the directory is in the
+    // checkout, and a file of this name and length can hold anything.
+    if let Some(existing) = document_holding(&path, &bytes) {
         // Read again by this run: kept (see `remove_old_documents`). A
         // document touched in the last hours is not touched again.
         let fresh = existing
-            .modified()
+            .metadata()
+            .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age < KEPT_FOR / 4);
         if !fresh {
-            let _ = fs::File::options()
-                .append(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(SystemTime::now()));
+            let _ = existing.set_modified(SystemTime::now());
         }
     } else {
         fs::create_dir_all(directory)?;
-        // Whole or not at all: a runner never reads half a document.
-        let partial: PathBuf = directory.join(format!("{digest}.{}.tmp", std::process::id()));
-        fs::write(&partial, &bytes)?;
-        fs::rename(&partial, &path)?;
+        // Whole or not at all: a runner never reads half a document. The
+        // partial file is a new one: a file or a link that is there already
+        // is not written to.
+        let partial: PathBuf = directory.join(format!(
+            "{digest}.{}.{}.{}.tmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.subsec_nanos()),
+            WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?;
+        let written = file
+            .write_all(&bytes)
+            .and_then(|()| fs::rename(&partial, &path));
+        if let Err(error) = written {
+            let _ = fs::remove_file(&partial);
+            return Err(error);
+        }
     }
     Ok(TestSelection {
         digest,
@@ -692,16 +771,22 @@ fn write_document(directory: &Path, document: &TaskDocument) -> std::io::Result<
     })
 }
 
-/// Removes the documents of `directory` that no run touched for a day.
+/// Removes the documents of `directory` that no run touched for a day:
+/// files with the name of a document, and nothing else.
 fn remove_old_documents(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(is_document_name) {
+            continue;
+        }
+        // (The metadata of an entry is that of a link, not of what it names.)
         let old = entry
             .metadata()
-            .and_then(|metadata| metadata.modified())
             .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > KEPT_FOR);
         if old {
@@ -1089,6 +1174,108 @@ mod tests {
             serde_json::to_string(&Conditions::These(vec!["node".to_owned()])).unwrap(),
             "[\"node\"]"
         );
+    }
+
+    #[test]
+    fn a_file_with_the_name_and_length_of_a_document_is_not_taken_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().join(SELECTIONS_DIR);
+        let math = task_document(&sample(), "math#test", "packages/math").unwrap();
+        let first = write_document(&directory, &math).unwrap();
+        let written = fs::read(&first.path).unwrap();
+        // Another document of the same length under the name: what a
+        // checkout can hold.
+        let other = String::from_utf8(written.clone())
+            .unwrap()
+            .replace("add.test.js", "xxx.test.js");
+        assert_eq!(other.len(), written.len());
+        fs::write(&first.path, &other).unwrap();
+        let again = write_document(&directory, &math).unwrap();
+        assert_eq!(first, again);
+        assert_eq!(fs::read(&first.path).unwrap(), written);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_the_name_of_a_document_is_replaced_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join(SELECTIONS_DIR);
+        let math = task_document(&sample(), "math#test", "packages/math").unwrap();
+        let first = write_document(&directory, &math).unwrap();
+        let written = fs::read(&first.path).unwrap();
+        let outside = temp.path().join("outside.json");
+        fs::write(&outside, &written).unwrap();
+        fs::remove_file(&first.path).unwrap();
+        std::os::unix::fs::symlink(&outside, &first.path).unwrap();
+        let before = fs::metadata(&outside).unwrap().modified().unwrap();
+        write_document(&directory, &math).unwrap();
+        assert!(fs::symlink_metadata(&first.path).unwrap().is_file());
+        assert_eq!(fs::read(&first.path).unwrap(), written);
+        assert_eq!(fs::metadata(&outside).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn only_old_documents_are_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - KEPT_FOR * 2;
+        let digest = "0123456789abcdef".repeat(4);
+        let names = [
+            format!("{digest}.json"),
+            format!("{digest}.12.34.0.tmp"),
+            "notes.json".to_owned(),
+            format!("{digest}.txt"),
+            "short.json".to_owned(),
+        ];
+        for name in &names {
+            let path = directory.path().join(name);
+            fs::write(&path, "{}").unwrap();
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let young = directory.path().join(format!("{}.json", "f".repeat(64)));
+        fs::write(&young, "{}").unwrap();
+        remove_old_documents(directory.path());
+        let mut left: Vec<String> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected = vec![
+            format!("{digest}.txt"),
+            format!("{}.json", "f".repeat(64)),
+            "notes.json".to_owned(),
+            "short.json".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_document_is_written_or_removed_through_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        // Nothing there yet: the directory is the one below the root.
+        assert_eq!(
+            selections_directory(&root).unwrap(),
+            root.join(SELECTIONS_DIR)
+        );
+        fs::create_dir_all(root.join(".turbo/trace")).unwrap();
+        assert!(selections_directory(&root).is_ok());
+        // The directory itself is a link.
+        std::os::unix::fs::symlink(&outside, root.join(SELECTIONS_DIR)).unwrap();
+        assert!(selections_directory(&root).is_err());
+        // A directory above it is one.
+        fs::remove_dir_all(root.join(".turbo")).unwrap();
+        fs::create_dir_all(outside.join("trace/selections")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".turbo")).unwrap();
+        assert!(selections_directory(&root).is_err());
     }
 
     #[test]
