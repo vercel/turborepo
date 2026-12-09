@@ -100,6 +100,9 @@ function onlyLists(globalConfig: Record<string, unknown> | undefined): boolean {
   );
 }
 
+/** Whether a run of this process was handed to a sequencer before. */
+let ranBefore = false;
+
 /**
  * Jest's `testSequencer`: the configuration's own sequencer, or jest's, on
  * the test files the selection keeps.
@@ -133,6 +136,20 @@ class TurboTraceSequencer extends Base {
 
   private async kept(all: JestTest[], own: JestTest[]): Promise<JestTest[]> {
     this.own = own;
+    // Jest makes a sequencer for every run. A second run of this process
+    // is a watching jest that runs again for a changed file, or a program
+    // that runs jest again: the files are no longer those the selection
+    // was made for, and a dropped test file can be the one that changed.
+    const again = ranBefore;
+    ranBefore = true;
+    if (again) {
+      if (own.length > 0 && loadSelection("jest")) {
+        keepEverything(
+          "jest runs again in the same process (it watches the files, or a program starts it again), and the selection was made for the files as they were before the first run"
+        );
+      }
+      return own;
+    }
     const kept = await narrow(all, own, this.globalConfig);
     this.dropped = kept.length < own.length;
     return own.length > 0 && kept.length === 0 ? this.placeholder() : kept;

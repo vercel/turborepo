@@ -448,6 +448,56 @@ describe("turbo-trace-has-work", () => {
       });
     });
 
+    // A watching jest runs again in the same process for a changed file,
+    // with a new sequencer: a file the selection dropped can be the one
+    // that changed. A program that runs jest twice stands for it.
+    it("keeps every file in a second run of the same process", () => {
+      const cwd = join(repo, "jest");
+      const program = join(repo, "run-twice.js");
+      writeFileSync(
+        program,
+        `const { runCLI } = require(${JSON.stringify(
+          join(runners, "node_modules/jest")
+        )});
+const fs = require("node:fs");
+(async () => {
+  const argv = { $0: "jest", _: [], ci: true };
+  const first = await runCLI(argv, [process.cwd()]);
+  fs.renameSync(process.env.RAN, process.env.RAN + ".first");
+  const second = await runCLI(argv, [process.cwd()]);
+  process.exit(first.results.success && second.results.success ? 0 : 1);
+})();
+`
+      );
+      for (const file of ["ran", "ran.first"]) {
+        rmSync(join(repo, file), { force: true });
+      }
+      const result = spawnSync(process.execPath, [program], {
+        cwd,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          CI: "1",
+          RAN: join(repo, "ran"),
+          TURBO_TRACE_SELECTION: join(repo, "selection.json")
+        },
+        timeout: 120_000
+      });
+      const ran = (file: string) =>
+        readFileSync(join(repo, file), "utf8")
+          .trim()
+          .split("\n")
+          .map((path) => path.slice(cwd.length + 1))
+          .sort();
+      expect(result.status).toBe(0);
+      expect(ran("ran.first")).toEqual(selected);
+      expect(ran("ran")).toEqual(every);
+      expect(result.stdout + result.stderr).toMatch(
+        /turbo trace: jest runs again in the same process .*: running every test/
+      );
+    });
+
     describe("with a document that turbo run made for one run", () => {
       const env = { TURBO_TRACE_SELECTION: "run.json" };
       const narrowed = ["a.test.js", "spread/s.test.js", "unknown.test.js"];

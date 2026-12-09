@@ -477,6 +477,30 @@ describe("the vitest plugin", () => {
     ).toEqual({ runner: "vitest", root: "packages/a", ran: 1, total: 3 });
   });
 
+  it("drops nothing in a run that watches the files", async () => {
+    process.env.VITEST = "true";
+    select(base);
+    const stderr = jest.spyOn(process.stderr, "write").mockReturnValue(true);
+    const resolved = {
+      dir: "",
+      exclude: ["**/node_modules/**"],
+      root: join(repo, "packages/a")
+    };
+    const run: { passWithNoTests?: boolean; watch: boolean } = { watch: true };
+    await turboTrace().configureVitest({
+      project: { config: resolved } as never,
+      vitest: { config: run } as never
+    });
+    delete process.env.VITEST;
+    const said = stderr.mock.calls.map(([line]) => String(line));
+    stderr.mockRestore();
+    expect(run).toEqual({ watch: true });
+    expect(resolved.exclude).toEqual(["**/node_modules/**"]);
+    expect(said).toEqual([
+      "turbo trace: vitest watches the files, and the selection was made for the files as they were before the run: running every test\n"
+    ]);
+  });
+
   it("drops from what a project collects, and lets a run pass only when it dropped a file", async () => {
     process.env.VITEST = "true";
     select(base);

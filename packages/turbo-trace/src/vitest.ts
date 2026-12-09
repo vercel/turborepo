@@ -22,7 +22,15 @@ interface TestConfig {
   exclude?: string[];
   passWithNoTests?: boolean;
   root?: string;
+  watch?: boolean;
 }
+
+/**
+ * A vitest that watches the files runs again for a changed file, and a
+ * test file the selection dropped can be the one that changed.
+ */
+const WATCHES =
+  "vitest watches the files, and the selection was made for the files as they were before the run";
 
 /** The dropped test files below `dir`, as patterns for `test.exclude`. */
 function drop(selection: Selection, dir: string, exclude: string[]): void {
@@ -102,7 +110,7 @@ const configures = (version: number[] | undefined): boolean =>
   !version || version[0] > 3 || (version[0] === 3 && version[1] >= 1);
 
 interface Project {
-  config: Required<TestConfig>;
+  config: Required<Omit<TestConfig, "watch">>;
   vite?: { config: Record<string, unknown> };
   globTestFiles?: (
     ...args: unknown[]
@@ -219,6 +227,10 @@ export function turboTrace(options: TurboTraceOptions = {}) {
       if (configures(version)) {
         return;
       }
+      if (test.watch === true) {
+        keepEverything(WATCHES);
+        return;
+      }
       if (active.version >= 3) {
         keepEverything(
           `vitest ${version?.join(".")} does not show a plugin its resolved configuration (3.1 and later do)`
@@ -247,6 +259,10 @@ export function turboTrace(options: TurboTraceOptions = {}) {
     }) {
       const active = selection();
       if (!active) {
+        return;
+      }
+      if (context.vitest.config.watch === true) {
+        keepEverything(WATCHES);
         return;
       }
       const why =
