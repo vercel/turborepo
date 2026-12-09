@@ -13,6 +13,8 @@ use std::{
 
 use itertools::Itertools as _;
 
+#[cfg(test)]
+pub(crate) use crate::token::parse::MAX_GLOB_DEPTH;
 pub use crate::token::{
     parse::{Annotation, ParseError, ROOT_SEPARATOR_EXPRESSION, parse},
     variance::{

@@ -751,6 +751,7 @@ pub fn shebang_interpreter(src: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::Budget;
 
     #[test]
     fn anchors_keep_length() {
@@ -817,6 +818,8 @@ mod tests {
             env: &env,
             task_name: None,
             scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
         };
         let parsed = crate::shell::parse("local x=1; read -r y < in.txt; shift", root, &env);
         let mut out = TaskSpec::default();

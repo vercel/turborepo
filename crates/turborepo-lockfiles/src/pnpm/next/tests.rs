@@ -550,6 +550,61 @@ fn lists_the_unbound_peers_of_a_deep_chain() {
     assert_eq!(top, expected);
 }
 
+/// One package hoisting `deps` dependencies for all of its `variants`, each
+/// variant declaring a peer of its own so every one restores to its own key.
+fn shared_inheritance_document(deps: usize, variants: usize) -> String {
+    let dependencies = (0..deps)
+        .map(|index| (format!("dep{index}"), serde_json::json!("1.0.0")))
+        .collect::<serde_json::Map<_, _>>();
+    let snapshots = (0..variants)
+        .map(|index| {
+            serde_json::json!({
+                "peerDependencies": {format!("peer{index}"): {"version": "1.0.0"}},
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut packages = serde_json::Map::new();
+    packages.insert(
+        "p0@1.0.0".to_string(),
+        serde_json::json!({
+            "integrity": "sha512-p",
+            "dependencies": dependencies,
+            "snapshots": snapshots,
+        }),
+    );
+    graph_document(packages)
+}
+
+#[test]
+fn inherits_the_shared_dependencies_of_a_package_into_every_snapshot() {
+    let lockfile = PnpmLockfile::from_bytes(shared_inheritance_document(2, 2).as_bytes()).unwrap();
+    let snapshots = lockfile.snapshots.as_ref().unwrap();
+    for variant in 0..2 {
+        let key = format!("p0@1.0.0(peer{variant}@1.0.0)");
+        let dependencies = snapshots[&key].dependencies.clone().unwrap();
+        assert_eq!(dependencies["dep0"], "1.0.0", "{key}");
+        assert_eq!(dependencies["dep1"], "1.0.0", "{key}");
+    }
+}
+
+#[test]
+fn refuses_shared_dependencies_that_expand_past_their_budget() {
+    let error =
+        PnpmLockfile::from_bytes(shared_inheritance_document(1_000, 4_000).as_bytes()).unwrap_err();
+    let crate::Error::Pnpm(crate::pnpm::Error::NextFormat(
+        crate::pnpm::NextFormatError::SnapshotInheritanceExpansion {
+            package,
+            spent,
+            limit,
+        },
+    )) = error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(package, "p0@1.0.0");
+    assert!(spent > limit, "{spent} entries within {limit}");
+}
+
 #[test]
 fn refuses_a_peer_cycle_that_expands_past_its_budget() {
     let error = PnpmLockfile::from_bytes(peer_cycle_document(2_000).as_bytes()).unwrap_err();
