@@ -2202,10 +2202,10 @@ describe("what the selection does not follow, in a run", () => {
     ).toContain("`transform` names packages/a/tools/plugin.js");
   });
 
-  // Skipped: a changed path that holds the directory is not taken as a
-  // change below it. Git lists a submodule with another commit by the path
-  // of the submodule alone, and the directory of the options is inside it.
-  it.skip("is a directory of the options inside a changed submodule of the package", () => {
+  // A changed path that holds the directory: the document lists a
+  // submodule by the path of the submodule alone, and the directory of the
+  // options is inside it.
+  it("is a directory of the options inside a changed submodule of the package", () => {
     mkdirSync(join(dir(), "vendor/macros"), { recursive: true });
     file("packages/a/tools/transformer.js");
     const config = {

@@ -224,8 +224,9 @@ function vouchedFiles(
  *
  *   - it is in the package of the task, and
  *   - no file at or below it differs from the base of the changes
- *     (`changed` of the document): whatever the transformer reads there is
- *     what it read before the change.
+ *     (`changed` of the document), and no changed path holds it (a
+ *     submodule, which the document lists by its own path): whatever the
+ *     transformer reads there is what it read before the change.
  *
  *   With a change below it, every test file is kept. A directory that the
  *   document lists (`directories`: the configuration names it elsewhere, so
@@ -283,8 +284,14 @@ function walked(
     // A document that does not say what changed accepts no directory.
     const own = reading.changed === undefined ? undefined : reading.package;
     const changed = reading.changed ?? [];
+    // A changed path at or below the directory, or one that holds it: git
+    // lists a submodule by its own path, whatever changed inside it.
     const below = (path: string): string | undefined =>
-      changed.find((file) => atOrBelow(file, path));
+      changed.find((file) => atOrBelow(file, path) || atOrBelow(path, file));
+    const how = (path: string, file: string): string =>
+      atOrBelow(file, path)
+        ? `${file} below it changed`
+        : `${file || "."}, which holds it, changed`;
     // What is still looked at: the files its options name, and the
     // directories that are not accepted here.
     const named: string[] = [];
@@ -315,7 +322,7 @@ function walked(
         }
         const file = below(path);
         if (file !== undefined) {
-          why ??= `the options of the transformer ${files[0].path} name the directory ${path || "."}, and ${file} below it changed`;
+          why ??= `the options of the transformer ${files[0].path} name the directory ${path || "."}, and ${how(path, file)}`;
         }
       }
       // A path of the package that is not there any more, written from

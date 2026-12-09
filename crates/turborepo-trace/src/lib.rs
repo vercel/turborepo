@@ -58,7 +58,7 @@ mod witness;
 mod workflows;
 mod xfile;
 
-pub use adapter::Packages;
+pub use adapter::{Packages, submodule_paths};
 pub use api::{
     AffectedRequest, AffectedTest, AffectedTests, Changes, ChangesCache, LintRequest, Reason, Repo,
     RunnerSelection, UncoveredTask, WhyRequest, affected, affected_by_changes, explain, lint,

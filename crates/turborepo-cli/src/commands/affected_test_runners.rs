@@ -158,9 +158,18 @@ pub(crate) struct Assumptions {
     /// The changed files of the task's own package (below `cwd`), deleted
     /// and new ones too, relative to the repository root and sorted. The
     /// plugin accepts a directory of the package that only the options of
-    /// a transformer name when none of these is at or below it: what the
-    /// transformer reads there is then what it read at the base.
-    changed: Vec<String>,
+    /// a transformer name when none of these is at or below it, and none
+    /// holds it: what the transformer reads there is then what it read at
+    /// the base.
+    ///
+    /// A submodule of the package is always listed, by its own path: git
+    /// lists the changed files of this repository, and what a submodule
+    /// holds can differ (another commit, a file that is not committed)
+    /// without one. Left out when nothing says what changed in the
+    /// package: it is inside a submodule, or the submodules cannot be
+    /// listed. The plugin then accepts no directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<Vec<String>>,
 }
 
 /// What a document says of the conditions of `exports` and `imports`.
@@ -394,7 +403,17 @@ pub(crate) fn narrow(
     };
     remove_old_documents(&directory);
     let packages = PackageDirs::new(cx);
-    let index = SelectionIndex::new(selection, &packages);
+    // The submodules: listed once, when a task can get a document.
+    let submodules = if selection.run_all {
+        None
+    } else {
+        turborepo_trace::submodule_paths(cx.repo_root.as_std_path())
+            .inspect_err(|error| {
+                tracing::debug!("affected tests: the submodules cannot be listed: {error}");
+            })
+            .ok()
+    };
+    let index = SelectionIndex::new(selection, &packages, submodules);
     // The tasks without a selected test file, each with the number of test
     // files its document lists, and the tasks that run every test for a
     // change: said together when they are many.
@@ -544,10 +563,18 @@ struct SelectionIndex<'s> {
     selection: &'s turborepo_trace::AffectedTests,
     /// Selected and not selected test files, sorted, by package directory.
     files: HashMap<&'s str, (Vec<&'s str>, Vec<&'s str>)>,
+    /// The paths of the submodules of the repository
+    /// (`turborepo_trace::submodule_paths`): `None` when they cannot be
+    /// listed.
+    submodules: Option<Vec<String>>,
 }
 
 impl<'s> SelectionIndex<'s> {
-    fn new(selection: &'s turborepo_trace::AffectedTests, packages: &PackageDirs) -> Self {
+    fn new(
+        selection: &'s turborepo_trace::AffectedTests,
+        packages: &PackageDirs,
+        submodules: Option<Vec<String>>,
+    ) -> Self {
         let mut files: HashMap<&str, (Vec<&str>, Vec<&str>)> = HashMap::new();
         for test in &selection.items {
             let path = test.path.as_str();
@@ -565,7 +592,40 @@ impl<'s> SelectionIndex<'s> {
                 .1
                 .push(path);
         }
-        Self { selection, files }
+        Self {
+            selection,
+            files,
+            submodules,
+        }
+    }
+
+    /// The changed paths of the package in `dir` (`prefix`: the directory
+    /// with a `/`, empty for the root), for the document of a task
+    /// ([`Assumptions::changed`]): the changed files below it, and each
+    /// submodule below it. `None` when the package is inside a submodule,
+    /// or the submodules are not known.
+    fn changed(&self, dir: &str, prefix: &str) -> Option<Vec<String>> {
+        let submodules = self.submodules.as_ref()?;
+        let holds = |submodule: &String| {
+            dir == submodule
+                || prefix
+                    .strip_prefix(submodule.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if submodules.iter().any(holds) {
+            return None;
+        }
+        let mut changed: Vec<String> = self
+            .selection
+            .changed_paths
+            .iter()
+            .chain(submodules)
+            .filter(|path| path.starts_with(prefix))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.dedup();
+        Some(changed)
     }
 
     /// The selection as the runners of `task` read it: the test files
@@ -618,14 +678,7 @@ impl<'s> SelectionIndex<'s> {
             return None;
         }
         let owned = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
-        let mut changed: Vec<String> = selection
-            .changed_paths
-            .iter()
-            .filter(|path| path.starts_with(prefix.as_str()))
-            .cloned()
-            .collect();
-        changed.sort();
-        changed.dedup();
+        let changed = self.changed(dir, &prefix);
         Some(TaskDocument {
             version: DOCUMENT_VERSION,
             run_all: false,
@@ -852,6 +905,18 @@ mod tests {
         dir: &str,
         frameworks: &[&str],
     ) -> Option<TaskDocument> {
+        document_with(selection, id, dir, frameworks, Some(Vec::new()))
+    }
+
+    /// The same in a repository with the submodules `submodules` (`None`:
+    /// they cannot be listed).
+    fn document_with(
+        selection: &turborepo_trace::AffectedTests,
+        id: &str,
+        dir: &str,
+        frameworks: &[&str],
+        submodules: Option<Vec<String>>,
+    ) -> Option<TaskDocument> {
         let id = TaskId::try_from(id).unwrap().into_owned();
         let definition = turborepo_types::TaskDefinition::default();
         let script = PackageScript {
@@ -872,7 +937,7 @@ mod tests {
             dir: dir.to_owned(),
             script: &script,
         };
-        SelectionIndex::new(selection, &package_dirs()).task_document(&task)
+        SelectionIndex::new(selection, &package_dirs(), submodules).task_document(&task)
     }
 
     fn task_document(
@@ -899,7 +964,7 @@ mod tests {
                     main_fields: ["browser", "module", "jsnext:main", "jsnext", "main"]
                         .map(str::to_owned)
                         .to_vec(),
-                    changed: Vec::new(),
+                    changed: Some(Vec::new()),
                 },
             )]
             .into(),
@@ -1158,13 +1223,69 @@ mod tests {
         .to_vec();
         let list = |id: &str, dir: &str| {
             let document = task_document(&changed, id, dir).unwrap();
-            document.assumptions["jest"].changed.clone()
+            document.assumptions["jest"].changed.clone().unwrap()
         };
         assert_eq!(
             list("math#test", "packages/math"),
             ["packages/math/README.md", "packages/math/src/b.js"]
         );
         assert_eq!(list("web#test", "apps/web"), ["apps/web/src/a.ts"]);
+    }
+
+    /// Git lists no file of a submodule as changed, whatever the submodule
+    /// holds now: a submodule of the package is listed by its path, with
+    /// or without a change. A package inside a submodule, and a repository
+    /// whose submodules cannot be listed, have no list at all.
+    #[test]
+    fn the_document_lists_the_submodules_of_the_package_as_changed() {
+        let mut changed = sample();
+        changed.changed_paths = ["packages/math/src/b.js", "apps/web/src/a.ts"]
+            .map(str::to_owned)
+            .to_vec();
+        let list = |id: &str, dir: &str, submodules: Option<&[&str]>| {
+            let submodules =
+                submodules.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect());
+            let document = document_with(&changed, id, dir, &["jest"], submodules).unwrap();
+            let json = serde_json::to_value(&document).unwrap();
+            assert_eq!(
+                json["assumptions"]["jest"].get("changed").is_some(),
+                document.assumptions["jest"].changed.is_some()
+            );
+            document.assumptions["jest"].changed.clone()
+        };
+        let submodules: &[&str] = &[
+            "packages/math-extra/vendor",
+            "packages/math/vendor",
+            "packages/math/vendor/inner",
+            "vendor/tools",
+        ];
+        assert_eq!(
+            list("math#test", "packages/math", Some(submodules)).unwrap(),
+            [
+                "packages/math/src/b.js",
+                "packages/math/vendor",
+                "packages/math/vendor/inner"
+            ]
+        );
+        assert_eq!(
+            list("web#test", "apps/web", Some(submodules)).unwrap(),
+            ["apps/web/src/a.ts"]
+        );
+        // The package is a submodule, or inside one.
+        assert_eq!(
+            list("math#test", "packages/math", Some(&["packages/math"])),
+            None
+        );
+        assert_eq!(
+            list("math#test", "packages/math", Some(&["packages"])),
+            None
+        );
+        assert_eq!(
+            list("math#test", "packages/math", Some(&["packages/mat"])).unwrap(),
+            ["packages/math/src/b.js"]
+        );
+        // Nothing says which submodules there are.
+        assert_eq!(list("math#test", "packages/math", None), None);
     }
 
     #[test]

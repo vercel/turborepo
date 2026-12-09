@@ -2508,9 +2508,10 @@ const TRANSFORMER_THAT_READS_A_DIRECTORY: &str = "const fs = require(\"node:fs\"
 /// Whether the runner of `math#test` drops the flag test in a run whose
 /// transformer `transformer` is handed options that name `directory`. The
 /// plugin accepts such a directory when the document lists it, or when it
-/// is in the package of the task and the document lists no changed file
-/// at or below it (`changed`); the transformer itself must be listed. The
-/// tests of `@turbo/trace` show that with the real runner.
+/// is in the package of the task and the document lists no changed path
+/// at or below it and none that holds it (`changed`); the transformer
+/// itself must be listed. The tests of `@turbo/trace` show that with the
+/// real runner.
 fn drops_the_flag_test_with_transformer_options(
     dir: &Path,
     transformer: &str,
@@ -2521,17 +2522,19 @@ fn drops_the_flag_test_with_transformer_options(
     }
     let (inputs, directories, _) = reading(dir, "math#test", "jest", &[]).expect("a document");
     let document = task_document(dir, "math#test", &[]).expect("a document");
-    let changed: Vec<&str> = document["assumptions"]["jest"]["changed"]
-        .as_array()
-        .expect("the changed files of the package")
-        .iter()
-        .map(|path| path.as_str().unwrap())
-        .collect();
+    // A document that does not say what changed accepts no directory.
+    let Some(changed) = document["assumptions"]["jest"]["changed"].as_array() else {
+        return directories.iter().any(|listed| listed == directory)
+            && inputs.iter().any(|listed| listed == transformer);
+    };
+    let changed: Vec<&str> = changed.iter().map(|path| path.as_str().unwrap()).collect();
     let below = format!("{directory}/");
     let unchanged_in_the_package = directory.starts_with("packages/math/")
-        && !changed
-            .iter()
-            .any(|path| *path == directory || path.starts_with(&below));
+        && !changed.iter().any(|path| {
+            *path == directory
+                || path.starts_with(&below)
+                || directory.starts_with(&format!("{path}/"))
+        });
     inputs.iter().any(|listed| listed == transformer)
         && (unchanged_in_the_package || directories.iter().any(|listed| listed == directory))
 }
@@ -2589,6 +2592,108 @@ fn a_changed_source_file_of_a_directory_in_a_transformers_options_runs_the_tests
         dir,
         "packages/math/tools/transform.js",
         "packages/math/macros"
+    ));
+}
+
+/// A submodule in `packages/math/vendor` with the file `macros/m.js`, added
+/// and committed.
+fn submodule_of_math(dir: &Path) -> tempfile::TempDir {
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "macros/m.js", "// good\n");
+    setup::setup_git(other.path()).unwrap();
+    git(
+        dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            other.path().to_str().unwrap(),
+            "packages/math/vendor",
+        ],
+    );
+    for (key, value) in [
+        ("user.email", "turbo-test@example.com"),
+        ("user.name", "Turbo Test"),
+    ] {
+        git(&dir.join("packages/math/vendor"), &["config", key, value]);
+    }
+    other
+}
+
+/// The directory that the options of the transformer name is inside a
+/// submodule of the package. Git lists a submodule with another commit by
+/// its own path, and one with a file that is not committed not at all:
+/// the document lists the submodule as changed whatever it holds, and the
+/// plugin keeps every test file for a changed path that holds the
+/// directory.
+#[cfg(unix)]
+#[test]
+fn a_directory_inside_a_submodule_in_a_transformers_options_runs_the_tests() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    write(
+        dir,
+        "packages/math/jest.config.js",
+        &jest_config(
+            "transform: { \"\\\\.js$\": [path.join(__dirname, \"tools/transform.js\"), { dir: \
+             path.join(__dirname, \"vendor/macros\") }] }",
+        ),
+    );
+    write(
+        dir,
+        "packages/math/tools/transform.js",
+        TRANSFORMER_THAT_READS_A_DIRECTORY,
+    );
+    flag_test(dir, "\"__READ__\"");
+    let _other = submodule_of_math(dir);
+    commit(dir);
+    let changed = |dir: &Path| -> Vec<String> {
+        let document = task_document(dir, "math#test", &[]).expect("a document");
+        document["assumptions"]["jest"]["changed"]
+            .as_array()
+            .expect("the changed paths of the package")
+            .iter()
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let names = |dir: &Path| {
+        drops_the_flag_test_with_transformer_options(
+            dir,
+            "packages/math/tools/transform.js",
+            "packages/math/vendor/macros",
+        )
+    };
+
+    // A change of the package outside the submodule, which is as it was.
+    edit(dir, "packages/math/src/add.js");
+    assert_eq!(
+        changed(dir),
+        ["packages/math/src/add.js", "packages/math/vendor"]
+    );
+    assert!(!names(dir));
+    // A file of the submodule that is not committed.
+    write(dir, "packages/math/vendor/macros/m.js", "// bad\n");
+    assert_eq!(
+        changed(dir),
+        ["packages/math/src/add.js", "packages/math/vendor"]
+    );
+    assert!(!names(dir));
+    // Another commit of the submodule.
+    let vendor = dir.join("packages/math/vendor");
+    git(&vendor, &["add", "."]);
+    git(&vendor, &["commit", "--quiet", "-m", "Changes"]);
+    assert_eq!(
+        changed(dir),
+        ["packages/math/src/add.js", "packages/math/vendor"]
+    );
+    assert!(!names(dir));
+    // A directory of the package outside the submodule is accepted as before.
+    assert!(drops_the_flag_test_with_transformer_options(
+        dir,
+        "packages/math/tools/transform.js",
+        "packages/math/tools"
     ));
 }
 
