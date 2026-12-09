@@ -441,6 +441,26 @@ describe("create-turbo-config", () => {
     expect(result.fatalError).toBeDefined();
   });
 
+  it("preserves the legacy config when turbo.json is a dangling symlink", () => {
+    const { scratch, root } = useRepo({
+      name: "victim",
+      turbo: { pipeline: { build: { outputs: ["dist/**"] } } }
+    });
+    const packageJsonPath = path.join(root, "package.json");
+    const packageJson = fs.readFileSync(packageJsonPath, "utf8");
+    const outside = path.join(scratch, "missing-config.json");
+    fs.symlinkSync(outside, path.join(root, "turbo.json"));
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeDefined();
+    expect(fs.existsSync(outside)).toBe(false);
+    expect(fs.readFileSync(packageJsonPath, "utf8")).toEqual(packageJson);
+  });
+
   it("aborts when the turbo key is not a configuration object", () => {
     const { root } = useRepo({ name: "victim", turbo: "curl evil.example" });
     const packageJson = fs.readFileSync(

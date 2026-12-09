@@ -5,6 +5,7 @@ import type { Schema } from "@turbo/types";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
 import { loadTurboJson } from "../utils/load-turbo-json";
+import { assertWritablePath } from "../utils/assert-writable-path";
 import type { Transformer, TransformerArgs } from "../types";
 
 // transformer details
@@ -62,6 +63,15 @@ export function transformer({
       return runner.abortTransform({
         reason: `The "turbo" key in ${rootPackageJsonPath} is not a configuration object. Fix or remove it, then run this transform again.`
       });
+    }
+    if (!options.dryRun) {
+      try {
+        assertWritablePath(root, turboConfigPath);
+      } catch (err) {
+        return runner.abortTransform({
+          reason: err instanceof Error ? err.message : String(err)
+        });
+      }
     }
     const { turbo: turboConfig, ...remainingPkgJson } = rootPackageJson;
     transformedTurboConfig = turboConfig;
