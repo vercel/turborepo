@@ -304,11 +304,12 @@ fn collect_names(
     }
 }
 
-/// The package names Babel tries for the plugin or preset `name`: the name
-/// itself (`module:` taken off), and the name with the `babel-plugin-` or
-/// `babel-preset-` prefix that Babel adds to a short name.
+/// The package names Babel may load for the plugin or preset `name`: the name
+/// itself, and the name with the `babel-plugin-` or `babel-preset-` prefix
+/// that Babel adds to a short name. Babel loads exactly one of them, and which
+/// one depends on the key the name is under and on its shape, so each one
+/// that is a workspace package counts.
 fn babel_candidates(name: &str) -> Vec<String> {
-    let name = name.strip_prefix("module:").unwrap_or(name);
     let mut out = vec![name.to_string()];
     for prefix in ["babel-plugin", "babel-preset"] {
         match name.strip_prefix('@') {
@@ -354,37 +355,49 @@ fn add_named(
     let repo = fsx::base().or_else(|| crate::jsconfig::repo_root(dir));
     for (name, from) in found {
         let from = from.as_deref().unwrap_or(dir);
-        let file = if crate::common::is_path_request(&name) {
-            let p = fsx::join(from, &name);
-            Some(if p.fx_is_file() {
+        // Babel takes `module:` off a name and loads what is left as it is
+        // written: a package, or a path (`module:./tools/plugin.js`).
+        let name = match tool {
+            Tool::Babel => name.strip_prefix("module:").unwrap_or(&name),
+            _ => name.as_str(),
+        };
+        let files: Vec<PathBuf> = if crate::common::is_path_request(name) {
+            let p = fsx::join(from, name);
+            vec![if p.fx_is_file() {
                 p
             } else {
                 crate::jsconfig::resolve_local(&p).unwrap_or(p)
-            })
+            }]
         } else {
             let candidates = match tool {
-                Tool::Babel => babel_candidates(&name),
-                _ => vec![name],
+                Tool::Babel => babel_candidates(name),
+                _ => vec![name.to_string()],
             };
-            repo.as_deref().and_then(|repo| {
-                candidates.iter().find_map(|c| {
-                    crate::jsconfig::workspace_module(from, c, repo).and_then(Result::ok)
+            repo.as_deref()
+                .map(|repo| {
+                    candidates
+                        .iter()
+                        .filter_map(|c| {
+                            crate::jsconfig::workspace_module(from, c, repo).and_then(Result::ok)
+                        })
+                        .collect()
                 })
-            })
+                .unwrap_or_default()
         };
-        let Some(file) = file else { continue };
-        if fsx::in_node_modules(&file) {
-            continue;
-        }
-        let new = !global.probes.contains(&file)
-            && !global.reads.contains(&file)
-            && !global
-                .entries
-                .iter()
-                .any(|e| e.target == Target::Path(file.clone()));
-        add(file.clone(), global);
-        if new && tool == Tool::Babel && depth < MAX_NAMED_DEPTH && file.fx_is_file() {
-            add_named(&file, tool, None, depth + 1, global);
+        for file in files {
+            if fsx::in_node_modules(&file) {
+                continue;
+            }
+            let new = !global.probes.contains(&file)
+                && !global.reads.contains(&file)
+                && !global
+                    .entries
+                    .iter()
+                    .any(|e| e.target == Target::Path(file.clone()));
+            add(file.clone(), global);
+            if new && tool == Tool::Babel && depth < MAX_NAMED_DEPTH && file.fx_is_file() {
+                add_named(&file, tool, None, depth + 1, global);
+            }
         }
     }
 }

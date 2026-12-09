@@ -4942,6 +4942,70 @@ fn a_plugin_named_by_a_manifest_or_a_workspace_package_selects_the_tests() {
     }
 }
 
+/// `math` with a plugin file named with Babel's `module:` prefix and a
+/// plugin named by a short name, where workspace packages have the short
+/// name and the prefixed one.
+#[cfg(unix)]
+fn babel_names_fixture() -> tempfile::TempDir {
+    let dir = transformer_config_fixture();
+    let manifest = dir.path().join("packages/math/package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    json["babel"] =
+        serde_json::json!({ "plugins": ["module:./tools/module-plugin.js", "@repo/local"] });
+    fs::write(&manifest, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "packages/math/tools/module-plugin.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+            (
+                "packages/local/package.json",
+                "{ \"name\": \"@repo/local\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n",
+            ),
+            ("packages/local/index.js", "module.exports = {};\n"),
+            (
+                "packages/babel-plugin-local/package.json",
+                "{ \"name\": \"@repo/babel-plugin-local\", \"version\": \"1.0.0\", \"main\": \
+                 \"index.js\" }\n",
+            ),
+            (
+                "packages/babel-plugin-local/index.js",
+                "module.exports = () => ({ visitor: {} });\n",
+            ),
+        ],
+    );
+    let scope = dir.path().join("node_modules/@repo");
+    fs::create_dir_all(&scope).unwrap();
+    for name in ["local", "babel-plugin-local"] {
+        std::os::unix::fs::symlink(format!("../../packages/{name}"), scope.join(name)).unwrap();
+    }
+    dir
+}
+
+/// A plugin file named with Babel's `module:` prefix is the file.
+#[cfg(unix)]
+#[test]
+fn a_plugin_file_named_with_the_module_prefix_selects_the_tests() {
+    let dir = babel_names_fixture();
+    let changed = "packages/math/tools/module-plugin.js";
+    let selected = affected(dir.path(), &["--changed", changed]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
+/// A short name is the prefixed package, also when a workspace package has
+/// the short name itself.
+#[cfg(unix)]
+#[test]
+fn a_plugin_package_next_to_one_with_its_short_name_selects_the_tests() {
+    let dir = babel_names_fixture();
+    let changed = "packages/babel-plugin-local/index.js";
+    let selected = affected(dir.path(), &["--changed", changed]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
 /// A plugin file that `.swcrc` names is an input of the tests SWC compiles.
 #[cfg(unix)]
 #[test]
