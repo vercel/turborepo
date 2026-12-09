@@ -40,7 +40,7 @@ pub(crate) fn extending(root: &Path, g: &Derived<'_>, task: NodeId, base: &str) 
     read.sort_unstable();
     read.dedup();
     for rel in read {
-        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+        let Some(text) = checkout_text(root, rel) else {
             continue;
         };
         if let Some(i) = text.lines().position(|l| l.contains(&quoted)) {
@@ -71,7 +71,7 @@ pub(crate) fn extending(root: &Path, g: &Derived<'_>, task: NodeId, base: &str) 
             } else {
                 format!("{d}/{name}")
             };
-            let Ok(text) = std::fs::read_to_string(root.join(&rel)) else {
+            let Some(text) = checkout_text(root, &rel) else {
                 continue;
             };
             if let Some(i) = text.lines().position(|l| l.contains(&quoted)) {
@@ -84,6 +84,26 @@ pub(crate) fn extending(root: &Path, g: &Derived<'_>, task: NodeId, base: &str) 
         };
     }
     (id.to_owned(), 0)
+}
+
+/// The text of the checkout's file `rel`: of a file that is below `root`
+/// after its links are followed, and no larger than a configuration is. A
+/// link out of the checkout, a device and a pipe are not read.
+fn checkout_text(root: &Path, rel: &str) -> Option<String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let path = root.join(rel).canonicalize().ok()?;
+    if !path.starts_with(root.canonicalize().ok()?) || !std::fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 /// `tsconfig-base-not-found`.
@@ -165,4 +185,32 @@ pub fn missing(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_text_of_a_file_is_read_inside_the_checkout_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("apps/web/a.config.ts"), "inside").unwrap();
+        std::fs::write(temp.path().join("host.json"), "outside").unwrap();
+        // A link to a file of the checkout is read; one that leaves the
+        // checkout, a directory and a device are not.
+        std::os::unix::fs::symlink("a.config.ts", root.join("apps/web/b.config.ts")).unwrap();
+        std::os::unix::fs::symlink("../../../host.json", root.join("apps/web/c.config.ts"))
+            .unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("apps/web/d.config.ts")).unwrap();
+        let read = |rel: &str| checkout_text(&root, rel);
+        assert_eq!(read("apps/web/a.config.ts").as_deref(), Some("inside"));
+        assert_eq!(read("apps/web/b.config.ts").as_deref(), Some("inside"));
+        assert_eq!(read("apps/web/c.config.ts"), None);
+        assert_eq!(read("apps/web/d.config.ts"), None);
+        assert_eq!(read("apps/web"), None);
+        assert_eq!(read("apps/web/missing.ts"), None);
+    }
 }
