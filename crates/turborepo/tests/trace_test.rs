@@ -5025,3 +5025,64 @@ fn a_mock_in_a_setup_file_of_one_script_keeps_the_tests_of_the_other_runs() {
     let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
     assert!(!selected.contains(JEST_ADD), "{selected:?}");
 }
+
+/// A `vitest.workspace.*` whose projects are directories without a
+/// configuration of their own, next to a root configuration: the root script's
+/// run is the run of those projects, so a module its command preloads is an
+/// input of their tests.
+#[cfg(unix)]
+#[test]
+fn a_file_named_by_the_command_of_a_vitest_workspace_selects_the_tests_of_projects_without_a_configuration()
+ {
+    for workspace in [
+        "export default [\"packages/*\"];\n",
+        "export default [\"packages/core\", \"packages/web\"];\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        setup::copy_fixture("trace_vitest", dir.path()).unwrap();
+        for package in ["core", "web"] {
+            fs::remove_file(
+                dir.path()
+                    .join("packages")
+                    .join(package)
+                    .join("vitest.config.ts"),
+            )
+            .unwrap();
+        }
+        let manifest = dir.path().join("package.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        json["scripts"] = serde_json::json!({
+            "test": "NODE_OPTIONS='--import ./extra.mjs' vitest run"
+        });
+        fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        for (path, text) in [
+            ("vitest.workspace.ts", workspace),
+            (
+                "vitest.config.ts",
+                "import { defineConfig } from \"vitest/config\";\n\nexport default \
+                 defineConfig({});\n",
+            ),
+            (
+                "extra.mjs",
+                "import \"./helper.mjs\";\nglobalThis.EXTRA = \"good\";\n",
+            ),
+            ("helper.mjs", "globalThis.HELPER = 1;\n"),
+        ] {
+            fs::write(dir.path().join(path), text).unwrap();
+        }
+        setup::setup_git(dir.path()).unwrap();
+        for changed in ["extra.mjs", "helper.mjs"] {
+            for args in [&[][..], &["--strict"][..]] {
+                let args = [&["--changed", changed], args].concat();
+                let selected = affected(dir.path(), &args);
+                for test in [VITEST_SLUG, VITEST_CLAMP, VITEST_TITLE, VITEST_FORMAT] {
+                    assert!(
+                        selected.contains(test),
+                        "{workspace}: {changed}: {args:?}: {selected:?}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -458,7 +458,9 @@ fn target(value: &str, base: &Path, root: &Path) -> Target {
 /// that the runner takes in a directory before the framework's configuration
 /// names (a `vitest.workspace.*`): the run of a command that starts there is
 /// the run of the projects that file lists, so the command adds to `config`
-/// when `config` is the configuration of one of them.
+/// when `config` is the configuration of one of them: the one a project
+/// names, the one found from the directory of a project that has none of its
+/// own, or the configuration next to the file.
 pub fn apply(
     fw: &dyn Framework,
     first: &[&str],
@@ -526,12 +528,27 @@ pub fn apply(
                 Some(f) => {
                     let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     first.contains(&name)
-                        && *lists.entry(f.clone()).or_insert_with(|| {
-                            plain(f)
-                                .projects
-                                .iter()
-                                .any(|p| p.config_file.as_deref() == Some(config))
-                        })
+                        // The configuration next to the file is the root configuration
+                        // of the same run.
+                        && (f.parent() == Some(dir)
+                            || *lists.entry(f.clone()).or_insert_with(|| {
+                                let listed = plain(f);
+                                // A list that is not known in full may name any
+                                // configuration below it.
+                                let open = !listed.uncertainties.is_empty()
+                                    || listed.projects.iter().any(|p| !p.uncertainties.is_empty());
+                                (open && f.parent().is_some_and(|d| config.starts_with(d)))
+                                    || listed.projects.iter().any(|p| match &p.config_file {
+                                        Some(c) => c == config,
+                                        // A project without a configuration of its own (a
+                                        // directory): its tests are those of the
+                                        // configuration found from it.
+                                        None => {
+                                            fw.config_for(&p.root_dir.join("_")).as_deref()
+                                                == Some(config)
+                                        }
+                                    })
+                            }))
                 }
                 None => false,
             };
