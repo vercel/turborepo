@@ -2417,6 +2417,59 @@ fn install_time_files_select_the_tests_that_load_what_they_change() {
     }
 }
 
+/// Yarn reads its configuration in every directory above a project, so a
+/// project with a `yarn.lock` of its own below a `.yarnrc.yml` is installed
+/// by that file too: a change of it selects the project's tests, alone and
+/// together with a change of the project's lockfile. A project that another
+/// package manager installs reads its own configuration only.
+#[cfg(unix)]
+#[test]
+fn a_yarn_configuration_above_a_project_with_its_own_lockfile_selects_its_tests() {
+    let lock = |comment: &str| {
+        format!(
+            "# {comment}\n\n__metadata:\n  version: 8\n  cacheKey: \
+             10c0\n\n\"math@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \
+             \"math@workspace:.\"\n  languageName: unknown\n  linkType: soft\n"
+        )
+    };
+    for (nested_lock, inherited) in [("yarn.lock", true), ("pnpm-lock.yaml", false)] {
+        let dir = root_jest_fixture();
+        let write = |rel: &str, text: &str| fs::write(dir.path().join(rel), text).unwrap();
+        let nested = format!("packages/math/{nested_lock}");
+        let nested_text = |comment: &str| match nested_lock {
+            "yarn.lock" => lock(comment),
+            _ => format!("# {comment}\nlockfileVersion: '9.0'\n\nimporters:\n\n  .: {{}}\n"),
+        };
+        write(".gitignore", "node_modules/\n.turbo\n");
+        write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        write(&nested, &nested_text("one"));
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "--quiet", "-m", "a nested project"]);
+        assert!(selected_with_reasons(dir.path(), &[]).is_empty());
+
+        for together in [false, true] {
+            write(".yarnrc.yml", "nodeLinker: pnpm\n");
+            if together {
+                write(&nested, &nested_text("two"));
+            }
+            let selected: BTreeSet<String> =
+                selected_with_reasons(dir.path(), &[]).into_keys().collect();
+            let what = format!("{nested_lock}, with its lockfile: {together}: {selected:?}");
+            assert!(
+                selected.contains(JEST_GREET) && selected.contains(JEST_TOTAL),
+                "{what}"
+            );
+            // (A lockfile below is a project of its own once it is one of the
+            // changes.)
+            if inherited || together {
+                assert_eq!(selected.contains(JEST_ADD), inherited, "{what}");
+                assert_eq!(selected.contains(JEST_MUL), inherited, "{what}");
+            }
+            git(dir.path(), &["checkout", "--quiet", "."]);
+        }
+    }
+}
+
 /// The selected tests with the kind of their reason, for the working tree
 /// against HEAD.
 #[cfg(unix)]

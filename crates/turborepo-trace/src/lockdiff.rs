@@ -765,6 +765,12 @@ const INSTALL_CONFIG_NAMES: &[&str] = &[
     "bunfig.toml",
 ];
 
+/// The configuration files of [`INSTALL_CONFIG_NAMES`] that a project below
+/// their directory reads although it has a lockfile of its own: Yarn reads
+/// its configuration in the project's directory and in every directory above
+/// it. npm, pnpm and bun read the one of the project.
+const INHERITED_CONFIG_NAMES: &[&str] = &[".yarnrc", ".yarnrc.yml"];
+
 /// `(directory the patches belong to, file name)` of a patch of an installed
 /// package: a `.patch` file below a `patches` directory (patch-package, pnpm,
 /// bun) or below `.yarn/patches`.
@@ -950,20 +956,33 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
             lock_dirs.entry(eco).or_default().insert(dir.to_owned());
         }
     }
-    let governed = |eco: &str, dir: &str| -> Vec<PackageId> {
+    // The packages below `dir` without those below a deeper lockfile directory,
+    // unless `inherits` says that the project there is governed from `dir` too.
+    let governed_with = |eco: &str, dir: &str, inherits: &dyn Fn(&str) -> bool| {
         let deeper: Vec<&String> = lock_dirs
             .get(eco)
             .into_iter()
             .flatten()
-            .filter(|d| d.as_str() != dir && under(dir, d))
+            .filter(|d| d.as_str() != dir && under(dir, d) && !inherits(d))
             .collect();
         first
             .iter()
             .filter(|(r, _)| under(dir, r) && !deeper.iter().any(|d| under(d, r)))
             .map(|(_, p)| *p)
-            .collect()
+            .collect::<Vec<PackageId>>()
     };
+    let governed = |eco: &str, dir: &str| governed_with(eco, dir, &|_| false);
     let read_new = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    // Whether the project in `dir` is installed by Yarn: its lockfile is there,
+    // or is one of the changes (a lockfile that was removed).
+    let yarn_project = |dir: &str| {
+        let lock = if dir.is_empty() {
+            "yarn.lock".to_owned()
+        } else {
+            format!("{dir}/yarn.lock")
+        };
+        root.join(&lock).is_file() || changes.iter().any(|c| c.path == lock)
+    };
     let mut js_lock_changed = false;
     let mut go_done: BTreeSet<String> = BTreeSet::new();
 
@@ -1202,7 +1221,10 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
         } else {
             continue;
         };
-        let importers = governed("npm", scope);
+        // Yarn's configuration reaches the Yarn projects below it that have a
+        // lockfile of their own.
+        let inherited = patched.is_none() && INHERITED_CONFIG_NAMES.contains(&name);
+        let importers = governed_with("npm", scope, &|d| inherited && yarn_project(d));
         if importers.is_empty() {
             continue;
         }
