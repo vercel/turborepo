@@ -6110,12 +6110,75 @@ fn a_file_that_a_browser_field_puts_in_the_place_of_another_selects_its_importer
 /// entry `math/fast` of a package that has no `exports`) is entered through
 /// a field of that manifest, like the package itself: a bundler whose list
 /// of main fields names `module` in front of `main` loads the file behind
-/// `module`.
+/// `module`. The directory is named by a subpath of the package's name, by
+/// a relative path, or by an alias of the configuration.
 #[cfg(unix)]
 #[test]
-#[ignore = "the main fields of a manifest in a directory inside a workspace package, entered by a \
-            subpath of the package's name, are not followed: only `main` is"]
 fn a_file_behind_a_main_field_of_a_directory_inside_a_workspace_package_selects_its_importers() {
+    for (request, mapper) in [
+        ("math/fast", ""),
+        ("../../math/fast", ""),
+        (
+            "@fast",
+            "moduleNameMapper: { \"^@fast$\": \"<rootDir>/../math/fast\" },",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        setup::copy_fixture("trace_jest", dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("packages/math/fast")).unwrap();
+        for (path, text) in [
+            (
+                "packages/math/fast/package.json",
+                "{ \"main\": \"./main.js\", \"module\": \"./esm.mjs\" }\n".to_owned(),
+            ),
+            (
+                "packages/math/fast/main.js",
+                "module.exports = require(\"../src/index.js\");\n".to_owned(),
+            ),
+            (
+                "packages/math/fast/esm.mjs",
+                "export * from \"../src/index.js\";\n".to_owned(),
+            ),
+            (
+                "packages/app/jest.config.js",
+                format!(
+                    "module.exports = {{\n  testEnvironment: \"node\",\n  {mapper}\n  testMatch: \
+                     [\"<rootDir>/test/**/*.test.js\"],\n}};\n"
+                ),
+            ),
+            (
+                "packages/app/src/total.js",
+                format!(
+                    "const {{ add, mul }} = require(\"{request}\");\nmodule.exports = {{ total: \
+                     (price, count, shipping) => add(mul(price, count), shipping) }};\n"
+                ),
+            ),
+        ] {
+            fs::write(dir.path().join(path), text).unwrap();
+        }
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math"))
+            .unwrap();
+        setup::setup_git(dir.path()).unwrap();
+        for changed in ["packages/math/fast/main.js", "packages/math/fast/esm.mjs"] {
+            let selected = affected(dir.path(), &["--changed", changed]);
+            assert!(
+                selected.contains(JEST_TOTAL),
+                "{request}, {changed}: {selected:?}"
+            );
+            assert!(
+                !selected.contains(JEST_GREET),
+                "{request}, {changed}: {selected:?}"
+            );
+        }
+    }
+}
+
+/// A reference that names the file of the directory itself is not one to
+/// the directory: no field of the manifest decides what it loads.
+#[cfg(unix)]
+#[test]
+fn a_file_of_a_directory_with_a_manifest_that_is_named_itself_is_followed_alone() {
     let dir = tempfile::tempdir().unwrap();
     setup::copy_fixture("trace_jest", dir.path()).unwrap();
     fs::create_dir_all(dir.path().join("packages/math/fast")).unwrap();
@@ -6134,7 +6197,7 @@ fn a_file_behind_a_main_field_of_a_directory_inside_a_workspace_package_selects_
         ),
         (
             "packages/app/src/total.js",
-            "const { add, mul } = require(\"math/fast\");\nmodule.exports = { total: (price, \
+            "const { add, mul } = require(\"math/fast/main\");\nmodule.exports = { total: (price, \
              count, shipping) => add(mul(price, count), shipping) };\n",
         ),
     ] {
@@ -6143,11 +6206,10 @@ fn a_file_behind_a_main_field_of_a_directory_inside_a_workspace_package_selects_
     fs::create_dir_all(dir.path().join("node_modules")).unwrap();
     std::os::unix::fs::symlink("../packages/math", dir.path().join("node_modules/math")).unwrap();
     setup::setup_git(dir.path()).unwrap();
-    for changed in ["packages/math/fast/main.js", "packages/math/fast/esm.mjs"] {
-        let selected = affected(dir.path(), &["--changed", changed]);
-        assert!(selected.contains(JEST_TOTAL), "{changed}: {selected:?}");
-        assert!(!selected.contains(JEST_GREET), "{changed}: {selected:?}");
-    }
+    let selected = affected(dir.path(), &["--changed", "packages/math/fast/main.js"]);
+    assert!(selected.contains(JEST_TOTAL), "{selected:?}");
+    let selected = affected(dir.path(), &["--changed", "packages/math/fast/esm.mjs"]);
+    assert!(!selected.contains(JEST_TOTAL), "{selected:?}");
 }
 
 // ---------------------------------------------------------------------------

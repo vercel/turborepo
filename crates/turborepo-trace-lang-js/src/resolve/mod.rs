@@ -1279,7 +1279,10 @@ impl JsResolver {
     /// `browser`, `module`, `jsnext:main`, `jsnext`). A reference to the name
     /// of such a package, or to its directory by a path, therefore depends on
     /// the file behind **each** of [`FIRST_PARTY_MAIN_FIELDS`] that the
-    /// manifest has.
+    /// manifest has. So does a reference to a directory inside such a package
+    /// that has a manifest of its own (`math/fast`, with
+    /// `math/fast/package.json`): node, jest and bundlers enter a directory
+    /// through its manifest wherever it is.
     ///
     /// A `browser` field that is an object replaces files and modules of the
     /// package for a run that takes that field: a reference from a first-party
@@ -1292,41 +1295,85 @@ impl JsResolver {
             return;
         }
         // The entry of a package, by each field: of the package that a link of
-        // the package manager leads to, and of a directory with a manifest that
-        // a path names (a workspace that is not installed is entered that way,
-        // from a file of the package the lockfile links).
-        let entered = record::pause(|| {
+        // the package manager leads to, of a directory with a manifest of its
+        // own inside such a package (`math/fast`), and of a directory with a
+        // manifest that a path names (a workspace that is not installed is
+        // entered that way, from a file of the package the lockfile links).
+        // `Err`: the request is none of these, or its package is not found by
+        // its name.
+        let named: Result<Option<PathBuf>, ()> = record::pause(|| {
             if is_package_spec(spec) {
-                if package_name(spec) != spec {
-                    return None;
-                }
-                let dir = assets::find_package_dir(cx, cx.from_dir, spec)?;
+                let name = package_name(spec);
+                let dir = assets::find_package_dir(cx, cx.from_dir, name).ok_or(())?;
                 let manifest = dir.join("package.json");
+                if self.is_third_party(&manifest, cx) {
+                    return Ok(None);
+                }
                 // The files of the package by their real paths.
-                (!self.is_third_party(&manifest, cx))
-                    .then(|| fs.canonicalize(&manifest).path.to_path_buf())
+                let manifest = fs.canonicalize(&manifest).path.to_path_buf();
+                if name == spec {
+                    return Ok(Some(manifest));
+                }
+                let sub = spec[name.len()..].trim_start_matches('/');
+                let inner = manifest
+                    .parent()
+                    .map(|dir| normalize(&dir.join(sub)).join("package.json"));
+                Ok(inner.filter(|inner| fs.is_file(inner)))
             } else if spec.starts_with('.') {
                 let manifest = normalize(&cx.from_dir.join(spec)).join("package.json");
-                fs.is_file(&manifest).then_some(manifest)
+                Ok(fs.is_file(&manifest).then_some(manifest))
             } else {
-                None
+                Err(())
             }
         });
-        if let Some(manifest) = entered {
+        let unknown = named.is_err();
+        let mut entered: Vec<PathBuf> = named.ok().flatten().into_iter().collect();
+        // A directory with a manifest that is reached another way (an alias,
+        // an absolute path, a package that is not installed): the reference
+        // resolved to the file its manifest names as the entry. A reference
+        // that names that file itself (`@fast/main`) is none.
+        if unknown && !spec.starts_with('#') {
+            let named = spec.rsplit(['/', '\\']).next().unwrap_or(spec);
+            let named = named.rsplit_once('.').map_or(named, |(stem, _)| stem);
+            let files: Vec<PathBuf> = res
+                .targets
+                .iter()
+                .filter_map(|t| match t {
+                    Target::File(id) => cx.interner.try_path(*id).map(|p| p.to_path_buf()),
+                    _ => None,
+                })
+                .collect();
+            for file in files {
+                let manifest = record::pause(|| {
+                    if in_node_modules(fs, &file) {
+                        return None;
+                    }
+                    self.nearest_package_json_memo(fs, file.parent()?)
+                        .map(|manifest| manifest.to_path_buf())
+                });
+                let Some(manifest) = manifest else { continue };
+                let Some(dir) = manifest.parent() else {
+                    continue;
+                };
+                let stem = file.file_stem().and_then(|stem| stem.to_str());
+                if stem == Some(named) && dir.file_name().and_then(|n| n.to_str()) != Some(named) {
+                    continue;
+                }
+                let fields = self.entry_fields_of(fs, &manifest);
+                if fields.main.is_empty() {
+                    continue;
+                }
+                let entry = normalize(&dir.join(fields.entry.as_deref().unwrap_or("index")));
+                if record::pause(|| main_field_file(fs, &entry)).as_ref() == Some(&file) {
+                    entered.push(manifest);
+                }
+            }
+        }
+        for manifest in entered {
             let fields = self.entry_fields_of(fs, &manifest);
             let dir = manifest.parent().unwrap_or(Path::new(""));
             for value in &fields.main {
-                // As a bundler finds the file a field names: the path, with
-                // an extension, or the index of a directory.
-                let named = normalize(&dir.join(value));
-                let found = std::iter::once(named.clone())
-                    .chain(MAIN_FIELD_EXTENSIONS.iter().flat_map(|extension| {
-                        let mut with = named.clone().into_os_string();
-                        with.push(extension);
-                        [PathBuf::from(with), named.join(format!("index{extension}"))]
-                    }))
-                    .find(|candidate| fs.is_file(candidate));
-                if let Some(found) = found {
+                if let Some(found) = main_field_file(fs, &normalize(&dir.join(value))) {
                     self.add_file_target(&found, cx, res);
                 }
             }
@@ -1400,6 +1447,7 @@ impl JsResolver {
         let mut fields = EntryFields::default();
         if let Some(json) = &json {
             let main = json.get("main").and_then(|v| v.as_str());
+            fields.entry = main.map(str::to_owned);
             // `exports` decide the entry of a package that has them.
             if json.get("exports").is_none() {
                 for field in FIRST_PARTY_MAIN_FIELDS {
@@ -2345,12 +2393,26 @@ pub const FIRST_PARTY_MAIN_FIELDS: &[&str] =
 const MAIN_FIELD_EXTENSIONS: &[&str] =
     &[".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"];
 
+/// The file that a main field names by the path `named`, as a bundler finds
+/// it: the path, with an extension, or the index of a directory.
+fn main_field_file(fs: &DirCache, named: &Path) -> Option<PathBuf> {
+    std::iter::once(named.to_path_buf())
+        .chain(MAIN_FIELD_EXTENSIONS.iter().flat_map(|extension| {
+            let mut with = named.to_path_buf().into_os_string();
+            with.push(extension);
+            [PathBuf::from(with), named.join(format!("index{extension}"))]
+        }))
+        .find(|candidate| fs.is_file(candidate))
+}
+
 /// What a manifest says of entry files besides `exports`.
 #[derive(Default)]
 struct EntryFields {
     /// What the fields of [`FIRST_PARTY_MAIN_FIELDS`] other than `main` name,
     /// when it is not what `main` names. Empty with `exports`.
     main: Vec<String>,
+    /// What `main` names.
+    entry: Option<String>,
     /// The `browser` object: what replaces a file or a module, by its key.
     browser: HashMap<String, String>,
 }
