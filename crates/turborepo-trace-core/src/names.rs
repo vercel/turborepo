@@ -807,12 +807,7 @@ pub fn scan_json(src: &[u8]) -> Names {
                 while i < src.len() && src[i] != b'"' {
                     match src[i] {
                         b'\\' => {
-                            // `\/` and `\\` are themselves; any other escape separates words.
-                            match src.get(i + 1) {
-                                Some(&(b'/' | b'\\')) => text.push(src[i + 1]),
-                                _ => text.push(b' '),
-                            }
-                            i += 2;
+                            i = push_escape(src, i, &mut text);
                             continue;
                         }
                         b'\n' => line += 1,
@@ -830,6 +825,68 @@ pub fn scan_json(src: &[u8]) -> Names {
         }
     }
     c.finish()
+}
+
+/// Pushes the escape at `src[i]` (a `\`) to `text` as the text a JSON reader
+/// sees, and returns the index after it. `\/` and `\\` are themselves, the
+/// character a `\u` escape denotes otherwise (a pair of surrogates as one
+/// character), so that a path written with escapes is the path the file names.
+/// Any other escape, an unfinished one, or a surrogate that is not part of a
+/// pair pushes a space, which separates words: none of them is a character of
+/// a path.
+fn push_escape(src: &[u8], i: usize, text: &mut Vec<u8>) -> usize {
+    match src.get(i + 1) {
+        Some(&c @ (b'/' | b'\\')) => {
+            text.push(c);
+            i + 2
+        }
+        Some(b'u') => match escaped_char(src, i + 2) {
+            Some((c, after)) => {
+                text.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                after
+            }
+            None => {
+                text.push(b' ');
+                i + 6
+            }
+        },
+        _ => {
+            text.push(b' ');
+            i + 2
+        }
+    }
+}
+
+/// The character `\uXXXX` at `at` (its first hex digit) denotes, and the index
+/// after it: a pair of surrogates is one character. `None`: not an escape a
+/// JSON reader completes.
+fn escaped_char(src: &[u8], at: usize) -> Option<(char, usize)> {
+    let high = hex4(src, at)?;
+    match high {
+        0xd800..=0xdbff => {
+            let (open, low) = (at + 4, at + 6);
+            if src.get(open..low)? != b"\\u" {
+                return None;
+            }
+            let low = hex4(src, low)?;
+            if !(0xdc00..=0xdfff).contains(&low) {
+                return None;
+            }
+            let code = 0x10000 + ((high as u32 - 0xd800) << 10) + (low as u32 - 0xdc00);
+            char::from_u32(code).map(|c| (c, at + 10))
+        }
+        0xdc00..=0xdfff => None,
+        code => char::from_u32(code as u32).map(|c| (c, at + 4)),
+    }
+}
+
+/// The four hex digits at `at`, as a number.
+fn hex4(src: &[u8], at: usize) -> Option<u16> {
+    let digits = src.get(at..at + 4)?;
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
 #[cfg(test)]
@@ -1057,6 +1114,32 @@ mod tests {
             ]
         );
         assert_eq!(n.ups, 1);
+    }
+
+    /// A string of a JSON file names the path a JSON reader sees: an escaped
+    /// letter is the letter, `\u002f` a separator, `\/` stays one, and a pair
+    /// of surrogates is one character, not text that resembles a path.
+    #[test]
+    fn data_files_decode_json_escapes() {
+        let names = |n: &Names| -> Vec<(String, u32)> {
+            n.names
+                .iter()
+                .map(|n| (n.shape.to_string(), n.line))
+                .collect()
+        };
+        let plain = scan_json(br#"{"module": "fixtures/handlers/get", "main": "dist/index.js"}"#);
+        let escaped = scan_json(
+            br#"{"module": "\u0066ixtures\u002Fhandlers\u002Fget", "main": "dist\/index.js"}"#,
+        );
+        assert_eq!(names(&escaped), names(&plain));
+        // A surrogate pair is one character no segment of a path holds, and a
+        // lone surrogate is no character: the words after it are still names.
+        let n = scan_json(br#"{"pair": "\ud83d\ude00x/a.json", "lone": "\ud800x/b.json"}"#);
+        assert_eq!(names(&n), [("x/b.json".to_owned(), 1)]);
+        // An escape a JSON reader rejects (not four hex digits) separates
+        // words, so what follows it still names what it named before.
+        let n = scan_json(br#"{"bad": "fixtures\u00zz/a.json"}"#);
+        assert_eq!(names(&n), [("a.json".to_owned(), 1)]);
     }
     #[test]
     fn anchored_entries_round_trip() {

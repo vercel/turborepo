@@ -205,6 +205,44 @@ fn a_change_to_a_named_file_selects_the_tests_that_load_the_name() {
     );
 }
 
+/// A route table written with JSON escapes names the handlers its test reads:
+/// `\u002f` is the separator a JSON reader sees and an escaped letter is the
+/// letter, so a change to one handler selects the test that reads it.
+#[test]
+fn a_route_table_written_with_escapes_names_its_handlers() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(
+        r,
+        "services/f/package.json",
+        r#"{"name":"svc-f","version":"1.0.0"}"#,
+    );
+    write(r, "services/f/jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        "services/f/test/table.test.js",
+        "const fs = require('fs');\nconst routes = require('../routes.json');\ntest('table', () \
+         => {\n  for (const r of routes) fs.readFileSync(process.env.SERVICE_ROOT + '/' + r.file, \
+         'utf8');\n});\n",
+    );
+    write(
+        r,
+        "services/f/routes.json",
+        r#"[{"file": "handlers\u002fget.sql"}, {"file": "handlers\u002Fput.s\u0071l"}]"#,
+    );
+    write(r, "services/f/handlers/get.sql", "select 1\n");
+    write(r, "services/f/handlers/put.sql", "select 2\n");
+    assert_eq!(
+        affected(r, &["--changed", "services/f/handlers/get.sql"]),
+        ["services/f/test/table.test.js"]
+    );
+    assert_eq!(
+        affected(r, &["--changed", "services/f/handlers/put.sql"]),
+        ["services/f/test/table.test.js"]
+    );
+}
+
 #[test]
 fn a_file_added_later_is_named_too() {
     let d = repo();
