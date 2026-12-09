@@ -4893,6 +4893,43 @@ fn a_file_named_by_the_vitest_command_selects_the_tests_of_its_run() {
     }
 }
 
+/// A root script that starts vitest where a `vitest.workspace.*` lists the
+/// packages as projects: a module the command preloads is an input of every
+/// project's tests.
+#[cfg(unix)]
+#[test]
+fn a_file_named_by_the_command_of_a_vitest_workspace_selects_the_tests_of_its_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_vitest", dir.path()).unwrap();
+    let manifest = dir.path().join("package.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    json["scripts"] = serde_json::json!({
+        "test": "NODE_OPTIONS='--import ./extra.mjs' vitest run"
+    });
+    fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    for (path, text) in [
+        ("vitest.workspace.ts", "export default [\"packages/*\"];\n"),
+        (
+            "extra.mjs",
+            "import \"./helper.mjs\";\nglobalThis.EXTRA = \"good\";\n",
+        ),
+        ("helper.mjs", "globalThis.HELPER = 1;\n"),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    for changed in ["extra.mjs", "helper.mjs"] {
+        for args in [&[][..], &["--strict"][..]] {
+            let args = [&["--changed", changed], args].concat();
+            let selected = affected(dir.path(), &args);
+            for test in [VITEST_SLUG, VITEST_CLAMP, VITEST_TITLE, VITEST_FORMAT] {
+                assert!(selected.contains(test), "{changed}: {args:?}: {selected:?}");
+            }
+        }
+    }
+}
+
 /// A script of the root manifest that runs a package's configuration with
 /// one more setup file: the file is an input of that package's tests.
 #[cfg(unix)]

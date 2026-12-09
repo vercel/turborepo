@@ -448,9 +448,14 @@ fn target(value: &str, base: &Path, root: &Path) -> Target {
 
 /// Adds what the scripts above `config` make its runs load to the projects of
 /// `out` (the loaded `config`; module docs). `plain` loads another
-/// configuration of the framework without this step.
+/// configuration of the framework without this step. `first` names the files
+/// that the runner takes in a directory before the framework's configuration
+/// names (a `vitest.workspace.*`): the run of a command that starts there is
+/// the run of the projects that file lists, so the command adds to `config`
+/// when `config` is the configuration of one of them.
 pub fn apply(
     fw: &dyn Framework,
+    first: &[&str],
     config: &Path,
     plain: &dyn Fn(&Path) -> FrameworkInputs,
     out: &mut FrameworkInputs,
@@ -482,14 +487,17 @@ pub fn apply(
         from.ancestors()
             .take_while(|d| d.starts_with(top))
             .find_map(|d| {
-                fw.config_file_names()
+                first
                     .iter()
+                    .chain(fw.config_file_names())
                     .copied()
                     .chain(["package.json"])
                     .map(|n| d.join(n))
                     .find(|p| p.fx_is_file() && fw.is_config_file(p))
             })
     };
+    // Per file of `first`: whether it lists `config` as a project.
+    let mut lists: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     for manifest in &manifests {
         let commands = manifest_commands(manifest);
         let Some(manifest_dir) = manifest.parent() else {
@@ -504,21 +512,37 @@ pub fn apply(
                 Some(root) => fsx::normalize(&cwd.join(root)),
                 None => cwd.clone(),
             };
+            // Whether the run that starts at `from` executes the projects of
+            // `config`: it finds `config` itself, or a file that lists it.
             let found = find(&from);
+            let runs_config = match &found {
+                Some(f) if f == config => true,
+                Some(f) => {
+                    let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    first.contains(&name)
+                        && *lists.entry(f.clone()).or_insert_with(|| {
+                            plain(f)
+                                .projects
+                                .iter()
+                                .any(|p| p.config_file.as_deref() == Some(config))
+                        })
+                }
+                None => false,
+            };
             let named = cmd.config.as_ref().map(|c| fsx::normalize(&cwd.join(c)));
             let other = match &named {
                 // A configuration outside the tree is not read: nothing of it is a
                 // file of the repository.
                 Some(named) if !named.starts_with(top) => {
-                    if found.as_deref() != Some(config) {
+                    if !runs_config {
                         continue;
                     }
                     None
                 }
                 Some(named) if named == config => None,
-                Some(named) if found.as_deref() == Some(config) => Some(named.clone()),
+                Some(named) if runs_config => Some(named.clone()),
                 Some(_) => continue,
-                None if found.as_deref() == Some(config) => None,
+                None if runs_config => None,
                 None => continue,
             };
             let mut entries: Vec<(InputRef, bool)> = Vec::new();
