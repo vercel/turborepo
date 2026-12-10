@@ -540,6 +540,7 @@ mod requirement_tests {
                 kind: HostKind::Host,
                 executable: "/usr/local/bin/node".into(),
                 version: "24.9.1".into(),
+                bundled_npm_version: None,
                 executables: BTreeMap::from([("node".into(), "/usr/local/bin/node".into())]),
             },
         )]))

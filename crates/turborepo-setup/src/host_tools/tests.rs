@@ -90,9 +90,50 @@ fn write_stub(dir: &Path, name: &str, script: &str) -> PathBuf {
 
 #[cfg(unix)]
 #[test]
+fn probes_pin_toolchain_selection_and_forbid_downloads() {
+    let bin = tempfile::tempdir().unwrap();
+    let go_env = bin.path().join("go-env");
+    let go = write_stub(
+        bin.path(),
+        "go",
+        &format!(
+            "echo \"$GOTOOLCHAIN\" > '{}'\necho 'go version go1.23.6 linux/amd64'",
+            go_env.display()
+        ),
+    );
+    let rust_env = bin.path().join("rust-env");
+    let _rustc = write_stub(
+        bin.path(),
+        "rustc",
+        &format!(
+            "echo \"$RUSTUP_AUTO_INSTALL\" > '{}'\necho 'rustc 1.85.1 (4eb161250 2025-03-15)'",
+            rust_env.display()
+        ),
+    );
+    let cargo_env = bin.path().join("cargo-env");
+    let _cargo = write_stub(
+        bin.path(),
+        "cargo",
+        &format!(
+            "echo \"$RUSTUP_AUTO_INSTALL\" > '{}'\necho 'cargo 1.85.1 (abc 2025-03-15)'",
+            cargo_env.display()
+        ),
+    );
+
+    probe_go_version(&go).unwrap();
+    probe_rust(Some(bin.path().as_os_str()), &[]).unwrap();
+
+    assert_eq!(fs::read_to_string(go_env).unwrap().trim(), "local");
+    assert_eq!(fs::read_to_string(rust_env).unwrap().trim(), "0");
+    assert_eq!(fs::read_to_string(cargo_env).unwrap().trim(), "0");
+}
+
+#[cfg(unix)]
+#[test]
 fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     let bin = tempfile::tempdir().unwrap();
     let node = write_stub(bin.path(), "node", "echo v22.14.0");
+    let npm = write_stub(bin.path(), "npm", "echo 10.9.2");
     let python = write_stub(bin.path(), "python3", "echo 'Python 3.12.9'");
     let go = write_stub(bin.path(), "go", "echo 'go version go1.23.6 linux/amd64'");
     let _gofmt = write_stub(bin.path(), "gofmt", "exit 0");
@@ -137,14 +178,21 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
             "node": {
                 "adapter": "node",
                 "version": "22.12.0",
+                "options": {"bundled-npm": ["10.9.2"]},
                 "declarations": [{"file": "package.json", "field": "engines.node", "request": ">=22.10.0"}],
                 "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"distribution": {
                     "url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.gz",
                     "sha256": "a".repeat(64),
                     "format": "tar-gz",
                     "rootPrefix": "node-v22.12.0-linux-x64",
-                    "executables": {"node": "bin/node"}
+                    "executables": {"node": "bin/node", "npm": "bin/npm", "npx": "bin/npx"}
                 }}}}
+            },
+            "npm": {
+                "adapter": "npm",
+                "version": "10.9.2",
+                "declarations": [{"file": "package.json", "field": "packageManager", "request": "npm@10.9.2"}],
+                "installation": {"kind": "bundled", "owner": "node"}
             },
             "python": {
                 "adapter": "python",
@@ -204,6 +252,14 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     let probed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
     assert_eq!(probed.get("node").unwrap().version, "22.14.0");
     assert_eq!(probed.get("node").unwrap().executable, node);
+    assert_eq!(
+        probed.get("node").unwrap().bundled_npm_version.as_deref(),
+        Some("10.9.2")
+    );
+    assert_eq!(
+        probed.get("node").unwrap().executables.get("npm"),
+        Some(&npm)
+    );
     assert_eq!(probed.get("python").unwrap().version, "3.12.9");
     assert_eq!(probed.get("python").unwrap().executable, python);
     assert_eq!(probed.get("go").unwrap().version, "1.23.6");
@@ -245,6 +301,29 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     assert!(!rust_tool.vars.contains_key(&ManagedVar::RustupHome));
 
     // Re-verification succeeds while binaries match.
+    probed.verify_all().unwrap();
+
+    // A host Node carrying a different npm than the locked bundled npm fails
+    // fast instead of running an npm other than the pinned one.
+    write_stub(bin.path(), "npm", "echo 10.9.3");
+    assert!(matches!(
+        probe_active_for_lock(&sources, &lock, &config, &[]),
+        Err(Error::BundledNpmMismatch {
+            ref actual,
+            ref expected,
+            ..
+        }) if actual == "10.9.3" && expected == "10.9.2"
+    ));
+    // Re-verification notices npm upgraded in place, too.
+    assert!(matches!(
+        probed.verify_all(),
+        Err(Error::RecordedDrifted {
+            tool: HostTool::Node,
+            path,
+            ..
+        }) if path == npm
+    ));
+    write_stub(bin.path(), "npm", "echo 10.9.2");
     probed.verify_all().unwrap();
 
     // Upgrading host node binary without re-running setup triggers drift.

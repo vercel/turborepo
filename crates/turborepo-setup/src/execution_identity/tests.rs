@@ -511,6 +511,7 @@ fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
                 kind: HostKind::Host,
                 executable: path.into(),
                 version: version.into(),
+                bundled_npm_version: None,
                 executables: BTreeMap::from([("node".into(), path.into())]),
             },
         )]))

@@ -126,6 +126,25 @@ pub enum Error {
         recorded: String,
         actual: String,
     },
+    #[error(
+        "host `node` at {path} did not report a bundled npm version, but this repository requires \
+         npm {expected} (turbo.lock {locked}); install a compatible Node or unset {HOST_TOOLS_ENV}"
+    )]
+    MissingBundledNpm {
+        expected: String,
+        locked: String,
+        path: PathBuf,
+    },
+    #[error(
+        "host `node`'s npm at {path} reports {actual}, but this repository requires npm \
+         {expected} (turbo.lock {locked}); install a compatible Node or unset {HOST_TOOLS_ENV}"
+    )]
+    BundledNpmMismatch {
+        actual: String,
+        expected: String,
+        locked: String,
+        path: PathBuf,
+    },
     #[error("host `{tool}` is not active in turbo.lock; run turbo setup")]
     InactiveTool { tool: HostTool },
     #[error("host `{tool}` executable path {path} is not valid UTF-8")]
@@ -232,6 +251,11 @@ pub struct HostToolRecord {
     pub kind: HostKind,
     pub executable: PathBuf,
     pub version: String,
+    /// Version of the npm bundled with a host Node, when `turbo.lock` pins npm
+    /// with `Bundled { owner: "node" }`. Checked against the lock so the host
+    /// Node cannot run an npm other than the locked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_npm_version: Option<String>,
     /// Every executable exported into `.turbo/bin` for this host tool
     /// (e.g. `node` + bundled `npm`/`npx`, `rustc` + `cargo`, `go` + `gofmt`,
     /// `python` + `python3` + `python3.<minor>`).
@@ -292,13 +316,20 @@ impl HostToolRecord {
             &self.kind,
             id,
             &self.version,
+            &self.bundled_npm_version,
             &self.executable,
             &source_execs,
         ))
         .map_err(|e| Error::InvalidSelection(e.to_string()))?;
         let artifact_sha256 = format!("{:x}", Sha256::digest(&digest_input));
-        let staging = Staging::host(&(&self.kind, id, &self.version, &self.executable))
-            .map_err(|e| Error::InvalidSelection(e.to_string()))?;
+        let staging = Staging::host(&(
+            &self.kind,
+            id,
+            &self.version,
+            &self.bundled_npm_version,
+            &self.executable,
+        ))
+        .map_err(|e| Error::InvalidSelection(e.to_string()))?;
         Ok(Tool {
             id: id.to_owned(),
             version: self.version.clone(),
@@ -436,8 +467,11 @@ fn probe_node(
     })?;
     let version = probe_node_version(&executable)?;
     let mut executables = BTreeMap::from([("node".to_owned(), executable.clone())]);
+    let mut bundled_npm_version = None;
     // If npm is locked as bundled with Node, locate sibling host `npm` (and
-    // optional `npx`) so bundled npm commands keep working through `.turbo/bin`.
+    // optional `npx`) so bundled npm commands keep working through `.turbo/bin`,
+    // and record the npm that will actually run. `validate_node` checks it
+    // against the lock.
     if let Some(npm) = lock.tools().get("npm")
         && matches!(npm.installation, Installation::Bundled { ref owner } if owner == "node")
     {
@@ -446,6 +480,7 @@ fn probe_node(
                 tool: HostTool::Node,
                 binary: "npm",
             })?;
+        bundled_npm_version = Some(probe_npm_version(&npm_bin)?.to_string());
         executables.insert("npm".to_owned(), npm_bin);
         if let Some(npx_bin) = find_sibling_or_path(&executable, "npx", path, exclude_dirs) {
             executables.insert("npx".to_owned(), npx_bin);
@@ -455,6 +490,7 @@ fn probe_node(
         kind: HostKind::Host,
         executable,
         version: version.to_string(),
+        bundled_npm_version,
         executables,
     })
 }
@@ -480,6 +516,7 @@ fn probe_python(path: Option<&OsStr>, exclude_dirs: &[PathBuf]) -> Result<HostTo
         kind: HostKind::Host,
         executable,
         version: version.to_string(),
+        bundled_npm_version: None,
         executables,
     })
 }
@@ -498,6 +535,7 @@ fn probe_go(path: Option<&OsStr>, exclude_dirs: &[PathBuf]) -> Result<HostToolRe
         kind: HostKind::Host,
         executable,
         version: version.to_string(),
+        bundled_npm_version: None,
         executables,
     })
 }
@@ -513,12 +551,14 @@ fn probe_rust(path: Option<&OsStr>, exclude_dirs: &[PathBuf]) -> Result<HostTool
             binary: "cargo",
         })?;
     let probed = probe_rustc_version(&rustc)?;
-    // Verify `cargo` is runnable as well.
-    let cargo_out = run_probe(&cargo, &["--version"]).map_err(|reason| Error::ProbeFailed {
-        tool: HostTool::Rust,
-        path: cargo.clone(),
-        reason,
-    })?;
+    // Verify `cargo` is runnable as well. Like `rustc`, it may be a rustup
+    // proxy, so keep it from downloading the repository's pinned toolchain.
+    let cargo_out = run_probe_with_env(&cargo, &["--version"], &[("RUSTUP_AUTO_INSTALL", "0")])
+        .map_err(|reason| Error::ProbeFailed {
+            tool: HostTool::Rust,
+            path: cargo.clone(),
+            reason,
+        })?;
     if !cargo_out.trim_start().starts_with("cargo ") {
         return Err(Error::ProbeFailed {
             tool: HostTool::Rust,
@@ -545,6 +585,7 @@ fn probe_rust(path: Option<&OsStr>, exclude_dirs: &[PathBuf]) -> Result<HostTool
         kind: HostKind::Host,
         executable: rustc,
         version: probed.display_version(),
+        bundled_npm_version: None,
         executables,
     })
 }
@@ -570,6 +611,26 @@ pub fn verify_recorded(tool: HostTool, record: &HostToolRecord) -> Result<(), Er
             recorded: record.version.clone(),
             actual,
         });
+    }
+    // `npm --version` is bundled with Node but is its own binary, so a host npm
+    // upgraded in place would otherwise escape re-verification.
+    if let Some(recorded) = &record.bundled_npm_version {
+        let npm = record
+            .executables
+            .get("npm")
+            .ok_or_else(|| Error::RecordedMissing {
+                tool,
+                path: record.executable.clone(),
+            })?;
+        let actual = probe_npm_version(npm)?.to_string();
+        if &actual != recorded {
+            return Err(Error::RecordedDrifted {
+                tool,
+                path: npm.clone(),
+                recorded: recorded.clone(),
+                actual,
+            });
+        }
     }
     Ok(())
 }
@@ -644,6 +705,41 @@ fn validate_node(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
                 locked_version.major, locked_version
             ),
         });
+    }
+    // A bundled npm is part of the locked Node identity: accepting a host Node
+    // in the same major only works if the npm it carries is the locked one.
+    if let Some(npm) = lock.tools().get("npm")
+        && matches!(npm.installation, Installation::Bundled { ref owner } if owner == "node")
+    {
+        let expected = Version::parse(&npm.version).map_err(|_| {
+            Error::InvalidSelection(format!("invalid locked npm version {:?}", npm.version))
+        })?;
+        let actual =
+            record
+                .bundled_npm_version
+                .as_deref()
+                .ok_or_else(|| Error::MissingBundledNpm {
+                    expected: expected.to_string(),
+                    locked: npm.version.clone(),
+                    path: record.executable.clone(),
+                })?;
+        let actual = Version::parse(actual).map_err(|_| Error::ProbeFailed {
+            tool: HostTool::Node,
+            path: record.executable.clone(),
+            reason: format!("invalid bundled npm version {actual:?}"),
+        })?;
+        if actual != expected {
+            return Err(Error::BundledNpmMismatch {
+                actual: actual.to_string(),
+                expected: expected.to_string(),
+                locked: npm.version.clone(),
+                path: record
+                    .executables
+                    .get("npm")
+                    .cloned()
+                    .unwrap_or_else(|| record.executable.clone()),
+            });
+        }
     }
     Ok(())
 }
@@ -880,8 +976,17 @@ fn parse_recorded_rust_version(raw: &str) -> Option<ProbedRust> {
 }
 
 fn run_probe(executable: &Path, args: &[&str]) -> Result<String, String> {
+    run_probe_with_env(executable, args, &[])
+}
+
+fn run_probe_with_env(
+    executable: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<String, String> {
     let output = Command::new(executable)
         .args(args)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -929,12 +1034,30 @@ fn probe_python_version(executable: &Path) -> Result<Version, Error> {
     })
 }
 
-fn probe_go_version(executable: &Path) -> Result<GoVersion, Error> {
-    let out = run_probe(executable, &["version"]).map_err(|reason| Error::ProbeFailed {
-        tool: HostTool::Go,
+fn probe_npm_version(executable: &Path) -> Result<Version, Error> {
+    let out = run_probe(executable, &["--version"]).map_err(|reason| Error::ProbeFailed {
+        tool: HostTool::Node,
         path: executable.to_owned(),
         reason,
     })?;
+    parse_node_version(&out).ok_or_else(|| Error::ProbeFailed {
+        tool: HostTool::Node,
+        path: executable.to_owned(),
+        reason: format!("unexpected `npm --version` output: {}", out.trim()),
+    })
+}
+
+fn probe_go_version(executable: &Path) -> Result<GoVersion, Error> {
+    // Go's default `GOTOOLCHAIN=auto` lets `go version` switch to (and download)
+    // the toolchain named by go.mod/go.work. Probe the host binary itself; the
+    // exported tool also pins `GOTOOLCHAIN=local`, so the run matches the probe.
+    let out = run_probe_with_env(executable, &["version"], &[("GOTOOLCHAIN", "local")]).map_err(
+        |reason| Error::ProbeFailed {
+            tool: HostTool::Go,
+            path: executable.to_owned(),
+            reason,
+        },
+    )?;
     parse_go_version(&out).ok_or_else(|| Error::ProbeFailed {
         tool: HostTool::Go,
         path: executable.to_owned(),
@@ -943,11 +1066,15 @@ fn probe_go_version(executable: &Path) -> Result<GoVersion, Error> {
 }
 
 fn probe_rustc_version(executable: &Path) -> Result<ProbedRust, Error> {
-    let out = run_probe(executable, &["--version"]).map_err(|reason| Error::ProbeFailed {
-        tool: HostTool::Rust,
-        path: executable.to_owned(),
-        reason,
-    })?;
+    // A rustup proxy resolves rust-toolchain(.toml) in the repository and, by
+    // default, downloads a missing toolchain. Probing the tool the repository
+    // selects is right; downloading during a probe is not.
+    let out = run_probe_with_env(executable, &["--version"], &[("RUSTUP_AUTO_INSTALL", "0")])
+        .map_err(|reason| Error::ProbeFailed {
+            tool: HostTool::Rust,
+            path: executable.to_owned(),
+            reason,
+        })?;
     parse_rustc_version(&out).ok_or_else(|| Error::ProbeFailed {
         tool: HostTool::Rust,
         path: executable.to_owned(),
