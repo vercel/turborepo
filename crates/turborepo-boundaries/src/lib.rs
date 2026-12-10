@@ -231,6 +231,7 @@ pub enum BoundariesDiagnostic {
         import: String,
         #[label("package imported here")]
         span: SourceSpan,
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -240,6 +241,7 @@ pub enum BoundariesDiagnostic {
         name: String,
         #[label("package imported here")]
         span: SourceSpan,
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -254,6 +256,7 @@ pub enum BoundariesDiagnostic {
         package_name: PackageName,
         #[label("file imported here")]
         span: SourceSpan,
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -284,11 +287,25 @@ pub enum Error {
 }
 
 impl BoundariesDiagnostic {
+    /// Returns the file path and statement start span used when inserting
+    /// `@boundaries-ignore` comments for this diagnostic.
     pub fn path_and_span(&self) -> Option<(&AbsoluteSystemPath, SourceSpan)> {
         match self {
-            Self::ImportLeavesPackage { path, span, .. } => Some((path, *span)),
-            Self::PackageNotFound { path, span, .. } => Some((path, *span)),
-            Self::NotTypeOnlyImport { path, span, .. } => Some((path, *span)),
+            Self::ImportLeavesPackage {
+                path,
+                statement_span,
+                ..
+            }
+            | Self::PackageNotFound {
+                path,
+                statement_span,
+                ..
+            }
+            | Self::NotTypeOnlyImport {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
             Self::CircularDependency { .. } => None,
             _ => None,
         }
@@ -506,15 +523,31 @@ impl BoundariesChecker {
         file_path: &AbsoluteSystemPath,
         file_patches: Vec<(SourceSpan, String)>,
     ) -> Result<(), Error> {
-        // Deduplicate and sort by offset
-        let file_patches = file_patches
-            .into_iter()
-            .map(|(span, patch)| (span.offset(), patch))
-            .collect::<BTreeMap<usize, String>>();
+        if file_patches.is_empty() {
+            return Ok(());
+        }
 
         let contents = file_path
             .read_to_string()
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?;
+        let bytes = contents.as_bytes();
+
+        // Map each patch to the start of the line containing its span, sorting
+        // in source order and keeping one ignore comment per line.
+        let mut patches_by_line = BTreeMap::new();
+        for (span, reason) in file_patches {
+            let idx = span.offset().min(bytes.len());
+            let line_start = bytes[..idx]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |nl| nl + 1);
+            patches_by_line.entry(line_start).or_insert_with(|| {
+                reason
+                    .chars()
+                    .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+                    .collect::<String>()
+            });
+        }
 
         let mut options = OpenOptions::new();
         options.read(true).write(true).truncate(true);
@@ -523,32 +556,39 @@ impl BoundariesChecker {
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?;
 
         let mut last_idx = 0;
-        for (idx, reason) in file_patches {
-            let contents_before_span = &contents[last_idx..idx];
+        for (line_start, reason) in patches_by_line {
+            file.write_all(&bytes[last_idx..line_start])
+                .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
 
-            // Find the last newline before the span (note this is the index into the slice,
-            // not the full file)
-            let newline_idx = contents_before_span.rfind('\n');
-
-            // If newline exists, we write all the contents before newline
-            if let Some(newline_idx) = newline_idx {
-                file.write_all(&contents.as_bytes()[last_idx..(last_idx + newline_idx)])
-                    .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-                file.write_all(b"\n")
-                    .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-            }
+            let indent_len = bytes[line_start..]
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count();
+            file.write_all(&bytes[line_start..line_start + indent_len])
+                .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
 
             file.write_all(b"// @boundaries-ignore ")
                 .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
             file.write_all(reason.as_bytes())
                 .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-            file.write_all(b"\n")
+
+            let line_ending: &[u8] = if bytes[line_start..]
+                .split(|&b| b == b'\n')
+                .next()
+                .is_some_and(|line| line.ends_with(b"\r"))
+                || (line_start >= 2 && &bytes[line_start - 2..line_start] == b"\r\n")
+            {
+                b"\r\n"
+            } else {
+                b"\n"
+            };
+            file.write_all(line_ending)
                 .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
 
-            last_idx = idx;
+            last_idx = line_start;
         }
 
-        file.write_all(&contents.as_bytes()[last_idx..])
+        file.write_all(&bytes[last_idx..])
             .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
 
         Ok(())
@@ -1580,5 +1620,120 @@ mod tests {
             }
             _ => panic!("expected CircularDependency variants"),
         }
+    }
+
+    #[test]
+    fn patch_file_preserves_statements_across_positions_and_rechecks_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let package_name = PackageName::Other("app".into());
+        let package_directory = repo_root.join_components(&["packages", "app"]);
+        package_directory.create_dir_all().unwrap();
+        let index_path = package_directory.join_component("index.ts");
+        let original = concat!(
+            "import { a } from \"undeclared-a\";\n",
+            "const x = 1;\n",
+            "import { b } from \"undeclared-b\";\n",
+            "if (x > 0) {\n",
+            "  const c = require(\"undeclared-c\");\n",
+            "}\n",
+            "const d = import(\n",
+            "  \"undeclared-d\"\n",
+            ");\n",
+            "import {\n",
+            "  e,\n",
+            "} from \"undeclared-e\";\n",
+            "import { f } from \"undeclared-f\"; import { g } from \"undeclared-g\";\n",
+            "import { h } from \"../../outside\";\n",
+        );
+        index_path.create_with_contents(original).unwrap();
+
+        let graph = MockGraph::new(vec![package_name.clone()]);
+        let filtered = HashSet::from([package_name]);
+        let ctx = BoundariesContext {
+            repo_root,
+            pkg_dep_graph: &graph,
+            turbo_json_provider: &MockTurboJson,
+            root_boundaries_config: None,
+            filtered_pkgs: &filtered,
+        };
+        let result = BoundariesChecker::check_boundaries(&ctx, false).unwrap();
+        let patches: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter_map(|d| {
+                d.path_and_span()
+                    .map(|(_, span)| (span, "needed".to_string()))
+            })
+            .collect();
+        assert_eq!(patches.len(), 8);
+
+        BoundariesChecker::patch_file(&index_path, patches).unwrap();
+        let patched = index_path.read_to_string().unwrap();
+        let expected = concat!(
+            "// @boundaries-ignore needed\n",
+            "import { a } from \"undeclared-a\";\n",
+            "const x = 1;\n",
+            "// @boundaries-ignore needed\n",
+            "import { b } from \"undeclared-b\";\n",
+            "if (x > 0) {\n",
+            "  // @boundaries-ignore needed\n",
+            "  const c = require(\"undeclared-c\");\n",
+            "}\n",
+            "// @boundaries-ignore needed\n",
+            "const d = import(\n",
+            "  \"undeclared-d\"\n",
+            ");\n",
+            "// @boundaries-ignore needed\n",
+            "import {\n",
+            "  e,\n",
+            "} from \"undeclared-e\";\n",
+            "// @boundaries-ignore needed\n",
+            "import { f } from \"undeclared-f\"; import { g } from \"undeclared-g\";\n",
+            "// @boundaries-ignore needed\n",
+            "import { h } from \"../../outside\";\n",
+        );
+        assert_eq!(patched, expected);
+
+        let recheck = BoundariesChecker::check_boundaries(&ctx, false).unwrap();
+        assert!(
+            recheck.diagnostics.is_empty(),
+            "patched imports should be ignored on re-check: {:?}",
+            recheck.diagnostics
+        );
+    }
+
+    #[test]
+    fn patch_file_preserves_prefix_with_specifier_span_and_crlf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
+            .unwrap()
+            .join_component("index.ts");
+        let original = "const x = 1;\r\n  import { foo } from \"undeclared\";\r\n";
+        path.create_with_contents(original).unwrap();
+
+        // Span pointing to the specifier `"undeclared"` mid-line.
+        let offset = original.find("\"undeclared\"").unwrap();
+        let span = SourceSpan::new(offset.into(), "\"undeclared\"".len());
+        BoundariesChecker::patch_file(&path, vec![(span, "line1\nline2".into())]).unwrap();
+
+        assert_eq!(
+            path.read_to_string().unwrap(),
+            "const x = 1;\r\n  // @boundaries-ignore line1 line2\r\n  import { foo } from \
+             \"undeclared\";\r\n"
+        );
+    }
+
+    #[test]
+    fn patch_file_empty_patches_is_noop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
+            .unwrap()
+            .join_component("index.ts");
+        let original = "import { foo } from \"undeclared\";\n";
+        path.create_with_contents(original).unwrap();
+
+        BoundariesChecker::patch_file(&path, Vec::new()).unwrap();
+        assert_eq!(path.read_to_string().unwrap(), original);
     }
 }

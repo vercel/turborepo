@@ -1709,6 +1709,7 @@ fn query_boundary_diagnostic(
         turborepo_boundaries::BoundariesDiagnostic::NotTypeOnlyImport {
             import,
             span,
+            statement_span: _,
             text: _,
             path,
         } => turborepo_query_api::BoundaryDiagnostic {
@@ -1722,6 +1723,7 @@ fn query_boundary_diagnostic(
         turborepo_boundaries::BoundariesDiagnostic::PackageNotFound {
             name,
             span,
+            statement_span: _,
             text: _,
             path,
         } => turborepo_query_api::BoundaryDiagnostic {
