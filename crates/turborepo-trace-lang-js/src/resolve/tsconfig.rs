@@ -348,14 +348,26 @@ impl Tsconfigs {
             return Reference::OverBudget(Arc::clone(&o));
         }
         let l = self.parse(path);
-        if self.afford(coverage(&l.config)) {
-            self.loads.insert(path.to_path_buf(), Arc::clone(&l));
-            return Reference::Load(l);
+        match self.loads.entry(path.to_path_buf()) {
+            dashmap::mapref::entry::Entry::Occupied(e) => Reference::Load(Arc::clone(e.get())),
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                if let Some(o) = self.over_budget.get(path) {
+                    return Reference::OverBudget(Arc::clone(&o));
+                }
+                if self.afford(coverage(&l.config)) {
+                    e.insert(Arc::clone(&l));
+                    Reference::Load(l)
+                } else {
+                    drop(e);
+                    let observed = Arc::clone(&l.observed);
+                    let entry = self
+                        .over_budget
+                        .entry(path.to_path_buf())
+                        .or_insert_with(|| Arc::clone(&observed));
+                    Reference::OverBudget(Arc::clone(entry.value()))
+                }
+            }
         }
-        let observed = Arc::clone(&l.observed);
-        self.over_budget
-            .insert(path.to_path_buf(), Arc::clone(&observed));
-        Reference::OverBudget(observed)
     }
 
     /// Whether this run can retain `entries` more coverage entries for
