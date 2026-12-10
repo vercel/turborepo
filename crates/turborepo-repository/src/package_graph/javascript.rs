@@ -747,10 +747,12 @@ fn packages_reaching_changed_overrides(
     let overrides = current_lockfile.changed_overrides(previous_lockfile);
     let (
         ExternalResolutionData::Resolved {
-            packages: current, ..
+            completeness: ResolutionCompleteness::Complete,
+            packages: current,
         },
         ExternalResolutionData::Resolved {
-            packages: previous, ..
+            completeness: ResolutionCompleteness::Complete,
+            packages: previous,
         },
     ) = (current, previous)
     else {
@@ -872,12 +874,15 @@ impl PackageGraph {
         let mut changes = self.compare_lockfile_resolutions(
             current_resolution,
             &previous_resolution,
-            global_change || override_affected.contains(ROOT_PKG_NAME),
+            global_change,
         )?;
 
         // Add the packages an override change reaches whose resolved package
         // set didn't change, e.g. an override rewired to a version that was
-        // already installed elsewhere.
+        // already installed elsewhere. The root package is left out: any
+        // lockfile change already marks it, and treating it like a root
+        // dependency change would invalidate every package for an override
+        // of anything the root's tooling installs.
         let already_changed = changes
             .iter()
             .map(|change| change.package.name.to_string())

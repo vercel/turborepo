@@ -2764,8 +2764,13 @@ snapshots:
 
     // `a` reaches both `inner@1.0.0` and `inner@2.0.0` no matter which one
     // `mid` gets, so moving `mid` between them leaves `a`'s package set as is.
-    // `b` reaches `inner` but not `mid`.
-    fn pnpm_v9_lockfile_with_installed_override(overrides: &str, mid_inner: &str) -> String {
+    // `b` reaches `inner` but not `mid`. `root` is the root importer's entry
+    // and `mid_dependency` is `mid`'s single dependency line.
+    fn pnpm_v9_lockfile_with_installed_override(
+        overrides: &str,
+        root: &str,
+        mid_dependency: &str,
+    ) -> String {
         format!(
             r#"lockfileVersion: '9.0'
 
@@ -2775,7 +2780,7 @@ settings:
 
 {overrides}importers:
 
-  .: {{}}
+  .:{root}
 
   apps/a:
     dependencies:
@@ -2827,7 +2832,7 @@ snapshots:
 
   mid@1.0.0:
     dependencies:
-      inner: {mid_inner}
+      {mid_dependency}
 
   other@1.0.0:
     dependencies:
@@ -2838,35 +2843,72 @@ snapshots:
 
     #[test]
     fn pnpm_v9_override_to_installed_version_affects_consumers() {
-        let base = pnpm_v9_lockfile_with_installed_override("", "1.0.0");
-        // (lockfile after the override change, expected changed workspaces): a
-        // scoped override that rewires `mid` to an installed `inner` affects
-        // the workspace that reaches `mid`, an unscoped override affects every
-        // workspace that reaches its target, and removing an override counts
-        // as a change too.
+        let lockfile = pnpm_v9_lockfile_with_installed_override;
+        let no_root = " {}";
+        let root_with_has_symbols = "\n    devDependencies:\n      has-symbols:\n        \
+                                     specifier: ^1.0.3\n        version: 1.0.3";
+        // (lockfile before, lockfile after the override change, expected
+        // changed workspaces): a scoped override that rewires `mid` to an
+        // installed `inner` affects the workspace that reaches `mid`, also
+        // when the root reaches it or the override is an `npm:` alias, and an
+        // unscoped override affects every workspace that reaches its target.
         let cases = [
             (
-                pnpm_v9_lockfile_with_installed_override(
+                lockfile("", no_root, "inner: 1.0.0"),
+                lockfile(
                     "overrides:\n  mid>inner: 2.0.0\n\n",
-                    "2.0.0",
+                    no_root,
+                    "inner: 2.0.0",
                 ),
                 vec!["a"],
             ),
             (
-                pnpm_v9_lockfile_with_installed_override(
+                lockfile("", root_with_has_symbols, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  mid>inner: 2.0.0\n\n",
+                    root_with_has_symbols,
+                    "inner: 2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile(
+                    "overrides:\n  mid>alias: npm:inner@1.0.0\n\n",
+                    no_root,
+                    "alias: inner@1.0.0",
+                ),
+                lockfile(
+                    "overrides:\n  mid>alias: npm:inner@2.0.0\n\n",
+                    no_root,
+                    "alias: inner@2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile("", no_root, "inner: 1.0.0"),
+                lockfile(
                     "overrides:\n  '@scope/x@^1>mid@>=1': 1.0.0\n  function-bind@^1: 1.1.1\n\n",
-                    "1.0.0",
+                    no_root,
+                    "inner: 1.0.0",
                 ),
                 vec!["b"],
             ),
         ];
-        for (after, expected) in cases {
+        for (before, after, expected) in cases {
             let expected = expected
                 .into_iter()
                 .map(PackageName::from)
                 .collect::<Vec<_>>();
-            assert_eq!(pnpm_v9_changed_packages(&base, &after), expected, "{after}");
-            assert_eq!(pnpm_v9_changed_packages(&after, &base), expected, "{after}");
+            assert_eq!(
+                pnpm_v9_changed_packages(&before, &after),
+                expected,
+                "{after}"
+            );
+            assert_eq!(
+                pnpm_v9_changed_packages(&after, &before),
+                expected,
+                "{after}"
+            );
         }
     }
 

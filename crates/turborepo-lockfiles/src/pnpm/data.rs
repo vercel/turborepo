@@ -1472,12 +1472,27 @@ impl crate::Lockfile for PnpmLockfile {
         let empty = Map::new();
         let current = self.overrides.as_ref().unwrap_or(&empty);
         let previous = previous.overrides.as_ref().unwrap_or(&empty);
-        let mut changed = current
-            .keys()
-            .chain(previous.keys())
-            .filter(|selector| current.get(*selector) != previous.get(*selector))
-            .map(|selector| parse_override_selector(selector))
-            .collect::<Vec<_>>();
+        let mut changed = Vec::new();
+        for selector in current.keys().chain(previous.keys()) {
+            let (before, after) = (previous.get(selector), current.get(selector));
+            if before == after {
+                continue;
+            }
+            let rule = parse_override_selector(selector);
+            // An alias (`npm:other@1.0.0`) installs `other`, so consumers
+            // reach it under that name rather than the selector's target.
+            for alias in [before, after]
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.strip_prefix("npm:"))
+            {
+                changed.push(crate::ChangedOverride {
+                    parent: rule.parent.clone(),
+                    target: override_spec_name(alias).to_string(),
+                });
+            }
+            changed.push(rule);
+        }
         changed.sort();
         changed.dedup();
         changed
@@ -1702,17 +1717,20 @@ impl PackageSnapshotV7 {
     }
 }
 
+/// The package name in `name` or `name@range`, scoped or not.
+fn override_spec_name(spec: &str) -> &str {
+    let start = usize::from(spec.starts_with('@'));
+    spec[start..]
+        .find('@')
+        .map_or(spec, |at| &spec[..start + at])
+}
+
 /// Splits a pnpm override selector (`target`, `target@range`,
 /// `parent>target`, `@scope/parent@range>@scope/target@range`) into its
 /// parent and target package names. Version ranges are dropped, so a rule
 /// is treated as applying to every version of its target.
 fn parse_override_selector(selector: &str) -> crate::ChangedOverride {
-    fn name(spec: &str) -> &str {
-        let start = usize::from(spec.starts_with('@'));
-        spec[start..]
-            .find('@')
-            .map_or(spec, |at| &spec[..start + at])
-    }
+    let name = override_spec_name;
     // A `>` right after `@` starts a version range (`parent@>1>target`), not
     // the parent separator.
     let separator = selector
@@ -2534,6 +2552,7 @@ snapshots:
             "  a>added: 1.0.0\n",
             "  '@s/p@>1>@s/t@^2': 1.0.0\n",
             "  'p@1>t@>=2': 1.0.0\n",
+            "  m>aliased: 'npm:@s/real@^2'\n",
             "\n",
         ));
 
@@ -2544,6 +2563,8 @@ snapshots:
                 rule(None, "removed"),
                 rule(Some("@s/p"), "@s/t"),
                 rule(Some("a"), "added"),
+                rule(Some("m"), "@s/real"),
+                rule(Some("m"), "aliased"),
                 rule(Some("p"), "t"),
             ]
         );
