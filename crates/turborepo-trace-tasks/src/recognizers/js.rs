@@ -313,6 +313,19 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
         (None, Some(_)) => None,
         (None, None) => Some((cfg_dir.clone(), vec!["**/*".to_string()])),
     };
+    // `tsc` never reads its own emit directories; keep them out of the
+    // user-exclude budget so truncation never turns emitted files into inputs.
+    let mut emit_excludes: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(o) = &p.out_dir {
+        emit_excludes.push((o.clone(), String::new()));
+    }
+    if let Some(d) = p
+        .declaration_dir
+        .as_ref()
+        .filter(|d| Some(*d) != p.out_dir.as_ref())
+    {
+        emit_excludes.push((d.clone(), String::new()));
+    }
     let mut excludes: Vec<(PathBuf, String)> = match &p.exclude {
         Some((d, e)) => e.iter().map(|x| (d.clone(), x.clone())).collect(),
         None => ["node_modules", "bower_components", "jspm_packages"]
@@ -320,20 +333,31 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
             .map(|x| (cfg_dir.clone(), x.to_string()))
             .collect(),
     };
-    // `tsc` never reads its own emit directories.
-    if let Some(o) = &p.out_dir {
-        excludes.push((o.clone(), String::new()));
-    }
-    if let Some(d) = p
-        .declaration_dir
-        .as_ref()
-        .filter(|d| Some(*d) != p.out_dir.as_ref())
-    {
-        excludes.push((d.clone(), String::new()));
-    }
     // A pattern written twice is one exclusion (`tsc` reads it once).
-    let mut unique = std::collections::BTreeSet::new();
+    let mut unique: std::collections::BTreeSet<_> = emit_excludes.iter().cloned().collect();
     excludes.retain(|x| unique.insert(x.clone()));
+    let exclude_for_dir = |dir: &Path, ed: &Path, e: &str| -> Option<String> {
+        let abs = if e.is_empty() {
+            ed.to_path_buf()
+        } else {
+            fsx::join(ed, e)
+        };
+        if let Ok(r) = abs.strip_prefix(dir) {
+            let r = r.to_string_lossy();
+            if r.is_empty() {
+                return None;
+            }
+            if crate::glob::is_glob(&r) {
+                Some(r.to_string())
+            } else {
+                Some(format!("{r}/**"))
+            }
+        } else if e.starts_with("**") {
+            Some(e.to_string())
+        } else {
+            None
+        }
+    };
     if let Some((d, pats)) = include {
         let mut expanded = std::collections::BTreeSet::new();
         let mut kept = 0usize;
@@ -355,33 +379,23 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
                 continue;
             }
             let mut m = Membership::new(dir.clone(), rest, "tsconfig include");
-            for (ed, e) in &excludes {
-                if kept == MAX_TS_MEMBERSHIP_EXCLUDES {
-                    truncated = true;
-                    break;
+            for (ed, e) in &emit_excludes {
+                if let Some(ex) = exclude_for_dir(&dir, ed, e) {
+                    m.exclude.push(ex);
                 }
-                let abs = if e.is_empty() {
-                    ed.clone()
-                } else {
-                    fsx::join(ed, e)
-                };
-                let ex = if let Ok(r) = abs.strip_prefix(&dir) {
-                    let r = r.to_string_lossy();
-                    if r.is_empty() {
+            }
+            if !truncated {
+                for (ed, e) in &excludes {
+                    let Some(ex) = exclude_for_dir(&dir, ed, e) else {
                         continue;
+                    };
+                    if kept == MAX_TS_MEMBERSHIP_EXCLUDES {
+                        truncated = true;
+                        break;
                     }
-                    if crate::glob::is_glob(&r) {
-                        r.to_string()
-                    } else {
-                        format!("{r}/**")
-                    }
-                } else if e.starts_with("**") {
-                    e.clone()
-                } else {
-                    continue;
-                };
-                kept += 1;
-                m.exclude.push(ex);
+                    kept += 1;
+                    m.exclude.push(ex);
+                }
             }
             u.memberships.push(m);
         }
@@ -2076,6 +2090,80 @@ mod tests {
         assert_eq!(out.memberships.len(), 1, "{:?}", out.memberships);
         assert_eq!(out.memberships[0].exclude, ["**/*.test.ts"]);
         assert!(out.uncertainties.is_empty(), "{:?}", out.uncertainties);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn out_dir_exclusion_survives_exclude_truncation() {
+        let excludes: Vec<String> = (0..1_000).map(|i| format!(r#""**/e{i}.ts""#)).collect();
+        let cfg = format!(
+            r#"{{
+  "compilerOptions": {{ "outDir": "dist", "declarationDir": "types" }},
+  "include": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.json"],
+  "exclude": [{}]
+}}"#,
+            excludes.join(", "),
+        );
+        let root = tree("outdir-truncation", &[("tsconfig.json", cfg.as_str())]);
+        let mut out = TaskSpec::default();
+        add_ts_project(
+            &root.join("tsconfig.json"),
+            false,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(out.memberships.len(), 5);
+        for m in &out.memberships {
+            assert!(
+                m.exclude.iter().any(|e| e == "dist/**"),
+                "missing dist/** in {:?}",
+                m.exclude
+            );
+            assert!(
+                m.exclude.iter().any(|e| e == "types/**"),
+                "missing types/** in {:?}",
+                m.exclude
+            );
+        }
+        assert!(
+            out.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            out.uncertainties
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unapplied_excludes_past_cap_do_not_report_truncation() {
+        // Fill the cap exactly on `a/**`, then add `b/**` whose directory has
+        // none of the excludes under it: nothing is dropped, so no uncertainty.
+        let excludes: Vec<String> = (0..MAX_TS_MEMBERSHIP_EXCLUDES)
+            .map(|i| format!(r#""a/e{i}.ts""#))
+            .collect();
+        let cfg = format!(
+            r#"{{ "include": ["a/**/*", "b/**/*"], "exclude": [{}] }}"#,
+            excludes.join(", "),
+        );
+        let root = tree("unapplied-cap", &[("tsconfig.json", cfg.as_str())]);
+        let mut out = TaskSpec::default();
+        add_ts_project(
+            &root.join("tsconfig.json"),
+            false,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(out.memberships.len(), 2);
+        assert_eq!(out.memberships[0].exclude.len(), MAX_TS_MEMBERSHIP_EXCLUDES);
+        assert!(out.memberships[1].exclude.is_empty());
+        assert!(
+            !out.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            out.uncertainties
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
