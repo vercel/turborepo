@@ -67,6 +67,7 @@ export function transformer({
     if (!options.dryRun) {
       try {
         assertWritablePath(root, turboConfigPath);
+        assertWritablePath(root, rootPackageJsonPath);
       } catch (err) {
         return runner.abortTransform({
           reason: err instanceof Error ? err.message : String(err)

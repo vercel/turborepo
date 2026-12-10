@@ -412,14 +412,10 @@ describe("create-turbo-config", () => {
       options: { force: false, dryRun: false, print: false }
     });
 
-    // the file the link points at still holds what it held
+    // neither the symlink target nor a new turbo.json is written
     expect(fs.readFileSync(outside, "utf8")).toEqual(outsideContents);
-    expect(result.fatalError?.message).toMatch(
-      "Encountered an error while transforming files"
-    );
-    expect(result.changes["package.json"]?.error?.message).toMatch(
-      /symbolic link/
-    );
+    expect(fs.existsSync(path.join(root, "turbo.json"))).toBe(false);
+    expect(result.fatalError?.message).toMatch(/symbolic link/);
   });
 
   it("refuses a symlinked turbo.json that points outside the repository", () => {
