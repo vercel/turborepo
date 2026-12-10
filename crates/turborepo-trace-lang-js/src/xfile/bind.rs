@@ -174,9 +174,17 @@ const MAX_HOPS: u32 = 12;
 const MAX_DEPTH: u32 = 24;
 /// Nested calls followed through return summaries.
 const MAX_FRAMES: usize = 4;
+/// Declarations of one module in one importing file that are followed one by
+/// one, counted with what each of them costs. A file declares a module once in
+/// all but generated input, and following that one declaration is what binding
+/// does anyway; declaring it many times over repeats the work once per
+/// declaration, which is what this bound is for. Past it the file is taken to
+/// do anything with the export (`Use::Opaque`), which keeps it a user of it and
+/// names no site.
+const MAX_IMPORT_USES: usize = 65_536;
 
 /// A module-loading edge into a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Importer {
     /// The file that loads the module.
     pub file: u32,
@@ -2565,61 +2573,89 @@ impl Binder<'_> {
         }
         let files: Vec<u32> = importers.iter().map(|i| i.file).collect();
         self.w.prefetch(&files);
-        for imp in importers {
-            let g = imp.file;
-            let (Some(at), Some(gf)) = (imp.at, self.facts(g)) else {
+        // The importers of one file are next to each other: a run of them is the
+        // declarations of one file. Following one declaration costs a pass over
+        // the file's import and re-export facts (it looks for the ones at its own
+        // offset) and a pass over its calls (any of them may be the one that uses
+        // the export through it), so a file that declares the same module many
+        // times over repeats both once per declaration. Past `MAX_IMPORT_USES`
+        // facts read the declarations are not followed one by one and the file is
+        // taken to do anything with the export (`Use::Opaque`): it stays a user of
+        // it, with no site named for it.
+        let mut run = 0;
+        while run < importers.len() {
+            let g = importers[run].file;
+            let end = importers[run..]
+                .iter()
+                .position(|i| i.file != g)
+                .map_or(importers.len(), |n| run + n);
+            let of_file = &importers[run..end];
+            run = end;
+            let Some(gf) = self.facts(g) else {
                 add(&mut out, Use::Opaque(g));
                 continue;
             };
-            let mut described = false;
-            for i in gf.imports.iter().filter(|i| i.at == at) {
-                described = true;
-                let escaped = i.escapes.iter().any(|p| {
-                    p == "*"
-                        || p == name
-                        || p.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
-                        || name
-                            .strip_prefix(p.as_str())
-                            .is_some_and(|r| r.starts_with('.'))
-                });
-                if escaped {
-                    add(&mut out, Use::Opaque(g));
-                }
-                for (ci, c) in gf.calls.iter().enumerate() {
-                    match calls_import(&c.callee, &i.spec, name) {
-                        Some(true) => add(&mut out, Use::Call(g, ci)),
-                        // `f.call(...)`, `f.bind(...)`, a method of the export.
-                        Some(false) => add(&mut out, Use::Opaque(g)),
-                        None => {}
-                    }
-                }
+            let declared = of_file.iter().filter(|i| i.at.is_some()).count();
+            let cost = gf.imports.len() + gf.reexports.len() + gf.calls.len();
+            if declared > 1 && declared.saturating_mul(cost.max(1)) > MAX_IMPORT_USES {
+                add(&mut out, Use::Opaque(g));
+                continue;
             }
-            for r in gf.reexports.iter().filter(|r| r.at == at) {
-                described = true;
-                let mut outer: Vec<&str> = r
-                    .names
-                    .iter()
-                    .filter(|(i, _)| i == name)
-                    .map(|(_, e)| e.as_str())
-                    .collect();
-                if r.star && name != "default" {
-                    outer.push(name);
-                }
-                if r.names.iter().any(|(i, _)| i == "*") || hops >= MAX_HOPS {
-                    // The namespace as an export, or a chain too long to follow.
+            for imp in of_file {
+                let Some(at) = imp.at else {
                     add(&mut out, Use::Opaque(g));
                     continue;
-                }
-                for o in outer {
-                    let o = o.to_owned();
-                    let more = self.users(g, &o, hops + 1);
-                    for u in more.iter() {
-                        add(&mut out, u.clone());
+                };
+                let mut described = false;
+                for i in gf.imports.iter().filter(|i| i.at == at) {
+                    described = true;
+                    let escaped = i.escapes.iter().any(|p| {
+                        p == "*"
+                            || p == name
+                            || p.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
+                            || name
+                                .strip_prefix(p.as_str())
+                                .is_some_and(|r| r.starts_with('.'))
+                    });
+                    if escaped {
+                        add(&mut out, Use::Opaque(g));
+                    }
+                    for (ci, c) in gf.calls.iter().enumerate() {
+                        match calls_import(&c.callee, &i.spec, name) {
+                            Some(true) => add(&mut out, Use::Call(g, ci)),
+                            // `f.call(...)`, `f.bind(...)`, a method of the export.
+                            Some(false) => add(&mut out, Use::Opaque(g)),
+                            None => {}
+                        }
                     }
                 }
-            }
-            if !described {
-                add(&mut out, Use::Opaque(g));
+                for r in gf.reexports.iter().filter(|r| r.at == at) {
+                    described = true;
+                    let mut outer: Vec<&str> = r
+                        .names
+                        .iter()
+                        .filter(|(i, _)| i == name)
+                        .map(|(_, e)| e.as_str())
+                        .collect();
+                    if r.star && name != "default" {
+                        outer.push(name);
+                    }
+                    if r.names.iter().any(|(i, _)| i == "*") || hops >= MAX_HOPS {
+                        // The namespace as an export, or a chain too long to follow.
+                        add(&mut out, Use::Opaque(g));
+                        continue;
+                    }
+                    for o in outer {
+                        let o = o.to_owned();
+                        let more = self.users(g, &o, hops + 1);
+                        for u in more.iter() {
+                            add(&mut out, u.clone());
+                        }
+                    }
+                }
+                if !described {
+                    add(&mut out, Use::Opaque(g));
+                }
             }
         }
         let out = Rc::new(out);

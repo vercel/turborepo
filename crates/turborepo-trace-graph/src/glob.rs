@@ -3,9 +3,11 @@
 //!
 //! `*`, `?` and classes never match `/`. `**` as a whole segment matches zero
 //! or more segments (`a/**/b` matches `a/b` and `a/x/y/b`; `a/**` matches
-//! everything below `a`). Braces are expanded at compile time and may nest. A
-//! backslash takes the next character literally, everywhere (`\[id\]` is the
-//! name `[id]`, `\{a,b\}` the name `{a,b}`).
+//! everything below `a`). Braces are expanded at compile time and may nest, but
+//! only within a budget: groups multiply, and a checkout's own configuration
+//! must not be able to make the expansion exhaust memory. A backslash takes the
+//! next character literally, everywhere (`\[id\]` is the name `[id]`,
+//! `\{a,b\}` the name `{a,b}`).
 
 /// Whether `s` contains glob metacharacters.
 pub fn is_glob(s: &str) -> bool {
@@ -75,6 +77,15 @@ pub struct Glob {
     alts: Vec<Vec<Tok>>,
 }
 
+/// The most alternatives one pattern's braces may expand to.
+const MAX_ALTERNATIVES: usize = 1024;
+
+/// The most bytes the alternatives of one pattern together may take.
+const MAX_EXPANDED_BYTES: usize = 1 << 20;
+
+/// The most brace groups one path of the expansion may open.
+const MAX_BRACE_DEPTH: usize = 32;
+
 /// A glob syntax error.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message} at byte {offset}")]
@@ -123,7 +134,47 @@ impl Glob {
     }
 }
 
+struct Budget {
+    alternatives: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn charge(&mut self, len: usize) -> Result<(), GlobError> {
+        let Some(bytes) = self.bytes.checked_sub(len) else {
+            return Err(GlobError {
+                offset: 0,
+                message: format!("more than {MAX_EXPANDED_BYTES} bytes of brace alternatives"),
+            });
+        };
+        let Some(alternatives) = self.alternatives.checked_sub(1) else {
+            return Err(GlobError {
+                offset: 0,
+                message: format!("more than {MAX_ALTERNATIVES} brace alternatives"),
+            });
+        };
+        self.bytes = bytes;
+        self.alternatives = alternatives;
+        Ok(())
+    }
+}
+
 fn expand_braces(p: &str) -> Result<Vec<String>, GlobError> {
+    let mut budget = Budget {
+        alternatives: MAX_ALTERNATIVES,
+        bytes: MAX_EXPANDED_BYTES,
+    };
+    let mut out = Vec::new();
+    expand_into(p, 0, &mut budget, &mut out)?;
+    Ok(out)
+}
+
+fn expand_into(
+    p: &str,
+    depth: usize,
+    budget: &mut Budget,
+    out: &mut Vec<String>,
+) -> Result<(), GlobError> {
     let b = p.as_bytes();
     // Find the first top-level `{` and its matching `}`.
     let mut i = 0;
@@ -135,22 +186,28 @@ fn expand_braces(p: &str) -> Result<Vec<String>, GlobError> {
             b'[' if !in_class => in_class = true,
             b']' if in_class => in_class = false,
             b'{' if !in_class => {
-                let mut depth = 0;
+                if depth >= MAX_BRACE_DEPTH {
+                    return Err(GlobError {
+                        offset: i,
+                        message: format!("more than {MAX_BRACE_DEPTH} brace groups"),
+                    });
+                }
+                let mut nest = 0;
                 let mut parts = Vec::new();
                 let mut start = i + 1;
                 let mut j = i;
                 while j < b.len() {
                     match b[j] {
                         b'\\' => j += 1,
-                        b'{' => depth += 1,
+                        b'{' => nest += 1,
                         b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
+                            nest -= 1;
+                            if nest == 0 {
                                 parts.push(&p[start..j]);
                                 break;
                             }
                         }
-                        b',' if depth == 1 => {
+                        b',' if nest == 1 => {
                             parts.push(&p[start..j]);
                             start = j + 1;
                         }
@@ -165,19 +222,18 @@ fn expand_braces(p: &str) -> Result<Vec<String>, GlobError> {
                     });
                 }
                 let (head, tail) = (&p[..i], &p[j + 1..]);
-                let mut out = Vec::new();
                 for part in parts {
-                    for e in expand_braces(&format!("{head}{part}{tail}"))? {
-                        out.push(e);
-                    }
+                    expand_into(&format!("{head}{part}{tail}"), depth + 1, budget, out)?;
                 }
-                return Ok(out);
+                return Ok(());
             }
             _ => {}
         }
         i += 1;
     }
-    Ok(vec![p.to_owned()])
+    budget.charge(p.len())?;
+    out.push(p.to_owned());
+    Ok(())
 }
 
 fn compile(p: &str) -> Result<Vec<Tok>, GlobError> {
@@ -271,49 +327,59 @@ fn compile(p: &str) -> Result<Vec<Tok>, GlobError> {
 }
 
 fn match_toks(t: &[Tok], s: &[u8]) -> bool {
-    let Some((first, rest)) = t.split_first() else {
-        return s.is_empty();
-    };
-    match first {
-        Tok::Lit(l) => s.starts_with(l) && match_toks(rest, &s[l.len()..]),
-        Tok::Any => s.first().is_some_and(|&c| c != b'/') && match_toks(rest, &s[1..]),
-        Tok::Class { negated, ranges } => {
-            s.first().is_some_and(|&c| {
-                c != b'/' && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
-            }) && match_toks(rest, &s[1..])
-        }
-        Tok::Star => {
-            if rest.is_empty() {
-                return !s.contains(&b'/');
-            }
-            for i in 0..=s.len() {
-                if match_toks(rest, &s[i..]) {
-                    return true;
-                }
-                if i < s.len() && s[i] == b'/' {
-                    break;
+    let n = s.len();
+    let mut rows = vec![false; 2 * (n + 1)];
+    // `rest[j]`: the tokens after the current one match `s[j..]`. The two rows
+    // trade places at the end of every token.
+    let (mut rest, mut row) = rows.split_at_mut(n + 1);
+    rest[0] = true;
+    for tok in t {
+        row.fill(false);
+        match tok {
+            Tok::Lit(l) => {
+                for j in 0..=n {
+                    if rest[j] && s[j..].starts_with(l) {
+                        row[j + l.len()] = true;
+                    }
                 }
             }
-            false
-        }
-        Tok::DirStar => {
-            if match_toks(rest, s) {
-                return true;
-            }
-            for (i, &c) in s.iter().enumerate() {
-                if c == b'/' && match_toks(rest, &s[i + 1..]) {
-                    return true;
+            Tok::Any => {
+                for j in 1..=n {
+                    row[j] = s[j - 1] != b'/' && rest[j - 1];
                 }
             }
-            false
-        }
-        Tok::AnyAll => {
-            if rest.is_empty() {
-                return true;
+            Tok::Class { negated, ranges } => {
+                for j in 1..=n {
+                    let c = s[j - 1];
+                    row[j] = c != b'/'
+                        && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated
+                        && rest[j - 1];
+                }
             }
-            (0..=s.len()).any(|i| match_toks(rest, &s[i..]))
+            Tok::Star => {
+                row[0] = rest[0];
+                for j in 1..=n {
+                    row[j] = rest[j] || (s[j - 1] != b'/' && row[j - 1]);
+                }
+            }
+            Tok::DirStar => {
+                let mut behind = false;
+                for j in 0..=n {
+                    row[j] = rest[j] || (j > 0 && s[j - 1] == b'/' && behind);
+                    behind |= rest[j];
+                }
+            }
+            Tok::AnyAll => {
+                let mut behind = false;
+                for j in 0..=n {
+                    row[j] = rest[j] || behind;
+                    behind |= rest[j];
+                }
+            }
         }
+        std::mem::swap(&mut row, &mut rest);
     }
+    rest[n]
 }
 
 #[cfg(test)]
@@ -394,6 +460,42 @@ mod tests {
             assert_eq!(literal(p), None, "{p}");
         }
         assert_eq!(literal("plain.json").as_deref(), Some("plain.json"));
+    }
+
+    #[test]
+    fn several_stars_and_a_name_that_fails_at_the_end() {
+        // Twenty stars against a name that never takes the `b`: a backtracking
+        // matcher retries an exponential number of splits here and does not
+        // finish, so this test is the guard against one coming back.
+        let stars = 20;
+        let pattern = format!("{}b", "*a".repeat(stars));
+        let name = "a".repeat(2 * stars);
+        assert!(!m(&pattern, &name));
+        assert!(m(&pattern, &format!("{name}b")));
+        assert!(m(&format!("{}*", "*a".repeat(stars)), &name));
+    }
+
+    #[test]
+    fn within_the_budget_braces_still_expand_and_match() {
+        assert!(m("{a,b}{c,d}{e,f}", "ace"));
+        assert!(m("{a,b}{c,d}{e,f}", "bdf"));
+        assert!(!m("{a,b}{c,d}{e,f}", "abd"));
+        let widest = "{a,b}".repeat(10);
+        assert_eq!(Glob::new(&widest).unwrap().alts.len(), MAX_ALTERNATIVES);
+        assert!(m(&widest, &"a".repeat(10)));
+        assert!(Glob::new(&"{a,b}".repeat(11)).is_err());
+    }
+
+    #[test]
+    fn a_pattern_too_big_to_expand_is_refused() {
+        let adjacent = "{a,b}".repeat(200);
+        let nested = format!("{}x{}", "{a,".repeat(200), "}".repeat(200));
+        let single_part = format!("{}x", "{a}".repeat(200));
+        let long = format!("{}{}", "{a,b}".repeat(10), "x".repeat(1020));
+        for pattern in [&adjacent, &nested, &single_part, &long] {
+            let err = Glob::new(pattern).unwrap_err();
+            assert!(err.message.contains("brace"), "{pattern}: {err}");
+        }
     }
 
     #[test]
