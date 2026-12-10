@@ -389,7 +389,7 @@ fn ts_unit(file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
                     let Some(ex) = exclude_for_dir(&dir, ed, e) else {
                         continue;
                     };
-                    if *kept == MAX_TS_MEMBERSHIP_EXCLUDES {
+                    if *kept >= MAX_TS_MEMBERSHIP_EXCLUDES {
                         truncated = true;
                         break;
                     }
@@ -2165,6 +2165,47 @@ mod tests {
         assert!(out.memberships[1].exclude.is_empty());
         assert!(
             !out.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            out.uncertainties
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeded_exclude_budget_above_cap_does_not_grow() {
+        // Emit-directory exclusions are added outside the user-exclude budget,
+        // so a task's next command can start above the cap. The check must trip
+        // for any count past the budget, not only exactly at it.
+        let excludes: Vec<String> = (0..MAX_TS_MEMBERSHIP_EXCLUDES)
+            .map(|i| format!(r#""**/e{i}.ts""#))
+            .collect();
+        let first = format!(
+            r#"{{
+  "compilerOptions": {{ "outDir": "dist", "declarationDir": "types" }},
+  "include": ["**/*"],
+  "exclude": [{}]
+}}"#,
+            excludes.join(", "),
+        );
+        let second = r#"{ "include": ["src/**/*"], "exclude": ["**/*.test.ts"] }"#;
+        let root = tree(
+            "seeded-cap",
+            &[("first.json", first.as_str()), ("second.json", second)],
+        );
+        let mut out = TaskSpec::default();
+        add_ts_project(&root.join("first.json"), false, &mut out, &mut Vec::new());
+        let seed: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
+        assert!(
+            seed > MAX_TS_MEMBERSHIP_EXCLUDES,
+            "emit excludes should seed the budget past the cap: {seed}"
+        );
+        add_ts_project(&root.join("second.json"), false, &mut out, &mut Vec::new());
+        let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
+        assert_eq!(kept, seed, "no excludes may be added past a seeded cap");
+        assert!(
+            out.uncertainties
                 .iter()
                 .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
             "{:?}",
