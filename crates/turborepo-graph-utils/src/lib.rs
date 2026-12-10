@@ -131,10 +131,9 @@ impl Default for CutAnalysisBudget {
 }
 
 impl CutAnalysisBudget {
-    /// Charges `2^edges` subsets up front, whether or not the component needs
-    /// them all.
-    fn try_reserve(&mut self, edges: usize) -> bool {
-        let Some(remaining) = self.remaining.checked_sub(1_usize << edges) else {
+    /// Charges one enumerated subset against the budget.
+    fn try_consume(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
             return false;
         };
         self.remaining = remaining;
@@ -150,10 +149,6 @@ fn edges_to_break_cycle<N: Clone + Hash + Eq, E: Clone>(
         return Vec::new();
     }
 
-    if !budget.try_reserve(graph.edge_count()) {
-        return Vec::new();
-    }
-
     let edge_sets = graph.edge_indices().powerset();
     let mut breaking_edge_sets = Vec::new();
 
@@ -165,6 +160,9 @@ fn edges_to_break_cycle<N: Clone + Hash + Eq, E: Clone>(
         let set_size = edge_set.len();
         if set_size > minimal_break_point {
             break;
+        }
+        if !budget.try_consume() {
+            return Vec::new();
         }
         let trimmed_graph = EdgeFiltered::from_fn(graph, |edge| !edge_set.contains(&edge.id()));
 
@@ -465,9 +463,10 @@ mod test {
 
     #[test]
     fn test_cut_analysis_work_is_bounded_across_components() {
-        // A disjoint two-node cycle costs 2^2 enumerated subsets, so the budget
-        // covers exactly MAX_CUT_ANALYSIS_SUBSETS / 4 components.
-        let budgeted = MAX_CUT_ANALYSIS_SUBSETS / 4;
+        // A disjoint two-node cycle tests 3 subsets ([], [e0], [e1]) before
+        // stopping past the minimal cut size of 1, so the budget covers
+        // MAX_CUT_ANALYSIS_SUBSETS / 3 components.
+        let budgeted = MAX_CUT_ANALYSIS_SUBSETS / 3;
         let components = budgeted + 1;
 
         let mut g: Graph<String, ()> = Graph::new();
@@ -495,5 +494,33 @@ mod test {
             2,
             "past the budget the cycle members are still reported"
         );
+    }
+
+    #[test]
+    fn test_dense_cycles_with_small_cuts_do_not_starve_later_cycles() {
+        // Three 15-edge components that each have a 1-edge cut would have
+        // exhausted MAX_CUT_ANALYSIS_SUBSETS (3 * 2^15 > 2^16) if charged up
+        // front, starving later cycles even though each only tests 16 subsets.
+        let mut g: Graph<String, ()> = Graph::new();
+        for c in 0..3 {
+            let nodes: Vec<_> = (0..15).map(|i| g.add_node(format!("c{c}_{i}"))).collect();
+            for i in 0..15 {
+                g.add_edge(nodes[i], nodes[(i + 1) % 15], ());
+            }
+        }
+        let a = g.add_node("a".to_string());
+        let b = g.add_node("b".to_string());
+        g.add_edge(a, b, ());
+        g.add_edge(b, a, ());
+
+        let cycles = cycles_and_cut_candidates(&g);
+        assert_eq!(cycles.len(), 4);
+        for cycle in &cycles {
+            assert!(
+                !cycle.cuts.is_empty(),
+                "expected cuts for {:?}",
+                cycle.nodes
+            );
+        }
     }
 }
