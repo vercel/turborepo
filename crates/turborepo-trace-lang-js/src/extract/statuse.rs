@@ -29,7 +29,7 @@
 //! the file reads that answer. Rescanning the file per binding would cost
 //! quadratic time on a file a contributor controls.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 /// `fs.Stats` methods that depend only on the kind of the entry.
 const KIND_METHODS: &[&[u8]] = &[
@@ -90,22 +90,32 @@ fn kind_method_at(src: &[u8], i: usize) -> bool {
 
 /// What each name in one file is used for, classified once for the whole file.
 ///
-/// Built on the first `stat` result the file binds to a `const`, so a file
-/// without one pays nothing for it. One pass over the source, so the file is
-/// never scanned a second time for the next binding: `n` bound `stat` results
-/// cost `n` lookups, not `n` scans.
+/// Classified on the first `stat` result the file binds to a `const`, so a file
+/// whose `stat` results are never bound to one pays nothing for it. One pass
+/// over the source, so the file is never scanned a second time for the next
+/// binding. `n` bound `stat` results cost `n` lookups, not `n` scans.
 pub struct Uses<'s> {
     src: &'s [u8],
     /// Whether every occurrence of the name, other than declarations and
     /// property names, asks for the kind. A name that only occurs as a
     /// declaration is `true`. A name that is absent is not: the answer stays a
-    /// content read when the classification does not have one.
-    asks_kind: HashMap<&'s [u8], bool>,
+    /// content read when the classification does not have one. Filled on the
+    /// first question about a name, which only a bound `stat` result asks.
+    asks_kind: OnceLock<HashMap<&'s [u8], bool>>,
 }
 
 impl<'s> Uses<'s> {
-    /// Classifies every identifier occurrence in `src`.
+    /// Holds `src` without reading it. [`Uses::every_use_asks_kind`] classifies
+    /// the file the first time a name is asked about.
     pub fn of(src: &'s [u8]) -> Uses<'s> {
+        Uses {
+            src,
+            asks_kind: OnceLock::new(),
+        }
+    }
+
+    /// Every identifier occurrence in `src`, classified by name.
+    fn classify(src: &'s [u8]) -> HashMap<&'s [u8], bool> {
         let mut asks_kind: HashMap<&'s [u8], bool> = HashMap::new();
         let mut k = 0;
         while k < src.len() {
@@ -127,14 +137,18 @@ impl<'s> Uses<'s> {
             *asks_kind.entry(&src[k..end]).or_insert(true) &= asks_for_kind;
             k = end;
         }
-        Uses { src, asks_kind }
+        asks_kind
     }
 
     /// Whether every occurrence of the variable `name` in the file, other than
     /// declarations, asks for the kind. Property names (`x.name`) are not
     /// occurrences of the variable.
     fn every_use_asks_kind(&self, name: &[u8]) -> bool {
-        self.asks_kind.get(name).copied().unwrap_or(false)
+        self.asks_kind
+            .get_or_init(|| Uses::classify(self.src))
+            .get(name)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Whether the result of the `stat` call spanning `start..end` of the file

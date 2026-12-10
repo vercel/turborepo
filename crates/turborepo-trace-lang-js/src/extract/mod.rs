@@ -2605,6 +2605,9 @@ impl<'s> Recognizer<'s, '_> {
         {
             let end = self.ts.peek(close).end as usize;
             let src = self.src;
+            // One classification shared by every `stat` in the file. Holding it
+            // reads nothing, because the file is classified the first time a
+            // bound result asks about a name.
             let uses = self.stat_uses.get_or_insert_with(|| statuse::Uses::of(src));
             if uses.kind_only(t.start as usize, end) {
                 flags |= RefFlags::NAMES;
