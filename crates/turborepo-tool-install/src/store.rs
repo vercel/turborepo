@@ -100,6 +100,7 @@ impl Selection {
         bytes.extend(serde_json::to_vec(&tools)?);
         let key = EnvKey(sha256_hex(&bytes));
         let trees = (tools.iter())
+            .filter(|tool| !tool.is_host())
             .map(|tool| Ok((tool.id.clone(), TreeId::of(tool)?.key)))
             .collect::<Result<_, Error>>()?;
         Ok(Self { tools, key, trees })
@@ -324,6 +325,14 @@ impl UserStore {
             return Err(Error::Damaged(format!("environment {env}")));
         }
         for tool in selection.tools() {
+            if tool.is_host() {
+                for export in tool.executables.values() {
+                    if let Some(host) = export.host_program() {
+                        crate::check_host_executable(Path::new(host))?;
+                    }
+                }
+                continue;
+            }
             let label = || format!("{} {}", tool.id, tool.version);
             match self.tree_state(tool)?.1 {
                 TreeState::Missing => return Err(Error::NotInstalled(label())),
@@ -339,6 +348,7 @@ impl UserStore {
                 let value = match value {
                     VarValue::Tree(reference) => self.tree_path(&selection, &dir, reference),
                     VarValue::Word(word) => word.into(),
+                    VarValue::HostPath(path) => OsString::from(path),
                     VarValue::RepoCargoHome => {
                         // Setup creates the homes' directory private. Cargo
                         // would create a missing one that others can read,
@@ -440,6 +450,14 @@ impl UserStore {
     /// Takes no lock and writes nothing.
     pub fn check(&self, selection: &Selection) -> Result<(), Error> {
         for tool in selection.tools() {
+            if tool.is_host() {
+                for export in tool.executables.values() {
+                    if let Some(host) = export.host_program() {
+                        crate::check_host_executable(Path::new(host))?;
+                    }
+                }
+                continue;
+            }
             let label = || format!("{} {}", tool.id, tool.version);
             let id = TreeId::of(tool)?;
             let seal = self
@@ -595,7 +613,10 @@ impl UserStore {
                 Export::File(path) | Export::InPlace { in_place: path } => {
                     Shim::Script(selection::windows_forwarder(
                         &crate::Launch {
-                            program: TreeRef::new(tool.id.clone(), path.clone()),
+                            program: crate::LaunchProgram::Tree(TreeRef::new(
+                                tool.id.clone(),
+                                path.clone(),
+                            )),
                             args: Vec::new(),
                             dyld_fallback: None,
                         },
@@ -690,6 +711,9 @@ impl SetupSession<'_> {
     ) -> Result<Ensured, Error> {
         let mut installed = BTreeSet::new();
         for tool in selection.tools() {
+            if tool.is_host() {
+                continue;
+            }
             if self.tree(tool)?.is_none() {
                 self.install_tree(tool, &mut stage)?;
                 installed.insert(tool.id.clone());
