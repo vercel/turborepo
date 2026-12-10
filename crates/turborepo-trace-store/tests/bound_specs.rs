@@ -128,7 +128,7 @@ fn supplying_call_sites_cost_linear_work() {
     let small = bind_time(&g1, sink1, supplier1, CALLERS, 3)
         .as_secs_f64()
         .max(1e-9);
-    let big = bind_time(&g2, sink2, supplier2, 8 * CALLERS, 1).as_secs_f64();
+    let big = bind_time(&g2, sink2, supplier2, 8 * CALLERS, 3).as_secs_f64();
     let ratio = big / small;
     drop((t1, t2));
     assert!(
