@@ -23,7 +23,7 @@ expression: query_output
         "errors": {
           "items": [
             {
-              "import": "import foo from \"./non-existent-file.js\";\nimport { Button } from \"./button.tsx\";\n"
+              "import": "\"./non-existent-file.js\""
             }
           ]
         }

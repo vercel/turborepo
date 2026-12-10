@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_graphql::{Enum, Object, SimpleObject};
 use camino::Utf8PathBuf;
-use miette::SourceCode;
+use miette::SourceSpan;
 use turbo_trace::Tracer;
 use turbopath::AbsoluteSystemPathBuf;
 
@@ -41,6 +41,18 @@ impl File {
         .map_err(Error::Parse)?;
         ast_json.ok_or_else(|| Error::Parse("AST serialization failed".to_string()))
     }
+}
+
+/// The text `span` covers, and nothing around it.
+///
+/// Every unresolved import in a file is a diagnostic of its own, and one line
+/// can hold thousands of imports, so a snippet that carries the line the span
+/// sits on is copied once per import: a line of `n` bytes then costs `n²`
+/// bytes across a file's diagnostics. The span alone keeps what they retain in
+/// proportion to the file they come from.
+fn span_snippet(text: &str, span: &SourceSpan) -> Option<String> {
+    text.get(span.offset()..span.offset() + span.len())
+        .map(str::to_string)
 }
 
 impl From<turbo_trace::TraceError> for Diagnostic {
@@ -85,10 +97,7 @@ impl From<turbo_trace::TraceError> for Diagnostic {
                 reason,
                 ..
             } => {
-                let import = text
-                    .read_span(&span, 1, 1)
-                    .ok()
-                    .map(|s| String::from_utf8_lossy(s.data()).to_string());
+                let import = span_snippet(&text, &span);
 
                 Diagnostic {
                     message,
@@ -110,16 +119,25 @@ struct TraceResult {
 }
 
 impl TraceResult {
-    fn new(result: turbo_trace::TraceResult, run: Arc<dyn QueryRun>) -> Result<Self, Error> {
+    fn new(
+        result: turbo_trace::TraceResult,
+        run: Arc<dyn QueryRun>,
+        include_errors: bool,
+    ) -> Result<Self, Error> {
         let mut files = result
             .files
             .into_iter()
             .map(|(path, file)| Ok(File::new(run.clone(), path)?.with_ast(file.ast)))
             .collect::<Result<Vec<_>, Error>>()?;
         files.sort_by(|a, b| a.path.cmp(&b.path));
+        let errors = if include_errors {
+            result.errors.into_iter().map(Diagnostic::from).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             files: Array::from(files),
-            errors: result.errors.into_iter().map(|e| e.into()).collect(),
+            errors: Array::from(errors),
         })
     }
 }
@@ -194,12 +212,17 @@ impl File {
             tracer.set_import_type(import_type.into());
         }
 
+        // A trace can report an error per unresolved import, and every error
+        // costs a diagnostic of its own; a selection that does not ask for
+        // them skips building them.
+        let include_errors = ctx.look_ahead().field("errors").exists();
+
         let mut result = tracer.trace(depth).await;
         if emit_errors.unwrap_or(true) {
             result.emit_errors();
         }
         result.files.remove(&self.path);
-        TraceResult::new(result, self.run.clone())
+        TraceResult::new(result, self.run.clone(), include_errors)
     }
 
     async fn dependents(
@@ -228,10 +251,12 @@ impl File {
             tracer.set_import_type(import_type.into());
         }
 
+        let include_errors = ctx.look_ahead().field("errors").exists();
+
         let mut result = tracer.reverse_trace().await;
         result.emit_errors();
         result.files.remove(&self.path);
-        TraceResult::new(result, self.run.clone())
+        TraceResult::new(result, self.run.clone(), include_errors)
     }
 
     async fn ast(&self) -> Option<serde_json::Value> {
@@ -240,5 +265,51 @@ impl File {
         } else {
             self.parse_file().ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use turbo_trace::Tracer;
+    use turbopath::AbsoluteSystemPath;
+
+    use super::Diagnostic;
+
+    /// One line holding `imports` unresolved side-effect imports, and no other
+    /// source.
+    fn one_line_of_imports(imports: usize) -> String {
+        (0..imports)
+            .map(|import| format!("import \"./missing-{import}\";"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unresolved_imports_retain_their_own_snippet_and_not_their_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = one_line_of_imports(200);
+        let file = tmp.path().join("index.js");
+        std::fs::write(&file, &source).unwrap();
+
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let path = AbsoluteSystemPath::from_std_path(&file).unwrap().to_owned();
+        let tracer = Tracer::new(root.to_owned(), vec![path], None);
+        let result = tracer.trace(None).await;
+        assert_eq!(result.errors.len(), 200);
+
+        let retained: usize = result
+            .errors
+            .into_iter()
+            .map(|error| {
+                Diagnostic::from(error)
+                    .import
+                    .map_or(0, |import| import.len())
+            })
+            .sum();
+
+        assert!(
+            retained < 2 * source.len(),
+            "diagnostics retained {retained} snippet bytes for a {} byte file",
+            source.len()
+        );
     }
 }
