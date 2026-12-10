@@ -12,7 +12,8 @@ export function assertWritablePath(rootPath: string, filePath: string): void {
   const relativePath = path.relative(root, target);
   if (
     relativePath === "" ||
-    relativePath.startsWith("..") ||
+    relativePath === ".." ||
+    relativePath.startsWith(`..${path.sep}`) ||
     path.isAbsolute(relativePath)
   ) {
     throw new Error(

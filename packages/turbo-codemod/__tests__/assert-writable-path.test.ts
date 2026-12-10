@@ -29,6 +29,14 @@ describe("assertWritablePath", () => {
     }).not.toThrow();
   });
 
+  it("allows an in-root path whose name starts with '..'", () => {
+    const root = useRepo();
+    expect(() => {
+      assertWritablePath(root, path.join(root, "..pkg", "turbo.json"));
+      assertWritablePath(root, path.join(root, "..turbo.json"));
+    }).not.toThrow();
+  });
+
   it("refuses a path outside the root", () => {
     const root = useRepo();
     expect(() => {
