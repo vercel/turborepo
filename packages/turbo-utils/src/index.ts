@@ -26,6 +26,8 @@ export { isWriteable } from "./is-writeable";
 export { createProject, DownloadError } from "./create-project";
 export { convertCase } from "./convert-case";
 export { createNotifyUpdate } from "./notify-update";
+export { readVltConfigFile, DEFAULT_MAX_VLT_CONFIG_BYTES } from "./vlt";
+export { readRegularFile, MAX_CONFIG_FILE_BYTES } from "./regular-file";
 
 export * as logger from "./logger";
 

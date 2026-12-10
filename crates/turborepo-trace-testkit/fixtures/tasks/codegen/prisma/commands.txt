@@ -11,6 +11,8 @@ prisma generate --schema multi/schema
 # prisma.config.ts: schema, migrations.path and migrations.seed.
 cd cfg && prisma generate
 cd cfg && prisma migrate reset --force
+# The seed command names `prisma db seed` itself: recognized to a bounded depth.
+cd cycle && prisma db seed
 # Not statically known: a schema from the environment, a generator without a known default output.
 cd envcfg && prisma generate
 prisma generate --schema weird/schema.prisma

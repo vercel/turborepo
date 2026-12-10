@@ -177,6 +177,23 @@ impl Pred {
         }
     }
 
+    /// Whether the predicate cannot hold without the leaf `key`: with every
+    /// `key` leaf false it is false for `env`. `all(test, unix)` needs `test`;
+    /// `any(test, feature = "x")` and `not(test)` do not.
+    pub fn needs(&self, key: &str, env: &CfgEnv<'_>) -> bool {
+        fn eval(p: &Pred, key: &str, env: &CfgEnv<'_>) -> Tri {
+            match p {
+                Pred::Leaf(k, _) if k == key => Tri::False,
+                Pred::Leaf(k, v) => env.leaf(k, v.as_deref()),
+                Pred::All(ps) => ps.iter().fold(Tri::True, |a, p| a.and(eval(p, key, env))),
+                Pred::Any(ps) => ps.iter().fold(Tri::False, |a, p| a.or(eval(p, key, env))),
+                Pred::Not(p) => !eval(p, key, env),
+                Pred::Invalid => Tri::Unknown,
+            }
+        }
+        eval(self, key, env) == Tri::False
+    }
+
     /// Whether any leaf has key `key`.
     pub fn mentions(&self, key: &str) -> bool {
         match self {

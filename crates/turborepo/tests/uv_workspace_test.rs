@@ -1,5 +1,8 @@
 //! End-to-end tests for experimental Python (uv) workspace support.
-#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![cfg_attr(
+    test,
+    allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)
+)]
 
 mod common;
 

@@ -23,7 +23,6 @@ describe("TelemetryConfig", () => {
 
     delete process.env.DO_NOT_TRACK;
     delete process.env.TURBO_TELEMETRY_DISABLED;
-    delete process.env.TURBO_TELEMETRY_MESSAGE_DISABLED;
     delete process.env.TURBO_TELEMETRY_DEBUG;
   });
 
@@ -49,6 +48,30 @@ describe("TelemetryConfig", () => {
         mockConfigPath,
         "utf-8"
       ]);
+      assert.equal(result instanceof TelemetryConfig, true);
+      assert.equal(result?.id, "654321");
+    });
+
+    it("should load existing config containing legacy telemetry_alerted field", async (t) => {
+      const mockConfigPath = "/path/to/defaultConfig.json";
+      const mockFileContent = JSON.stringify({
+        telemetry_enabled: true,
+        telemetry_id: "654321",
+        telemetry_salt: "default-salt",
+        telemetry_alerted: "2026-01-01T00:00:00.000Z"
+      });
+
+      const mockDefaultConfigPath = mock.fn(() => mockConfigPath);
+      const mockReadFileSync = mock.fn(() => mockFileContent);
+      const mockRmSync = mock.fn();
+
+      t.mock.method(utils, "defaultConfigPath", mockDefaultConfigPath);
+      t.mock.method(fs, "readFileSync", mockReadFileSync);
+      t.mock.method(fs, "rmSync", mockRmSync);
+
+      const result = await TelemetryConfig.fromDefaultConfig();
+
+      assert.equal(mockRmSync.mock.calls.length, 0);
       assert.equal(result instanceof TelemetryConfig, true);
       assert.equal(result?.id, "654321");
     });
@@ -232,45 +255,6 @@ describe("TelemetryConfig", () => {
     });
   });
 
-  describe("hasSeenAlert", () => {
-    it("should return true if telemetry_alerted is defined", () => {
-      telemetryConfig = new TelemetryConfig({
-        configPath: "/path/to/config.json",
-        config: {
-          telemetry_enabled: true,
-          telemetry_id: "123456",
-          telemetry_salt: "private-salt",
-          telemetry_alerted: new Date().toISOString()
-        }
-      });
-
-      const result = telemetryConfig.hasSeenAlert();
-
-      assert.equal(result, true);
-    });
-
-    it("should return false if telemetry_alerted key exists but is undefined", () => {
-      telemetryConfig = new TelemetryConfig({
-        configPath: "/path/to/config.json",
-        config: {
-          telemetry_enabled: true,
-          telemetry_id: "123456",
-          telemetry_salt: "private-salt",
-          telemetry_alerted: undefined
-        }
-      });
-      const result = telemetryConfig.hasSeenAlert();
-
-      assert.equal(result, false);
-    });
-
-    it("should return false if telemetry_alerted is undefined", () => {
-      const result = telemetryConfig.hasSeenAlert();
-
-      assert.equal(result, false);
-    });
-  });
-
   describe("isEnabled", () => {
     const testCases = [
       { envVar: "DO_NOT_TRACK", value: "1", expectedResult: false },
@@ -304,55 +288,6 @@ describe("TelemetryConfig", () => {
     }
   });
 
-  describe("isTelemetryWarningEnabled", () => {
-    it("should return false if TURBO_TELEMETRY_MESSAGE_DISABLED is set to '1'", () => {
-      process.env.TURBO_TELEMETRY_MESSAGE_DISABLED = "1";
-
-      const result = telemetryConfig.isTelemetryWarningEnabled();
-
-      assert.equal(result, false);
-    });
-
-    it("should return false if TURBO_TELEMETRY_MESSAGE_DISABLED is set to 'true'", () => {
-      process.env.TURBO_TELEMETRY_MESSAGE_DISABLED = "true";
-
-      const result = telemetryConfig.isTelemetryWarningEnabled();
-
-      assert.equal(result, false);
-    });
-
-    it("should return true if TURBO_TELEMETRY_MESSAGE_DISABLED is not set", () => {
-      const result = telemetryConfig.isTelemetryWarningEnabled();
-
-      assert.equal(result, true);
-    });
-  });
-
-  describe("showAlert", () => {
-    it("should log the telemetry alert if conditions are met", (t) => {
-      const mockLog = t.mock.method(console, "log");
-      telemetryConfig.showAlert();
-      assert.equal(mockLog.mock.calls.length, 6);
-    });
-
-    it("should not log the telemetry alert if conditions are not met", (t) => {
-      const mockLog = t.mock.method(console, "log");
-
-      telemetryConfig = new TelemetryConfig({
-        configPath: "/path/to/config.json",
-        config: {
-          telemetry_enabled: false,
-          telemetry_id: "123456",
-          telemetry_salt: "private-salt"
-        }
-      });
-
-      telemetryConfig.showAlert();
-
-      assert.deepEqual(mockLog.mock.calls.length, 0);
-    });
-  });
-
   describe("enable", () => {
     it("should set telemetry_enabled to true and write the config", (t) => {
       const mockWriteFileSync = t.mock.method(fs, "writeFileSync");
@@ -375,38 +310,6 @@ describe("TelemetryConfig", () => {
       assert.equal(telemetryConfig.isEnabled(), false);
       assert.equal(mockWriteFileSync.mock.calls.length, 1);
       assert.deepStrictEqual(mockWriteFileSync.mock.calls[0].arguments, [
-        "/path/to/config.json",
-        JSON.stringify(telemetryConfig.config, null, 2)
-      ]);
-    });
-  });
-
-  describe("alertShown", () => {
-    it("should return true if telemetry_alerted is defined", () => {
-      telemetryConfig = new TelemetryConfig({
-        configPath: "/path/to/config.json",
-        config: {
-          telemetry_enabled: true,
-          telemetry_id: "123456",
-          telemetry_salt: "private-salt",
-          telemetry_alerted: new Date().toISOString()
-        }
-      });
-
-      const result = telemetryConfig.alertShown();
-
-      assert.equal(result, true);
-    });
-
-    it("should set telemetry_alerted to current date and write the config if telemetry_alerted is undefined", (t) => {
-      const mockWriteFileSync = mock.fn();
-      t.mock.method(fs, "writeFileSync", mockWriteFileSync);
-      const result = telemetryConfig.alertShown();
-
-      assert.equal(result, true);
-      assert.equal(telemetryConfig.hasSeenAlert(), true);
-      assert.equal(mockWriteFileSync.mock.calls.length, 1);
-      assert.deepEqual(mockWriteFileSync.mock.calls[0].arguments, [
         "/path/to/config.json",
         JSON.stringify(telemetryConfig.config, null, 2)
       ]);

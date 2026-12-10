@@ -508,11 +508,10 @@ async fn test_pty_child_receives_single_sigint_during_slow_cleanup() {
 #[traced_test]
 async fn test_pty_remaining_descendant_receives_sigint_when_wrapper_exits() {
     let script = find_script_dir().join_component("wrapper_exit_without_forwarding_sigint.js");
-    let marker = std::env::temp_dir().join(format!(
-        "turbo-remaining-descendant-sigint-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&marker);
+    // A private directory keeps the marker out of the shared temp directory,
+    // where another local user could have pre-created the name as a symlink.
+    let marker_dir = tempfile::TempDir::new().expect("failed to create marker directory");
+    let marker = marker_dir.path().join("remaining-descendant-sigint");
 
     let mut cmd = Command::new("node");
     cmd.args([script.as_std_path(), marker.as_path()]);
@@ -550,8 +549,6 @@ async fn test_pty_remaining_descendant_receives_sigint_when_wrapper_exits() {
     let marker_contents = std::fs::read_to_string(&marker)
         .unwrap_or_else(|err| panic!("expected remaining descendant SIGINT marker: {err}"));
     assert_eq!(marker_contents, "SIGINT\n");
-
-    let _ = std::fs::remove_file(&marker);
 }
 
 #[test_case(false)]
@@ -1465,8 +1462,7 @@ async fn test_child_is_not_session_leader() {
 fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) checks if process exists without sending a signal
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        crate::child::handle::is_pid_alive(pid as libc::pid_t)
     }
     #[cfg(windows)]
     {

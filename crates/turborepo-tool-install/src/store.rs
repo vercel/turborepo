@@ -23,9 +23,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Export, Staging, Tool, TreeRef, UserStore, VarValue, directory, is_sha256,
-    make_read_only, read_bounded, real_directory, relative_path, repo_turbo::RepoTurbo, selection,
-    sha256_hex, shim_name, sync_directory, sync_tree, tree_hash, validate_tools, write_private,
+    Error, Export, Staging, Tool, TreeRef, UserStore, VarValue, create_directory, directory,
+    is_sha256, launcher, make_read_only, owner_only_directory, read_bounded, real_directory,
+    relative_path, repo_turbo::RepoTurbo, selection, sha256_hex, shim_name, sync_directory,
+    sync_tree, tree_hash, validate_tools, write_private,
 };
 
 /// Bump when the store's tree layout or seal changes. A change in how one
@@ -33,8 +34,16 @@ use crate::{
 const TREE_REVISION: u32 = 2;
 /// Bump when environment rendering changes, so no turbo trusts shims another
 /// rendered differently.
-const ENV_REVISION: u32 = 1;
+const ENV_REVISION: u32 = 2;
 const SEAL_SCHEMA: u32 = 1;
+/// Hex characters of the spec's digest in a tree's name: its first 128 bits.
+///
+/// The name is short for Windows. There, `link.exe` cannot open a file whose
+/// path has more than 259 characters. Rust's MSVC targets link with it by
+/// default, and it opens the standard library in the toolchain's tree. In
+/// the default store, the longest of those paths leaves 33 characters for the
+/// user name.
+const TREE_KEY_LEN: usize = 32;
 
 /// Names a selection's environment: the SHA-256 of its canonical tool list.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -101,6 +110,10 @@ impl Selection {
         self.trees.get(id).map(String::as_str)
     }
 
+    pub(crate) fn tree_keys(&self) -> impl Iterator<Item = &str> {
+        self.trees.values().map(String::as_str)
+    }
+
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
@@ -124,8 +137,8 @@ struct TreeSpec {
     staging: Staging,
 }
 
-/// A tool's tree spec and the key that names its directory: the hash of the
-/// spec's canonical serialization.
+/// A tool's tree spec and the key that names its directory: the start of the
+/// hash of the spec's canonical serialization.
 struct TreeId {
     spec: TreeSpec,
     key: String,
@@ -142,10 +155,9 @@ impl TreeId {
         };
         let mut bytes = format!("turbo-tree\0{TREE_REVISION}\0").into_bytes();
         bytes.extend(serde_json::to_vec(&spec)?);
-        Ok(Self {
-            spec,
-            key: sha256_hex(&bytes),
-        })
+        let mut key = sha256_hex(&bytes);
+        key.truncate(TREE_KEY_LEN);
+        Ok(Self { spec, key })
     }
 }
 
@@ -162,6 +174,11 @@ struct TreeSeal {
 struct EnvSeal {
     schema: u32,
     tools: Vec<Tool>,
+    /// The SHA-256 of the launcher program in `bin`, when `bin` has launchers.
+    /// It vouches for those bytes as a tree's seal vouches for the tree, so
+    /// a turbo that embeds another launcher program still uses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launcher_sha256: Option<String>,
 }
 
 enum TreeState {
@@ -268,6 +285,9 @@ impl UserStore {
         for dir in ["tmp", "trees", "envs", "repos"] {
             directory(&self.root.join(dir))?;
         }
+        // Setup creates each Cargo home without its parents.
+        create_directory(&self.cargo_homes(), owner_only_directory)?;
+        self.move_cargo_home(&repo)?;
         Ok(SetupSession {
             store: self,
             repo,
@@ -276,18 +296,31 @@ impl UserStore {
         })
     }
 
+    /// The Cargo home used to be `cargo-home` in the repository's directory.
+    /// Moving it keeps its configuration, credentials and crates in use. A
+    /// Cargo home already in place wins, and a link is never followed.
+    fn move_cargo_home(&self, repo: &Path) -> Result<(), Error> {
+        let (old, new) = (self.repo(repo).join("cargo-home"), self.cargo_home(repo));
+        let movable =
+            fs::symlink_metadata(&old).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if movable && fs::symlink_metadata(&new).is_err() {
+            fs::rename(&old, &new)?;
+        }
+        Ok(())
+    }
+
     /// The recorded environment `env` for the canonical repository root
     /// `repo`. Reads only the environment's seal: never a tree, never a
     /// lock. The caller has already bound `repo` to `env` with its own
     /// evidence.
     pub fn activate(&self, repo: &Path, env: &EnvKey) -> Result<Activation, Error> {
         let dir = self.env_dir(env);
-        let selection = self
+        let (selection, launcher) = self
             .env_seal(&dir, env)?
             .ok_or_else(|| Error::NotInstalled(format!("environment {env}")))?;
         // A missing shim must fail closed, never fall through to a host tool
         // later on PATH. Shims and seals only: O(exports), no tree contents.
-        if !self.env_bin_matches(&selection, &dir.join("bin"))? {
+        if !self.env_bin_matches(&selection, &dir.join("bin"), launcher.as_deref())? {
             return Err(Error::Damaged(format!("environment {env}")));
         }
         for tool in selection.tools() {
@@ -307,6 +340,15 @@ impl UserStore {
                     VarValue::Tree(reference) => self.tree_path(&selection, &dir, reference),
                     VarValue::Word(word) => word.into(),
                     VarValue::RepoCargoHome => {
+                        // Setup creates the homes' directory private. Cargo
+                        // would create a missing one that others can read,
+                        // and a later setup would reject it.
+                        match owner_only_directory(&self.cargo_homes()) {
+                            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                                return Err(Error::NotInstalled("Cargo home".into()));
+                            }
+                            result => result?,
+                        }
                         let home = self.cargo_home(repo);
                         // Cargo creates a missing home on first use; a link or
                         // a file there would redirect a private one.
@@ -342,7 +384,8 @@ impl UserStore {
     /// The selection environment `env` was sealed with, for reports. `None`
     /// when the environment is gone. Reads only the seal.
     pub fn sealed_selection(&self, env: &EnvKey) -> Result<Option<Selection>, Error> {
-        self.env_seal(&self.env_dir(env), env)
+        let sealed = self.env_seal(&self.env_dir(env), env)?;
+        Ok(sealed.map(|(selection, _)| selection))
     }
 
     /// The root of the tree plain setup would reuse for `tool`, for reports
@@ -350,6 +393,23 @@ impl UserStore {
     pub fn sealed_tree(&self, tool: &Tool) -> Result<Option<PathBuf>, Error> {
         let (id, state) = self.tree_state(tool)?;
         Ok(matches!(state, TreeState::Usable(_)).then(|| self.tree_root(&id.key)))
+    }
+
+    /// The trees a sealed environment names. `None` when the environment is
+    /// gone. An error when its seal exists but cannot be trusted: removal must
+    /// never run on a partial view of what a live environment needs.
+    pub(crate) fn sealed_trees(&self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error> {
+        let bytes = match read_bounded(&self.env_dir(env).join("seal.json")) {
+            Ok(bytes) => bytes,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let seal: EnvSeal = serde_json::from_slice(&bytes)?;
+        let selection = Selection::new(seal.tools)?;
+        if seal.schema != SEAL_SCHEMA || selection.key() != env {
+            return Err(Error::UnsafePath);
+        }
+        Ok(Some(selection.tree_keys().map(str::to_owned).collect()))
     }
 
     /// What activation and plain setup can tell about `tool`'s tree without
@@ -391,9 +451,9 @@ impl UserStore {
         }
         let dir = self.env_dir(selection.key());
         let label = || format!("environment {}", selection.key());
-        self.env_seal(&dir, selection.key())?
-            .ok_or_else(|| Error::NotInstalled(label()))?;
-        if !self.env_bin_matches(selection, &dir.join("bin"))? {
+        let sealed = self.env_seal(&dir, selection.key())?;
+        let (_, launcher) = sealed.ok_or_else(|| Error::NotInstalled(label()))?;
+        if !self.env_bin_matches(selection, &dir.join("bin"), launcher.as_deref())? {
             return Err(Error::Damaged(label()));
         }
         Ok(())
@@ -438,9 +498,14 @@ impl UserStore {
         }
     }
 
-    /// The selection an environment directory seals, when its seal names
-    /// exactly `key` and `bin` is a real directory.
-    pub(crate) fn env_seal(&self, dir: &Path, key: &EnvKey) -> Result<Option<Selection>, Error> {
+    /// The selection an environment directory seals and the launcher hash
+    /// sealed with it, when its seal names exactly `key` and `bin` is a real
+    /// directory.
+    fn env_seal(
+        &self,
+        dir: &Path,
+        key: &EnvKey,
+    ) -> Result<Option<(Selection, Option<String>)>, Error> {
         let bytes = match read_bounded(&dir.join("seal.json")) {
             Ok(bytes) => bytes,
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -457,20 +522,37 @@ impl UserStore {
             return Ok(None);
         }
         match real_directory(&dir.join("bin")) {
-            Ok(()) => Ok(Some(selection)),
+            Ok(()) => Ok(Some((selection, seal.launcher_sha256))),
             Err(Error::UnsafePath) => Ok(None),
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Exactly the rendered shims, and nothing else, in `bin`.
-    fn env_bin_matches(&self, selection: &Selection, bin: &Path) -> Result<bool, Error> {
+    /// Whether `dir` is a sealed environment for `selection` with its shims.
+    fn env_usable(&self, selection: &Selection, dir: &Path) -> Result<bool, Error> {
+        Ok(match self.env_seal(dir, selection.key())? {
+            Some((_, launcher)) => {
+                self.env_bin_matches(selection, &dir.join("bin"), launcher.as_deref())?
+            }
+            None => false,
+        })
+    }
+
+    /// Exactly the rendered shims, and nothing else, in `bin`. `launcher` is
+    /// the sealed hash of the launcher program.
+    fn env_bin_matches(
+        &self,
+        selection: &Selection,
+        bin: &Path,
+        launcher: Option<&str>,
+    ) -> Result<bool, Error> {
         let mut expected = BTreeSet::new();
         for tool in selection.tools() {
             for (name, export) in &tool.executables {
                 let name = shim_name(name, export)?;
-                match check_shim(&bin.join(&name), self.shim(selection, tool, export)?) {
+                let shim = self.shim(selection, tool, export)?;
+                match check_shim(&bin.join(&name), shim, launcher) {
                     Ok(true) => {}
                     Ok(false) => return Ok(false),
                     Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -495,20 +577,31 @@ impl UserStore {
                 // Forwarders interpolate the root into a batch line.
                 (!root.contains(['%', '!', '"'])).then(|| root.to_owned())
             };
+            let tree_file = |path: &str| {
+                let key = selection.tree_key(&tool.id);
+                let root = self.tree_root(key.ok_or(Error::InvalidInventory)?);
+                Ok::<_, Error>(root.join(relative_path(path)))
+            };
             Ok(match export {
                 Export::File(path) if crate::windows_kind(path)? == "exe" => {
-                    let key = selection
-                        .tree_key(&tool.id)
-                        .ok_or(Error::InvalidInventory)?;
-                    Shim::HardLink(self.tree_root(key).join(relative_path(path)))
+                    Shim::HardLink(tree_file(path)?)
                 }
-                Export::File(path) => Shim::Script(selection::windows_forwarder(
-                    &crate::Launch {
-                        program: TreeRef::new(tool.id.clone(), path.clone()),
-                        args: Vec::new(),
-                    },
-                    tree,
-                )?),
+                Export::InPlace { in_place: path } if crate::windows_kind(path)? == "exe" => {
+                    let target = tree_file(path)?;
+                    let target = target.to_str().ok_or(Error::InvalidInventory)?;
+                    Shim::Launcher(target.to_owned())
+                }
+                // A forwarder runs its `.cmd` by its tree path, so in place.
+                Export::File(path) | Export::InPlace { in_place: path } => {
+                    Shim::Script(selection::windows_forwarder(
+                        &crate::Launch {
+                            program: TreeRef::new(tool.id.clone(), path.clone()),
+                            args: Vec::new(),
+                            dyld_fallback: None,
+                        },
+                        tree,
+                    )?)
+                }
                 Export::Launch(launch) => Shim::Script(selection::windows_forwarder(launch, tree)?),
             })
         }
@@ -521,7 +614,7 @@ impl UserStore {
                 None => format!("envs/{}/unselected/{id}", selection.key()),
             };
             Ok(match export {
-                Export::File(path) => Shim::Link(
+                Export::File(path) | Export::InPlace { in_place: path } => Shim::Link(
                     Path::new("../../..")
                         .join(tree(&tool.id))
                         .join(relative_path(path)),
@@ -605,9 +698,7 @@ impl SetupSession<'_> {
         let dir = self.store.env_dir(selection.key());
         // Shims are checked every time, as activation checks them: a damaged
         // env that run/exec reject must be one plain setup repairs.
-        let usable = self.store.env_seal(&dir, selection.key())?.is_some()
-            && self.store.env_bin_matches(selection, &dir.join("bin"))?;
-        if !usable {
+        if !self.store.env_usable(selection, &dir)? {
             self.install_env(selection, &dir)?;
         }
         record(selection.key())?;
@@ -653,28 +744,30 @@ impl SetupSession<'_> {
         let staged = staging(&self.store.tmp(), "env-")?;
         let bin = staged.path().join("bin");
         directory(&bin)?;
+        let mut launcher_sha256 = None;
         for tool in selection.tools() {
             crate::check_executables(tool, |id| {
                 selection.tree_key(id).map(|key| self.store.tree_root(key))
             })?;
             for (name, export) in &tool.executables {
-                make_shim(
-                    &bin.join(shim_name(name, export)?),
-                    self.store.shim(selection, tool, export)?,
-                )?;
+                let shim = self.store.shim(selection, tool, export)?;
+                if matches!(shim, Shim::Launcher(_)) {
+                    launcher_sha256 = Some(sha256_hex(launcher::PROGRAM));
+                }
+                make_shim(&bin.join(shim_name(name, export)?), shim)?;
             }
         }
         let seal = EnvSeal {
             schema: SEAL_SCHEMA,
             tools: selection.tools().to_vec(),
+            launcher_sha256,
         };
         write_private(
             &staged.path().join("seal.json"),
             &serde_json::to_vec(&seal)?,
         )?;
         publish(staged, target, &self.store.tmp(), replace, || {
-            Ok(self.store.env_seal(target, selection.key())?.is_some()
-                && self.store.env_bin_matches(selection, &target.join("bin"))?)
+            self.store.env_usable(selection, target)
         })
     }
 
@@ -781,10 +874,14 @@ enum Shim {
     #[cfg(not(windows))]
     Link(PathBuf),
     /// A hard link to this tree file, on the store's volume. The image path
-    /// becomes `bin\name.exe`, so `.exe` exports must not load adjacent
-    /// resources.
+    /// becomes `bin\name.exe`, so an `.exe` that loads adjacent resources
+    /// must be an [`Export::InPlace`].
     #[cfg(windows)]
     HardLink(PathBuf),
+    /// A launcher: a launcher program, then the trailer that names this
+    /// absolute path of the tree file it starts. Only Windows renders one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Launcher(String),
     /// A generated script with these bytes.
     Script(Vec<u8>),
 }
@@ -801,6 +898,10 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
         }
         #[cfg(windows)]
         Shim::HardLink(target) => Ok(fs::hard_link(target, path)?),
+        Shim::Launcher(target) => {
+            let launcher = [launcher::PROGRAM, &launcher::trailer::encode(&target)].concat();
+            make_shim(path, Shim::Script(launcher))
+        }
         Shim::Script(bytes) => {
             use std::io::Write;
             OpenOptions::new()
@@ -818,23 +919,34 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
     }
 }
 
-fn check_shim(path: &Path, shim: Shim) -> Result<bool, Error> {
+fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, Error> {
     let metadata = fs::symlink_metadata(path)?;
     // A hard link shares its tree file's descriptor, so this also covers
-    // the bytes it runs.
+    // the bytes it runs. A launcher's target is checked the same way below.
     #[cfg(windows)]
-    let regular = metadata.is_file()
-        && std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 == 0
-        && crate::dacl::open(path, false)
-            .ok()
-            .is_some_and(|file| crate::store_object(&file).is_ok());
+    let store_file = |path: &Path, metadata: &fs::Metadata| {
+        metadata.is_file()
+            && std::os::windows::fs::MetadataExt::file_attributes(metadata) & 0x400 == 0
+            && crate::dacl::open(path, false)
+                .ok()
+                .is_some_and(|file| crate::store_object(&file).is_ok())
+    };
     #[cfg(not(windows))]
-    let regular = metadata.is_file();
+    let store_file = |_: &Path, metadata: &fs::Metadata| metadata.is_file();
+    let regular = store_file(path, &metadata);
     Ok(match shim {
         #[cfg(not(windows))]
         Shim::Link(target) => metadata.file_type().is_symlink() && fs::read_link(path)? == target,
         #[cfg(windows)]
         Shim::HardLink(target) => regular && same_file::is_same_file(path, target)?,
+        // Any program the seal vouches for, then exactly this trailer.
+        Shim::Launcher(target) => {
+            let file = fs::read(path)?;
+            let program = file.strip_suffix(&launcher::trailer::encode(&target)[..]);
+            regular
+                && store_file(Path::new(&target), &fs::symlink_metadata(&target)?)
+                && program.is_some_and(|program| Some(&*sha256_hex(program)) == launcher)
+        }
         Shim::Script(bytes) => {
             regular && fs::read(path)? == bytes && {
                 #[cfg(unix)]

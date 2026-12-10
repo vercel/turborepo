@@ -89,12 +89,22 @@ thread_local! {
     static SCRATCH: RefCell<(Vec<Tok>, Vec<LexIssue>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// Extracts references from `src`. Linear; never panics.
+/// Extracts references from `src`, and its path names
+/// ([`crate::names`]). Linear; never panics.
 pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
-    if !TRIGGERS
+    let references = TRIGGERS
         .iter()
-        .any(|w| memchr::memmem::find(src, w).is_some())
-    {
+        .any(|w| memchr::memmem::find(src, w).is_some());
+    // By the path below the repository root: a checkout below a directory called
+    // `tests` holds more than tests.
+    let in_test_dir = cx.options.local(cx.path).components().any(|c| {
+        let c = c.as_os_str();
+        c == "tests" || c == "benches"
+    });
+    let test_file = in_test_dir || crate::names::has_tests(src);
+    // Without a string a file names nothing, unless it has tests: those run in
+    // the package directory, whatever they spell.
+    if !references && !test_file && memchr::memchr(b'"', src).is_none() {
         return;
     }
     SCRATCH.with(|s| {
@@ -102,43 +112,50 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         let (toks, issues) = &mut *s;
         issues.clear();
         tokenize(src, toks, issues);
-        for i in issues.iter() {
-            out.diagnostic(Uncertainty::new(
-                UncertaintyKind::ParseIncomplete,
-                i.span,
-                i.what,
-            ));
+        if references {
+            for i in issues.iter() {
+                out.diagnostic(Uncertainty::new(
+                    UncertaintyKind::ParseIncomplete,
+                    i.span,
+                    i.what,
+                ));
+            }
+            let file_name = cx
+                .path
+                .file_name()
+                .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
+                .unwrap_or_default();
+            let mut rec = Rec {
+                src,
+                toks,
+                env: CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets),
+                build_script: file_name == "build.rs",
+                test_file: in_test_dir,
+                file_name,
+                scopes: Vec::new(),
+                pending: None,
+                file_cfg: Tri::True,
+                file_test: false,
+                file_only_test: false,
+                consts: HashMap::new(),
+                fs_alias: HashMap::new(),
+                qual_alias: HashMap::new(),
+                insta: None,
+                attr_refs: Vec::new(),
+                last_closed: None,
+            };
+            rec.run(out);
         }
-        let file_name = cx
-            .path
-            .file_name()
-            .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
-            .unwrap_or_default();
-        // By the path below the repository root: a checkout below a directory called
-        // `tests` holds more than tests.
-        let in_test_dir = cx.options.local(cx.path).components().any(|c| {
-            let c = c.as_os_str();
-            c == "tests" || c == "benches"
-        });
-        let mut rec = Rec {
-            src,
-            toks,
-            env: CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets),
-            build_script: file_name == "build.rs",
-            test_file: in_test_dir,
-            file_name,
-            scopes: Vec::new(),
-            pending: None,
-            file_cfg: Tri::True,
-            file_test: false,
-            consts: HashMap::new(),
-            fs_alias: HashMap::new(),
-            qual_alias: HashMap::new(),
-            insta: None,
-            attr_refs: Vec::new(),
-            last_closed: None,
-        };
-        rec.run(out);
+        // The file's path names, for reads of other files whose path cannot be
+        // evaluated (`turborepo_trace_core::names`): those of the code every build
+        // of the crate has, and those of the code only its own tests have.
+        let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
+        if !always.is_empty() {
+            out.fact(always.encode());
+        }
+        if !tests.is_empty() {
+            out.fact(tests.encode_as(turborepo_trace_core::names::TEST_TAG));
+        }
     });
 }
 
@@ -148,6 +165,8 @@ struct Scope {
     close: u8,
     cfg: Tri,
     test: bool,
+    /// Only a test build has what is inside ([`AttrInfo::only_test`]).
+    only_test: bool,
     /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
     /// For a branch of a `cfg_if!`-style chain (`if #[cfg(a)] { … } else …`):
@@ -161,6 +180,7 @@ struct Pending {
     depth: usize,
     cfg: Option<Tri>,
     test: bool,
+    only_test: bool,
     /// `#[path]` values, with the condition of a `cfg_attr` (true for plain
     /// `#[path]`).
     paths: Vec<(String, Tri)>,
@@ -174,6 +194,10 @@ struct Pending {
 struct AttrInfo {
     cfg: Option<Tri>,
     test: bool,
+    /// The item is compiled for a test build only: `#[cfg(…)]` with a
+    /// predicate that cannot hold without `test`, or a `#[test]` function.
+    /// `#[cfg(not(test))]` mentions `test` and is the opposite.
+    only_test: bool,
     paths: Vec<(String, Tri)>,
     /// `#[doc = include_str!("…")]` embeds, with the condition of a `cfg_attr`.
     embeds: Vec<(Ev, Span, Tri)>,
@@ -283,6 +307,8 @@ struct Rec<'a> {
     pending: Option<Pending>,
     file_cfg: Tri,
     file_test: bool,
+    /// `#![cfg(test)]`: only a test build has the file.
+    file_only_test: bool,
     consts: HashMap<String, Ev>,
     /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
     /// `read_to_string`).
@@ -426,12 +452,26 @@ impl<'a> Rec<'a> {
         (c, t)
     }
 
+    /// Whether only a test build has the code at the current position: it is
+    /// inside an item behind `#[cfg(test)]` or a `#[test]` function. A file
+    /// below `tests/` is not marked: every build of it is a test.
+    fn only_test(&self) -> bool {
+        self.file_only_test
+            || self.scopes.last().is_some_and(|s| s.only_test)
+            || self.pending_active().is_some_and(|p| p.only_test)
+    }
+
     /// Flags for a reference at the current position, or `None` if cfg'd out.
     fn flags(&self) -> Option<RefFlags> {
+        let test = if self.only_test() {
+            RefFlags::TEST
+        } else {
+            RefFlags::empty()
+        };
         match self.state().0 {
             Tri::False => None,
-            Tri::Unknown => Some(RefFlags::CONDITIONAL),
-            Tri::True => Some(RefFlags::empty()),
+            Tri::Unknown => Some(RefFlags::CONDITIONAL | test),
+            Tri::True => Some(test),
         }
     }
 
@@ -536,9 +576,9 @@ impl<'a> Rec<'a> {
             b'(' => b')',
             _ => b']',
         };
-        let (mut cfg, mut test) = match self.scopes.last() {
-            Some(s) => (s.cfg, s.test),
-            None => (Tri::True, false),
+        let (mut cfg, mut test, mut only_test) = match self.scopes.last() {
+            Some(s) => (s.cfg, s.test, s.only_test),
+            None => (Tri::True, false, false),
         };
         let mut chain = None;
         if c == b'{'
@@ -551,11 +591,13 @@ impl<'a> Rec<'a> {
             }
             cfg = cfg.and(pc);
             test |= p.test;
+            only_test |= p.only_test;
         }
         self.scopes.push(Scope {
             close,
             cfg,
             test,
+            only_test,
             mod_seg,
             chain,
         });
@@ -639,6 +681,7 @@ impl<'a> Rec<'a> {
             p.cfg = Some(p.cfg.map_or(c, |pc| pc.and(c)));
         }
         p.test |= info.test;
+        p.only_test |= info.only_test;
         p.paths.extend(info.paths);
         close + 1
     }
@@ -653,12 +696,14 @@ impl<'a> Rec<'a> {
                     s.cfg = s.cfg.and(c);
                 }
                 s.test |= info.test;
+                s.only_test |= info.only_test;
             }
             None => {
                 if let Some(c) = info.cfg {
                     self.file_cfg = self.file_cfg.and(c);
                 }
                 self.file_test |= info.test;
+                self.file_only_test |= info.only_test;
             }
         }
         close + 1
@@ -717,6 +762,7 @@ impl<'a> Rec<'a> {
                 let pred = cfg::parse(self.toks, self.src, &mut k, end);
                 info.cfg = Some(pred.eval(&self.env));
                 info.test = pred.mentions("test");
+                info.only_test = pred.needs("test", &self.env);
             }
             "cfg_attr" if self.punct(j, b'(') => {
                 let close = self.attr_close(j).min(end);
@@ -749,7 +795,10 @@ impl<'a> Rec<'a> {
                     info.paths.push((s.into_owned(), Tri::True));
                 }
             }
-            "test" | "bench" => info.test = true,
+            "test" | "bench" => {
+                info.test = true;
+                info.only_test = true;
+            }
             "doc" if self.punct(j, b'=') => {
                 // `include_str!`/`include_bytes!` anywhere in the value, also nested in
                 // `concat!("```\n", include_str!("../examples/x.rs"), "```")`.

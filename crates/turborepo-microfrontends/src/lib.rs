@@ -32,6 +32,7 @@ pub use error::Error;
 pub use schema::{TurborepoConfig, TurborepoDevelopment};
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+    MAX_CONFIG_FILE_BYTES,
 };
 
 /// Currently the default path for a package that provides a configuration.
@@ -212,7 +213,7 @@ impl TurborepoMfeConfig {
             |filename: &str| -> Option<(Result<String, Error>, AbsoluteSystemPathBuf)> {
                 let path = dir.join_component(filename);
                 let contents = path
-                    .read_existing_to_string()
+                    .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
                     .transpose()?
                     .map_err(Error::from);
                 Some((contents, path))
@@ -368,7 +369,7 @@ impl Config {
             |filename: &str| -> Option<(Result<String, Error>, AbsoluteSystemPathBuf)> {
                 let path = dir.join_component(filename);
                 let contents = path
-                    .read_existing_to_string()
+                    .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
                     .transpose()?
                     .map_err(Error::from);
                 Some((contents, path))

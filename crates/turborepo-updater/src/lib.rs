@@ -3,7 +3,7 @@
 //! Turborepo's update notifier. Indicates to the user that there is a new
 //! version of `turbo` available.
 
-use std::{fmt, io::IsTerminal, time::Duration};
+use std::{fmt, time::Duration};
 
 use console::style;
 use semver::Version as SemVerVersion;
@@ -96,7 +96,7 @@ fn should_skip_notification(config_no_update: bool) -> bool {
         return true;
     }
 
-    if !std::io::stdout().is_terminal() {
+    if !turborepo_stdio::stdout().is_terminal() {
         return true;
     }
 
@@ -149,6 +149,7 @@ pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotif
                 style("pnpm dlx @turbo/codemod@latest update").cyan().bold()
             }
             PackageManager::Bun => style("bunx @turbo/codemod@latest update").cyan().bold(),
+            PackageManager::Vlt => style("vlx @turbo/codemod@latest update").cyan().bold(),
             PackageManager::Nub { .. } => style("nubx @turbo/codemod@latest update").cyan().bold(),
             PackageManager::Aube { .. } => style("aubx @turbo/codemod@latest update").cyan().bold(),
         };

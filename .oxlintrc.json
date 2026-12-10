@@ -170,12 +170,6 @@
   },
   "overrides": [
     {
-      "files": ["apps/factory/agent/**/*.ts"],
-      "rules": {
-        "unicorn/filename-case": "off"
-      }
-    },
-    {
       "files": [
         "**/*.{test,spec}.{ts,tsx,js,jsx}",
         "**/__tests__/**/*.{ts,tsx,js,jsx}"

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
@@ -5,6 +7,7 @@ import { ensureDirSync, writeJsonSync } from "fs-extra";
 import JSON5 from "json5";
 import type { TurboConfigs } from "../src/get-turbo-configs";
 import { getTurboConfigs } from "../src/get-turbo-configs";
+import { readVltConfigFile } from "../src/vlt";
 
 describe("getTurboConfigs", () => {
   const { useFixture } = setupTestFixtures({
@@ -224,11 +227,99 @@ describe("getTurboConfigs", () => {
     ).toBe(true);
   });
 
+  it.each([
+    { format: "a glob", workspaces: "{apps,packages}/*" },
+    { format: "a list of globs", workspaces: ["apps/*", "packages/*"] },
+    {
+      format: "named groups",
+      workspaces: { apps: "apps/*", packages: ["packages/*"] }
+    }
+  ])(
+    "supports vlt repos with workspaces declared in vlt.json as $format",
+    ({ workspaces }) => {
+      const { root, write } = useFixture({ fixture: "workspace-configs" });
+      write(
+        "package.json",
+        JSON.stringify({ private: true, packageManager: "vlt@1.9.0" }, null, 2)
+      );
+      write("vlt.json", JSON.stringify({ workspaces }, null, 2));
+
+      const configs = getTurboConfigs(root, { cache: false });
+      const configPaths = configs.map(({ turboConfigPath }) =>
+        path.relative(root, turboConfigPath)
+      );
+
+      expect(configPaths.sort()).toEqual([
+        "apps/web/turbo.json",
+        "packages/ui/turbo.json",
+        "turbo.json"
+      ]);
+    }
+  );
+
+  it("falls back to package.json workspaces when vlt.json does not declare any", () => {
+    const { root, write } = useFixture({ fixture: "workspace-configs" });
+    write("vlt.json", JSON.stringify({ registries: {} }, null, 2));
+
+    const configs = getTurboConfigs(root, { cache: false });
+
+    expect(configs).toHaveLength(3);
+  });
+
+  it("supports vlt repos with package.json workspaces declared as a single glob", () => {
+    const { root, write } = useFixture({ fixture: "workspace-configs" });
+    write(
+      "package.json",
+      JSON.stringify(
+        {
+          private: true,
+          packageManager: "vlt@1.9.0",
+          workspaces: "{apps,packages}/*"
+        },
+        null,
+        2
+      )
+    );
+
+    const configs = getTurboConfigs(root, { cache: false });
+    const configPaths = configs.map(({ turboConfigPath }) =>
+      path.relative(root, turboConfigPath)
+    );
+
+    expect(configPaths.sort()).toEqual([
+      "apps/web/turbo.json",
+      "packages/ui/turbo.json",
+      "turbo.json"
+    ]);
+  });
+
   it("throws when both turbo.json and turbo.jsonc exist", () => {
     const { root } = useFixture({ fixture: "both-configs" });
     expect(() => getTurboConfigs(root)).toThrow(
       /Found both turbo\.json and turbo\.jsonc in the same directory/
     );
+  });
+
+  it("rejects symlinked and oversized vlt.json files", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-vlt-cfg-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-vlt-out-"));
+    try {
+      const target = path.join(outsideDir, "external.json");
+      fs.writeFileSync(target, JSON.stringify({ workspaces: ["apps/*"] }));
+
+      const symlinkPath = path.join(tmpDir, "vlt.json");
+      fs.symlinkSync(target, symlinkPath);
+      expect(() => readVltConfigFile(symlinkPath)).toThrow(/symlink/i);
+
+      const largePath = path.join(tmpDir, "large.json");
+      fs.writeFileSync(largePath, JSON.stringify({ workspaces: ["apps/*"] }));
+      expect(() => readVltConfigFile(largePath, { maxBytes: 8 })).toThrow(
+        /exceeds maximum size/i
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 

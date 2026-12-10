@@ -345,6 +345,11 @@ pub(crate) struct Cx {
     pub link_memo: dashmap::DashMap<PathBuf, u128>,
     /// [`seen_digest`] per place, per build.
     pub seen_memo: dashmap::DashMap<PathBuf, Arc<Seen>>,
+    /// The key observation sets of a lockfile link's virtual file, per target
+    /// package directory, per build ([`carry_link_file`]).
+    #[allow(clippy::type_complexity)]
+    pub link_file_sets:
+        dashmap::DashMap<PathBuf, Arc<Vec<Arc<turborepo_trace_core::Observations>>>>,
     /// Digest of a manifest's resolution view ([`view_digest`]), per build.
     pub view_memo: dashmap::DashMap<PathBuf, Option<u128>>,
     /// Memo for [`view_digest`] of a loader view.
@@ -444,8 +449,8 @@ impl Listings {
 
     fn valid(&self) -> &[bool] {
         // Nested rayon work: never inside `get_or_init`, which blocks the workers that
-        // ask meanwhile (see `crate::once`; this deadlocked untouched refreshes
-        // of a large monorepo). The build computes it once up front, off the
+        // ask meanwhile (see `crate::once`; this can deadlock a refresh with no
+        // changes). The build computes it once up front, off the
         // pool ([`Listings::warm`]).
         crate::once::init_once(&self.valid, || {
             self.dirs
@@ -744,7 +749,7 @@ fn read_obs_cache(
     let (unchanged, prev, walk_changed) = walk;
     let mut m = HashMap::new();
     let mut l = Listings::default();
-    let Ok(b) = std::fs::read(crate::cache_dir(out).join("obs")) else {
+    let Ok(b) = std::fs::read(crate::cache_dir(out).join(crate::cache_file::OBS)) else {
         return (m, l, None, HashMap::new());
     };
     if b.len() < 48 || &b[..8] != OBS_MAGIC || b[8..24] != token.to_le_bytes() {
@@ -861,7 +866,7 @@ fn write_obs_cache(
     mtime: &dyn Fn(&Path) -> Option<i128>,
     racy: i128,
 ) {
-    let path = crate::cache_dir(out).join("obs");
+    let path = crate::cache_dir(out).join(crate::cache_file::OBS);
     let Some(walk) = crate::walk::cache_token(out) else {
         let _ = std::fs::remove_file(&path);
         return;
@@ -2183,6 +2188,11 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let repo = turborepo_trace_core::fs::normalize(&repo);
     let out = opts.out_dir(&repo);
     let store = out.join("store");
+    // A checkout controls `.turbo/trace`: a link at it, above it, at the store or
+    // at the caches must not carry the build's writes outside the repository.
+    crate::real_dir(&out, Some(&repo))?;
+    crate::real_dir(&store, Some(&repo))?;
+    crate::real_dir(&crate::cache_dir(&out), Some(&repo))?;
     std::fs::create_dir_all(&store).map_err(|e| Error::io(&store, e))?;
     // The graph directory by its real path, as the walk and the tracer meet it
     // below the (canonical) root: they leave it out by path.
@@ -2222,7 +2232,9 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let make_tracer = || tracer_for(&repo, opts, langs, graph_in_tree.as_deref());
     // The task workspace (every manifest read again) right after discovery,
     // overlapping the tracer and the hash cache.
-    let manifests = crate::smallfiles::SmallFiles::open(&crate::cache_dir(&out).join("manifests"));
+    let manifests = crate::smallfiles::SmallFiles::open(
+        &crate::cache_dir(&out).join(crate::cache_file::MANIFESTS),
+    );
     let (((ws, task_graph), (lock_loader, locks, lock_hashes)), (hashes, tracer)) = rayon::join(
         || {
             rayon::join(
@@ -2248,7 +2260,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 || {
                     static HASHES: Span = Span::new("setup: hash cache open");
                     let _t = HASHES.enter();
-                    HashCache::open(&crate::cache_dir(&out).join("hashes"))
+                    HashCache::open(&crate::cache_dir(&out).join(crate::cache_file::HASHES))
                 },
                 || {
                     static TRACER: Span = Span::new("setup: tracer");
@@ -2302,7 +2314,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     }
     listings_prev.warm();
     if turborepo_trace_core::debug::var_os("DEBUG_WALK").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "obs cache: {} tree parts, changed walked dirs: {:?}",
             obs_prev.len(),
             tree_changed
@@ -2314,7 +2326,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // The store's shards: the pack and its log (a pack in the pre-log location is
     // gone).
     let pack = shard::Pack::open(&store);
-    let _ = std::fs::remove_file(crate::cache_dir(&out).join("pack"));
+    let _ = std::fs::remove_file(crate::cache_dir(&out).join(crate::cache_file::PACK));
     let cx = Cx {
         task_graph,
         opts_digest: options_digest(opts, &tracer),
@@ -2340,6 +2352,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         fresh_listings: Default::default(),
         link_memo: Default::default(),
         seen_memo: Default::default(),
+        link_file_sets: Default::default(),
         view_memo: Default::default(),
         loader_view_memo: Default::default(),
         is_file_memo: Default::default(),
@@ -2528,7 +2541,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         }
         let mut v: Vec<_> = why.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "tree parts: prev {} entries; reuse dirs: {:?}",
             cx.obs_prev.len(),
             &v[..v.len().min(8)]
@@ -2682,7 +2695,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 );
                 shard.obs.states = states;
                 if debug_assemble() {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "assemble {:?}: shard {} ms, observations {} ms ({} probes, {} \
                          memberships, {} found)",
                         p.def.root,
@@ -3177,7 +3190,7 @@ fn assemble_first_party(
             let tt = Instant::now();
             let pt = tasks.package_tasks(&p.def.root, &root_abs);
             if debug_assemble() {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "assemble {:?}: tasks {} ms",
                     p.def.root,
                     tt.elapsed().as_millis()
@@ -3492,6 +3505,47 @@ pub(crate) struct ObsAcc {
     pub extra: turborepo_trace_core::Observations,
 }
 
+/// Adds to `acc` what the tracer consulted for the virtual file that a lockfile
+/// link's request is resolved as, inside the target package's directory `dir`
+/// (`file`: the observations of that file's file-level group: the tsconfig
+/// chain, the scope of its manifest), as key observations of the current
+/// reference group.
+///
+/// The request is resolved under the `paths` of the tsconfig that governs the
+/// target package, of which the importer has no record of its own: when that
+/// chain changes (the target's tsconfig gains or loses an alias), the importer
+/// is traced again. Key observations, not inputs, as for the requests of the
+/// framework pass (`Fw::carry`): an edit of a config above the target does not
+/// select the importer's tests. One set per target directory, shared by every
+/// importer of the build, plus the sets the tracer made for that file.
+fn carry_link_file(
+    cx: &Cx,
+    dir: &Path,
+    file: &turborepo_trace_core::Observations,
+    acc: &mut ObsAcc,
+) {
+    if file.is_empty() {
+        return;
+    }
+    let sets = Arc::clone(
+        &cx.link_file_sets
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let mut set = file.clone();
+                let theirs = std::mem::take(&mut set.key);
+                let mut sets = vec![Arc::new(set)];
+                sets.extend(theirs);
+                sets.retain(|s| !s.is_empty());
+                Arc::new(sets)
+            }),
+    );
+    for set in sets.iter() {
+        if !acc.extra.key.iter().any(|k| Arc::ptr_eq(k, set)) {
+            acc.extra.key.push(Arc::clone(set));
+        }
+    }
+}
+
 impl TargetCx<'_> {
     /// The record of a load next to a module that is not installed
     /// ([`turborepo_trace_core::located`]), when the lockfile links the
@@ -3682,6 +3736,13 @@ impl TargetCx<'_> {
                     .tracer
                     .analyze_source(&dir.join("__turbotrace_link__.js"), src.as_bytes());
                 let mut out = Vec::new();
+                // What the tracer consulted for the virtual file itself (its file-level
+                // group: the tsconfig chain of the target package, whose `paths` decide
+                // the request): key observations of the importer, so that the chain's
+                // change traces it again.
+                for g in a.groups.iter().filter(|g| g.ref_index.is_none()) {
+                    carry_link_file(cx, &dir, &g.observations, acc);
+                }
                 for g in a.groups.iter().filter(|g| g.ref_index == Some(0)) {
                     acc.extra.extend_from(&g.observations);
                     for e in &a.edges[g.edges.clone()] {
@@ -3766,6 +3827,13 @@ impl TargetCx<'_> {
                         TargetRec::Intra(rel)
                     }
                 };
+            }
+            // A link of the tree that leads into the package is an input at its own
+            // path: a diff that makes it lead to another file names the link only.
+            for l in links {
+                if l.starts_with(repo) && !cx.ids.is_third_party(&l.join("x")) {
+                    acc.extra.reads.push(l.clone());
+                }
             }
             let id = cx.ids.of_root(cx.fs(), &proot, &pname);
             let suffix = Path::new("node_modules").join(&pname);
@@ -3962,8 +4030,8 @@ pub(crate) enum PendingKey {
 /// The records of the sets of key observations that the analyses of one shard
 /// name, by the set's identity: computed by the first file that names a set,
 /// for every chunk of files. (A set that every file below a config names, the
-/// load of that config, was normalized once per chunk of 32 files: on a
-/// repository of 30,000 files a thousand times.)
+/// load of that config, was normalized once per chunk of 32 files: hundreds of
+/// times in a big repository.)
 type KeyNorms = dashmap::DashMap<usize, Arc<std::sync::OnceLock<KeyRecords>>>;
 
 /// Where a file's records come from when a shard is assembled.
@@ -4158,7 +4226,10 @@ pub(crate) fn assemble(
             // reads would be dropped (they decide which version is linked).
             let pins: Vec<PathBuf> = std::mem::take(&mut acc.pins).into_iter().collect();
             let view_pins: Vec<PathBuf> = std::mem::take(&mut acc.view_pins).into_iter().collect();
-            let extra = std::mem::take(&mut acc.extra);
+            let mut extra = std::mem::take(&mut acc.extra);
+            // Sets the classification named (a lockfile link's resolution:
+            // [`carry_link_file`]), keyed like the group's own.
+            let extra_keys = std::mem::take(&mut extra.key);
             aliased |= g.observations.aliased || extra.aliased;
             let norm = if extra.is_empty() {
                 crate::normalize::normalize(&ncx, &g.observations, memo)
@@ -4194,7 +4265,7 @@ pub(crate) fn assemble(
             });
             // What the group's result was computed from without being an input of it:
             // sets the file names ([`crate::shard::Shard::key_groups`]).
-            for set in &g.observations.key {
+            for set in g.observations.key.iter().chain(&extra_keys) {
                 let id = Arc::as_ptr(set) as usize;
                 if key_seen.insert(id) {
                     let cell = Arc::clone(&*key_norms.entry(id).or_default());

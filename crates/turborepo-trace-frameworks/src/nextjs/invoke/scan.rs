@@ -74,7 +74,7 @@ struct Inner {
 }
 
 /// An API that passes a key to a fetcher callback: a table entry, or a function
-/// that forwards a key and a fetcher parameter to one (`useLazySWR(key,
+/// that forwards a key and a fetcher parameter to one (`useDeferredSWR(key,
 /// fetcher)`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum FetcherApi {
@@ -640,7 +640,7 @@ impl<'a, 'r> Engine<'a, 'r> {
                         d.map(|(g, n)| (g.path.clone(), n.clone(), g.module_fn(&n)))
                     )
                 });
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "call {}:{} {:?} -> {:?} [{:?}]",
                     f.path.display(),
                     f.line(cs.at),
@@ -1372,7 +1372,7 @@ impl<'a, 'r> Engine<'a, 'r> {
                     )
                 })
                 .collect();
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "site {}:{} {} params {:?} -> {:?}",
                 f.path.display(),
                 f.line(inner.at),
@@ -1474,7 +1474,7 @@ impl<'a, 'r> Engine<'a, 'r> {
                     ps.sort();
                     ps.dedup();
                     if turborepo_trace_core::debug::var_os("INVOKE_DEBUG").is_some() {
-                        eprintln!(
+                        turborepo_stdio::stderrln!(
                             "wrapper {}:{} {} params {:?} via {:?}",
                             f.path.display(),
                             f.line(inner.at),
@@ -1860,7 +1860,7 @@ fn url_strings(ev: &Eval<'_, '_>, f: &Rc<JsFile>, out: &mut Vec<UrlString>) {
                 if let Some(c) = f.closer(t) {
                     let raw = f.toks[t].text(&f.src);
                     // Only templates that start with `/`, or with a name followed by `/`
-                    // (a constant base: `${API_TEAMS}/${id}`).
+                    // (a constant base: `${TEAMS_PATH}/${id}`).
                     let base_hole = raw.len() >= 2 && raw[1] == b'$' && {
                         let mut k = t + 1;
                         while f.kind(k) == TokKind::Ident
@@ -1951,7 +1951,7 @@ pub(crate) fn scan_urls(files: &Files<'_>, paths: &[PathBuf], apis: &[UrlApi]) -
         t_str += c.elapsed();
     }
     if timing {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "invoke timing: files {} ms (index {} ms, jsx {} ms, strings {} ms)",
             t0.elapsed().as_millis(),
             t_index.as_millis(),
@@ -1973,7 +1973,7 @@ pub(crate) fn scan_urls(files: &Files<'_>, paths: &[PathBuf], apis: &[UrlApi]) -
     let t2 = std::time::Instant::now();
     e.escapes(paths);
     if timing {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "invoke timing: derived {} ms, fixpoint {} ms ({} steps), escapes {} ms",
             0,
             (t2 - t1).as_millis(),

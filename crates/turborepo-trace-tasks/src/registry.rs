@@ -25,6 +25,10 @@
 //!   `env`, `time`, `nice`, `node_modules/.bin/`) are stripped by
 //!   [`Registry::recognize`] before matching, so recognizers see the real
 //!   program in `argv[0]`.
+//! - A recognizer may dispatch again on a command line it read from the
+//!   repository (`specs`' `run` rules, package scripts). [`Budget`] bounds how
+//!   deep that goes and how many commands one tree interprets, and a dispatch
+//!   past the bound is an uncertainty, not more recursion.
 //!
 //! # Registration
 //!
@@ -56,6 +60,7 @@
 //! ```
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
@@ -75,6 +80,58 @@ use crate::spec::{Command, EntryLang, OutputKind, TaskSpec};
 /// options, turbo's declared inputs) or stays the default: the command may run
 /// or compile the files.
 const READ_ONLY: &[&str] = &["lint"];
+
+/// How deep a command may nest before recognition stops following it.
+///
+/// A recognizer dispatches on a command line it read from the repository (a
+/// Prisma seed configured as `prisma db seed`, an `npm run` of a script that
+/// runs itself), and that line can name the command that dispatches it. Past
+/// the limit the command is an uncertainty, which the registry covers with its
+/// package directory.
+const MAX_DEPTH: usize = 16;
+
+/// How many commands one recognition tree may interpret, the top one
+/// included.
+///
+/// The depth limit alone leaves the work unbounded: a line of `n` commands that
+/// recurses costs `n ^ MAX_DEPTH` (`prisma db seed && prisma db seed` recurses
+/// into two at every level). The budget is shared by everything one recognized
+/// command dispatches, so fan-out cannot buy more.
+const MAX_COMMANDS: usize = 1024;
+
+/// What one recognition tree may spend on dispatch: how deep one command
+/// follows another, and how many commands in total.
+#[derive(Debug)]
+pub struct Budget {
+    remaining: Cell<usize>,
+}
+
+impl Budget {
+    /// A budget for one command recognized from a task, a workflow step or a
+    /// Dockerfile instruction.
+    pub fn new() -> Budget {
+        Budget {
+            remaining: Cell::new(MAX_COMMANDS),
+        }
+    }
+
+    /// Takes one dispatch out of the budget, and says whether there was one.
+    fn take(&self) -> bool {
+        match self.remaining.get() {
+            0 => false,
+            n => {
+                self.remaining.set(n - 1);
+                true
+            }
+        }
+    }
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget::new()
+    }
+}
 
 /// How well a command was understood (for a coverage report).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -104,6 +161,10 @@ pub struct RecognizeCx<'a> {
     /// Names of the scripts of the package (so `pnpm x` can tell a script from
     /// a binary).
     pub scripts: &'a [String],
+    /// How many recognitions enclose this command (`0` at the top).
+    pub depth: usize,
+    /// What the recognition tree this command belongs to may still dispatch.
+    pub budget: &'a Budget,
 }
 
 impl RecognizeCx<'_> {
@@ -182,6 +243,25 @@ pub struct Registry {
     /// ([`crate::recognizers::codegen::recognizers`], specs included): their
     /// outputs are [`OutputKind::Generated`].
     generators: usize,
+    /// The recognizers from `fallbacks` on are the catch-alls
+    /// ([`crate::recognizers::fallback_recognizers`]): file utilities and
+    /// builtins without file effects, known by their name alone.
+    fallbacks: usize,
+}
+
+/// Whether the program of `cmd` is a file of the repository run by its path
+/// (`./scripts/test`), not an installed binary (`./node_modules/.bin/tsc`).
+fn own_script(cmd: &Command, cx: &RecognizeCx<'_>) -> bool {
+    let Some(w) = cmd.argv.first() else {
+        return false;
+    };
+    if !w.text.contains('/') || w.dynamic || w.glob {
+        return false;
+    }
+    let p = cmd.path(&w.text);
+    p.strip_prefix(cx.repo_root)
+        .is_ok_and(|rel| !rel.components().any(|c| c.as_os_str() == "node_modules"))
+        && cx.is_file(&p)
 }
 
 /// The compiled-in registry.
@@ -199,10 +279,12 @@ pub fn registry() -> &'static Registry {
         );
         recognizers.extend(crate::sources::recognizers());
         // Catch-alls last.
+        let fallbacks = recognizers.len();
         recognizers.extend(crate::recognizers::fallback_recognizers());
         Registry {
             recognizers,
             generators,
+            fallbacks,
         }
     })
 }
@@ -620,6 +702,25 @@ impl Registry {
         cx: &RecognizeCx<'_>,
         out: &mut TaskSpec,
     ) -> CommandReport {
+        let stop = if cx.depth >= MAX_DEPTH {
+            Some("nested too deeply")
+        } else if !cx.budget.take() {
+            Some("over the recognition budget")
+        } else {
+            None
+        };
+        if let Some(why) = stop {
+            out.uncertain(
+                UncertaintyKind::UnknownCommand,
+                format!("`{}` {why}", cmd.text.trim()),
+            );
+            return CommandReport {
+                text: cmd.text.clone(),
+                program: cmd.program_name().map(str::to_string),
+                recognizer: None,
+                recognition: Recognition::Partial,
+            };
+        }
         let real = strip_wrappers(cmd, cx, out);
         // Absolute paths the command writes out: what they name does not depend on
         // where the checkout is ([`TaskSpec::written`]).
@@ -651,8 +752,17 @@ impl Registry {
                 env.insert(k.clone(), v.text.clone());
             }
         }
-        let cx2 = RecognizeCx { env: &env, ..*cx };
-        let found = self.find_index(&real);
+        let cx2 = RecognizeCx {
+            env: &env,
+            depth: cx.depth + 1,
+            ..*cx
+        };
+        // A script of the repository run by its path is that script, whatever the
+        // builtin or file utility of the same name does (`./scripts/test` is not
+        // `test`, `./scripts/install` not `install`).
+        let found = self
+            .find_index(&real)
+            .filter(|&i| i < self.fallbacks || !own_script(&real, &cx2));
         let generator = found.is_some_and(|i| i < self.generators);
         // Redirections: inputs and outputs, whatever the program. A generator's stdout
         // is a generated file (committed or not). Any other program's
@@ -779,5 +889,70 @@ impl Registry {
             recognizer: None,
             recognition: Recognition::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Budget, Recognition, RecognizeCx, TaskSpec, registry};
+    use crate::shell;
+
+    /// A Prisma seed that names `prisma db seed` is interpreted to a bounded
+    /// depth, and a seed naming it twice to a bounded number of commands,
+    /// instead of exhausting the stack.
+    #[test]
+    fn recursive_seeds_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("tt-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |seed: &str| {
+            std::fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name": "p", "prisma": {{"seed": "{seed}"}}}}"#),
+            )
+            .unwrap();
+            let env = BTreeMap::new();
+            let cmd = shell::parse("prisma db seed", &dir, &env)
+                .commands
+                .remove(0);
+            let budget = Budget::new();
+            let cx = RecognizeCx {
+                repo_root: &dir,
+                package_root: &dir,
+                env: &env,
+                task_name: None,
+                scripts: &[],
+                depth: 0,
+                budget: &budget,
+            };
+            let mut out = TaskSpec::default();
+            let rep = registry().recognize(&cmd, &cx, &mut out);
+            out.normalize();
+            (rep.recognition, out)
+        };
+        let details = |out: &TaskSpec| -> Vec<String> {
+            out.uncertainties.iter().map(|u| u.detail.clone()).collect()
+        };
+        let (r, out) = run("prisma db seed");
+        assert_eq!(r, Recognition::Partial);
+        assert_eq!(details(&out), ["`prisma db seed` nested too deeply"]);
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == dir && m.pattern == "**"),
+            "{:?}",
+            out.memberships
+        );
+        let (r, out) = run("prisma db seed && prisma db seed");
+        assert_eq!(r, Recognition::Partial);
+        assert_eq!(
+            details(&out),
+            [
+                "`prisma db seed` nested too deeply",
+                "`prisma db seed` over the recognition budget",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

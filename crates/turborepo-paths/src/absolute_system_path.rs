@@ -498,6 +498,34 @@ impl AbsoluteSystemPath {
         })
     }
 
+    /// [`Self::read`] for a file a checkout places at this path: refuses
+    /// anything that is not a regular file and anything over `limit` bytes.
+    pub fn read_bounded(&self, limit: u64) -> Result<Vec<u8>, io::Error> {
+        crate::read_regular_file_bounded_bytes(&self.0, limit)
+    }
+
+    /// [`Self::read_to_string`] for a file a checkout places at this path:
+    /// refuses anything that is not a regular file and anything over `limit`
+    /// bytes.
+    pub fn read_to_string_bounded(&self, limit: u64) -> Result<String, io::Error> {
+        crate::read_regular_file_bounded(&self.0, limit)
+    }
+
+    /// [`Self::read_existing_to_string`] for a file a checkout places at this
+    /// path: a missing file is `None`, anything that is not a regular file or
+    /// is over `limit` bytes is an error.
+    pub fn read_existing_to_string_bounded(&self, limit: u64) -> Result<Option<String>, io::Error> {
+        crate::read_regular_file_bounded(&self.0, limit)
+            .map(Some)
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            })
+    }
+
     #[cfg(unix)]
     pub fn set_mode(&self, mode: u32) -> Result<(), io::Error> {
         use std::os::unix::fs::PermissionsExt;

@@ -82,6 +82,7 @@ use std::{
 };
 
 use serde_json::Value;
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{
     Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet, RefKind,
 };
@@ -509,7 +510,7 @@ pub fn effects(
         };
         let (Some(old), Some(new)) = (
             parse(base.show_config(&c.path)),
-            parse(std::fs::read_to_string(root.join(&c.path)).ok()),
+            parse(read_regular_file_bounded(root.join(&c.path), MAX_CONFIG_FILE_BYTES).ok()),
         ) else {
             whole(&mut fx, "one side does not parse".to_owned());
             continue;
@@ -639,22 +640,22 @@ mod tests {
             assert!(!is_tsconfig(f), "{f}");
         }
         assert_eq!(
-            join("packages/gate", "../otel").as_deref(),
-            Some("packages/otel")
+            join("packages/ledger", "../metrics").as_deref(),
+            Some("packages/metrics")
         );
         assert_eq!(
-            join("packages/gate", "./sub/x.json").as_deref(),
-            Some("packages/gate/sub/x.json")
+            join("packages/ledger", "./sub/x.json").as_deref(),
+            Some("packages/ledger/sub/x.json")
         );
         assert_eq!(join("", "a").as_deref(), Some("a"));
         assert_eq!(join("a", "../.."), None);
         assert_eq!(join("a", "/abs"), None);
-        assert!(nested("packages/gate", "packages/gate"));
-        assert!(nested("packages/gate/sub", "packages/gate"));
-        assert!(nested("packages", "packages/gate"));
-        assert!(nested("", "packages/gate"));
-        assert!(!nested("packages/gate", "packages/otel"));
-        assert!(!nested("packages/gate", "packages/gate-2"));
+        assert!(nested("packages/ledger", "packages/ledger"));
+        assert!(nested("packages/ledger/sub", "packages/ledger"));
+        assert!(nested("packages", "packages/ledger"));
+        assert!(nested("", "packages/ledger"));
+        assert!(!nested("packages/ledger", "packages/metrics"));
+        assert!(!nested("packages/ledger", "packages/ledger-2"));
     }
 
     #[test]

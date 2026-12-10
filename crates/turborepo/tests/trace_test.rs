@@ -341,26 +341,148 @@ fn jest_exit_code_follows_the_selection() {
 #[test]
 fn jest_why_shows_the_chain() {
     let dir = fixture("trace_jest");
-    // `why` traces as Node resolves: within the package (the fixture has no
-    // install, so a workspace import ends at the package name).
+    // `why <test> <file>`: the file is the change.
     let output = trace(
         dir.path(),
         &["why", JEST_TOTAL, "packages/app/src/total.js"],
     );
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
-    assert!(text.contains("total.test.js"), "{text}");
-    assert!(text.contains("src/total.js"), "{text}");
-    // A file outside the trace is an error.
+    assert!(
+        text.starts_with(&format!(
+            "{JEST_TOTAL}: selected by the change to packages/app/src/total.js (modified) \
+             (FileChanged packages/app/src/total.js)\n"
+        )),
+        "{text}"
+    );
+    // The link, and each step with its reference.
+    assert!(text.contains("  1. import: modified\n"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "-> {JEST_TOTAL}  (require \"../src/total\" at {JEST_TOTAL}:"
+        )),
+        "{text}"
+    );
+    // A file that does not select the test: exit code 1, and no error.
     let output = trace(
         dir.path(),
         &["why", JEST_TOTAL, "packages/app/src/greet.js"],
     );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{JEST_TOTAL}: not selected by this change (the change to packages/app/src/greet.js \
+             (modified))\n"
+        )
+    );
+    // With the changes of `affected` given too, what else of them selects it.
+    let output = trace(
+        dir.path(),
+        &[
+            "why",
+            JEST_TOTAL,
+            "packages/app/src/greet.js",
+            "--changed",
+            "packages/app/src/greet.js",
+            "packages/math/src/mul.js",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "the whole change:\n{JEST_TOTAL}: selected by 2 changed paths (FileChanged \
+             packages/math/src/mul.js)\n"
+        )),
+        "{text}"
+    );
+    // Without a test there is nothing to explain.
+    let output = trace(dir.path(), &["why"]);
     assert!(!output.status.success(), "{}", stdout(&output));
     assert!(
-        stderr(&output).contains("is not in the trace"),
+        stderr(&output).contains("missing <test>"),
         "{}",
         stderr(&output)
+    );
+}
+
+/// `why` explains every test that `affected` lists, with the reason
+/// `affected` gives for it, and no test that it does not list.
+#[cfg(unix)]
+#[test]
+fn why_explains_every_selected_test_with_the_reason_of_affected() {
+    let cases: &[(&str, &[&str])] = &[
+        ("trace_jest", &["packages/math/src/mul.js"]),
+        ("trace_jest", &["packages/app/src/greet.js", JEST_ADD]),
+        ("trace_jest", &["package.json"]),
+        ("trace_vitest", &["packages/core/src/slug.ts"]),
+        ("trace_vitest", &["packages/core/src/clamp.ts"]),
+        ("trace_polyglot", &["services/ledger/money/money.go"]),
+        ("trace_polyglot", &["shared/rates.json"]),
+        ("trace_polyglot", &["crates/rates/src/convert.rs"]),
+        ("trace_go_climb", &["shared/defaults.json"]),
+    ];
+    let mut explained = 0;
+    for (name, changed) in cases {
+        let dir = fixture(name);
+        let change = [&["--changed"][..], changed].concat();
+        let output = trace(dir.path(), &[&["affected", "--json"][..], &change].concat());
+        assert!(output.status.success(), "{name}: {}", stderr(&output));
+        let listed: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let items = listed["affectedTests"]["items"].as_array().unwrap();
+        for item in items {
+            let test = item["path"].as_str().unwrap();
+            let output = trace(
+                dir.path(),
+                &[&["why", test, "--json"][..], &change].concat(),
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{name} {changed:?} {test}: {}{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            let why: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+            assert_eq!(why["selected"], true, "{name} {changed:?}: {why}");
+            assert_eq!(why["reason"], item["reason"], "{name} {changed:?}: {why}");
+            let first = &why["witnesses"][0];
+            assert_eq!(first["reason"], item["reason"], "{name} {changed:?}: {why}");
+            assert_eq!(
+                first["chain"].as_array().unwrap().last().unwrap()["file"],
+                test,
+                "{name} {changed:?}: {why}"
+            );
+            explained += 1;
+        }
+        // The summary counts the same tests, each under one construct.
+        let output = trace(
+            dir.path(),
+            &[&["why", "--summary", "--json"][..], &change].concat(),
+        );
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+        let summary: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(
+            summary["selected"],
+            items.len(),
+            "{name} {changed:?}: {summary}"
+        );
+        let by_construct: u64 = summary["constructs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["tests"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            by_construct,
+            items.len() as u64,
+            "{name} {changed:?}: {summary}"
+        );
+    }
+    assert!(
+        explained >= 9,
+        "only {explained} selected tests in the fixtures"
     );
 }
 
@@ -582,6 +704,56 @@ fn vitest_new_test_file_selects_itself() {
     .unwrap();
     let selected = affected(dir.path(), &["--base", "HEAD"]);
     assert_selects(&selected, &[new_test], &[VITEST_FORMAT, VITEST_SLUG]);
+}
+
+/// A `.ignore` file (read by search tools, not by git or the test runners)
+/// hides a test file and a source file. The runner still runs the test and
+/// loads the source: an untracked test it hides selects itself, and an edit
+/// of the source selects the test that imports it.
+#[cfg(unix)]
+#[test]
+fn vitest_files_hidden_by_a_dot_ignore_file_are_traced() {
+    let dir = fixture("trace_vitest");
+    let r = dir.path();
+    let new_test = "packages/web/test/extra.test.ts";
+    let uses_hidden = "packages/web/test/hidden.test.ts";
+    fs::write(
+        r.join(".ignore"),
+        "packages/web/test/extra.test.ts\npackages/web/src/hidden.ts\n",
+    )
+    .unwrap();
+    fs::write(
+        r.join("packages/web/src/hidden.ts"),
+        "export const hidden = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        r.join(uses_hidden),
+        "import { expect, test } from \"vitest\";\nimport { hidden } from \
+         \"../src/hidden\";\n\ntest(\"hidden\", () => {\n  expect(hidden).toBe(1);\n});\n",
+    )
+    .unwrap();
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-m", "hidden files", "--quiet"]);
+
+    fs::write(
+        r.join("packages/web/src/hidden.ts"),
+        "export const hidden = 2;\n",
+    )
+    .unwrap();
+    let selected = affected(r, &["--base", "HEAD"]);
+    assert_selects(&selected, &[uses_hidden], &[VITEST_FORMAT, VITEST_TITLE]);
+
+    git(r, &["checkout", "--", "."]);
+    fs::write(
+        r.join(new_test),
+        "import { expect, test } from \"vitest\";\nimport { formatCount } from \
+         \"../src/format\";\n\ntest(\"one\", () => {\n  expect(formatCount(1)).toBe(\"1 \
+         item\");\n});\n",
+    )
+    .unwrap();
+    let selected = affected(r, &["--base", "HEAD"]);
+    assert_selects(&selected, &[new_test], &[uses_hidden, VITEST_FORMAT]);
 }
 
 #[cfg(unix)]
@@ -1027,7 +1199,7 @@ fn assert_climb_assumed(files: &[(&str, &str)], changed: &str, test: &str) {
     let text = stdout(&output);
     assert!(
         text.contains("a directory another package finds from its own location")
-            && text.contains("also in the init of an imported package"),
+            && text.contains("os.Chdir in the init of an imported package"),
         "{text}"
     );
 }
@@ -1386,6 +1558,639 @@ func TestShared(t *testing.T) {
         "shared/defaults.json",
         "services/billing/inited/deep/deep_test.go",
     );
+}
+
+// Known gaps of Go tests that read a file through a relative path (each test
+// below passes under `go test`). They are ignored until the gap is closed.
+
+/// `os.ReadFile("../shared/defaults.json")` after `TestMain` in another file
+/// of the package moved to `services/`: the literal path is resolved from the
+/// package directory, where it names nothing, and no computed read is left
+/// that `--strict` could open.
+#[cfg(unix)]
+#[test]
+fn go_literal_read_after_chdir_in_the_test_main_of_a_sibling_file() {
+    assert_climb_selects(
+        &[
+            (
+                "services/billing/moved/main_test.go",
+                r#"package moved
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if err := os.Chdir("../.."); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+"#,
+            ),
+            (
+                "services/billing/moved/moved_test.go",
+                r#"package moved
+
+import (
+	"os"
+	"testing"
+)
+
+func TestShared(t *testing.T) {
+	if _, err := os.ReadFile("../shared/defaults.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/defaults.json",
+        "services/billing/moved/moved_test.go",
+    );
+}
+
+/// `t.Chdir` in the test itself, then a literal relative read: the read is
+/// taken from where the test moved, and `--explain` says why it is selected.
+#[cfg(unix)]
+#[test]
+fn go_literal_read_after_t_chdir_in_the_same_test() {
+    let files: &[(&str, &str)] = &[(
+        "services/billing/tchdir/tchdir_test.go",
+        r#"package tchdir
+
+import (
+	"os"
+	"testing"
+)
+
+func TestShared(t *testing.T) {
+	t.Chdir("../..")
+	if _, err := os.ReadFile("../shared/defaults.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+    )];
+    let test = "services/billing/tchdir/tchdir_test.go";
+    assert_climb_selects(files, "shared/defaults.json", test);
+    let dir = climb_fixture_with(files);
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "shared/defaults.json",
+            "--explain",
+            test,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("shared/defaults.json") && text.contains("tchdir_test.go:9"),
+        "{text}"
+    );
+}
+
+/// A literal read that does not climb, after `os.Chdir` to the repository
+/// root in a sibling file: `shared/x.json` is no file of the package, and the
+/// package assumption does not hold it there.
+#[cfg(unix)]
+#[test]
+fn go_plain_literal_read_after_chdir_to_the_root_in_a_sibling_file() {
+    assert_climb_selects(
+        &[
+            ("shared/x.json", "{}\n"),
+            (
+                "services/billing/rooted/main_test.go",
+                r#"package rooted
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if err := os.Chdir("../../.."); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+"#,
+            ),
+            (
+                "services/billing/rooted/rooted_test.go",
+                r#"package rooted
+
+import (
+	"os"
+	"testing"
+)
+
+func TestShared(t *testing.T) {
+	if _, err := os.ReadFile("shared/x.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/x.json",
+        "services/billing/rooted/rooted_test.go",
+    );
+}
+
+/// `t.Chdir(t.TempDir())`: what the test reads after it is below a temporary
+/// directory, no repository file. The literal reads of the package stay taken
+/// from the package directory.
+#[cfg(unix)]
+#[test]
+fn go_chdir_into_a_temporary_directory_keeps_literal_reads_exact() {
+    let files: &[(&str, &str)] = &[
+        ("shared/x.json", "{}\n"),
+        (
+            "services/billing/tmpwd/tmpwd_test.go",
+            r#"package tmpwd
+
+import (
+	"os"
+	"testing"
+)
+
+func TestTemp(t *testing.T) {
+	if _, err := os.ReadFile("testdata/in.json"); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("out.json", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+        ),
+        ("services/billing/tmpwd/testdata/in.json", "{}\n"),
+    ];
+    let dir = climb_fixture_with(files);
+    let test = "services/billing/tmpwd/tmpwd_test.go";
+    let selected = affected(dir.path(), &["--changed", "shared/x.json", "--strict"]);
+    assert_selects(&selected, &[], &[test]);
+    let selected = affected(
+        dir.path(),
+        &["--changed", "services/billing/tmpwd/testdata/in.json"],
+    );
+    assert_selects(&selected, &[test], &[]);
+}
+
+/// `turbo trace lint` lists a Go file that changes the working directory, with
+/// what it leaves to other packages; a `Chdir` into a temporary directory is
+/// none.
+#[cfg(unix)]
+#[test]
+fn lint_lists_a_go_file_that_changes_the_working_directory() {
+    let dir = climb_fixture_with(&[
+        (
+            "services/billing/moved/main_test.go",
+            "package moved\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) \
+             {\n\tif err := os.Chdir(\"../..\"); err != nil \
+             {\n\t\tpanic(err)\n\t}\n\tos.Exit(m.Run())\n}\n",
+        ),
+        (
+            "services/billing/tmpwd/tmpwd_test.go",
+            "package tmpwd\n\nimport \"testing\"\n\nfunc TestTemp(t *testing.T) \
+             {\n\tt.Chdir(t.TempDir())\n}\n",
+        ),
+    ]);
+    let output = trace(dir.path(), &["lint"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("services/billing/moved/main_test.go:9")
+            && text.contains("go-working-directory")
+            && text.contains("still held to that package"),
+        "{text}"
+    );
+    assert!(!text.contains("tmpwd_test.go"), "{text}");
+}
+
+/// `"../../../shared/app." + env + ".yaml"`: the climbing string ends inside
+/// the file name. Its place is compared as a directory or as a stem before an
+/// extension, so `shared/app.staging.yaml` is not at it.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_completed_within_its_last_segment() {
+    assert_climb_selects(
+        &[
+            ("shared/app.staging.yaml", "a: 1\n"),
+            (
+                "services/billing/prefix/prefix_test.go",
+                r#"package prefix
+
+import (
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	env := "staging"
+	if _, err := config.Load("../../../shared/app." + env + ".yaml"); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/app.staging.yaml",
+        "services/billing/prefix/prefix_test.go",
+    );
+}
+
+/// `"../../../schema" + ".json"`: the rest of the climbing string is one
+/// segment. A shape of one segment names no file by its stem, so the string
+/// gets no places at all.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_of_one_segment_completed_with_an_extension() {
+    assert_climb_selects(
+        &[
+            ("schema.json", "{}\n"),
+            (
+                "services/billing/stem/stem_test.go",
+                r#"package stem
+
+import (
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestSchema(t *testing.T) {
+	base := "../../../schema"
+	for _, ext := range []string{".json"} {
+		if _, err := config.Load(base + ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+"#,
+            ),
+        ],
+        "schema.json",
+        "services/billing/stem/stem_test.go",
+    );
+}
+
+/// `base + "_golden.json"`, the base a climbing string in a package that also
+/// holds a string that only climbs: the shape anywhere, continued too.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_completed_with_a_suffix_where_the_base_can_move() {
+    assert_climb_selects(
+        &[
+            ("shared/case_golden.json", "{}\n"),
+            (
+                "services/billing/golden/golden_test.go",
+                r#"package golden
+
+import (
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+const root = "../.."
+
+func TestGolden(t *testing.T) {
+	base := filepath.Join(root, "../shared/case")
+	if _, err := config.Load(base + "_golden.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/case_golden.json",
+        "services/billing/golden/golden_test.go",
+    );
+}
+
+/// The base is the package's own location raised by two directories, found by
+/// a helper in another file of the same package. The location is followed, so
+/// its `".."` arguments are not kept as a string that only climbs, and the
+/// package is not marked.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_on_the_location_of_a_sibling_file() {
+    assert_climb_selects(
+        &[
+            (
+                "services/billing/located/help_test.go",
+                r#"package located
+
+import (
+	"path/filepath"
+	"runtime"
+)
+
+// servicesDir is the services directory, from this file.
+func servicesDir() string {
+	_, file, _, _ := runtime.Caller(0)
+	return filepath.Join(filepath.Dir(file), "..", "..")
+}
+"#,
+            ),
+            (
+                "services/billing/located/located_test.go",
+                r#"package located
+
+import (
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	path := filepath.Join(servicesDir(), "../shared/defaults.json")
+	if _, err := config.Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/defaults.json",
+        "services/billing/located/located_test.go",
+    );
+}
+
+/// The upward search for `go.mod` written with `filepath.Dir` in the clauses
+/// of the `for` statement: only a call in the loop's body counts as a call in
+/// a loop.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_after_dir_calls_in_a_for_clause() {
+    assert_climb_selects(
+        &[(
+            "services/billing/walked/a/b/c/walked_test.go",
+            r#"package c
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func moduleRoot(t *testing.T) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for d := wd; d != filepath.Dir(d); d = filepath.Dir(d) {
+		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
+			return d
+		}
+	}
+	t.Fatal("no go.mod")
+	return ""
+}
+
+func TestShared(t *testing.T) {
+	path := filepath.Join(moduleRoot(t), "../../shared/defaults.json")
+	if _, err := config.Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+        )],
+        "shared/defaults.json",
+        "services/billing/walked/a/b/c/walked_test.go",
+    );
+}
+
+/// A loop over a table written in its header on several lines: the table's
+/// brace ends its line, so it is taken for the loop's body and the body is not.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_after_a_dir_loop_over_a_table_literal() {
+    assert_climb_selects(
+        &[(
+            "services/billing/tabled/a/b/tabled_test.go",
+            r#"package b
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ n int }{
+		{1}, {2}, {3},
+	} {
+		_ = step
+		dir = filepath.Dir(dir)
+	}
+	if _, err := config.Load(filepath.Join(dir, "../../shared/defaults.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+        )],
+        "shared/defaults.json",
+        "services/billing/tabled/a/b/tabled_test.go",
+    );
+}
+
+/// The climbing base is a constant of another file of the package that also
+/// names a directory (`"../../../fixtures"`): only a string that climbs and
+/// names nothing marks the package.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_on_a_climbing_directory_constant_of_a_sibling_file() {
+    assert_climb_selects(
+        &[
+            (
+                "services/billing/sibling/paths.go",
+                "package sibling\n\n// Fixtures is the fixtures directory, from this \
+                 package.\nconst Fixtures = \"../../../fixtures\"\n",
+            ),
+            (
+                "services/billing/sibling/sibling_test.go",
+                r#"package sibling
+
+import (
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	if _, err := config.Load(filepath.Join(Fixtures, "../shared/defaults.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/defaults.json",
+        "services/billing/sibling/sibling_test.go",
+    );
+}
+
+/// The upward search for `go.mod` is a loop of `filepath.Dir` calls in another
+/// file of the package: the loop keeps the plain mark only for its own file.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_after_a_dir_loop_in_a_sibling_file() {
+    assert_climb_selects(
+        &[
+            (
+                "services/billing/rooted/a/b/root_test.go",
+                r#"package b
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func moduleRoot(t *testing.T) string {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+"#,
+            ),
+            (
+                "services/billing/rooted/a/b/rooted_test.go",
+                r#"package b
+
+import (
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	path := filepath.Join(moduleRoot(t), "../../shared/defaults.json")
+	if _, err := config.Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+            ),
+        ],
+        "shared/defaults.json",
+        "services/billing/rooted/a/b/rooted_test.go",
+    );
+}
+
+/// The base is a directory below the working directory that is a link to a
+/// directory elsewhere in the repository: the path stays below the working
+/// directory by its spelling, and the file is elsewhere.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_on_a_linked_directory_below_the_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_go_climb", dir.path()).unwrap();
+    let package = dir.path().join("services/billing/linked");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("linked_test.go"),
+        r#"package linked
+
+import (
+	"path/filepath"
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	dir := filepath.Join("data", "cases")
+	if _, err := config.Load(filepath.Join(dir, "../defaults.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../../../shared", package.join("data")).unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    let test = "services/billing/linked/linked_test.go";
+    let strict = affected(
+        dir.path(),
+        &["--changed", "shared/defaults.json", "--strict"],
+    );
+    assert_selects(&strict, &[test], &[]);
+    let selected = affected(dir.path(), &["--changed", "shared/defaults.json"]);
+    assert_selects(&selected, &[test], &[]);
+}
+
+/// A climbing string whose place is a link (`services/billing/shared` leads to
+/// `vendor/shared`): the place it spells is not where it reads.
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_through_a_linked_place() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_go_climb", dir.path()).unwrap();
+    let package = dir.path().join("services/billing/placed");
+    fs::create_dir_all(&package).unwrap();
+    fs::create_dir_all(dir.path().join("vendor/shared")).unwrap();
+    fs::write(dir.path().join("vendor/shared/x.json"), "{}\n").unwrap();
+    fs::write(
+        package.join("placed_test.go"),
+        r#"package placed
+
+import (
+	"testing"
+
+	"example.com/billing/config"
+)
+
+func TestShared(t *testing.T) {
+	if _, err := config.Load("../shared/x.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "../../vendor/shared",
+        dir.path().join("services/billing/shared"),
+    )
+    .unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    let test = "services/billing/placed/placed_test.go";
+    let strict = affected(
+        dir.path(),
+        &["--changed", "vendor/shared/x.json", "--strict"],
+    );
+    assert_selects(&strict, &[test], &[]);
+    let selected = affected(dir.path(), &["--changed", "vendor/shared/x.json"]);
+    assert_selects(&selected, &[test], &[]);
 }
 
 /// `--strict` opens a read with a computed path: every test that has one is
@@ -2003,6 +2808,236 @@ fn the_graph_travels_through_the_turbo_cache() {
     assert!(!stderr(&output).contains("restored"), "{}", stderr(&output));
 }
 
+/// A remote cache that holds the artifacts of the local cache directory
+/// `cache`, read-only: `HEAD` and `GET /v8/artifacts/<key>` answer for each of
+/// them, and everything else is a 404 (also the batched existence query, as on
+/// a server without that endpoint).
+#[cfg(unix)]
+fn remote_cache_of(cache: &Path) -> httpmock::MockServer {
+    let server = httpmock::MockServer::start();
+    server.mock(|when, then| {
+        when.path("/v8/artifacts/status");
+        then.status(200)
+            .json_body(serde_json::json!({"status": "enabled"}));
+    });
+    for name in cached_artifacts(cache) {
+        let key = name.strip_suffix(".tar.zst").unwrap().to_owned();
+        let body = fs::read(cache.join(&name)).unwrap();
+        server.mock(|when, then| {
+            when.path(format!("/v8/artifacts/{key}"));
+            then.status(200).body(body);
+        });
+    }
+    server
+}
+
+/// Every `transport.graph` below `root` (the packed graph's name while it is
+/// fetched or put), outside `.git`.
+#[cfg(unix)]
+fn transport_files(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                if entry.file_name() != ".git" {
+                    walk(root, &path, out);
+                }
+            } else if entry.file_name() == "transport.graph" {
+                out.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A test that reads every entry of the repository root: any change selects
+/// it, also a file added at the root or below `.turbo`.
+#[cfg(unix)]
+const JEST_ROOT: &str = "packages/app/test/root.test.js";
+
+/// The `trace_jest` fixture as a repository that does not ignore `.turbo`,
+/// with [`JEST_ROOT`], committed on `main`.
+#[cfg(unix)]
+fn fixture_without_dot_turbo_ignored() -> tempfile::TempDir {
+    let dir = fixture("trace_jest");
+    fs::write(dir.path().join(".gitignore"), "node_modules/\n.npmrc\n").unwrap();
+    fs::write(
+        dir.path().join(JEST_ROOT),
+        "const { readdirSync, readFileSync } = require('fs');\nconst { join } = \
+         require('path');\nconst root = join(__dirname, '../../..');\ntest('root', () => {\n  for \
+         (const name of readdirSync(root)) {\n    readFileSync(join(root, name));\n  }\n});\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "root listing"]);
+    dir
+}
+
+/// The selection of `turbo trace <args>` with `env`, which must succeed, and
+/// its stderr.
+#[cfg(unix)]
+#[track_caller]
+fn selected(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Vec<String>, String) {
+    let output = trace_with_env(dir, args, env);
+    assert!(output.status.success(), "{}", stderr(&output));
+    (
+        stdout(&output).lines().map(str::to_owned).collect(),
+        stderr(&output),
+    )
+}
+
+/// The graph of the merge base comes from the remote cache into the graph
+/// directory, is installed, and is gone afterwards: the packed graph is in no
+/// place of the working tree, and is no change of the repository, which here
+/// does not ignore `.turbo`.
+#[cfg(unix)]
+#[test]
+fn the_graph_from_the_remote_cache_is_installed_and_is_not_a_change() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cache = scratch.path().join("turbo-cache");
+    let none = Vec::<String>::new();
+
+    // CI on `main` builds the graph and puts it into the cache.
+    let main = fixture_without_dot_turbo_ignored();
+    let (tests, err) = selected(
+        main.path(),
+        &[
+            "affected",
+            "--base",
+            "HEAD",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ],
+        &[("CI", "1")],
+    );
+    assert!(err.contains("put the graph of"), "{err}");
+    assert_eq!(tests, none);
+    assert_eq!(transport_files(main.path()), none);
+
+    // The same artifacts in a remote cache, and a fresh clone that reads only
+    // that cache, on a branch with a commit that changes no file.
+    let server = remote_cache_of(&cache);
+    let api = server.base_url();
+    let remote = [
+        ("TURBO_API", api.as_str()),
+        ("TURBO_TOKEN", "token"),
+        ("TURBO_TEAM", "team"),
+    ];
+    let fresh = scratch.path().join("fresh");
+    clone(main.path(), &fresh);
+    git(&fresh, &["checkout", "--quiet", "-b", "feature"]);
+    git(
+        &fresh,
+        &["commit", "--quiet", "--allow-empty", "-m", "nothing"],
+    );
+    let args = ["affected", "--base", "main", "--cache=remote:r"];
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, none, "{err}");
+    assert_eq!(transport_files(&fresh), none);
+    assert!(err.contains("restored the graph of"), "{err}");
+    // A second run in the same checkout finds the graph.
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, none, "{err}");
+    assert!(!err.contains("restored"), "{err}");
+
+    // A packed graph that an interrupted run left in the graph directory is
+    // no change either.
+    fs::write(fresh.join(".turbo/trace/transport.graph"), "left behind\n").unwrap();
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, none, "{err}");
+}
+
+/// What the graph's transport writes into turbo's local cache directory is no
+/// change of a repository that does not ignore `.turbo`: the entry CI puts
+/// there, and the entry a fetch from the remote cache leaves there.
+#[cfg(unix)]
+#[test]
+fn the_cache_entries_of_the_graph_are_not_a_change() {
+    let none = Vec::<String>::new();
+    let main = fixture_without_dot_turbo_ignored();
+    let args = ["affected", "--base", "HEAD"];
+    let (tests, err) = selected(main.path(), &args, &[("CI", "1")]);
+    assert!(err.contains("put the graph of"), "{err}");
+    assert_eq!(tests, none);
+    let cache = main.path().join(".turbo/cache");
+    assert_eq!(cached_artifacts(&cache).len(), 1);
+    // The cache entry is there now, untracked.
+    let (tests, err) = selected(main.path(), &args, &[("CI", "1")]);
+    assert_eq!(tests, none, "{err}");
+
+    // A fresh clone fetches from the remote cache, and the local cache takes
+    // the entry before the changes are read.
+    let server = remote_cache_of(&cache);
+    let api = server.base_url();
+    let remote = [
+        ("TURBO_API", api.as_str()),
+        ("TURBO_TOKEN", "token"),
+        ("TURBO_TEAM", "team"),
+    ];
+    let scratch = tempfile::tempdir().unwrap();
+    let fresh = scratch.path().join("fresh");
+    clone(main.path(), &fresh);
+    git(&fresh, &["checkout", "--quiet", "-b", "feature"]);
+    git(
+        &fresh,
+        &["commit", "--quiet", "--allow-empty", "-m", "nothing"],
+    );
+    let args = ["affected", "--base", "main", "--cache=local:rw,remote:r"];
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert!(err.contains("restored the graph of"), "{err}");
+    assert_eq!(cached_artifacts(&fresh.join(".turbo/cache")).len(), 1);
+    assert_eq!(tests, none, "{err}");
+
+    // Another file in the cache directory is a change.
+    fs::write(fresh.join(".turbo/cache/notes.txt"), "n\n").unwrap();
+    let (tests, _) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, [JEST_ROOT]);
+}
+
+/// A file of the repository that is named like a cache entry, in turbo's cache
+/// directory, is a file like any other: only the entries git does not track
+/// are left out of the changes.
+#[cfg(unix)]
+#[test]
+fn a_tracked_file_named_like_a_cache_entry_is_a_change() {
+    let none = Vec::<String>::new();
+    let main = fixture_without_dot_turbo_ignored();
+    let entry = ".turbo/cache/0123456789abcdef-meta.json";
+    let args = ["affected", "--base", "main"];
+    git(main.path(), &["checkout", "--quiet", "-b", "feature"]);
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, none, "{err}");
+
+    // Untracked, it is an entry the cache wrote.
+    fs::create_dir_all(main.path().join(".turbo/cache")).unwrap();
+    fs::write(main.path().join(entry), "{}\n").unwrap();
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, none, "{err}");
+
+    // Added to the index, and committed, it is a file of the repository.
+    git(main.path(), &["add", "-f", entry]);
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, [JEST_ROOT], "{err}");
+    git(main.path(), &["commit", "--quiet", "-m", "a fixture"]);
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, [JEST_ROOT], "{err}");
+
+    // Tracked at the base only (the branch removed it), and written again: the
+    // file of the base changed.
+    git(main.path(), &["checkout", "--quiet", "main"]);
+    git(main.path(), &["merge", "--quiet", "--ff-only", "feature"]);
+    git(main.path(), &["checkout", "--quiet", "feature"]);
+    git(main.path(), &["rm", "--quiet", entry]);
+    git(main.path(), &["commit", "--quiet", "-m", "no fixture"]);
+    fs::create_dir_all(main.path().join(".turbo/cache")).unwrap();
+    fs::write(main.path().join(entry), "{\"changed\": true}\n").unwrap();
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, [JEST_ROOT], "{err}");
+}
+
 /// A package whose runner the trace does not cover (mocha): its test task runs
 /// whole, and says so.
 #[cfg(unix)]
@@ -2103,4 +3138,1598 @@ fn tests_takes_only_the_frameworks_it_supports() {
     }
     let selected = affected(dir.path(), &["--changed", JEST_MUL, "--tests", "jest"]);
     assert_selects(&selected, &[JEST_MUL], &[JEST_ADD]);
+}
+
+/// pytest is no framework `turbo trace` lists tests of: a task that starts it
+/// runs whole, and says so (also when every framework is asked for).
+#[cfg(unix)]
+#[test]
+fn a_pytest_task_runs_whole() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    json["scripts"]["test"] = "pytest".into();
+    fs::write(&math, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "pytest"]);
+    let selection = affected_json(dir.path(), &["--changed", "packages/app/src/greet.js"]);
+    assert_eq!(selection.uncovered, ["math#test"]);
+}
+
+/// turbo's native packages (`experimentalCargoWorkspaces`,
+/// `experimentalPythonWorkspaces`): a crate's tests are those of the crate's
+/// `test` task, and the `test` task of a uv project that declares pytest runs
+/// whole.
+#[cfg(unix)]
+#[test]
+fn native_packages_have_their_test_tasks() {
+    let dir = fixture("cargo_monorepo");
+    fs::create_dir_all(dir.path().join("crates/lib-a/tests")).unwrap();
+    fs::write(
+        dir.path().join("crates/lib-a/tests/it.rs"),
+        "#[test]\nfn it() {}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "a test"]);
+    let selection = affected_json(dir.path(), &["--changed", "crates/lib-a/src/lib.rs"]);
+    assert_eq!(
+        selection
+            .tests
+            .get("crates/lib-a/tests/it.rs")
+            .map(String::as_str),
+        Some("lib-a#test"),
+        "{:?}",
+        selection.tests
+    );
+    assert!(selection.uncovered.is_empty(), "{:?}", selection.uncovered);
+
+    let dir = fixture("uv_monorepo");
+    let app = dir.path().join("python/py-app/pyproject.toml");
+    fs::write(
+        &app,
+        fs::read_to_string(&app).unwrap() + "\n[dependency-groups]\ndev = [\"pytest\"]\n",
+    )
+    .unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "pytest"]);
+    let selection = affected_json(
+        dir.path(),
+        &["--changed", "python/py-app/src/py_app/__init__.py"],
+    );
+    assert_eq!(selection.uncovered, ["py-app#test"]);
+}
+
+// ---------------------------------------------------------------------------
+// Gate on: package scripts that start `go test` (`trace_go_scripts`).
+//
+// Each service's `test` script starts `go test` another way: `cd app && go
+// test ./...` (`billing`), `go -C engine test -race ./...` (`search`),
+// `gotestsum … -- -tags=integration ./...` (`queue`, with a module of its own
+// in `tools`), `go test ./one/... ./two/...` over a `go.work` (`batch`), a
+// shell script file (`mail`) and one without an extension (`ops`). The root's
+// `test` script is `turbo run test`, and `tools/lint` is a module in the root
+// package.
+
+/// One selected test of `--json`: its package, its task (empty: none) and the
+/// type of its reason.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    package: String,
+    task: String,
+    reason: String,
+}
+
+#[cfg(unix)]
+fn row(package: &str, task: &str, reason: &str) -> Row {
+    Row {
+        package: package.to_owned(),
+        task: task.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// `turbo trace affected --json <args>`: the selected tests by path.
+#[cfg(unix)]
+fn affected_rows(dir: &Path, args: &[&str]) -> BTreeMap<String, Row> {
+    let mut words = vec!["affected", "--json"];
+    words.extend_from_slice(args);
+    let output = trace(dir, &words);
+    assert!(
+        output.status.success(),
+        "turbo trace {words:?} failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["uncoveredTasks"]["length"], 0, "{json}");
+    json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().unwrap().to_owned(),
+                Row {
+                    package: item["package"].as_str().unwrap().to_owned(),
+                    task: item["task"].as_str().unwrap_or_default().to_owned(),
+                    reason: item["reason"]["__typename"].as_str().unwrap().to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn rows(expected: &[(&str, Row)]) -> BTreeMap<String, Row> {
+    expected
+        .iter()
+        .map(|(path, r)| ((*path).to_owned(), row(&r.package, &r.task, &r.reason)))
+        .collect()
+}
+
+/// Replaces `from` with `to` in the file at `rel`, which has it once.
+#[cfg(unix)]
+fn edit(root: &Path, rel: &str, from: &str, to: &str) {
+    let path = root.join(rel);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches(from).count(), 1, "{rel}: {from}");
+    fs::write(&path, text.replace(from, to)).unwrap();
+}
+
+/// A Go test belongs to turbo's package around it, and its task is the script
+/// of that package that starts it: also where the script runs `go test` in a
+/// directory below the package, which is the Go module.
+#[cfg(unix)]
+#[test]
+fn a_go_test_has_the_task_of_the_script_that_starts_it() {
+    let dir = fixture("trace_go_scripts");
+    for (changed, test, package) in [
+        (
+            "services/billing/app/invoice/invoice.go",
+            "services/billing/app/invoice/invoice_test.go",
+            "billing",
+        ),
+        (
+            "services/search/engine/index/index.go",
+            "services/search/engine/index/index_test.go",
+            "search",
+        ),
+        (
+            "services/queue/worker/worker.go",
+            "services/queue/worker/worker_test.go",
+            "queue",
+        ),
+        (
+            "services/batch/two/two.go",
+            "services/batch/two/two_test.go",
+            "batch",
+        ),
+        (
+            "services/mail/smtp/smtp.go",
+            "services/mail/smtp/smtp_test.go",
+            "mail",
+        ),
+        // A script file that is not read command by command: its text names
+        // `go test`.
+        ("services/ops/ops.go", "services/ops/ops_test.go", "ops"),
+    ] {
+        assert_eq!(
+            affected_rows(dir.path(), &["--changed", changed]),
+            rows(&[(
+                test,
+                row(package, &format!("{package}#test"), "FileChanged")
+            )]),
+            "{changed}"
+        );
+        // The filter keeps the tests of the package it names.
+        assert_eq!(
+            affected(dir.path(), &["--changed", changed, "--filter", package]),
+            BTreeSet::from([test.to_owned()]),
+            "{changed}"
+        );
+    }
+    // `./...` stays in its module: no script starts the tests of the module
+    // below the package's.
+    assert_eq!(
+        affected_rows(dir.path(), &["--changed", "services/queue/tools/tools.go"]),
+        rows(&[(
+            "services/queue/tools/tools_test.go",
+            row("queue", "", "FileChanged")
+        )])
+    );
+    // The root's `turbo run test` starts the scripts of the other packages:
+    // their tests are not the root script's, and no script tests the module in
+    // the root package.
+    assert_eq!(
+        affected_rows(dir.path(), &["--changed", "tools/lint/lint.go"]),
+        rows(&[("tools/lint/lint_test.go", row("//", "", "FileChanged"))])
+    );
+}
+
+/// A script whose text changed can run its tests another way: every test it
+/// starts is selected, and no test of another script.
+#[cfg(unix)]
+#[test]
+fn a_changed_script_selects_the_tests_it_starts() {
+    let dir = fixture("trace_go_scripts");
+    let changed = |package: &str| row(package, &format!("{package}#test"), "TaskChanged");
+    for (package, from, to, tests) in [
+        (
+            "billing",
+            "go test ./...",
+            "go test -race ./...",
+            [
+                "services/billing/app/billing_test.go",
+                "services/billing/app/invoice/invoice_test.go",
+            ],
+        ),
+        (
+            "search",
+            "-race",
+            "-race -count=1",
+            [
+                "services/search/engine/index/index_test.go",
+                "services/search/engine/search_test.go",
+            ],
+        ),
+        (
+            "queue",
+            "-tags=integration",
+            "-tags=integration,slow",
+            [
+                "services/queue/queue_test.go",
+                "services/queue/worker/worker_test.go",
+            ],
+        ),
+        (
+            "batch",
+            "go test",
+            "go test -short",
+            [
+                "services/batch/one/one_test.go",
+                "services/batch/two/two_test.go",
+            ],
+        ),
+        (
+            "mail",
+            "./scripts/test.sh",
+            "./scripts/test.sh --verbose",
+            [
+                "services/mail/mail_test.go",
+                "services/mail/smtp/smtp_test.go",
+            ],
+        ),
+    ] {
+        let manifest = format!("services/{package}/package.json");
+        edit(dir.path(), &manifest, from, to);
+        let expected = rows(&[(tests[0], changed(package)), (tests[1], changed(package))]);
+        assert_eq!(
+            affected_rows(dir.path(), &["--base", "HEAD"]),
+            expected,
+            "{package}"
+        );
+        // Without a base revision to compare with, the scripts of a changed
+        // manifest count as changed (a test next to the manifest is selected
+        // as a reader of its directory already).
+        git(dir.path(), &["checkout", "--quiet", "--", &manifest]);
+        let selected = affected_rows(dir.path(), &["--changed", &manifest]);
+        assert_eq!(
+            selected.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "{package}"
+        );
+        assert!(
+            selected
+                .values()
+                .all(|r| r.task == format!("{package}#test")),
+            "{package}: {selected:?}"
+        );
+    }
+
+    // Another field of the manifest starts no test differently.
+    edit(
+        dir.path(),
+        "services/billing/package.json",
+        "\"version\": \"1.0.0\"",
+        "\"version\": \"1.0.1\"",
+    );
+    assert_eq!(
+        affected_rows(dir.path(), &["--base", "HEAD"]),
+        BTreeMap::new()
+    );
+    git(dir.path(), &["checkout", "--quiet", "--", "."]);
+
+    // The shell script file a script runs is the script's command too.
+    edit(
+        dir.path(),
+        "services/mail/scripts/test.sh",
+        "go test ./...",
+        "go test -race ./...",
+    );
+    assert_eq!(
+        affected_rows(dir.path(), &["--base", "HEAD"]),
+        rows(&[
+            ("services/mail/mail_test.go", changed("mail")),
+            ("services/mail/smtp/smtp_test.go", changed("mail")),
+        ])
+    );
+}
+
+/// The same for a JavaScript runner: `jest` that becomes `jest --ci`.
+#[cfg(unix)]
+#[test]
+fn a_changed_jest_script_selects_the_tests_it_starts() {
+    let dir = fixture("trace_jest");
+    edit(
+        dir.path(),
+        "packages/math/package.json",
+        "\"test\": \"jest\"",
+        "\"test\": \"jest --ci\"",
+    );
+    let changed = row("math", "math#test", "TaskChanged");
+    assert_eq!(
+        affected_rows(dir.path(), &["--base", "HEAD"]),
+        rows(&[
+            (JEST_ADD, row("math", "math#test", "TaskChanged")),
+            (JEST_MUL, changed),
+        ])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The Node.js test runner (`node --test`).
+
+const NODE_ADD: &str = "packages/math/test/add.test.js";
+const NODE_MUL: &str = "packages/math/test/mul.test.js";
+const NODE_INDEX: &str = "packages/math/src/index_test.js";
+const NODE_SLUG: &str = "packages/text/src/slug.test.ts";
+const NODE_TITLE: &str = "packages/text/src/nested/title.test.ts";
+const NODE_SLUG_E2E: &str = "packages/text/e2e/slug.spec.ts";
+const NODE_BUILT: &str = "packages/built/src/id.test.ts";
+const NODE_COMPUTED: &str = "packages/computed/test/one.test.js";
+
+/// The selection of the Node.js test runner fixture without the files it
+/// always lists: the tests of the two packages whose runs are not mapped.
+#[cfg(unix)]
+fn node_selection(dir: &Path, args: &[&str]) -> JsonSelection {
+    let mut selection = affected_json(dir, args);
+    for always in [NODE_BUILT, NODE_COMPUTED] {
+        assert!(
+            selection.tests.remove(always).is_some(),
+            "{always} is not listed: {:?}",
+            selection.tests
+        );
+    }
+    selection
+}
+
+#[cfg(unix)]
+fn expect_tests(selection: &JsonSelection, expected: &[(&str, &str)]) {
+    let got: Vec<(&str, &str)> = selection
+        .tests
+        .iter()
+        .map(|(path, task)| (path.as_str(), task.as_str()))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+/// A run without file arguments takes the runner's default patterns below the
+/// package, a run with a quoted glob the files the glob names: each file is a
+/// test with a verdict of its own, of the task whose script names it.
+#[cfg(unix)]
+#[test]
+fn node_test_files_are_the_tests_of_the_script_that_names_them() {
+    let dir = fixture("trace_node_test");
+    let selection = node_selection(dir.path(), &["--changed", "packages/math/src/mul.js"]);
+    expect_tests(
+        &selection,
+        &[(NODE_INDEX, "math#test"), (NODE_MUL, "math#test")],
+    );
+    let selection = node_selection(dir.path(), &["--changed", "packages/text/src/slug.ts"]);
+    expect_tests(
+        &selection,
+        &[
+            (NODE_SLUG_E2E, "text#test:e2e"),
+            (NODE_SLUG, "text#test"),
+            (NODE_HEADING, "web#test"),
+        ],
+    );
+    let selection = node_selection(dir.path(), &["--changed", "packages/text/src/title.ts"]);
+    expect_tests(&selection, &[(NODE_TITLE, "text#test")]);
+    // The tasks of the mapped runs are covered.
+    assert_eq!(selection.uncovered, ["built#test", "computed#test"]);
+    // The framework has a name for `--tests`.
+    let selected = affected(
+        dir.path(),
+        &[
+            "--changed",
+            "packages/math/src/add.js",
+            "--tests",
+            "node-test",
+        ],
+    );
+    assert_selects(&selected, &[NODE_ADD, NODE_MUL, NODE_INDEX], &[NODE_SLUG]);
+}
+
+/// What a run loads before every test (`--import`), the env file it reads and
+/// a test's snapshot file are inputs of the tests of that run, and of no test
+/// of another run of the package.
+#[cfg(unix)]
+#[test]
+fn node_test_preloads_env_files_and_snapshots_are_inputs() {
+    let dir = fixture("trace_node_test");
+    // A module the preload imports.
+    let selection = node_selection(dir.path(), &["--changed", "packages/text/test/locale.mjs"]);
+    expect_tests(
+        &selection,
+        &[(NODE_TITLE, "text#test"), (NODE_SLUG, "text#test")],
+    );
+    let selection = node_selection(dir.path(), &["--changed", "packages/text/test/setup.mjs"]);
+    expect_tests(
+        &selection,
+        &[(NODE_TITLE, "text#test"), (NODE_SLUG, "text#test")],
+    );
+    let selected = affected(dir.path(), &["--changed", "packages/text/.env.test"]);
+    assert_selects(&selected, &[NODE_TITLE, NODE_SLUG], &[NODE_ADD]);
+    let selection = node_selection(
+        dir.path(),
+        &["--changed", "packages/text/src/slug.test.ts.snapshot"],
+    );
+    expect_tests(&selection, &[(NODE_SLUG, "text#test")]);
+}
+
+/// The command of a script that starts tests is part of how they run: an edit
+/// of the script selects the tests the script runs, and no test of another
+/// package.
+#[cfg(unix)]
+#[test]
+fn an_edited_test_script_selects_the_tests_it_runs() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &math,
+        manifest.replace("\"test\": \"jest\"", "\"test\": \"jest --runInBand\""),
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--base", "HEAD"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_MUL], &[JEST_GREET]);
+}
+
+/// A runner started as a file of `node` (`node ./node_modules/.bin/jest`) is
+/// no run of the Node.js test runner: no file becomes a `node-test` test, and
+/// the script's task is not reported as one that starts it.
+#[cfg(unix)]
+#[test]
+fn a_runner_started_as_a_node_script_is_no_node_test_run() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    fs::write(
+        &math,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"test\": \"node ./node_modules/.bin/jest\"",
+        ),
+    )
+    .unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "jest as a node script"],
+    );
+    let output = trace(dir.path(), &["affected", "--changed", JEST_MUL, "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{json}");
+    assert_eq!(items[0]["path"], JEST_MUL);
+    assert_eq!(items[0]["framework"], "jest", "{json}");
+    assert_eq!(json["uncoveredTasks"]["length"], 0, "{json}");
+}
+
+/// The text of the script is how its tests run: an edit selects the tests of
+/// that run.
+#[cfg(unix)]
+#[test]
+fn node_test_script_edit_selects_the_tests_of_the_run() {
+    let dir = fixture("trace_node_test");
+    let text = dir.path().join("packages/text/package.json");
+    let manifest = fs::read_to_string(&text).unwrap();
+    assert!(manifest.contains("--test-reporter spec"), "{manifest}");
+    fs::write(
+        &text,
+        manifest.replace("--test-reporter spec", "--test-reporter dot"),
+    )
+    .unwrap();
+    let selection = node_selection(dir.path(), &["--base", "HEAD"]);
+    expect_tests(
+        &selection,
+        &[(NODE_TITLE, "text#test"), (NODE_SLUG, "text#test")],
+    );
+}
+
+/// A run whose files are build outputs (`tsc && node --test dist/...`) or are
+/// named by the environment is not mapped to files: its task runs whole, and
+/// the files that look like its tests are always listed.
+#[cfg(unix)]
+#[test]
+fn node_test_runs_that_are_not_mapped_run_whole() {
+    let dir = fixture("trace_node_test");
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/add.js",
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let uncovered: Vec<(&str, &str)> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["task"].as_str().unwrap(),
+                t["description"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let why = "starts the Node.js test runner in a way the trace cannot map to test files";
+    assert_eq!(uncovered, [("built#test", why), ("computed#test", why)]);
+    for path in [NODE_BUILT, NODE_COMPUTED] {
+        let item = json["affectedTests"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["path"] == path)
+            .unwrap_or_else(|| panic!("{path} is not listed: {json}"));
+        assert_eq!(item["reason"]["__typename"], "UnknownTest", "{item}");
+    }
+
+    // The same files named from another task's output directory, with no build in
+    // the script itself: none of them is a test the trace knows.
+    let built = dir.path().join("packages/built/package.json");
+    let manifest = fs::read_to_string(&built).unwrap();
+    fs::write(
+        &built,
+        manifest.replace("tsc -p tsconfig.json && node --test", "node --test"),
+    )
+    .unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "test after build"],
+    );
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/add.js",
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let built = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task"] == "built#test")
+        .unwrap_or_else(|| panic!("built#test is covered: {json}"));
+    assert!(
+        built["description"]
+            .as_str()
+            .unwrap()
+            .contains("names no source file the trace knows as a test"),
+        "{built}"
+    );
+}
+
+/// A root jest config whose default patterns also match the files of a
+/// `node --test` run: the files are tests of both runners. The run's task is
+/// the one named for them, and it is covered by the Node.js test runner's
+/// tests alone: a selection of jest tests only cannot speak for it.
+#[cfg(unix)]
+#[test]
+fn node_test_files_that_jest_also_claims_keep_the_task_of_their_run() {
+    let dir = fixture("trace_node_test");
+    fs::write(dir.path().join("jest.config.js"), "module.exports = {};\n").unwrap();
+    let root = dir.path().join("package.json");
+    let manifest = fs::read_to_string(&root).unwrap();
+    fs::write(
+        &root,
+        manifest.replace(
+            "\"private\": true,",
+            "\"private\": true,\n  \"scripts\": { \"test:jest\": \"jest\" },",
+        ),
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a root jest config"],
+    );
+    let selection = affected_json(dir.path(), &["--changed", "packages/math/src/mul.js"]);
+    assert_eq!(
+        selection.tests[NODE_MUL], "math#test",
+        "{:?}",
+        selection.tests
+    );
+    assert_eq!(selection.tests[NODE_INDEX], "math#test");
+    assert!(!selection.tests.contains_key(NODE_ADD));
+    assert_eq!(selection.uncovered, ["built#test", "computed#test"]);
+    // Asked for jest alone, the run's task is not covered.
+    let selection = affected_json(
+        dir.path(),
+        &["--changed", "packages/math/src/mul.js", "--tests", "jest"],
+    );
+    assert!(
+        selection.tests.contains_key(NODE_MUL),
+        "{:?}",
+        selection.tests
+    );
+    assert!(
+        selection.uncovered.contains(&"math#test".to_owned()),
+        "{:?}",
+        selection.uncovered
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The framework of an item.
+
+/// The items of a `--json` document as (path, framework, task).
+#[cfg(unix)]
+fn framework_items(dir: &Path, args: &[&str]) -> Vec<(String, String, String)> {
+    let mut words = vec!["affected", "--json"];
+    words.extend_from_slice(args);
+    let output = trace(dir, &words);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    assert_eq!(json["affectedTests"]["length"], items.len());
+    items
+        .iter()
+        .map(|item| {
+            assert!(item.get("framework").is_some(), "no framework key: {item}");
+            let text = |key: &str| item[key].as_str().unwrap_or("-").to_owned();
+            (text("path"), text("framework"), text("task"))
+        })
+        .collect()
+}
+
+/// Every item says which framework's run takes the file as a test; a file no
+/// framework lists has none.
+#[cfg(unix)]
+#[test]
+fn json_items_name_their_framework() {
+    let dir = fixture("trace_jest");
+    let items = framework_items(dir.path(), &["--changed", JEST_MUL]);
+    assert_eq!(
+        items,
+        [(
+            JEST_MUL.to_owned(),
+            "jest".to_owned(),
+            "math#test".to_owned()
+        )]
+    );
+    let dir = fixture("trace_vitest");
+    let items = framework_items(dir.path(), &["--changed", VITEST_CLAMP]);
+    assert_eq!(
+        items,
+        [(
+            VITEST_CLAMP.to_owned(),
+            "vitest".to_owned(),
+            "core#test".to_owned()
+        )]
+    );
+    let dir = fixture("trace_node_test");
+    let items = framework_items(dir.path(), &["--changed", "packages/text/src/title.ts"]);
+    let item = |path: &str, framework: &str, task: &str| {
+        (path.to_owned(), framework.to_owned(), task.to_owned())
+    };
+    assert_eq!(
+        items,
+        [
+            item(NODE_BUILT, "-", "built#test"),
+            item(NODE_COMPUTED, "-", "computed#test"),
+            item(NODE_TITLE, "node-test", "text#test"),
+        ]
+    );
+    // `--explain` says it too.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/text/src/title.ts",
+            "--explain",
+            NODE_TITLE,
+            NODE_SLUG,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert_eq!(
+        text.matches("  a test of: node-test\n").count(),
+        2,
+        "{text}"
+    );
+}
+
+/// A file that two frameworks take is one item per framework, each with the
+/// task of that framework's run, and one line in text mode: a consumer that
+/// starts one runner filters the items by `framework`.
+#[cfg(unix)]
+#[test]
+fn a_file_two_frameworks_take_is_one_item_per_framework() {
+    let dir = fixture("trace_node_test");
+    fs::write(dir.path().join("jest.config.js"), "module.exports = {};\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a root jest config"],
+    );
+    let items = framework_items(dir.path(), &["--changed", NODE_MUL]);
+    let item = |path: &str, framework: &str, task: &str| {
+        (path.to_owned(), framework.to_owned(), task.to_owned())
+    };
+    assert_eq!(
+        items,
+        [
+            item(NODE_MUL, "jest", "-"),
+            item(NODE_MUL, "node-test", "math#test"),
+        ]
+    );
+    let selected = trace(dir.path(), &["affected", "--changed", NODE_MUL]);
+    assert_eq!(stdout(&selected), format!("{NODE_MUL}\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Bins that forward their arguments.
+
+const NODE_HEADING: &str = "packages/web/src/heading.test.ts";
+const VITEST_LABEL: &str = "packages/ui/test/label.test.ts";
+
+/// A first-party bin that starts the program named by its first argument with
+/// the rest is a prefix of the command: `tool-run node --test ...` and
+/// `tool-run vitest run` are the runs behind it, and their tasks are covered.
+#[cfg(unix)]
+#[test]
+fn a_bin_that_forwards_its_arguments_is_a_prefix_of_the_command() {
+    let dir = fixture("trace_node_test");
+    let selection = node_selection(dir.path(), &["--changed", "packages/web/src/heading.ts"]);
+    expect_tests(&selection, &[(NODE_HEADING, "web#test")]);
+    assert_eq!(selection.uncovered, ["built#test", "computed#test"]);
+    let selection = node_selection(dir.path(), &["--changed", "packages/ui/src/label.ts"]);
+    expect_tests(&selection, &[(VITEST_LABEL, "ui#test")]);
+
+    // A bin that picks the program itself is no prefix: nothing says what it
+    // starts.
+    let bin = dir.path().join("packages/tool-run/bin/run.mjs");
+    let source = fs::read_to_string(&bin).unwrap();
+    assert!(source.contains("spawnSync(program, rest,"), "{source}");
+    fs::write(
+        &bin,
+        source.replace(
+            "spawnSync(program, rest,",
+            "spawnSync(program === 'test' ? 'node' : program, rest,",
+        ),
+    )
+    .unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "the bin picks the program"],
+    );
+    let selection = node_selection(dir.path(), &["--changed", "packages/web/src/heading.ts"]);
+    expect_tests(&selection, &[(NODE_HEADING, "")]);
+    // No task is known to start the run the script names: its file has no verdict
+    // to rely on, and is listed on every change.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/add.js",
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let heading = json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"] == NODE_HEADING)
+        .unwrap_or_else(|| panic!("{NODE_HEADING} is not listed: {json}"));
+    assert_eq!(heading["reason"]["__typename"], "UnknownTest", "{heading}");
+}
+
+// ---------------------------------------------------------------------------
+// The source of a bin that a test script runs.
+
+/// A first-party bin that a test script runs is part of how the script runs
+/// its tests: a change of the bin's source (its entry file, or a file of its
+/// package that the entry imports) selects the tests of the scripts that run
+/// it, and no other test.
+#[cfg(unix)]
+#[test]
+fn the_source_of_a_bin_a_test_script_runs_selects_the_tests_of_the_script() {
+    // A bin that forwards to the runner named first.
+    let dir = fixture("trace_node_test");
+    let selection = node_selection(dir.path(), &["--changed", "packages/tool-run/bin/run.mjs"]);
+    expect_tests(
+        &selection,
+        &[(VITEST_LABEL, "ui#test"), (NODE_HEADING, "web#test")],
+    );
+
+    // A bin that wraps jest.
+    let dir = fixture("trace_jest");
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "packages/jest-ci/package.json",
+        "{\n  \"name\": \"jest-ci\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"bin\": \
+         { \"jest-ci\": \"./bin/jest-ci.js\" }\n}\n",
+    );
+    write(
+        "packages/jest-ci/bin/jest-ci.js",
+        "#!/usr/bin/env node\nconst { spawnSync } = require('node:child_process');\n\nconst { \
+         flags } = require('../src/flags.js');\n\nconst result = spawnSync('jest', [...flags, \
+         ...process.argv.slice(2)], { stdio: 'inherit' });\nprocess.exit(result.status ?? 1);\n",
+    );
+    write(
+        "packages/jest-ci/src/flags.js",
+        "module.exports = { flags: ['--ci'] };\n",
+    );
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &math,
+        manifest
+            .replace("\"test\": \"jest\"", "\"test\": \"jest-ci\"")
+            .replace(
+                "\"jest\": \"29.7.0\"",
+                "\"jest\": \"29.7.0\",\n    \"jest-ci\": \"*\"",
+            ),
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "a jest wrapper"]);
+    for changed in [
+        "packages/jest-ci/src/flags.js",
+        "packages/jest-ci/bin/jest-ci.js",
+    ] {
+        let selection = affected_json(dir.path(), &["--changed", changed]);
+        expect_tests(
+            &selection,
+            &[(JEST_ADD, "math#test"), (JEST_MUL, "math#test")],
+        );
+    }
+}
+
+/// What can change a `node --test` run from outside its command line: the
+/// environment, env files, an `.npmrc`, a build before the run, files that
+/// share a process, a bin in front of the runner. Each case asks that the
+/// change runs the test: the test is selected, or its task is among those
+/// that run whole.
+#[cfg(unix)]
+mod node_test_inputs_outside_the_command_line {
+    use super::*;
+
+    const ADD: &str = "packages/math/test/add.test.js";
+    const HEADING: &str = "packages/web/src/heading.test.ts";
+
+    fn put(dir: &Path, rel: &str, text: &str) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn commit(dir: &Path) {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "--quiet", "-m", "probe"]);
+    }
+
+    /// The manifest of `packages/math` with these scripts (JSON members).
+    fn math_scripts(dir: &Path, scripts: &str) {
+        put(
+            dir,
+            "packages/math/package.json",
+            &format!(
+                r#"{{ "name": "math", "version": "1.0.0", "private": true, "type": "module", "exports": "./src/index.js", "scripts": {{ {scripts} }} }}"#
+            ),
+        );
+    }
+
+    /// Whether a change of `changed` runs `test`: it is selected, or `task`
+    /// runs whole.
+    fn runs(dir: &Path, changed: &str, test: &str, task: &str) -> bool {
+        let selection = affected_json(dir, &["--changed", changed]);
+        selection.tests.contains_key(test) || selection.uncovered.iter().any(|t| t == task)
+    }
+
+    #[test]
+    fn npmrc_node_options_preload() {
+        let dir = fixture("trace_node_test");
+        put(dir.path(), ".gitignore", "node_modules/\n.turbo\ndist/\n");
+        put(dir.path(), ".npmrc", "node-options=--require ./pre.cjs\n");
+        put(dir.path(), "packages/math/pre.cjs", "globalThis.pre = 1;\n");
+        commit(dir.path());
+        assert!(runs(dir.path(), "packages/math/pre.cjs", ADD, "math#test"));
+    }
+
+    #[test]
+    fn tsx_tsconfig_path_variable() {
+        let dir = fixture("trace_node_test");
+        math_scripts(
+            dir.path(),
+            r#""test": "TSX_TSCONFIG_PATH=tsconfig.alt.json tsx --test""#,
+        );
+        put(
+            dir.path(),
+            "packages/math/tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "@impl/*": ["./src/*"] } } }"#,
+        );
+        put(
+            dir.path(),
+            "packages/math/tsconfig.alt.json",
+            r#"{ "compilerOptions": { "paths": { "@impl/*": ["./alt/*"] } } }"#,
+        );
+        put(
+            dir.path(),
+            "packages/math/src/value.ts",
+            "export const value = 1;\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/alt/value.ts",
+            "export const value = 2;\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/test/alias.test.ts",
+            "import test from 'node:test';\nimport { value } from '@impl/value';\ntest('alias', \
+             () => { if (value !== 2) throw new Error('value'); });\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/math/alt/value.ts",
+            "packages/math/test/alias.test.ts",
+            "math#test"
+        ));
+    }
+
+    #[test]
+    fn node_path_variable() {
+        let dir = fixture("trace_node_test");
+        math_scripts(dir.path(), r#""test": "NODE_PATH=lib node --test""#);
+        put(
+            dir.path(),
+            "packages/math/lib/shared.cjs",
+            "module.exports = 1;\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/test/path.test.cjs",
+            "const test = require('node:test');\nrequire('shared.cjs');\ntest('path', () => {});\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/math/lib/shared.cjs",
+            "packages/math/test/path.test.cjs",
+            "math#test"
+        ));
+    }
+
+    #[test]
+    fn exported_node_options_preload() {
+        let dir = fixture("trace_node_test");
+        math_scripts(
+            dir.path(),
+            r#""test": "export NODE_OPTIONS=\"--import ./pre.mjs\" && node --test""#,
+        );
+        put(dir.path(), "packages/math/pre.mjs", "globalThis.pre = 1;\n");
+        commit(dir.path());
+        assert!(runs(dir.path(), "packages/math/pre.mjs", ADD, "math#test"));
+    }
+
+    #[test]
+    fn env_file_node_options_preload() {
+        let dir = fixture("trace_node_test");
+        math_scripts(dir.path(), r#""test": "node --env-file=.env.test --test""#);
+        put(
+            dir.path(),
+            "packages/math/.env.test",
+            "NODE_OPTIONS=--import ./pre.mjs\n",
+        );
+        put(dir.path(), "packages/math/pre.mjs", "globalThis.pre = 1;\n");
+        commit(dir.path());
+        assert!(runs(dir.path(), "packages/math/pre.mjs", ADD, "math#test"));
+    }
+
+    #[test]
+    fn dotenv_wrapper_env_file() {
+        let dir = fixture("trace_node_test");
+        math_scripts(
+            dir.path(),
+            r#""test": "dotenv -e .env.test -- node --test""#,
+        );
+        put(dir.path(), "packages/math/.env.test", "MODE=test\n");
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/math/.env.test",
+            ADD,
+            "math#test"
+        ));
+    }
+
+    #[test]
+    fn isolation_none_shares_one_process() {
+        let dir = fixture("trace_node_test");
+        math_scripts(dir.path(), r#""test": "node --test --test-isolation=none""#);
+        put(
+            dir.path(),
+            "packages/math/src/state.js",
+            "globalThis.shared = 1;\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/test/a-sets.test.js",
+            "import test from 'node:test';\nimport '../src/state.js';\ntest('sets', () => {});\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/test/b-reads.test.js",
+            "import test from 'node:test';\ntest('reads', () => { if (globalThis.shared !== 1) \
+             throw new Error('shared'); });\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/math/src/state.js",
+            "packages/math/test/b-reads.test.js",
+            "math#test"
+        ));
+    }
+
+    #[test]
+    fn custom_reporter_file() {
+        let dir = fixture("trace_node_test");
+        math_scripts(
+            dir.path(),
+            r#""test": "node --test --test-reporter ./reporter.mjs""#,
+        );
+        put(
+            dir.path(),
+            "packages/math/reporter.mjs",
+            "export default async function* reporter(source) { for await (const event of source) \
+             { void event; } }\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/math/reporter.mjs",
+            ADD,
+            "math#test"
+        ));
+    }
+
+    /// `packages/math` with a TypeScript source whose compiled copy
+    /// (`dist/cases/test/shape.js`) the default patterns take, and no source
+    /// file of that test the patterns name.
+    fn compiled_test(dir: &Path, scripts: &str) {
+        math_scripts(dir, scripts);
+        put(
+            dir,
+            "packages/math/tsconfig.json",
+            r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src", "jsx": "react-jsx" }, "include": ["src"] }"#,
+        );
+        put(
+            dir,
+            "packages/math/src/value.ts",
+            "export const value = 1;\n",
+        );
+        put(
+            dir,
+            "packages/math/src/cases/test/shape.tsx",
+            "import test from 'node:test';\nimport { value } from '../../value';\ntest('shape', \
+             () => { if (value !== 1) throw new Error('value'); });\n",
+        );
+    }
+
+    #[test]
+    fn compiled_tests_of_a_build_the_task_depends_on() {
+        let dir = fixture("trace_node_test");
+        compiled_test(
+            dir.path(),
+            r#""build": "tsc -p tsconfig.json", "test": "node --test""#,
+        );
+        put(
+            dir.path(),
+            "turbo.json",
+            r#"{ "tasks": { "build": { "outputs": ["dist/**"] }, "test": { "dependsOn": ["build"] } } }"#,
+        );
+        commit(dir.path());
+        let selection = affected_json(dir.path(), &["--changed", "packages/math/src/value.ts"]);
+        assert!(
+            selection.uncovered.iter().any(|t| t == "math#test"),
+            "math#test is covered and nothing is selected: {:?}",
+            selection.tests
+        );
+    }
+
+    #[test]
+    fn compiled_tests_of_a_pretest_script() {
+        let dir = fixture("trace_node_test");
+        compiled_test(
+            dir.path(),
+            r#""pretest": "tsc -p tsconfig.json", "test": "node --test""#,
+        );
+        commit(dir.path());
+        let selection = affected_json(dir.path(), &["--changed", "packages/math/src/value.ts"]);
+        assert!(
+            selection.uncovered.iter().any(|t| t == "math#test"),
+            "math#test is covered and nothing is selected: {:?}",
+            selection.tests
+        );
+    }
+
+    #[test]
+    fn linked_test_file() {
+        let dir = fixture("trace_node_test");
+        put(
+            dir.path(),
+            "packages/math/shared/cases.js",
+            "import test from 'node:test';\nimport './dep.js';\ntest('cases', () => {});\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/shared/dep.js",
+            "export default 1;\n",
+        );
+        std::os::unix::fs::symlink(
+            "../shared/cases.js",
+            dir.path().join("packages/math/test/cases.js"),
+        )
+        .unwrap();
+        commit(dir.path());
+        let selection = affected_json(dir.path(), &["--changed", "packages/math/shared/dep.js"]);
+        assert!(
+            selection.tests.contains_key("packages/math/test/cases.js")
+                || selection
+                    .tests
+                    .contains_key("packages/math/shared/cases.js")
+                || selection.uncovered.iter().any(|t| t == "math#test"),
+            "{:?}",
+            selection.tests
+        );
+    }
+
+    #[test]
+    fn forwarding_bin_sets_a_preload() {
+        let dir = fixture("trace_node_test");
+        put(
+            dir.path(),
+            "packages/tool-run/bin/run.mjs",
+            "#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport path \
+             from 'node:path';\nprocess.env.NODE_OPTIONS = '--import ' + \
+             path.join(import.meta.dirname, '../hooks/pre.mjs');\nconst result = \
+             spawnSync(process.argv[2], process.argv.slice(3), { stdio: 'inherit' \
+             });\nprocess.exit(result.status ?? 1);\n",
+        );
+        put(
+            dir.path(),
+            "packages/tool-run/hooks/pre.mjs",
+            "globalThis.pre = 1;\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/tool-run/hooks/pre.mjs",
+            HEADING,
+            "web#test"
+        ));
+    }
+
+    #[test]
+    fn forwarding_bin_reads_an_env_file() {
+        let dir = fixture("trace_node_test");
+        put(
+            dir.path(),
+            "packages/tool-run/bin/run.mjs",
+            "#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport fs from \
+             'node:fs';\nconst env = { ...process.env };\nfor (const line of \
+             fs.readFileSync('.env.test', 'utf8').split('\\n')) {\n  const [key, value] = \
+             line.split('=');\n  if (key) env[key] = value;\n}\nconst [program, ...rest] = \
+             process.argv.slice(2);\nconst result = spawnSync(program, rest, { stdio: 'inherit', \
+             env });\nprocess.exit(result.status ?? 1);\n",
+        );
+        put(dir.path(), "packages/web/.env.test", "MODE=test\n");
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/web/.env.test",
+            HEADING,
+            "web#test"
+        ));
+    }
+
+    #[test]
+    fn forwarding_bin_thirteenth_file() {
+        let dir = fixture("trace_node_test");
+        put(
+            dir.path(),
+            "packages/tool-run/bin/run.mjs",
+            "#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { \
+             environment } from '../src/m1.mjs';\nconst [program, ...rest] = \
+             process.argv.slice(2);\nconst result = spawnSync(program, rest, { stdio: 'inherit', \
+             env: environment() });\nprocess.exit(result.status ?? 1);\n",
+        );
+        for i in 1..13 {
+            put(
+                dir.path(),
+                &format!("packages/tool-run/src/m{i}.mjs"),
+                &format!("export {{ environment }} from './m{}.mjs';\n", i + 1),
+            );
+        }
+        put(
+            dir.path(),
+            "packages/tool-run/src/m13.mjs",
+            "export const environment = () => ({ ...process.env, TOOL_RUN: '1' });\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/tool-run/src/m2.mjs",
+            HEADING,
+            "web#test"
+        ));
+        assert!(runs(
+            dir.path(),
+            "packages/tool-run/src/m13.mjs",
+            HEADING,
+            "web#test"
+        ));
+    }
+
+    #[test]
+    fn tests_filter_keeps_items_of_other_frameworks() {
+        let dir = fixture("trace_node_test");
+        put(dir.path(), "jest.config.js", "module.exports = {};\n");
+        commit(dir.path());
+        for (asked, other) in [("jest", "node-test"), ("node-test", "jest")] {
+            let output = trace(
+                dir.path(),
+                &[
+                    "affected",
+                    "--json",
+                    "--tests",
+                    asked,
+                    "--changed",
+                    "packages/math/src/add.js",
+                ],
+            );
+            assert!(output.status.success(), "{}", stderr(&output));
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let items = json["affectedTests"]["items"].as_array().unwrap();
+            assert!(
+                items.iter().any(|i| i["framework"] == asked),
+                "no {asked} item: {json}"
+            );
+            assert!(
+                !items.iter().any(|i| i["framework"] == other),
+                "--tests {asked} lists an item of {other}: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_snapshot_path() {
+        let dir = fixture("trace_node_test");
+        math_scripts(dir.path(), r#""test": "node --import ./snap.mjs --test""#);
+        put(
+            dir.path(),
+            "packages/math/snap.mjs",
+            "import { snapshot } from 'node:test';\nimport path from \
+             'node:path';\nsnapshot.setResolveSnapshotPath((file) => \
+             path.join(path.dirname(file), '__snapshots__', path.basename(file) + '.snap'));\n",
+        );
+        put(
+            dir.path(),
+            "packages/math/test/__snapshots__/add.test.js.snap",
+            "exports[`add 1`] = `3`;\n",
+        );
+        commit(dir.path());
+        assert!(runs(
+            dir.path(),
+            "packages/math/test/__snapshots__/add.test.js.snap",
+            ADD,
+            "math#test"
+        ));
+    }
+}
+
+// `--for-runners`: the selection as the runner plugins read it.
+
+/// `turbo trace affected <args>` with `--json` and with `--for-runners`: the
+/// second document, after checking that it says what the first says.
+/// `dirs` names the directory of each package of the fixture.
+#[cfg(unix)]
+#[track_caller]
+fn for_runners(dir: &Path, args: &[&str], dirs: &[(&str, &str)]) -> serde_json::Value {
+    let run = |flag: &'static str| {
+        let output = trace(dir, &[&["affected", flag][..], args].concat());
+        assert!(output.status.success(), "{flag}: {}", stderr(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let json = run("--json");
+    let doc = run("--for-runners");
+    assert_eq!(
+        doc.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "version",
+            "runAll",
+            "runWhole",
+            "files",
+            "unselected",
+            "total"
+        ]
+    );
+    assert_eq!(doc["version"], 1);
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    let paths: Vec<&serde_json::Value> = items.iter().map(|item| &item["path"]).collect();
+    assert_eq!(
+        doc["files"].as_array().unwrap().iter().collect::<Vec<_>>(),
+        paths
+    );
+    let all = |item: &serde_json::Value| item["reason"]["__typename"] == "AllTestsChanged";
+    assert_eq!(doc["runAll"], items.iter().any(all), "{json}");
+    assert_eq!(doc["runAll"], !items.is_empty() && items.iter().all(all));
+    let whole: BTreeSet<String> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            let package = task["package"].as_str().unwrap();
+            let (_, dir) = dirs.iter().find(|(name, _)| *name == package).unwrap();
+            // The root package's directory is the prefix of every path.
+            if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            }
+        })
+        .collect();
+    assert_eq!(
+        doc["runWhole"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        whole.iter().collect::<Vec<_>>()
+    );
+    let unselected = doc["unselected"].as_array().unwrap();
+    assert!(
+        unselected.iter().all(|path| !paths.contains(&path)),
+        "{doc}"
+    );
+    assert_eq!(doc["total"], paths.len() + unselected.len());
+    doc
+}
+
+#[cfg(unix)]
+const JEST_DIRS: &[(&str, &str)] = &[("math", "packages/math"), ("app", "packages/app")];
+
+#[cfg(unix)]
+#[test]
+fn for_runners_lists_the_selected_and_the_unselected_tests() {
+    let dir = fixture("trace_jest");
+    let args = ["--changed", "packages/math/src/mul.js"];
+    let doc = for_runners(dir.path(), &args, JEST_DIRS);
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "version": 1,
+            "runAll": false,
+            "runWhole": [],
+            "files": [JEST_TOTAL, JEST_MUL],
+            "unselected": [JEST_GREET, JEST_ADD],
+            "total": 4,
+        })
+    );
+    // One line, and the same bytes on a second run.
+    let bytes = |_| {
+        trace(
+            dir.path(),
+            &[&["affected", "--for-runners"][..], &args].concat(),
+        )
+        .stdout
+    };
+    let first = bytes(());
+    assert_eq!(first.iter().filter(|b| **b == b'\n').count(), 1);
+    assert_eq!(first, bytes(()));
+
+    // `--filter` narrows both lists: the plugins keep the tests of the other
+    // packages, which are in neither.
+    let doc = for_runners(
+        dir.path(),
+        &[&args[..], &["--filter", "app"]].concat(),
+        JEST_DIRS,
+    );
+    assert_eq!(doc["files"], serde_json::json!([JEST_TOTAL]));
+    assert_eq!(doc["unselected"], serde_json::json!([JEST_GREET]));
+
+    // It is an output format of its own.
+    for other in ["--json", "--explain"] {
+        let output = trace(dir.path(), &["affected", "--for-runners", other, JEST_MUL]);
+        assert!(!output.status.success(), "{other}");
+    }
+}
+
+/// Every test must run: another root `turbo.json`, and a base that cannot be
+/// read. The files and the total are still there.
+#[cfg(unix)]
+#[test]
+fn for_runners_says_when_every_test_runs() {
+    let dir = fixture("trace_jest");
+    fs::copy(
+        dir.path().join("turbo.json"),
+        dir.path().join("custom-turbo.json"),
+    )
+    .unwrap();
+    for args in [
+        &[
+            "--changed",
+            JEST_MUL,
+            "--root-turbo-json",
+            "custom-turbo.json",
+        ][..],
+        &["--base", "no-such-ref"][..],
+    ] {
+        let doc = for_runners(dir.path(), args, JEST_DIRS);
+        assert_eq!(doc["runAll"], true, "{args:?}");
+        assert_eq!(
+            doc["files"],
+            serde_json::json!([JEST_GREET, JEST_TOTAL, JEST_ADD, JEST_MUL])
+        );
+        assert_eq!(doc["unselected"], serde_json::json!([]));
+        assert_eq!(doc["total"], 4);
+    }
+}
+
+/// A task of a runner the trace does not cover: its package's directory runs
+/// whole, whatever the lists say about the files below it.
+#[cfg(unix)]
+#[test]
+fn for_runners_names_the_directory_of_an_uncovered_task() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    fs::write(&math, manifest.replace("\"jest\"", "\"mocha\"")).unwrap();
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_DIRS,
+    );
+    assert_eq!(doc["runWhole"], serde_json::json!(["packages/math/"]));
+    assert_eq!(doc["runAll"], false);
+}
+
+/// A task of the root package that the trace does not cover: the directory
+/// that runs whole is the repository, written as the empty prefix. A plugin
+/// then drops nothing, though the lists still say what was selected.
+#[cfg(unix)]
+#[test]
+fn for_runners_runs_everything_for_an_uncovered_task_of_the_root_package() {
+    let dir = fixture("trace_jest");
+    let root = dir.path().join("package.json");
+    let manifest = fs::read_to_string(&root).unwrap();
+    let scripts = "\"private\": true,\n  \"scripts\": { \"test\": \"mocha\" },";
+    fs::write(&root, manifest.replace("\"private\": true,", scripts)).unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        &[
+            ("//", ""),
+            ("math", "packages/math"),
+            ("app", "packages/app"),
+        ],
+    );
+    assert_eq!(doc["runWhole"], serde_json::json!([""]), "{doc}");
+    assert_eq!(doc["runAll"], false);
+    assert_eq!(doc["files"], serde_json::json!([JEST_GREET]));
+    assert_eq!(
+        doc["unselected"],
+        serde_json::json!([JEST_TOTAL, JEST_ADD, JEST_MUL])
+    );
+}
+
+/// A test the trace does not know (jest's defaults, no config) always runs:
+/// it is among the files, never among the unselected ones.
+#[cfg(unix)]
+#[test]
+fn for_runners_lists_an_unknown_test_as_a_file_to_run() {
+    let dir = fixture("trace_jest");
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--json",
+            "--changed",
+            "packages/app/src/greet.js",
+        ],
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let unknown: Vec<&str> = json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["reason"]["__typename"] == "UnknownTest")
+        .map(|item| item["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(unknown, [JEST_ADD, JEST_MUL], "{json}");
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_DIRS,
+    );
+    assert_eq!(
+        doc["files"],
+        serde_json::json!([JEST_GREET, JEST_ADD, JEST_MUL])
+    );
+    assert_eq!(doc["unselected"], serde_json::json!([JEST_TOTAL]));
+}
+
+/// The tests of several frameworks are in one list, and with `--tests` the
+/// packages of the other frameworks run whole.
+#[cfg(unix)]
+#[test]
+fn for_runners_lists_the_tests_of_every_framework_together() {
+    let dir = fixture("trace_polyglot");
+    let dirs = [
+        ("web", "apps/web"),
+        ("ledger", "services/ledger"),
+        ("rates", "crates/rates"),
+    ];
+    let args = ["--changed", "services/ledger/money/money.go"];
+    let doc = for_runners(dir.path(), &args, &dirs);
+    assert_eq!(doc["files"], serde_json::json!([POLY_BOOK, POLY_MONEY]));
+    let unselected: Vec<&str> = doc["unselected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    for other in [
+        POLY_PRICE,
+        POLY_GREETING,
+        POLY_RUST_UNIT,
+        POLY_RUST_INTEGRATION,
+    ] {
+        assert!(unselected.contains(&other), "{other}: {doc}");
+    }
+    let doc = for_runners(
+        dir.path(),
+        &[&args[..], &["--tests", "gotest"]].concat(),
+        &dirs,
+    );
+    assert_eq!(
+        doc["runWhole"],
+        serde_json::json!(["apps/web/", "crates/rates/"])
+    );
 }

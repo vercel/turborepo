@@ -101,7 +101,7 @@ fn check_prog(cmd: &'static str, args: &[&'static str]) -> Option<Provider> {
 fn copy_impl(s: &str, provider: &Provider) -> std::io::Result<()> {
     match provider {
         Provider::OSC52 => {
-            let mut stdout = std::io::stdout().lock();
+            let mut stdout = turborepo_stdio::stdout().lock();
             use std::io::Write;
             write!(
                 &mut stdout,

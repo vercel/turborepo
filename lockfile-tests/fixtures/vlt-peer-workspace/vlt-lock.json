@@ -1,0 +1,19 @@
+{
+  "lockfileVersion": 1,
+  "options": {
+    "registries": {
+      "npm": "https://registry.npmjs.org/"
+    }
+  },
+  "nodes": {
+    "~npm~is-odd@3.0.1": [0,"is-odd","sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==","https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz"],
+    "~npm~kind-of@6.0.3": [0,"kind-of","sha512-dcS1ul+9tmeD95T+x28/ehLgd9mENa3LsvDTtzm3vyBEO7RPptvAD+t44WVXaUjTBRcrpFeFlC8WCruUR456hw==","https://registry.npmjs.org/kind-of/-/kind-of-6.0.3.tgz"],
+    "~npm~left-pad@1.3.0": [1,"left-pad","sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==","https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"]
+  },
+  "edges": {
+    "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+    "workspace~packages+req kind-of": "peer ^6.0.3 ~npm~kind-of@6.0.3",
+    "workspace~packages+ui left-pad": "peerOptional ^1.3.0 ~npm~left-pad@1.3.0",
+    "~npm~is-odd@3.0.1 is-number": "prod ^6.0.0 workspace~packages+is-number"
+  }
+}

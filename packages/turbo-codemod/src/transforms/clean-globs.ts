@@ -69,6 +69,12 @@ function migrateConfig(config: SchemaV1) {
 }
 
 export function fixGlobPattern(pattern: string): string {
+  // A leading '!' negates the glob, it doesn't name a folder, so clean the
+  // rest of the pattern and leave the negation where it is
+  if (pattern.startsWith("!")) {
+    return `!${fixGlobPattern(pattern.slice(1))}`;
+  }
+
   let oldPattern = pattern;
   // For '../../app-store/**/**' and '**/**/result.json'
   // Collapse back-to-back doublestars '**/**' to a single doublestar '**'

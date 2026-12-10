@@ -1,9 +1,37 @@
 #![allow(clippy::unwrap_used)]
+// `turborepo-lsp daemon start` spawns a detached daemon whose stdio inheritance
+// hangs `Command::output()` on Windows.
+#![cfg(unix)]
 
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn lsp_binary() -> PathBuf {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_turborepo-lsp") {
+        return PathBuf::from(path);
+    }
+    // Cargo sets `CARGO_BIN_EXE_turborepo-lsp` at compile time, but on Linux
+    // `/bin/sh` (dash) in a managed `rustc` wrapper strips env vars whose names
+    // contain hyphens. Cargo places the built package binary next to the
+    // integration test's `deps/` directory.
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe
+        .parent()
+        .and_then(|deps| {
+            if deps.file_name().is_some_and(|name| name == "deps") {
+                deps.parent()
+            } else {
+                Some(deps)
+            }
+        })
+        .unwrap();
+    dir.join(format!("turborepo-lsp{}", std::env::consts::EXE_SUFFIX))
+}
 
 fn run_daemon(repo_root: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_turborepo-lsp"))
+    Command::new(lsp_binary())
         .current_dir(repo_root)
         .arg("daemon")
         .args(args)

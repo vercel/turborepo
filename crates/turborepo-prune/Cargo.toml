@@ -23,9 +23,13 @@ turborepo-microfrontends-config = { workspace = true }
 turborepo-package-watcher = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup" }
+turborepo-stdio = { workspace = true }
 turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-turbo-json = { workspace = true }
 turborepo-ui = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

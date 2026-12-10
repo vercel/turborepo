@@ -412,10 +412,20 @@ impl<'g, G: GraphView> Engine<'g, G> {
         q: &mut Vec<u32>,
         stop: impl FnMut(NodeId) -> bool,
     ) -> Option<NodeId> {
-        self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop)
+        self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop, false)
     }
 
     /// [`Engine::bfs_parents`] over the edges `filter` accepts.
+    ///
+    /// `own_tests`: `adj` is the reverse adjacency and the walk looks for the
+    /// entries a change reaches. An edge that only the tests of its source's
+    /// own package have ([`EdgeAttr::is_test`]) then carries the change to the
+    /// source for those tests alone: after everything else is reached, the
+    /// walk goes on from such a source up its module tree (`mod` and `embed`
+    /// edges) to the roots of the crates it is compiled into, and stops
+    /// there. What depends on one of those files another way is not reached
+    /// through them.
+    #[allow(clippy::too_many_arguments)]
     fn bfs_parents_with(
         &self,
         adj: &Adjacency,
@@ -424,8 +434,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
         parent: &mut [u32],
         q: &mut Vec<u32>,
         mut stop: impl FnMut(NodeId) -> bool,
+        own_tests: bool,
     ) -> Option<NodeId> {
         let all = filter.is_all();
+        // The sources of test-only edges, with the node each was reached from.
+        let mut own: Vec<(u32, u32)> = Vec::new();
         for s in seeds {
             if parent[s.index()] == NONE {
                 parent[s.index()] = s.0;
@@ -442,6 +455,39 @@ impl<'g, G: GraphView> Engine<'g, G> {
             let (targets, attrs) = adj.neighbors(NodeId(n));
             for (&t, &a) in targets.iter().zip(attrs) {
                 if parent[t as usize] == NONE && (all || filter.accepts(a)) {
+                    if own_tests && a.is_test() {
+                        own.push((t, n));
+                        continue;
+                    }
+                    parent[t as usize] = n;
+                    q.push(t);
+                    if stop(NodeId(t)) {
+                        return Some(NodeId(t));
+                    }
+                }
+            }
+        }
+        // Everything a change reaches whatever runs it is reached. What is left
+        // is reached as test code of its own crate.
+        let mut head = q.len();
+        for (t, n) in own {
+            if parent[t as usize] == NONE {
+                parent[t as usize] = n;
+                q.push(t);
+                if stop(NodeId(t)) {
+                    return Some(NodeId(t));
+                }
+            }
+        }
+        while head < q.len() {
+            let n = q[head];
+            head += 1;
+            let (targets, attrs) = adj.neighbors(NodeId(n));
+            for (&t, &a) in targets.iter().zip(attrs) {
+                if parent[t as usize] == NONE
+                    && matches!(a.kind(), RefKind::Mod | RefKind::Embed)
+                    && (all || filter.accepts(a))
+                {
                     parent[t as usize] = n;
                     q.push(t);
                     if stop(NodeId(t)) {
@@ -853,6 +899,10 @@ impl<'g, G: GraphView> Engine<'g, G> {
     ///    entries reached but not already affected get the policy's verdict,
     ///    with the nearest uncertain node as the reason. Covered uncertainties
     ///    never trigger it.
+    ///
+    /// Both walks take an edge that only the tests of its source's own package
+    /// have ([`EdgeAttr::is_test`]) for those tests alone: from the source up
+    /// its module tree, and no further. Build tasks are walked without that.
     pub fn affected(
         &self,
         changes: &ChangeSet,
@@ -906,6 +956,9 @@ impl<'g, G: GraphView> Engine<'g, G> {
 
         let mut parent = self.take_parents();
         let mut q = self.take_queue();
+        // A task is not the test of a crate: it has the test code of every
+        // crate it builds.
+        let own_tests = !task_mode;
         self.bfs_parents_with(
             rev,
             filter,
@@ -913,6 +966,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             &mut parent,
             &mut q,
             |_| false,
+            own_tests,
         );
         let reached_count = q.len();
         let cause_of: HashMap<u32, &Cause> = seeds.iter().map(|(n, c)| (n.0, c)).collect();
@@ -1014,6 +1068,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     &mut parent,
                     &mut q,
                     |_| false,
+                    own_tests,
                 );
                 for &n in &q {
                     let n = NodeId(n);

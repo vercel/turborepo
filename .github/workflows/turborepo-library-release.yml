@@ -17,12 +17,25 @@ jobs:
   preflight:
     name: Validate release source
     runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.validate.outputs.sha }}
     steps:
       - name: Require protected main
-        if: github.ref_name != github.event.repository.default_branch
+        if: github.ref_type != 'branch' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
           echo "::error::Library releases must run from the default branch."
           exit 1
+
+      - name: Record validated commit SHA
+        id: validate
+        env:
+          VALIDATED_SHA: ${{ github.sha }}
+        run: |
+          if [[ ! "$VALIDATED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit SHA: ${VALIDATED_SHA}"
+            exit 1
+          fi
+          echo "sha=${VALIDATED_SHA}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [preflight]
@@ -123,12 +136,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Homebrew dependencies
         if: runner.os == 'macOS'
-        run: brew install bash capnp
+        run: brew install bash
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
@@ -140,12 +154,6 @@ jobs:
       - name: Setup Node
         uses: ./.github/actions/setup-node
         if: ${{ !matrix.settings.install }}
-
-      - name: Setup capnproto
-        if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-capnproto
-        with:
-          use-cache: ${{ !matrix.settings.install }}
 
       - name: Setup toolchain
         run: ${{ matrix.settings.setup }}
@@ -172,7 +180,7 @@ jobs:
       id-token: write # Required for npm Trusted Publishing using OIDC
     env:
       NPM_CONFIG_PROVENANCE: "true"
-    needs: [build]
+    needs: [preflight, build]
     outputs:
       version: ${{ steps.version.outputs.version }}
       branch: ${{ steps.version.outputs.branch }}
@@ -180,6 +188,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -283,13 +292,13 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-    needs: [package]
+    needs: [preflight, package]
     if: ${{ !inputs.dry_run }}
     steps:
       - name: Checkout trusted release validator
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
 
       - name: Create, validate, and merge release PR

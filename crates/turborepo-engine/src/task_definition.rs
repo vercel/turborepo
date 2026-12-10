@@ -124,6 +124,8 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
             // positions, toolchain fan-out) and sets it afterward. See
             // `resolve_command_override`.
             command: None,
+            // Never from turbo.json: the run adds them to an inferred command.
+            added_args: Vec::new(),
         })
     }
 

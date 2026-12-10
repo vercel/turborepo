@@ -127,7 +127,7 @@ const CACHE_MAGIC: &[u8; 8] = b"DTXFACT\n";
 
 impl FactsCache {
     fn open(dir: Option<&Path>) -> FactsCache {
-        let path = dir.map(|d| d.join("xfile-facts"));
+        let path = dir.map(|d| d.join(turborepo_trace_store::cache_file::XFILE_FACTS));
         let mut old = HashMap::new();
         let head = Self::header();
         if let Some(buf) = path.as_ref().and_then(|p| std::fs::read(p).ok())
@@ -402,20 +402,21 @@ impl GraphWorld<'_> {
     /// in the order of their ids, each once.
     fn importers_from(&self, file: u32, sources: Vec<u32>) -> Vec<Importer> {
         let mut out: Vec<Importer> = Vec::new();
+        // A file may declare the same module many times, each declaration an
+        // importer of its own: a set, so that each answer costs one lookup
+        // whatever the file's size.
+        let mut seen: HashSet<Importer> = HashSet::new();
         for s in sources {
-            // The edges of one source are next to each other in `out`: a duplicate can only
-            // be among them.
-            let first = out.len();
             for &(to, at) in self.loads_of(s).iter() {
                 let imp = Importer { file: s, at };
-                if to == file && !out[first..].contains(&imp) {
+                if to == file && seen.insert(imp.clone()) {
                     out.push(imp);
                 }
             }
         }
         for s in self.derived.get(&file).into_iter().flatten() {
             let imp = Importer { file: *s, at: None };
-            if !out.contains(&imp) {
+            if seen.insert(imp.clone()) {
                 out.push(imp);
             }
         }
@@ -745,7 +746,9 @@ impl TraceFile {
         head.extend_from_slice(mode.as_bytes());
         head.extend_from_slice(&bind::file_steps().to_le_bytes());
         Some(TraceFile {
-            path: g.cache_dir()?.join("xfile-trace"),
+            path: g
+                .cache_dir()?
+                .join(turborepo_trace_store::cache_file::XFILE_TRACE),
             head,
         })
     }
@@ -1071,7 +1074,12 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
     } else {
         // Stored for this graph; or stored for the graph before an edit that changed no
         // file the run consulted, which makes it this graph's; or bound (replayed) now.
-        g.carried_patch("bound", key, carries_over, run)
+        g.carried_patch(
+            turborepo_trace_store::cache_file::DERIVED_BOUND,
+            key,
+            carries_over,
+            run,
+        )
     };
     if kept == Kept::Carried {
         turborepo_trace_core::timing::mark("bound: kept across the edit");
@@ -1086,7 +1094,7 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
         None => (vec![0; STATS], Vec::new()),
     };
     if stats && s[0] > 0 {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "bound: {} site file(s), facts of {} file(s) ({} extracted), {} dependenc(ies) on \
              suppliers, {} site(s) closed ({} record(s) dropped, {} edge(s) cut), {} open \
              record(s) on suppliers{}, {:.1} ms{}",
@@ -1286,7 +1294,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                         .iter()
                         .filter(|d| !matches!(d.value, DepValue::Open { .. }))
                         .count();
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "sink {}:{} {} {} {}: {} known, {} open; value {}",
                         g.path(NodeId(r)),
                         sink.line,
@@ -1325,20 +1333,20 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                         .filter(|k| k.0.starts_with("members:"))
                         .count();
                     if hubs > 0 {
-                        eprintln!("    open at {hubs} membership hub record(s)");
+                        turborepo_stdio::stderrln!("    open at {hubs} membership hub record(s)");
                     }
                     let rest: Vec<_> = groups
                         .iter()
                         .filter(|(k, _)| !k.0.starts_with("members:"))
                         .collect();
                     for ((file, what), n) in rest.iter().take(14) {
-                        eprintln!(
+                        turborepo_stdio::stderrln!(
                             "    open at {file} x{n}: {}",
                             what.chars().take(140).collect::<String>()
                         );
                     }
                     if rest.len() > 14 {
-                        eprintln!("    … and {} more", rest.len() - 14);
+                        turborepo_stdio::stderrln!("    … and {} more", rest.len() - 14);
                     }
                 }
             }
@@ -1360,18 +1368,20 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 by.entry(g.path(NodeId(r))).or_default()[3] += 1;
             }
             for (path, [known, open, closed, _]) in by {
-                eprintln!("site {path}: {known} known, {open} open, {closed} closed");
+                turborepo_stdio::stderrln!(
+                    "site {path}: {known} known, {open} open, {closed} closed"
+                );
             }
         }
         for &r in roots.iter().filter(|r| g.path(NodeId(**r)).contains(&part)) {
-            eprintln!("== facts of {}", g.path(NodeId(r)));
+            turborepo_stdio::stderrln!("== facts of {}", g.path(NodeId(r)));
             match world.facts(r) {
-                Some(f) => eprintln!("{}", show::facts(&f)),
-                None => eprintln!("none"),
+                Some(f) => turborepo_stdio::stderrln!("{}", show::facts(&f)),
+                None => turborepo_stdio::stderrln!("none"),
             }
             for e in g.out_edges(NodeId(r)) {
                 if e.attr.kind() != RefKind::Import {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "edge {} {:?} {:?} {:?} -> {}",
                         e.attr.kind().as_str(),
                         e.attr.flags(),
@@ -1382,10 +1392,15 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 }
             }
             for c in bound.closed.iter().filter(|c| c.file == r) {
-                eprintln!("closed site {:?} at {:?} open {}", c.site, c.at, c.open);
+                turborepo_stdio::stderrln!(
+                    "closed site {:?} at {:?} open {}",
+                    c.site,
+                    c.at,
+                    c.open
+                );
             }
             for t in bound.tables.iter().filter(|t| t.file == r) {
-                eprintln!("closed table {:?}", t.at);
+                turborepo_stdio::stderrln!("closed table {:?}", t.at);
             }
         }
         // `TURBO_TRACE_DEBUG_BIND_FACTS=<part of a path>`: the facts of every file the
@@ -1405,10 +1420,10 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 .collect();
             seen.sort_unstable();
             for f in seen {
-                eprintln!("== facts of {} (consulted)", g.path(NodeId(f)));
+                turborepo_stdio::stderrln!("== facts of {} (consulted)", g.path(NodeId(f)));
                 match world.facts(f) {
-                    Some(facts) => eprintln!("{}", show::facts(&facts)),
-                    None => eprintln!("none"),
+                    Some(facts) => turborepo_stdio::stderrln!("{}", show::facts(&facts)),
+                    None => turborepo_stdio::stderrln!("none"),
                 }
             }
         }
@@ -1417,7 +1432,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
             .retain(|d| g.path(NodeId(d.sink_file)).contains(&part));
         b.closed.retain(|c| g.path(NodeId(c.file)).contains(&part));
         b.tables.retain(|t| g.path(NodeId(t.file)).contains(&part));
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "== bound\n{}",
             show::bound(&b, &|f| g.path(NodeId(f)).to_owned())
         );

@@ -1,9 +1,9 @@
-use std::{backtrace::Backtrace, collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
+use std::{collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath};
 
-use crate::CacheError;
+use crate::{CacheError, cache_archive::generate_temp_path};
 
 /// Version of what a manifest records. Only a manifest of this version
 /// records symlinks and directories as well as regular files (version 0
@@ -268,32 +268,37 @@ impl RestoreManifest {
         path: &AbsoluteSystemPath,
         max_bytes: u64,
     ) -> Result<Option<Self>, ManifestTooLarge> {
-        let Ok(mut file) = std::fs::File::open(path.as_path()) else {
+        // The manifest comes from the checkout: it is opened as a regular file
+        // and read one byte past the limit, so a link to a stream is refused and
+        // a file that keeps growing is too large instead of read in full.
+        let Ok(file) = turbopath::open_regular_file(path.as_path()) else {
             return Ok(None);
         };
-        if file.metadata().is_ok_and(|meta| meta.len() > max_bytes) {
-            return Err(ManifestTooLarge);
-        }
-        let mut contents = String::new();
-        if std::io::Read::read_to_string(&mut file, &mut contents).is_err() {
+        let mut contents = Vec::new();
+        let mut bounded = std::io::Read::take(&file, max_bytes.saturating_add(1));
+        if std::io::Read::read_to_end(&mut bounded, &mut contents).is_err() {
             return Ok(None);
         }
-        Ok(serde_json::from_str(&contents).ok())
+        if contents.len() as u64 > max_bytes {
+            return Err(ManifestTooLarge);
+        }
+        Ok(serde_json::from_slice(&contents).ok())
     }
 
     pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), CacheError> {
-        let Some(parent) = path.parent() else {
-            return Err(CacheError::InvalidFilePath(
-                path.to_string(),
-                Backtrace::capture(),
-            ));
-        };
-        let tmp_path =
-            parent.join_component(&format!("{}.tmp", path.file_name().unwrap_or("manifest")));
-        let file = std::fs::File::create(tmp_path.as_path())?;
-        let writer = BufWriter::new(file);
-        serde_json::to_writer(writer, self)
+        // A restored archive can leave a link in the cache directory, naming
+        // Git metadata as its target. A fresh name, created exclusively, is
+        // what keeps this write off that link.
+        let tmp_path = generate_temp_path(path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path.as_path())?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, self)
             .map_err(|e| CacheError::InvalidManifest(e.to_string()))?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
         std::fs::rename(tmp_path.as_path(), path.as_path())?;
         Ok(())
     }

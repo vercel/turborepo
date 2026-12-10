@@ -1,8 +1,8 @@
 //! Static wrapper detection for first-party binaries: does a bin run a known
 //! tool?
 //!
-//! Many internal binaries wrap a tool (`jest-dd` runs jest with Datadog
-//! instrumentation, `tsc-build` runs tsc). A cheap lexical scan of the bin
+//! Many first-party binaries wrap a tool (`jest-ci` runs jest with a CI
+//! reporter, `tsc-emit` runs tsc). A cheap lexical scan of the bin
 //! entry and its first-party relative imports (inside the bin's package, at
 //! most [`MAX_FILES`] files) collects string literals with the code just before
 //! them, and decides:
@@ -53,6 +53,13 @@ pub struct Scan {
     pub cwd: bool,
     /// The files scanned (entry first).
     pub files: Vec<PathBuf>,
+    /// Whether the bin's package has more files than were read (the entry
+    /// imports more than [`MAX_FILES`]): what the bin runs is then not known
+    /// from its sources.
+    pub capped: bool,
+    /// Whether the entry file forwards its arguments to the program named by
+    /// the first one ([`super::forward`]).
+    pub forwards: bool,
 }
 
 /// A string literal with the code right before it.
@@ -357,7 +364,11 @@ pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
     let (mut rest_strong, mut rest_weak) = (Vec::new(), Vec::new());
     let mut launch = false;
     while let Some(f) = todo.pop() {
-        if s.files.len() >= MAX_FILES || !seen.insert(f.clone()) {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        if s.files.len() >= MAX_FILES {
+            s.capped |= f.starts_with(pkg_dir) && fsx::is_file(&f);
             continue;
         }
         if !f.starts_with(pkg_dir) || !fsx::is_file(&f) {
@@ -370,6 +381,7 @@ pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
         if s.files.is_empty() {
             entry_strong = st;
             entry_weak = wk;
+            s.forwards = super::forward::forwards(&lx);
         } else {
             rest_strong.extend(st);
             rest_weak.extend(wk);
@@ -451,7 +463,7 @@ mod tests {
             "fs.readFileSync(path.join(process.cwd(), 'a'))"
         )));
         assert!(reads_cwd(&lex("path.resolve('openapi.json')")));
-        assert!(!reads_cwd(&lex("require.resolve('dd-trace/ci/init')")));
+        assert!(!reads_cwd(&lex("require.resolve('reporter/register')")));
         assert!(!reads_cwd(&lex("path.resolve(__dirname, 'a')")));
     }
 }

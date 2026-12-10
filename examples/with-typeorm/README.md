@@ -11,7 +11,7 @@ This Turborepo includes the following packages/apps:
 - `docs`: a [Next.js](https://nextjs.org/) app
 - `web`: another [Next.js](https://nextjs.org/) app
 - `ui`: a stub React component library shared by both `web` and `docs` applications
-- `@repo/eslint-config`: `eslint` configurations (includes `eslint-config-next` and `eslint-config-prettier`)
+- `@repo/eslint-config`: ESLint flat configurations (includes `@next/eslint-plugin-next`, `typescript-eslint`, and `eslint-config-prettier`)
 - `@repo/typescript-config`: `tsconfig.json`s used throughout the monorepo
 - `@repo/typeorm-service`: contains the service layer with TypeORM integration to manage database entities and transactions. It utilizes **dependency injection** to provide services across different applications.
 
@@ -40,7 +40,7 @@ This example demonstrates how to use the typeorm-service package to inject and u
 // root/apps/docs/app/page.tsx
 import { inject, TodoService } from "@repo/typeorm-service";
 
-export default async function Page(): Promise<JSX.Element> {
+export default async function Page(): Promise<React.JSX.Element> {
   const todoService = inject(TodoService);
 
   const todoList = await todoService.findAll();
@@ -73,9 +73,27 @@ export async function POST(req: Request) {
 }
 ```
 
+Dynamic route handlers receive their `params` as a promise, typed with Next.js's generated `RouteContext` helper:
+
+```typescript
+// root/apps/web/app/api/todo/[id]/route.ts
+
+export async function GET(
+  _: Request,
+  { params }: RouteContext<"/api/todo/[id]">,
+) {
+  const { id } = await params;
+  const todo = await todoService.findById(+id);
+
+  return Response.json(todo);
+}
+```
+
 ## Configuring the Database
 
 For managing the database settings such as the database type, username, password, and other configurations, refer to the orm-config.ts file located in the packages/typeorm-service/src directory. This file centralizes all database connection settings to ensure secure and efficient database management. Make sure to review and adjust these settings according to your environment to ensure optimal performance and security.
+
+The example uses an in-memory [sql.js](https://sql.js.org/) database by default. To use MySQL instead, start the bundled database with `docker compose up -d`, add the `mysql2` driver to `@repo/typeorm-service`, and update the data source:
 
 ```typescript
 // packages/typeorm-service/src/orm-config.ts
@@ -95,6 +113,21 @@ export const AppDataSource = new DataSource({
 });
 
 ```
+
+## Running Tasks
+
+```sh
+pnpm install
+pnpm dev          # start both Next.js apps
+pnpm build        # build all apps and packages
+pnpm lint         # lint with ESLint
+pnpm check-types  # type check with TypeScript 7
+pnpm test         # run the TypeORM service tests with Vitest
+```
+
+## TypeScript 7
+
+`tsc` comes from TypeScript 7, installed as `@typescript/native` (`npm:typescript`). TypeScript 7 does not ship a JavaScript API yet, so the `typescript` package name is aliased to `@typescript/typescript6` for tools that import the compiler, such as Next.js and `typescript-eslint`.
 
 ### Utilities
 

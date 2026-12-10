@@ -5,6 +5,7 @@ edition = { workspace = true }
 license = "MIT"
 
 [dev-dependencies]
+tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { version = "0.2.4", features = ["no-env-filter"] }
@@ -21,6 +22,7 @@ sysinfo = "0.27.7"
 tokio = { workspace = true, features = ["full", "time"] }
 tracing.workspace = true
 turbopath = { workspace = true }
+turborepo-stdio = { workspace = true }
 turborepo-task-id = { workspace = true }
 
 [lints]

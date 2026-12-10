@@ -182,6 +182,22 @@ fn setup_cargo_monorepo(dir: &Path) {
 /// manager. `setup_integration_test` can't be used because it writes a
 /// `packageManager` field into a package.json that does not exist here, so
 /// the fixture is copied and committed directly.
+/// Commits what the test changed, so that the checkout has no change: the
+/// workspace `test` task then runs every test, not those a change can affect.
+/// The home directory of the runs is in the repository and ignored.
+fn commit_changes(dir: &Path) {
+    let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
+    if !gitignore.lines().any(|line| line == ".test-home/") {
+        fs::write(
+            dir.join(".gitignore"),
+            format!("{gitignore}\n.test-home/\n"),
+        )
+        .unwrap();
+    }
+    common::git(dir, &["add", "."]);
+    common::git(dir, &["commit", "-m", "Test changes", "--quiet"]);
+}
+
 fn setup_cargo_pure_workspace(dir: &Path) {
     setup::copy_fixture("cargo_pure_workspace", dir).unwrap();
     setup::setup_git(dir).unwrap();
@@ -1706,6 +1722,7 @@ fn test_unfiltered_cargo_verification_runs_once_at_workspace_scope() {
         serde_json::to_string_pretty(&turbo_json).unwrap(),
     )
     .unwrap();
+    commit_changes(tempdir.path());
 
     let output = run_turbo(tempdir.path(), &["run", "test", "--dry-run=json"]);
     assert!(output.status.success(), "dry run failed: {output:?}");
@@ -1884,6 +1901,7 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
 }"#,
     )
     .unwrap();
+    commit_changes(tempdir.path());
 
     let output = run_turbo(tempdir.path(), &["ls", "app", "--output", "json"]);
     assert!(output.status.success(), "ls failed: {output:?}");
@@ -2084,4 +2102,415 @@ fn test_affected_tasks_include_implicit_cargo_commands() {
             .iter()
             .any(|task| task["name"] == "lint" && task["package"]["name"] == "app")
     );
+}
+
+const LEFT_PAD_LOCK_ENTRY: &str = r#""node_modules/left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-left-pad-1.0.0",
+      "dev": true
+    },
+    "node_modules/js-pkg""#;
+
+fn setup_root_dependency_monorepo(dir: &Path, affected_using_task_inputs: Option<bool>) {
+    use serde_json::json;
+
+    setup_cargo_monorepo(dir);
+    let package_json = dir.join("package.json");
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&fs::read(&package_json).unwrap()).unwrap();
+    root["devDependencies"] = json!({"js-pkg": "*", "left-pad": "1.0.0"});
+    root["scripts"] = json!({"lint": "echo lint"});
+    fs::write(&package_json, serde_json::to_vec_pretty(&root).unwrap()).unwrap();
+
+    let lockfile = dir.join("package-lock.json");
+    let lock = fs::read_to_string(&lockfile)
+        .unwrap()
+        .replace(
+            r#""workspaces": ["packages/**"]
+    },"#,
+            r#""workspaces": ["packages/**"],
+      "devDependencies": {"js-pkg": "*", "left-pad": "1.0.0"}
+    },"#,
+        )
+        .replace(r#""node_modules/js-pkg""#, LEFT_PAD_LOCK_ENTRY);
+    assert!(lock.contains("left-pad-1.0.0.tgz"), "lockfile edit applied");
+    fs::write(&lockfile, lock).unwrap();
+    fs::write(
+        dir.join("packages/js-pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+
+    let mut config = json!({
+        "futureFlags": {"experimentalCargoWorkspaces": true},
+        "tasks": {
+            "build": {"outputs": ["dist/**"], "dependsOn": ["^build"]},
+            "app#build": {"dependsOn": ["^build"], "inputs": ["src/**"]},
+            "acme#build": {
+                "dependsOn": ["^build"],
+                "inputs": ["Cargo.toml", "Cargo.lock", "crates/**"]
+            },
+            "//#lint": {}
+        }
+    });
+    if let Some(flag) = affected_using_task_inputs {
+        config["futureFlags"]["affectedUsingTaskInputs"] = json!(flag);
+    }
+    fs::write(dir.join("turbo.json"), config.to_string()).unwrap();
+    let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
+    fs::write(
+        dir.join(".gitignore"),
+        format!("{gitignore}\n.test-home/\n"),
+    )
+    .unwrap();
+
+    let commit = std::process::Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_command_success(&commit, "stage root dependency fixture");
+    let commit = std::process::Command::new("git")
+        .args(["commit", "-m", "Add root dependencies", "--quiet"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_command_success(&commit, "commit root dependency fixture");
+}
+
+fn dry_run_task_hashes(dir: &Path, args: &[&str]) -> std::collections::BTreeMap<String, String> {
+    let output = run_turbo(dir, args);
+    assert_command_success(&output, "dry run");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            (
+                task["taskId"].as_str().unwrap().to_string(),
+                task["hash"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn assert_hash_change(
+    before: &std::collections::BTreeMap<String, String>,
+    after: &std::collections::BTreeMap<String, String>,
+    task: &str,
+    expect_changed: bool,
+    context: &str,
+) {
+    let before_hash = before
+        .get(task)
+        .unwrap_or_else(|| panic!("{task} in {before:?}"));
+    let after_hash = after
+        .get(task)
+        .unwrap_or_else(|| panic!("{task} in {after:?}"));
+    assert_eq!(
+        before_hash != after_hash,
+        expect_changed,
+        "{task}: {context} (before {before_hash}, after {after_hash})"
+    );
+}
+
+const ROOT_DEPENDENCY_DRY_RUN: &[&str] = &["run", "build", "//#lint", "--dry=json"];
+
+#[test]
+fn test_root_javascript_dependency_does_not_change_cargo_task_hashes() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_root_dependency_monorepo(dir, None);
+    let before = dry_run_task_hashes(dir, ROOT_DEPENDENCY_DRY_RUN);
+
+    fs::write(
+        dir.join("packages/js-pkg/index.js"),
+        "module.exports = 2;\n",
+    )
+    .unwrap();
+    let after = dry_run_task_hashes(dir, ROOT_DEPENDENCY_DRY_RUN);
+
+    for task in ["app#build", "lib-a#build"] {
+        assert_hash_change(
+            &before,
+            &after,
+            task,
+            false,
+            "Cargo tasks must not consume root JavaScript dependencies",
+        );
+    }
+    for task in ["js-pkg#build", "//#lint"] {
+        assert_hash_change(
+            &before,
+            &after,
+            task,
+            true,
+            "JavaScript and root tasks still consume root JavaScript dependencies",
+        );
+    }
+}
+
+#[test]
+fn test_root_external_dependency_bump_does_not_change_cargo_task_hashes() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_root_dependency_monorepo(dir, None);
+    let before = dry_run_task_hashes(dir, ROOT_DEPENDENCY_DRY_RUN);
+
+    for file in ["package.json", "package-lock.json"] {
+        let path = dir.join(file);
+        let contents = fs::read_to_string(&path)
+            .unwrap()
+            .replace(r#""left-pad": "1.0.0""#, r#""left-pad": "1.1.0""#)
+            .replace(
+                r#""version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz""#,
+                r#""version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz""#,
+            );
+        fs::write(path, contents).unwrap();
+    }
+    let after = dry_run_task_hashes(dir, ROOT_DEPENDENCY_DRY_RUN);
+
+    for task in ["app#build", "lib-a#build"] {
+        assert_hash_change(
+            &before,
+            &after,
+            task,
+            false,
+            "Cargo tasks must not consume root external dependencies",
+        );
+    }
+    for task in ["js-pkg#build", "//#lint"] {
+        assert_hash_change(
+            &before,
+            &after,
+            task,
+            true,
+            "JavaScript and root tasks still consume root external dependencies",
+        );
+    }
+}
+
+#[test]
+fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
+    use serde_json::json;
+
+    for flag in [None, Some(false), Some(true)] {
+        let tempdir = cargo_tempdir();
+        let dir = tempdir.path();
+        setup_root_dependency_monorepo(dir, flag);
+        fs::write(
+            dir.join("packages/js-pkg/index.js"),
+            "module.exports = 2;\n",
+        )
+        .unwrap();
+
+        let query = |query: &str| -> serde_json::Value {
+            let output = run_turbo(dir, &["query", query]);
+            assert_command_success(&output, "affected query");
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(result.get("errors").is_none(), "{result}");
+            result
+        };
+        let affected_run = || -> Vec<String> {
+            let output = run_turbo_with_env(
+                dir,
+                &["run", "build", "--affected", "--dry=json"],
+                &[("TURBO_SCM_BASE", "HEAD")],
+            );
+            assert_command_success(&output, "affected dry run");
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            json["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| task["taskId"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let packages =
+            query(r#"{ affectedPackages(base: "HEAD") { items { name reason { __typename } } } }"#);
+        assert_eq!(
+            packages["data"]["affectedPackages"]["items"],
+            json!([
+                {"name": "//", "reason": {"__typename": "RootInternalDepChanged"}},
+                {"name": "js-pkg", "reason": {"__typename": "RootInternalDepChanged"}},
+            ]),
+            "affectedUsingTaskInputs={flag:?}"
+        );
+
+        let tasks = query(
+            r#"{ affectedTasks(base: "HEAD", tasks: ["build"]) { items { name package { name } reason { __typename ... on TaskAllChanged { description } } } } }"#,
+        );
+        let changed: Vec<String> = tasks["data"]["affectedTasks"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|task| task["reason"]["description"] != "required by an affected task")
+            .map(|task| {
+                format!(
+                    "{}#{}",
+                    task["package"]["name"].as_str().unwrap(),
+                    task["name"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert!(
+            changed.contains(&"js-pkg#build".to_string()),
+            "js-pkg#build is affected, affectedUsingTaskInputs={flag:?}: {tasks}"
+        );
+        for task in ["app#build", "lib-a#build", "lib-a-test-util#build"] {
+            assert!(
+                !changed.contains(&task.to_string()),
+                "{task} is not affected, affectedUsingTaskInputs={flag:?}: {tasks}"
+            );
+        }
+
+        let selected = affected_run();
+        assert!(
+            selected.contains(&"js-pkg#build".to_string()),
+            "--affected selects js-pkg#build, affectedUsingTaskInputs={flag:?}: {selected:?}"
+        );
+        assert!(
+            !selected.contains(&"app#build".to_string()),
+            "--affected must not select app#build, affectedUsingTaskInputs={flag:?}: {selected:?}"
+        );
+
+        fs::write(
+            dir.join("crates/app/src/main.rs"),
+            "fn main() { println!(\"changed\"); }\n",
+        )
+        .unwrap();
+        let selected = affected_run();
+        assert!(
+            selected.contains(&"app#build".to_string()),
+            "a Cargo source edit still selects app#build, affectedUsingTaskInputs={flag:?}: \
+             {selected:?}"
+        );
+    }
+}
+
+/// The command of `acme#test` in a dry run, with `HEAD` as the base revision
+/// of the change.
+#[cfg(unix)]
+fn workspace_test_command(dir: &Path) -> String {
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "acme#test", "--dry-run=json"],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    let tasks = json["tasks"].as_array().expect("tasks array");
+    let task = tasks
+        .iter()
+        .find(|task| task["taskId"] == "acme#test")
+        .expect("acme#test in graph");
+    task["command"].as_str().expect("a command").to_owned()
+}
+
+/// The inferred task that tests the whole workspace runs the crates whose
+/// tests the change can affect, and does not run when there is none. Without
+/// a change it runs every test. `turbo trace` selects the tests, so this is
+/// Unix only.
+#[cfg(unix)]
+#[test]
+fn test_inferred_workspace_test_runs_the_affected_crates() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    // `app` depends on `lib-a`. Nothing depends on `other`.
+    fs::create_dir_all(dir.join("crates/other/src")).unwrap();
+    fs::write(
+        dir.join("crates/other/Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("crates/other/src/lib.rs"), "pub fn other() {}\n").unwrap();
+    let mut lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+    lock.push_str("\n[[package]]\nname = \"other\"\nversion = \"0.1.0\"\n");
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+    commit_changes(dir);
+
+    // Without a change there is nothing to select with: every test runs.
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked"
+    );
+
+    // A change of `lib-a` can affect its own tests and those of `app`.
+    fs::write(
+        dir.join("crates/lib-a/src/lib.rs"),
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude other"
+    );
+    // The command that runs is the one displayed: cargo starts the tests of
+    // `lib-a` and `app`, not those of `other`.
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "acme#test", "--", "--nocapture"],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "test failed: {combined}");
+    assert!(
+        combined.contains("affected tests: acme#test runs the tests of 2 of 3 crates"),
+        "the narrowing is reported: {combined}"
+    );
+    assert!(
+        combined.contains("deps/lib_a-") && combined.contains("deps/app-"),
+        "the affected crates are tested: {combined}"
+    );
+    assert!(
+        !combined.contains("deps/other-"),
+        "an unaffected crate is not tested: {combined}"
+    );
+    common::git(dir, &["checkout", "--", "crates/lib-a/src/lib.rs"]);
+
+    // A change of `app` can affect its tests only.
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        "fn main() {\n    println!(\"{}!\", lib_a::greeting());\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a --exclude other"
+    );
+    common::git(dir, &["checkout", "--", "crates/app/src/main.rs"]);
+
+    // A change that can affect no test: the task has no command.
+    fs::write(dir.join("NOTES.md"), "Notes.\n").unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+
+    // A `command` of turbo.json runs as it is written.
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+  "futureFlags": {
+    "experimentalCargoWorkspaces": true,
+    "experimentalTaskCommand": true
+  },
+  "tasks": {
+    "acme#test": {
+      "command": ["cargo", "test", "--workspace"]
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(workspace_test_command(dir), "cargo test --workspace");
 }

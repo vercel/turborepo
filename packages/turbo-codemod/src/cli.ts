@@ -30,6 +30,8 @@ const notifyUpdate = createNotifyUpdate({
         return "yarn global add @turbo/codemod";
       } else if (packageManager === "pnpm") {
         return "pnpm i -g @turbo/codemod";
+      } else if (packageManager === "vlt") {
+        return "vlt install -g @turbo/codemod";
       } else if (packageManager === "nub") {
         return "nub add -g @turbo/codemod";
       } else if (packageManager === "aube") {

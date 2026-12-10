@@ -1,8 +1,7 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import type { WorkspaceConfig } from "@turbo/utils";
-import { getWorkspaceConfigs } from "@turbo/utils";
+import { getWorkspaceConfigs, readRegularFile } from "@turbo/utils";
 import type { PipelineV1, RootSchemaV1, RootSchemaV2 } from "@turbo/types";
 import { forEachTaskDef } from "@turbo/utils/src/get-turbo-configs";
 import { dotEnv } from "./dotenv-processing";
@@ -120,7 +119,7 @@ function processDotEnv(
   filePaths.reduce((accumulator, filePath) => {
     const hash = crypto.createHash("sha1");
     try {
-      const fileContents = fs.readFileSync(path.join(workspacePath, filePath));
+      const fileContents = readRegularFile(path.join(workspacePath, filePath));
       hash.update(Uint8Array.from(fileContents));
       accumulator.push([filePath, hash.digest("hex")]);
     } catch (_) {
@@ -142,10 +141,22 @@ function processGlobal(
   workspacePath: string,
   schema: RootSchemaV1 | RootSchemaV2
 ): EnvironmentConfig {
+  // With `futureFlags.globalConfiguration`, `global.env` and
+  // `global.passThroughEnv` replace `globalEnv` and `globalPassThroughEnv`.
+  const usesGlobalConfiguration =
+    "futureFlags" in schema && schema.futureFlags?.globalConfiguration === true;
+  const globalConfig = "global" in schema ? schema.global : undefined;
+
   return {
     legacyConfig: processLegacyConfig(schema.globalDependencies),
-    env: processEnv(schema.globalEnv),
-    passThroughEnv: processPassThroughEnv(schema.globalPassThroughEnv),
+    env: processEnv(
+      usesGlobalConfiguration ? globalConfig?.env : schema.globalEnv
+    ),
+    passThroughEnv: processPassThroughEnv(
+      usesGlobalConfiguration
+        ? globalConfig?.passThroughEnv
+        : schema.globalPassThroughEnv
+    ),
     dotEnv: processDotEnv(
       workspacePath,
       "globalDotEnv" in schema ? schema.globalDotEnv : undefined

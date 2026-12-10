@@ -61,6 +61,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "annotate-snippets"
+version = "0.12.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c86cd1c51b95d71dde52bca69ed225008f6ff4c8cc825b08042aa1ef823e1980"
+dependencies = [
+ "anstyle",
+ "memchr",
+ "unicode-width 0.2.2",
+]
+
+[[package]]
 name = "anstyle"
 version = "1.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -82,6 +93,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "aqua-registry"
+version = "2026.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22c357feadc9e2884a03e06215427be7431ae067961d2cb37292c6d256e05fb8"
+dependencies = [
+ "blake3",
+ "expr-lang",
+ "eyre",
+ "heck",
+ "indexmap",
+ "itertools 0.15.0",
+ "log",
+ "rkyv",
+ "serde",
+ "serde-saphyr",
+ "siphasher 1.0.2",
+ "strum 0.28.0",
+ "tempfile",
+ "thiserror 2.0.18",
+ "versions",
 ]
 
 [[package]]
@@ -734,12 +768,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "block-buffer"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -878,15 +934,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "capnpc"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "642d771bf5096ad1963fdbb9839f22e7bb1e308a2d1456fb1ad6cc99bb691115"
-dependencies = [
- "capnp",
-]
-
-[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -919,7 +966,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -958,9 +1005,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
+]
+
+[[package]]
+name = "chrono-tz"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
+dependencies = [
+ "chrono",
+ "phf 0.12.1",
 ]
 
 [[package]]
@@ -1068,7 +1127,7 @@ checksum = "23738e11972c7643e4ec947840fc463b6a571afcd3e735bdfce7d03c7a784aca"
 dependencies = [
  "async-trait",
  "lazy_static",
- "nom",
+ "nom 7.1.3",
  "pathdiff",
  "serde",
  "serde_json",
@@ -1098,6 +1157,12 @@ dependencies = [
  "unicode-width 0.2.2",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "const-random"
@@ -1138,6 +1203,12 @@ dependencies = [
  "quote",
  "unicode-xid",
 ]
+
+[[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "convert_case"
@@ -1360,6 +1431,15 @@ checksum = "1bfb12502f3fc46cca1bb51ac28df9d618d813cdc3d2f25b9fe775a34af26bb3"
 dependencies = [
  "generic-array",
  "typenum",
+]
+
+[[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -1596,9 +1676,20 @@ version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
- "block-buffer",
- "crypto-common",
+ "block-buffer 0.10.4",
+ "crypto-common 0.1.6",
  "subtle",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer 0.12.1",
+ "const-oid",
+ "crypto-common 0.2.2",
 ]
 
 [[package]]
@@ -1768,6 +1859,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoding_rs_io"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
+dependencies = [
+ "encoding_rs",
+]
+
+[[package]]
 name = "endian-type"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1855,6 +1955,35 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener 5.4.1",
  "pin-project-lite",
+]
+
+[[package]]
+name = "expr-lang"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ccbe01093a53933ac2e794bf8de543359ba840520304a6b93b8d00d0b99ceaf"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "chrono-tz",
+ "iana-time-zone",
+ "indexmap",
+ "log",
+ "pest",
+ "pest_derive",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "eyre"
+version = "0.6.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
+dependencies = [
+ "autocfg",
+ "indenter",
+ "once_cell",
 ]
 
 [[package]]
@@ -2582,6 +2711,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "558b88954871f5e5b2af0e62e2e176c8bde7a6c2c4ed41b13d138d96da2e2cbd"
 
 [[package]]
+name = "granit-parser"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
+dependencies = [
+ "arraydeque",
+ "smallvec",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2710,7 +2849,7 @@ version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
- "digest",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -2820,6 +2959,15 @@ name = "humantime"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a3a5bfb195931eeb336b2a7b4d761daec841b97f947d34394601737a7bba5e4"
+
+[[package]]
+name = "hybrid-array"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+dependencies = [
+ "typenum",
+]
 
 [[package]]
 name = "hyper"
@@ -3071,6 +3219,12 @@ dependencies = [
  "walkdir",
  "winapi-util",
 ]
+
+[[package]]
+name = "indenter"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "964de6e86d545b246d84badc0fef527924ace5134f30641c203ef52ba83f58d5"
 
 [[package]]
 name = "indexmap"
@@ -3568,6 +3722,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "mac_address"
 version = "1.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3959,7 +4122,7 @@ checksum = "3b1a233ea5dc37d2cfba31cfc87a5a56cc2a9c04e3672c15d179ca118dae40a7"
 dependencies = [
  "bytecount",
  "miette",
- "nom",
+ "nom 7.1.3",
  "serde",
  "thiserror 1.0.63",
 ]
@@ -3984,6 +4147,15 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
+]
+
+[[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -4828,7 +5000,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89815c69d36021a140146f26659a81d6c2afa33d216d736dd4be5381a7362220"
 dependencies = [
  "pest",
- "sha2",
+ "sha2 0.10.8",
 ]
 
 [[package]]
@@ -4860,6 +5032,15 @@ checksum = "ade2d8b8f33c7333b51bcf0428d37e217e9f32192ae4772156f65063b8ce03dc"
 dependencies = [
  "phf_macros 0.11.2",
  "phf_shared 0.11.2",
+]
+
+[[package]]
+name = "phf"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
+dependencies = [
+ "phf_shared 0.12.1",
 ]
 
 [[package]]
@@ -4940,6 +5121,15 @@ dependencies = [
 
 [[package]]
 name = "phf_shared"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
+dependencies = [
+ "siphasher 1.0.2",
+]
+
+[[package]]
+name = "phf_shared"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
@@ -4956,6 +5146,7 @@ dependencies = [
  "rand 0.9.3",
  "tempfile",
  "thiserror 2.0.18",
+ "turbopath",
  "windows-sys 0.45.0",
 ]
 
@@ -5023,7 +5214,7 @@ version = "0.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4a63d338dec139f56dacc692ca63ad35a6be6a797442479b55acd611d79e906"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -5106,7 +5297,7 @@ dependencies = [
  "prost 0.12.6",
  "prost-build 0.12.6",
  "prost-derive 0.12.6",
- "sha2",
+ "sha2 0.10.8",
  "smallvec",
  "spin 0.10.0",
  "symbolic-demangle",
@@ -6233,6 +6424,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-saphyr"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
+dependencies = [
+ "annotate-snippets",
+ "base64 0.23.1",
+ "encoding_rs_io",
+ "granit-parser",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij 1.0.23",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6399,7 +6607,7 @@ checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.9",
- "digest",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -6408,7 +6616,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89f599ac0c323ebb1c6082821a54962b839832b03984598375bff3975b804423"
 dependencies = [
- "digest",
+ "digest 0.10.7",
  "sha1",
 ]
 
@@ -6420,8 +6628,19 @@ checksum = "793db75ad2bcafc3ffa7c68b215fee268f537982cd901d132f89c6343f3a3dc8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.9",
- "digest",
+ "digest 0.10.7",
  "sha2-asm",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -6923,7 +7142,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4ea810f0692f9f51b382fff5893887bb4580f5fa246fde546e0b13e7fcee662"
 dependencies = [
  "fnv",
- "nom",
+ "nom 7.1.3",
  "phf 0.11.2",
  "phf_codegen",
 ]
@@ -6968,7 +7187,7 @@ dependencies = [
  "pest",
  "pest_derive",
  "phf 0.11.2",
- "sha2",
+ "sha2 0.10.8",
  "signal-hook",
  "siphasher 0.3.11",
  "terminfo",
@@ -7668,7 +7887,7 @@ dependencies = [
  "portable-pty",
  "rustls",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "tar",
  "tempfile",
  "tokio",
@@ -7682,6 +7901,7 @@ dependencies = [
  "turborepo-setup",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-tool-install",
  "turborepo-trace-tasks",
  "which",
@@ -7710,6 +7930,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turbopath",
+ "turborepo-stdio",
  "unrs_resolver",
  "usage-rs",
 ]
@@ -7724,6 +7945,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "turborepo-repository",
+ "turborepo-stdio",
  "update-informer",
 ]
 
@@ -7781,7 +8003,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
@@ -7802,8 +8024,9 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hex",
+ "lzma-rust2",
  "nix 0.26.2",
- "sha2",
+ "sha2 0.10.8",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
@@ -7832,6 +8055,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-dirs",
  "turborepo-json-rewrite",
+ "turborepo-stdio",
  "turborepo-types",
  "turborepo-ui",
  "turborepo-vercel-api",
@@ -7873,6 +8097,7 @@ dependencies = [
  "turborepo-log",
  "turborepo-rayon-compat",
  "turborepo-repository",
+ "turborepo-stdio",
  "turborepo-ui",
  "unrs_resolver",
 ]
@@ -7898,7 +8123,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "tar",
  "tempfile",
  "test-case",
@@ -7957,7 +8182,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "sha2",
+ "sha2 0.10.8",
  "shared_child",
  "sysinfo",
  "tar",
@@ -7999,8 +8224,10 @@ dependencies = [
  "turborepo-run-context",
  "turborepo-run-opts",
  "turborepo-setup",
+ "turborepo-setup-catalog",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tool-install",
@@ -8040,6 +8267,7 @@ dependencies = [
  "turborepo-otel",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
 ]
@@ -8068,7 +8296,7 @@ dependencies = [
  "semver 1.0.23",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "sysinfo",
  "tempfile",
  "test-case",
@@ -8087,6 +8315,7 @@ dependencies = [
  "turborepo-filewatch",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-types",
  "uds_windows",
  "which",
@@ -8127,7 +8356,7 @@ dependencies = [
  "hex",
  "reqwest",
  "rustls",
- "sha2",
+ "sha2 0.10.8",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -8162,6 +8391,7 @@ dependencies = [
  "turborepo-graph-utils",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-stdio",
  "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-turbo-json",
@@ -8178,7 +8408,7 @@ dependencies = [
  "hex",
  "regex",
  "serde",
- "sha2",
+ "sha2 0.10.8",
  "test-case",
  "thiserror 2.0.18",
  "turborepo-ci",
@@ -8290,7 +8520,6 @@ name = "turborepo-hash"
 version = "0.1.0"
 dependencies = [
  "capnp",
- "capnpc",
  "hex",
  "serde_json",
  "test-case",
@@ -8315,7 +8544,6 @@ name = "turborepo-lockfile-hash"
 version = "0.1.0"
 dependencies = [
  "capnp",
- "capnpc",
  "hex",
  "thiserror 2.0.18",
  "xxhash-rust",
@@ -8331,7 +8559,8 @@ dependencies = [
  "itertools 0.14.0",
  "memchr",
  "node-semver",
- "nom",
+ "nom 7.1.3",
+ "percent-encoding",
  "pest",
  "pest_derive",
  "pretty_assertions",
@@ -8343,7 +8572,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2",
+ "sha2 0.10.8",
  "test-case",
  "thiserror 2.0.18",
  "toml",
@@ -8361,6 +8590,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "turborepo-stdio",
  "windows-sys 0.59.0",
 ]
 
@@ -8385,6 +8615,7 @@ dependencies = [
  "turbopath",
  "turborepo-daemon",
  "turborepo-repository",
+ "turborepo-stdio",
  "usage-rs",
  "wax",
 ]
@@ -8534,11 +8765,13 @@ dependencies = [
  "portable-pty",
  "shared_child",
  "sysinfo",
+ "tempfile",
  "test-case",
  "tokio",
  "tracing",
  "tracing-test",
  "turbopath",
+ "turborepo-stdio",
  "turborepo-task-id",
  "windows-sys 0.59.0",
 ]
@@ -8558,6 +8791,7 @@ name = "turborepo-prune"
 version = "0.1.0"
 dependencies = [
  "globwalk",
+ "libc",
  "miette",
  "serde_json",
  "tempfile",
@@ -8574,6 +8808,7 @@ dependencies = [
  "turborepo-package-watcher",
  "turborepo-repository",
  "turborepo-setup",
+ "turborepo-stdio",
  "turborepo-telemetry",
  "turborepo-turbo-json",
  "turborepo-ui",
@@ -8605,6 +8840,7 @@ dependencies = [
  "turborepo-run-context",
  "turborepo-scm",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8647,6 +8883,7 @@ dependencies = [
  "globwalk",
  "insta",
  "itertools 0.14.0",
+ "libc",
  "miette",
  "node-semver",
  "petgraph 0.8.3",
@@ -8728,6 +8965,7 @@ dependencies = [
  "turborepo-setup",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-stdio",
  "turborepo-task-access",
  "turborepo-task-filter",
  "turborepo-task-graph",
@@ -8797,6 +9035,7 @@ dependencies = [
  "turborepo-cache",
  "turborepo-ci",
  "turborepo-config",
+ "turborepo-log",
  "turborepo-task-executor",
  "turborepo-task-graph",
  "turborepo-task-id",
@@ -8832,6 +9071,7 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-types",
  "turborepo-ui",
@@ -8845,6 +9085,7 @@ dependencies = [
  "schemars",
  "serde_json",
  "ts-rs",
+ "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
  "usage-rs",
@@ -8861,12 +9102,12 @@ dependencies = [
  "globwalk",
  "hex",
  "ignore",
- "nom",
+ "nom 7.1.3",
  "rayon",
  "serde",
  "serde_json",
  "sha1",
- "sha2",
+ "sha2 0.10.8",
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
@@ -8875,6 +9116,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-hash",
  "turborepo-log",
+ "turborepo-stdio",
  "turborepo-telemetry",
  "wax",
  "which",
@@ -8920,19 +9162,43 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2",
+ "sha2 0.10.8",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "toml",
+ "turbopath",
  "turborepo-archive",
  "turborepo-download",
  "turborepo-package-manager",
  "turborepo-platform",
+ "turborepo-stdio",
  "turborepo-tool-install",
  "turborepo-turbo-json",
  "turborepo-types",
+ "url",
+]
+
+[[package]]
+name = "turborepo-setup-catalog"
+version = "0.1.0"
+dependencies = [
+ "aqua-registry",
+ "flate2",
+ "futures",
+ "lzma-rust2",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.10.8",
+ "tar",
+ "thiserror 2.0.18",
+ "tokio",
+ "turborepo-archive",
+ "turborepo-download",
+ "turborepo-setup",
+ "turborepo-turbo-json",
  "url",
 ]
 
@@ -8974,6 +9240,10 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
 ]
+
+[[package]]
+name = "turborepo-stdio"
+version = "0.1.0"
 
 [[package]]
 name = "turborepo-task-access"
@@ -9134,14 +9404,13 @@ dependencies = [
 name = "turborepo-telemetry"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "config",
  "futures",
  "hex",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -9150,6 +9419,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-ci",
  "turborepo-dirs",
+ "turborepo-stdio",
  "turborepo-ui",
  "turborepo-vercel-api",
  "url",
@@ -9176,9 +9446,10 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "tempfile",
  "thiserror 2.0.18",
+ "turborepo-tool-install",
  "windows-sys 0.59.0",
 ]
 
@@ -9212,6 +9483,7 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-graph",
@@ -9239,6 +9511,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "thiserror 2.0.18",
+ "turborepo-stdio",
  "xxhash-rust",
 ]
 
@@ -9261,6 +9534,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-graph",
  "turborepo-trace-lang-go",
@@ -9279,6 +9553,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "turborepo-stdio",
  "turborepo-trace-core",
 ]
 
@@ -9314,6 +9589,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-testkit",
  "xxhash-rust",
@@ -9363,6 +9639,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "toml",
+ "turbopath",
+ "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-graph",
@@ -9385,6 +9663,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "toml",
+ "turbopath",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-lang-js",
@@ -9413,6 +9692,7 @@ dependencies = [
  "tracing-appender",
  "tracing-chrome",
  "tracing-subscriber",
+ "turborepo-stdio",
  "turborepo-ui",
 ]
 
@@ -9461,7 +9741,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.8",
  "ts-rs",
  "turbopath",
  "turborepo-errors",
@@ -9495,6 +9775,7 @@ dependencies = [
  "turbopath",
  "turborepo-ghostty",
  "turborepo-log",
+ "turborepo-stdio",
  "turborepo-types",
  "which",
  "windows-sys 0.59.0",
@@ -9535,6 +9816,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "turborepo-stdio",
  "turborepo-vercel-api",
 ]
 
@@ -9574,9 +9856,9 @@ dependencies = [
 
 [[package]]
 name = "typenum"
-version = "1.16.0"
+version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "497961ef93d974e23eb6f433eb5fe1b7930b659f06d12dec6fc44a8f554c0bba"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ucd-trie"
@@ -9855,6 +10137,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "versions"
+version = "8.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aed0cec8c446a74ad81d34aa505e687e8a8fc411a9ca924f8c44e023d9c42358"
+dependencies = [
+ "itertools 0.15.0",
+ "nom 8.0.0",
+ "serde",
+]
+
+[[package]]
 name = "vsimd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10044,7 +10337,7 @@ dependencies = [
  "dunce",
  "itertools 0.14.0",
  "miette",
- "nom",
+ "nom 7.1.3",
  "path-slash",
  "pori",
  "regex",
@@ -10128,7 +10421,7 @@ checksum = "692daff6d93d94e29e4114544ef6d5c942a7ed998b37abdc19b17136ea428eb7"
 dependencies = [
  "getrandom 0.3.2",
  "mac_address",
- "sha2",
+ "sha2 0.10.8",
  "thiserror 1.0.63",
  "uuid",
 ]

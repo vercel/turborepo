@@ -473,3 +473,146 @@ fn merged_lockfiles_refuse_to_encode() {
     let pruned = lockfile.subgraph(&[], &[]).unwrap();
     assert!(pruned.encode().is_err());
 }
+
+fn graph_document(packages: serde_json::Map<String, serde_json::Value>) -> String {
+    serde_json::json!({
+        "lockfileVersion": "13.0",
+        "projects": {".": {"dependencies": {"p0": "1.0.0"}}},
+        "packages": packages,
+    })
+    .to_string()
+}
+
+/// `count` packages in one cycle, each declaring one peer that nothing binds.
+fn peer_cycle_document(count: usize) -> String {
+    let packages = (0..count)
+        .map(|index| {
+            let next = (index + 1) % count;
+            (
+                format!("p{index}@1.0.0"),
+                serde_json::json!({
+                    "integrity": format!("sha512-p{index}"),
+                    "peerDependencies": {format!("peer{index}"): "*"},
+                    "dependencies": {format!("p{next}"): "1.0.0"},
+                }),
+            )
+        })
+        .collect();
+    graph_document(packages)
+}
+
+/// `count` packages in one chain, each declaring one peer that nothing binds.
+fn peer_chain_document(count: usize) -> String {
+    let packages = (0..count)
+        .map(|index| {
+            let mut package = serde_json::json!({
+                "integrity": format!("sha512-p{index}"),
+                "peerDependencies": {format!("peer{index}"): "*"},
+            });
+            if index + 1 < count {
+                package["dependencies"] = serde_json::json!({format!("p{}", index + 1): "1.0.0"});
+            }
+            (format!("p{index}@1.0.0"), package)
+        })
+        .collect();
+    graph_document(packages)
+}
+
+#[test]
+fn lists_the_unbound_peers_of_a_peer_cycle() {
+    let lockfile = PnpmLockfile::from_bytes(peer_cycle_document(3).as_bytes()).unwrap();
+    let snapshots = lockfile.snapshots.as_ref().unwrap();
+    let listed = |key: &str| snapshots[key].transitive_peer_dependencies.clone();
+    assert_eq!(
+        listed("p0@1.0.0"),
+        Some(vec!["peer1".into(), "peer2".into()])
+    );
+    assert_eq!(
+        listed("p1@1.0.0"),
+        Some(vec!["peer0".into(), "peer2".into()])
+    );
+    assert_eq!(
+        listed("p2@1.0.0"),
+        Some(vec!["peer0".into(), "peer1".into()])
+    );
+}
+
+#[test]
+fn lists_the_unbound_peers_of_a_deep_chain() {
+    let lockfile = PnpmLockfile::from_bytes(peer_chain_document(40).as_bytes()).unwrap();
+    let snapshots = lockfile.snapshots.as_ref().unwrap();
+    let top = snapshots["p0@1.0.0"]
+        .transitive_peer_dependencies
+        .clone()
+        .unwrap();
+    let mut expected: Vec<String> = (1..40).map(|index| format!("peer{index}")).collect();
+    expected.sort_unstable();
+    assert_eq!(top, expected);
+}
+
+/// One package hoisting `deps` dependencies for all of its `variants`, each
+/// variant declaring a peer of its own so every one restores to its own key.
+fn shared_inheritance_document(deps: usize, variants: usize) -> String {
+    let dependencies = (0..deps)
+        .map(|index| (format!("dep{index}"), serde_json::json!("1.0.0")))
+        .collect::<serde_json::Map<_, _>>();
+    let snapshots = (0..variants)
+        .map(|index| {
+            serde_json::json!({
+                "peerDependencies": {format!("peer{index}"): {"version": "1.0.0"}},
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut packages = serde_json::Map::new();
+    packages.insert(
+        "p0@1.0.0".to_string(),
+        serde_json::json!({
+            "integrity": "sha512-p",
+            "dependencies": dependencies,
+            "snapshots": snapshots,
+        }),
+    );
+    graph_document(packages)
+}
+
+#[test]
+fn inherits_the_shared_dependencies_of_a_package_into_every_snapshot() {
+    let lockfile = PnpmLockfile::from_bytes(shared_inheritance_document(2, 2).as_bytes()).unwrap();
+    let snapshots = lockfile.snapshots.as_ref().unwrap();
+    for variant in 0..2 {
+        let key = format!("p0@1.0.0(peer{variant}@1.0.0)");
+        let dependencies = snapshots[&key].dependencies.clone().unwrap();
+        assert_eq!(dependencies["dep0"], "1.0.0", "{key}");
+        assert_eq!(dependencies["dep1"], "1.0.0", "{key}");
+    }
+}
+
+#[test]
+fn refuses_shared_dependencies_that_expand_past_their_budget() {
+    let error =
+        PnpmLockfile::from_bytes(shared_inheritance_document(1_000, 4_000).as_bytes()).unwrap_err();
+    let crate::Error::Pnpm(crate::pnpm::Error::NextFormat(
+        crate::pnpm::NextFormatError::SnapshotInheritanceExpansion {
+            package,
+            spent,
+            limit,
+        },
+    )) = error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(package, "p0@1.0.0");
+    assert!(spent > limit, "{spent} entries within {limit}");
+}
+
+#[test]
+fn refuses_a_peer_cycle_that_expands_past_its_budget() {
+    let error = PnpmLockfile::from_bytes(peer_cycle_document(2_000).as_bytes()).unwrap_err();
+    let crate::Error::Pnpm(crate::pnpm::Error::NextFormat(
+        crate::pnpm::NextFormatError::UnboundPeerExpansion { spent, limit },
+    )) = error
+    else {
+        panic!("{error}");
+    };
+    assert!(spent > limit, "{spent} entries within {limit}");
+}

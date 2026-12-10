@@ -9,7 +9,7 @@ use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
 
 use crate::{
     CacheError, CacheHitMetadata, CacheSource, LazyScmState,
-    cache_archive::{CacheReader, CacheWriter},
+    cache_archive::{CacheReader, CacheWriter, generate_temp_path},
 };
 
 pub struct FSCache {
@@ -48,7 +48,7 @@ struct CacheMetadata {
 
 impl CacheMetadata {
     fn read(path: &AbsoluteSystemPath) -> Result<CacheMetadata, CacheError> {
-        serde_json::from_str(&path.read_to_string()?)
+        serde_json::from_str(&path.read_to_string_bounded(turbopath::MAX_CONFIG_FILE_BYTES)?)
             .map_err(|e| CacheError::InvalidMetadata(e, Backtrace::capture()))
     }
 }
@@ -297,12 +297,17 @@ impl FSCache {
         let meta_json = serde_json::to_string(&meta)
             .map_err(|e| CacheError::InvalidMetadata(e, Backtrace::capture()))?;
 
-        // Write to temporary file then atomically rename
-        let temp_metadata_path = self
-            .cache_directory
-            .join_component(&format!(".{hash}-meta.json.{}.tmp", std::process::id()));
+        // Write to a temporary file then atomically rename, at a name nothing
+        // could have prepared and created exclusively, so a link a restored
+        // archive left behind is refused rather than followed.
+        let temp_metadata_path = generate_temp_path(&metadata_path);
 
-        temp_metadata_path.create_with_contents(&meta_json)?;
+        let mut temp_metadata_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp_metadata_path.as_path())?;
+        std::io::Write::write_all(&mut temp_metadata_file, meta_json.as_bytes())?;
+        drop(temp_metadata_file);
         temp_metadata_path.rename(&metadata_path)?;
 
         Ok(())
@@ -1737,6 +1742,51 @@ mod test {
         );
         let tmp = repo_root_path.join_components(&["cache", &format!("{hash}-manifest.json.tmp")]);
         assert!(!tmp.exists(), "no partial manifest should be left behind");
+
+        Ok(())
+    }
+
+    /// A restored archive refuses to write Git metadata but still restores a
+    /// link naming it, so one can be waiting in the cache directory. The
+    /// sidecars written after the restore must not write through it.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_does_not_write_sidecars_through_a_restored_link() -> Result<()> {
+        let repo_root = tempdir()?;
+        let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        repo_root_path.join_component(".git").create_dir_all()?;
+        let git_config = repo_root_path.join_components(&[".git", "config"]);
+        git_config.create_with_contents("[core]\n")?;
+
+        let dist = repo_root_path.join_component("dist");
+        dist.create_dir_all()?;
+        dist.join_component("a.js").create_with_contents("a\n")?;
+        let files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let hash = "restored_link_sidecar";
+
+        let cache = FSCache::new(
+            Utf8Path::new("cache"),
+            repo_root_path,
+            None,
+            LazyScmState::resolved(None),
+        )?;
+        cache.put(repo_root_path, hash, &files, 50)?;
+
+        dist.remove_dir_all()?;
+        cache
+            .cache_directory()
+            .join_component(&format!("{hash}-manifest.json.tmp"))
+            .symlink_to_file("../.git/config")?;
+
+        let (_, restored) = cache.fetch(repo_root_path, hash)?.expect("cache hit");
+        assert_eq!(restored.len(), files.len());
+
+        assert_eq!(git_config.read_to_string()?, "[core]\n");
+        let manifest_path = cache
+            .cache_directory()
+            .join_component(&format!("{hash}-manifest.json"));
+        assert!(manifest_path.symlink_metadata()?.is_file());
+        assert!(crate::cache_archive::RestoreManifest::read(&manifest_path).is_some());
 
         Ok(())
     }

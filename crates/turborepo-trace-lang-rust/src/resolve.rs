@@ -1,7 +1,8 @@
 //! The Rust resolver: module files, embeds, build-script inputs and runtime
 //! reads, plus the per-file edges cargo implies (the package's `Cargo.toml`,
-//! `Cargo.lock`, the build script, the library linked into binaries and tests,
-//! and dependency crates).
+//! `Cargo.lock`, the cargo configuration, the toolchain file, the build
+//! script, the library linked into binaries and tests, and dependency
+//! crates).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -356,6 +357,29 @@ impl Resolver for RustResolver {
                     ExtraEdge::new(RefKind::Manifest, Target::File(cx.intern(l)), "Cargo.lock")
                         .with_phase(Phase::Build),
                 );
+            }
+            // The toolchain file rustup takes for the package: the nearest at or
+            // above it. It pins the compiler every target of the package is built
+            // with.
+            for dir in pkg.dir.ancestors() {
+                if !dir.starts_with(&cx.options.base) {
+                    break;
+                }
+                let found = ["rust-toolchain.toml", "rust-toolchain"]
+                    .into_iter()
+                    .map(|name| dir.join(name))
+                    .find(|f| cx.fs.is_file(f));
+                if let Some(f) = found {
+                    out.push(
+                        ExtraEdge::new(
+                            RefKind::Manifest,
+                            Target::File(cx.intern(&f)),
+                            "rust-toolchain",
+                        )
+                        .with_phase(Phase::Build),
+                    );
+                    break;
+                }
             }
             for f in &ws.config.files {
                 // Ancestor configs above the trace base still drive source replacement,

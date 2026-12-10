@@ -304,6 +304,40 @@ fn a_graph_restored_at_another_location_is_reused_whole() {
     assert!(r.reused > 2);
 }
 
+/// A checkout can hold a link where the graph directory keeps its caches:
+/// installing a graph there replaces and removes cache files, so nothing is
+/// installed, and the files behind the link stay.
+#[cfg(unix)]
+#[test]
+fn a_linked_cache_directory_installs_nothing_and_removes_nothing() {
+    let p = Packed::new(fixture);
+    let file = p.pack("graph.tta", false);
+    let there = p.elsewhere("linked-cache");
+    let out = there.join(".turbotrace");
+    let outside = p.scratch.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for name in ["composed", "tables"] {
+        std::fs::write(outside.join(name), "kept").unwrap();
+    }
+    std::fs::create_dir_all(&out).unwrap();
+    turborepo_trace_core::os::symlink(&outside, out.join("cache")).unwrap();
+
+    let r = unpack(&file, &there, &out);
+    assert!(
+        matches!(&r, Err(ArtifactError::Linked(at)) if *at == out.join("cache")),
+        "{:?}",
+        r.map(|u| u.header.label)
+    );
+    for name in ["composed", "tables"] {
+        assert_eq!(std::fs::read_to_string(outside.join(name)).unwrap(), "kept");
+    }
+    assert!(turborepo_trace_store::Manifest::read(&out).is_none());
+
+    // Without the link the same artifact installs.
+    std::fs::remove_file(out.join("cache")).unwrap();
+    unpack(&file, &there, &out).unwrap();
+}
+
 #[test]
 fn an_edit_after_the_artifact_retraces_its_package_only() {
     let p = Packed::new(fixture);
@@ -817,8 +851,8 @@ fn the_digest_computed_without_a_build_is_the_builds() {
 /// changes what a trace records, although no path anything probed exists yet. A
 /// refresh has to notice, or a shard kept across the change (in a store, or in
 /// an artifact packed before it) differs from the one a fresh build writes.
-/// Found on a real monorepo: `/// <reference types="@types/x" />` in a package
-/// whose `node_modules/@types` appeared with a workspace link.
+/// For example `/// <reference types="@types/x" />` in a package whose
+/// `node_modules/@types` appears with a workspace link.
 #[test]
 fn a_marker_or_scope_directory_that_appears_retraces_its_walk_ups() {
     let t = tempfile::tempdir().unwrap();

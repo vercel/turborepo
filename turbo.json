@@ -4,7 +4,19 @@
   "noUpdateNotifier": true,
   "futureFlags": {
     "experimentalCargoWorkspaces": true,
+    "experimentalPythonWorkspaces": true,
+    "experimentalSetup": true,
     "experimentalTaskCommand": true
+  },
+  "setup": {
+    "python": {
+      "dependencies": "skip"
+    },
+    "additionalTools": {
+      "cargo-deny": "0.19.2",
+      "protoc": "26.1",
+      "zig": "0.17.0"
+    }
   },
   // The following are used by tools such as pnpm, gh actions to setup pnpm, etc.
   "globalPassThroughEnv": [
@@ -39,47 +51,53 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests run through nextest with per-test process
-    // isolation. Some tests read root-level config and integration fixtures
-    // outside the Cargo workspace, so declare them explicitly.
-    // Excludes mirror the CI invocations: turborepo-lsp, schema-gen, and
-    // napi need extra build environments.
+    // The Rust workspace tests use the inferred `cargo test --workspace --locked`
+    // task so `turbo run` narrows them to the crates a change can affect. Some
+    // tests read root-level config and integration fixtures outside the Cargo
+    // workspace, so declare them explicitly.
     "turborepo-crates#test": {
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/nextest.toml",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
-      "command": [
-        "cargo",
-        "nextest",
-        "run",
-        "--workspace",
-        "--exclude",
-        "turborepo-lsp",
-        "--exclude",
-        "turborepo-schema-gen",
-        "--exclude",
-        "turborepo-napi",
-        "--no-fail-fast"
-      ]
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    // CI partitions the crates that `turborepo-crates#test` selects across
+    // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
+    // arguments here so each shard uses managed Rust and Remote Cache.
+    "turborepo-crates#test:shard": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/turborepo-tests/integration/**"
+      ],
+      "command": ["cargo", "test", "--locked", "--no-fail-fast"]
     },
     "turborepo-crates#format": {
-      "cache": true,
-      "command": ["cargo", "fmt", "--check"]
+      "command": ["cargo", "fmt", "--check"],
+      "tags": ["ci", "ci:cpus:8"]
     },
-    // Match the stricter cargo alias used by the Rust lint CI job.
+    // `cargo lint` is the stricter clippy alias in `.cargo/config.toml`.
+    // The automatic crate inputs leave out `clippy.toml` and `Cargo.lock`.
     "turborepo-crates#lint": {
-      "cache": false,
-      "command": ["cargo", "lint"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/clippy.toml",
+        "$TURBO_ROOT$/Cargo.lock"
+      ],
+      "command": ["cargo", "lint"],
+      "tags": ["ci", "ci:cpus:16"]
     },
     // Preserve the all-features coverage of cargo-deny-action.
     "turborepo-crates#check:licenses": {
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/deny.toml"],
-      "command": ["cargo", "deny", "--all-features", "check", "licenses"]
+      "command": ["cargo", "deny", "--all-features", "check", "licenses"],
+      "tags": ["ci"]
     },
 
     // docs lint task runs fumadocs-mdx
@@ -100,19 +118,38 @@
     },
     "//#lint": {
       "inputs": ["!pnpm-lock.yaml"],
-      "command": ["pnpm", "exec", "oxlint", "--deny-warnings", "."]
+      // Every nested oxlint config lives under the ignored examples/ directory,
+      // and oxlint still loads them, so it fails on example-only dependencies.
+      "command": [
+        "pnpm",
+        "exec",
+        "oxlint",
+        "--disable-nested-config",
+        "--deny-warnings",
+        "."
+      ],
+      "tags": ["ci"]
     },
     "//#lint:fix": {
-      "command": ["pnpm", "exec", "oxlint", "--fix", "."]
+      "command": [
+        "pnpm",
+        "exec",
+        "oxlint",
+        "--disable-nested-config",
+        "--fix",
+        "."
+      ]
     },
     "//#format": {
-      "command": ["pnpm", "exec", "oxfmt", "--check"]
+      "command": ["pnpm", "exec", "oxfmt", "--check"],
+      "tags": ["ci"]
     },
     "//#format:fix": {
       "command": ["pnpm", "exec", "oxfmt", "."]
     },
     "//#check:toml": {
-      "command": ["pnpm", "exec", "taplo", "format", "--check"]
+      "command": ["pnpm", "exec", "taplo", "format", "--check"],
+      "tags": ["ci"]
     },
     "//#fix:toml": {
       "command": ["pnpm", "exec", "taplo", "format"]
@@ -173,7 +210,9 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
-      ]
+      ],
+      // Vercel CI builds this for `lockfile-tests#check-lockfiles`.
+      "tags": ["ci:cpus:16"]
     },
     "turborepo-lsp#build": {
       "inputs": [

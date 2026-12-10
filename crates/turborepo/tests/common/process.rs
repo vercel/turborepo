@@ -21,12 +21,12 @@ pub mod unix {
     #[cfg(target_os = "linux")]
     use std::fs;
     use std::{
-        process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
 
     use nix::{
+        errno::Errno,
         sys::signal::{self, Signal},
         unistd::{Pid, getpgid},
     };
@@ -62,14 +62,10 @@ pub mod unix {
     }
 
     pub fn process_exists(pid: i32) -> bool {
-        let exists = Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
+        let exists = matches!(
+            signal::kill(Pid::from_raw(pid), None),
+            Ok(()) | Err(Errno::EPERM)
+        );
 
         if !exists {
             return false;

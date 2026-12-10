@@ -30,7 +30,7 @@ use turborepo_tool_install::{Reuse, Selection};
 use turborepo_turbo_json::SetupMirrors;
 
 use super::{
-    Error,
+    Error, cleanup,
     output::{LockReminder, Note, ToolOutcome, ToolReport, ToolRow},
 };
 
@@ -44,6 +44,8 @@ pub(super) struct Transports {
     /// A fixture's tool store in place of the user's.
     #[cfg(any(test, feature = "test-support"))]
     pub tool_store: Option<std::path::PathBuf>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub catalog: Option<super::catalog::Fixture>,
     /// A mirror or fixture; otherwise built from the locked artifact origins.
     pub artifact: Option<ArtifactTransport>,
     pub go: GoTransport,
@@ -95,6 +97,8 @@ impl Transports {
             python,
             #[cfg(any(test, feature = "test-support"))]
             tool_store: None,
+            #[cfg(any(test, feature = "test-support"))]
+            catalog: None,
             // Otherwise built from the locked artifact origins.
             artifact: mirrors
                 .artifact
@@ -104,6 +108,13 @@ impl Transports {
             go,
             bun,
         })
+    }
+
+    pub(super) fn catalog(&mut self) -> Option<super::catalog::Fixture> {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.catalog.take();
+        #[cfg(not(any(test, feature = "test-support")))]
+        None
     }
 
     /// The fixture's tool store, if any.
@@ -549,12 +560,14 @@ pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
 }
 
 /// The one candidate resolver behind setup's lock publication and `--plan`'s
-/// proposal. Callers run their own checks before calling it.
+/// proposal. Callers run their own checks before calling it, and say whether
+/// this run installs what it resolves.
 pub(super) fn resolve(
     runtime: &tokio::runtime::Runtime,
     request: turborepo_setup::lock::reconcile::Resolution<'_>,
     sources: &Transports,
     store: &turborepo_tool_install::UserStore,
+    uv_execution: turborepo_setup::native_resolution::UvExecution,
 ) -> Result<turborepo_setup::lock::Lock, turborepo_setup::lock::reconcile::Error> {
     runtime
         .block_on(
@@ -570,6 +583,7 @@ pub(super) fn resolve(
                         turborepo_setup::lock::reconcile::Error::Resolution(e.to_string())
                     })?,
                     store: Some(store),
+                    uv_execution,
                 },
                 &sources.rustup,
                 &sources.bun,
@@ -663,6 +677,7 @@ pub(super) fn run(
     };
     let mut trust = None;
     let mut transports = transports;
+    let mut resolved = Vec::new();
     let snapshot = if write {
         use turborepo_setup::lock::{WriteOutcome, reconcile};
         let trust = trust.insert(open_trust()?);
@@ -676,6 +691,10 @@ pub(super) fn run(
         check()?;
         snapshot.ensure_current()?;
         let policy = preflight()?;
+        let fixture = transports.as_mut().and_then(Transports::catalog);
+        let (snapshot, tools) =
+            super::catalog::resolve(snapshot, request, fixture, &policy, lock_status)?;
+        resolved = tools;
         let sources = transports
             .take()
             .map(Ok)
@@ -693,7 +712,13 @@ pub(super) fn run(
             false,
             |request| {
                 check().map_err(|e| reconcile::Error::Resolution(e.to_string()))?;
-                resolve(&runtime, request, &sources, trust.store())
+                resolve(
+                    &runtime,
+                    request,
+                    &sources,
+                    trust.store(),
+                    turborepo_setup::native_resolution::UvExecution::Downloaded,
+                )
             },
             |candidate| {
                 plans(&snapshot, candidate)
@@ -1005,6 +1030,12 @@ pub(super) fn run(
         snapshot.check_guard(&guard).map_err(io::Error::other)?;
         Ok(trust.publish(env, None)?)
     })?;
+    cleanup::after_growth(
+        trust.store(),
+        &ensured.installed,
+        offline,
+        std::time::SystemTime::now(),
+    );
     // Every adapter that transfers verified bytes itself. A Rust toolchain is
     // fetched by the private rustup, so only its installer is counted.
     let mut report = ToolReport {
@@ -1060,5 +1091,6 @@ pub(super) fn run(
     }
     report.previous = previous;
     report.lock_written = lock_written;
+    report.resolved = resolved;
     Ok(report)
 }

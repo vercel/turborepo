@@ -10,18 +10,21 @@
 //!
 //! | Command | Recorded |
 //! |---|---|
-//! | a test runner (`jest`, `vitest`, `pytest`, `go test`, `cargo test`, `playwright test`, `mocha`, `node --test`) | [`TestRun::Tests`]: the framework and the directory the run is rooted at (config roots, package arguments), by the runner's recognizer; its config file is a definition file |
+//! | a test runner (`jest`, `vitest`, `pytest`, `go test`, `cargo test`, `playwright test`, `mocha`) | [`TestRun::Tests`]: the framework and the directory the run is rooted at (config roots, package arguments), by the runner's recognizer; its config file is a definition file |
+//! | `node --test` | [`TestRun::Tests`] with the glob of each file argument in place of a directory, when the run is mapped exactly ([`crate::recognizers::nodetest`]); else a run of a runner no framework has, so the task runs whole |
 //! | a task reference (`pnpm run x`, `pnpm -F web test`, `turbo run x`, `make x`, `npm-run-all`) | [`TestRun::Task`]: every task dependency the command adds. A computed package (`pnpm -F "$PKG" test`) means every package. A computed task name is [`TestRun::Computed`] ([`TestRun::Unknown`] when the command names `test`) |
 //! | `turbo run x` | also the tasks `x` depends on in the root `turbo.json` (`dependsOn`, transitively): turbo runs them even when a package has no `x` script |
 //! | a script run by an interpreter (`node x.mjs`, `tsx x.ts`, `python x.py`, a file with a `node` shebang, a repository `bin`) | the script is a definition file; its text is scanned for [launch words](launch_word), for a JS/TS script without its comments |
+//! | a first-party package binary (`jest-ci`, a bin that forwards to the program named first) | its entry file and the files of its package that the entry imports are definition files ([`crate::recognizers::bins`]); what it starts is recorded by the command it wraps or forwards to |
 //! | an unknown program | the rest of its command line, if that is a recognized command (`timeout 600 pnpm test`); else its text is scanned |
 //! | a partly recognized command that mapped nothing, `docker run`/`compose` | its text is scanned |
 //! | shell scripts (`bash x.sh`, `./x.sh`) | definition files; their commands are recognized one by one |
 //!
 //! **Launch words.** Text the recognizers can't see through counts as starting
 //! tests only on evidence: it names a test runner (`jest`, `vitest`, `pytest`,
-//! `gotestsum`, `go test`, `cargo test`, `playwright`, `mocha`, `cypress`): the
-//! tests of that framework; or it names a task runner (`turbo`, a package
+//! `gotestsum`, `go test`, `cargo test`, `playwright`, `mocha`, `cypress`; also
+//! by the path of its installed binary, `./node_modules/.bin/jest`): the tests
+//! of that framework; or it names a task runner (`turbo`, a package
 //! manager, `make`, `nx`) on a line that also contains `test`, or `turbo` with
 //! a pipeline task that depends on a test task: every test. Text that merely
 //! names `turbo` or a package manager (a build, deploy or scoring script)
@@ -89,11 +92,16 @@ fn computed(s: &str) -> bool {
 }
 
 /// Whether `text[i..i + len]` is a word: not part of a longer name, path or
-/// package name.
+/// package name. The path of an installed binary (`node_modules/.bin/<word>`)
+/// names the word.
 fn is_word(text: &str, i: usize, len: usize) -> bool {
     let b = text.as_bytes();
     let name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
-    let before = i == 0 || !(name(b[i - 1]) || matches!(b[i - 1], b'/' | b'@'));
+    // An installed binary named by its path is the program all the same
+    // (`./node_modules/.bin/jest`).
+    let before = i == 0
+        || !(name(b[i - 1]) || matches!(b[i - 1], b'/' | b'@'))
+        || text[..i].ends_with("node_modules/.bin/");
     let after = i + len >= b.len() || !name(b[i + len]);
     before && after
 }
@@ -160,7 +168,7 @@ pub fn launch_word(text: &str) -> Option<(&'static str, Launch)> {
 
 /// A turbo pipeline task named on a line with `turbo` that runs a test task
 /// (its `dependsOn` closure in the root config has a task with `test` in its
-/// name): `turbo ci:checks`.
+/// name): `turbo ci:verify`.
 fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
     for line in text.lines().filter(|l| has_word(l, "turbo")) {
         let words = line
@@ -444,8 +452,10 @@ pub fn observe(
         }
     }
     // 2. `node --test`: the built-in runner (its files are tests, not tooling).
-    if recognizer == "node" && cmd.argv.iter().any(|w| w.text == "--test") {
-        out.test_run("node-test", cmd.cwd.clone());
+    if recognizer == "node"
+        && cmd.argv.iter().any(|w| w.text == "--test")
+        && crate::recognizers::nodetest::record(cmd, cx, out)
+    {
         return;
     }
     // 3. Scripts run by an interpreter: the script defines the task; its text may
@@ -519,6 +529,17 @@ mod tests {
             Some(("jest", Launch::Framework("jest")))
         );
         assert_eq!(launch_word("import cfg from './jest.config.js'"), None);
+        // An installed binary by its path, not another file of the package.
+        assert_eq!(
+            launch_word("./node_modules/.bin/jest \"$@\""),
+            Some(("jest", Launch::Framework("jest")))
+        );
+        assert_eq!(
+            launch_word("exec \"$ROOT/node_modules/.bin/vitest\" run"),
+            Some(("vitest", Launch::Framework("vitest")))
+        );
+        assert_eq!(launch_word("cat node_modules/jest/package.json"), None);
+        assert_eq!(launch_word("./node_modules/.bin/jest-junit"), None);
         assert_eq!(launch_word("require('ts-jest')"), None);
         assert_eq!(launch_word("import { expect } from '@jest/globals'"), None);
         assert_eq!(
@@ -537,7 +558,7 @@ mod tests {
             launch_word("execSync('turbo run build --filter=web')"),
             None
         );
-        assert_eq!(launch_word("timeout 60 turbo ci:checks"), None);
+        assert_eq!(launch_word("timeout 60 turbo ci:verify"), None);
         assert_eq!(
             launch_word("turbo run test --filter=web"),
             Some(("turbo", Launch::Any))

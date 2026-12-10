@@ -8,6 +8,15 @@
 //! has a few dozen suffixes; every name of the graph is looked up in that small
 //! set), so nothing is scanned or indexed per repository at query time.
 //!
+//! A plugin can record the names of the code that only the tests of the file's
+//! own package load as a fact of their own
+//! (`turborepo_trace_core::names::TEST_TAG`; the Rust plugin does, for
+//! `#[cfg(test)]` items and test files). A package that depends on that package
+//! is built without the code, so those names are kept out of the index and
+//! added, per package, in a pass over that package's entries ([`apply`]). So
+//! are all the names of a Rust file that is a module only behind
+//! `#[cfg(test)]` ([`crate::rustnames::test_modules`]).
+//!
 //! Data files (JSON, YAML, TOML) that source files read through an edge have
 //! names too. Their contents are not part of the graph, so their names are kept
 //! in `<graph>/cache/names-data`, validated per file by size and modification
@@ -15,11 +24,11 @@
 //! after the graph changed, only the list of data files is computed again.
 //!
 //! The manifests that tools read (`package.json`, `tsconfig.json`,
-//! `turbo.json`, lockfiles, CI workflows) contribute no names: what tools do
-//! with their strings is modeled by the graph's manifests and tasks. Runner
-//! configuration needs no rule here: a test reaches its runner's config through
-//! an edge that is not code loading (`RefFlags::CONFIG`), so the config's
-//! strings never pair with the test's reads.
+//! `turbo.json`, `Cargo.toml`, lockfiles, CI workflows) contribute no names:
+//! what tools do with their strings is modeled by the graph's manifests and
+//! tasks. Runner configuration needs no rule here: a test reaches its runner's
+//! config through an edge that is not code loading (`RefFlags::CONFIG`), so the
+//! config's strings never pair with the test's reads.
 //!
 //! `TURBO_TRACE_DEBUG_NAMES=0` turns the layer off (A/B measurements): the
 //! reads are open again.
@@ -48,6 +57,10 @@ pub(crate) fn enabled() -> bool {
 /// The names that matter for one query, and what finding them cost.
 pub(crate) struct Layer {
     pub index: NameIndex,
+    /// The names of code that only the tests of its own crate load
+    /// (`turborepo_trace_core::names::TEST_TAG`), by the directory of the
+    /// crate: they count for the entries of that crate.
+    scoped: Vec<(String, Vec<FileNames>)>,
     /// Source files with a names fact.
     pub files: usize,
     /// Names looked at.
@@ -78,7 +91,11 @@ pub(crate) fn is_tool_manifest(path: &str) -> bool {
                 | "lerna.json"
                 | ".eslintrc.json"
                 | ".prettierrc.json"
+                // cargo's: the crates a manifest names are edges of the crate roots.
+                | "Cargo.toml"
+                | "rust-toolchain.toml"
         )
+        || path.ends_with(".cargo/config.toml")
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
 }
@@ -113,6 +130,10 @@ fn ancestor(dir: &str, k: u32) -> &str {
 /// segments), and every directory above it.
 struct Keys<'a> {
     shapes: HashSet<&'a str>,
+    /// Every suffix of a changed path that starts at a segment boundary, in
+    /// order: what a shape whose last segment can be continued is looked up
+    /// in ([`Keys::continued`]).
+    suffixes: Vec<&'a str>,
     dirs: HashSet<&'a str>,
     /// The changed paths by directory: `(file name, path)`.
     files: std::collections::HashMap<&'a str, Vec<(&'a str, &'a str)>>,
@@ -121,6 +142,7 @@ struct Keys<'a> {
 impl<'a> Keys<'a> {
     fn of(changes: &'a [Change]) -> Self {
         let mut shapes = HashSet::new();
+        let mut suffixes = Vec::new();
         let mut dirs = HashSet::new();
         let mut files: std::collections::HashMap<&str, Vec<(&str, &str)>> = Default::default();
         dirs.insert("");
@@ -140,6 +162,7 @@ impl<'a> Keys<'a> {
                 }
             }
             ends.push(path.len());
+            suffixes.extend(starts.iter().map(|&s| &path[s..]));
             let n = starts.len();
             for end in 0..n {
                 if end + 1 < n {
@@ -158,11 +181,23 @@ impl<'a> Keys<'a> {
                 }
             }
         }
+        suffixes.sort_unstable();
+        suffixes.dedup();
         Keys {
             shapes,
+            suffixes,
             dirs,
             files,
         }
+    }
+
+    /// Whether `shape`, continued within its last segment, can name a changed
+    /// path: a suffix of a changed path at a segment boundary starts with it
+    /// (`turborepo_trace_graph::names::shape_continues`). Every shape that
+    /// names a changed path does.
+    fn continued(&self, shape: &str) -> bool {
+        let i = self.suffixes.partition_point(|s| *s < shape);
+        self.suffixes.get(i).is_some_and(|s| s.starts_with(shape))
     }
 }
 
@@ -199,31 +234,62 @@ struct FileNames {
     cwd_dirs: Vec<(String, String, u32, bool)>,
     /// Paths that a string climbs to from the working directory (leading `..`,
     /// then the shape), with the line
-    /// (`turborepo_trace_core::names::Name::climbs_from_cwd`).
+    /// (`turborepo_trace_core::names::Name::climbs_from_cwd`): made by
+    /// [`settle`] from `cwd_names`.
     cwd_climbs: Vec<(String, u32)>,
-    /// The indices in `shapes` of the names that count inside the package only
-    /// because their strings climb from the working directory: with
-    /// `cwd_climbs`, what [`unanchor`] takes back.
-    cwd_shapes: Vec<usize>,
+    /// The names whose strings climb from the working directory, when their
+    /// shape continued can name a changed path: the shape, the line, how far
+    /// they climb, and their index in `shapes` when they name a changed path
+    /// as a shape. [`settle`] decides where they go.
+    cwd_names: Vec<(String, u32, u32, Option<usize>)>,
+    /// Go names whose strings climb from where nothing says, when their shape
+    /// continued can name a changed path: the shape and the line. They name
+    /// their shape, continued, anywhere
+    /// (`turborepo_trace_graph::NameIndex::add_prefix`).
+    prefixes: Vec<(String, u32)>,
     /// The file can move the base of its package's relative paths
     /// (`turborepo_trace_core::names::Names::moves_base`).
     moves_base: bool,
+    /// The file changes the working directory
+    /// (`turborepo_trace_core::names::Names::chdir`).
+    chdir: bool,
     cwd: Option<u32>,
     test_path: Option<u32>,
     ups: u32,
 }
 
+impl FileNames {
+    /// Whether the file names a changed path of the query in some way.
+    fn names_something(&self) -> bool {
+        self.overflow
+            || !self.shapes.is_empty()
+            || !self.locations.is_empty()
+            || !self.paths.is_empty()
+            || !self.cwd_dirs.is_empty()
+            || !self.cwd_climbs.is_empty()
+            || !self.cwd_names.is_empty()
+            || !self.prefixes.is_empty()
+            || self.cwd.is_some()
+            || self.test_path.is_some()
+    }
+}
+
 /// The names of the fact `d` of the file `n` (at `path`) that can name a
-/// changed path. `None`: nothing of it matters for this query. `climb_cwd`: a
+/// changed path. `None`: nothing of it matters for this query. `location`: the
+/// directory the file's own location is, when it is not the directory of the
+/// file (a Rust file's is its crate's, [`crate::rustnames::crate_dir`]).
+/// `climb_cwd`: a
 /// string that climbs from the working directory names its rest at the
 /// directories it climbs to, and its shape only inside the package
 /// (`turborepo_trace_graph::names`, "Strings that climb from the working
 /// directory"); otherwise its shape anywhere, as a string that climbs from
 /// where nothing says.
+#[allow(clippy::too_many_arguments)]
 fn file_names(
     keys: &Keys<'_>,
     n: NodeId,
     path: &str,
+    location: &dyn Fn() -> Option<String>,
     d: &Encoded<'_>,
     data: bool,
     closed: &[ClosedSpan],
@@ -238,41 +304,51 @@ fn file_names(
         paths: Vec::new(),
         cwd_dirs: Vec::new(),
         cwd_climbs: Vec::new(),
-        cwd_shapes: Vec::new(),
+        cwd_names: Vec::new(),
+        prefixes: Vec::new(),
         moves_base: d.moves_base,
+        chdir: d.chdir,
         cwd: None,
         test_path: None,
         ups: 0,
     };
+    // A Go string that climbs is the start of a path that code can complete
+    // (`"../../shared/app." + env + ".yaml"`, `base + ".json"`): its last segment
+    // can be continued.
+    let go = !data && path.ends_with(".go");
     for (line, shape, rest) in d.shapes() {
         out.seen += 1;
-        if keys.shapes.contains(shape) {
-            // A parent step in the file (`..`, `dirname`) can cut the spelled path back to
-            // the shape: the rest then says nothing.
-            let rest = rest.filter(|_| d.ups == 0 || data);
-            let from_cwd = facts::climbs_from_cwd(line);
-            let climbs = facts::climbs(line) || (from_cwd > 0 && !climb_cwd);
-            let (line, span) = facts::line_and_span(line);
-            // Every string with this name lies inside one closed region: not a name.
-            if let Some((first, last)) = span
-                && closed.iter().any(|c| c.start <= first && last < c.end)
-            {
-                continue;
-            }
+        let keyed = keys.shapes.contains(shape);
+        let from_cwd = facts::climbs_from_cwd(line);
+        let marked = facts::climbs(line);
+        let continued = go && (marked || from_cwd > 0) && keys.continued(shape);
+        if !keyed && !continued {
+            continue;
+        }
+        // A parent step in the file (`..`, `dirname`) can cut the spelled path back to
+        // the shape: the rest then says nothing.
+        let rest = rest.filter(|_| d.ups == 0 || data);
+        let climbs = marked || (from_cwd > 0 && !climb_cwd);
+        let (line, span) = facts::line_and_span(line);
+        // Every string with this name lies inside one closed region: not a name.
+        if let Some((first, last)) = span
+            && closed.iter().any(|c| c.start <= first && last < c.end)
+        {
+            continue;
+        }
+        if go && climbs {
+            // Its shape, continued, anywhere (that covers what the shape names).
+            out.prefixes.push((shape.to_owned(), line));
+            continue;
+        }
+        let at = keyed.then(|| {
             out.shapes
                 .push((shape.to_owned(), rest.map(str::to_owned), line, climbs));
-            // A changed path that the string can climb to ends with its shape: only a name
-            // of a changed path needs its places.
-            if from_cwd > 0 && climb_cwd && !data && !climbs {
-                out.cwd_shapes.push(out.shapes.len() - 1);
-                // Below the working directory, whatever package that is (a base below it
-                // in a nested package), and at the directories it climbs to.
-                out.cwd_climbs.push((format!("**/{shape}"), line));
-                for j in 1..=from_cwd {
-                    out.cwd_climbs
-                        .push((format!("{}{shape}", "../".repeat(j as usize)), line));
-                }
-            }
+            out.shapes.len() - 1
+        });
+        // Where it climbs to: [`settle`] decides with the other files of the directory.
+        if go && from_cwd > 0 && climb_cwd {
+            out.cwd_names.push((shape.to_owned(), line, from_cwd, at));
         }
     }
     // A data file has no location of its own.
@@ -280,13 +356,22 @@ fn file_names(
         out.ups = d.ups;
         out.cwd = d.cwd;
         out.test_path = d.test_path;
+        // The directory the file's location is, looked up when the file uses it.
+        let mut own = None;
+        let mut located = || -> String {
+            own.get_or_insert_with(|| {
+                location().unwrap_or_else(|| path.rsplit_once('/').map_or("", |x| x.0).to_owned())
+            })
+            .clone()
+        };
         if let Some(line) = d.anchor {
             let ups = if path.ends_with(".go") {
                 crate::gonames::location_ups(d.ups)
             } else {
                 d.ups
             };
-            let dir = ancestor(path.rsplit_once('/').map_or("", |x| x.0), ups);
+            let base = located();
+            let dir = ancestor(&base, ups);
             if keys.dirs.contains(dir) {
                 out.locations.push((dir.to_owned(), line, false));
             }
@@ -303,11 +388,11 @@ fn file_names(
                 ));
                 continue;
             }
-            let base =
-                turborepo_trace_graph::join_rel(path.rsplit_once('/').map_or("", |x| x.0), &a.rel);
+            let base = turborepo_trace_graph::join_rel(&located(), &a.rel);
             if &*a.pattern == facts::EVERYTHING_BELOW {
-                // The parent steps elsewhere in the file can still be applied to it.
-                let dir = ancestor(&base, d.ups);
+                // The parent steps elsewhere in the file can still be applied to it,
+                // unless the plugin applied the ones that can.
+                let dir = ancestor(&base, if a.raised { 0 } else { d.ups });
                 if keys.dirs.contains(dir) {
                     out.locations.push((dir.to_owned(), a.line, a.conditional));
                 }
@@ -332,12 +417,30 @@ fn file_names(
     out
 }
 
-/// Takes back the working-directory anchoring of the climbing strings of the
-/// Go files in a directory where some Go file can move the base
-/// (`turborepo_trace_core::names::Names::moves_base`: a `Chdir`, a string
-/// that only climbs): their shapes name anywhere again, as a string that climbs
-/// from where nothing says.
-fn unanchor(g: &Graph, files: &mut [FileNames]) {
+/// Where the strings of the Go files that climb from the working directory go
+/// (`turborepo_trace_core::names::Name::climbs_from_cwd`), decided per
+/// directory (a Go package):
+///
+/// - where some Go file of the directory can move the base
+///   (`turborepo_trace_core::names::Names::moves_base`: a `Chdir`, a string
+///   that only climbs), they name their shape, continued, anywhere, as a string
+///   that climbs from where nothing says;
+/// - where a Go file changes the working directory
+///   (`turborepo_trace_core::names::Names::chdir`), every name of the
+///   directory's Go files names anywhere too: after the change a relative path
+///   is taken from elsewhere, a literal one too;
+/// - where a symbolic link is below the working directory, or on the way from a
+///   directory a string climbs to down to its place, the path the string spells
+///   is not where it leads: they name their shape, continued, anywhere, as
+///   before the anchoring ([`has_link_below`]);
+/// - otherwise they name their rest at the directories they climb to, and their
+///   shape below the working directory (continued, both). How far a string
+///   climbs is raised by the parent steps of the directory's other Go files
+///   (`turborepo_trace_core::names::Names::ups`): a string or a `filepath.Dir`
+///   call of another file can be its base (`const Fixtures =
+///   "../../../fixtures"` next to `filepath.Join(Fixtures,
+///   "../shared/a.json")`).
+fn settle(g: &Graph, root: &Path, files: &mut [FileNames]) {
     let dir = |n: NodeId| {
         let p = g.path(n);
         p.ends_with(".go")
@@ -348,19 +451,135 @@ fn unanchor(g: &Graph, files: &mut [FileNames]) {
         .filter(|f| f.moves_base)
         .filter_map(|f| dir(f.node))
         .collect();
-    if moved.is_empty() {
-        return;
+    let changed: HashSet<&str> = files
+        .iter()
+        .filter(|f| f.chdir)
+        .filter_map(|f| dir(f.node))
+        .collect();
+    // Per directory: whether a symbolic link is below it.
+    let mut links: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    // Per path: whether it is a symbolic link.
+    let mut probes: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    // The parent steps of every directory's Go files.
+    let mut ups: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    for f in files.iter() {
+        if let Some(d) = dir(f.node) {
+            let u = ups.entry(d).or_default();
+            *u = u.saturating_add(f.ups);
+        }
     }
     for f in files.iter_mut() {
-        if f.cwd_shapes.is_empty() || !dir(f.node).is_some_and(|d| moved.contains(d)) {
+        let Some(d) = dir(f.node) else { continue };
+        if changed.contains(d) {
+            for s in &mut f.shapes {
+                s.3 = true;
+            }
+        }
+        let names = std::mem::take(&mut f.cwd_names);
+        let others = ups.get(d).copied().unwrap_or(0).saturating_sub(f.ups);
+        let k_of = |k: u32| k.saturating_add(others).min(facts::MAX_UPS);
+        // A link below the working directory, or at a place: the spelled path leads
+        // elsewhere.
+        let linked = !names.is_empty()
+            && (*links
+                .entry(d.to_owned())
+                .or_insert_with(|| has_link_below(root, d))
+                || names.iter().any(|(shape, _, k, _)| {
+                    (1..=k_of(*k)).any(|j| has_link_on(root, ancestor(d, j), shape, &mut probes))
+                }));
+        if moved.contains(d) || linked {
+            for (shape, line, _, at) in names {
+                if let Some(i) = at {
+                    f.shapes[i].3 = true;
+                }
+                f.prefixes.push((shape, line));
+            }
             continue;
         }
-        for &i in &f.cwd_shapes {
-            f.shapes[i].3 = true;
+        for (shape, line, k, _) in names {
+            f.cwd_climbs.extend(climb_places(&shape, line, k_of(k)));
         }
-        f.cwd_shapes.clear();
-        f.cwd_climbs.clear();
     }
+}
+
+/// Most entries [`has_link_below`] looks at; a larger tree is taken to have a
+/// link.
+const MAX_LINK_SCAN: usize = 20_000;
+
+/// The paths [`has_link_on`] asks the file system about in one query.
+const MAX_LINK_PROBES: usize = 100_000;
+
+/// Whether a symbolic link is at or below the directory `dir` (repository
+/// relative) of the tree at `root`: a path spelled below it can lead anywhere.
+/// Links are not followed; a tree of more than [`MAX_LINK_SCAN`] entries, or
+/// one that cannot be read, counts as having one.
+fn has_link_below(root: &Path, dir: &str) -> bool {
+    let start = root.join(dir);
+    match std::fs::symlink_metadata(&start) {
+        Ok(m) if m.file_type().is_symlink() => return true,
+        Ok(m) if m.is_dir() => {}
+        _ => return false,
+    }
+    let mut stack = vec![start];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            return true;
+        };
+        for e in rd {
+            let Ok(e) = e else { return true };
+            seen += 1;
+            if seen > MAX_LINK_SCAN {
+                return true;
+            }
+            let Ok(t) = e.file_type() else { return true };
+            if t.is_symlink() {
+                return true;
+            }
+            if t.is_dir() && e.file_name() != ".git" {
+                stack.push(e.path());
+            }
+        }
+    }
+    false
+}
+
+/// Whether a symbolic link is on the way from the directory `base`
+/// (repository relative) down the segments of `shape`: the place of a string
+/// that climbs to `base` leads elsewhere.
+///
+/// `probes` holds what a query has asked the file system so far. Past
+/// [`MAX_LINK_PROBES`] paths a place counts as linked, so its strings stay
+/// unanchored.
+fn has_link_on(
+    root: &Path,
+    base: &str,
+    shape: &str,
+    probes: &mut std::collections::HashMap<PathBuf, bool>,
+) -> bool {
+    let mut p = root.join(base);
+    shape.split('/').filter(|s| !s.is_empty()).any(|seg| {
+        p.push(seg);
+        if let Some(&link) = probes.get(&p) {
+            return link;
+        }
+        if probes.len() >= MAX_LINK_PROBES {
+            return true;
+        }
+        let link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        probes.insert(p.clone(), link);
+        link
+    })
+}
+
+/// The places of a string of shape `shape` at `line` that climbs `k`
+/// directories from the working directory: below the working directory,
+/// whatever package that is (a base below it in a nested package), and at the
+/// directories it climbs to.
+fn climb_places(shape: &str, line: u32, k: u32) -> Vec<(String, u32)> {
+    std::iter::once((format!("**/{shape}"), line))
+        .chain((1..=k).map(|j| (format!("{}{shape}", "../".repeat(j as usize)), line)))
+        .collect()
 }
 
 /// Whether the environment registry owns the record `u` (it resolved what it
@@ -382,6 +601,9 @@ fn add_names(index: &mut NameIndex, f: &FileNames, data: bool, live: &dyn Fn(u32
     }
     for (shape, rest, line, climbs) in &f.shapes {
         index.add_name(f.node, shape, rest.as_deref(), *line, *climbs);
+    }
+    for (shape, line) in &f.prefixes {
+        index.add_prefix(f.node, shape, *line, true);
     }
     if data {
         index.mark_data(f.node);
@@ -642,37 +864,90 @@ pub(crate) fn build<V: GraphView>(
     let mut per_file = g.map_facts(facts::TAG, &|n, fact| {
         facts::decode(fact).map(|d| {
             let mine: Vec<ClosedSpan> = closed.iter().filter(|c| c.node == n).copied().collect();
-            file_names(&keys, n, g.path(n), &d, false, &mine, climb_cwd)
+            file_names(
+                &keys,
+                n,
+                g.path(n),
+                &|| crate::rustnames::crate_dir(g, n),
+                &d,
+                false,
+                &mine,
+                climb_cwd,
+            )
         })
     });
-    unanchor(g, &mut per_file);
+    settle(g, root, &mut per_file);
     let files = per_file.len();
     let mut names = 0;
-    for f in &per_file {
+    let mut scoped: std::collections::BTreeMap<String, Vec<FileNames>> =
+        std::collections::BTreeMap::new();
+    // A Rust file that is a module only behind `#[cfg(test)]` is code of its
+    // crate's own tests as a whole.
+    let test_modules = crate::rustnames::test_modules(engine);
+    for mut f in per_file {
         names += f.seen;
         let node = f.node;
-        add_names(&mut index, f, false, &|line| {
+        if test_modules.contains(node)
+            && let Some(dir) = crate::rustnames::crate_dir(g, node)
+        {
+            if !keys.dirs.contains(dir.as_str()) {
+                f.cwd = None;
+            }
+            if f.names_something() {
+                scoped.entry(dir).or_default().push(f);
+            }
+            continue;
+        }
+        add_names(&mut index, &f, false, &|line| {
             engine
                 .graph()
                 .uncertainties(node)
                 .any(|u| u.line == line && !env_owned(&u))
         });
     }
+    // The code that only a crate's own tests load. A crate that depends on the
+    // crate is built without it, so these names are kept apart, by crate.
+    let tests = g.map_facts(facts::TEST_TAG, &|n, fact| {
+        let d = facts::decode_as(fact, facts::TEST_TAG)?;
+        let dir = crate::rustnames::crate_dir(g, n)?;
+        let mut f = file_names(
+            &keys,
+            n,
+            g.path(n),
+            &|| Some(dir.clone()),
+            &d,
+            false,
+            &[],
+            climb_cwd,
+        );
+        // A test runs in the directory of its crate: the working directory names
+        // a changed path only below it.
+        if !keys.dirs.contains(dir.as_str()) {
+            f.cwd = None;
+        }
+        Some((dir, f))
+    });
+    for (dir, f) in tests {
+        names += f.seen;
+        if f.names_something() {
+            scoped.entry(dir).or_default().push(f);
+        }
+    }
     let t_facts = t.elapsed();
-    let cache: PathBuf = cache_dir.join("names-data");
+    let cache: PathBuf = cache_dir.join(turborepo_trace_store::cache_file::NAMES_DATA);
     let (data, data_scanned) = data_facts(g, engine, root, &cache);
     let mut data_files = 0;
     for e in &data {
         if let Some(d) = facts::decode(&e.fact) {
             data_files += 1;
             let n = NodeId(e.node);
-            let f = file_names(&keys, n, g.path(n), &d, true, &[], climb_cwd);
+            let f = file_names(&keys, n, g.path(n), &|| None, &d, true, &[], climb_cwd);
             names += f.seen;
             add_names(&mut index, &f, true, &|_| true);
         }
     }
     if turborepo_trace_core::debug::var_os("NAMES_TIMING").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "names facts: source files {:.1} ms, data files {:.1} ms",
             t_facts.as_secs_f64() * 1e3,
             (t.elapsed() - t_facts).as_secs_f64() * 1e3
@@ -680,6 +955,7 @@ pub(crate) fn build<V: GraphView>(
     }
     Layer {
         index,
+        scoped: scoped.into_iter().collect(),
         files,
         names,
         data_files,
@@ -688,10 +964,12 @@ pub(crate) fn build<V: GraphView>(
     }
 }
 
-/// The directories each entry runs in: the test runner's working directories
-/// when the graph knows them, else the entry's package root.
-fn entry_cwds(g: &Graph) -> impl Fn(NodeId) -> Vec<String> + '_ {
-    let known = g.tests_with_cwds();
+/// The directories each entry runs in: the working directories of the test
+/// runners asked for (`frameworks`: `--tests`) when the graph knows them, else
+/// the entry's package root. A file that is also a test of a framework that was
+/// not asked for does not run in that framework's directories here.
+fn entry_cwds<'g>(g: &'g Graph, frameworks: &[String]) -> impl Fn(NodeId) -> Vec<String> + 'g {
+    let known = g.tests_with_cwds_of(frameworks);
     move |n| match known.get(&n.0) {
         Some(dirs) => dirs.iter().map(|d| (*d).to_owned()).collect(),
         // `go test` runs a package's tests in the package directory.
@@ -701,6 +979,10 @@ fn entry_cwds(g: &Graph) -> impl Fn(NodeId) -> Vec<String> + '_ {
                     .unwrap_or_default()
                     .to_owned(),
             ]
+        }
+        // `cargo test` runs a package's tests in the package directory.
+        None if g.path(n).ends_with(".rs") => {
+            crate::rustnames::crate_dir(g, n).into_iter().collect()
         }
         None => vec![
             g.package_info(g.package(n))
@@ -731,27 +1013,20 @@ pub(crate) fn apply<V: GraphView>(
     opts: &AffectedOptions,
     report: &mut AffectedReport,
     also: Option<(&NodeSet, &mut AffectedReport)>,
+    frameworks: &[String],
 ) -> usize {
     if !opts.named {
         return 0;
     }
-    let cwds = entry_cwds(g);
+    let cwds = entry_cwds(g, frameworks);
     // The directories the commands of a build task run in, when that is known
-    // (`turborepo_trace_graph::names`, "Who runs a process";
-    // `turborepo_trace_store::Graph::task_dirs`).
+    // (`turborepo_trace_store::Graph::task_dirs`).
     let tasks = |n: NodeId| g.task_dirs(n);
-    let pass = |entries: &NodeSet, runtime: &NodeSet| {
-        engine.named_affected(
-            &layer.index,
-            changes,
-            entries,
-            Some(runtime),
-            opts,
-            &cwds,
-            &tasks,
-        )
+    let pass_with = |index: &NameIndex, entries: &NodeSet, runtime: &NodeSet| {
+        engine.named_affected(index, changes, entries, Some(runtime), opts, &cwds, &tasks)
     };
-    match also {
+    let pass = |entries: &NodeSet, runtime: &NodeSet| pass_with(&layer.index, entries, runtime);
+    let added = match also {
         Some((extra, into)) if !extra.iter().any(|n| entries.contains(n)) => {
             let (mut all, mut runtime) = (entries.clone(), runtime_entries.clone());
             for n in extra.iter() {
@@ -769,7 +1044,92 @@ pub(crate) fn apply<V: GraphView>(
             merge(g, pass(entries, runtime_entries), report)
         }
         None => merge(g, pass(entries, runtime_entries), report),
+    };
+    if layer.scoped.is_empty() {
+        return added;
     }
+    // The code that only a crate's own tests load: its names count for the
+    // entries of that crate (its Rust tests, and any `--tasks` entry that runs
+    // its Cargo tests), in a pass of their own with those names added.
+    let crates: Vec<(NodeId, String)> = entries
+        .iter()
+        .filter_map(|n| Some((n, crate::rustnames::crate_dir(g, n)?)))
+        .collect();
+    const CARGO_TEST: &str = "cargo-test";
+    let task_nodes: Vec<NodeId> = entries.iter().filter(|&n| g.task(n).is_some()).collect();
+    let task_runs: Vec<(NodeId, crate::workflows::JobRuns)> = if task_nodes.is_empty() {
+        Vec::new()
+    } else {
+        let runs = crate::workflows::Runs::new(g);
+        task_nodes
+            .into_iter()
+            .map(|n| (n, runs.of(n)))
+            .filter(|(_, r)| {
+                r.every_test().is_some() || r.launches().any(|(fw, _)| fw == CARGO_TEST)
+            })
+            .collect()
+    };
+    let mut scoped_added = 0;
+    for (dir, files) in &layer.scoped {
+        let of_crate = |set: &NodeSet| {
+            NodeSet::from_iter_in(
+                g.node_count(),
+                crates
+                    .iter()
+                    .filter(|(n, d)| d == dir && set.contains(*n))
+                    .map(|(n, _)| *n),
+            )
+        };
+        let tasks_of_crate = |set: &NodeSet| {
+            NodeSet::from_iter_in(
+                g.node_count(),
+                task_runs
+                    .iter()
+                    .filter(|(n, r)| {
+                        set.contains(*n)
+                            && (r.every_test().is_some()
+                                || r.launches().any(|(fw, launch_dir)| {
+                                    fw == CARGO_TEST
+                                        && crate::workflows::launch_matches(fw, launch_dir, dir)
+                                }))
+                    })
+                    .map(|(n, _)| *n),
+            )
+        };
+        let mine = of_crate(entries);
+        let task_mine = tasks_of_crate(entries);
+        if mine.iter().next().is_none() && task_mine.iter().next().is_none() {
+            continue;
+        }
+        let mut index = layer.index.clone();
+        for f in files {
+            add_names(&mut index, f, false, &|_| true);
+        }
+        if mine.iter().next().is_some() {
+            scoped_added += merge(
+                g,
+                pass_with(&index, &mine, &of_crate(runtime_entries)),
+                report,
+            );
+        }
+        if task_mine.iter().next().is_some() {
+            // `cargo test` runs each crate's tests in the crate's directory, even
+            // when the task invoking cargo lives in another package (such as the
+            // workspace root). Anchor the crate's test-only working-directory uses
+            // at `dir` so task entries outside `dir` receive them too.
+            for f in files {
+                if let Some(line) = f.cwd {
+                    index.add_location(f.node, dir, line);
+                }
+            }
+            scoped_added += merge(
+                g,
+                pass_with(&index, &task_mine, &tasks_of_crate(runtime_entries)),
+                report,
+            );
+        }
+    }
+    added + scoped_added
 }
 
 /// Merges the results of a names pass into `report`; returns how many entries
@@ -820,6 +1180,9 @@ mod tests {
             "turbo.json",
             ".github/workflows/ci.yml",
             "pnpm-lock.yaml",
+            "crates/a/Cargo.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
         ] {
             assert!(is_tool_manifest(yes), "{yes}");
         }
@@ -827,6 +1190,7 @@ mod tests {
             "data/routes.json",
             "config/default.yaml",
             "src/package.json.ts",
+            "config/settings.toml",
         ] {
             assert!(!is_tool_manifest(no), "{no}");
         }
@@ -844,7 +1208,7 @@ mod tests {
         let d = facts::decode(fact).unwrap();
         let n = NodeId(4);
         let shapes = |closed: &[ClosedSpan]| -> Vec<String> {
-            file_names(&keys, n, "lib/table.ts", &d, false, closed, true)
+            file_names(&keys, n, "lib/table.ts", &|| None, &d, false, closed, true)
                 .shapes
                 .into_iter()
                 .map(|s| s.0)
@@ -869,27 +1233,38 @@ mod tests {
 
     #[test]
     fn a_string_that_climbs_from_the_working_directory_names_its_places() {
-        let fact = "names:0,1,0,5,0\n4>3\tpackage.json\n6^\tshared/a.json\n8>2\tother.json";
-        let d = facts::decode(fact).unwrap();
+        let fact = [
+            "names:0,1,0,5,0",
+            "4>3\tpackage.json",
+            "6^\tshared/a.json",
+            "8>2\tother.json",
+            "9>1\tshared/app.",
+        ]
+        .join("\n");
+        let d = facts::decode(&fact).unwrap();
         let n = NodeId(4);
         let changes = [
             Change::new(ChangeKind::Modified, "web/package.json"),
             Change::new(ChangeKind::Modified, "x/shared/a.json"),
+            Change::new(ChangeKind::Modified, "shared/app.staging.yaml"),
         ];
         let keys = Keys::of(&changes);
-        let f = file_names(&keys, n, "svc/a/x_test.go", &d, false, &[], true);
-        // The shape counts inside the package; the places are the directories it
-        // climbs to. A plain climbing mark stays; a name of no changed path is left
-        // out.
+        let f = file_names(&keys, n, "svc/a/x_test.go", &|| None, &d, false, &[], true);
+        // The shape counts inside the package; where the strings climb to is left
+        // to `settle`. A plain climbing mark names its shape, continued, anywhere; a
+        // name of no changed path is left out; a shape that only a continuation of
+        // its last segment makes a name of a changed path climbs too.
+        assert_eq!(f.shapes, [("package.json".to_owned(), None, 4, false)]);
+        assert_eq!(f.prefixes, [("shared/a.json".to_owned(), 6)]);
         assert_eq!(
-            f.shapes,
+            f.cwd_names,
             [
-                ("package.json".to_owned(), None, 4, false),
-                ("shared/a.json".to_owned(), None, 6, true)
+                ("package.json".to_owned(), 4, 3, Some(0)),
+                ("shared/app.".to_owned(), 9, 1, None)
             ]
         );
         assert_eq!(
-            f.cwd_climbs,
+            climb_places("package.json", 4, 3),
             [
                 ("**/package.json".to_owned(), 4),
                 ("../package.json".to_owned(), 4),
@@ -897,10 +1272,18 @@ mod tests {
                 ("../../../package.json".to_owned(), 4)
             ]
         );
-        // Off (A/B, or without the package assumption): the shape anywhere, as before.
-        let f = file_names(&keys, n, "svc/a/x_test.go", &d, false, &[], false);
-        assert_eq!(f.shapes[0], ("package.json".to_owned(), None, 4, true));
-        assert!(f.cwd_climbs.is_empty());
+        // Off (A/B, or without the package assumption): the shape, continued,
+        // anywhere.
+        let f = file_names(&keys, n, "svc/a/x_test.go", &|| None, &d, false, &[], false);
+        assert!(f.shapes.is_empty() && f.cwd_names.is_empty());
+        assert_eq!(
+            f.prefixes,
+            [
+                ("package.json".to_owned(), 4),
+                ("shared/a.json".to_owned(), 6),
+                ("shared/app.".to_owned(), 9)
+            ]
+        );
     }
 
     #[test]
@@ -925,9 +1308,49 @@ mod tests {
         for not in ["get", "get.test", "ts", "src/get.test.ts"] {
             assert!(!k.shapes.contains(not), "{not}");
         }
+        // Continued within the last segment, at a segment boundary.
+        for shape in ["handlers/ge", "get.te", "pkg/src/hand", "g"] {
+            assert!(k.continued(shape), "{shape}");
+        }
+        for not in ["et.test.ts", "andlers", "src/get"] {
+            assert!(!k.continued(not), "{not}");
+        }
         let mut dirs: Vec<&str> = k.dirs.iter().copied().collect();
         dirs.sort();
         assert_eq!(dirs, ["", "pkg", "pkg/src", "pkg/src/handlers"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_below_a_directory_and_on_a_place() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("svc/a/testdata/deep")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        assert!(!has_link_below(root, "svc/a"));
+        assert!(!has_link_on(
+            root,
+            "svc",
+            "shared/x.json",
+            &mut Default::default()
+        ));
+        std::os::unix::fs::symlink("../../../../shared", root.join("svc/a/testdata/deep/data"))
+            .unwrap();
+        assert!(has_link_below(root, "svc/a"));
+        assert!(!has_link_below(root, "shared"));
+        std::os::unix::fs::symlink("../shared", root.join("svc/shared")).unwrap();
+        assert!(has_link_on(
+            root,
+            "svc",
+            "shared/x.json",
+            &mut Default::default()
+        ));
+        assert!(!has_link_on(
+            root,
+            "",
+            "shared/x.json",
+            &mut Default::default()
+        ));
     }
 
     #[test]

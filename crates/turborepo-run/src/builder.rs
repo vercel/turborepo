@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    io::{ErrorKind, IsTerminal},
+    io::ErrorKind,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -48,7 +48,7 @@ use turborepo_ui::ColorConfig;
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 
-type RunEngine = Engine<Built, TaskDefinition>;
+pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
 
 /// Root lockfiles whose base-revision content change detection may read.
 /// Prefetching one that the package manager does not use only costs an
@@ -60,6 +60,7 @@ const CHANGE_PREFETCH_LOCKFILES: &[&str] = &[
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
+    "vlt-lock.json",
     "uv.lock",
 ];
 
@@ -473,6 +474,9 @@ pub struct RunBuilder {
     // client checks the changed-file set before sharing it.
     shared_pkg_graph: Option<Arc<PackageGraph>>,
     managed_environment: Option<Arc<crate::ManagedRun>>,
+    // Narrows the inferred test tasks of the run to the tests a change can
+    // affect.
+    affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
 }
 
 impl RunBuilder {
@@ -485,7 +489,7 @@ impl RunBuilder {
         let processes = ProcessManager::new(
             // We currently only use a pty if the following are met:
             // - we're attached to a tty
-            std::io::stdout().is_terminal() &&
+            turborepo_stdio::stdout().is_terminal() &&
             // - if we're on windows, we're using the UI
             (!cfg!(windows) || matches!(input.opts.run_opts.ui_mode, UIMode::Tui)),
         );
@@ -519,7 +523,18 @@ impl RunBuilder {
             change_prefetch: Vec::new(),
             shared_pkg_graph: None,
             managed_environment,
+            affected_tests: None,
         })
+    }
+
+    /// What narrows the inferred test tasks of the run to the tests a change
+    /// can affect. Without it, every test runs.
+    pub fn with_affected_tests(
+        mut self,
+        affected_tests: Arc<dyn crate::affected_tests::AffectedTests>,
+    ) -> Self {
+        self.affected_tests = Some(affected_tests);
+        self
     }
 
     pub fn skip_repo_index_and_scm_state(mut self) -> Self {
@@ -1470,10 +1485,29 @@ impl RunBuilder {
         self.finalize_engine(&settled, &root_turbo_json, scm, untracked_scan_scope_tx)?;
         let SettledEngine {
             pkg_dep_graph,
-            engine,
+            mut engine,
             filtered_pkgs,
             ..
         } = settled;
+
+        if let Some(affected_tests) = &self.affected_tests {
+            let _span = tracing::info_span!("affected_tests").entered();
+            let cache_dir = AbsoluteSystemPathBuf::from_unknown(
+                &self.repo_root,
+                self.opts.cache_opts.cache_dir.clone(),
+            );
+            crate::affected_tests::apply(
+                affected_tests.as_ref(),
+                &crate::affected_tests::AffectedTestsContext {
+                    repo_root: &self.repo_root,
+                    package_graph: &pkg_dep_graph,
+                    scm,
+                    root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
+                    cache_dir: &cache_dir,
+                },
+                &mut engine,
+            );
+        }
 
         Ok(BuiltExecutionContext {
             pkg_dep_graph,
@@ -3073,6 +3107,7 @@ mod task_io_context_tests {
             command_override: &[],
             command_opt_out: false,
             experimental_ci: None,
+            added_args: &[],
         }
         .calculate_task_hash()
         .unwrap()

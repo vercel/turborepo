@@ -28,10 +28,18 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assert)'] }
 [workspace.lints.clippy]
 expect_used = "deny"
 unwrap_used = "deny"
+# `println!` and `eprintln!` panic when the reader has gone away (`turbo ls | head -1`).
+# Use `turborepo_stdio::{stdoutln, stderrln}`.
+print_stdout = "deny"
+print_stderr = "deny"
 
 [profile.dev]
 debug = 0
 opt-level = 0
+
+# Pure-Rust LZMA2 decompression is ~30x slower unoptimized, so keep it fast in dev builds.
+[profile.dev.package.lzma-rust2]
+opt-level = 3
 
 [profile.release]
 # Thin lto delivers some small runtime optimizations but massive binary size wins.
@@ -126,7 +134,9 @@ turborepo-run-cache = { path = "crates/turborepo-run-cache" }
 turborepo-run-summary = { path = "crates/turborepo-run-summary" }
 turborepo-scm = { path = "crates/turborepo-scm" }
 turborepo-scope = { path = "crates/turborepo-scope" }
+turborepo-setup-catalog = { path = "crates/turborepo-setup-catalog" }
 turborepo-signals = { path = "crates/turborepo-signals" }
+turborepo-stdio = { path = "crates/turborepo-stdio" }
 turborepo-task-access = { path = "crates/turborepo-task-access" }
 turborepo-task-executor = { path = "crates/turborepo-task-executor" }
 turborepo-task-filter = { path = "crates/turborepo-task-filter" }

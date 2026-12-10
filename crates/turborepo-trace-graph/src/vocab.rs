@@ -357,13 +357,39 @@ impl<'de> Deserialize<'de> for RefFlags {
 /// Kind, phase and flags of one edge, packed into 16 bits.
 ///
 /// Layout: bits 0..4 kind, bit 4 phase (set = build), bit 5 the configuration
-/// mark ([`EdgeAttr::is_config`]), bits 8..15 flags.
+/// mark ([`EdgeAttr::is_config`]), bit 6 the test mark
+/// ([`EdgeAttr::is_test`]), bits 8..15 flags.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EdgeAttr(pub u16);
 
 impl EdgeAttr {
     const PHASE_BIT: u16 = 1 << 4;
     const CONFIG_BIT: u16 = 1 << 5;
+    const TEST_BIT: u16 = 1 << 6;
+
+    /// The same edge, marked as one that only the tests of the source's own
+    /// package have (core `RefFlags::TEST`): the reference is in code that is
+    /// built for those tests alone, such as a Rust item behind `#[cfg(test)]`.
+    ///
+    /// A test whose crate the source is a module of depends on the target. A
+    /// file that reaches the source another way does not: a crate that links
+    /// the library is built without its test code. So a change that reaches
+    /// the target goes on to the source for its own tests only: from the
+    /// source up the module tree (`mod` and `embed` edges) to the roots of the
+    /// crates it is compiled into, and no further
+    /// ([`crate::Engine::affected`]). Every other traversal follows the edge
+    /// like any other, which errs towards selecting. Not one of [`RefFlags`]:
+    /// the flag byte is full, and nothing filters by it.
+    pub const fn test(self) -> Self {
+        EdgeAttr(self.0 | Self::TEST_BIT)
+    }
+
+    /// Whether only the tests of the source's own package have the edge
+    /// ([`EdgeAttr::test`]).
+    #[inline]
+    pub const fn is_test(self) -> bool {
+        self.0 & Self::TEST_BIT != 0
+    }
 
     /// The same edge, marked as leading to the configuration of the tool that
     /// runs the source (a test's runner config; core `RefFlags::CONFIG`):

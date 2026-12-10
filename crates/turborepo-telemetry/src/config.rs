@@ -9,19 +9,16 @@
 /// https://github.com/vercel/turborepo/blob/main/packages/turbo-telemetry/src/config.ts
 use std::env;
 
-use chrono::{DateTime, Utc};
 pub use config::{Config, ConfigError, File, FileFormat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{error, trace};
+use tracing::trace;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_dirs::config_dir;
-use turborepo_ui::{BOLD, ColorConfig, GREY, UNDERLINE, color};
 use uuid::Uuid;
 
 static DEBUG_ENV_VAR: &str = "TURBO_TELEMETRY_DEBUG";
 static DISABLED_ENV_VAR: &str = "TURBO_TELEMETRY_DISABLED";
-static DISABLED_MESSAGE_ENV_VAR: &str = "TURBO_TELEMETRY_MESSAGE_DISABLED";
 static DO_NOT_TRACK_ENV_VAR: &str = "DO_NOT_TRACK";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -33,10 +30,6 @@ pub struct TelemetryConfigContents {
     // private salt used to anonymize event data (telemetry_id, task names, package names, etc.) -
     // this is generated on first run and never leaves the machine
     telemetry_salt: String,
-
-    // when the alert was shown
-    #[serde(skip_serializing_if = "Option::is_none")]
-    telemetry_alerted: Option<DateTime<Utc>>,
 }
 
 impl Default for TelemetryConfigContents {
@@ -47,7 +40,6 @@ impl Default for TelemetryConfigContents {
 
         TelemetryConfigContents {
             telemetry_enabled: true,
-            telemetry_alerted: None,
             telemetry_salt,
             telemetry_id,
         }
@@ -138,80 +130,14 @@ impl TelemetryConfig {
         one_way_hash_with_salt(&tmp_salt, input)
     }
 
-    pub fn show_alert(&mut self, color_config: ColorConfig) {
-        if !self.has_seen_alert()
-            && self.is_enabled()
-            && Self::is_telemetry_warning_enabled()
-            && turborepo_ci::Vendor::get_constant() != Some("VERCEL")
-        {
-            eprintln!(
-                "\n{}\n{}\n{}\n{}\n{}\n",
-                color!(color_config, BOLD, "{}", "Attention:"),
-                color!(
-                    color_config,
-                    GREY,
-                    "{}",
-                    "Turborepo now collects completely anonymous telemetry regarding usage."
-                ),
-                color!(
-                    color_config,
-                    GREY,
-                    "{}",
-                    "This information is used to shape the Turborepo roadmap and prioritize \
-                     features."
-                ),
-                color!(
-                    color_config,
-                    GREY,
-                    "{}",
-                    "You can learn more, including how to opt-out if you'd not like to \
-                     participate in this anonymous program, by visiting the following URL:"
-                ),
-                color!(
-                    color_config,
-                    UNDERLINE,
-                    "{}",
-                    color!(
-                        color_config,
-                        GREY,
-                        "{}",
-                        "https://turborepo.dev/docs/telemetry"
-                    )
-                ),
-            );
-
-            if let Err(err) = self.alert_shown() {
-                error!(
-                    "Error saving seen alert event to telemetry config: {:?}",
-                    err
-                );
-            }
-        }
-    }
-
-    // getters
-    pub fn has_seen_alert(&self) -> bool {
-        self.config.telemetry_alerted.is_some()
-    }
-
     pub fn is_enabled(&self) -> bool {
         !is_disabled_by_env() && self.config.telemetry_enabled
-    }
-
-    pub fn is_telemetry_warning_enabled() -> bool {
-        let turbo_telemetry_msg_disabled =
-            env::var(DISABLED_MESSAGE_ENV_VAR).unwrap_or("0".to_string());
-        let is_disabled =
-            turbo_telemetry_msg_disabled == "1" || turbo_telemetry_msg_disabled == "true";
-
-        !is_disabled
     }
 
     pub fn get_id(&self) -> &str {
         &self.config.telemetry_id
     }
 
-    // setters
     pub fn enable(&mut self) -> Result<&TelemetryConfigContents, ConfigError> {
         self.config.telemetry_enabled = true;
         self.write()?;
@@ -222,17 +148,6 @@ impl TelemetryConfig {
         self.config.telemetry_enabled = false;
         self.write()?;
         Ok(&self.config)
-    }
-
-    pub fn alert_shown(&mut self) -> Result<&TelemetryConfigContents, ConfigError> {
-        match self.has_seen_alert() {
-            true => Ok(&self.config),
-            false => {
-                self.config.telemetry_alerted = Some(Utc::now());
-                self.write()?;
-                Ok(&self.config)
-            }
-        }
     }
 }
 
@@ -279,4 +194,44 @@ fn one_way_hash_with_salt(salt: &str, input: &str) -> String {
     hasher.update(salted.as_bytes());
     let generic = hasher.finalize();
     hex::encode(generic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_loads_legacy_config_with_telemetry_alerted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .join_components(&["turborepo", "telemetry.json"]);
+        config_path.ensure_dir().unwrap();
+        config_path
+            .create_with_contents(
+                r#"{
+  "telemetry_enabled": true,
+  "telemetry_id": "existing-id",
+  "telemetry_salt": "existing-salt",
+  "telemetry_alerted": "2026-01-01T00:00:00Z"
+}"#,
+            )
+            .unwrap();
+
+        let config = TelemetryConfig::new(config_path).unwrap();
+        assert_eq!(config.get_id(), "existing-id");
+        assert!(config.config.telemetry_enabled);
+    }
+
+    #[test]
+    fn test_new_config_omits_telemetry_alerted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .join_components(&["turborepo", "telemetry.json"]);
+
+        let _config = TelemetryConfig::new(config_path.clone()).unwrap();
+        let contents = config_path.read_to_string().unwrap();
+        assert!(!contents.contains("telemetry_alerted"));
+    }
 }

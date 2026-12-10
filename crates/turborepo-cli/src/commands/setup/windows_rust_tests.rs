@@ -166,6 +166,7 @@ impl Repo {
                     python: turborepo_setup::python_resolution::PythonTransport::loopback_http_for_tests(origin).unwrap(),
                     go: turborepo_setup::go_resolution::GoTransport::loopback_http_for_tests(origin).unwrap(),
                     bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(origin).unwrap(),
+                    catalog: None,
                     artifact: None,
                     tool_store: Some(self.owned.home().to_owned()),
                 }),
@@ -300,7 +301,7 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
         lock
     );
     // The tool store is the only user state; no ~/.rustup or ~/.cargo.
-    let store = ["envs", "repos", "tmp", "trees"];
+    let store = ["cargo", "envs", "repos", "tmp", "trees"];
     let home: Vec<_> = fs::read_dir(repo.owned.home())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

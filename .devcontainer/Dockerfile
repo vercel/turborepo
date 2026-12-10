@@ -1,9 +1,7 @@
 # Local development image for Turborepo.
 #
-# The pinned versions below match the factory image the agents run on
-# (apps/factory/agent/lib/factory-image.ts) and the CI setup actions
-# (.github/actions/setup-*). `apps/factory` has a test that fails when
-# this file drifts from that specification, so update them together.
+# The pinned versions below match the CI setup actions
+# (.github/actions/setup-*). Update them together.
 FROM mcr.microsoft.com/vscode/devcontainers/base:ubuntu-22.04
 
 # Set environment variables
@@ -25,9 +23,6 @@ RUN apt-get update && apt-get install -y \
     pkg-config \
     # LLD linker (.cargo/config.toml links with -fuse-ld=lld on Linux)
     lld \
-    # Cap'n Proto
-    capnproto \
-    libcapnp-dev \
     # Testing utilities (optional but useful)
     jq \
     zstd \
@@ -109,7 +104,6 @@ RUN node --version \
     && rustc --version \
     && cargo --version \
     && protoc --version \
-    && capnp --version \
     && zig version \
     && jq --version \
     && zstd --version \
