@@ -373,10 +373,9 @@ impl Special {
             }
             _ => {
                 // node-pre-gyp family: the `binary` config in the package's package.json.
-                match read_json(cx, &root.join("package.json"))
-                    .and_then(|pj| pregyp::module_pattern(&pj, p))
-                {
-                    Some(m) => {
+                let package_json = root.join("package.json");
+                match read_json(cx, &package_json).map(|pj| pregyp::module_pattern(&pj, p)) {
+                    Some(Ok(m)) => {
                         if !m.unknown.is_empty() {
                             partial = Some(format!(
                                 "{loader}: binary.module_path placeholders not known statically: \
@@ -386,14 +385,22 @@ impl Special {
                         }
                         globs.push(m.pattern);
                     }
-                    None => {
+                    no_pattern => {
                         // No usable `binary` config: search the conventional location.
                         globs.push("lib/binding/*.node".into());
-                        partial = Some(format!(
-                            "{loader}: no binary.module_name/module_path in {}; searched \
-                             lib/binding",
-                            root.join("package.json").display()
-                        ));
+                        partial = Some(match no_pattern {
+                            Some(Err(pregyp::NoPattern::TooLarge)) => format!(
+                                "{loader}: binary.module_path in {} expands past {} bytes; \
+                                 searched lib/binding",
+                                package_json.display(),
+                                pregyp::MAX_PATTERN_BYTES
+                            ),
+                            _ => format!(
+                                "{loader}: no binary.module_name/module_path in {}; searched \
+                                 lib/binding",
+                                package_json.display()
+                            ),
+                        });
                     }
                 }
             }
