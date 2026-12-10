@@ -235,13 +235,14 @@ fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
 /// (a solution tsconfig of a big workspace can reference a hundred or more).
 const MAX_TS_PROJECTS: usize = 1024;
 
-/// Excluding globs one project keeps across all of its `include` memberships.
-/// Every include's membership repeats the excludes that reach it and both lists
-/// come from the analyzed tsconfig, so a project of N includes and N excludes
-/// asks for N² globs; [`MAX_TS_PROJECTS`] bounds the projects, not this. Past
-/// this budget the memberships keep their pattern without the remaining
-/// excludes, which covers more files than `tsc` reads, never fewer, with an
-/// uncertainty. A real project keeps a few hundred pairs at most.
+/// Excluding globs one task keeps across its tsconfig memberships. Every
+/// include's membership repeats the excludes that reach it and both lists come
+/// from the analyzed tsconfig, so one project of N includes and N excludes asks
+/// for N² globs; and a solution config may reference [`MAX_TS_PROJECTS`]
+/// projects that each extend one base of many of each. Past this budget the
+/// memberships keep their pattern without the remaining excludes, which covers
+/// more files than `tsc` reads, never fewer, with an uncertainty. A real task
+/// keeps a few hundred pairs at most.
 const MAX_TS_MEMBERSHIP_EXCLUDES: usize = 4096;
 
 /// What one tsconfig project contributes to a task: its inputs, and what `tsc`
@@ -285,7 +286,7 @@ const DECLARATION_PATTERNS: &[&str] = &["**/*.d.*ts", "**/*.d.*ts.map"];
 /// (`*.d.ts` and maps) into `outDir`, so a runtime import of `outDir/index.js`
 /// is not its product. `exact_emit: false` (emit flags on the command line
 /// override the config) keeps the whole emit directories instead.
-fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
+fn ts_unit(file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
     let (p, observations) = turborepo_trace_core::record::capture(|| load_tsconfig(file));
     // The enclosing frame (the task's) sees the same observations.
     turborepo_trace_core::record::replay(&observations);
@@ -360,7 +361,6 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
     };
     if let Some((d, pats)) = include {
         let mut expanded = std::collections::BTreeSet::new();
-        let mut kept = 0usize;
         let mut truncated = false;
         for pat in pats {
             let pat = if !crate::glob::is_glob(&pat) && Path::new(&pat).extension().is_none() {
@@ -389,11 +389,11 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
                     let Some(ex) = exclude_for_dir(&dir, ed, e) else {
                         continue;
                     };
-                    if kept == MAX_TS_MEMBERSHIP_EXCLUDES {
+                    if *kept == MAX_TS_MEMBERSHIP_EXCLUDES {
                         truncated = true;
                         break;
                     }
-                    kept += 1;
+                    *kept += 1;
                     m.exclude.push(ex);
                 }
             }
@@ -401,8 +401,9 @@ fn ts_unit(file: &Path, exact_emit: bool) -> TsUnit {
         }
         if truncated {
             u.broad.push(format!(
-                "more than {MAX_TS_MEMBERSHIP_EXCLUDES} tsconfig include/exclude pairs; the \
-                 includes keep no further excludes, so files `tsc` does not read are inputs too"
+                "more than {MAX_TS_MEMBERSHIP_EXCLUDES} tsconfig include/exclude pairs in this \
+                 task; the includes keep no further excludes, so files `tsc` does not read are \
+                 inputs too"
             ));
         }
     }
@@ -486,6 +487,7 @@ fn collect_ts_projects(
     out: &mut TaskSpec,
     seen: &mut Vec<PathBuf>,
     units: &mut Vec<TsUnit>,
+    kept: &mut usize,
 ) {
     if seen.iter().any(|s| s == file) {
         return;
@@ -505,12 +507,12 @@ fn collect_ts_projects(
         return;
     }
     seen.push(file.to_path_buf());
-    let unit = ts_unit(file, exact_emit);
+    let unit = ts_unit(file, exact_emit, kept);
     let refs = unit.references.clone();
     units.push(unit);
     if references {
         for r in &refs {
-            collect_ts_projects(r, true, exact_emit, out, seen, units);
+            collect_ts_projects(r, true, exact_emit, out, seen, units, kept);
         }
     }
 }
@@ -537,8 +539,12 @@ fn add_ts_projects(
     seen: &mut Vec<PathBuf>,
 ) {
     let mut units = Vec::new();
+    // The budget is the task's, not one project's: [`MAX_TS_PROJECTS`] projects
+    // that each extend one base of many includes and excludes would otherwise
+    // multiply it, and the parts clone the memberships again.
+    let mut kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
     for f in files {
-        collect_ts_projects(f, references, exact_emit, out, seen, &mut units);
+        collect_ts_projects(f, references, exact_emit, out, seen, &mut units, &mut kept);
     }
     // A project is complete when it has no problem and every project it references
     // was read and is complete (to a fixed point: references may form cycles).
@@ -2159,6 +2165,61 @@ mod tests {
         assert!(out.memberships[1].exclude.is_empty());
         assert!(
             !out.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            out.uncertainties
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The budget is the task's, not one project's: a solution config that
+    /// references many projects which each extend one base of includes and
+    /// excludes multiplies it back up to millions of globs.
+    #[test]
+    fn the_exclude_budget_is_shared_by_the_tasks_projects() {
+        let projects = 40;
+        let includes: Vec<String> = (0..64)
+            .map(|i| format!(r#""${{configDir}}/a{i}/**/*""#))
+            .collect();
+        let excludes: Vec<String> = (0..64).map(|i| format!(r#""**/e{i}.ts""#)).collect();
+        let base = format!(
+            r#"{{ "include": [{}], "exclude": [{}] }}"#,
+            includes.join(", "),
+            excludes.join(", "),
+        );
+        let refs: Vec<String> = (0..projects)
+            .map(|i| format!(r#"{{ "path": "packages/p{i}" }}"#))
+            .collect();
+        let mut files: Vec<(String, String)> = vec![
+            ("tsconfig.base.json".to_string(), base),
+            (
+                "tsconfig.json".to_string(),
+                format!(r#"{{ "files": [], "references": [{}] }}"#, refs.join(", ")),
+            ),
+        ];
+        for i in 0..projects {
+            files.push((
+                format!("packages/p{i}/tsconfig.json"),
+                r#"{ "extends": "../../tsconfig.base.json" }"#.to_string(),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let root = tree("shared-budget", &borrowed);
+        let mut out = TaskSpec::default();
+        add_ts_project(&root.join("tsconfig.json"), true, &mut out, &mut Vec::new());
+        // Every project keeps its own root, so no membership collapses another.
+        assert_eq!(out.memberships.len(), projects * 64);
+        let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
+        assert!(
+            kept <= MAX_TS_MEMBERSHIP_EXCLUDES,
+            "{kept} excluding globs over {projects} projects"
+        );
+        assert!(
+            out.uncertainties
                 .iter()
                 .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
             "{:?}",
