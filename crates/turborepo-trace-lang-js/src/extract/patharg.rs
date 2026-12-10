@@ -53,9 +53,9 @@ const MAX_PER_FILE: usize = 256;
 /// The spans of the references the file already records, indexed for "is this
 /// argument already read" queries.
 ///
-/// A file of ordinary `fs` calls records one reference per call and offers one
-/// candidate argument per call, so scanning every span for every candidate is
-/// quadratic in the number of calls (see [`Recognizer::deep_path_args`]).
+/// The query runs once per candidate argument, so it must not walk the list of
+/// references, which is why the spans are indexed up front (see
+/// [`Recognizer::deep_path_args`]).
 struct Covered {
     /// Reference starts, ascending.
     starts: Vec<u32>,
@@ -328,7 +328,7 @@ impl<'s> Recognizer<'s, '_> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::{Base, RefKind};
+    use turborepo_trace_core::{Base, RefKind, Span};
 
     use crate::{
         extract::{ScanOptions, scan_named},
@@ -462,9 +462,10 @@ mod tests {
         }
     }
 
-    /// Every `readFileSync` records a reference that covers its own argument,
-    /// and every argument is a candidate, so the coverage query runs once per
-    /// call. Sized so that searching every span per call takes minutes.
+    /// The shape the quadratic report measured: every `readFileSync` records a
+    /// reference, and every argument is a candidate. `tracked_module` rejects
+    /// each candidate before the coverage query, so the file costs a constant
+    /// per call. Sized so that scanning every span per call takes minutes.
     #[test]
     fn covered_arguments_stay_linear() {
         let mut src = String::from("import fs from 'node:fs';\n");
@@ -483,5 +484,48 @@ mod tests {
         // main pass reads the arguments of `fs`.
         assert_eq!(ex.refs.len(), 200_001);
         assert!(ex.refs.iter().all(|r| r.kind != RefKind::Asset));
+    }
+
+    /// A read records a reference over the whole call, and it covers an
+    /// argument nested inside it: `fs.readFileSync(load('./a.json'))` records a
+    /// read, and `load` is an untracked import, so the literal reaches the
+    /// coverage query and is covered. Those records are not capped per file, so
+    /// a file of them asks the query once per call against every record. Sized
+    /// so that scanning every record per call takes minutes.
+    #[test]
+    fn nested_covered_arguments_stay_linear() {
+        let mut src = String::from("import fs from 'node:fs';\nimport { load } from 'pkg';\n");
+        for _ in 0..200_000 {
+            src.push_str("fs.readFileSync(load('./a.json'));\n");
+        }
+        let start = std::time::Instant::now();
+        let ex = scan_named(
+            src.as_bytes(),
+            Dialect::TS,
+            ScanOptions::default(),
+            Some("main.js"),
+        );
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        // Two imports and one read per call, and no path argument: every
+        // argument is covered by the read it sits in.
+        assert_eq!(ex.refs.len(), 200_002);
+        assert!(ex.refs.iter().all(|r| r.kind != RefKind::Asset));
+    }
+
+    /// A recorded reference covers an argument when it starts at or before it
+    /// and ends at or after it, whatever order the references arrived in.
+    #[test]
+    fn coverage_is_by_containment() {
+        let recorded = [Span::new(40, 50), Span::new(10, 30), Span::new(20, 60)];
+        let covered = super::Covered::new(recorded.into_iter());
+        // Ends at the end of the reference that reaches farthest.
+        assert!(covered.covers(Span::new(55, 60)));
+        // Inside a reference recorded after one that starts earlier and ends sooner.
+        assert!(covered.covers(Span::new(45, 50)));
+        // Starts inside a reference but ends past every one that starts before it.
+        assert!(!covered.covers(Span::new(25, 61)));
+        // Before every reference.
+        assert!(!covered.covers(Span::new(0, 5)));
+        assert!(!super::Covered::new(std::iter::empty::<Span>()).covers(Span::new(0, 0)));
     }
 }
