@@ -1551,13 +1551,15 @@ fn task_ids_from_dry_run(output: &std::process::Output) -> std::collections::BTr
 
 /// Tasks `turbo query affectedTasks` reports for the last commit.
 fn task_ids_from_affected_tasks_query(dir: &Path) -> std::collections::BTreeSet<String> {
-    let output = run_turbo(
-        dir,
-        &[
-            "query",
-            r#"query { affectedTasks(base: "HEAD~1", head: "HEAD", tasks: ["build", "lint"]) { items { fullName } } }"#,
-        ],
+    let tasks = LOCKFILE_SCOPING_TASKS
+        .iter()
+        .map(|task| format!("\"{task}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!(
+        r#"query {{ affectedTasks(base: "HEAD~1", head: "HEAD", tasks: [{tasks}]) {{ items {{ fullName }} }} }}"#
     );
+    let output = run_turbo(dir, &["query", &query]);
     assert!(
         output.status.success(),
         "query failed: {}",
@@ -1629,7 +1631,7 @@ fn test_task_level_affected_scopes_lockfile_change_to_resolved_packages() {
             assert_eq!(
                 tasks, expected,
                 "{future_flag} {selector}: a lockfile change resolved to `b` should select only \
-                 `b`'s tasks (and their dependents for --affected)"
+                 `b`'s tasks (and their dependents for --affected and affectedTasks)"
             );
         }
     }
