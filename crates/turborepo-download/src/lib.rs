@@ -194,6 +194,27 @@ impl ExpectedSha512 {
     }
 }
 
+// Immutable digest expectation so each retry attempt starts a fresh hasher.
+#[derive(Clone, Copy)]
+enum ExpectedDigest {
+    Sha256(ExpectedSha256),
+    Sha512(ExpectedSha512, Option<ExpectedSha256>),
+}
+
+impl ExpectedDigest {
+    fn start(self) -> Verification {
+        match self {
+            Self::Sha256(digest) => Verification::Sha256(digest, Sha256::new()),
+            Self::Sha512(digest, sha256) => Verification::Sha512(digest, Sha512::new(), sha256),
+        }
+    }
+}
+
+enum AttemptError {
+    Final(Error),
+    Retryable(Error),
+}
+
 // One streaming verification state inside the existing transport path.
 enum Verification {
     Sha256(ExpectedSha256, Sha256),
@@ -308,8 +329,13 @@ impl UnpinnedArtifact {
 const MAX_REDIRECTS: usize = 3;
 
 /// The pauses before the second and the third attempt at a download whose
-/// status is [`transient`].
+/// status is [`transient`] or whose stream stalled past [`IDLE_TIMEOUT`].
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// Per-attempt connect timeout and per-chunk idle timeout so a single stalled
+/// TCP connection cannot consume the entire download budget without retrying.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Whether a new request, starting again from the first URL, can get a
 /// different answer than this status.
@@ -331,6 +357,7 @@ pub struct DownloadClient {
     client: Option<Client>,
     origins: Vec<ApprovedOrigin>,
     redirects: Redirects,
+    idle_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -351,6 +378,7 @@ enum Payload {
 fn build(builder: ClientBuilder) -> Result<Client, Error> {
     turborepo_tls::ensure_crypto_provider();
     builder
+        .connect_timeout(CONNECT_TIMEOUT)
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
         .referer(false)
@@ -409,6 +437,7 @@ impl DownloadClient {
             client: None,
             origins: origins.into_iter().collect(),
             redirects: Redirects::Approved(Vec::new()),
+            idle_timeout: IDLE_TIMEOUT,
         })
     }
 
@@ -428,7 +457,14 @@ impl DownloadClient {
             client: Some(build(builder)?),
             origins: origins.into_iter().collect(),
             redirects: Redirects::Approved(Vec::new()),
+            idle_timeout: IDLE_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     /// Follow at most three redirects, each only to one of these exactly
@@ -508,7 +544,7 @@ impl DownloadClient {
         self.fetch(
             url,
             limits,
-            Some(Verification::Sha256(digest, Sha256::new())),
+            Some(ExpectedDigest::Sha256(digest)),
             Payload::Artifact,
         )
         .await
@@ -525,7 +561,7 @@ impl DownloadClient {
         self.fetch(
             url,
             limits,
-            Some(Verification::Sha512(digest, Sha512::new(), sha256)),
+            Some(ExpectedDigest::Sha512(digest, sha256)),
             Payload::Artifact,
         )
         .await
@@ -536,7 +572,7 @@ impl DownloadClient {
         &self,
         input: &str,
         limits: Limits,
-        mut verification: Option<Verification>,
+        expected: Option<ExpectedDigest>,
         payload: Payload,
     ) -> Result<Vec<u8>, Error> {
         let url = parse_url(input)?;
@@ -552,57 +588,85 @@ impl DownloadClient {
                 None => default_client()?,
             };
             let mut delays = RETRY_DELAYS.into_iter();
-            let mut response = loop {
-                let response = self.request(client, &url, limits, payload).await?;
-                let status = response.status();
-                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                    return Err(Error::ProxyAuthenticationRequired);
+            loop {
+                match self
+                    .attempt(client, &url, limits, expected, payload, deadline)
+                    .await
+                {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(AttemptError::Final(err)) => return Err(err),
+                    Err(AttemptError::Retryable(err)) => {
+                        // A retry that cannot start inside the time limit would
+                        // only replace the status with a timeout, which says less.
+                        let delay = delays.next().filter(|delay| {
+                            tokio::time::Instant::now()
+                                .checked_add(*delay)
+                                .is_some_and(|retry_at| retry_at < deadline)
+                        });
+                        let Some(delay) = delay else {
+                            return Err(err);
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
                 }
-                if status.is_success() {
-                    break response;
-                }
-                // A retry that cannot start inside the time limit would only
-                // replace the status with a timeout, which says less.
-                let delay = delays.next().filter(|delay| {
-                    transient(status)
-                        && tokio::time::Instant::now()
-                            .checked_add(*delay)
-                            .is_some_and(|retry_at| retry_at < deadline)
-                });
-                let Some(delay) = delay else {
-                    return Err(Error::HttpStatus(status.as_u16()));
-                };
-                drop(response);
-                tokio::time::sleep(delay).await;
-            };
-            if response
-                .content_length()
-                .is_some_and(|n| n > limits.max_bytes as u64)
-            {
-                return Err(Error::TooLarge);
             }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-                if chunk.len() > limits.max_bytes - bytes.len() {
-                    return Err(Error::TooLarge);
-                }
-                if let Some(verification) = &mut verification {
-                    verification.update(&chunk);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if let Some(verification) = verification {
-                verification.finish(&bytes)?;
-            }
-            // Async timeouts cannot preempt synchronous hashing/copying. Never
-            // return bytes successfully if that work consumed the time budget.
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::TimedOut);
-            }
-            Ok(bytes)
         })
         .await
         .map_err(|_| Error::TimedOut)?
+    }
+
+    async fn attempt(
+        &self,
+        client: &Client,
+        url: &Url,
+        limits: Limits,
+        expected: Option<ExpectedDigest>,
+        payload: Payload,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<u8>, AttemptError> {
+        let mut response = self.request(client, url, payload, deadline).await?;
+        let status = response.status();
+        if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            return Err(AttemptError::Final(Error::ProxyAuthenticationRequired));
+        }
+        if !status.is_success() {
+            let err = Error::HttpStatus(status.as_u16());
+            return Err(if transient(status) {
+                AttemptError::Retryable(err)
+            } else {
+                AttemptError::Final(err)
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > limits.max_bytes as u64)
+        {
+            return Err(AttemptError::Final(Error::TooLarge));
+        }
+        let mut verification = expected.map(ExpectedDigest::start);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(self.idle_timeout, response.chunk())
+            .await
+            .map_err(|_| AttemptError::Retryable(Error::TimedOut))?
+            .map_err(|err| AttemptError::Final(http_error(err)))?
+        {
+            if chunk.len() > limits.max_bytes - bytes.len() {
+                return Err(AttemptError::Final(Error::TooLarge));
+            }
+            if let Some(verification) = &mut verification {
+                verification.update(&chunk);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if let Some(verification) = verification {
+            verification.finish(&bytes).map_err(AttemptError::Final)?;
+        }
+        // Async timeouts cannot preempt synchronous hashing/copying. Never
+        // return bytes successfully if that work consumed the time budget.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AttemptError::Final(Error::TimedOut));
+        }
+        Ok(bytes)
     }
 
     /// Request `url`, and follow redirects from it to the first response that
@@ -612,23 +676,40 @@ impl DownloadClient {
         &self,
         client: &Client,
         url: &Url,
-        limits: Limits,
         payload: Payload,
-    ) -> Result<reqwest::Response, Error> {
+        deadline: tokio::time::Instant,
+    ) -> Result<reqwest::Response, AttemptError> {
         let (mut url, mut hops) = (url.clone(), 0);
         loop {
-            let response = client
-                .get(url.clone())
-                .header(ACCEPT_ENCODING, "identity")
-                .timeout(limits.timeout)
-                .send()
-                .await
-                .map_err(http_error)?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AttemptError::Final(Error::TimedOut));
+            }
+            let response = tokio::time::timeout(
+                self.idle_timeout,
+                client
+                    .get(url.clone())
+                    .header(ACCEPT_ENCODING, "identity")
+                    .timeout(remaining)
+                    .send(),
+            )
+            .await
+            .map_err(|_| AttemptError::Retryable(Error::TimedOut))?
+            .map_err(|err| {
+                let mapped = http_error(err);
+                if mapped == Error::TimedOut {
+                    AttemptError::Retryable(mapped)
+                } else {
+                    AttemptError::Final(mapped)
+                }
+            })?;
             if !response.status().is_redirection() {
                 return Ok(response);
             }
             hops += 1;
-            url = self.redirect(&url, &response, hops, payload)?;
+            url = self
+                .redirect(&url, &response, hops, payload)
+                .map_err(AttemptError::Final)?;
         }
     }
 

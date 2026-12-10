@@ -88,3 +88,73 @@ async fn a_retry_that_cannot_start_inside_the_time_limit_is_not_made() -> TestRe
     assert_eq!(fixture.hits(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn stalled_headers_and_stalled_bodies_retry_with_fresh_verification() -> TestResult {
+    let header = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+    // `Fixture::serve` handles one connection at a time, so keep the stall
+    // longer than `idle_timeout` (80ms) but shorter than `RETRY_DELAYS[0]` (250ms).
+    let stalled_headers = Fixture::serve(vec![
+        vec![(OK.to_owned(), Duration::from_millis(160))],
+        vec![(OK.to_owned(), Duration::ZERO)],
+    ])
+    .await?;
+    let artifact = stalled_headers
+        .client()?
+        .with_idle_timeout(Duration::from_millis(80))
+        .download_verified(
+            &stalled_headers.url(),
+            ExpectedSha256::from_hex(ABC_SHA256)?,
+            roomy(3)?,
+        )
+        .await?;
+    assert_eq!(artifact.as_bytes(), b"abc");
+    assert_eq!(stalled_headers.hits(), 2);
+
+    // Partial bytes fed into the first attempt must not corrupt the retry's digest.
+    let stalled_body = Fixture::serve(vec![
+        vec![
+            (format!("{header}a"), Duration::ZERO),
+            ("bc".to_owned(), Duration::from_millis(160)),
+        ],
+        vec![(OK.to_owned(), Duration::ZERO)],
+    ])
+    .await?;
+    let artifact = stalled_body
+        .client()?
+        .with_idle_timeout(Duration::from_millis(80))
+        .download_verified(
+            &stalled_body.url(),
+            ExpectedSha256::from_hex(ABC_SHA256)?,
+            roomy(3)?,
+        )
+        .await?;
+    assert_eq!(artifact.as_bytes(), b"abc");
+    assert_eq!(stalled_body.hits(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_progressing_stream_succeeds_without_hitting_idle_timeout() -> TestResult {
+    let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let fixture = Fixture::parts(&[
+        (header, Duration::ZERO),
+        ("1\r\na\r\n", Duration::from_millis(40)),
+        ("1\r\nb\r\n", Duration::from_millis(40)),
+        ("1\r\nc\r\n", Duration::from_millis(40)),
+        ("0\r\n\r\n", Duration::ZERO),
+    ])
+    .await?;
+    let artifact = fixture
+        .client()?
+        .with_idle_timeout(Duration::from_millis(100))
+        .download_verified(
+            &fixture.url(),
+            ExpectedSha256::from_hex(ABC_SHA256)?,
+            roomy(3)?,
+        )
+        .await?;
+    assert_eq!(artifact.as_bytes(), b"abc");
+    assert_eq!(fixture.hits(), 1);
+    Ok(())
+}

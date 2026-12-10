@@ -118,7 +118,7 @@ pub fn prefetch_to(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
+    let mut child = crate::retry_executable_busy(|| command.spawn())?;
     let mut diagnostics = Vec::new();
     if let Some(mut stderr) = child.stderr.take() {
         (&mut stderr)

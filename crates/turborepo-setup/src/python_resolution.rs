@@ -330,20 +330,7 @@ pub fn list(uv: &Path) -> Result<Listing, Error> {
     {
         command.env("SYSTEMROOT", root);
     }
-    // On Linux, executing a freshly extracted binary while another thread in
-    // the same process forks can transiently fail with ETXTBSY until the
-    // child execs and closes its inherited file descriptors.
-    let mut attempts = 0u32;
-    let output = loop {
-        match command.output() {
-            Ok(output) => break output,
-            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
-                attempts += 1;
-                std::thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    };
+    let output = crate::retry_executable_busy(|| command.output())?;
     if !output.status.success() {
         return Err(Error::ListingFailed);
     }

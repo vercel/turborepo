@@ -1153,7 +1153,21 @@ mod tests {
     }
 
     async fn command_stdout(cmd: Command) -> String {
-        let output = tokio::process::Command::from(cmd).output().await.unwrap();
+        let mut cmd = tokio::process::Command::from(cmd);
+        let mut attempts = 0u32;
+        let output = loop {
+            match cmd.output().await {
+                Ok(output) => break output,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * u64::from(attempts)))
+                        .await;
+                }
+                Err(err) => panic!("failed to run command: {err}"),
+            }
+        };
         assert!(
             output.status.success(),
             "command failed: {}",
