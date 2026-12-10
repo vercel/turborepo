@@ -2752,13 +2752,32 @@ snapshots:
             !graph.lockfile().unwrap().global_change(previous.as_ref()),
             "override changes must not be global:\n{after}"
         );
-        let mut changed = graph
-            .changed_packages_from_lockfile(previous.as_ref())
-            .unwrap()
-            .into_iter()
-            .map(|change| change.package.name)
-            .collect::<Vec<_>>();
-        changed.sort();
+        let names = |changes: Vec<ExternalDependencyChange>| {
+            let mut names = changes
+                .into_iter()
+                .map(|change| change.package.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let changed = names(
+            graph
+                .changed_packages_from_lockfile(previous.as_ref())
+                .unwrap(),
+        );
+        // Comparing two refs' lockfiles directly must agree with comparing
+        // against the checkout.
+        let between_refs = names(
+            graph
+                .changed_packages_from_lockfile_snapshots(
+                    AnchoredSystemPath::new("pnpm-lock.yaml").unwrap(),
+                    before.as_bytes(),
+                    after.as_bytes(),
+                    |path| fs::read(path.as_std_path()).ok(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(between_refs, changed, "comparing refs:\n{after}");
         changed
     }
 

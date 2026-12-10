@@ -860,6 +860,23 @@ impl PackageGraph {
                 .as_deref()
                 .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
         )?;
+        self.compare_lockfiles(
+            current_lockfile,
+            previous_lockfile,
+            current_resolution,
+            &previous_resolution,
+        )
+    }
+
+    /// Compares two lockfiles' resolutions, including packages a changed
+    /// override reaches without changing their resolved package set.
+    pub(super) fn compare_lockfiles(
+        &self,
+        current_lockfile: &dyn Lockfile,
+        previous_lockfile: &dyn Lockfile,
+        current_resolution: &ExternalResolutionData,
+        previous_resolution: &ExternalResolutionData,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let global_change = current_lockfile.global_change(previous_lockfile);
         let override_affected = if global_change {
             HashSet::new()
@@ -868,12 +885,12 @@ impl PackageGraph {
                 current_lockfile,
                 previous_lockfile,
                 current_resolution,
-                &previous_resolution,
+                previous_resolution,
             )
         };
         let mut changes = self.compare_lockfile_resolutions(
             current_resolution,
-            &previous_resolution,
+            previous_resolution,
             global_change,
         )?;
 
