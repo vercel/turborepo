@@ -305,9 +305,10 @@ fn a_step_budget_that_runs_out_closes_nothing() {
     assert_eq!(got, [A, B, C]);
 }
 
-/// A helper that loads a module by the key it is given, and `n` declarations of
-/// one import of it in one test file, each with its own alias and call.
-fn repeated_imports(n: usize) -> tempfile::TempDir {
+/// A helper that loads a module by the key it is given, the two route modules
+/// it names, and a test file with `declarations` declarations of one import of
+/// the helper, the first `calls` of them called with `'svc-a'`.
+fn repeated_imports(declarations: usize, calls: usize) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
@@ -330,13 +331,20 @@ fn repeated_imports(n: usize) -> tempfile::TempDir {
         r#"{"name":"x","version":"1.0.0"}"#,
     );
     write(r, "packages/x/jest.config.js", "module.exports = {};\n");
+    for s in ["svc-a", "svc-b"] {
+        write(
+            r,
+            &format!("services/{s}/src/routes.ts"),
+            "export const routes = [];\n",
+        );
+    }
     let mut src = String::new();
-    for i in 0..n {
+    for i in 0..declarations {
         src.push_str(&format!(
             "import {{ startService as s{i} }} from '../../helpers/start-service';\n"
         ));
     }
-    for i in 0..n {
+    for i in 0..calls {
         src.push_str(&format!("s{i}('svc-a');\n"));
     }
     write(r, "packages/x/test/repeated.test.ts", &src);
@@ -346,9 +354,10 @@ fn repeated_imports(n: usize) -> tempfile::TempDir {
 
 const REPEATED: &str = "packages/x/test/repeated.test.ts";
 
-/// One query on a fixture of `n` repeated imports, timed from a fresh graph.
+/// One query on a fixture of `n` declarations and calls, timed from a fresh
+/// graph.
 fn repeated_imports_time(n: usize) -> Duration {
-    let d = repeated_imports(n);
+    let d = repeated_imports(n, n);
     let t = Instant::now();
     let out = affected(d.path(), "packages/helpers/start-service.ts");
     let took = t.elapsed();
@@ -357,13 +366,30 @@ fn repeated_imports_time(n: usize) -> Duration {
 }
 
 #[test]
+fn a_file_past_the_bound_is_still_selected_for_what_the_export_reaches() {
+    // Below the bound every declaration is followed: the value the file passes
+    // names one of the table's entries, and only that route module selects it.
+    let d = repeated_imports(4, 1);
+    let r = d.path();
+    assert_eq!(affected(r, "services/svc-a/src/routes.ts"), [REPEATED]);
+    assert!(affected(r, "services/svc-b/src/routes.ts").is_empty());
+    // Past it the declarations are not followed one by one and the file is taken
+    // to do anything with the export, so every entry the export may load selects
+    // it. The bound can only select more, never less.
+    let d = repeated_imports(512, 1);
+    let r = d.path();
+    assert_eq!(affected(r, "services/svc-a/src/routes.ts"), [REPEATED]);
+    assert_eq!(affected(r, "services/svc-b/src/routes.ts"), [REPEATED]);
+}
+
+#[test]
 fn repeated_imports_do_not_cost_the_square_of_the_file() {
     // Every declaration of the import is a user of the export, and following one
-    // costs the file's calls: the declarations of one file are followed as a whole
-    // up to `MAX_IMPORT_USES` (declaration, call) pairs, and past that the file is
-    // taken to do anything with the export (`Use::Opaque`), which keeps it
-    // selected. So a 16x larger file costs the size of it, not the square: the
-    // ratio of the same bound `scan_is_linear` uses.
+    // costs a pass over the file's facts and one over its calls: the declarations
+    // of one file are followed as a whole up to `MAX_IMPORT_USES` facts read, and
+    // past that the file is taken to do anything with the export (`Use::Opaque`),
+    // which keeps it selected. So a 16x larger fixture costs the size of it, not
+    // the square: the ratio bound `scan_is_linear` uses.
     let small = (0..3).map(|_| repeated_imports_time(512)).min().unwrap();
     let big = (0..3)
         .map(|_| repeated_imports_time(16 * 512))

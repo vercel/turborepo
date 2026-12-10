@@ -175,11 +175,12 @@ const MAX_DEPTH: u32 = 24;
 /// Nested calls followed through return summaries.
 const MAX_FRAMES: usize = 4;
 /// Declarations of one module in one importing file that are followed one by
-/// one, counted with the calls they cost. A file declares a module once in all
-/// but generated input, and following that one declaration costs the file's
-/// calls; declaring it many times over costs them once per declaration, which
-/// is what this bound is for. Past it the file is taken to do anything with the
-/// export (`Use::Opaque`), which keeps it a user of it and names no site.
+/// one, counted with what each of them costs. A file declares a module once in
+/// all but generated input, and following that one declaration is what binding
+/// does anyway; declaring it many times over repeats the work once per
+/// declaration, which is what this bound is for. Past it the file is taken to
+/// do anything with the export (`Use::Opaque`), which keeps it a user of it and
+/// names no site.
 const MAX_IMPORT_USES: usize = 65_536;
 
 /// A module-loading edge into a file.
@@ -2573,13 +2574,14 @@ impl Binder<'_> {
         let files: Vec<u32> = importers.iter().map(|i| i.file).collect();
         self.w.prefetch(&files);
         // The importers of one file are next to each other: a run of them is the
-        // declarations of one file. Following one declaration costs that file's
-        // calls (any call may be the one that uses the export through it), so a
-        // file that declares the same module many times over costs its calls
-        // once per declaration. Past `MAX_IMPORT_USES` (declaration, call) pairs
-        // the file's declarations are not followed one by one and it is taken to
-        // do anything with the export (`Use::Opaque`): it stays a user of it,
-        // with no site named for it.
+        // declarations of one file. Following one declaration costs a pass over
+        // the file's import and re-export facts (it looks for the ones at its own
+        // offset) and a pass over its calls (any of them may be the one that uses
+        // the export through it), so a file that declares the same module many
+        // times over repeats both once per declaration. Past `MAX_IMPORT_USES`
+        // facts read the declarations are not followed one by one and the file is
+        // taken to do anything with the export (`Use::Opaque`): it stays a user of
+        // it, with no site named for it.
         let mut run = 0;
         while run < importers.len() {
             let g = importers[run].file;
@@ -2594,7 +2596,8 @@ impl Binder<'_> {
                 continue;
             };
             let declared = of_file.iter().filter(|i| i.at.is_some()).count();
-            if declared > 1 && declared.saturating_mul(gf.calls.len().max(1)) > MAX_IMPORT_USES {
+            let cost = gf.imports.len() + gf.reexports.len() + gf.calls.len();
+            if declared > 1 && declared.saturating_mul(cost.max(1)) > MAX_IMPORT_USES {
                 add(&mut out, Use::Opaque(g));
                 continue;
             }
