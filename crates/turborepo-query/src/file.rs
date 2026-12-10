@@ -312,4 +312,23 @@ mod tests {
             source.len()
         );
     }
+
+    #[tokio::test]
+    async fn a_require_diagnostic_names_the_specifier_it_could_not_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("index.js");
+        std::fs::write(&file, "const missing = require(\"./missing\");\n").unwrap();
+
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let path = AbsoluteSystemPath::from_std_path(&file).unwrap().to_owned();
+        let tracer = Tracer::new(root.to_owned(), vec![path], None);
+        let result = tracer.trace(None).await;
+
+        let imports: Vec<_> = result
+            .errors
+            .into_iter()
+            .map(|error| Diagnostic::from(error).import)
+            .collect();
+        assert_eq!(imports, vec![Some("\"./missing\"".to_string())]);
+    }
 }
