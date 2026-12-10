@@ -63,9 +63,10 @@
 //!      checker is deliberately incomplete: when in doubt, the file is not
 //!      side-effect free.
 //!
-//! Lexer errors, failed heuristic JSX and nesting past [`MAX_NESTING`] in
-//! either walk make the whole shape unknown ([`Shape::understood`] false).
-//! Linear time; never panics.
+//! Lexer errors, failed heuristic JSX and statement nesting past
+//! [`MAX_NESTING`] make the whole shape unknown ([`Shape::understood`] false);
+//! pure-expression nesting past [`MAX_NESTING`] conservatively clears
+//! [`Shape::side_effect_free`]. Linear time; never panics.
 
 use std::collections::{HashMap, HashSet};
 
@@ -131,8 +132,8 @@ pub struct ReExport<'s> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shape<'s> {
     /// False when the lexer reported an error (or heuristic JSX failed on both
-    /// readings, or a walk nested past the limit it follows): nothing else in
-    /// the shape may be relied on.
+    /// readings, or statement nesting exceeded [`MAX_NESTING`]): nothing else
+    /// in the shape may be relied on.
     pub understood: bool,
     /// The file has `import` or `export` statements (an ES module, not a
     /// script).
