@@ -198,6 +198,16 @@ fn is_link_cycle(error: &ignore::Error) -> bool {
     }
 }
 
+/// Whether a walk error is an entry with nothing to hash. The walker follows
+/// links, so a dangling symlink is reported as a `NotFound` error instead of
+/// an entry, and a file deleted mid-walk surfaces the same way. Neither is a
+/// reason to fail the run.
+fn is_missing_entry(error: &ignore::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
 #[cfg(test)]
 pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
     turbo_root: &AbsoluteSystemPath,
@@ -360,6 +370,10 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     for dirent in walker {
         let dirent = match dirent {
             Err(error) if is_link_cycle(&error) => continue,
+            Err(error) if is_missing_entry(&error) => {
+                info!(error = %error, "skipping missing hash candidate");
+                continue;
+            }
             dirent => dirent?,
         };
         let metadata = match dirent.metadata() {
@@ -638,6 +652,51 @@ mod tests {
 
         assert!(!hashes.contains_key(&RelativeUnixPathBuf::new("../../node_modules/dep").unwrap()));
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("package.json").unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_symlink_is_skipped_without_git() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_dir = turbo_root.resolve(&pkg_path);
+        pkg_dir.create_dir_all().unwrap();
+        pkg_dir
+            .join_component("package.json")
+            .create_with_contents("{}")
+            .unwrap();
+        pkg_dir
+            .join_component("index.js")
+            .create_with_contents("1")
+            .unwrap();
+        pkg_dir
+            .join_component("node_modules")
+            .create_dir_all()
+            .unwrap();
+        pkg_dir
+            .join_component("node_modules")
+            .join_component(".bin")
+            .create_dir_all()
+            .unwrap();
+        pkg_dir
+            .join_components(&["node_modules", ".bin", "some-cli"])
+            .symlink_to_file("../some-cli/dist/bin.js")
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &pkg_path,
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(hashes.contains_key(&RelativeUnixPathBuf::new("index.js").unwrap()));
+        assert!(
+            !hashes.contains_key(&RelativeUnixPathBuf::new("node_modules/.bin/some-cli").unwrap())
+        );
     }
 
     #[test]
