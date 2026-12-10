@@ -60,9 +60,42 @@ impl From<String> for Export {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum LaunchProgram {
+    Tree(TreeRef),
+    Host { host: String },
+}
+
+impl LaunchProgram {
+    pub fn is_host(&self) -> bool {
+        matches!(self, Self::Host { .. })
+    }
+
+    pub fn as_host(&self) -> Option<&str> {
+        match self {
+            Self::Host { host } => Some(host.as_str()),
+            Self::Tree(_) => None,
+        }
+    }
+
+    pub fn as_tree(&self) -> Option<&TreeRef> {
+        match self {
+            Self::Tree(tree) => Some(tree),
+            Self::Host { .. } => None,
+        }
+    }
+}
+
+impl From<TreeRef> for LaunchProgram {
+    fn from(tree: TreeRef) -> Self {
+        Self::Tree(tree)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
-    pub program: TreeRef,
+    pub program: LaunchProgram,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<LaunchArg>,
     /// A directory in the program's tree that a Unix launcher puts first in
@@ -143,6 +176,9 @@ pub enum VarValue {
     /// The repository's private Cargo home in the user's tool store. Only
     /// activation sets it: environments are shared across repositories.
     RepoCargoHome,
+    /// An absolute path to a validated host-provided tool executable (e.g.
+    /// `UV_PYTHON` when Python is host-provided).
+    HostPath(String),
 }
 
 impl Export {
@@ -162,22 +198,35 @@ impl Export {
         }
     }
 
+    /// The host executable path if this export launches a host-provided binary.
+    pub fn host_program(&self) -> Option<&str> {
+        match self {
+            Export::Launch(launch) => launch.program.as_host(),
+            _ => None,
+        }
+    }
+
     /// Each tree file the export runs or passes, as (tool, path, executed).
     pub(crate) fn tree_files<'a>(&'a self, owner: &'a str) -> Vec<(&'a str, &'a str, bool)> {
         match self {
             Export::File(path) | Export::InPlace { in_place: path } => {
                 vec![(owner, path.as_str(), true)]
             }
-            Export::Launch(launch) => std::iter::once((
-                launch.program.tool.as_str(),
-                launch.program.path.as_str(),
-                true,
-            ))
-            .chain(launch.args.iter().filter_map(|arg| match arg {
-                LaunchArg::Tree(tree) => Some((tree.tool.as_str(), tree.path.as_str(), false)),
-                LaunchArg::Word(_) => None,
-            }))
-            .collect(),
+            Export::Launch(launch) => {
+                let program = launch
+                    .program
+                    .as_tree()
+                    .map(|tree| (tree.tool.as_str(), tree.path.as_str(), true));
+                program
+                    .into_iter()
+                    .chain(launch.args.iter().filter_map(|arg| match arg {
+                        LaunchArg::Tree(tree) => {
+                            Some((tree.tool.as_str(), tree.path.as_str(), false))
+                        }
+                        LaunchArg::Word(_) => None,
+                    }))
+                    .collect()
+            }
         }
     }
 }
@@ -185,11 +234,25 @@ impl Export {
 /// Checks one tool's exports and variables in isolation. References to other
 /// tools are checked against the whole selection by the caller.
 pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
+    let host_tool = tool.is_host();
     for export in tool.executables.values() {
         match export {
-            Export::File(path) | Export::InPlace { in_place: path } => relative(path)?,
+            Export::File(path) | Export::InPlace { in_place: path } => {
+                if host_tool {
+                    return Err(Error::InvalidInventory);
+                }
+                relative(path)?;
+            }
             Export::Launch(launch) => {
+                match &launch.program {
+                    LaunchProgram::Tree(_) if host_tool => return Err(Error::InvalidInventory),
+                    LaunchProgram::Tree(_) => {}
+                    LaunchProgram::Host { host } => host_path(host)?,
+                }
                 for (tool, path, _) in export.tree_files("") {
+                    if host_tool {
+                        return Err(Error::InvalidInventory);
+                    }
                     component(tool)?;
                     script_path(path)?;
                 }
@@ -199,6 +262,9 @@ pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
                     }
                 }
                 if let Some(directory) = &launch.dyld_fallback {
+                    if host_tool || launch.program.is_host() {
+                        return Err(Error::InvalidInventory);
+                    }
                     script_path(directory)?;
                 }
             }
@@ -207,6 +273,9 @@ pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
     for value in tool.vars.values() {
         match value {
             VarValue::Tree(tree) => {
+                if host_tool {
+                    return Err(Error::InvalidInventory);
+                }
                 component(&tree.tool)?;
                 if !tree.path.is_empty() {
                     script_path(&tree.path)?;
@@ -214,9 +283,30 @@ pub(crate) fn validate(tool: &Tool) -> Result<(), Error> {
             }
             VarValue::Word(word) => script_word(word)?,
             VarValue::RepoCargoHome => {}
+            VarValue::HostPath(path) => host_path(path)?,
         }
     }
     Ok(())
+}
+
+fn host_path(path: &str) -> Result<(), Error> {
+    if path.is_empty()
+        || path.len() > 4096
+        || !std::path::Path::new(path).is_absolute()
+        || path.bytes().any(|b| b < 32 || b == 127)
+    {
+        return Err(Error::UnsafePath);
+    }
+    #[cfg(windows)]
+    if path.contains(['%', '!', '"']) {
+        return Err(Error::UnsafePath);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Paths rendered into scripts use a spelling that needs no quoting in sh or
@@ -270,6 +360,7 @@ pub(crate) fn unix_launcher(
             VarValue::Tree(reference) => path(reference),
             VarValue::Word(word) => format!("'{word}'"),
             VarValue::RepoCargoHome => continue,
+            VarValue::HostPath(host) => sh_quote(host),
         };
         let _ = writeln!(script, "{}={value}", var.name());
         names.push(var.name());
@@ -277,12 +368,14 @@ pub(crate) fn unix_launcher(
     if !names.is_empty() {
         let _ = writeln!(script, "export {}", names.join(" "));
     }
-    if let Some(directory) = &launch.dyld_fallback {
+    if let Some(directory) = &launch.dyld_fallback
+        && let Some(program) = launch.program.as_tree()
+    {
         // dyld searches its default directories only while the variable is
         // unset, so the launcher names them too, like the rustup proxy. The
         // value is a `:`-separated list: a store or home with a colon would
         // name a directory that neither is, so the launcher leaves it out.
-        let directory = TreeRef::new(launch.program.tool.clone(), directory.clone());
+        let directory = TreeRef::new(program.tool.clone(), directory.clone());
         let _ = write!(
             script,
             concat!(
@@ -296,7 +389,10 @@ pub(crate) fn unix_launcher(
         );
     }
     script.push_str("exec ");
-    script.push_str(&path(&launch.program));
+    match &launch.program {
+        LaunchProgram::Tree(reference) => script.push_str(&path(reference)),
+        LaunchProgram::Host { host } => script.push_str(&sh_quote(host)),
+    }
     for arg in &launch.args {
         script.push(' ');
         match arg {
@@ -323,7 +419,11 @@ pub(crate) fn windows_forwarder(
         let root = tree(&reference.tool).ok_or(Error::InvalidInventory)?;
         Ok(format!("\"{root}\\{}\"", reference.path.replace('/', "\\")))
     };
-    let mut line = format!("@{}", path(&launch.program)?);
+    let program = match &launch.program {
+        LaunchProgram::Tree(reference) => path(reference)?,
+        LaunchProgram::Host { host } => format!("\"{host}\""),
+    };
+    let mut line = format!("@{program}");
     for arg in &launch.args {
         line.push(' ');
         match arg {

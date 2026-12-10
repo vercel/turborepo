@@ -2,7 +2,7 @@
 //! installation is current, otherwise locked provisioning from trees already
 //! in the tool store. Repository inventory alone never authorizes reuse. No
 //! resolver, download, or executable probe.
-use turborepo_setup::source_policy::ToolDownloadPolicy;
+use turborepo_setup::{host_tools::HostToolConfig, source_policy::ToolDownloadPolicy};
 
 use super::{
     Error as SetupError,
@@ -19,6 +19,7 @@ use super::{
 fn inspect(
     discovery: &Discovery,
     sources: &turborepo_setup::lock::Snapshot,
+    host_config: &HostToolConfig,
     transports: Option<&provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, SetupError>,
     force: bool,
@@ -55,14 +56,19 @@ fn inspect(
     // seam. Production always locates the user's tool store, never a
     // repository-authored state path. Do NOT construct official transports.
     let fixture = transports.and_then(provision::Transports::tool_store);
-    let authorization =
-        match Authorization::inspect(root, fixture.as_deref(), context, sources.ecosystems()) {
-            Ok(authorization) => authorization,
-            Err(error) => {
-                tracing::debug!("offline setup cannot repeat the recorded installation: {error}");
-                return Ok(None);
-            }
-        };
+    let authorization = match Authorization::inspect_with_host_env(
+        root,
+        fixture.as_deref(),
+        context,
+        sources.ecosystems(),
+        host_config.requested.clone(),
+    ) {
+        Ok(authorization) => authorization,
+        Err(error) => {
+            tracing::debug!("offline setup cannot repeat the recorded installation: {error}");
+            return Ok(None);
+        }
+    };
     let store = super::trust::user_store(fixture.as_deref(), root)?;
     // Keep the original discovery/source/lock expectations even though the
     // authorization consumer captures its own snapshot. Recheck them BEFORE the
@@ -79,7 +85,9 @@ fn inspect(
                 .map(|tool| ToolRow {
                     id: tool.id.clone(),
                     version: tool.version.clone(),
-                    outcome: if force {
+                    outcome: if tool.is_host() {
+                        ToolOutcome::Host
+                    } else if force {
                         ToolOutcome::Reverified
                     } else {
                         ToolOutcome::ReusedTrusted
@@ -114,12 +122,14 @@ pub(super) fn run(
     discovery: &Discovery,
     sources: turborepo_setup::lock::Snapshot,
     request: &super::SetupRequest,
+    host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, SetupError>,
 ) -> Result<ToolReport, SetupError> {
     if let Some(rows) = inspect(
         discovery,
         &sources,
+        host_config,
         transports.as_ref(),
         &preflight,
         request.force,
@@ -135,10 +145,17 @@ pub(super) fn run(
         .as_ref()
         .and_then(provision::Transports::tool_store);
     let store = super::trust::user_store(fixture.as_deref(), root)?;
-    let tools = provision::plans(&sources, lock)?.tools();
+    let exclude_dirs = vec![root.join(".turbo/bin"), store.root().to_owned()];
+    let host_tools = turborepo_setup::host_tools::probe_active_for_lock(
+        &sources,
+        lock,
+        host_config,
+        &exclude_dirs,
+    )?;
+    let tools = provision::plans_with_host(&sources, lock, &host_tools)?.tools();
     let mut missing = Vec::new();
     for tool in &tools {
-        if store.sealed_tree(tool)?.is_none() {
+        if !tool.is_host() && store.sealed_tree(tool)?.is_none() {
             missing.push(tool.id.as_str());
         }
     }
@@ -149,5 +166,13 @@ pub(super) fn run(
             &missing,
         )));
     }
-    provision::run(discovery, sources, request, transports, preflight, &|_| {})
+    provision::run(
+        discovery,
+        sources,
+        request,
+        host_config,
+        transports,
+        preflight,
+        &|_| {},
+    )
 }
