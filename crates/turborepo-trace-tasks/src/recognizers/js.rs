@@ -235,15 +235,18 @@ fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
 /// (a solution tsconfig of a big workspace can reference a hundred or more).
 const MAX_TS_PROJECTS: usize = 1024;
 
-/// Excluding globs one task keeps across its tsconfig memberships. Every
+/// Excluding globs one project keeps across its tsconfig memberships. Every
 /// include's membership repeats the excludes that reach it and both lists come
 /// from the analyzed tsconfig, so one project of N includes and N excludes asks
-/// for N² globs; and a solution config may reference [`MAX_TS_PROJECTS`]
-/// projects that each extend one base of many of each. Past this budget the
-/// memberships keep their pattern without the remaining excludes, which covers
-/// more files than `tsc` reads, never fewer, with an uncertainty. A real task
-/// keeps a few hundred pairs at most.
-const MAX_TS_MEMBERSHIP_EXCLUDES: usize = 4096;
+/// for N² globs. A real project keeps a few hundred pairs at most.
+const MAX_TS_PROJECT_EXCLUDES: usize = 4096;
+
+/// Excluding globs one task keeps across every project it reads. A solution
+/// config may reference [`MAX_TS_PROJECTS`] projects that each extend one base
+/// of many includes and excludes, so a per-project cap alone multiplies back up
+/// to millions. This leaves room for every allowed project to keep an ordinary
+/// 64 pairs while still bounding a pathological solution.
+const MAX_TS_MEMBERSHIP_EXCLUDES: usize = 64 * MAX_TS_PROJECTS;
 
 /// What one tsconfig project contributes to a task: its inputs, and what `tsc`
 /// writes for it.
@@ -256,7 +259,8 @@ struct TsUnit {
     packages: Vec<String>,
     /// Unreadable parts.
     problems: Vec<String>,
-    /// Breadth past a budget ([`MAX_TS_MEMBERSHIP_EXCLUDES`]).
+    /// Breadth past a budget ([`MAX_TS_PROJECT_EXCLUDES`],
+    /// [`MAX_TS_MEMBERSHIP_EXCLUDES`]).
     broad: Vec<String>,
     /// `files`, and `include` entries that name a file.
     inputs: Vec<PathBuf>,
@@ -362,6 +366,9 @@ fn ts_unit(file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
     if let Some((d, pats)) = include {
         let mut expanded = std::collections::BTreeSet::new();
         let mut truncated = false;
+        // This project's share of the task budget, so one config cannot spend
+        // the whole task budget on its own.
+        let mut added = 0;
         for pat in pats {
             let pat = if !crate::glob::is_glob(&pat) && Path::new(&pat).extension().is_none() {
                 format!("{}/**/*", pat.trim_end_matches('/'))
@@ -389,11 +396,12 @@ fn ts_unit(file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
                     let Some(ex) = exclude_for_dir(&dir, ed, e) else {
                         continue;
                     };
-                    if *kept >= MAX_TS_MEMBERSHIP_EXCLUDES {
+                    if *kept >= MAX_TS_MEMBERSHIP_EXCLUDES || added >= MAX_TS_PROJECT_EXCLUDES {
                         truncated = true;
                         break;
                     }
                     *kept += 1;
+                    added += 1;
                     m.exclude.push(ex);
                 }
             }
@@ -401,9 +409,9 @@ fn ts_unit(file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
         }
         if truncated {
             u.broad.push(format!(
-                "more than {MAX_TS_MEMBERSHIP_EXCLUDES} tsconfig include/exclude pairs in this \
-                 task; the includes keep no further excludes, so files `tsc` does not read are \
-                 inputs too"
+                "more than {MAX_TS_PROJECT_EXCLUDES} tsconfig include/exclude pairs in one \
+                 project, or {MAX_TS_MEMBERSHIP_EXCLUDES} in this task; the includes keep no \
+                 further excludes, so files `tsc` does not read are inputs too"
             ));
         }
     }
@@ -2043,8 +2051,8 @@ mod tests {
     /// Every `include`'s membership repeats the excludes that reach it, and
     /// both lists are the analyzed config's: 200 includes and 200 excludes
     /// used to retain 40 000 excluding globs for the one project `tsc`
-    /// reads. Past the budget the memberships keep their pattern and drop
-    /// the remaining excludes, which covers more files than `tsc` reads,
+    /// reads. Past the project budget the memberships keep their pattern and
+    /// drop the remaining excludes, which covers more files than `tsc` reads,
     /// never fewer.
     #[test]
     fn include_and_exclude_expansion_is_bounded() {
@@ -2067,7 +2075,7 @@ mod tests {
         // Sound: every include stays a membership, so no source is dropped.
         assert_eq!(out.memberships.len(), n);
         let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
-        assert!(kept <= MAX_TS_MEMBERSHIP_EXCLUDES, "{kept} excludes");
+        assert!(kept <= MAX_TS_PROJECT_EXCLUDES, "{kept} excludes");
         let broad: Vec<&str> = out
             .uncertainties
             .iter()
@@ -2143,9 +2151,10 @@ mod tests {
 
     #[test]
     fn unapplied_excludes_past_cap_do_not_report_truncation() {
-        // Fill the cap exactly on `a/**`, then add `b/**` whose directory has
-        // none of the excludes under it: nothing is dropped, so no uncertainty.
-        let excludes: Vec<String> = (0..MAX_TS_MEMBERSHIP_EXCLUDES)
+        // Fill a project's cap exactly on `a/**`, then add `b/**` whose
+        // directory has none of the excludes under it: nothing is dropped, so
+        // no uncertainty.
+        let excludes: Vec<String> = (0..MAX_TS_PROJECT_EXCLUDES)
             .map(|i| format!(r#""a/e{i}.ts""#))
             .collect();
         let cfg = format!(
@@ -2161,7 +2170,7 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(out.memberships.len(), 2);
-        assert_eq!(out.memberships[0].exclude.len(), MAX_TS_MEMBERSHIP_EXCLUDES);
+        assert_eq!(out.memberships[0].exclude.len(), MAX_TS_PROJECT_EXCLUDES);
         assert!(out.memberships[1].exclude.is_empty());
         assert!(
             !out.uncertainties
@@ -2175,35 +2184,23 @@ mod tests {
 
     #[test]
     fn seeded_exclude_budget_above_cap_does_not_grow() {
-        // Emit-directory exclusions are added outside the user-exclude budget,
-        // so a task's next command can start above the cap. The check must trip
-        // for any count past the budget, not only exactly at it.
-        let excludes: Vec<String> = (0..MAX_TS_MEMBERSHIP_EXCLUDES)
-            .map(|i| format!(r#""**/e{i}.ts""#))
-            .collect();
-        let first = format!(
-            r#"{{
-  "compilerOptions": {{ "outDir": "dist", "declarationDir": "types" }},
-  "include": ["**/*"],
-  "exclude": [{}]
-}}"#,
-            excludes.join(", "),
-        );
+        // The task budget is seeded from memberships earlier commands already
+        // added, so it can start above the cap. The check must trip for any
+        // count past the budget, not only exactly at it.
         let second = r#"{ "include": ["src/**/*"], "exclude": ["**/*.test.ts"] }"#;
-        let root = tree(
-            "seeded-cap",
-            &[("first.json", first.as_str()), ("second.json", second)],
-        );
+        let root = tree("seeded-cap", &[("second.json", second)]);
         let mut out = TaskSpec::default();
-        add_ts_project(&root.join("first.json"), false, &mut out, &mut Vec::new());
-        let seed: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
-        assert!(
-            seed > MAX_TS_MEMBERSHIP_EXCLUDES,
-            "emit excludes should seed the budget past the cap: {seed}"
-        );
+        let mut seed = Membership::new(root.clone(), "**/*", "earlier command");
+        seed.exclude = (0..=MAX_TS_MEMBERSHIP_EXCLUDES)
+            .map(|i| format!("**/e{i}.ts"))
+            .collect();
+        out.memberships.push(seed);
         add_ts_project(&root.join("second.json"), false, &mut out, &mut Vec::new());
-        let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
-        assert_eq!(kept, seed, "no excludes may be added past a seeded cap");
+        assert_eq!(out.memberships.len(), 2);
+        assert!(
+            out.memberships[1].exclude.is_empty(),
+            "no excludes may be added past a seeded cap"
+        );
         assert!(
             out.uncertainties
                 .iter()
@@ -2266,6 +2263,52 @@ mod tests {
             "{:?}",
             out.uncertainties
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An ordinary solution build still fits: a hundred projects, each with
+    /// four include roots and a dozen `**` excludes, keeps 4 800 pairs, well
+    /// under the task budget, so it stays precise.
+    #[test]
+    fn an_ordinary_solution_build_stays_within_the_task_budget() {
+        let projects = 100;
+        let includes: Vec<String> = (0..4)
+            .map(|i| format!(r#""${{configDir}}/a{i}/**/*""#))
+            .collect();
+        let excludes: Vec<String> = (0..12).map(|i| format!(r#""**/e{i}.ts""#)).collect();
+        let base = format!(
+            r#"{{ "include": [{}], "exclude": [{}] }}"#,
+            includes.join(", "),
+            excludes.join(", "),
+        );
+        let refs: Vec<String> = (0..projects)
+            .map(|i| format!(r#"{{ "path": "packages/p{i}" }}"#))
+            .collect();
+        let mut files: Vec<(String, String)> = vec![
+            ("tsconfig.base.json".to_string(), base),
+            (
+                "tsconfig.json".to_string(),
+                format!(r#"{{ "files": [], "references": [{}] }}"#, refs.join(", ")),
+            ),
+        ];
+        for i in 0..projects {
+            files.push((
+                format!("packages/p{i}/tsconfig.json"),
+                r#"{ "extends": "../../tsconfig.base.json" }"#.to_string(),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let root = tree("ordinary-solution", &borrowed);
+        let mut out = TaskSpec::default();
+        add_ts_project(&root.join("tsconfig.json"), true, &mut out, &mut Vec::new());
+        assert_eq!(out.memberships.len(), projects * 4);
+        let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
+        assert_eq!(kept, projects * 4 * 12);
+        assert!(kept < MAX_TS_MEMBERSHIP_EXCLUDES);
+        assert!(out.uncertainties.is_empty(), "{:?}", out.uncertainties);
         let _ = std::fs::remove_dir_all(&root);
     }
 
