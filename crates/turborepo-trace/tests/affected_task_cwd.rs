@@ -229,3 +229,26 @@ fn strict_selects_dependents_of_a_read_it_cannot_bound() {
         "{out}"
     );
 }
+
+/// A helper loaded by a build script through a cwd-relative import also runs in
+/// the task's directory, so its own cwd-relative reads select the build's
+/// consumers.
+#[test]
+fn a_helper_loaded_via_cwd_relative_import_reads_from_its_task_directory() {
+    let d = repo("node build.js");
+    let r = d.path();
+    write(
+        r,
+        "packages/math/build.js",
+        "const path = require('node:path');\nrequire(path.resolve('helper.js'))();\n",
+    );
+    write(
+        r,
+        "packages/math/helper.js",
+        "const fs = require('node:fs');\nmodule.exports = () => fs.cpSync('src', 'dist', { \
+         recursive: true });\n",
+    );
+    assert_eq!(affected(r, "packages/math/src/index.js"), [APP]);
+    assert_eq!(affected(r, "packages/math/src/add.js"), [APP, MATH]);
+    assert!(affected(r, "README.md").is_empty());
+}

@@ -1196,59 +1196,80 @@ impl Graph {
                 }
             }
         }
-        // The references of a file that only build tasks run, resolved in the
-        // directory of its task: the file reads there whenever its task runs it,
-        // whoever consumes what it writes, so the facts go on the file. A read
-        // whose directory can't be bounded keeps its record open under
-        // `--strict` (`unbounded`): what it names is not known.
-        for site in &sites {
-            let on = match &site.runner {
-                Runner::Task(dirs) => dirs.as_slice(),
-                runner => {
-                    if unbounded(runner) {
-                        failed.extend(site.refs.iter().map(|r| (site.node, r.unc_span)));
+        // The references of a file that build tasks run, resolved in the
+        // directory of its task to a fixed point: a cwd-relative import in a
+        // build script can load a helper whose own cwd-relative reads run in
+        // that same task directory. A read whose directory can't be bounded
+        // keeps its record open under `--strict` (`unbounded`): what it names
+        // is not known.
+        let mut task_work: Vec<(usize, String)> = Vec::new();
+        let mut task_done: Vec<HashSet<String>> = vec![HashSet::new(); sites.len()];
+        let mut task_resolved: Vec<bool> = vec![false; sites.len()];
+        for (si, site) in sites.iter().enumerate() {
+            match &site.runner {
+                Runner::Task(dirs) => {
+                    for dir in dirs {
+                        task_work.push((si, dir.clone()));
                     }
-                    continue;
                 }
-            };
+                runner if unbounded(runner) => {
+                    failed.extend(site.refs.iter().map(|r| (site.node, r.unc_span)));
+                }
+                _ => {}
+            }
+        }
+        while let Some((si, dir)) = task_work.pop() {
+            if !task_done[si].insert(dir.clone()) {
+                continue;
+            }
+            task_resolved[si] = true;
+            let site = &sites[si];
             for (r, pat) in site.refs.iter().zip(&site.patterns) {
-                for dir in on {
-                    resolutions += 1;
-                    let res = match pat {
-                        Some(p) => self.resolve_pattern_in_cwd(&walked, dir, p),
-                        None => self.resolve_in_cwd(&walked, dir, r),
+                resolutions += 1;
+                let res = match pat {
+                    Some(p) => self.resolve_pattern_in_cwd(&walked, &dir, p),
+                    None => self.resolve_in_cwd(&walked, &dir, r),
+                };
+                let Some(res) = res else {
+                    failed.insert((site.node, r.unc_span));
+                    continue;
+                };
+                if !res.edges.is_empty() {
+                    let shown = match pat {
+                        Some(p) => show_pattern(p),
+                        None => r.specs.as_deref().unwrap_or_default().join(" | "),
                     };
-                    let Some(res) = res else {
-                        failed.insert((site.node, r.unc_span));
-                        continue;
-                    };
-                    if !res.edges.is_empty() {
-                        let shown = match pat {
-                            Some(p) => show_pattern(p),
-                            None => r.specs.as_deref().unwrap_or_default().join(" | "),
-                        };
-                        let label = patch.intern(&cwd_edge_label(
-                            dir,
-                            &shown,
-                            self.path_of(site.node as usize),
-                            r.line,
-                        ));
-                        for &x in &res.edges {
-                            patch.edge_id(NodeId(site.node), NodeId(x), EdgeAttr(r.attr), label);
+                    let label = patch.intern(&cwd_edge_label(
+                        &dir,
+                        &shown,
+                        self.path_of(site.node as usize),
+                        r.line,
+                    ));
+                    for &x in &res.edges {
+                        patch.edge_id(NodeId(site.node), NodeId(x), EdgeAttr(r.attr), label);
+                    }
+                    if runs.accepts(EdgeAttr(r.attr)) {
+                        for (sj, other) in sites.iter().enumerate() {
+                            if !unbounded(&other.runner)
+                                && res.edges.iter().any(|&x| other.reach.contains(NodeId(x)))
+                                && !task_done[sj].contains(&dir)
+                            {
+                                task_work.push((sj, dir.clone()));
+                            }
                         }
                     }
-                    for p in &res.probes {
-                        let p = patch.intern(p);
-                        patch.probe_id(NodeId(site.node), p);
-                    }
-                    for f in &res.inputs {
-                        let f = patch.intern(f);
-                        patch.input_id(NodeId(site.node), f);
-                    }
-                    for (d, x) in &res.members {
-                        let (d, x) = (patch.intern(d), patch.intern(x));
-                        patch.membership_id(NodeId(site.node), d, x);
-                    }
+                }
+                for p in &res.probes {
+                    let p = patch.intern(p);
+                    patch.probe_id(NodeId(site.node), p);
+                }
+                for f in &res.inputs {
+                    let f = patch.intern(f);
+                    patch.input_id(NodeId(site.node), f);
+                }
+                for (d, x) in &res.members {
+                    let (d, x) = (patch.intern(d), patch.intern(x));
+                    patch.membership_id(NodeId(site.node), d, x);
                 }
             }
         }
@@ -1262,7 +1283,7 @@ impl Graph {
         }
         // Records every one of whose references resolved, for every pair.
         let cwd_kind = q::UncertaintyKind::CwdDependent;
-        for site in &sites {
+        for (si, site) in sites.iter().enumerate() {
             let node = self.nodes[site.node as usize];
             let a = self.shards[node.shard as usize].get();
             let f = &a.files[node.file as usize];
@@ -1277,9 +1298,10 @@ impl Graph {
                 }
                 let detail = a.details[u.detail.to_native() as usize].as_str();
                 // Where the file reads, and so how its references were resolved.
-                let note = match site.runner {
-                    Runner::Task(_) => RESOLVED_TASK_NOTE,
-                    _ => RESOLVED_NOTE,
+                let note = if task_resolved[si] {
+                    RESOLVED_TASK_NOTE
+                } else {
+                    RESOLVED_NOTE
                 };
                 patch.resolve_for_entries(
                     NodeId(site.node),
