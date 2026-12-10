@@ -406,15 +406,19 @@ fn malformed_input_is_not_understood() {
 
 #[test]
 fn deep_nesting_does_not_overflow() {
+    // The pure-expression walk stops at `MAX_NESTING` without clearing
+    // `understood`, so a file past it stays understood and not side-effect
+    // free.
     let n = 200_000;
     let src = format!("export const a = {}1{};\n", "[".repeat(n), "]".repeat(n));
     let s = ts(&src);
-    assert!(!s.side_effect_free);
+    assert!(s.understood && !s.side_effect_free);
     let src = format!("export const a = {}1;\n", "-".repeat(n));
     let s = ts(&src);
-    assert!(!s.side_effect_free);
+    assert!(s.understood && !s.side_effect_free);
     let src = format!("export const a = {}1{};\n", "(".repeat(n), ")".repeat(n));
-    assert!(!ts(&src).side_effect_free);
+    let s = ts(&src);
+    assert!(s.understood && !s.side_effect_free);
 }
 
 #[test]
@@ -555,4 +559,18 @@ fn shape_corpus_dump() {
             })
         );
     }
+}
+
+#[test]
+fn statement_nesting_does_not_lower_the_expression_limit() {
+    // The statement walk keeps its own budget, so the `export const` wrapper
+    // does not spend the pure-expression walk's. Base branch reports this file
+    // as pure.
+    let src = format!(
+        "export const a = {}1{};\n",
+        "[".repeat(127),
+        "]".repeat(127)
+    );
+    let s = ts(&src);
+    assert!(s.understood && s.side_effect_free);
 }
