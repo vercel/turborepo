@@ -282,7 +282,7 @@ jobs:
         run: turbo setup --tools-only
 
       - name: Save managed tool store
-        if: matrix.shard == 1 && steps.tool-store-restore.outputs.cache-hit != 'true'
+        if: matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
