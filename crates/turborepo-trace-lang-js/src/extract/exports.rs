@@ -63,8 +63,10 @@
 //!      checker is deliberately incomplete: when in doubt, the file is not
 //!      side-effect free.
 //!
-//! Lexer errors and failed heuristic JSX make the whole shape unknown
-//! ([`Shape::understood`] false). Linear time; never panics.
+//! Lexer errors, failed heuristic JSX and statement nesting past
+//! [`MAX_NESTING`] make the whole shape unknown ([`Shape::understood`] false);
+//! pure-expression nesting past [`MAX_NESTING`] conservatively clears
+//! [`Shape::side_effect_free`]. Linear time; never panics.
 
 use std::collections::{HashMap, HashSet};
 
@@ -130,7 +132,8 @@ pub struct ReExport<'s> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shape<'s> {
     /// False when the lexer reported an error (or heuristic JSX failed on both
-    /// readings): nothing else in the shape may be relied on.
+    /// readings, or statement nesting exceeded [`MAX_NESTING`]): nothing else
+    /// in the shape may be relied on.
     pub understood: bool,
     /// The file has `import` or `export` statements (an ES module, not a
     /// script).
@@ -253,6 +256,7 @@ pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
         pending: Vec::new(),
         exporting: false,
         decl_exports: Vec::new(),
+        stmt_nesting: 0,
         nesting: 0,
     };
     s.module_pass();
@@ -261,7 +265,9 @@ pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
     s.shape
 }
 
-/// Maximum nesting of pure expressions the side-effect checker follows.
+/// Maximum nesting each walk over a file follows. The statement walk and the
+/// pure-expression walk each keep their own count, which bounds their recursion
+/// depth without one walk narrowing the other's budget.
 const MAX_NESTING: u32 = 256;
 
 fn lex_all(lx: &mut Lexer<'_>) -> Vec<Token> {
@@ -337,7 +343,9 @@ struct Scanner<'s> {
     /// side-effect pass parsed them (cross-checked against
     /// [`Shape::exports`]).
     decl_exports: Vec<&'s str>,
-    /// Current pure-expression nesting.
+    /// Current nesting of the statements the side-effect checker follows.
+    stmt_nesting: u32,
+    /// Current nesting of the pure expressions it follows.
     nesting: u32,
 }
 
@@ -1137,6 +1145,19 @@ impl<'s> Scanner<'s> {
     }
 
     fn statement(&mut self, i: usize) -> Option<usize> {
+        if self.stmt_nesting >= MAX_NESTING {
+            // `export` chains and other statement wrappers nest calls here. A
+            // file past the limit is not one the walk can answer for.
+            self.shape.understood = false;
+            return None;
+        }
+        self.stmt_nesting += 1;
+        let r = self.statement_inner(i);
+        self.stmt_nesting -= 1;
+        r
+    }
+
+    fn statement_inner(&mut self, i: usize) -> Option<usize> {
         let t = self.tok(i);
         match t.kind {
             TokKind::Semi => Some(i + 1),

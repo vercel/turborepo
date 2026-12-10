@@ -10,6 +10,7 @@ mod support;
 use std::{
     path::Path,
     process::{Command, Output},
+    time::{Duration, Instant},
 };
 
 fn write(root: &Path, rel: &str, content: &str) {
@@ -302,6 +303,103 @@ fn a_step_budget_that_runs_out_closes_nothing() {
     let (got, exhausted) = run("services/svc-b/src/routes.ts", "1");
     assert!(exhausted);
     assert_eq!(got, [A, B, C]);
+}
+
+/// A helper that loads a module by the key it is given, the two route modules
+/// it names, and a test file with `declarations` declarations of one import of
+/// the helper, the first `calls` of them called with `'svc-a'`.
+fn repeated_imports(declarations: usize, calls: usize) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(
+        r,
+        "packages/helpers/package.json",
+        r#"{"name":"helpers","version":"1.0.0"}"#,
+    );
+    write(
+        r,
+        "packages/helpers/start-service.ts",
+        "const TABLES = {\n  'svc-a': 'services/svc-a/src/routes',\n  'svc-b': \
+         'services/svc-b/src/routes',\n};\nexport type ServiceName = keyof typeof TABLES;\nexport \
+         function startService(name: ServiceName) {\n  const tablePath = TABLES[name];\n  return \
+         require(tablePath);\n}\n",
+    );
+    write(
+        r,
+        "packages/x/package.json",
+        r#"{"name":"x","version":"1.0.0"}"#,
+    );
+    write(r, "packages/x/jest.config.js", "module.exports = {};\n");
+    for s in ["svc-a", "svc-b"] {
+        write(
+            r,
+            &format!("services/{s}/src/routes.ts"),
+            "export const routes = [];\n",
+        );
+    }
+    let mut src = String::new();
+    for i in 0..declarations {
+        src.push_str(&format!(
+            "import {{ startService as s{i} }} from '../../helpers/start-service';\n"
+        ));
+    }
+    for i in 0..calls {
+        src.push_str(&format!("s{i}('svc-a');\n"));
+    }
+    write(r, "packages/x/test/repeated.test.ts", &src);
+    write(r, "README.md", "x\n");
+    d
+}
+
+const REPEATED: &str = "packages/x/test/repeated.test.ts";
+
+/// One query on a fixture of `n` declarations and calls, timed from a fresh
+/// graph.
+fn repeated_imports_time(n: usize) -> Duration {
+    let d = repeated_imports(n, n);
+    let t = Instant::now();
+    let out = affected(d.path(), "packages/helpers/start-service.ts");
+    let took = t.elapsed();
+    assert!(out.contains(&REPEATED.to_owned()), "n={n}: {out:?}");
+    took
+}
+
+#[test]
+fn a_file_past_the_bound_is_still_selected_for_what_the_export_reaches() {
+    // Below the bound every declaration is followed: the value the file passes
+    // names one of the table's entries, and only that route module selects it.
+    let d = repeated_imports(4, 1);
+    let r = d.path();
+    assert_eq!(affected(r, "services/svc-a/src/routes.ts"), [REPEATED]);
+    assert!(affected(r, "services/svc-b/src/routes.ts").is_empty());
+    // Past it the declarations are not followed one by one and the file is taken
+    // to do anything with the export, so every entry the export may load selects
+    // it. The bound can only select more, never less.
+    let d = repeated_imports(512, 1);
+    let r = d.path();
+    assert_eq!(affected(r, "services/svc-a/src/routes.ts"), [REPEATED]);
+    assert_eq!(affected(r, "services/svc-b/src/routes.ts"), [REPEATED]);
+}
+
+#[test]
+fn repeated_imports_do_not_cost_the_square_of_the_file() {
+    // Every declaration of the import is a user of the export, and following one
+    // costs a pass over the file's facts and one over its calls: the declarations
+    // of one file are followed as a whole up to `MAX_IMPORT_USES` facts read, and
+    // past that the file is taken to do anything with the export (`Use::Opaque`),
+    // which keeps it selected. So a 16x larger fixture costs the size of it, not
+    // the square: the ratio bound `scan_is_linear` uses.
+    let small = (0..3).map(|_| repeated_imports_time(512)).min().unwrap();
+    let big = (0..3)
+        .map(|_| repeated_imports_time(16 * 512))
+        .min()
+        .unwrap();
+    let ratio = big.as_secs_f64() / small.as_secs_f64().max(1e-9);
+    assert!(
+        ratio <= 24.0,
+        "a 16x larger file costs {ratio:.1}x the query ({small:?} then {big:?})"
+    );
 }
 
 #[test]

@@ -1,6 +1,34 @@
+import os from "node:os";
 import path from "node:path";
+import { afterEach } from "@jest/globals";
+import fs from "fs-extra";
 import type { PackageManager } from "@turbo/utils";
 import type { Project } from "@turbo/workspaces";
+
+/**
+ * Scratch directories outside the repository, so a test can write through a
+ * symbolic link without reaching anything tracked. Each one is removed after
+ * the test that asked for it.
+ */
+export function useScratchRoots() {
+  const created: Array<string> = [];
+
+  afterEach(() => {
+    for (const dir of created.splice(0)) {
+      fs.removeSync(dir);
+    }
+  });
+
+  return {
+    scratchRoot(): string {
+      const root = fs.mkdtempSync(
+        path.join(os.tmpdir(), "turbo-codemod-test-")
+      );
+      created.push(root);
+      return root;
+    }
+  };
+}
 
 export function getWorkspaceDetailsMockReturnValue({
   root,

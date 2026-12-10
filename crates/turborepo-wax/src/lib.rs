@@ -1332,6 +1332,55 @@ mod tests {
         assert!(Glob::new("**/**?/**").is_err());
     }
 
+    /// Builds `{a,{a,{a,...}}}` with `depth` nested alternatives.
+    fn nested_alternatives(depth: usize) -> String {
+        let mut expression = "{a,".repeat(depth);
+        expression.push('a');
+        expression.push_str(&"}".repeat(depth));
+        expression
+    }
+
+    /// Builds `<a<a<a,...>>>` with `depth` nested repetitions.
+    fn nested_repetitions(depth: usize) -> String {
+        let mut expression = "<a".repeat(depth);
+        expression.push('a');
+        expression.push_str(&">".repeat(depth));
+        expression
+    }
+
+    #[test]
+    fn build_glob_with_deepest_accepted_nesting() {
+        // The outermost expression is one level of the limit.
+        let depth = crate::token::MAX_GLOB_DEPTH - 1;
+        Glob::new(&nested_alternatives(depth)).unwrap();
+
+        // Siblings are all at the same depth, so a wide expression does not
+        // count against the limit.
+        let wide = format!(
+            "{{{}}}",
+            (0..1_000)
+                .map(|i| format!("a{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Glob::new(&wide).unwrap();
+        // Checking nested repetitions costs exponentially more with each level of
+        // nesting, so this stays well short of the limit.
+        Glob::new(&nested_repetitions(8)).unwrap();
+    }
+
+    #[test]
+    fn reject_glob_with_excessive_nesting() {
+        let depth = crate::token::MAX_GLOB_DEPTH;
+        assert!(Glob::new(&nested_alternatives(depth)).is_err());
+        assert!(Glob::new(&nested_repetitions(depth)).is_err());
+        // Nesting far beyond the limit must fail without exhausting the stack,
+        // and whether or not the expression is well formed.
+        assert!(Glob::new(&nested_alternatives(100_000)).is_err());
+        assert!(Glob::new(&nested_repetitions(100_000)).is_err());
+        assert!(Glob::new(&"{a,".repeat(100_000)).is_err());
+    }
+
     #[test]
     fn reject_glob_with_unescaped_meta_characters_in_class_tokens() {
         assert!(Glob::new("a/[a-z-]/c").is_err());

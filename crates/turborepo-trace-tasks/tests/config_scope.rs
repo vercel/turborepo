@@ -15,7 +15,7 @@ use std::{
 };
 
 use turborepo_trace_tasks::{
-    registry::{RecognizeCx, registry},
+    registry::{Budget, RecognizeCx, registry},
     shell,
     spec::TaskSpec,
 };
@@ -156,6 +156,8 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
         env: &env,
         task_name: None,
         scripts: &[],
+        depth: 0,
+        budget: &Budget::default(),
     };
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
