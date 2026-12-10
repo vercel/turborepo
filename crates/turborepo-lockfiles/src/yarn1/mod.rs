@@ -18,7 +18,7 @@ pub enum Error {
     #[error("Refusing to parse a yarn.lock that nests more than {max_depth} levels deep")]
     Nests { max_depth: usize },
     #[error(
-        "A yarn.lock expands its multi-key lines to {spent} values, past the {limit} a document \
+        "A yarn.lock expands its multi-key lines to {spent} bytes, past the {limit} a document \
          its size can hold"
     )]
     Expands { spent: usize, limit: usize },

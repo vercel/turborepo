@@ -18,11 +18,16 @@ use serde_json::Value;
 /// parses it.
 const MAX_DEPTH: usize = 64;
 
-/// Values a document may duplicate per byte of itself. A multi-key line gives
+/// Bytes one parsed value costs on top of the bytes it holds. Counting values
+/// says nothing about an entry that carries a half megabyte string, which a
+/// multi-key line duplicates as heavily as a million small ones.
+pub(super) const VALUE_COST: usize = 32;
+
+/// Bytes a document may duplicate per byte of itself. A multi-key line gives
 /// every key on it its own copy of the value, so nesting them duplicates a
 /// subtree once per key per level: two keys over forty levels is a trillion
 /// values out of a few hundred bytes. Duplicating is charged against this
-/// budget, so a document of any size parses in space proportional to that
+/// budget, so a document of any size parses in memory proportional to that
 /// size.
 const EXPANSION_BUDGET_FACTOR: usize = 32;
 
@@ -54,7 +59,7 @@ pub(super) struct Budget {
 enum Refusal {
     /// A value nested [`MAX_DEPTH`] levels deep.
     Nesting,
-    /// More values duplicated than the budget allows.
+    /// More bytes duplicated than the budget allows.
     Expansion { spent: usize, limit: usize },
 }
 
@@ -76,9 +81,9 @@ impl Budget {
         false
     }
 
-    /// False once `values` more duplicated values would pass the budget.
-    pub(super) fn charge(&self, values: usize) -> bool {
-        let spent = self.spent.get().saturating_add(values);
+    /// False once `bytes` more duplicated bytes would pass the budget.
+    pub(super) fn charge(&self, bytes: usize) -> bool {
+        let spent = self.spent.get().saturating_add(bytes);
         self.spent.set(spent);
         if spent <= self.limit {
             return true;
@@ -101,12 +106,20 @@ impl Budget {
     }
 }
 
-/// Values in a parsed tree, which is what a multi-key line duplicates per key.
-fn node_count(value: &Value) -> usize {
+/// Bytes the parsed tree occupies, which is what a multi-key line duplicates
+/// per key.
+fn value_bytes(value: &Value) -> usize {
     match value {
-        Value::Object(map) => 1 + map.values().map(node_count).sum::<usize>(),
-        Value::Array(items) => 1 + items.iter().map(node_count).sum::<usize>(),
-        _ => 1,
+        Value::Object(map) => {
+            VALUE_COST
+                + map
+                    .iter()
+                    .map(|(key, value)| key.len() + value_bytes(value))
+                    .sum::<usize>()
+        }
+        Value::Array(items) => VALUE_COST + items.iter().map(value_bytes).sum::<usize>(),
+        Value::String(text) => VALUE_COST + text.len(),
+        _ => VALUE_COST,
     }
 }
 
@@ -213,8 +226,12 @@ fn multikey_property_statement<'a>(
         let (i, value) = expression(level, budget)(i)?;
 
         // Every key past the first gets its own copy of the value, so charge
-        // those copies before making them.
-        if !budget.charge(others.len().saturating_mul(1 + node_count(&value))) {
+        // the bytes those copies take before making them.
+        if !budget.charge(
+            others
+                .len()
+                .saturating_mul(VALUE_COST.saturating_add(value_bytes(&value))),
+        ) {
             return too_large(i);
         }
 
@@ -436,6 +453,21 @@ mod test {
             input
         });
         input.push_str(&format!("{}name: foo\n", " ".repeat(41 * 2)));
+
+        let error = parse_syml(&input).unwrap_err();
+        assert!(
+            matches!(error, super::super::Error::Expands { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_document_that_duplicates_one_long_value() {
+        // A value costs its length, not its shape: one key holding a long
+        // string duplicates the whole string, so a wide enough line over it is
+        // refused even though the document holds few values.
+        let keys: Vec<String> = (0..1_000).map(|key| format!("k{key}")).collect();
+        let input = format!("{}:\n  name: {}\n", keys.join(", "), "x".repeat(1 << 17));
 
         let error = parse_syml(&input).unwrap_err();
         assert!(
