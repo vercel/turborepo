@@ -9,11 +9,20 @@ import {
   validateSummary
 } from "./validate-ci-summary.mjs";
 
-function results({ release = false, eventName = "pull_request" } = {}) {
+function results({
+  release = false,
+  eventName = "pull_request",
+  runJsTests = eventName === "pull_request" && !release,
+  runJsNative = !release
+} = {}) {
   const needs = Object.fromEntries(
     JOBS.map((job) => [job, { result: "success" }])
   );
-  needs["release-pr"].outputs = { "is-release-pr": String(release) };
+  needs["release-pr"].outputs = {
+    "is-release-pr": String(release),
+    "run-js-tests": String(runJsTests),
+    "run-js-native": String(runJsNative)
+  };
   if (release) {
     for (const job of [
       "js_tests",
@@ -28,6 +37,12 @@ function results({ release = false, eventName = "pull_request" } = {}) {
     needs.js_tests.result = "skipped";
   } else {
     needs["check-examples"].result = "skipped";
+    if (!runJsTests) {
+      needs.js_tests.result = "skipped";
+    }
+    if (!runJsNative) {
+      needs.js_native_packages.result = "skipped";
+    }
   }
   return needs;
 }
@@ -50,6 +65,16 @@ for (const eventName of ["pull_request", "push"]) {
 for (const eventName of ["pull_request"]) {
   test(`accepts validated release skips on ${eventName}`, () => {
     validateSummary(results({ release: true }), eventName);
+  });
+  test(`accepts validated unaffected JS skips on ${eventName}`, () => {
+    validateSummary(results({ runJsTests: false, runJsNative: false }), eventName);
+    validateSummary(results({ runJsTests: false, runJsNative: true }), eventName);
+    validateSummary(results({ runJsTests: true, runJsNative: false }), eventName);
+  });
+  test(`unaffected JS skips cannot hide rust_test skips on ${eventName}`, () => {
+    const needs = results({ runJsTests: false, runJsNative: false });
+    needs.rust_test.result = "skipped";
+    assert.throws(() => validateSummary(needs, eventName), /rust_test/);
   });
   test(`release skips cannot hide mandatory gate failures on ${eventName}`, () => {
     for (const job of ["release-pr"]) {
@@ -94,6 +119,12 @@ test("rejects invalid release outputs and missing validation", () => {
   const needs = results({ eventName: "push" });
   needs["release-pr"].outputs["is-release-pr"] = "true";
   assert.throws(() => validateSummary(needs, "push"), /validation output/);
+  const skipNativeOnPush = results({ eventName: "push" });
+  skipNativeOnPush["release-pr"].outputs["run-js-native"] = "false";
+  assert.throws(
+    () => validateSummary(skipNativeOnPush, "push"),
+    /validation output/
+  );
   delete needs["release-pr"];
   assert.throws(() => validateSummary(needs, "push"), /validation output/);
 });
@@ -155,7 +186,7 @@ test("dependency policy matches the workflow's complete code checks needs", () =
   assert.match(workflowJobs.code_checks, /CI_CODE_ONLY: "true"/);
   assert.match(
     workflowJobs.code_checks,
-    /node --test scripts\/validate-ci-summary\.test\.mjs scripts\/validate-review-ci\.test\.mjs\n {10}node scripts\/validate-ci-summary\.mjs/
+    /node --test scripts\/validate-ci-summary\.test\.mjs scripts\/validate-review-ci\.test\.mjs scripts\/classify-pr-jobs\.test\.mjs\n {10}node scripts\/validate-ci-summary\.mjs/
   );
 });
 

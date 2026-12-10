@@ -1,0 +1,41 @@
+name: "Set up Turborepo Remote Cache"
+description: "Exchanges a GitHub OIDC token for a Remote Cache token, retrying transient failures"
+
+inputs:
+  team:
+    description: "Turborepo Remote Cache team slug"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Turborepo Remote Cache (attempt 1)
+      id: attempt1
+      continue-on-error: true
+      uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
+      with:
+        team: ${{ inputs.team }}
+
+    - name: Wait before retry (attempt 2)
+      if: steps.attempt1.outcome == 'failure'
+      shell: bash
+      run: sleep 5
+
+    - name: Set up Turborepo Remote Cache (attempt 2)
+      id: attempt2
+      if: steps.attempt1.outcome == 'failure'
+      continue-on-error: true
+      uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
+      with:
+        team: ${{ inputs.team }}
+
+    - name: Wait before retry (attempt 3)
+      if: steps.attempt1.outcome == 'failure' && steps.attempt2.outcome == 'failure'
+      shell: bash
+      run: sleep 10
+
+    - name: Set up Turborepo Remote Cache (attempt 3)
+      if: steps.attempt1.outcome == 'failure' && steps.attempt2.outcome == 'failure'
+      uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
+      with:
+        team: ${{ inputs.team }}

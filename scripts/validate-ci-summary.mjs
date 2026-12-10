@@ -36,9 +36,13 @@ export function validateSummary(needs, eventName) {
   validateDependencies(needs, JOBS);
 
   const release = needs["release-pr"]?.outputs?.["is-release-pr"];
+  const runJsTests = needs["release-pr"]?.outputs?.["run-js-tests"];
+  const runJsNative = needs["release-pr"]?.outputs?.["run-js-native"];
   if (
     !["true", "false"].includes(release) ||
-    (eventName === "push" && release !== "false")
+    !["true", "false"].includes(runJsTests) ||
+    !["true", "false"].includes(runJsNative) ||
+    (eventName === "push" && (release !== "false" || runJsNative !== "true"))
   ) {
     throw new Error("Missing or invalid release PR validation output");
   }
@@ -49,6 +53,12 @@ export function validateSummary(needs, eventName) {
     const allowedSkip =
       (release === "true" && RELEASE_TEST_JOBS.has(job)) ||
       (eventName === "push" && PR_ONLY_JOBS.has(job)) ||
+      (eventName === "pull_request" &&
+        job === "js_tests" &&
+        runJsTests === "false") ||
+      (eventName === "pull_request" &&
+        job === "js_native_packages" &&
+        runJsNative === "false") ||
       (eventName !== "push" && job === "check-examples");
     if (result !== "success" && !(result === "skipped" && allowedSkip)) {
       failures.push(`${job}: ${result ?? "missing"}`);
