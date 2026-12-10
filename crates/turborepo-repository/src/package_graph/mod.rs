@@ -2716,44 +2716,157 @@ snapshots:
         ];
 
         for (after, expected) in cases {
-            let tempdir = tempfile::tempdir().unwrap();
-            setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
-            fs::write(
-                tempdir.path().join("package.json"),
-                r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
-            )
-            .unwrap();
-            let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-            let root_package_json =
-                PackageJson::load(&root.join_component("package.json")).unwrap();
-
-            fs::write(tempdir.path().join("pnpm-lock.yaml"), &base).unwrap();
-            let previous = PackageManager::Pnpm9
-                .read_lockfile(&root, &root_package_json)
-                .unwrap();
-
-            fs::write(tempdir.path().join("pnpm-lock.yaml"), &after).unwrap();
-            let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
-            assert!(
-                !graph.lockfile().unwrap().global_change(previous.as_ref()),
-                "override changes must not be global:\n{after}"
-            );
-            let mut changed = graph
-                .changed_packages_from_lockfile(previous.as_ref())
-                .unwrap()
-                .into_iter()
-                .map(|change| change.package.name)
-                .collect::<Vec<_>>();
-            changed.sort();
-
             assert_eq!(
-                changed,
+                pnpm_v9_changed_packages(&base, &after),
                 expected
                     .into_iter()
                     .map(PackageName::from)
                     .collect::<Vec<_>>(),
                 "{after}"
             );
+        }
+    }
+
+    // The workspaces `changed_packages_from_lockfile` reports, sorted, when the
+    // lockfile_aware_caching fixture's pnpm v9 lockfile changes from `before`
+    // to `after`.
+    fn pnpm_v9_changed_packages(before: &str, after: &str) -> Vec<PackageName> {
+        let tempdir = tempfile::tempdir().unwrap();
+        setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
+        fs::write(
+            tempdir.path().join("package.json"),
+            r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
+        )
+        .unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let root_package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
+
+        fs::write(tempdir.path().join("pnpm-lock.yaml"), before).unwrap();
+        let previous = PackageManager::Pnpm9
+            .read_lockfile(&root, &root_package_json)
+            .unwrap();
+
+        fs::write(tempdir.path().join("pnpm-lock.yaml"), after).unwrap();
+        let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
+        assert!(
+            !graph.lockfile().unwrap().global_change(previous.as_ref()),
+            "override changes must not be global:\n{after}"
+        );
+        let mut changed = graph
+            .changed_packages_from_lockfile(previous.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|change| change.package.name)
+            .collect::<Vec<_>>();
+        changed.sort();
+        changed
+    }
+
+    // `a` reaches both `inner@1.0.0` and `inner@2.0.0` no matter which one
+    // `mid` gets, so moving `mid` between them leaves `a`'s package set as is.
+    // `b` reaches `inner` but not `mid`.
+    fn pnpm_v9_lockfile_with_installed_override(overrides: &str, mid_inner: &str) -> String {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{overrides}importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@1.0.0:
+    resolution: {{integrity: sha512-inner-1}}
+
+  inner@2.0.0:
+    resolution: {{integrity: sha512-inner-2}}
+
+  mid@1.0.0:
+    resolution: {{integrity: sha512-mid}}
+
+  other@1.0.0:
+    resolution: {{integrity: sha512-other}}
+
+snapshots:
+
+  function-bind@1.1.1:
+    dependencies:
+      inner: 1.0.0
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: 1.0.0
+      mid: 1.0.0
+      other: 1.0.0
+
+  inner@1.0.0: {{}}
+
+  inner@2.0.0: {{}}
+
+  mid@1.0.0:
+    dependencies:
+      inner: {mid_inner}
+
+  other@1.0.0:
+    dependencies:
+      inner: 2.0.0
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_override_to_installed_version_affects_consumers() {
+        let base = pnpm_v9_lockfile_with_installed_override("", "1.0.0");
+        // (lockfile after the override change, expected changed workspaces): a
+        // scoped override that rewires `mid` to an installed `inner` affects
+        // the workspace that reaches `mid`, an unscoped override affects every
+        // workspace that reaches its target, and removing an override counts
+        // as a change too.
+        let cases = [
+            (
+                pnpm_v9_lockfile_with_installed_override(
+                    "overrides:\n  mid>inner: 2.0.0\n\n",
+                    "2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                pnpm_v9_lockfile_with_installed_override(
+                    "overrides:\n  '@scope/x@^1>mid@>=1': 1.0.0\n  function-bind@^1: 1.1.1\n\n",
+                    "1.0.0",
+                ),
+                vec!["b"],
+            ),
+        ];
+        for (after, expected) in cases {
+            let expected = expected
+                .into_iter()
+                .map(PackageName::from)
+                .collect::<Vec<_>>();
+            assert_eq!(pnpm_v9_changed_packages(&base, &after), expected, "{after}");
+            assert_eq!(pnpm_v9_changed_packages(&after, &base), expected, "{after}");
         }
     }
 
