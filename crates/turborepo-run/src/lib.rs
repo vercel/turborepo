@@ -1709,8 +1709,8 @@ fn query_boundary_diagnostic(
         turborepo_boundaries::BoundariesDiagnostic::NotTypeOnlyImport {
             import,
             span,
-            text: _,
             path,
+            ..
         } => turborepo_query_api::BoundaryDiagnostic {
             message,
             path: Some(path.to_string()),
@@ -1720,10 +1720,7 @@ fn query_boundary_diagnostic(
             reason: None,
         },
         turborepo_boundaries::BoundariesDiagnostic::PackageNotFound {
-            name,
-            span,
-            text: _,
-            path,
+            name, span, path, ..
         } => turborepo_query_api::BoundaryDiagnostic {
             message,
             path: Some(path.to_string()),

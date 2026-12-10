@@ -7,8 +7,6 @@ mod tags;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::OpenOptions,
-    io::Write,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -231,6 +229,7 @@ pub enum BoundariesDiagnostic {
         import: String,
         #[label("package imported here")]
         span: SourceSpan,
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -240,6 +239,7 @@ pub enum BoundariesDiagnostic {
         name: String,
         #[label("package imported here")]
         span: SourceSpan,
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -254,6 +254,7 @@ pub enum BoundariesDiagnostic {
         package_name: PackageName,
         #[label("file imported here")]
         span: SourceSpan,
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -284,11 +285,25 @@ pub enum Error {
 }
 
 impl BoundariesDiagnostic {
-    pub fn path_and_span(&self) -> Option<(&AbsoluteSystemPath, SourceSpan)> {
+    /// The file the diagnostic is in, and the start of the import statement a
+    /// `@boundaries-ignore` comment has to be inserted above.
+    pub fn path_and_statement_span(&self) -> Option<(&AbsoluteSystemPath, SourceSpan)> {
         match self {
-            Self::ImportLeavesPackage { path, span, .. } => Some((path, *span)),
-            Self::PackageNotFound { path, span, .. } => Some((path, *span)),
-            Self::NotTypeOnlyImport { path, span, .. } => Some((path, *span)),
+            Self::ImportLeavesPackage {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
+            Self::PackageNotFound {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
+            Self::NotTypeOnlyImport {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
             Self::CircularDependency { .. } => None,
             _ => None,
         }
@@ -506,52 +521,37 @@ impl BoundariesChecker {
         file_path: &AbsoluteSystemPath,
         file_patches: Vec<(SourceSpan, String)>,
     ) -> Result<(), Error> {
-        // Deduplicate and sort by offset
-        let file_patches = file_patches
-            .into_iter()
-            .map(|(span, patch)| (span.offset(), patch))
-            .collect::<BTreeMap<usize, String>>();
-
         let contents = file_path
             .read_to_string()
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?;
 
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).truncate(true);
-        let mut file = file_path
-            .open_with_options(options)
-            .map_err(|_| Error::FileNotFound(file_path.to_owned()))?;
-
-        let mut last_idx = 0;
-        for (idx, reason) in file_patches {
-            let contents_before_span = &contents[last_idx..idx];
-
-            // Find the last newline before the span (note this is the index into the slice,
-            // not the full file)
-            let newline_idx = contents_before_span.rfind('\n');
-
-            // If newline exists, we write all the contents before newline
-            if let Some(newline_idx) = newline_idx {
-                file.write_all(&contents.as_bytes()[last_idx..(last_idx + newline_idx)])
-                    .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-                file.write_all(b"\n")
-                    .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-            }
-
-            file.write_all(b"// @boundaries-ignore ")
-                .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-            file.write_all(reason.as_bytes())
-                .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-            file.write_all(b"\n")
-                .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-
-            last_idx = idx;
+        // Each comment goes on its own line above the statement it ignores, so
+        // patches are keyed by the start of the line a statement begins on.
+        // Statements sharing a line get their comments stacked above them.
+        let mut inserts = BTreeMap::<usize, Vec<String>>::new();
+        for (span, reason) in file_patches {
+            let line_start = contents[..span.offset()]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            inserts.entry(line_start).or_default().push(reason);
         }
 
-        file.write_all(&contents.as_bytes()[last_idx..])
-            .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
+        let mut patched = String::with_capacity(contents.len() + inserts.len() * 48);
+        let mut last_idx = 0;
+        for (idx, reasons) in inserts {
+            patched.push_str(&contents[last_idx..idx]);
+            for reason in reasons {
+                patched.push_str("// @boundaries-ignore ");
+                patched.push_str(&reason);
+                patched.push('\n');
+            }
+            last_idx = idx;
+        }
+        patched.push_str(&contents[last_idx..]);
 
-        Ok(())
+        file_path
+            .create_with_contents(patched)
+            .map_err(|_| Error::FileWrite(file_path.to_owned()))
     }
 
     /// Check boundaries for all filtered package.json scopes.
@@ -1551,6 +1551,71 @@ mod tests {
 
         assert_eq!(result.packages_checked, 1);
         assert_eq!(result.files_checked, 1);
+    }
+
+    /// Patching a file for `boundaries --ignore` puts the comment above the
+    /// statement it ignores and keeps every byte of the statement itself.
+    #[test]
+    fn ignore_patching_precedes_the_statement_it_ignores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let package_name = PackageName::Other("app".into());
+        let package_directory = repo_root.join_components(&["packages", "app"]);
+        package_directory.create_dir_all().unwrap();
+        let file_path = package_directory.join_component("index.ts");
+        file_path
+            .create_with_contents(
+                "const x = 1;\nimport {\n  foo,\n} from \"undeclared-a\";\nconst y = \
+                 require(\"undeclared-b\");\nconst p = require(\"undeclared-c\"), q = \
+                 require(\"undeclared-d\");\nexport { x, y, p, q, foo };\n",
+            )
+            .unwrap();
+
+        let graph = MockGraph::new(vec![package_name.clone()]);
+        let filtered = HashSet::from([package_name]);
+        let check = || {
+            BoundariesChecker::check_boundaries(
+                &BoundariesContext {
+                    repo_root,
+                    pkg_dep_graph: &graph,
+                    turbo_json_provider: &MockTurboJson,
+                    root_boundaries_config: None,
+                    filtered_pkgs: &filtered,
+                },
+                false,
+            )
+            .unwrap()
+        };
+
+        let result = check();
+        assert_eq!(result.diagnostics.len(), 4);
+
+        let mut patches: HashMap<&AbsoluteSystemPath, Vec<(SourceSpan, String)>> = HashMap::new();
+        for diagnostic in &result.diagnostics {
+            let Some((path, span)) = diagnostic.path_and_statement_span() else {
+                continue;
+            };
+            patches
+                .entry(path)
+                .or_default()
+                .push((span, "reason".to_string()));
+        }
+        for (path, file_patches) in patches {
+            BoundariesChecker::patch_file(path, file_patches).unwrap();
+        }
+
+        assert_eq!(
+            file_path.read_to_string().unwrap(),
+            "const x = 1;\n// @boundaries-ignore reason\nimport {\n  foo,\n} from \
+             \"undeclared-a\";\n// @boundaries-ignore reason\nconst y = \
+             require(\"undeclared-b\");\n// @boundaries-ignore reason\n// @boundaries-ignore \
+             reason\nconst p = require(\"undeclared-c\"), q = require(\"undeclared-d\");\nexport \
+             { x, y, p, q, foo };\n"
+        );
+
+        // The comments only help if the check reads them where it looks for
+        // them, so a second run has nothing left to report.
+        assert!(check().diagnostics.is_empty());
     }
 
     #[test]

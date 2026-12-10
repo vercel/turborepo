@@ -43,7 +43,7 @@ pub async fn run(
     if let Some(ignore) = ignore {
         let mut patches: HashMap<&AbsoluteSystemPath, Vec<(SourceSpan, String)>> = HashMap::new();
         for diagnostic in &result.diagnostics {
-            let Some((path, span)) = diagnostic.path_and_span() else {
+            let Some((path, span)) = diagnostic.path_and_statement_span() else {
                 continue;
             };
 

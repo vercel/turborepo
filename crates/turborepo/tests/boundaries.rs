@@ -174,3 +174,66 @@ fn test_boundaries_circular() -> Result<(), anyhow::Error> {
 
     Ok(())
 }
+
+/// `boundaries --ignore` adds the comment above the import it ignores. It used
+/// to overwrite everything between the start of the line and the module
+/// specifier, which turned the statement into a bare string literal.
+#[test]
+fn boundaries_ignore_patches_above_the_import_statement() -> Result<(), anyhow::Error> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{
+        "name": "boundaries-ignore-repro", "private": true,
+        "packageManager": "npm@10.5.0", "workspaces": ["packages/*"]
+    }"#,
+    )?;
+    std::fs::write(
+        root.join("package-lock.json"),
+        r#"{
+        "name": "boundaries-ignore-repro", "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "boundaries-ignore-repro", "workspaces": ["packages/*"]},
+            "packages/app": {"name": "app", "version": "1.0.0"}
+        }
+    }"#,
+    )?;
+    std::fs::write(root.join("turbo.json"), r#"{"tasks": {}}"#)?;
+    let package = root.join("packages/app");
+    std::fs::create_dir_all(&package)?;
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name": "app", "version": "1.0.0"}"#,
+    )?;
+    let source = package.join("index.ts");
+    std::fs::write(
+        &source,
+        "const x = 1;\nimport {\n  foo,\n} from \"undeclared-pkg\";\nconst y = \
+         require(\"other-undeclared\");\nexport { x, y, foo };\n",
+    )?;
+
+    let output = common::turbo_command(root)
+        .args(["boundaries", "--ignore=all"])
+        .output()?;
+    let combined = common::combined_output(&output);
+    assert!(
+        !output.status.success(),
+        "the run still reports the boundaries errors it patched: {combined}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&source)?,
+        "const x = 1;\n// @boundaries-ignore automatically added by `turbo boundaries \
+         --ignore=all`\nimport {\n  foo,\n} from \"undeclared-pkg\";\n// @boundaries-ignore \
+         automatically added by `turbo boundaries --ignore=all`\nconst y = \
+         require(\"other-undeclared\");\nexport { x, y, foo };\n",
+        "{combined}"
+    );
+
+    // The comments only silence the check if they land where it looks for them.
+    let output = common::turbo_command(root).arg("boundaries").output()?;
+    let combined = common::combined_output(&output);
+    assert!(output.status.success(), "{combined}");
+    Ok(())
+}
