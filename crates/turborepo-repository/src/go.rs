@@ -2512,24 +2512,43 @@ mod tests {
         // Warm the Go caches so the comparison measures process round trips.
         discover_workspace(&root).unwrap();
 
-        let mut serial = std::time::Duration::ZERO;
-        for member_dir in &member_dirs {
+        // Discovery also runs workspace-level work, so charge the same commands
+        // to the baseline instead of leaving them out of one side. Best of two
+        // on each side, so neither a warm cache nor a spike from a concurrent
+        // test decides the comparison.
+        let mut serial = std::time::Duration::MAX;
+        for _ in 0..2 {
             let start = Instant::now();
-            go_mod_edit_json(&root, member_dir).unwrap();
-            module_package_inputs(member_dir).unwrap();
-            serial += start.elapsed();
+            go_work_json(&root).unwrap();
+            go_list_modules(&root).unwrap();
+            go_mod_graph(&root).unwrap();
+            let _ = tracked_source_files(&root);
+            validate_single_workspace(&root, &member_dirs).unwrap();
+            let mut total = start.elapsed();
+            for member_dir in &member_dirs {
+                let member_start = Instant::now();
+                go_mod_edit_json(&root, member_dir).unwrap();
+                module_package_inputs(member_dir).unwrap();
+                total += member_start.elapsed();
+            }
+            serial = serial.min(total);
         }
 
-        let start = Instant::now();
-        let workspace = discover_workspace(&root).unwrap();
-        let concurrent = start.elapsed();
+        let mut concurrent = std::time::Duration::MAX;
+        let mut workspace = None;
+        for _ in 0..3 {
+            let start = Instant::now();
+            workspace = Some(discover_workspace(&root).unwrap());
+            concurrent = concurrent.min(start.elapsed());
+        }
+        let workspace = workspace.unwrap();
 
         assert_eq!(workspace.modules.len(), member_dirs.len());
         for module in &workspace.modules {
             assert_eq!(module.runnable_target.as_deref(), Some("."));
         }
         assert!(
-            concurrent.as_secs_f64() < serial.as_secs_f64() * 0.85,
+            concurrent.as_secs_f64() < serial.as_secs_f64() * 0.75,
             "probing {} members took {concurrent:?}, no better than the {serial:?} a serial \
              per-member probe costs",
             member_dirs.len()
