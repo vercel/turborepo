@@ -247,14 +247,22 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
 
-      - name: Resolve managed tool store path
+      # Create the protected store before extraction. Restored files inherit its
+      # permissions, and setup rebuilds this runner's links and private records.
+      - name: Initialize private tool store (Windows)
+        if: runner.os == 'Windows'
+        run: turbo setup --tools-only --plan --frozen
+
+      - name: Resolve managed tool cache path
         id: tool-store
         shell: bash
         run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            echo "path=${LOCALAPPDATA}\\turborepo\\tools" >> "$GITHUB_OUTPUT"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            echo "path=${LOCALAPPDATA}\\turborepo\\tools\\trees" >> "$GITHUB_OUTPUT"
+            echo "prefix=turbo-trees-v1" >> "$GITHUB_OUTPUT"
           else
             echo "path=${HOME}/.local/share/turborepo/tools" >> "$GITHUB_OUTPUT"
+            echo "prefix=turbo-tools-v1" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Restore managed tool store
@@ -262,9 +270,9 @@ jobs:
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
-          key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
+          key: ${{ steps.tool-store.outputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
           restore-keys: |
-            turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-
+            ${{ steps.tool-store.outputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Normalize restored tool store permissions (Unix)
         if: runner.os != 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
@@ -274,31 +282,16 @@ jobs:
             chmod -R go-w "${{ steps.tool-store.outputs.path }}"
           fi
 
-      # actions/cache does not preserve the store's protected DACL on Windows.
-      # Replace every restored ACL with the principals turbo setup accepts.
-      - name: Normalize restored tool store permissions (Windows)
-        if: runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
-        shell: pwsh
-        run: ./scripts/normalize-tool-store.ps1 "${{ steps.tool-store.outputs.path }}"
-
-      - name: Diagnose managed tools
-        if: runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
-        continue-on-error: true
-        env:
-          TURBO_LOG_VERBOSITY: debug
-        run: turbo setup --tools-only --plan
-
+      # Re-hash restored trees against their seals before using them.
       - name: Install managed tools
-        env:
-          TURBO_LOG_VERBOSITY: debug
-        run: turbo setup --tools-only
+        run: turbo setup --tools-only ${{ runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != '' && '--force' || '' }}
 
       - name: Save managed tool store
         if: matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
-          key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
+          key: ${{ steps.tool-store.outputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
 
       # Ask the inferred `turborepo-crates#test` task (`--dry=json`) which
       # crates the change can affect, then partition those crates across 3
