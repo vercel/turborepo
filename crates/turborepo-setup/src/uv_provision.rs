@@ -14,10 +14,11 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 use turborepo_archive::{ExtractedArtifact, Layout};
 use turborepo_download::{ExpectedSha256, VerifiedArtifact};
 use turborepo_tool_install::{
-    Export, Launch, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
+    Export, Launch, LaunchProgram, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
 };
 
 use crate::{
+    host_tools::HostToolRecord,
     lock::{self, Installation, Lock, Platform},
     node_provision::move_tree,
     uv::{self, UvArtifact},
@@ -51,6 +52,27 @@ pub(crate) fn interpreter_vars(python: Option<String>) -> BTreeMap<ManagedVar, V
         vars.insert(ManagedVar::UvPython, VarValue::Word(key));
     }
     vars
+}
+
+/// uv's interpreter settings when Python is host-provided: pin `UV_PYTHON` to
+/// the validated host executable, restrict discovery to system interpreters,
+/// and keep `UV_PYTHON_DOWNLOADS=never` so uv never downloads
+/// `python-build-standalone`.
+pub(crate) fn host_interpreter_vars(host_python: &str) -> BTreeMap<ManagedVar, VarValue> {
+    BTreeMap::from([
+        (
+            ManagedVar::UvPythonDownloads,
+            VarValue::Word("never".into()),
+        ),
+        (
+            ManagedVar::UvPythonPreference,
+            VarValue::Word("only-system".into()),
+        ),
+        (
+            ManagedVar::UvPython,
+            VarValue::HostPath(host_python.to_owned()),
+        ),
+    ])
 }
 
 /// Bump when this adapter stages different bytes for the same staging inputs.
@@ -89,6 +111,16 @@ impl UvPlan {
     /// Validate only the selected platform's metadata against the official
     /// layout, without modifying the lock or inferring other executables.
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
+        Self::from_lock_with_host(lock, platform, None)
+    }
+
+    /// Like [`UvPlan::from_lock`], wiring `uv` to a validated host Python
+    /// executable when `host_python` is provided.
+    pub fn from_lock_with_host(
+        lock: &Lock,
+        platform: Platform,
+        host_python: Option<&HostToolRecord>,
+    ) -> Result<Self, Error> {
         let windows = match platform {
             Platform::MacosX64
             | Platform::MacosArm64
@@ -124,7 +156,7 @@ impl UvPlan {
                 .executables
                 .iter()
                 .map(|(name, path)| {
-                    let program = TreeRef::new("uv", path.clone());
+                    let program = LaunchProgram::Tree(TreeRef::new("uv", path.clone()));
                     let launch = Launch {
                         program,
                         args: Vec::new(),
@@ -138,14 +170,20 @@ impl UvPlan {
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
             .ok_or(Error::InvalidLock)?;
-        let python = lock
-            .tools()
-            .get("python")
-            .map(|python| {
-                crate::python_resolution::installed_key(&python.version, &spelling)
-                    .ok_or(Error::InvalidLock)
-            })
-            .transpose()?;
+        let vars = match host_python {
+            Some(host) => host_interpreter_vars(host.executable_str().ok_or(Error::InvalidLock)?),
+            None => {
+                let python = lock
+                    .tools()
+                    .get("python")
+                    .map(|python| {
+                        crate::python_resolution::installed_key(&python.version, &spelling)
+                            .ok_or(Error::InvalidLock)
+                    })
+                    .transpose()?;
+                interpreter_vars(python)
+            }
+        };
         Ok(Self {
             tool: Tool {
                 id: "uv".into(),
@@ -153,7 +191,7 @@ impl UvPlan {
                 platform: spelling,
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
                 executables,
-                vars: interpreter_vars(python),
+                vars,
                 staging: Staging::new(
                     "uv",
                     STAGING_REVISION,

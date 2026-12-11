@@ -5,6 +5,7 @@ use std::{io, path::Path};
 
 use turborepo_setup::{
     Preparation, ephemeral_reconcile,
+    host_tools::HostToolConfig,
     lock::{Installation, Snapshot, reconcile},
     native_baseline::NativeRecord,
     source_policy::ToolDownloadPolicy,
@@ -21,6 +22,7 @@ use super::{
 pub(super) fn run(
     discovery: &root::Discovery,
     snapshot: Snapshot,
+    host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<ToolReport, Error> {
@@ -114,23 +116,45 @@ pub(super) fn run(
     };
     // NativeRecord::preflight admits only Node with npm or pnpm; Node-bundled
     // npm adds no tool and stays bound to Node's bytes.
+    let exclude_dirs = vec![root.join(".turbo/bin"), trust.store().root().to_owned()];
+    let host_tools = turborepo_setup::host_tools::probe_active_for_lock(
+        &snapshot,
+        selection,
+        host_config,
+        &exclude_dirs,
+    )?;
     let provision::Plans {
-        node, pnpm, npm, ..
-    } = provision::plans(&snapshot, selection)?;
+        node,
+        pnpm,
+        npm,
+        host_inventory,
+        ..
+    } = provision::plans_with_host(&snapshot, selection, &host_tools)?;
     let bundled_npm = selection
         .tools()
         .get("npm")
         .filter(|npm| matches!(npm.installation, Installation::Bundled { .. }))
         .map(|npm| npm.version.clone());
-    let node = node.ok_or(Error::Unsupported("a native Node declaration is required"))?;
     // At most one manager tool: pnpm, or npm unless Node bundles it.
-    let mut desired = vec![node.inventory_tool().clone()];
+    let mut desired: Vec<_> = node
+        .as_ref()
+        .map(|plan| plan.inventory_tool().clone())
+        .into_iter()
+        .chain(host_inventory)
+        .collect();
+    if desired.is_empty() {
+        return Err(Error::Unsupported("a native Node declaration is required"));
+    }
     desired.extend(pnpm.as_ref().map(|plan| plan.inventory_tool().clone()));
     desired.extend(npm.as_ref().map(|plan| plan.inventory_tool().clone()));
     let (prepared_node, prepared_manager) = runtime.block_on(async {
-        let node = node
-            .prepare(&session, &desired, &sources.node, Preparation::IfNeeded)
-            .await?;
+        let node = match &node {
+            Some(node) => {
+                node.prepare(&session, &desired, &sources.node, Preparation::IfNeeded)
+                    .await?
+            }
+            None => None,
+        };
         checked()?;
         if let Some(staged) = &staged {
             staged.check(&snapshot)?;
@@ -151,7 +175,7 @@ pub(super) fn run(
     })?;
     checked()?;
     let stage_tool = |tool: &turborepo_tool_install::Tool, tree: &Path| {
-        let prepared = if tool == node.inventory_tool() {
+        let prepared = if node.as_ref().is_some_and(|n| tool == n.inventory_tool()) {
             prepared_node.as_ref().map(|node| node.stage(tool, tree))
         } else {
             prepared_manager
@@ -178,7 +202,7 @@ pub(super) fn run(
     // without turbo.lock, holds the clone-local selection.
     let ensured = session.ensure(&Selection::new(desired.clone())?, stage_tool, |env| {
         checked()?;
-        Ok(trust.publish(env, Some(recorded))?)
+        Ok(trust.publish_with_host(env, Some(recorded), &host_tools)?)
     })?;
     cleanup::after_growth(
         trust.store(),
@@ -197,15 +221,17 @@ pub(super) fn run(
         ..Default::default()
     };
     for tool in &desired {
-        let reused = !ensured.installed.contains(&tool.id);
+        let outcome = if tool.is_host() {
+            ToolOutcome::Host
+        } else if !ensured.installed.contains(&tool.id) {
+            ToolOutcome::Reused
+        } else {
+            ToolOutcome::Installed
+        };
         report.rows.push(ToolRow {
             id: tool.id.clone(),
             version: tool.version.clone(),
-            outcome: if reused {
-                ToolOutcome::Reused
-            } else {
-                ToolOutcome::Installed
-            },
+            outcome,
         });
     }
     if let Some(npm) = bundled_npm {

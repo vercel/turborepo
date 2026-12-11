@@ -125,6 +125,7 @@ impl ToolReport {
                         | ToolOutcome::Verified
                         | ToolOutcome::ReusedTrusted
                         | ToolOutcome::Reverified
+                        | ToolOutcome::Host
                 )
             })
             .count()
@@ -142,6 +143,8 @@ pub(super) struct ToolRow {
 pub(super) enum ToolOutcome {
     Installed,
     Reused,
+    /// Validated host-provided runtime (`TURBO_SETUP_HOST_TOOLS`).
+    Host,
     /// `--force` re-hashed a healthy installed tree.
     Verified,
     /// Offline trusted repeat.
@@ -163,6 +166,7 @@ enum Change {
     Installed,
     Verified,
     Reused,
+    Host,
     Removed,
 }
 
@@ -175,6 +179,7 @@ impl Change {
             Self::Installed => "Installed",
             Self::Verified => "Verified",
             Self::Reused => "Reused",
+            Self::Host => "Host",
             Self::Removed => "Removed",
         }
     }
@@ -294,6 +299,7 @@ fn tool_lines(report: &ToolReport) -> BTreeMap<Change, Vec<String>> {
                 match row.outcome {
                     ToolOutcome::Installed => Change::Installed,
                     ToolOutcome::Verified | ToolOutcome::Reverified => Change::Verified,
+                    ToolOutcome::Host => Change::Host,
                     ToolOutcome::Reused
                     | ToolOutcome::ReusedTrusted
                     | ToolOutcome::BundledWithNode => Change::Reused,

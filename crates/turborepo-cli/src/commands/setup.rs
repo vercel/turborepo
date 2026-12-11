@@ -9,6 +9,7 @@ use thiserror::Error;
 use turborepo_repository::toolchain::ToolchainId;
 use turborepo_setup::{
     git::{Git, GitCli},
+    host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
 use turborepo_turbo_json::ToolPolicy;
@@ -117,6 +118,8 @@ pub enum Error {
     Mirror(#[from] turborepo_setup::mirror::Error),
     #[error(transparent)]
     Activation(#[from] turborepo_setup::activation::Error),
+    #[error(transparent)]
+    HostTools(#[from] turborepo_setup::host_tools::Error),
     #[error(transparent)]
     Storage(#[from] turborepo_setup::lock::StorageError),
     #[error(transparent)]
@@ -336,10 +339,60 @@ fn run_with_policy(
     .map(|completed| completed.exit_code())
 }
 
+#[cfg(all(
+    test,
+    any(
+        all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+        ),
+        all(windows, target_arch = "x86_64")
+    )
+))]
+fn run_with_host_tools(
+    args: &Args,
+    setup_args: &SetupArgs,
+    transports: Option<provision::Transports>,
+    host_config: HostToolConfig,
+    git: Arc<dyn Git>,
+    preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
+) -> Result<(i32, String), Error> {
+    let (console, captured) = output::Console::capture(output::Mode::Plain);
+    let completed = run_reporting_with_host(
+        args,
+        setup_args,
+        transports,
+        Some(host_config),
+        git,
+        &mut telemetry::Report::default(),
+        &console,
+        preflight,
+    )?;
+    let code = completed.exit_code();
+    let stdout = captured.out();
+    Ok((code, stdout))
+}
+
 fn run_reporting(
     args: &Args,
     setup_args: &SetupArgs,
     transports: Option<provision::Transports>,
+    git: Arc<dyn Git>,
+    report: &mut telemetry::Report,
+    console: &output::Console,
+    preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
+) -> Result<output::Completed, Error> {
+    run_reporting_with_host(
+        args, setup_args, transports, None, git, report, console, preflight,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reporting_with_host(
+    args: &Args,
+    setup_args: &SetupArgs,
+    transports: Option<provision::Transports>,
+    host_config: Option<HostToolConfig>,
     git: Arc<dyn Git>,
     report: &mut telemetry::Report,
     console: &output::Console,
@@ -356,6 +409,12 @@ fn run_reporting(
 
     let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
     report.request(&request);
+    // Validate TURBO_SETUP_HOST_TOOLS early across all modes so unknown tool
+    // IDs fail fast before any lock, store, or network access.
+    let host_config = match host_config {
+        Some(config) => config,
+        None => HostToolConfig::from_env()?,
+    };
     let eligible = discovery.source_eligibility();
     let plan = effective::Plan::new(
         discovery.policy(),
@@ -465,6 +524,7 @@ fn run_reporting(
         return check::run(
             &discovery,
             snapshot,
+            &host_config,
             &dependencies,
             tool_store.as_deref(),
             preflight,
@@ -475,10 +535,11 @@ fn run_reporting(
         let spinner = std::cell::RefCell::new(None);
         let status =
             |message: Option<&str>| *spinner.borrow_mut() = message.map(|m| console.spinner(m));
-        let report = plan::report(
+        let report = plan::report_with_host(
             &discovery,
             snapshot,
             &request,
+            &host_config,
             &dependencies,
             transports,
             preflight,
@@ -508,14 +569,22 @@ fn run_reporting(
         (None, None) => drop(lock_spinner.borrow_mut().take()),
     };
     let tools = if request.offline {
-        offline::run(&discovery, snapshot, &request, transports, preflight)
+        offline::run(
+            &discovery,
+            snapshot,
+            &request,
+            &host_config,
+            transports,
+            preflight,
+        )
     } else if request.lock == LockMode::NoLock {
-        no_lock::run(&discovery, snapshot, transports, preflight)
+        no_lock::run(&discovery, snapshot, &host_config, transports, preflight)
     } else {
         provision::run(
             &discovery,
             snapshot,
             &request,
+            &host_config,
             transports,
             preflight,
             &lock_status,
