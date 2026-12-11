@@ -75,10 +75,13 @@
 //!
 //! The step starts where the load happens. A derived layer can move a load's
 //! record to the file that supplies its value (cross-file binding: the record
-//! then sits on the caller and says `a value passed to <file>:<line>`,
-//! [`PASSED_TO`]); the module system still resolves the value from the file
-//! with the load, so that file's package is the one the step starts at
-//! ([`Engine::loading_files`]).
+//! then sits on the caller, says `a value passed to <file>:<line>`
+//! ([`PASSED_TO`]) and names the file with the load in
+//! [`crate::Uncertainty::loading_file`]); the module system still resolves the
+//! value from the file with the load, so that file's package is the one the
+//! step starts at ([`Engine::loading_files`]). The text is for readers: a
+//! record's detail holds source text that a contributor writes, so nothing
+//! derives a fact from it.
 //!
 //! # The declared closure
 //!
@@ -150,7 +153,8 @@ const NONE: u32 = u32::MAX;
 /// *supplies* the value of a load in another file (cross-file binding: `…; a
 /// value passed to <file>:<line>`). The module system resolves the load from
 /// the file named here, not from the file with the record
-/// ([`Engine::loading_files`]).
+/// ([`Engine::loading_files`]), and the record says which file that is in
+/// [`crate::Uncertainty::loading_file`]: the detail is text, for readers only.
 pub const PASSED_TO: &str = "; a value passed to ";
 
 /// What a load from a file of each first-party package can reach in one step:
@@ -374,10 +378,12 @@ impl<'g, G: GraphView> Engine<'g, G> {
     }
 
     /// The files where the bounded loads of `site` happen: `site` itself, or,
-    /// for a record that sits on the file that supplies the value
-    /// ([`PASSED_TO`]), the file with the load. One resolution step starts
-    /// at the package of these files; where the record sits says who passes
-    /// the value, not where it is resolved.
+    /// for a record that sits on the file that supplies the value, the file
+    /// with the load ([`crate::Uncertainty::loading_file`], set by the binding
+    /// layer). One resolution step starts at the package of these files;
+    /// where the record sits says who passes the value, not where it is
+    /// resolved. The record's text is never read for this: it holds the
+    /// source it was extracted from.
     pub fn loading_files(&self, site: NodeId, opts: &AffectedOptions) -> Vec<NodeId> {
         let g = self.graph();
         let mut out = Vec::new();
@@ -385,12 +391,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             if self.disposition_of(site, &u, opts) != Disposition::Declared {
                 continue;
             }
-            let sink = u
-                .detail
-                .rsplit_once(PASSED_TO)
-                .and_then(|(_, at)| at.rsplit_once(':'))
-                .and_then(|(path, _)| g.node_by_path(path));
-            let f = sink.unwrap_or(site);
+            let f = u.loading_file.unwrap_or(site);
             if !out.contains(&f) {
                 out.push(f);
             }

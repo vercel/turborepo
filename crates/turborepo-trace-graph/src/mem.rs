@@ -675,6 +675,7 @@ impl GraphView for MemGraph {
                 .map(|(dir, pattern)| Membership { dir, pattern }),
             effect: u.effect,
             origin: u.origin,
+            loading_file: None,
         })
     }
 
