@@ -940,7 +940,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn custom_proxy_uses_authorized_lookup_path_and_never_host_fallback() {
-        use std::os::unix::fs::PermissionsExt;
         let (_directory, root, package_dir) = create_test_repo();
         let graph = package_graph(
             &root,
@@ -954,12 +953,10 @@ mod tests {
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let launcher = bin.join_component("npm");
-        fs::write(
-            &launcher,
+        write_unix_executable_script(
+            launcher.as_std_path(),
             "#!/bin/sh\nprintf 'authorized-manager\\nALLOWED_VAR=%s\\n' \"$ALLOWED_VAR\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let config = MockMfeConfig("configs/microfrontends.json");
         let tasks = [TaskId::new("docs", "dev"), TaskId::new("web", "proxy")];
         let provider =
@@ -1024,14 +1021,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn managed_native_tools_resolve_only_through_the_authorized_task_path() {
-        use std::os::unix::fs::PermissionsExt;
         let (_directory, root, _package_dir) = create_test_repo();
         let graph = cargo_package_graph(&root).await;
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let cargo = bin.join_component("cargo");
-        fs::write(&cargo, "#!/bin/sh\necho managed-cargo \"$@\"\n").unwrap();
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        write_unix_executable_script(
+            cargo.as_std_path(),
+            "#!/bin/sh\necho managed-cargo \"$@\"\n",
+        );
         let provider =
             || ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, HashMap::new());
         let managed = path_only(bin.as_str());
@@ -1057,7 +1055,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_probe_resolves_no_binary() {
-        use std::os::unix::fs::PermissionsExt;
         let (_directory, root, package_dir) = create_test_repo();
         let graph = package_graph(
             &root,
@@ -1071,8 +1068,7 @@ mod tests {
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let npm = bin.join_component("npm");
-        fs::write(&npm, "#!/bin/sh\necho managed-npm \"$@\"\n").unwrap();
-        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        write_unix_executable_script(npm.as_std_path(), "#!/bin/sh\necho managed-npm \"$@\"\n");
         let no_bin = root.join_component("no-bin");
         no_bin.create_dir_all().unwrap();
         let build = TaskId::new("web", "build").into_owned();
@@ -1193,6 +1189,35 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
+    fn write_unix_executable_script(path: &Path, contents: &str) {
+        use std::{
+            io::Write,
+            process::{Command as StdCommand, Stdio},
+        };
+
+        // Write in a child process so the test binary never holds an `O_WRONLY`
+        // fd to the script inode across a sibling thread's `fork()` (ETXTBSY).
+        let mut child = StdCommand::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "failed to write executable script {}",
+            path.display()
+        );
+    }
+
     fn write_microfrontends_binary(package_dir: &Path, inherited_env: &str) {
         let bin_dir = package_dir.join("node_modules").join(".bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -1213,16 +1238,10 @@ mod tests {
                  '{inherited_env}=%s\\n' \"${{{inherited_env}-}}\"\n"
             )
         };
-        fs::write(&binary_path, script).unwrap();
-
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = fs::metadata(&binary_path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&binary_path, permissions).unwrap();
-        }
+        write_unix_executable_script(&binary_path, &script);
+        #[cfg(not(unix))]
+        fs::write(&binary_path, script).unwrap();
     }
 
     struct EchoProvider;

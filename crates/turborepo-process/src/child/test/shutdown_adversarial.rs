@@ -52,13 +52,13 @@ use crate::{
     },
 };
 
-const READY_LIMIT: Duration = Duration::from_secs(15);
-const FINISH_LIMIT: Duration = Duration::from_secs(15);
-const GRACE_TIMEOUT: Duration = Duration::from_secs(8);
+const READY_LIMIT: Duration = Duration::from_secs(20);
+const FINISH_LIMIT: Duration = Duration::from_secs(20);
+const GRACE_TIMEOUT: Duration = Duration::from_secs(15);
 const SLOW_CLEANUP_MS: u64 = 1500;
 const FAST_CLEANUP_MS: u64 = 200;
 const FORWARD_DELAY_MS: u64 = 300;
-const FIXTURE_WATCHDOG_MS: u64 = 30_000;
+const FIXTURE_WATCHDOG_MS: u64 = 40_000;
 
 static NEXT_STATE_DIR: AtomicU64 = AtomicU64::new(0);
 

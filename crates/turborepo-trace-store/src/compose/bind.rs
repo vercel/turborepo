@@ -335,7 +335,7 @@ impl Graph {
                         origin: turborepo_trace_core::Origin,
                         detail: &str| {
                 stats.opened += 1;
-                patch.add_uncertainty_from(
+                patch.add_uncertainty_loading_from(
                     d.node,
                     crate::convert::query_unc_kind(
                         crate::convert::UNCERTAINTY_KINDS
@@ -352,6 +352,7 @@ impl Graph {
                             .position(|o| *o == origin)
                             .unwrap_or(0) as u8,
                     ),
+                    d.sink,
                 );
             };
             let attr = crate::convert::edge_attr(d.kind, Phase::Runtime, RefFlags::empty());
@@ -492,13 +493,14 @@ impl Graph {
                             .unwrap_or(0) as u8,
                     );
                     stats.opened += 1;
-                    patch.add_uncertainty_from(
+                    patch.add_uncertainty_loading_from(
                         d.node,
                         kind,
                         d.line,
                         &detail,
                         effect,
                         q::Origin::Cwd,
+                        d.sink,
                     );
                     patch.resolve_for_entries(d.node, kind, d.line, None, &detail);
                 }
