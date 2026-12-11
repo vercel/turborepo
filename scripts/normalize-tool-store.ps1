@@ -43,6 +43,8 @@ function Set-StoreObjectAcl {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+Write-Host "Store root attributes: $((Get-Item -LiteralPath $Store -Force).Attributes)"
+
 $stack = [System.Collections.Generic.Stack[string]]::new()
 $stack.Push($Store)
 $count = 0
@@ -50,6 +52,7 @@ while ($stack.Count -gt 0) {
     $current = $stack.Pop()
     $item = Get-Item -LiteralPath $current -Force
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        Write-Host "Reparse point: $current -> $($item.LinkTarget)"
         continue
     }
     Set-StoreObjectAcl -Path $current -IsDirectory $item.PSIsContainer
