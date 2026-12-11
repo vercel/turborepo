@@ -4,15 +4,23 @@ use oxc_syntax::module_record::ModuleRecord;
 
 use crate::tracer::ImportTraceType;
 
-/// The type of import that we find.
-///
-/// Either an import with a `type` keyword (indicating that it is importing only
-/// types) or an import without the `type` keyword (indicating that it is
-/// importing values and possibly types).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportType {
-    Type,
-    Value,
+/// How a source file imports a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImportKind {
+    StaticValue,
+    DynamicValue,
+    Require,
+    TypeOnly,
+}
+
+impl ImportKind {
+    pub fn is_type_only(self) -> bool {
+        self == Self::TypeOnly
+    }
+
+    pub fn is_value(self) -> bool {
+        !self.is_type_only()
+    }
 }
 
 pub struct ImportResult {
@@ -22,8 +30,7 @@ pub struct ImportResult {
     /// Span of the entire import/require statement (for comment detection).
     #[allow(dead_code)]
     pub statement_span: Span,
-    #[allow(dead_code)]
-    pub import_type: ImportType,
+    pub import_kind: ImportKind,
 }
 
 /// Extract imports from a parsed oxc module.
@@ -41,16 +48,16 @@ pub fn find_imports(
     for (specifier, requested_modules) in &module_record.requested_modules {
         let specifier_str: String = specifier.to_string();
         for requested in requested_modules {
-            let import_type = if requested.is_type {
-                ImportType::Type
+            let import_kind = if requested.is_type {
+                ImportKind::TypeOnly
             } else {
-                ImportType::Value
+                ImportKind::StaticValue
             };
 
             let should_include = match import_trace_type {
                 ImportTraceType::All => true,
-                ImportTraceType::Types => requested.is_type,
-                ImportTraceType::Values => !requested.is_type,
+                ImportTraceType::Types => import_kind.is_type_only(),
+                ImportTraceType::Values => import_kind.is_value(),
             };
 
             if should_include {
@@ -58,7 +65,7 @@ pub fn find_imports(
                     specifier: specifier_str.clone(),
                     span: requested.span,
                     statement_span: requested.statement_span,
-                    import_type,
+                    import_kind,
                 });
             }
         }
@@ -98,7 +105,7 @@ fn find_require_calls(statements: &[Statement], results: &mut Vec<ImportResult>)
                         specifier: lit.value.display().to_string(),
                         span: callee.span,
                         statement_span: var_decl.span,
-                        import_type: ImportType::Value,
+                        import_kind: ImportKind::Require,
                     });
                 }
             }
@@ -145,5 +152,39 @@ fn find_require_calls(statements: &[Statement], results: &mut Vec<ImportResult>)
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    use super::*;
+
+    #[test]
+    fn classifies_imports_in_each_trace_mode() {
+        let allocator = Allocator::default();
+        let source = "import 'value'; import type { T } from 'types'; const c = require('cjs');";
+        let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
+        let imports = |mode| {
+            let mut found: Vec<_> = find_imports(&parsed.module_record, &parsed.program.body, mode)
+                .into_iter()
+                .map(|import| (import.specifier, import.import_kind))
+                .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found
+        };
+        let require = ("cjs".to_string(), ImportKind::Require);
+        let types = ("types".to_string(), ImportKind::TypeOnly);
+        let value = ("value".to_string(), ImportKind::StaticValue);
+
+        assert_eq!(
+            imports(ImportTraceType::All),
+            [require.clone(), types.clone(), value.clone()]
+        );
+        assert_eq!(imports(ImportTraceType::Values), [require.clone(), value]);
+        assert_eq!(imports(ImportTraceType::Types), [require, types]);
     }
 }

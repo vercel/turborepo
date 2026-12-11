@@ -26,7 +26,7 @@ use rayon::prelude::*;
 pub use tags::{ProcessedPermissions, ProcessedRule, ProcessedRulesMap};
 use thiserror::Error;
 use tracing::{debug_span, info_span};
-use turbo_trace::{ImportResult, ImportTraceType, ImportType, find_imports};
+use turbo_trace::{ImportKind, ImportResult, ImportTraceType, find_imports};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_errors::Spanned;
 use turborepo_log::Subsystem;
@@ -407,7 +407,7 @@ fn find_dynamic_imports(module_record: &ModuleRecord, source: &str) -> Vec<Impor
                     request_span.start + literal.span.end,
                 ),
                 statement_span: dynamic_import.span,
-                import_type: ImportType::Value,
+                import_kind: ImportKind::DynamicValue,
             })
         })
         .collect()
@@ -868,7 +868,7 @@ impl BoundariesChecker {
                 package_name,
                 package_root,
                 &import_result.specifier,
-                &import_result.import_type,
+                import_result.import_kind,
                 &import_result.span,
                 &import_result.statement_span,
                 file_path,
@@ -1001,7 +1001,7 @@ mod tests {
         assert!(
             imports
                 .iter()
-                .all(|import| import.import_type == ImportType::Value)
+                .all(|import| import.import_kind == ImportKind::DynamicValue)
         );
     }
 
