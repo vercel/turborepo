@@ -275,21 +275,11 @@ jobs:
           fi
 
       # actions/cache does not preserve the store's protected DACL on Windows.
-      # Replace the restored ACLs so turbo setup's store check accepts every
-      # object. The current user, SYSTEM, and Administrators are the only
-      # principals the check allows.
+      # Replace every restored ACL with the principals turbo setup accepts.
       - name: Normalize restored tool store permissions (Windows)
         if: runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
         shell: pwsh
-        run: |
-          $store = "${{ steps.tool-store.outputs.path }}"
-          if (-not (Test-Path -LiteralPath $store)) { exit 0 }
-          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-          $output = icacls $store /inheritance:r /grant:r "*${sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T 2>&1
-          if ($LASTEXITCODE -ne 0) {
-            $output
-            throw "icacls failed with exit code $LASTEXITCODE"
-          }
+        run: ./scripts/normalize-tool-store.ps1 "${{ steps.tool-store.outputs.path }}"
 
       - name: Install managed tools
         run: turbo setup --tools-only
