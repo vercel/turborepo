@@ -49,6 +49,8 @@ struct UncRec {
     scope: Option<(Box<str>, Box<str>)>,
     effect: Effect,
     origin: Origin,
+    /// See [`Uncertainty::loading_file`].
+    loading_file: Option<u32>,
 }
 
 /// A grouped list: items of node `i` are `items[off[i]..off[i + 1]]`.
@@ -401,8 +403,18 @@ impl GraphBuilder {
                 scope: None,
                 effect: Effect::None,
                 origin: Origin::Unknown,
+                loading_file: None,
             },
         ));
+        self
+    }
+
+    /// Sets the most recently recorded uncertainty's loading file (see
+    /// [`Uncertainty::loading_file`]).
+    pub fn loading_file(&mut self, file: NodeId) -> &mut Self {
+        if let Some((_, u)) = self.uncs.last_mut() {
+            u.loading_file = Some(file.0);
+        }
         self
     }
 
@@ -439,6 +451,7 @@ impl GraphBuilder {
                 scope: Some((normalize(dir).into(), pattern.into())),
                 effect: Effect::None,
                 origin: Origin::Unknown,
+                loading_file: None,
             },
         ));
         self
@@ -675,7 +688,7 @@ impl GraphView for MemGraph {
                 .map(|(dir, pattern)| Membership { dir, pattern }),
             effect: u.effect,
             origin: u.origin,
-            loading_file: None,
+            loading_file: u.loading_file.map(NodeId),
         })
     }
 

@@ -623,4 +623,13 @@ fn a_bound_record_names_the_file_its_load_is_resolved_from() {
     let (first, added) = select_in(&bounded, &reach, &changed("packages/dep/d.ts"), &opts());
     assert!(first.is_empty());
     assert_eq!(paths(&added), ["services/x/x.test.ts"]);
+    // The graph interchange format carries the field, so an exported graph
+    // answers the same.
+    let mut json = Vec::new();
+    turborepo_trace_graph::json::write_json(&bounded, None, false, &mut json).unwrap();
+    let exported = MemGraph::from_json_slice(&json).unwrap();
+    assert_eq!(
+        Engine::new(&exported).loading_files(passer, &opts()),
+        [helper]
+    );
 }
