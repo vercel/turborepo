@@ -244,10 +244,39 @@ struct PnpmWorkspace {
         Option<std::collections::BTreeMap<String, turbopath::RelativeUnixPathBuf>>,
     /// Default catalog (`catalog:` protocol resolves to these)
     #[serde(default)]
-    pub catalog: HashMap<String, String>,
+    pub catalog: DefaultCatalog,
     /// Named catalogs (`catalog:<name>` protocol resolves to these)
     #[serde(default)]
     pub catalogs: HashMap<String, HashMap<String, String>>,
+}
+
+/// The `catalog` field of `pnpm-workspace.yaml`.
+///
+/// pnpm 12 lets the default catalog carry its settings beside its entries, as
+/// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. The flat map is
+/// still read, and without `entries` every key is a package, `unused` included.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DefaultCatalog {
+    Entries(HashMap<String, String>),
+    Configured {
+        #[serde(default)]
+        entries: HashMap<String, String>,
+    },
+}
+
+impl Default for DefaultCatalog {
+    fn default() -> Self {
+        Self::Entries(HashMap::new())
+    }
+}
+
+impl DefaultCatalog {
+    fn entries(&self) -> &HashMap<String, String> {
+        match self {
+            Self::Entries(entries) | Self::Configured { entries } => entries,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,11 +337,11 @@ pub fn read_catalogs_from_path(
     let workspace = PnpmWorkspace::from_file(repo_root, workspace_configuration_path)
         .inspect_err(|e| debug!("unable to read {workspace_configuration_path}: {e}"))
         .ok()?;
-    if workspace.catalog.is_empty() && workspace.catalogs.is_empty() {
+    if workspace.catalog.entries().is_empty() && workspace.catalogs.is_empty() {
         return None;
     }
     Some(PnpmCatalogs {
-        default: workspace.catalog.clone(),
+        default: workspace.catalog.entries().clone(),
         named: workspace.catalogs.clone(),
         alias_default_name: true,
     })
@@ -602,8 +631,11 @@ catalogs:
     pkg-c: "workspace:^"
 "#;
         let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
-        assert_eq!(config.catalog.get("react").unwrap(), "^18.2.0");
-        assert_eq!(config.catalog.get("pkg-a").unwrap(), "workspace:*");
+        assert_eq!(config.catalog.entries().get("react").unwrap(), "^18.2.0");
+        assert_eq!(
+            config.catalog.entries().get("pkg-a").unwrap(),
+            "workspace:*"
+        );
         let internal = config.catalogs.get("internal").unwrap();
         assert_eq!(internal.get("pkg-b").unwrap(), "workspace:*");
         assert_eq!(internal.get("pkg-c").unwrap(), "workspace:^");
@@ -613,7 +645,7 @@ catalogs:
     fn test_workspace_parses_without_catalogs() {
         let yaml = "packages:\n  - \"packages/*\"\n";
         let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
-        assert!(config.catalog.is_empty());
+        assert!(config.catalog.entries().is_empty());
         assert!(config.catalogs.is_empty());
     }
 
@@ -697,5 +729,38 @@ catalogs:
             .create_with_contents("packages:\n  - \"packages/*\"\n")
             .unwrap();
         assert!(read_catalogs(repo_root).is_none());
+    }
+
+    /// pnpm 12 moved the default catalog's entries under `catalog.entries` so
+    /// that `catalog.unused` can sit beside them.
+    const PNPM_12_WORKSPACE: &str =
+        "packages:\n  - \"apps/*\"\ncatalog:\n  unused: prune\n  entries:\n    zod: \"^4.0.0\"\n";
+
+    #[test]
+    fn test_workspace_globs_with_catalog_entries() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(PNPM_12_WORKSPACE)
+            .unwrap();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root),
+            Some(vec!["apps/*".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_read_catalogs_with_catalog_entries() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(PNPM_12_WORKSPACE)
+            .unwrap();
+        let catalogs = read_catalogs(repo_root).expect("should read catalogs");
+        assert_eq!(catalogs.resolve("zod", "catalog:"), Some("^4.0.0"));
+        // `unused` configures the catalog, it is not an entry in it.
+        assert_eq!(catalogs.resolve("unused", "catalog:"), None);
     }
 }
