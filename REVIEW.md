@@ -17,7 +17,7 @@ Withhold approval, escalate, and request review from the owners in [`review/OWNE
 
 - **Non-`turbo-oss` author.** Pull requests authored by anyone other than `@anthonyshew` or `@tknickman`.
 - **Review rules and agent instructions.** Any change to `REVIEW.md`, `**/REVIEW.md`, `review/**`, `AGENTS.md`, or `**/AGENTS.md`.
-- **CI, review gates, releases, and publishing.** Any change to `.github/workflows/**`, `.github/actions/**`, `.github/release.yml`, `version.txt`, `scripts/**`, or release and publishing tooling.
+- **Review gates, releases, and publishing.** Any change to `.github/release.yml`, `version.txt`, `scripts/**`, or release and publishing tooling.
 - **Public CLI, config, schemas, and published package APIs.** Breaking changes, default behavior changes, or new ungated user-facing flags, config fields, or public exports across `turbo`, `turbo.json`, or any published npm package.
 - **Cache hashing, environment, archive, and lockfile semantics.** Behavior changes to task or global hashing, cache key computation, environment passthrough/filtering, cache archive packing or unpacking, or lockfile parsing. Pure refactors or isolated bug fixes with a regression test that preserve existing behavior do not need to escalate.
 - **Auth, remote API, TLS, downloads, integrity, shim, telemetry, and updater.** Behavior changes to authentication, remote cache network clients, TLS/certificates, binary downloads or integrity verification, local/global binary shim resolution, telemetry collection, or the self-updater.
