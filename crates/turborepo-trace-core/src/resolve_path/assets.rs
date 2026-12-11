@@ -292,7 +292,7 @@ impl AssetRules {
             if r.kind == RefKind::FsReadDir {
                 readings.extend(self.root_reading(spec, spec, cx));
             }
-            if truncated && host.uncertainty.is_none() {
+            if truncated {
                 host.uncertainty = Some(elsewhere_truncated(r, spec));
             }
             return with_readings(host, r, &readings, |reading| {
@@ -434,7 +434,7 @@ impl AssetRules {
                 mut readings,
                 truncated,
             } = self.readings(base, located, prefix, &shown, true, cx);
-            if truncated && host.uncertainty.is_none() {
+            if truncated {
                 host.uncertainty = Some(elsewhere_truncated(r, &shown));
             }
             // A directory computed directly below a place the repository may be mounted at
@@ -790,7 +790,7 @@ impl AssetRules {
                 if r.kind == RefKind::FsReadDir {
                     readings.extend(self.root_reading(s, s, cx));
                 }
-                if truncated && host.uncertainty.is_none() {
+                if truncated {
                     host.uncertainty = Some(elsewhere_truncated(r, s));
                 }
                 Some(with_readings(host, r, &readings, |reading| {
@@ -814,7 +814,7 @@ impl AssetRules {
                         mut readings,
                         truncated,
                     } = self.readings(base, located, prefix, &shown, true, cx);
-                    if truncated && host.uncertainty.is_none() {
+                    if truncated {
                         host.uncertainty = Some(elsewhere_truncated(r, &shown));
                     }
                     // (A directory computed directly below a place the repository may be
@@ -895,7 +895,10 @@ fn mount_record(r: &RawRef<'_>) -> Uncertainty {
 /// The record of a written path too long to be read as the repository seen from
 /// another place ([`turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS`],
 /// [`turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES`]): what it names is open,
-/// not empty.
+/// not empty. It replaces the record the reference has (a host path's
+/// `unresolved_specifier` says only that it was not looked up), which counts as
+/// resolved once its probes are tracked, and the readings it was cut short of
+/// made no probes.
 fn elsewhere_truncated(r: &RawRef<'_>, shown: &str) -> Uncertainty {
     Uncertainty::new(
         UncertaintyKind::PatternTooBroad,

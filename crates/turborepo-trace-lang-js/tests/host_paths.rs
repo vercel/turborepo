@@ -396,13 +396,23 @@ fn a_path_of_more_components_than_a_checkout_is_read_as_open() {
         )]
     );
     assert_eq!(new.host_observations(), [] as [&str; 0]);
-    // A module loaded by one is open already: a module that is not installed, read
-    // from no place.
+    // A module loaded by one keeps no record of its own that says it was resolved:
+    // the import is open, because the readings it was cut short of made no
+    // probes.
     let load = format!("import '{long}/x.js';\n");
     let new = lab.analyze("long-load.js", &load, true);
     assert_eq!(
         new.edges(),
-        [format!("import {long}/x.js ->  [unresolved_specifier]")]
+        [format!("import {long}/x.js ->  [pattern_too_broad]")]
+    );
+    assert_eq!(
+        new.details(),
+        [format!(
+            "pattern_too_broad: {long}/x.js: more than {} path components or {} bytes of readings \
+             is not read as the repository seen from another place",
+            turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS,
+            turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES
+        )]
     );
 }
 
