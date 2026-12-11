@@ -53,6 +53,24 @@ while ($stack.Count -gt 0) {
     $item = Get-Item -LiteralPath $current -Force
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         Write-Host "Reparse point: $current -> $($item.LinkTarget)"
+        $target = $item.LinkTarget
+        if ($item.PSIsContainer -and $target) {
+            if (-not [System.IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path (Split-Path -Parent $current) $target
+            }
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                $resolved = (Resolve-Path -LiteralPath $target).Path
+                $prefix = $Store.TrimEnd('\') + '\'
+                if ($resolved.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    [System.IO.Directory]::Delete($current, $false)
+                    New-Item -ItemType Directory -Path $current | Out-Null
+                    Get-ChildItem -LiteralPath $resolved -Force |
+                        Copy-Item -Destination $current -Recurse -Force
+                    Write-Host "Replaced reparse point with a real directory: $current"
+                    $stack.Push($current)
+                }
+            }
+        }
         continue
     }
     Set-StoreObjectAcl -Path $current -IsDirectory $item.PSIsContainer
