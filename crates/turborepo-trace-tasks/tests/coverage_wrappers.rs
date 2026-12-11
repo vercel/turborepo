@@ -134,3 +134,21 @@ fn an_ordinary_chain_still_reaches_the_command_it_wraps() {
         out.runs
     );
 }
+
+#[test]
+fn wrappers_before_another_wrapper_still_count_toward_the_depth_bound() {
+    // `env` hands the chain back to recognition one level deeper, so the 14
+    // wrappers before it are already past the 16 levels a command may nest.
+    let (recognition, out) = recognize(&format!("{}env c8 c8 c8 jest", "c8 ".repeat(14)));
+    assert_eq!(recognition, Recognition::Partial);
+    assert!(
+        out.uncertainties
+            .iter()
+            .any(|u| u.detail.ends_with("nested too deeply")),
+        "the whole chain is one nesting: {:?}",
+        out.uncertainties
+            .iter()
+            .map(|u| &u.detail)
+            .collect::<Vec<_>>()
+    );
+}

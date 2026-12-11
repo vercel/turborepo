@@ -1187,8 +1187,9 @@ impl Recognizer for Coverage {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         // `c8 c8 jest` is one command line, not a nesting: the chain is unwrapped
         // by moving along `cmd`'s own words, so one wrapper costs nothing and no
-        // level keeps a copy of the remaining arguments. Its length counts against
-        // [`MAX_DEPTH`], so a chain cannot outlast the recognition tree either.
+        // level keeps a copy of the remaining arguments. Each wrapper consumed is a
+        // nesting level when the command it wraps is dispatched, and the chain
+        // length counts against [`MAX_DEPTH`], so no chain outlasts the tree.
         let mut start = 0;
         let mut wrappers = 0;
         loop {
@@ -1207,7 +1208,7 @@ impl Recognizer for Coverage {
             if !self.programs().contains(&program_at(cmd, start)) {
                 let inner = cmd.shifted(start);
                 let deeper = RecognizeCx {
-                    depth: cx.depth + 1,
+                    depth: cx.depth + wrappers,
                     ..*cx
                 };
                 return registry().recognize(&inner, &deeper, out).recognition;
