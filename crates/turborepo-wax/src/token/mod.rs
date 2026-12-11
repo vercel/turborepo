@@ -13,6 +13,8 @@ use std::{
 
 use itertools::Itertools as _;
 
+#[cfg(test)]
+pub(crate) use crate::token::parse::MAX_GLOB_DEPTH;
 pub use crate::token::{
     parse::{Annotation, ParseError, ROOT_SEPARATOR_EXPRESSION, parse},
     variance::{
@@ -699,20 +701,26 @@ where
         let variance = self
             .tokens()
             .iter()
+            // Each token's variance is queried once and carried along. Querying it again in
+            // the coalescing predicate below repeated the work of the whole sub-tree for
+            // every level of nesting, which is exponential in the nesting depth.
+            .map(|token| (token.kind(), token.unit_variance()))
             // Coalesce tokens with open variance with separators. This isn't destructive and
             // doesn't affect invariance, because this only happens in the presence of open
             // variance, which means that the repetition is variant (and has no invariant size or
             // text).
-            .coalesce(|left, right| {
-                match (
-                    (left.kind(), left.unit_variance()),
-                    (right.kind(), right.unit_variance()),
-                ) {
-                    ((Separator(_), _), (_, Variant(Open))) => Ok(right),
-                    ((_, Variant(Open)), (Separator(_), _)) => Ok(left),
-                    _ => Err((left, right)),
-                }
-            })
+            .coalesce(
+                |(left_kind, left), (right_kind, right)| match (&left, &right) {
+                    (_, Variant(Open)) if matches!(left_kind, Separator(_)) => {
+                        Ok((right_kind, right))
+                    }
+                    (Variant(Open), _) if matches!(right_kind, Separator(_)) => {
+                        Ok((left_kind, left))
+                    }
+                    _ => Err(((left_kind, left), (right_kind, right))),
+                },
+            )
+            .map(|(_, variance)| variance)
             .conjunctive_variance();
         match self.upper {
             // Repeating invariance can cause overflows, very large allocations,

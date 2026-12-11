@@ -1,6 +1,6 @@
 use biome_json_parser::JsonParserOptions;
 use thiserror::Error;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_errors::json::deserialize_from_json_str;
 
 #[cfg(test)]
@@ -199,7 +199,7 @@ fn future_flags(
         },
     };
     let contents = path
-        .read_existing_to_string()
+        .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(|error| Error::Config {
             path: path.clone(),
             reason: error.to_string(),

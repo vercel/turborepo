@@ -15,7 +15,10 @@ use oxc_span::SourceType;
 use thiserror::Error;
 use tokio::task::JoinSet;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, PathError,
+    read_regular_file_bounded,
+};
 use unrs_resolver::{
     EnforceExtension, Resolution, ResolveError, ResolveOptions, Resolver, TsconfigOptions,
     TsconfigReferences,
@@ -359,7 +362,16 @@ impl Tracer {
         import_type: ImportTraceType,
         include_ast: bool,
     ) -> Option<(Vec<AbsoluteSystemPathBuf>, SeenFile)> {
-        let Ok(file_content) = tokio::fs::read_to_string(&file_path).await else {
+        // Every candidate the reverse trace enumerates is read here, so the read
+        // runs off the async runtime and refuses anything the open did not land
+        // on as a regular file: a committed link to a host stream cannot hang the
+        // trace or fill memory.
+        let candidate = file_path.to_owned();
+        let Ok(Ok(file_content)) = tokio::task::spawn_blocking(move || {
+            read_regular_file_bounded(&candidate, MAX_METADATA_FILE_BYTES)
+        })
+        .await
+        else {
             errors.push(TraceError::FileNotFound(file_path.to_owned()));
             return None;
         };

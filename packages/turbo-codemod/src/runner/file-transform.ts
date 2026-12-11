@@ -11,6 +11,7 @@ import {
   writeJsonSync,
   writeFileSync
 } from "fs-extra";
+import { assertWritablePath } from "../utils/assert-writable-path";
 import type { FileTransformArgs, LogFileArgs } from "./types";
 
 export class FileTransform {
@@ -66,6 +67,7 @@ export class FileTransform {
 
   write(): void {
     if (this.after) {
+      assertWritablePath(this.rootPath, this.filePath);
       if (typeof this.after === "object") {
         writeJsonSync(this.filePath, this.after, { spaces: 2 });
       } else {

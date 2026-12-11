@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use miette::Diagnostic;
 use serde::Serialize;
-use turbopath::{AbsoluteSystemPath, RelativeUnixPathBuf};
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPathBuf};
 use turborepo_errors::{ParseDiagnostic, Spanned};
 use turborepo_lockfiles::BerryResolutionMap;
 
@@ -91,7 +91,7 @@ impl PackageJsonLoader for FileSystemPackageJsonLoader {
 impl PackageJson {
     pub fn load(path: &AbsoluteSystemPath) -> Result<PackageJson, Error> {
         tracing::trace!("loading package.json from {}", path);
-        let contents = path.read_to_string()?;
+        let contents = path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
         Self::load_from_str(&contents, path.as_str())
     }
 

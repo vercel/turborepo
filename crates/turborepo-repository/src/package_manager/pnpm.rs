@@ -6,7 +6,7 @@ use std::{
 use node_semver::{Range, Version};
 use serde::Deserialize;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, RelativeUnixPath, RelativeUnixPathBuf};
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath, RelativeUnixPathBuf};
 
 use super::npmrc;
 use crate::{
@@ -134,7 +134,7 @@ pub fn prune_workspace_patches<R: AsRef<RelativeUnixPath>>(
     if !workspace_yaml_path.exists() {
         return Ok(());
     }
-    let contents = workspace_yaml_path.read_to_string()?;
+    let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
     let output = prune_workspace_patches_contents(&contents, patches)?;
     workspace_yaml_path.create_with_contents(output)?;
     Ok(())
@@ -172,7 +172,7 @@ pub fn patch_paths_for_keys(
     }
 
     let patch_keys: HashSet<&str> = patch_keys.iter().map(String::as_str).collect();
-    let contents = workspace_yaml_path.read_to_string()?;
+    let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
     let workspace: PnpmWorkspace = serde_yaml_ng::from_str(&contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
@@ -272,7 +272,7 @@ impl PnpmWorkspace {
         workspace_configuration_path: &str,
     ) -> Result<Arc<Self>, Error> {
         let workspace_yaml_path = repo_root.join_component(workspace_configuration_path);
-        let workspace_yaml = workspace_yaml_path.read_to_string()?;
+        let workspace_yaml = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
         if let Ok(last) = LAST_PARSED_WORKSPACE.lock()
             && let Some((contents, workspace)) = last.as_ref()
             && *contents == workspace_yaml

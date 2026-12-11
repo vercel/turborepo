@@ -13,7 +13,7 @@ pub mod javascript;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
 use crate::toolchain::{
     self, DiscoveredPackageScopes, DiscoveredScopeKind, RepositoryContributor, ToolchainId,
@@ -476,7 +476,7 @@ impl ToolchainBootstrap for RustBootstrap {
         let path = dir.join_component(crate::cargo::CARGO_TOML);
         let error = |source| BootstrapError::new(self.id(), path.clone(), source);
         let Some(contents) = path
-            .read_existing_to_string()
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
             .map_err(|source| error(crate::cargo::Error::WorkspaceFileRead(source)))?
         else {
             return Ok(None);
@@ -556,16 +556,18 @@ impl ToolchainBootstrap for GoBootstrap {
         dir: &AbsoluteSystemPath,
     ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
         let path = dir.join_component(crate::go::GO_WORK);
-        let Some(contents) = path.read_existing_to_string().map_err(|source| {
-            BootstrapError::new(
-                self.id(),
-                path.clone(),
-                crate::go::Error::ManifestRead {
-                    path: path.to_string(),
-                    source,
-                },
-            )
-        })?
+        let Some(contents) = path
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| {
+                BootstrapError::new(
+                    self.id(),
+                    path.clone(),
+                    crate::go::Error::ManifestRead {
+                        path: path.to_string(),
+                        source,
+                    },
+                )
+            })?
         else {
             return Ok(None);
         };

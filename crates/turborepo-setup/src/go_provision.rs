@@ -10,7 +10,7 @@ use serde::Serialize;
 use turborepo_archive::{ExtractedArtifact, Layout};
 use turborepo_download::ExpectedSha256;
 use turborepo_tool_install::{
-    Export, Launch, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
+    Export, Launch, LaunchProgram, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
 };
 
 use crate::{
@@ -109,7 +109,7 @@ impl GoPlan {
         } else {
             (artifact.executables.iter())
                 .map(|(name, path)| {
-                    let program = TreeRef::new("go", path.clone());
+                    let program = LaunchProgram::Tree(TreeRef::new("go", path.clone()));
                     let launch = Launch {
                         program,
                         args: Vec::new(),

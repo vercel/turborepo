@@ -226,6 +226,16 @@ fn json_errors() {
         e.contains("refers to package 0, but there are 0 packages"),
         "{e}"
     );
+    // A record's loading file is a file index too: a bound would index it.
+    let e = msg(
+        r#"{"schema": "turbotrace-graph", "version": 1, "packages": [{"name":"a","version":"workspace"}],
+            "files": [{"path": "a.js", "package": 0}],
+            "uncertainties": [{"file": 0, "kind": "computed_specifier", "loading_file": 1}]}"#,
+    );
+    assert!(
+        e.contains("uncertainty loading file refers to file 1, but there are 1 files"),
+        "{e}"
+    );
     assert!(matches!(
         MemGraph::from_json_str("{"),
         Err(JsonError::Syntax(_))

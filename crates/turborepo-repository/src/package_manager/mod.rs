@@ -24,7 +24,9 @@ use npm::NpmDetector;
 use regex::Regex;
 use serde::Deserialize;
 use thiserror::Error;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, RelativeUnixPath,
+};
 use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spec};
@@ -1227,7 +1229,7 @@ impl PackageManager {
             if lockfile.is_pnpm_family()
                 && let Some(native_lockfile) = nub::native_lockfile_path(root_path)
             {
-                let contents = native_lockfile.read()?;
+                let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
                 return lockfile.parse_lockfile(root_package_json, &contents, None);
             }
             return lockfile.read_lockfile(root_path, root_package_json);
@@ -1235,7 +1237,7 @@ impl PackageManager {
         if let PackageManager::Aube { lockfile } = self {
             let native_lockfile = root_path.join_component(aube::LOCKFILE);
             if native_lockfile.exists() {
-                let contents = native_lockfile.read()?;
+                let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
                 return lockfile.parse_lockfile(root_package_json, &contents, None);
             }
             return lockfile.read_lockfile(root_path, root_package_json);
@@ -1253,7 +1255,7 @@ impl PackageManager {
 
         let lockfile_path = self.lockfile_path(root_path);
         let contents = lockfile_path
-            .read()
+            .read_bounded(MAX_METADATA_FILE_BYTES)
             .map_err(|_| Error::LockfileMissing(lockfile_path.clone()))?;
 
         // Read .yarnrc.yml for Berry to get catalog information
@@ -1371,7 +1373,7 @@ impl PackageManager {
         let lockfile_name = self.lockfile_name();
         let root_lockfile_path = root_path.join_component(lockfile_name);
         let root_contents = root_lockfile_path
-            .read()
+            .read_bounded(MAX_METADATA_FILE_BYTES)
             .map_err(|_| Error::LockfileMissing(root_lockfile_path.clone()))?;
 
         let mut lockfile = turborepo_lockfiles::PnpmLockfile::from_bytes(&root_contents)?;
@@ -1389,16 +1391,18 @@ impl PackageManager {
                     .anchor(ws_dir)
                     .expect("workspace is under repo root");
                 let unix_path = relative_path.to_unix();
-                let bytes = ws_lockfile_path.read().map_err(|e| {
-                    tracing::warn!(
-                        "Failed to read per-workspace lockfile at {}: {}",
-                        ws_lockfile_path,
-                        e
-                    );
-                    Error::Io(std::io::Error::other(format!(
-                        "Failed to read {ws_lockfile_path}"
-                    )))
-                })?;
+                let bytes = ws_lockfile_path
+                    .read_bounded(MAX_METADATA_FILE_BYTES)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            "Failed to read per-workspace lockfile at {}: {}",
+                            ws_lockfile_path,
+                            e
+                        );
+                        Error::Io(std::io::Error::other(format!(
+                            "Failed to read {ws_lockfile_path}"
+                        )))
+                    })?;
                 workspace_lockfile_data.push((unix_path.to_string(), bytes));
             }
         }

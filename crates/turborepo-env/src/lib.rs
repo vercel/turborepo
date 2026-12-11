@@ -32,6 +32,8 @@ pub const BUILTIN_PASS_THROUGH_ENV: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "CI",
     "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_SYSTEM_CA",
     "COREPACK_*",
     "LD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
@@ -91,6 +93,7 @@ pub const BUILTIN_PASS_THROUGH_ENV: &[&str] = &[
     "PNPM_HOME",
     "pnpm_config_verify_deps_before_run",
     "NPM_CONFIG_STORE_DIR",
+    "NPM_ID_TOKEN",
     // Needed by npm to spawn scripts now that turbo invokes the bundled npm
     // directly instead of going through cmd.exe (see vercel/turborepo#13113)
     "COMSPEC",
@@ -899,6 +902,37 @@ mod tests {
             Some("/tmp/custom")
         );
         assert!(!actual.contains_key("REPRO_UNLISTED"));
+    }
+
+    #[test]
+    fn test_builtin_pass_through_preserves_node_ca_and_npm_id_token() {
+        let env = EnvironmentVariableMap::from(
+            [
+                ("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/custom-ca.pem"),
+                ("NODE_USE_SYSTEM_CA", "1"),
+                ("NPM_ID_TOKEN", "oidc-token"),
+                ("UNLISTED_VAR", "must-not-pass"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect::<HashMap<_, _>>(),
+        );
+
+        let actual = env.builtin_pass_through_env().unwrap();
+
+        assert_eq!(
+            actual.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
+            Some("/etc/ssl/certs/custom-ca.pem")
+        );
+        assert_eq!(
+            actual.get("NODE_USE_SYSTEM_CA").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            actual.get("NPM_ID_TOKEN").map(String::as_str),
+            Some("oidc-token")
+        );
+        assert!(!actual.contains_key("UNLISTED_VAR"));
     }
 
     #[test]

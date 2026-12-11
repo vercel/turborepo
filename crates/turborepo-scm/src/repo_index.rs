@@ -1,5 +1,5 @@
 use tracing::{debug, trace};
-use turbopath::RelativeUnixPathBuf;
+use turbopath::{MAX_CONFIG_FILE_BYTES, RelativeUnixPathBuf, read_regular_file_bounded};
 
 use crate::{
     Error, GitHashes, GitRepo, OidHash,
@@ -944,6 +944,24 @@ fn filter_untracked_from_candidates(
         .collect()
 }
 
+/// Feeds an ignore file's lines into `builder`, reading it through a
+/// regular-file, bounded reader instead of the builder's own `add`: the file
+/// comes from the checkout, so a committed link to a host stream is refused
+/// rather than read until memory runs out.
+fn add_gitignore_lines(builder: &mut ignore::gitignore::GitignoreBuilder, path: &std::path::Path) {
+    let Ok(contents) = read_regular_file_bounded(path, MAX_CONFIG_FILE_BYTES) else {
+        return;
+    };
+    for (i, line) in contents.lines().enumerate() {
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        let _ = builder.add_line(None, line);
+    }
+}
+
 /// Walk the working tree to find untracked files (files on disk that are
 /// not in the git index). Uses the `ignore` crate's parallel walker to
 /// respect .gitignore rules. Binary searches directly on the sorted
@@ -1028,7 +1046,10 @@ fn find_untracked_files(
             // global and info/exclude rules
             let abs_path = root.join(s);
             if abs_path.exists() {
-                let _ = root_builder.add(&abs_path);
+                // The ignore file comes from the checkout, so it is read through
+                // a regular-file, bounded reader instead of `add`, which reads the
+                // path itself and would follow a link into a host stream.
+                add_gitignore_lines(&mut root_builder, &abs_path);
                 has_root_rules = true;
             }
         }
@@ -1045,7 +1066,7 @@ fn find_untracked_files(
                 }
                 let gi_dir = abs_path.parent()?;
                 let mut builder = ignore::gitignore::GitignoreBuilder::new(gi_dir);
-                let _ = builder.add(&abs_path);
+                add_gitignore_lines(&mut builder, &abs_path);
                 let gi = builder.build().ok()?;
                 if gi.is_empty() {
                     return None;

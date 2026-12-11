@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -734,6 +734,72 @@ mod tests {
     }
 }
 
+/// Packages whose dependency closure, before or after the change, contains the
+/// target of an override that changed between the two lockfiles. A scoped
+/// override (`parent>target`) only reaches packages that are `parent` or
+/// whose closure also contains `parent`.
+fn packages_reaching_changed_overrides(
+    current_lockfile: &dyn Lockfile,
+    previous_lockfile: &dyn Lockfile,
+    current: &ExternalResolutionData,
+    previous: &ExternalResolutionData,
+) -> HashSet<String> {
+    let overrides = current_lockfile.changed_overrides(previous_lockfile);
+    let (
+        ExternalResolutionData::Resolved {
+            completeness: ResolutionCompleteness::Complete,
+            packages: current,
+        },
+        ExternalResolutionData::Resolved {
+            completeness: ResolutionCompleteness::Complete,
+            packages: previous,
+        },
+    ) = (current, previous)
+    else {
+        return HashSet::new();
+    };
+    if overrides.is_empty() {
+        return HashSet::new();
+    }
+
+    let relevant = overrides
+        .iter()
+        .flat_map(|rule| std::iter::once(rule.target.as_str()).chain(rule.parent.as_deref()))
+        .collect::<HashSet<_>>();
+    let previous_by_package = previous
+        .iter()
+        .map(|package| (package.package(), package))
+        .collect::<HashMap<_, _>>();
+    // Closures share identities, so parse each key once.
+    let mut names = HashMap::<&str, Option<&str>>::new();
+    let mut affected = HashSet::new();
+    for package in current {
+        let closures = std::iter::once(package)
+            .chain(previous_by_package.get(package.package()).copied())
+            .flat_map(|resolution| resolution.identities());
+        let mut reached = HashSet::new();
+        for identity in closures {
+            let name = *names.entry(identity.key()).or_insert_with(|| {
+                current_lockfile
+                    .package_name(identity.key())
+                    .filter(|name| relevant.contains(name))
+            });
+            reached.extend(name);
+        }
+        let is_affected = overrides.iter().any(|rule| {
+            reached.contains(rule.target.as_str())
+                && rule
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| parent == package.package() || reached.contains(parent))
+        });
+        if is_affected {
+            affected.insert(package.package().to_string());
+        }
+    }
+    affected
+}
+
 fn resolution_data(
     generation: &ExternalResolutionGeneration,
 ) -> Result<&ExternalResolutionData, ChangedPackagesError> {
@@ -788,16 +854,76 @@ impl PackageGraph {
             .external_resolution
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.compare_lockfile_resolutions(
-            resolution_data(
-                current_resolution
-                    .generation
-                    .as_deref()
-                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
-            )?,
+        let current_resolution = resolution_data(
+            current_resolution
+                .generation
+                .as_deref()
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
+        )?;
+        self.compare_lockfiles(
+            current_lockfile,
+            previous_lockfile,
+            current_resolution,
             &previous_resolution,
-            current_lockfile.global_change(previous_lockfile),
         )
+    }
+
+    /// Compares two lockfiles' resolutions, including packages a changed
+    /// override reaches without changing their resolved package set.
+    pub(super) fn compare_lockfiles(
+        &self,
+        current_lockfile: &dyn Lockfile,
+        previous_lockfile: &dyn Lockfile,
+        current_resolution: &ExternalResolutionData,
+        previous_resolution: &ExternalResolutionData,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let global_change = current_lockfile.global_change(previous_lockfile);
+        let override_affected = if global_change {
+            HashSet::new()
+        } else {
+            packages_reaching_changed_overrides(
+                current_lockfile,
+                previous_lockfile,
+                current_resolution,
+                previous_resolution,
+            )
+        };
+        let mut changes = self.compare_lockfile_resolutions(
+            current_resolution,
+            previous_resolution,
+            global_change,
+        )?;
+
+        // Add the packages an override change reaches whose resolved package
+        // set didn't change, e.g. an override rewired to a version that was
+        // already installed elsewhere. The root package is left out: any
+        // lockfile change already marks it, and treating it like a root
+        // dependency change would invalidate every package for an override
+        // of anything the root's tooling installs.
+        let already_changed = changes
+            .iter()
+            .map(|change| change.package.name.to_string())
+            .collect::<HashSet<_>>();
+        let mut added = override_affected
+            .into_iter()
+            .filter(|name| name != ROOT_PKG_NAME && !already_changed.contains(name))
+            .collect::<Vec<_>>();
+        added.sort_unstable();
+        for name in added {
+            let name = PackageName::from(name);
+            let context = self
+                .package_task_context(&name)
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+            changes.push(ExternalDependencyChange {
+                package: WorkspacePackage {
+                    name,
+                    path: context.directory().to_owned(),
+                },
+                added: Vec::new(),
+                removed: Vec::new(),
+            });
+        }
+        Ok(changes)
     }
 
     pub(super) fn compare_lockfile_resolutions(
