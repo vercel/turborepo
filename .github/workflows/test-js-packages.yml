@@ -42,7 +42,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          # Include the PR merge commit's parents for --affected.
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Turborepo Remote Cache
@@ -80,4 +81,5 @@ jobs:
         run: |
           TURBO_API= turbo run check-types test build package-checks --affected --filter="./packages/*" --filter="!@turbo/repository" --color --env-mode=strict
         env:
+          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha }}
           NODE_VERSION: ${{ matrix.node-version }}

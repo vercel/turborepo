@@ -8,6 +8,7 @@ import { JOBS, validateSummary } from "./validate-ci-summary.mjs";
 function results({
   release = false,
   eventName = "pull_request",
+  runRust = !release,
   runJsTests = eventName === "pull_request" && !release,
   runJsNative = !release
 } = {}) {
@@ -16,6 +17,7 @@ function results({
   );
   needs["release-pr"].outputs = {
     "is-release-pr": String(release),
+    "run-rust": String(runRust),
     "run-js-tests": String(runJsTests),
     "run-js-native": String(runJsNative)
   };
@@ -33,6 +35,7 @@ function results({
     needs.js_tests.result = "skipped";
   } else {
     needs["check-examples"].result = "skipped";
+    if (!runRust) needs.rust_test.result = "skipped";
     if (!runJsTests) {
       needs.js_tests.result = "skipped";
     }
@@ -74,11 +77,31 @@ test("accepts validated release and unaffected JS skips on pull_request", () => 
   );
 });
 
+test("only accepts explicit Rust skips on PRs, never failures or push skips", () => {
+  const needs = results({ runRust: false });
+  validateSummary(needs, "pull_request");
+  needs.rust_test.result = "failure";
+  assert.throws(() => validateSummary(needs, "pull_request"), /rust_test/);
+  delete needs["release-pr"].outputs["run-rust"];
+  assert.throws(
+    () => validateSummary(needs, "pull_request"),
+    /validation output/
+  );
+  assert.throws(
+    () =>
+      validateSummary(results({ eventName: "push", runRust: false }), "push"),
+    /validation output/
+  );
+});
+
 test("rejects unexpected skips on pull_request", () => {
   for (const job of JOBS.filter((name) => name !== "check-examples")) {
     const needs = results();
     needs[job].result = "skipped";
-    assert.throws(() => validateSummary(needs, "pull_request"), new RegExp(job));
+    assert.throws(
+      () => validateSummary(needs, "pull_request"),
+      new RegExp(job)
+    );
   }
   const rustSkipped = results({ runJsTests: false, runJsNative: false });
   rustSkipped.rust_test.result = "skipped";
@@ -112,7 +135,10 @@ test("rejects invalid release outputs and unexpected events or dependencies", ()
   }
   const pushRelease = results({ eventName: "push" });
   pushRelease["release-pr"].outputs["is-release-pr"] = "true";
-  assert.throws(() => validateSummary(pushRelease, "push"), /validation output/);
+  assert.throws(
+    () => validateSummary(pushRelease, "push"),
+    /validation output/
+  );
 
   const pushSkipNative = results({ eventName: "push" });
   pushSkipNative["release-pr"].outputs["run-js-native"] = "false";

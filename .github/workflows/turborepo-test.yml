@@ -26,6 +26,7 @@ jobs:
       pull-requests: read
     outputs:
       is-release-pr: ${{ steps.check-release.outputs.is-release-pr }}
+      run-rust: ${{ steps.classify-pr.outputs.run-rust }}
       run-js-tests: ${{ steps.classify-pr.outputs.run-js-tests }}
       run-js-native: ${{ steps.classify-pr.outputs.run-js-native }}
     steps:
@@ -96,6 +97,7 @@ jobs:
         if: github.event_name == 'pull_request' && steps.check-release.outputs.is-release-pr != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Classify affected PR jobs
@@ -104,28 +106,25 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           IS_RELEASE_PR: ${{ steps.check-release.outputs.is-release-pr }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPOSITORY: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
 
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
             echo "run-js-tests=false" >> "$GITHUB_OUTPUT"
+            echo "run-rust=true" >> "$GITHUB_OUTPUT"
             echo "run-js-native=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [[ "$IS_RELEASE_PR" == "true" ]]; then
             echo "run-js-tests=false" >> "$GITHUB_OUTPUT"
+            echo "run-rust=false" >> "$GITHUB_OUTPUT"
             echo "run-js-native=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          CHANGED_FILES=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' || true)
-          RESULT=$(CHANGED_FILES="$CHANGED_FILES" node scripts/classify-pr-jobs.mjs)
-          echo "$RESULT"
-          echo "$RESULT" >> "$GITHUB_OUTPUT"
+          node scripts/classify-pr-jobs.mjs | tee -a "$GITHUB_OUTPUT"
 
   js_tests:
     needs: release-pr
@@ -137,7 +136,7 @@ jobs:
     secrets: inherit
 
   rust_test:
-    name: Rust testing on ${{ matrix.os.name }} (shard ${{ matrix.shard }}/3)
+    name: Rust testing on ${{ matrix.os.name }} (shard ${{ matrix.shard }}/${{ matrix.os.shards }})
     runs-on: ${{ matrix.os.runner }}
     # Padded beyond the usual 15: the first push-to-main run populates the
     # compile cache, and artifact writes make it slower than a plain build.
@@ -146,19 +145,27 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - name: macos
+          # Reduce queueing and duplicate builds on the shared macOS pool.
+          - &macos
+            name: macos
             runner: macos-15-xlarge
+            shards: 2
           - name: ubuntu
             runner: ubuntu-latest-8-core-oss
+            shards: 3
           - name: windows
             runner: windows-latest-8-core-oss
+            shards: 3
         shard: [1, 2, 3]
+        exclude:
+          - os: *macos
+            shard: 3
     permissions:
       contents: read
       # For the OIDC token exchanged for a Remote Cache access token.
       id-token: write
     needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true'
+    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-rust == 'true'
     env:
       TURBO_CACHE: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'remote:rw' || 'local:rw' }}
     steps:
@@ -196,8 +203,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # `turbo trace affected` compares with the base revision.
-          fetch-depth: 0
+          # The PR merge commit's first parent is the base used by turbo trace.
+          # A push can span multiple commits, so keep its full history.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
 
       - name: Setup Homebrew dependencies
@@ -226,15 +234,6 @@ jobs:
       - name: Add cargo problem matchers
         shell: bash
         run: echo "::add-matcher::.github/actions/setup-rust/matchers.json"
-
-      - name: Restore Cargo target
-        id: cargo-target-restore
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: target
-          key: cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/**', 'packages/turbo-repository/rust/**', 'version.txt') }}
-          restore-keys: |
-            cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock') }}-
 
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -285,7 +284,7 @@ jobs:
           key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
 
       # Ask the inferred `turborepo-crates#test` task (`--dry=json`) which
-      # crates the change can affect, then partition those crates across 3
+      # crates the change can affect, then partition those crates across
       # balanced shards without `cargo-nextest`. On Windows, `turbo trace` is
       # not supported yet, so all non-trace crates are partitioned.
       - name: Partition tests
@@ -294,24 +293,49 @@ jobs:
           TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           node --test scripts/partition-rust-tests.test.mjs
-          echo "args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/3)" >> "$GITHUB_OUTPUT"
+          args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/${{ matrix.os.shards }})
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          # Only the shard building the CLI can seed its dependency graph.
+          if [[ " $args " == *" -p turbo "* ]]; then
+            echo "builds-cli=true" >> "$GITHUB_OUTPUT"
+          fi
         shell: bash
+
+      # Reuse libraries across source edits. Test executables and incremental
+      # state are large, shard-specific and not needed by other runners.
+      - name: Restore Cargo libraries
+        if: steps.partition.outputs.args != 'skip'
+        id: cargo-target-restore
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: &cargo-libraries |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps/*.rlib
+            target/debug/deps/*.rmeta
+            target/debug/deps/*.so
+            target/debug/deps/*.dylib
+            target/debug/deps/*.dll
+            target/debug/deps/*.lib
+            target/debug/deps/*.d
+          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
 
       - name: Run tests
         if: steps.partition.outputs.args != 'skip'
         timeout-minutes: 35
         env:
-          FORCE_ARG: ${{ github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-matched-key == '' && '--force' || '' }}
+          CARGO_INCREMENTAL: "0"
+          FORCE_ARG: ${{ github.event_name == 'push' && steps.partition.outputs.builds-cli == 'true' && steps.cargo-target-restore.outputs.cache-hit != 'true' && '--force' || '' }}
           TEST_ARGS: ${{ steps.partition.outputs.args }}
         run: turbo run test:shard --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- $TEST_ARGS
         shell: bash
 
-      - name: Save Cargo target
-        if: matrix.shard == 1 && github.event_name == 'push' && steps.cargo-target-restore.outputs.cache-hit != 'true'
+      - name: Save Cargo libraries
+        if: github.event_name == 'push' && steps.partition.outputs.builds-cli == 'true' && steps.cargo-target-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: target
-          key: cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/**', 'packages/turbo-repository/rust/**', 'version.txt') }}
+          path: *cargo-libraries
+          key: ${{ steps.cargo-target-restore.outputs.cache-primary-key }}
 
   check-examples:
     name: Check examples
@@ -383,10 +407,10 @@ jobs:
         run: turbo run check-examples --filter=turborepo-examples --env-mode=strict
 
   js_native_packages:
-    name: "@turbo/repository (${{matrix.os.name}}, Node ${{matrix.node-version}})"
+    name: "@turbo/repository (${{ matrix.os.name }}, Node 22/24/26)"
     needs: release-pr
     if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-native == 'true'
-    timeout-minutes: 15
+    timeout-minutes: 25
     runs-on: ${{ matrix.os.runner }}
     strategy:
       fail-fast: false
@@ -396,10 +420,6 @@ jobs:
             runner: ubuntu-latest
           - name: macos
             runner: macos-latest
-        node-version:
-          - 22
-          - 24
-          - 26
     permissions:
       contents: read
       # For the OIDC token exchanged for a Remote Cache access token.
@@ -429,7 +449,7 @@ jobs:
       - name: Setup Node
         uses: ./.github/actions/setup-node
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 24
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
 
@@ -453,19 +473,47 @@ jobs:
         uses: ./.github/actions/install-global-turbo
 
       # turbo.lock pins one Node.js version for every task that turbo runs.
-      # This job tests the Node.js version from the matrix, so it removes
-      # turbo.lock, and its tasks use the tools on PATH. `--skip-worktree`
-      # hides the removal from Git, so the checkout stays clean.
+      # Remove it so each test step uses the Node.js version on PATH.
+      # `--skip-worktree` hides the removal from Git.
       - name: Run tasks without managed tools
+        id: prepare
         run: |
           git update-index --skip-worktree turbo.lock
           rm turbo.lock
 
-      - name: Run tests
-        run: |
+      # Keep Node-specific task hashes and run the build and tests on every
+      # version, but reuse pnpm dependencies, the toolchain and Cargo target.
+      - name: Test on Node 24
+        run: &native-test |
           TURBO_API= turbo run test --filter "@turbo/repository" --color --env-mode=strict
         env:
-          NODE_VERSION: ${{ matrix.node-version }}
+          NODE_VERSION: 24
+
+      - name: Setup Node 22
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        id: node22
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 22
+
+      - name: Test on Node 22
+        if: ${{ !cancelled() && steps.node22.outcome == 'success' }}
+        run: *native-test
+        env:
+          NODE_VERSION: 22
+
+      - name: Setup Node 26
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        id: node26
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 26
+
+      - name: Test on Node 26
+        if: ${{ !cancelled() && steps.node26.outcome == 'success' }}
+        run: *native-test
+        env:
+          NODE_VERSION: 26
 
   summary:
     name: CI Summary
