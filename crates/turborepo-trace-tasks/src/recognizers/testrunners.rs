@@ -1187,9 +1187,10 @@ impl Recognizer for Coverage {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         // `c8 c8 jest` is one command line, not a nesting: the chain is unwrapped
         // by moving along `cmd`'s own words, so one wrapper costs nothing and no
-        // level keeps a copy of the remaining arguments. Each wrapper consumed is a
-        // nesting level when the command it wraps is dispatched, and the chain
-        // length counts against [`MAX_DEPTH`], so no chain outlasts the tree.
+        // level keeps a copy of the remaining arguments. [`MAX_DEPTH`] already
+        // holds this recognizer's own level, which is the first wrapper's, so each
+        // further wrapper consumed is one more level; past the bound the chain is
+        // an uncertainty.
         let mut start = 0;
         let mut wrappers = 0;
         loop {
@@ -1205,21 +1206,24 @@ impl Recognizer for Coverage {
             out.output(cmd.cwd.join(".nyc_output"));
             start += i;
             wrappers += 1;
-            if !self.programs().contains(&program_at(cmd, start)) {
-                let inner = cmd.shifted(start);
-                let deeper = RecognizeCx {
-                    depth: cx.depth + wrappers,
-                    ..*cx
-                };
-                return registry().recognize(&inner, &deeper, out).recognition;
-            }
-            if wrappers + cx.depth >= MAX_DEPTH {
+            let inner_depth = cx.depth + wrappers - 1;
+            if inner_depth >= MAX_DEPTH {
                 out.uncertain(
                     UncertaintyKind::UnknownCommand,
                     format!("`{}` nested too deeply", cmd.text.trim()),
                 );
                 return Recognition::Partial;
             }
+            if self.programs().contains(&program_at(cmd, start)) {
+                continue;
+            }
+            let deeper = RecognizeCx {
+                depth: inner_depth,
+                ..*cx
+            };
+            return registry()
+                .recognize(&cmd.shifted(start), &deeper, out)
+                .recognition;
         }
     }
 }

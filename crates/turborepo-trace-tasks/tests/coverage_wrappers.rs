@@ -152,3 +152,14 @@ fn wrappers_before_another_wrapper_still_count_toward_the_depth_bound() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn the_wrapper_the_registry_charged_is_not_counted_twice() {
+    // 15 wrappers and `jest` are 16 commands, the deepest a tree may nest: the
+    // registry charged the first wrapper's level itself.
+    let (recognition, out) = recognize(&format!("{}jest", "c8 ".repeat(15)));
+    assert_eq!(recognition, Recognition::Full, "{:?}", out.uncertainties);
+    // One more wrapper is a 17th command: the chain stops there.
+    let (recognition, _) = recognize(&format!("{}jest", "c8 ".repeat(16)));
+    assert_eq!(recognition, Recognition::Partial);
+}
