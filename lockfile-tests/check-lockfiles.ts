@@ -56,6 +56,20 @@ interface FixtureMeta {
   expectedFailures?: string[];
 }
 
+const PACKAGE_MANAGERS: PackageManagerType[] = [
+  "npm",
+  "pnpm",
+  "yarn",
+  "yarn-berry",
+  "bun",
+  "vlt"
+];
+
+// meta.json is contributor-supplied and its version is handed to corepack, bun's
+// installer and npm, so only a plain `name@x.y.z` version may pass.
+const PACKAGE_MANAGER_VERSION =
+  /^(npm|pnpm|yarn|bun|vlt)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -80,17 +94,9 @@ function parseArgs(): CliArgs {
       args.fixture = next;
       i++;
     } else if (arg === "--pm" && next) {
-      const valid: PackageManagerType[] = [
-        "npm",
-        "pnpm",
-        "yarn",
-        "yarn-berry",
-        "bun",
-        "vlt"
-      ];
-      if (!valid.includes(next as PackageManagerType)) {
+      if (!PACKAGE_MANAGERS.includes(next as PackageManagerType)) {
         console.error(
-          `Invalid --pm: ${next}. Must be one of: ${valid.join(", ")}`
+          `Invalid --pm: ${next}. Must be one of: ${PACKAGE_MANAGERS.join(", ")}`
         );
         process.exit(1);
       }
@@ -162,6 +168,33 @@ function discoverPruneTargets(fixtureDir: string): string[] {
   return targets.sort();
 }
 
+/**
+ * Reads a fixture's meta.json, rejecting anything the runner could hand to a
+ * subprocess as more than a plain package manager name and version.
+ */
+function readFixtureMeta(metaPath: string, fixtureName: string): FixtureMeta {
+  const meta: FixtureMeta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+
+  if (!PACKAGE_MANAGERS.includes(meta.packageManager)) {
+    console.error(
+      `${fixtureName}/meta.json: packageManager must be one of ${PACKAGE_MANAGERS.join(", ")}, got ${JSON.stringify(meta.packageManager)}`
+    );
+    process.exit(1);
+  }
+
+  if (
+    typeof meta.packageManagerVersion !== "string" ||
+    !PACKAGE_MANAGER_VERSION.test(meta.packageManagerVersion)
+  ) {
+    console.error(
+      `${fixtureName}/meta.json: packageManagerVersion must be a pinned version like "pnpm@9.15.0", got ${JSON.stringify(meta.packageManagerVersion)}`
+    );
+    process.exit(1);
+  }
+
+  return meta;
+}
+
 function discoverFixtures(args: CliArgs): DiscoveredFixture[] {
   if (!fs.existsSync(FIXTURES_DIR)) {
     console.error(
@@ -179,7 +212,7 @@ function discoverFixtures(args: CliArgs): DiscoveredFixture[] {
     const metaPath = path.join(FIXTURES_DIR, entry.name, "meta.json");
     if (!fs.existsSync(metaPath)) continue;
 
-    const meta: FixtureMeta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+    const meta = readFixtureMeta(metaPath, entry.name);
 
     if (args.pm && meta.packageManager !== args.pm) continue;
     if (args.fixture && !entry.name.includes(args.fixture)) continue;
