@@ -1015,6 +1015,8 @@ mod test {
             for (declared, implicit) in [(false, false), (true, false), (false, true)] {
                 let locations = DependencyLocations {
                     package: &package,
+                    workspace_packages: &HashSet::new(),
+                    ambient_modules: &AmbientModules::default(),
                     internal_dependencies: &declared.then_some(&remote).into_iter().collect(),
                     external_declarations: PackageExternalDeclarations::new(&[], "host"),
                     implicit_dependencies: &implicit

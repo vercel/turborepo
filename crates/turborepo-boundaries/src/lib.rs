@@ -695,6 +695,7 @@ impl BoundariesChecker {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_package<G, T>(
         ctx: &BoundariesContext<'_, G, T>,
         package_name: &PackageName,
