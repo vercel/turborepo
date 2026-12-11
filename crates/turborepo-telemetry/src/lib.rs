@@ -247,6 +247,14 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
                     }
                 }
             }
+            // Drain events that arrived between polling `self.rx.recv()` and
+            // observing `self.exit_ch.closed()` so shutdown never drops them.
+            while let Ok(event) = self.rx.try_recv() {
+                self.buffer.push(event);
+                if self.buffer.len() == BUFFER_THRESHOLD {
+                    self.flush_events();
+                }
+            }
             self.flush_events();
         })
     }
@@ -716,5 +724,41 @@ mod tests {
         assert_eq!(found.len(), 1);
         let payloads = &found[0];
         assert_eq!(payloads.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_drains_queued_events_while_sender_remains_open() {
+        let (_tmp, temp_dir) = temp_dir();
+        let config_path = temp_dir.join_components(&["turborepo", "telemetry.json"]);
+        // Exercise the race between enqueueing events and closing `exit_ch`
+        // while the sender stays open (matching global `TELEMETRY_STATE`).
+        for _ in 0..50 {
+            let config = TelemetryConfig::new(config_path.clone()).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let client = DummyClient {
+                events: Default::default(),
+                tx,
+            };
+            let (telemetry_handle, telemetry_sender, _) =
+                init(config, client.clone(), ColorConfig::new(false)).unwrap();
+            for value in ["first", "second"] {
+                telemetry_sender
+                    .send(TelemetryEvent::Generic(TelemetryGenericEvent {
+                        id: "id".to_string(),
+                        key: "key".to_string(),
+                        value: value.to_string(),
+                        parent_id: None,
+                    }))
+                    .unwrap();
+            }
+            telemetry_handle.close().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let total: usize = client.events().iter().map(Vec::len).sum();
+            assert_eq!(total, 2);
+            drop(telemetry_sender);
+        }
     }
 }

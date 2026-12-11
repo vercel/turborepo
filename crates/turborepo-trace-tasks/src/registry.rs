@@ -87,8 +87,10 @@ const READ_ONLY: &[&str] = &["lint"];
 /// Prisma seed configured as `prisma db seed`, an `npm run` of a script that
 /// runs itself), and that line can name the command that dispatches it. Past
 /// the limit the command is an uncertainty, which the registry covers with its
-/// package directory.
-const MAX_DEPTH: usize = 16;
+/// package directory. A chain of one wrapper around itself (`c8 c8 jest`) is
+/// unwrapped inside the wrapper's own recognition, and its length counts
+/// against this bound rather than against the command budget.
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// How many commands one recognition tree may interpret, the top one
 /// included.
