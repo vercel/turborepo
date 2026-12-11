@@ -281,7 +281,16 @@ jobs:
         shell: pwsh
         run: ./scripts/normalize-tool-store.ps1 "${{ steps.tool-store.outputs.path }}"
 
+      - name: Diagnose managed tools
+        if: runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          TURBO_LOG_VERBOSITY: debug
+        run: turbo setup --tools-only --plan
+
       - name: Install managed tools
+        env:
+          TURBO_LOG_VERBOSITY: debug
         run: turbo setup --tools-only
 
       - name: Save managed tool store
