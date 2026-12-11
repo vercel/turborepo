@@ -5,7 +5,7 @@ use std::{
 
 use camino::Utf8Path;
 use miette::{NamedSource, SourceSpan};
-use oxc_ast::ast::Comment;
+use oxc_ast::ast::{Comment, Statement};
 use oxc_span::Span;
 use tracing::debug;
 use turbo_trace::{ImportType, Tracer};
@@ -65,11 +65,71 @@ impl PackageResolver {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct AmbientModules {
+    exact: HashSet<String>,
+    wildcards: Vec<(String, String)>,
+}
+
+impl AmbientModules {
+    pub(crate) fn collect_from(&mut self, source: &str) {
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed =
+            oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::d_ts()).parse();
+        // Per TypeScript's spec, a declaration file with top-level imports or
+        // exports contains module augmentations rather than standalone ambient
+        // module declarations.
+        let is_module_file = parsed.program.body.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::ImportDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::ExportNamedDeclaration(_)
+                    | Statement::TSExportAssignment(_)
+            )
+        });
+        if is_module_file {
+            return;
+        }
+        for statement in &parsed.program.body {
+            if let Statement::TSExternalModuleDeclaration(decl) = statement
+                && decl.declare
+                && let Some(pattern) = decl.id.value.as_str()
+                && !pattern.starts_with(['.', '/'])
+            {
+                match pattern.split_once('*') {
+                    None => {
+                        self.exact.insert(pattern.to_owned());
+                    }
+                    Some((prefix, suffix))
+                        if !suffix.contains('*') && (!prefix.is_empty() || !suffix.is_empty()) =>
+                    {
+                        self.wildcards.push((prefix.to_owned(), suffix.to_owned()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    fn matches(&self, import: &str) -> bool {
+        self.exact.contains(import)
+            || self.wildcards.iter().any(|(prefix, suffix)| {
+                import
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.ends_with(suffix))
+            })
+    }
+}
+
 /// All the places a dependency can be declared
 #[derive(Clone, Copy)]
 pub struct DependencyLocations<'a> {
     // The containing package's name. We allow a package to import itself per JavaScript convention
     pub(crate) package: &'a PackageName,
+    pub(crate) workspace_packages: &'a HashSet<PackageName>,
+    pub(crate) ambient_modules: &'a AmbientModules,
     pub(crate) internal_dependencies: &'a HashSet<&'a PackageNode>,
     pub(crate) external_declarations: PackageExternalDeclarations<'a>,
     pub(crate) implicit_dependencies: &'a HashMap<String, Spanned<()>>,
@@ -454,6 +514,14 @@ pub(crate) fn check_package_import(
             };
         }
 
+        if dependency_locations.ambient_modules.matches(import)
+            && !dependency_locations
+                .workspace_packages
+                .contains(package_node.as_package_name())
+        {
+            return None;
+        }
+
         return Some(BoundariesDiagnostic::PackageNotFound {
             path: file_path.to_owned(),
             name: package_node.to_string(),
@@ -515,6 +583,8 @@ mod test {
         ];
         let locations = DependencyLocations {
             package: &package,
+            workspace_packages: &HashSet::new(),
+            ambient_modules: &AmbientModules::default(),
             internal_dependencies: &HashSet::new(),
             external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
             implicit_dependencies: &HashMap::new(),
@@ -668,6 +738,8 @@ mod test {
 
         let dependency_locations = DependencyLocations {
             package: &package_name,
+            workspace_packages: &HashSet::new(),
+            ambient_modules: &AmbientModules::default(),
             internal_dependencies: &internal_deps,
             external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
             implicit_dependencies: &implicit_deps,
@@ -716,6 +788,8 @@ mod test {
 
         let dependency_locations = DependencyLocations {
             package: &package_name,
+            workspace_packages: &HashSet::new(),
+            ambient_modules: &AmbientModules::default(),
             internal_dependencies: &internal_deps,
             external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
             implicit_dependencies: &implicit_deps,
@@ -739,12 +813,13 @@ mod test {
         );
     }
 
-    #[test]
-    fn types_only_package_still_flagged_for_non_bun() {
+    #[test_case("ship" ; "only types package is a dependency")]
+    #[test_case("@types/ship" ; "direct value import from an ambient types package")]
+    fn types_package_requires_type_only_import(import: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
         let file_path = root.join_component("index.ts");
-        let file_content: Arc<str> = "import { Ship } from \"ship\";".into();
+        let file_content: Arc<str> = format!("import {{ Ship }} from '{import}';").into();
         std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
 
         let resolver = PackageResolver::new(None);
@@ -763,8 +838,12 @@ mod test {
         let global_implicit_deps = HashMap::new();
         let declarations = declarations(&package_json);
 
+        let mut ambient_modules = AmbientModules::default();
+        ambient_modules.collect_from(r#"declare module "@types/ship";"#);
         let dependency_locations = DependencyLocations {
             package: &package_name,
+            workspace_packages: &HashSet::new(),
+            ambient_modules: &ambient_modules,
             internal_dependencies: &internal_deps,
             external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
             implicit_dependencies: &implicit_deps,
@@ -773,7 +852,7 @@ mod test {
 
         let span = SourceSpan::new(0.into(), file_content.len());
         let result = check_package_import(
-            "ship",
+            import,
             ImportType::Value,
             span,
             &file_path,
@@ -782,13 +861,9 @@ mod test {
             &resolver,
         );
 
-        assert!(
-            result.is_some(),
-            "import from 'ship' should still be flagged when only @types/ship is a dependency"
-        );
         assert!(matches!(
-            result.unwrap(),
-            BoundariesDiagnostic::NotTypeOnlyImport { .. }
+            result,
+            Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })
         ));
     }
 
@@ -1296,6 +1371,8 @@ mod test {
         let declarations = declarations(&package_json);
         let dependency_locations = DependencyLocations {
             package: &package_name,
+            workspace_packages: &HashSet::new(),
+            ambient_modules: &AmbientModules::default(),
             internal_dependencies: &internal_deps,
             external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
             implicit_dependencies: &implicit_deps,
