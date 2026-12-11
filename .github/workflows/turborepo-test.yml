@@ -257,8 +257,11 @@ jobs:
             echo "path=${HOME}/.local/share/turborepo/tools" >> "$GITHUB_OUTPUT"
           fi
 
+      # actions/cache does not preserve Windows ACLs, so a restored store fails
+      # turbo setup's DACL check. Windows rebuilds the store on each run.
       - name: Restore managed tool store
         id: tool-store-restore
+        if: runner.os != 'Windows'
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
@@ -278,7 +281,7 @@ jobs:
         run: turbo setup --tools-only
 
       - name: Save managed tool store
-        if: matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
+        if: runner.os != 'Windows' && matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
