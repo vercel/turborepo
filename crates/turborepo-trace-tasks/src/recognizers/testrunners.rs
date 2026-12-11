@@ -29,7 +29,7 @@ use crate::{
             resolve_js_file,
         },
     },
-    registry::{Recognition, RecognizeCx, Recognizer, registry},
+    registry::{MAX_DEPTH, Recognition, RecognizeCx, Recognizer, registry},
     spec::{Command, EntryLang, TaskSpec},
 };
 
@@ -1123,6 +1123,60 @@ impl Recognizer for GenericTest {
 /// command.
 pub struct Coverage;
 
+/// The base name of the program at `index` in `cmd`'s arguments (`c8` for
+/// `./node_modules/.bin/c8`), empty when there is no word there.
+fn program_at(cmd: &Command, index: usize) -> &str {
+    cmd.argv
+        .get(index)
+        .map_or("", |w| w.text.rsplit('/').next().unwrap_or_default())
+}
+
+/// Where the command a coverage wrapper wraps starts, relative to the wrapper
+/// at `start`, or `None` when it runs none (`c8 report`, `nyc
+/// check-coverage`).
+fn wrapped_index(cmd: &Command, start: usize) -> Option<usize> {
+    // Skip options (values attached with `=` or known value options).
+    const VALUE: &[&str] = &[
+        "-r",
+        "--reporter",
+        "--reports-dir",
+        "-o",
+        "--temp-directory",
+        "--include",
+        "-n",
+        "--exclude",
+        "-x",
+        "--extension",
+        "-e",
+        "--src",
+        "--report-dir",
+        "--cwd",
+        "--check-coverage",
+        "--lines",
+        "--branches",
+        "--functions",
+        "--statements",
+    ];
+    let mut i = start + 1;
+    if program_at(cmd, start) == "istanbul" && cmd.argv.get(i).is_some_and(|w| w.text == "cover") {
+        i += 1;
+    }
+    while let Some(w) = cmd.argv.get(i).map(|w| w.text.as_str()) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if VALUE.contains(&w) { 2 } else { 1 };
+    }
+    match cmd.argv.get(i).map(|w| w.text.as_str()) {
+        Some("report" | "check-coverage" | "merge" | "instrument") | None => None,
+        Some(_) => Some(i - start),
+    }
+}
+
 impl Recognizer for Coverage {
     fn id(&self) -> &'static str {
         "coverage"
@@ -1131,59 +1185,45 @@ impl Recognizer for Coverage {
         &["c8", "nyc", "istanbul"]
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
-        let prog = cmd.program_name().unwrap_or("");
-        out.tool("npm", prog);
-        for n in [".c8rc", ".c8rc.json", ".nycrc", ".nycrc.json", ".nycrc.yml"] {
-            out.input(cmd.cwd.join(n));
-        }
-        // Skip options (values attached with `=` or known value options).
-        const VALUE: &[&str] = &[
-            "-r",
-            "--reporter",
-            "--reports-dir",
-            "-o",
-            "--temp-directory",
-            "--include",
-            "-n",
-            "--exclude",
-            "-x",
-            "--extension",
-            "-e",
-            "--src",
-            "--report-dir",
-            "--cwd",
-            "--check-coverage",
-            "--lines",
-            "--branches",
-            "--functions",
-            "--statements",
-        ];
-        let mut i = 1;
-        let words: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
-        if prog == "istanbul" && words.get(1) == Some(&"cover") {
-            i = 2;
-        }
-        while let Some(w) = words.get(i) {
-            if *w == "--" {
-                i += 1;
-                break;
+        // `c8 c8 jest` is one command line, not a nesting: the chain is unwrapped
+        // by moving along `cmd`'s own words, so one wrapper costs nothing and no
+        // level keeps a copy of the remaining arguments. [`MAX_DEPTH`] already
+        // holds this recognizer's own level, which is the first wrapper's, so each
+        // further wrapper consumed is one more level; past the bound the chain is
+        // an uncertainty.
+        let mut start = 0;
+        let mut wrappers = 0;
+        loop {
+            let prog = program_at(cmd, start);
+            out.tool("npm", prog);
+            for n in [".c8rc", ".c8rc.json", ".nycrc", ".nycrc.json", ".nycrc.yml"] {
+                out.input(cmd.cwd.join(n));
             }
-            if !w.starts_with('-') {
-                break;
+            let Some(i) = wrapped_index(cmd, start) else {
+                return Recognition::Ignored;
+            };
+            out.output(cmd.cwd.join("coverage"));
+            out.output(cmd.cwd.join(".nyc_output"));
+            start += i;
+            wrappers += 1;
+            let inner_depth = cx.depth + wrappers - 1;
+            if inner_depth >= MAX_DEPTH {
+                out.uncertain(
+                    UncertaintyKind::UnknownCommand,
+                    format!("`{}` nested too deeply", cmd.text.trim()),
+                );
+                return Recognition::Partial;
             }
-            i += if VALUE.contains(w) { 2 } else { 1 };
+            if self.programs().contains(&program_at(cmd, start)) {
+                continue;
+            }
+            let deeper = RecognizeCx {
+                depth: inner_depth,
+                ..*cx
+            };
+            return registry()
+                .recognize(&cmd.shifted(start), &deeper, out)
+                .recognition;
         }
-        if matches!(
-            words.get(i),
-            Some(&("report" | "check-coverage" | "merge" | "instrument"))
-        ) || i >= words.len()
-        {
-            return Recognition::Ignored;
-        }
-        out.output(cmd.cwd.join("coverage"));
-        out.output(cmd.cwd.join(".nyc_output"));
-        let inner = cmd.shifted(i);
-        let rep = registry().recognize(&inner, cx, out);
-        rep.recognition
     }
 }

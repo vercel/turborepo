@@ -223,8 +223,9 @@ pub struct Binding<'s> {
 pub struct Extraction<'s> {
     /// References, in source order.
     pub refs: Vec<RawRef<'s>>,
-    /// File-level diagnostics: at most one `ParseIncomplete`, plus one
-    /// `EvalLike` per `eval(...)` / `new Function(...)`.
+    /// File-level diagnostics: at most one `ParseIncomplete` per cause (the
+    /// first lexing problem, an exhausted declaration-lookahead budget), plus
+    /// one `EvalLike` per `eval(...)` / `new Function(...)`.
     pub diagnostics: Vec<Uncertainty>,
     /// Top-level bindings (empty unless [`ScanOptions::bindings`]).
     pub bindings: Vec<Binding<'s>>,
@@ -332,6 +333,8 @@ fn run<'s>(
         type_region_end: 0,
         url_suppress_until: 0,
         sites: Vec::new(),
+        decl_budget: Some(src.len().saturating_mul(DECL_LOOKAHEAD_PER_BYTE)),
+        stat_uses: None,
     };
     r.run();
     if r.ts.lx.jsx_failed() {
@@ -481,6 +484,13 @@ const MAX_LOADERS: usize = 32;
 /// Maximum remembered top-level constants (and, separately, `let`/`var`
 /// values).
 const MAX_CONSTS: usize = 4096;
+/// Declaration lookahead a file may spend, in tokens per source byte. A
+/// declaration list is walked by [`Recognizer::on_decl`] once per
+/// `const`/`let`/`var` in it, and a malformed chain that keeps the walk going
+/// would be walked once per embedded keyword: `x = const y = z, x = const y =
+/// z, ...` costs Θ(n²) without a file-wide cap ([`Recognizer::decl_budget`]).
+/// Real files spend well under one token per byte.
+const DECL_LOOKAHEAD_PER_BYTE: usize = 4;
 
 /// The result of capturing the first argument of a call.
 struct ArgCapture {
@@ -529,6 +539,13 @@ struct Recognizer<'s, 'e> {
     url_suppress_until: u32,
     /// Evaluated sites, for the value-flow pass.
     sites: Vec<FlowSite>,
+    /// Declaration-lookahead tokens left, or `None` once the budget is spent
+    /// and the file reported incomplete (see [`DECL_LOOKAHEAD_PER_BYTE`]).
+    decl_budget: Option<usize>,
+    /// Which names ask only for the kind of a `stat` result, classified once
+    /// for the file by the first bound `stat` result it reaches
+    /// ([`statuse::Uses`]).
+    stat_uses: Option<statuse::Uses<'s>>,
 }
 
 impl<'s> Recognizer<'s, '_> {
@@ -2257,13 +2274,50 @@ impl<'s> Recognizer<'s, '_> {
 
     // ---- bindings ----
 
+    /// Spends `n` tokens of the file's declaration-lookahead budget (see
+    /// [`DECL_LOOKAHEAD_PER_BYTE`]). Returns false once it is gone, so the
+    /// caller stops walking declarations; the file is then reported as
+    /// incompletely parsed, because declarations past that point are not
+    /// tracked.
+    fn spend_decl_lookahead(&mut self, n: usize, at: &Token) -> bool {
+        let Some(left) = self.decl_budget else {
+            return false;
+        };
+        let Some(rest) = left.checked_sub(n) else {
+            // A charge that lands exactly on zero leaves the budget spent but
+            // unreported; the next one is the first to skip declarations, and
+            // it reports.
+            self.decl_budget = None;
+            self.ex.diagnostics.push(Uncertainty::new(
+                UncertaintyKind::ParseIncomplete,
+                at.span(),
+                "declaration lookahead budget exhausted; later declarations are not tracked"
+                    .to_owned(),
+            ));
+            return false;
+        };
+        self.decl_budget = Some(rest);
+        true
+    }
+
     /// `const|let|var <pattern> = require('x') | await import('x') [.name] [,
     /// ...]` at the top level. Only peeks; the main loop still sees every
-    /// token.
+    /// token, so the same chain can be walked more than once: the walk is
+    /// charged to the file's declaration-lookahead budget.
     fn on_decl(&mut self, decl: Token) {
         const MAX_PROPS: usize = 64;
         let mut i = 0;
+        let mut charged = 0;
         loop {
+            // `run` starts this walk again at every `const`/`let`/`var` it
+            // meets, including ones inside the chain being walked, so the
+            // file-wide budget is what keeps a malformed chain linear: charge
+            // the tokens since the last declarator, plus one for the
+            // declarator itself.
+            if !self.spend_decl_lookahead(i - charged + 1, &decl) {
+                return;
+            }
+            charged = i;
             let mut names: Vec<(Token, Option<Token>)> = Vec::new();
             let pat = self.ts.peek(i);
             let destructured = match pat.kind {
@@ -2548,9 +2602,16 @@ impl<'s> Recognizer<'s, '_> {
         // contents.
         if api::is_stat(e)
             && let Some(close) = cap.close
-            && statuse::kind_only(self.src, t.start as usize, self.ts.peek(close).end as usize)
         {
-            flags |= RefFlags::NAMES;
+            let end = self.ts.peek(close).end as usize;
+            let src = self.src;
+            // One classification shared by every `stat` in the file. Holding it
+            // reads nothing, because the file is classified the first time a
+            // bound result asks about a name.
+            let uses = self.stat_uses.get_or_insert_with(|| statuse::Uses::of(src));
+            if uses.kind_only(t.start as usize, end) {
+                flags |= RefFlags::NAMES;
+            }
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));

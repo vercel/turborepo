@@ -15,6 +15,13 @@ type Map<K, V> = std::collections::BTreeMap<K, V>;
 pub enum Error {
     #[error("Unable to parse: {0}")]
     SymlParse(String),
+    #[error("Refusing to parse a yarn.lock that nests more than {max_depth} levels deep")]
+    Nests { max_depth: usize },
+    #[error(
+        "A yarn.lock expands its multi-key lines to {spent} bytes, past the {limit} a document \
+         its size can hold"
+    )]
+    Expands { spent: usize, limit: usize },
     #[error("Unable to convert to structured syml: {0}")]
     SymlStructure(#[from] serde_json::Error),
     #[error("Unexpected non-utf8 yarn.lock")]

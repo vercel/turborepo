@@ -160,6 +160,56 @@ fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
+/// The module edges of a file, by the specifier each names: what a bound
+/// dependency on a specifier resolves to at that file. Built once per file,
+/// because a call site per line would otherwise scan its edges again.
+struct ModuleEdges<'a> {
+    /// Sorted, without repeats (a file may name one specifier many times). A
+    /// specifier present with no node is one the file names but does not
+    /// resolve outside the graph (a builtin, an external).
+    by_spec: HashMap<&'a str, Vec<Option<NodeId>>>,
+}
+
+impl<'a> ModuleEdges<'a> {
+    /// The module edges of a site's file `n`, where an alias edge names its
+    /// specifier only without a span.
+    fn for_site(g: &'a Graph, n: NodeId) -> Self {
+        Self::of(g, n, true)
+    }
+
+    /// The module edges of a supplier `n`, read as it lists them itself.
+    fn for_supplier(g: &'a Graph, n: NodeId) -> Self {
+        Self::of(g, n, false)
+    }
+
+    fn of(g: &'a Graph, n: NodeId, spanless_alias: bool) -> Self {
+        let mut by_spec: HashMap<&'a str, Vec<Option<NodeId>>> = HashMap::new();
+        for e in g.out_edges(n) {
+            if !loads_module(e.attr.kind()) {
+                continue;
+            }
+            let Some(spec) = e.specifier else {
+                continue;
+            };
+            by_spec.entry(spec).or_default().push(e.to);
+            if (!spanless_alias || e.span.is_none())
+                && let Some(alias) = aliased_spec(spec)
+            {
+                by_spec.entry(alias).or_default().push(e.to);
+            }
+        }
+        for targets in by_spec.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        ModuleEdges { by_spec }
+    }
+
+    fn get(&self, spec: &str) -> Option<&[Option<NodeId>]> {
+        self.by_spec.get(spec).map(Vec::as_slice)
+    }
+}
+
 /// Whether a node reaches a file with a `cwd_dependent` record (itself
 /// included), answered for the nodes that are asked about: a search of the
 /// node's closure, which stops at the first such file. The nodes of a search
@@ -268,6 +318,9 @@ impl Graph {
         let mut cwd_reach = CwdReach::new(self);
         let mut reach_of: HashMap<u32, NodeSet> = HashMap::new();
         let mut seen: HashSet<(u32, u32, u8)> = HashSet::new();
+        // The edges of a site's file and of a supplier, by specifier.
+        let mut site_edges: HashMap<u32, ModuleEdges<'_>> = HashMap::new();
+        let mut supplier_edges: HashMap<u32, ModuleEdges<'_>> = HashMap::new();
         for d in deps {
             stats.deps += 1;
             let effect = if is_module_kind(d.kind) {
@@ -282,7 +335,7 @@ impl Graph {
                         origin: turborepo_trace_core::Origin,
                         detail: &str| {
                 stats.opened += 1;
-                patch.add_uncertainty_from(
+                patch.add_uncertainty_loading_from(
                     d.node,
                     crate::convert::query_unc_kind(
                         crate::convert::UNCERTAINTY_KINDS
@@ -299,6 +352,7 @@ impl Graph {
                             .position(|o| *o == origin)
                             .unwrap_or(0) as u8,
                     ),
+                    d.sink,
                 );
             };
             let attr = crate::convert::edge_attr(d.kind, Phase::Runtime, RefFlags::empty());
@@ -386,16 +440,14 @@ impl Graph {
                 BoundTarget::Spec(s) => {
                     // What the site's file resolves the specifier to.
                     let mut found = false;
-                    for e in self.out_edges(d.sink) {
-                        let named = e.specifier == Some(s.as_str())
-                            || (e.span.is_none()
-                                && e.specifier.and_then(aliased_spec) == Some(s.as_str()));
-                        if named && loads_module(e.attr.kind()) {
-                            found = true;
-                            if let Some(t) = e.to
-                                && seen.insert((d.node.0, t.0, d.kind as u8))
-                            {
-                                patch.edge(d.node, t, EdgeAttr(attr), &label);
+                    let edges = site_edges
+                        .entry(d.sink.0)
+                        .or_insert_with(|| ModuleEdges::for_site(self, d.sink));
+                    if let Some(ts) = edges.get(s) {
+                        found = true;
+                        for t in ts.iter().flatten() {
+                            if seen.insert((d.node.0, t.0, d.kind as u8)) {
+                                patch.edge(d.node, *t, EdgeAttr(attr), &label);
                                 targets.push(t.0);
                             }
                         }
@@ -404,11 +456,11 @@ impl Graph {
                     // table): its own references already are the dependency.
                     if !found
                         && !(s.starts_with("./") || s.starts_with("../"))
-                        && self.out_edges(d.node).any(|e| {
-                            loads_module(e.attr.kind())
-                                && (e.specifier == Some(s.as_str())
-                                    || e.specifier.and_then(aliased_spec) == Some(s.as_str()))
-                        })
+                        && supplier_edges
+                            .entry(d.node.0)
+                            .or_insert_with(|| ModuleEdges::for_supplier(self, d.node))
+                            .get(s)
+                            .is_some()
                     {
                         found = true;
                     }
@@ -441,13 +493,14 @@ impl Graph {
                             .unwrap_or(0) as u8,
                     );
                     stats.opened += 1;
-                    patch.add_uncertainty_from(
+                    patch.add_uncertainty_loading_from(
                         d.node,
                         kind,
                         d.line,
                         &detail,
                         effect,
                         q::Origin::Cwd,
+                        d.sink,
                     );
                     patch.resolve_for_entries(d.node, kind, d.line, None, &detail);
                 }

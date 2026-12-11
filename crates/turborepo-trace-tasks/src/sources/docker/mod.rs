@@ -55,7 +55,7 @@ use self::{
 };
 use crate::{
     recognizers::util::{Arg, Args, opt, opts, positionals},
-    registry::{CommandReport, Recognition, RecognizeCx, Recognizer, registry},
+    registry::{Budget, CommandReport, Recognition, RecognizeCx, Recognizer, registry},
     sources::{DiscoveredTask, SourceCx, TaskSource, Workspace},
     spec::{Command, OutputKind, TaskId, TaskRef, TaskSpec},
 };
@@ -743,6 +743,8 @@ impl Cx<'_> {
                 env: &env,
                 task_name: None,
                 scripts: &scripts,
+                depth: 0,
+                budget: &Budget::default(),
             };
             // Only task deps and toolchain names are kept, which no listing decides.
             let rep = turborepo_trace_core::record::pause_listings(|| {

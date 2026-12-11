@@ -691,6 +691,112 @@ module.exports = (l) => require(path.join(DIR, l + EXT));
     );
 }
 
+/// A malformed chain of declarators is walked again from every `const`/`let`/
+/// `var` in it. The file-wide lookahead budget stops the walking and reports
+/// the file as incompletely parsed; the references in the chain are still
+/// found, because the main loop visits every token.
+#[test]
+fn malformed_declaration_chain_spends_a_bounded_lookahead() {
+    let mut src = String::from("const a = b,");
+    for _ in 0..200 {
+        src.push_str("x = const y = require('./m'),");
+    }
+    assert_eq!(refs_in(&src, Dialect::JS), ["require ./m"; 200]);
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert_eq!(ex.diagnostics.len(), 1);
+    assert_eq!(ex.diagnostics[0].kind, UncertaintyKind::ParseIncomplete);
+}
+
+/// The lookahead charge can land exactly on zero, and every walk after that is
+/// refused. The declarations past that point are not tracked, so the file has
+/// to be reported as incompletely parsed instead of looking fully traced; the
+/// value of the declaration after the chain is the observable.
+#[test]
+fn declarations_past_an_exactly_spent_budget_are_reported() {
+    for spacer in 0..8 {
+        let mut src = String::from("require('p');\nconst a = b,");
+        for _ in 0..18 {
+            src.push_str("x = y const z = w,");
+        }
+        // The trailing bytes decide where the chain's walking lands, and one of
+        // these spacings lands it exactly on the budget.
+        src.push_str(";\nconst TAIL = './tail';\nrequire(TAIL);\n//");
+        src.push_str(&" ".repeat(spacer));
+        let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+        assert!(
+            ex.refs
+                .iter()
+                .any(|r| r.spec == Specifier::literal("./tail"))
+                || ex
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.kind == UncertaintyKind::ParseIncomplete),
+            "spacer {spacer}: declarations were dropped without a ParseIncomplete: {:?}",
+            ex.refs
+                .iter()
+                .map(|r| r.spec.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The same chain, sized so that quadratic lookahead would take minutes.
+#[test]
+fn malformed_declaration_chain_stays_linear() {
+    let mut src = String::from("require('p');\nconst a = b,");
+    for _ in 0..8_000 {
+        src.push_str("x = y const z = w,");
+    }
+    let start = std::time::Instant::now();
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(ex.refs.len(), 1);
+}
+
+/// A file that binds many `stat` results to the same kind-only name, sized so
+/// that scanning the whole file once per binding would take minutes.
+#[test]
+fn many_bound_stat_results_stay_linear() {
+    let mut src = String::from("import fs from 'fs';\n");
+    for i in 0..8_000 {
+        src.push_str(&format!(
+            "function f{i}(p) {{ const st = fs.statSync(p); if (st.isFile()) n++; }}\n"
+        ));
+    }
+    let start = std::time::Instant::now();
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(ex.refs.len(), 8_001);
+    assert!(
+        ex.refs
+            .iter()
+            .skip(1)
+            .all(|r| r.flags.contains(RefFlags::NAMES)),
+        "every bound result observes names only"
+    );
+}
+
+/// One file's answer covers every binding in it, and a binding read for its
+/// contents keeps that one a content read.
+#[test]
+fn each_bound_stat_result_is_classified_on_its_own() {
+    let src = "
+import fs from 'fs';
+function a() { const st = fs.statSync('/a'); return st.isFile(); }
+function b() { const st = fs.lstatSync('/b'); return st.isDirectory(); }
+function c() { const other = fs.statSync('/c'); return other.size; }
+";
+    assert_eq!(
+        fj(src),
+        [
+            "import fs",
+            "fs_read /a optional names",
+            "fs_read /b optional names",
+            "fs_read /c optional",
+        ]
+    );
+}
+
 #[test]
 fn fs_apis_through_bindings() {
     let src = "

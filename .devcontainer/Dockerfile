@@ -1,9 +1,7 @@
 # Local development image for Turborepo.
 #
-# The pinned versions below match the factory image the agents run on
-# (apps/factory/agent/lib/factory-image.ts) and the CI setup actions
-# (.github/actions/setup-*). `apps/factory` has a test that fails when
-# this file drifts from that specification, so update them together.
+# The pinned versions below match the CI setup actions
+# (.github/actions/setup-*). Update them together.
 FROM mcr.microsoft.com/vscode/devcontainers/base:ubuntu-22.04
 
 # Set environment variables
