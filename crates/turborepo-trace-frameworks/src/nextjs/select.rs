@@ -758,6 +758,16 @@ pub fn select_e2e<G: GraphView>(
                         ov.edge(sn, n);
                     }
                 }
+                // The matcher stopped before the rules were followed to the end,
+                // so it does not know which routes the URL reaches. Treat that as
+                // a navigation this selection cannot resolve, whatever the policy,
+                // rather than as a spec that visits no affected route.
+                if m.ambiguities.contains(&Ambiguity::RuleBudget) {
+                    unresolved.push(format!(
+                        "{}: the app's rules branch too much to follow",
+                        v.url
+                    ));
+                }
             }
             let navs = s.visits.iter().any(|v| v.kind.counts_for_completeness());
             if !navs && s.annotation.is_none() {

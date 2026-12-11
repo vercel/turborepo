@@ -528,12 +528,18 @@ impl<'a> Matcher<'a> {
         }
         let mut w = Work::default();
         self.resolve(pat.clone(), soft, 0, &mut w, &mut m);
-        if w.exhausted {
+        m.candidates = if w.exhausted {
+            // The walk stopped before it reached every path the rules lead to, so
+            // the candidates it collected may be missing routes. Every route of
+            // the app is a candidate instead: a consumer that acts on them then
+            // selects too much, never too little.
             m.ambiguities.push(Ambiguity::RuleBudget);
-        }
+            self.table.routes.iter().map(|r| r.id.clone()).collect()
+        } else {
+            w.candidates
+        };
         m.routes.sort();
         m.routes.dedup();
-        m.candidates = w.candidates;
         m.candidates.extend(m.routes.clone());
         m.candidates.sort();
         m.candidates.dedup();
@@ -1048,13 +1054,18 @@ mod tests {
                 .collect(),
             ..NextConfig::default()
         };
-        let m = matched(&config, &page_table(), "/a");
+        let mut table = page_table();
+        table
+            .routes
+            .push(page("page:app/b/page.tsx", vec![Seg::Static("b".into())]));
+        let m = matched(&config, &table, "/a");
         assert!(
             m.ambiguities.contains(&Ambiguity::RuleBudget),
             "{:?}",
             m.ambiguities
         );
-        // However many branches reach the page, the match collects it once.
-        assert_eq!(m.candidates, ["page:app/a/page.tsx"]);
+        // Where the walk stopped early, every route is a candidate: a caller that
+        // acts on candidates may select too much, never too little.
+        assert_eq!(m.candidates, ["page:app/a/page.tsx", "page:app/b/page.tsx"]);
     }
 }
