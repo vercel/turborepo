@@ -101,7 +101,7 @@ impl ArtifactTransport {
     /// lock still records only the declared URL. Construct only after the
     /// setup source preflight passes.
     pub fn new(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         plans: &[ArtifactPlan],
     ) -> Result<Self, Error> {
         let origins: BTreeSet<_> = plans.iter().map(|plan| plan.origin.as_str()).collect();
@@ -110,7 +110,7 @@ impl ArtifactTransport {
             .map(ApprovedOrigin::https)
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::Transport)?;
-        let client = crate::download_client(approved).map_err(Error::Transport)?;
+        let client = policy.client(approved).map_err(Error::Transport)?;
         Ok(Self::with_client(client, None, None))
     }
 
@@ -120,10 +120,10 @@ impl ArtifactTransport {
     /// keeps the declared URLs and every download is still verified against
     /// its locked digest.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &Mirror,
     ) -> Result<Self, Error> {
-        let client = mirror.client().map_err(Error::Transport)?;
+        let client = mirror.client(policy).map_err(Error::Transport)?;
         Ok(Self::with_client(client, None, Some(mirror.base().into())))
     }
 

@@ -69,8 +69,8 @@ impl RustupTransport {
         }
     }
 
-    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
-        let client = crate::download_client([ApprovedOrigin::https(ORIGIN)?])?;
+    pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
+        let client = policy.client([ApprovedOrigin::https(ORIGIN)?])?;
         Ok(Self::new(client, ORIGIN.into()))
     }
 
@@ -78,10 +78,10 @@ impl RustupTransport {
     /// which also becomes the private rustup's `RUSTUP_DIST_SERVER`. No
     /// redirect leaves its origin.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &crate::mirror::Mirror,
     ) -> Result<Self, Error> {
-        Ok(Self::new(mirror.client()?, mirror.base().into()))
+        Ok(Self::new(mirror.client(policy)?, mirror.base().into()))
     }
 
     /// Explicit fixture-only HTTP opt-in; literal loopback IPs only, no env

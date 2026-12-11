@@ -62,18 +62,6 @@ pub mod yarn_provision;
 #[cfg(test)]
 mod test_store;
 
-/// Only the caller can select a cache directory. Never resolve a relative cache
-/// path against an untrusted checkout.
-fn download_client(
-    origins: impl IntoIterator<Item = turborepo_download::ApprovedOrigin>,
-) -> Result<turborepo_download::DownloadClient, turborepo_download::Error> {
-    let client = turborepo_download::DownloadClient::new(origins)?;
-    match std::env::var_os("TURBO_SETUP_DOWNLOAD_CACHE").map(std::path::PathBuf::from) {
-        Some(dir) if dir.is_absolute() => Ok(client.with_cache_dir(dir)),
-        _ => Ok(client),
-    }
-}
-
 /// Locked artifact preparation policy; never changes resolution or health
 /// evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

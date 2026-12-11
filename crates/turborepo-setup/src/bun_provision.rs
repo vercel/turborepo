@@ -145,13 +145,14 @@ pub struct BunTransport {
     origin: String,
 }
 impl BunTransport {
-    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
+    pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         let assets = ASSETS
             .into_iter()
             .map(ApprovedOrigin::https)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            client: crate::download_client([ApprovedOrigin::https(RELEASES)?])?
+            client: policy
+                .client([ApprovedOrigin::https(RELEASES)?])?
                 .with_redirect_origins(assets),
             origin: RELEASES.into(),
         })
@@ -160,11 +161,11 @@ impl BunTransport {
     /// Send the official release paths to a validated mirror base. The mirror
     /// must serve the bytes itself: no redirect leaves its origin.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &crate::mirror::Mirror,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client: mirror.client()?,
+            client: mirror.client(policy)?,
             origin: mirror.base().into(),
         })
     }

@@ -137,12 +137,15 @@ impl Mirror {
         &self.base
     }
 
-    pub(crate) fn client(&self) -> Result<DownloadClient, turborepo_download::Error> {
+    pub(crate) fn client(
+        &self,
+        policy: &crate::source_policy::ToolDownloadPolicy,
+    ) -> Result<DownloadClient, turborepo_download::Error> {
         #[cfg(any(test, feature = "test-support"))]
         if self.loopback {
             return DownloadClient::loopback_http_for_tests(&self.origin);
         }
-        crate::download_client([ApprovedOrigin::https(&self.origin)?])
+        policy.client([ApprovedOrigin::https(&self.origin)?])
     }
 }
 

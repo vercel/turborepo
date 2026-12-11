@@ -54,20 +54,20 @@ pub struct NodeTransport {
     dist: String,
 }
 impl NodeTransport {
-    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
+    pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: crate::download_client([ApprovedOrigin::https("https://nodejs.org")?])?,
+            client: policy.client([ApprovedOrigin::https("https://nodejs.org")?])?,
             dist: "https://nodejs.org/dist".into(),
         })
     }
 
     /// Send the same official requests to a validated `/dist` mirror.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &Mirror,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client: mirror.client()?,
+            client: mirror.client(policy)?,
             dist: mirror.base().into(),
         })
     }

@@ -356,20 +356,20 @@ pub struct PythonTransport {
 }
 
 impl PythonTransport {
-    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
+    pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: crate::download_client([ApprovedOrigin::https(ORIGIN)?])?,
+            client: policy.client([ApprovedOrigin::https(ORIGIN)?])?,
             origin: ORIGIN.into(),
         })
     }
 
     /// Send the official build paths to a validated mirror base.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &crate::mirror::Mirror,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client: mirror.client()?,
+            client: mirror.client(policy)?,
             origin: mirror.base().into(),
         })
     }

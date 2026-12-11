@@ -88,7 +88,7 @@ impl RegistryTransport {
     // public npm or forwards credentials across origins.
     pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: crate::download_client([ApprovedOrigin::https(policy.registry())?])?,
+            client: policy.client([ApprovedOrigin::https(policy.registry())?])?,
             origin: policy.registry().into(),
             mirrored: false,
         })
@@ -96,11 +96,11 @@ impl RegistryTransport {
 
     /// Send the same registry requests to a validated mirror base only.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &Mirror,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client: mirror.client()?,
+            client: mirror.client(policy)?,
             origin: mirror.base().into(),
             mirrored: true,
         })

@@ -5,14 +5,14 @@
 //! No subprocesses or network. Call before constructing transports and before
 //! mutation; recheck if discovery changes before traffic.
 
-#[cfg(any(test, feature = "test-support"))]
-use std::path::PathBuf;
 use std::{
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
+use turborepo_download::{ApprovedOrigin, DownloadClient};
+use turborepo_tool_install::UserStore;
 use turborepo_types::CONFIG_FILES;
 
 use crate::registry_metadata::PUBLIC_NPM_REGISTRY;
@@ -40,13 +40,32 @@ pub enum Error {
 /// Permission to construct tool transports after checking setup policy. Each
 /// transport approves its official origin or an explicitly configured mirror;
 /// this token does not authorize sources from native package-manager config.
-pub struct ToolDownloadPolicy(());
+pub struct ToolDownloadPolicy {
+    downloads: Option<PathBuf>,
+}
 impl ToolDownloadPolicy {
     pub fn inspect(invocation: &Path) -> Result<Self, Error> {
         if !cfg!(any(unix, windows)) {
             return Err(Error::UnsupportedHost);
         }
         inspect_inputs(invocation, None)
+    }
+
+    /// Only provisioning has a validated store. Planning must not populate it.
+    pub fn with_store(mut self, store: &UserStore) -> Self {
+        self.downloads = Some(store.downloads());
+        self
+    }
+
+    pub(crate) fn client(
+        &self,
+        origins: impl IntoIterator<Item = ApprovedOrigin>,
+    ) -> Result<DownloadClient, turborepo_download::Error> {
+        let client = DownloadClient::new(origins)?;
+        Ok(match &self.downloads {
+            Some(dir) => client.with_cache_dir(dir.clone()),
+            None => client,
+        })
     }
 
     pub fn registry(&self) -> &'static str {
@@ -96,7 +115,7 @@ fn inspect_inputs(invocation: &Path, boundary: Option<&Path>) -> Result<ToolDown
             }
         }
     }
-    Ok(ToolDownloadPolicy(()))
+    Ok(ToolDownloadPolicy { downloads: None })
 }
 
 #[derive(Clone)]

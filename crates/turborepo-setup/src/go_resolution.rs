@@ -247,9 +247,9 @@ pub struct GoTransport {
 }
 
 impl GoTransport {
-    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
+    pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: crate::download_client([
+            client: policy.client([
                 ApprovedOrigin::https(METADATA_ORIGIN)?,
                 ApprovedOrigin::https(ARTIFACT_ORIGIN)?,
             ])?,
@@ -262,11 +262,11 @@ impl GoTransport {
     /// `<base>/dl/?mode=json&include=all` and archives at `<base>/go/<file>`.
     /// No redirect leaves its origin.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &crate::mirror::Mirror,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client: mirror.client()?,
+            client: mirror.client(policy)?,
             metadata: mirror.base().into(),
             artifacts: mirror.base().into(),
         })

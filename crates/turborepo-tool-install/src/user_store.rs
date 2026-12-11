@@ -110,6 +110,11 @@ impl UserStore {
         &self.root
     }
 
+    /// Portable downloads are untrusted input, separate from the sealed trees.
+    pub fn downloads(&self) -> PathBuf {
+        self.root.join("downloads")
+    }
+
     /// The directory holding every repository's state.
     pub fn repos(&self) -> PathBuf {
         self.root.join("repos")

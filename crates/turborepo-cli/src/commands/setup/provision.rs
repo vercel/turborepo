@@ -771,7 +771,7 @@ pub(super) fn run(
         };
         check()?;
         snapshot.ensure_current()?;
-        let policy = preflight()?;
+        let policy = preflight()?.with_store(trust.store());
         let fixture = transports.as_mut().and_then(Transports::catalog);
         let (snapshot, tools) =
             super::catalog::resolve(snapshot, request, fixture, &policy, lock_status)?;
@@ -895,7 +895,7 @@ pub(super) fn run(
         desired.iter().filter(|tool| !declared.contains(tool)),
         declared.iter().copied(),
     )?;
-    let policy = preflight()?;
+    let policy = preflight()?.with_store(trust.store());
     let mut transports = transports
         .map(Ok)
         .unwrap_or_else(|| Transports::official(&policy, discovery.policy().mirrors()))?;

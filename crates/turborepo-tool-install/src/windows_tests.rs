@@ -304,6 +304,18 @@ fn a_store_created_under_a_shared_directory_is_private() {
 }
 
 #[test]
+fn restoring_only_downloads_does_not_change_store_trust() {
+    let f = fixture();
+    let downloads = f.store.downloads();
+    fs::create_dir(&downloads).unwrap();
+    icacls(&downloads, USERS_MODIFY);
+    let store = UserStore::at(f.store.root(), f.repo.path()).unwrap();
+    assert_eq!(store, f.store);
+    ensure(&f, Reuse::Sealed, &Cell::new(0));
+    dacl::check(&dacl::open(store.root(), true).unwrap()).unwrap();
+}
+
+#[test]
 fn an_existing_store_others_can_write_is_refused() {
     let shared = tempfile::tempdir().unwrap();
     icacls(shared.path(), USERS_MODIFY);

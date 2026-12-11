@@ -1448,9 +1448,10 @@ pub enum Command {
     /// Windows, setup skips the link when the user cannot create symbolic
     /// links. 'turbo exec --print-env' prints the same environment.
     ///
-    /// In CI, cache the directory that TURBO_TOOL_STORE names, keyed on
-    /// turbo.lock. Setup trusts the tools in a restored store. 'turbo setup
-    /// --check' re-hashes them.
+    /// In CI, cache only the downloads subdirectory of the tool store, keyed
+    /// on turbo.lock. Setup verifies the downloads and installs tools locally.
+    /// On Windows, run 'turbo setup --plan --tools-only --frozen' before
+    /// restoring downloads so setup creates the store with private permissions.
     Setup {
         #[usage(flatten)]
         setup_args: SetupArgs,

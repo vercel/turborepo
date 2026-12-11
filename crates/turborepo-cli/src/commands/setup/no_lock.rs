@@ -65,7 +65,7 @@ pub(super) fn run(
         Ok::<_, Error>(())
     };
     check()?;
-    let policy = preflight()?;
+    let policy = preflight()?.with_store(trust.store());
     let sources = transports.map(Ok).unwrap_or_else(|| {
         provision::Transports::official(&policy, discovery.policy().mirrors())
     })?;

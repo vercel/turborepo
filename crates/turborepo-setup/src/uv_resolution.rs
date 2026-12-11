@@ -138,9 +138,9 @@ pub struct UvTransport {
 }
 
 impl UvTransport {
-    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
+    pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: crate::download_client([ApprovedOrigin::https(uv::ORIGIN)?])?,
+            client: policy.client([ApprovedOrigin::https(uv::ORIGIN)?])?,
             origin: uv::ORIGIN.into(),
             retained: Mutex::default(),
         })
@@ -148,11 +148,11 @@ impl UvTransport {
 
     /// Send the official index and release paths to a validated mirror base.
     pub fn mirrored(
-        _policy: &crate::source_policy::ToolDownloadPolicy,
+        policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &crate::mirror::Mirror,
     ) -> Result<Self, Error> {
         Ok(Self {
-            client: mirror.client()?,
+            client: mirror.client(policy)?,
             origin: mirror.base().into(),
             retained: Mutex::default(),
         })
