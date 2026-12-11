@@ -2607,10 +2607,10 @@ fn tpl_replace(t: &Tpl, from: &str, to: &str, all: bool) -> Tpl {
 }
 
 /// A placeholder needle with an unknown name: `(prefix, suffix)` of `{${key}}`
-/// or `:${key}`.
+/// or `:${key}`. The prefix is never empty.
 fn placeholder_shape(t: &Tpl) -> Option<(String, String)> {
     match t.as_slice() {
-        [Piece::Lit(pre), w, Piece::Lit(suf)] if !matches!(w, Piece::Lit(_)) => {
+        [Piece::Lit(pre), w, Piece::Lit(suf)] if !matches!(w, Piece::Lit(_)) && !pre.is_empty() => {
             Some((pre.clone(), suf.clone()))
         }
         [Piece::Lit(pre), w] if !matches!(w, Piece::Lit(_)) && !pre.is_empty() => {
@@ -2621,8 +2621,12 @@ fn placeholder_shape(t: &Tpl) -> Option<(String, String)> {
 }
 
 /// Replaces every `<pre>name<suf>` placeholder in the known parts of `t` by an
-/// unknown segment part.
+/// unknown segment part. Each iteration advances only past a found prefix, so
+/// an empty one matches at every offset and leaves nothing to substitute.
 fn subst_placeholders(t: &Tpl, pre: &str, suf: &str) -> Tpl {
+    if pre.is_empty() {
+        return t.clone();
+    }
     let mut out = Vec::with_capacity(t.len());
     for p in t {
         let Piece::Lit(l) = p else {
@@ -4371,6 +4375,7 @@ pub fn resolve_chain(f: &JsFile, chain: &[String]) -> (Option<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::SimpleResolver;
 
     fn returns(body: &str) -> Vec<String> {
         let src = format!("export function f(a) {{\n{body}\n}}\n");
@@ -4394,5 +4399,45 @@ mod tests {
         let mut body = "if (a) ".repeat(20_000);
         body.push_str("return '/x';");
         assert!(returns(&body).is_empty());
+    }
+
+    /// The alternatives of the argument of the first call of `needle`.
+    fn alts(path: &str, code: &str, needle: &str) -> Vec<Tpl> {
+        let resolver = SimpleResolver::default();
+        let files = Files::new(&resolver);
+        let f = files.insert(JsFile::parse(Path::new(path), code.as_bytes().to_vec()));
+        let k = (0..f.toks.len())
+            .find(|&k| f.text(k) == needle && f.kind(k + 1) == TokKind::LParen)
+            .expect("the call");
+        let c = f.closer(k + 1).expect("its closer");
+        Eval::new(&files).eval(&f, k + 2, c)
+    }
+
+    /// Regression: the substitution used to loop forever on a receiver that
+    /// does not begin with an identifier character.
+    #[test]
+    fn replace_with_a_lone_unknown_interpolation_is_unknown() {
+        let v = alts(
+            "/app/x.ts",
+            "const u = '/a/b'; sink(u.replace(`${key}`, 'x'))",
+            "sink",
+        );
+        assert!(all_unknown(&v), "{v:?}");
+    }
+
+    #[test]
+    fn replace_with_a_prefixed_unknown_interpolation() {
+        let v = alts(
+            "/app/x.ts",
+            "const u = '/items/:id'; sink(u.replace(`:${key}`, 'x'))",
+            "sink",
+        );
+        let [t] = v.as_slice() else {
+            panic!("one alternative: {v:?}");
+        };
+        assert!(
+            matches!(t.as_slice(), [Piece::Lit(l), Piece::Wild { .. }] if l == "/items/"),
+            "{t:?}"
+        );
     }
 }

@@ -1549,8 +1549,34 @@ fn task_ids_from_dry_run(output: &std::process::Output) -> std::collections::BTr
         .collect()
 }
 
-/// Tasks selected for the last commit by `run --affected` and, with
-/// `filterUsingTasks`, by an explicit `--filter=[HEAD~1]` git range.
+/// Tasks `turbo query affectedTasks` reports for the last commit.
+fn task_ids_from_affected_tasks_query(dir: &Path) -> std::collections::BTreeSet<String> {
+    let tasks = LOCKFILE_SCOPING_TASKS
+        .iter()
+        .map(|task| format!("\"{task}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!(
+        r#"query {{ affectedTasks(base: "HEAD~1", head: "HEAD", tasks: [{tasks}]) {{ items {{ fullName }} }} }}"#
+    );
+    let output = run_turbo(dir, &["query", &query]);
+    assert!(
+        output.status.success(),
+        "query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["data"]["affectedTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["fullName"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Tasks selected for the last commit by `run --affected`, by
+/// `turbo query affectedTasks`, and, with `filterUsingTasks`, by an explicit
+/// `--filter=[HEAD~1]` git range.
 fn lockfile_scoping_selections(
     dir: &Path,
     future_flag: &str,
@@ -1558,14 +1584,17 @@ fn lockfile_scoping_selections(
     let mut affected_args = vec!["run"];
     affected_args.extend(LOCKFILE_SCOPING_TASKS);
     affected_args.extend(["--affected", "--dry=json"]);
-    let mut selections = vec![(
-        "--affected",
-        task_ids_from_dry_run(&run_turbo_with_env(
-            dir,
-            &affected_args,
-            &[("TURBO_SCM_BASE", "HEAD~1"), ("TURBO_SCM_HEAD", "HEAD")],
-        )),
-    )];
+    let mut selections = vec![
+        (
+            "--affected",
+            task_ids_from_dry_run(&run_turbo_with_env(
+                dir,
+                &affected_args,
+                &[("TURBO_SCM_BASE", "HEAD~1"), ("TURBO_SCM_HEAD", "HEAD")],
+            )),
+        ),
+        ("affectedTasks", task_ids_from_affected_tasks_query(dir)),
+    ];
     if future_flag == "filterUsingTasks" {
         let mut filter_args = vec!["run"];
         filter_args.extend(LOCKFILE_SCOPING_TASKS);
@@ -1590,10 +1619,11 @@ fn test_task_level_affected_scopes_lockfile_change_to_resolved_packages() {
         commit_all(dir, "bump b's function-bind");
 
         for (selector, tasks) in lockfile_scoping_selections(dir, future_flag) {
-            // `--affected` adds dependents of affected tasks; a bare git-range
-            // filter selects only the directly affected tasks.
+            // `--affected` and `affectedTasks` add dependents of affected
+            // tasks; a bare git-range filter selects only the directly
+            // affected tasks.
             let expected: &[&str] = match selector {
-                "--affected" => &["a#build", "b#build", "b#lint"],
+                "--affected" | "affectedTasks" => &["a#build", "b#build", "b#lint"],
                 _ => &["b#build", "b#lint"],
             };
             let expected: std::collections::BTreeSet<String> =
@@ -1601,7 +1631,7 @@ fn test_task_level_affected_scopes_lockfile_change_to_resolved_packages() {
             assert_eq!(
                 tasks, expected,
                 "{future_flag} {selector}: a lockfile change resolved to `b` should select only \
-                 `b`'s tasks (and their dependents for --affected)"
+                 `b`'s tasks (and their dependents for --affected and affectedTasks)"
             );
         }
     }

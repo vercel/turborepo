@@ -132,6 +132,11 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         },
         Error::SourcePolicy(_) => SetupFailure::SourcePolicy,
         Error::Activation(error) => activation_failure(error),
+        Error::HostTools(error) => match error {
+            turborepo_setup::host_tools::Error::InvalidEnv
+            | turborepo_setup::host_tools::Error::UnknownTool { .. } => SetupFailure::Request,
+            _ => SetupFailure::Readiness,
+        },
         Error::Dependencies(error) => dependencies_failure(error),
         Error::Storage(_) | Error::Lock(_) => SetupFailure::LockInvalid,
         Error::Reconcile(_) => SetupFailure::Resolution,

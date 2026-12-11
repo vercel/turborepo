@@ -1348,6 +1348,15 @@ mod tests {
         expression
     }
 
+    /// Builds `<a<a<a,...:1>:1>:1>` with `depth` nested converged repetitions.
+    fn nested_converged_repetitions(depth: usize) -> String {
+        let mut expression = String::from("a");
+        for _ in 0..depth {
+            expression = format!("<a{expression}:1>");
+        }
+        expression
+    }
+
     #[test]
     fn build_glob_with_deepest_accepted_nesting() {
         // The outermost expression is one level of the limit.
@@ -1364,9 +1373,29 @@ mod tests {
                 .join(",")
         );
         Glob::new(&wide).unwrap();
-        // Checking nested repetitions costs exponentially more with each level of
-        // nesting, so this stays well short of the limit.
-        Glob::new(&nested_repetitions(8)).unwrap();
+    }
+
+    #[test]
+    fn check_glob_with_nested_repetitions_in_bounded_time() {
+        // Each level of these expressions keeps a literal beside a nested
+        // repetition. Checking a repetition used to query the variance of its
+        // sub-tokens both while coalescing and while aggregating, so the work
+        // doubled with every level of nesting and the deepest expression the
+        // parser accepts took minutes to check. The budget is far above what the
+        // work takes, but far below what it used to.
+        let depth = crate::token::MAX_GLOB_DEPTH - 1;
+        for expression in [
+            nested_repetitions(depth),
+            nested_converged_repetitions(depth),
+        ] {
+            let start = std::time::Instant::now();
+            Glob::new(&expression).unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "checking `{expression}` took {elapsed:?}"
+            );
+        }
     }
 
     #[test]
