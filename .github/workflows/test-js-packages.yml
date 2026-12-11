@@ -47,7 +47,7 @@ jobs:
 
       - name: Set up Turborepo Remote Cache
         if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./.github/actions/setup-remote-cache
+        uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
         with:
           team: ${{ vars.TURBO_TEAM }}
 
