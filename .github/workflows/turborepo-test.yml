@@ -257,11 +257,8 @@ jobs:
             echo "path=${HOME}/.local/share/turborepo/tools" >> "$GITHUB_OUTPUT"
           fi
 
-      # actions/cache does not preserve Windows ACLs, so a restored store fails
-      # turbo setup's DACL check. Windows rebuilds the store on each run.
       - name: Restore managed tool store
         id: tool-store-restore
-        if: runner.os != 'Windows'
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
@@ -269,7 +266,7 @@ jobs:
           restore-keys: |
             turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Normalize restored tool store permissions
+      - name: Normalize restored tool store permissions (Unix)
         if: runner.os != 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
         shell: bash
         run: |
@@ -277,11 +274,27 @@ jobs:
             chmod -R go-w "${{ steps.tool-store.outputs.path }}"
           fi
 
+      # actions/cache does not preserve the store's protected DACL on Windows.
+      # Replace every restored ACL with the principals turbo setup accepts.
+      - name: Normalize restored tool store permissions (Windows)
+        if: runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
+        shell: pwsh
+        run: ./scripts/normalize-tool-store.ps1 "${{ steps.tool-store.outputs.path }}"
+
+      - name: Diagnose managed tools
+        if: runner.os == 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          TURBO_LOG_VERBOSITY: debug
+        run: turbo setup --tools-only --plan
+
       - name: Install managed tools
+        env:
+          TURBO_LOG_VERBOSITY: debug
         run: turbo setup --tools-only
 
       - name: Save managed tool store
-        if: runner.os != 'Windows' && matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
+        if: matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ steps.tool-store.outputs.path }}
