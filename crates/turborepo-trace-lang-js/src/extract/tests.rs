@@ -753,6 +753,50 @@ fn malformed_declaration_chain_stays_linear() {
     assert_eq!(ex.refs.len(), 1);
 }
 
+/// A file that binds many `stat` results to the same kind-only name, sized so
+/// that scanning the whole file once per binding would take minutes.
+#[test]
+fn many_bound_stat_results_stay_linear() {
+    let mut src = String::from("import fs from 'fs';\n");
+    for i in 0..8_000 {
+        src.push_str(&format!(
+            "function f{i}(p) {{ const st = fs.statSync(p); if (st.isFile()) n++; }}\n"
+        ));
+    }
+    let start = std::time::Instant::now();
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(ex.refs.len(), 8_001);
+    assert!(
+        ex.refs
+            .iter()
+            .skip(1)
+            .all(|r| r.flags.contains(RefFlags::NAMES)),
+        "every bound result observes names only"
+    );
+}
+
+/// One file's answer covers every binding in it, and a binding read for its
+/// contents keeps that one a content read.
+#[test]
+fn each_bound_stat_result_is_classified_on_its_own() {
+    let src = "
+import fs from 'fs';
+function a() { const st = fs.statSync('/a'); return st.isFile(); }
+function b() { const st = fs.lstatSync('/b'); return st.isDirectory(); }
+function c() { const other = fs.statSync('/c'); return other.size; }
+";
+    assert_eq!(
+        fj(src),
+        [
+            "import fs",
+            "fs_read /a optional names",
+            "fs_read /b optional names",
+            "fs_read /c optional",
+        ]
+    );
+}
+
 #[test]
 fn fs_apis_through_bindings() {
     let src = "

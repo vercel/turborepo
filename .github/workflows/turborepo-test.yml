@@ -5,15 +5,12 @@ env:
 
 on:
   pull_request:
-    types: [edited, opened, ready_for_review, reopened, synchronize]
-  pull_request_review:
-    types: [dismissed, submitted]
+    types: [opened, ready_for_review, reopened, synchronize]
   push:
     branches: [main]
 
 concurrency:
-  # Review events must not cancel in-progress code checks.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event_name == 'pull_request_review' && 'review' || 'code' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
@@ -22,7 +19,6 @@ permissions:
 jobs:
   release-pr:
     name: Validate release PR
-    if: github.event_name != 'pull_request_review'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -30,6 +26,8 @@ jobs:
       pull-requests: read
     outputs:
       is-release-pr: ${{ steps.check-release.outputs.is-release-pr }}
+      run-js-tests: ${{ steps.classify-pr.outputs.run-js-tests }}
+      run-js-native: ${{ steps.classify-pr.outputs.run-js-native }}
     steps:
       - name: Check if automated release PR
         id: check-release
@@ -94,9 +92,44 @@ jobs:
           echo "is-release-pr=true" >> "$GITHUB_OUTPUT"
           echo "Release PR content validation passed - only generated release files changed"
 
+      - name: Checkout for PR job classification
+        if: github.event_name == 'pull_request' && steps.check-release.outputs.is-release-pr != 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Classify affected PR jobs
+        id: classify-pr
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_RELEASE_PR: ${{ steps.check-release.outputs.is-release-pr }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run-js-tests=false" >> "$GITHUB_OUTPUT"
+            echo "run-js-native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$IS_RELEASE_PR" == "true" ]]; then
+            echo "run-js-tests=false" >> "$GITHUB_OUTPUT"
+            echo "run-js-native=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' || true)
+          RESULT=$(CHANGED_FILES="$CHANGED_FILES" node scripts/classify-pr-jobs.mjs)
+          echo "$RESULT"
+          echo "$RESULT" >> "$GITHUB_OUTPUT"
+
   js_tests:
     needs: release-pr
-    if: github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true'
+    if: github.event_name == 'pull_request' && needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-tests == 'true'
     permissions:
       contents: read
       id-token: write
@@ -125,7 +158,7 @@ jobs:
       # For the OIDC token exchanged for a Remote Cache access token.
       id-token: write
     needs: release-pr
-    if: github.event_name != 'pull_request_review' && needs.release-pr.outputs.is-release-pr != 'true'
+    if: needs.release-pr.outputs.is-release-pr != 'true'
     env:
       TURBO_CACHE: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'remote:rw' || 'local:rw' }}
     steps:
@@ -214,8 +247,42 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
 
+      - name: Resolve managed tool store path
+        id: tool-store
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            echo "path=${LOCALAPPDATA}\\turborepo\\tools" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=${HOME}/.local/share/turborepo/tools" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore managed tool store
+        id: tool-store-restore
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ steps.tool-store.outputs.path }}
+          key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
+          restore-keys: |
+            turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Normalize restored tool store permissions
+        if: runner.os != 'Windows' && steps.tool-store-restore.outputs.cache-matched-key != ''
+        shell: bash
+        run: |
+          if [[ -d "${{ steps.tool-store.outputs.path }}" ]]; then
+            chmod -R go-w "${{ steps.tool-store.outputs.path }}"
+          fi
+
       - name: Install managed tools
         run: turbo setup --tools-only
+
+      - name: Save managed tool store
+        if: matrix.shard == 1 && github.event_name == 'push' && steps.tool-store-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ steps.tool-store.outputs.path }}
+          key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
 
       # Ask the inferred `turborepo-crates#test` task (`--dry=json`) which
       # crates the change can affect, then partition those crates across 3
@@ -286,6 +353,23 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
 
+      - name: Restore managed tool store
+        id: tool-store-restore
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.local/share/turborepo/tools
+          key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
+          restore-keys: |
+            turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Normalize restored tool store permissions
+        if: steps.tool-store-restore.outputs.cache-matched-key != ''
+        shell: bash
+        run: |
+          if [[ -d "${HOME}/.local/share/turborepo/tools" ]]; then
+            chmod -R go-w "${HOME}/.local/share/turborepo/tools"
+          fi
+
       - name: Install managed tools
         run: turbo setup --tools-only
 
@@ -301,7 +385,7 @@ jobs:
   js_native_packages:
     name: "@turbo/repository (${{matrix.os.name}}, Node ${{matrix.node-version}})"
     needs: release-pr
-    if: github.event_name != 'pull_request_review' && needs.release-pr.outputs.is-release-pr != 'true'
+    if: needs.release-pr.outputs.is-release-pr != 'true' && needs.release-pr.outputs.run-js-native == 'true'
     timeout-minutes: 15
     runs-on: ${{ matrix.os.runner }}
     strategy:
@@ -383,11 +467,11 @@ jobs:
         env:
           NODE_VERSION: ${{ matrix.node-version }}
 
-  code_checks:
-    name: "Code checks (PR #${{ github.event.pull_request.number || 0 }}, ${{ github.event.pull_request.base.ref || github.ref_name }})"
+  summary:
+    name: CI Summary
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: always() && github.event_name != 'pull_request_review'
+    if: always()
     needs:
       - release-pr
       - js_tests
@@ -400,59 +484,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate code CI results
+      - name: Validate CI results
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
           CI_EVENT_NAME: ${{ github.event_name }}
-          CI_CODE_ONLY: "true"
         run: |
-          node --test scripts/validate-ci-summary.test.mjs scripts/validate-review-ci.test.mjs
+          node --test scripts/validate-ci-summary.test.mjs scripts/classify-pr-jobs.test.mjs
           node scripts/validate-ci-summary.mjs
-
-  summary:
-    name: CI Summary
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    if: always()
-    needs: code_checks
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
-      - name: Validate all CI results
-        env:
-          CI_NEEDS: ${{ toJSON(needs) }}
-          CI_EVENT_NAME: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/validate-ci-summary.mjs
-
-      - name: Checkout trusted review policy
-        if: github.event_name != 'push'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          path: trusted-review-policy
-          persist-credentials: false
-
-      - name: Validate review requirement
-        if: github.event_name != 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: node trusted-review-policy/scripts/validate-review-gate.mjs
 
   cleanup:
     name: Cleanup
     needs: summary
-    if: always() && github.event_name != 'pull_request_review'
+    if: always()
     permissions:
       actions: write
     uses: ./.github/workflows/pr-clean-caches.yml

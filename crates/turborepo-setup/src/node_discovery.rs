@@ -236,6 +236,59 @@ impl NodeRequirements {
             .chain(&self.policy_sources)
     }
 
+    /// Check whether a host-provided Node satisfies `package.json#engines.node`
+    /// if declared.
+    pub fn matches_engines(&self, version: &Version) -> bool {
+        let release = NodeRelease {
+            version: version.clone(),
+            lts: None,
+        };
+        self.declarations
+            .iter()
+            .filter(|d| {
+                d.source.file == "package.json" && d.source.field.as_deref() == Some("engines.node")
+            })
+            .all(|d| d.matches(&release))
+    }
+
+    /// Check whether a host-provided Node is compatible with the repository's
+    /// locked/declared Node line: major matches `locked` (accepting any patch
+    /// within that major), stable when `locked` is stable, and satisfies
+    /// `engines.node` if present.
+    pub fn matches_host_version(&self, version: &Version, locked: Option<&Version>) -> bool {
+        if !crate::version_request::is_valid_release(version) || !self.matches_engines(version) {
+            return false;
+        }
+        if let Some(locked) = locked {
+            if version.major != locked.major {
+                return false;
+            }
+            if locked.pre.is_empty() && !version.pre.is_empty() {
+                return false;
+            }
+            return true;
+        }
+        let release = NodeRelease {
+            version: version.clone(),
+            lts: None,
+        };
+        let matches = |d: &Declaration| match &d.request {
+            Request::Unconstrained => true,
+            Request::Node | Request::Lts(_) => version.pre.is_empty(),
+            Request::Version(r) => {
+                if let Some(exact) = r.exact_version() {
+                    version.major == exact.major && version.pre.is_empty()
+                } else {
+                    d.matches(&release)
+                }
+            }
+        };
+        let (alternatives, constraints) = self.declarations.split_at(self.runtime_end);
+        !self.declarations.is_empty()
+            && (alternatives.is_empty() || alternatives.iter().any(matches))
+            && constraints.iter().all(matches)
+    }
+
     /// Check a committed pin without refreshing release metadata. LTS channel
     /// identity remains the resolver's responsibility; reject prereleases for
     /// those channels and enforce all statically checkable native constraints.
