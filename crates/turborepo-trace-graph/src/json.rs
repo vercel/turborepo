@@ -101,6 +101,10 @@ struct InUncertainty<'a> {
     effect: Option<Effect>,
     #[serde(default)]
     origin: Option<Origin>,
+    /// The file with the load, for a record that sits on the file which
+    /// supplies its value.
+    #[serde(default)]
+    loading_file: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +215,9 @@ impl<'de> Visitor<'de> for GraphVisitor<'_> {
                         u.effect.unwrap_or(Effect::None),
                         u.origin.unwrap_or(Origin::Unknown),
                     );
+                    if let Some(f) = u.loading_file {
+                        b.loading_file(NodeId(f));
+                    }
                 }))?,
                 Field::Probes => map.next_value_seed(each(|p: InProbe<'de>| {
                     b.probe(NodeId(p.file), &p.path);
@@ -355,6 +362,10 @@ struct OutUncertainty<'a> {
     /// Present when the origin of the unknown value is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
+    /// Present when the record sits on the file that supplies the value of a
+    /// load in another file: the file with the load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loading_file: Option<u32>,
 }
 
 fn out_effect(e: Effect) -> Option<Effect> {
@@ -462,6 +473,7 @@ impl<G: GraphView> Serialize for Export<'_, G> {
                         scope: out_scope(u.scope),
                         effect: out_effect(u.effect),
                         origin: out_origin(u.origin),
+                        loading_file: u.loading_file.map(|f| f.0),
                     })
                 })
             }),
@@ -581,6 +593,7 @@ pub fn write_ndjson<G: GraphView>(
                     scope: out_scope(u.scope),
                     effect: out_effect(u.effect),
                     origin: out_origin(u.origin),
+                    loading_file: u.loading_file.map(|f| f.0),
                 },
             })?;
         }
