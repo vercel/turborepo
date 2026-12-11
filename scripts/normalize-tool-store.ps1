@@ -24,7 +24,12 @@ function Test-PrivatePath {
     if ($parts[0] -eq 'cargo') {
         return $true
     }
-    return $parts[0] -eq 'repos' -and $parts.Count -ge 2
+    if ($parts[0] -ne 'repos') {
+        return $false
+    }
+    # The record directory and its record require an owner-only DACL. The
+    # editor link and any legacy Cargo home below it use the store policy.
+    return $parts.Count -eq 2 -or ($parts.Count -eq 3 -and $parts[2] -eq 'record.json')
 }
 
 function Set-StoreObjectAcl {
