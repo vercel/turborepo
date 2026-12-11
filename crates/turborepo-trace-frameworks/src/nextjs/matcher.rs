@@ -17,7 +17,7 @@
 //! carries an explicit [`Ambiguity`] instead of a silent pick.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -34,6 +34,17 @@ use crate::fsx::PathFsx;
 
 const SENTINEL: &str = "__dtp__";
 const MAX_DEPTH: u32 = 6;
+
+/// How many units of work one match may spend before it stops and reports
+/// [`Ambiguity::RuleBudget`].
+///
+/// [`MAX_DEPTH`] bounds the stack, not the branching: every undecided redirect
+/// resolves its target too, so a config with `n` rules that match one path asks
+/// for `n` resolutions at each of the seven levels. `n` comes from a checkout,
+/// so the walk needs a bound of its own. A real config resolves a handful of
+/// paths per match (one per redirect it follows, doubled when their conditions
+/// are unknown); this only bites on a config built to branch.
+const WORK_BUDGET: u32 = 1024;
 
 /// How many segments a middleware is assumed to put in front of a path at most.
 pub const MAX_PREFIX: usize = 3;
@@ -116,6 +127,9 @@ pub enum Ambiguity {
     },
     /// Not every redirect/rewrite of the config could be read.
     RulesIncomplete,
+    /// The config's rules branch too much to follow: the redirect and rewrite
+    /// walk stopped early, so the result may be missing routes.
+    RuleBudget,
     /// A microfrontends group gated by a flag matched.
     MicrofrontendFlag {
         /// The other app.
@@ -147,6 +161,55 @@ pub struct UrlMatch {
     pub ambiguities: Vec<Ambiguity>,
     /// Rules applied (`redirect:/old/:p`, `rewrite:afterFiles:/a`).
     pub via: Vec<String>,
+}
+
+/// The work one match may spend, shared by every branch of its redirect walk.
+struct Work {
+    /// Rendered path → the shallowest depth it was resolved at. Reaching a path
+    /// again at that depth or deeper finds nothing new: its first visit walked
+    /// what it reaches, with at least as much depth left.
+    seen: HashMap<String, u32>,
+    /// Sound candidate ids, collected once each however many branches reach
+    /// them. A side branch's routes belong here too: their outcome is
+    /// conditional, so they are candidates and never the match's own routes.
+    candidates: Vec<String>,
+    /// The ids `candidates` holds.
+    found: HashSet<String>,
+    /// Units of work left.
+    left: u32,
+    /// The budget ran out somewhere in the walk, so the result is partial.
+    exhausted: bool,
+}
+
+impl Default for Work {
+    fn default() -> Work {
+        Work {
+            seen: HashMap::new(),
+            candidates: Vec::new(),
+            found: HashSet::new(),
+            left: WORK_BUDGET,
+            exhausted: false,
+        }
+    }
+}
+
+impl Work {
+    /// Takes one unit of work; `false` once the budget is spent.
+    fn step(&mut self) -> bool {
+        if self.left == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+
+    /// Adds a route id to the match's candidates unless it is there already.
+    fn candidate(&mut self, id: String) {
+        if self.found.insert(id.clone()) {
+            self.candidates.push(id);
+        }
+    }
 }
 
 /// A matcher over one app.
@@ -463,9 +526,14 @@ impl<'a> Matcher<'a> {
         if !self.config.rules_complete {
             m.ambiguities.push(Ambiguity::RulesIncomplete);
         }
-        self.resolve(pat.clone(), soft, 0, &mut m);
+        let mut w = Work::default();
+        self.resolve(pat.clone(), soft, 0, &mut w, &mut m);
+        if w.exhausted {
+            m.ambiguities.push(Ambiguity::RuleBudget);
+        }
         m.routes.sort();
         m.routes.dedup();
+        m.candidates = w.candidates;
         m.candidates.extend(m.routes.clone());
         m.candidates.sort();
         m.candidates.dedup();
@@ -491,7 +559,7 @@ impl<'a> Matcher<'a> {
         Some(p)
     }
 
-    fn resolve(&self, pat: UrlPat, soft: bool, depth: u32, m: &mut UrlMatch) {
+    fn resolve(&self, pat: UrlPat, soft: bool, depth: u32, w: &mut Work, m: &mut UrlMatch) {
         if depth > MAX_DEPTH {
             m.via.push("rule-loop".into());
             return;
@@ -505,6 +573,13 @@ impl<'a> Matcher<'a> {
             return;
         };
         let rendered = p.render(SENTINEL);
+        if w.seen.get(&rendered).is_some_and(|&d| d <= depth) {
+            return;
+        }
+        if !w.step() {
+            return;
+        }
+        w.seen.insert(rendered.clone(), depth);
         // Microfrontends.
         for o in &self.mfe.others {
             if o.pattern.as_ref().is_some_and(|x| x.is_match(&rendered)) {
@@ -560,13 +635,11 @@ impl<'a> Matcher<'a> {
                         });
                         // Keep the redirect target as a candidate, then go on.
                         let mut side = self.side(m);
-                        self.follow(&dest, soft, depth, &mut side);
-                        m.candidates.extend(side.routes);
-                        m.candidates.extend(side.candidates);
+                        self.follow(&dest, soft, depth, w, &mut side);
                         continue;
                     }
                     m.via.push(format!("redirect:{}", r.source));
-                    self.follow(&dest, soft, depth, m);
+                    self.follow(&dest, soft, depth, w, m);
                     return;
                 }
             }
@@ -579,6 +652,7 @@ impl<'a> Matcher<'a> {
             "beforeFiles",
             &target,
             soft,
+            w,
             m,
         ) {
             Rw::Done => return,
@@ -597,7 +671,7 @@ impl<'a> Matcher<'a> {
                 return;
             }
         }
-        if self.best(&target, true, soft, m) {
+        if self.best(&target, true, soft, w, m) {
             return;
         }
         match self.rewrite(
@@ -606,19 +680,20 @@ impl<'a> Matcher<'a> {
             "afterFiles",
             &target,
             soft,
+            w,
             m,
         ) {
             Rw::Done => return,
             Rw::To(t) => {
                 m.target = t.path_string();
-                if self.best(&t, false, soft, m) {
+                if self.best(&t, false, soft, w, m) {
                     return;
                 }
                 target = t;
             }
             Rw::None => {}
         }
-        if self.best(&target, false, soft, m) {
+        if self.best(&target, false, soft, w, m) {
             return;
         }
         match self.rewrite(
@@ -627,12 +702,13 @@ impl<'a> Matcher<'a> {
             "fallback",
             &target,
             soft,
+            w,
             m,
         ) {
             Rw::Done => {}
             Rw::To(t) => {
                 m.target = t.path_string();
-                self.best(&t, false, soft, m);
+                self.best(&t, false, soft, w, m);
             }
             Rw::None => {}
         }
@@ -650,14 +726,14 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn follow(&self, dest: &str, soft: bool, depth: u32, m: &mut UrlMatch) {
+    fn follow(&self, dest: &str, soft: bool, depth: u32, w: &mut Work, m: &mut UrlMatch) {
         match UrlPat::parse_rendered(dest, SENTINEL) {
             Ok(p) => {
                 if let Origin::Absolute(h) = &p.origin {
                     m.outcome = Outcome::External(h.clone());
                     return;
                 }
-                self.resolve(p, soft, depth + 1, m);
+                self.resolve(p, soft, depth + 1, w, m);
             }
             Err(_) => m.ambiguities.push(Ambiguity::UnsupportedRule {
                 source: dest.to_string(),
@@ -665,6 +741,7 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn rewrite(
         &self,
         rules: &[Rule],
@@ -672,6 +749,7 @@ impl<'a> Matcher<'a> {
         phase: &str,
         target: &UrlPat,
         soft: bool,
+        w: &mut Work,
         m: &mut UrlMatch,
     ) -> Rw {
         let rendered = target.render(SENTINEL);
@@ -704,10 +782,11 @@ impl<'a> Matcher<'a> {
                             source: r.source.clone(),
                         });
                         if !matches!(np.origin, Origin::Absolute(_)) {
+                            if !w.step() {
+                                continue;
+                            }
                             let mut side = self.side(m);
-                            self.best(&np, false, soft, &mut side);
-                            m.candidates.extend(side.routes);
-                            m.candidates.extend(side.candidates);
+                            self.best(&np, false, soft, w, &mut side);
                         }
                         continue;
                     }
@@ -724,7 +803,14 @@ impl<'a> Matcher<'a> {
     }
 
     /// Finds the best routes for `pat`; returns whether something matched.
-    fn best(&self, pat: &UrlPat, static_only: bool, soft: bool, m: &mut UrlMatch) -> bool {
+    fn best(
+        &self,
+        pat: &UrlPat,
+        static_only: bool,
+        soft: bool,
+        w: &mut Work,
+        m: &mut UrlMatch,
+    ) -> bool {
         let routes = &self.table.routes;
         // A route whose first segment is a fixed name other than the pattern's first
         // (fully known) segment cannot match: most routes are ruled out by one
@@ -825,10 +911,12 @@ impl<'a> Matcher<'a> {
         if !static_only && !extra.is_empty() && !pat.open_tail && !pat.is_concrete() {
             m.ambiguities.push(Ambiguity::ParamMayEqualStatic { extra });
         }
-        m.routes
-            .extend(chosen.iter().map(|&i| routes[i].id.clone()));
-        m.candidates
-            .extend(sound.iter().map(|&i| routes[i].id.clone()));
+        for &i in &chosen {
+            m.routes.push(routes[i].id.clone());
+        }
+        for &i in chosen.iter().chain(&sound) {
+            w.candidate(routes[i].id.clone());
+        }
         if !chosen.is_empty() {
             m.outcome = Outcome::Routes;
             true
@@ -844,4 +932,129 @@ enum Rw {
     None,
     To(UrlPat),
     Done,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nextjs::{
+        p2r::PathPattern,
+        routes::{Route, RouteKind},
+    };
+
+    /// A redirect gated on a cookie the request context does not know, so its
+    /// outcome is unknown and both branches are explored.
+    fn rule(source: &str, destination: &str, cookie: &str) -> Rule {
+        Rule {
+            source: source.into(),
+            destination: destination.into(),
+            has: vec![Cond {
+                kind: "cookie".into(),
+                key: Some(cookie.into()),
+                value: None,
+            }],
+            missing: Vec::new(),
+            no_base_path: false,
+            no_locale: false,
+            conditional: false,
+            pattern: PathPattern::new(source).ok(),
+        }
+    }
+
+    fn page(id: &str, segs: Vec<Seg>) -> Route {
+        Route {
+            id: id.into(),
+            router: Router::App,
+            kind: RouteKind::Page,
+            file: "app/page.tsx".into(),
+            dir: "app".into(),
+            segs,
+            pattern: id.into(),
+            slot: None,
+            intercept: None,
+            metadata: false,
+        }
+    }
+
+    fn matched(config: &NextConfig, table: &RouteTable, url: &str) -> UrlMatch {
+        let mfe = Microfrontends::default();
+        let middleware = Middleware::default();
+        let m = Matcher::new(table, config, &mfe, &middleware, None);
+        m.match_str(url)
+            .unwrap_or_else(|e| panic!("{url} is not a URL: {e:?}"))
+    }
+
+    fn page_table() -> RouteTable {
+        RouteTable {
+            routes: vec![page("page:app/a/page.tsx", vec![Seg::Static("a".into())])],
+            app_dir: Some("app".into()),
+            page_exts: vec!["tsx".into()],
+            ..RouteTable::default()
+        }
+    }
+
+    /// Dozens of cookie-gated redirects that point back at the path they
+    /// matched: each path is resolved once, whatever the number of rules
+    /// that reach it.
+    #[test]
+    fn redirect_cycle_terminates() {
+        let config = NextConfig {
+            rules_complete: true,
+            redirects: (0..32)
+                .map(|i| rule("/a", "/a", &format!("c{i}")))
+                .collect(),
+            ..NextConfig::default()
+        };
+        let m = matched(&config, &page_table(), "/a");
+        assert_eq!(m.routes, ["page:app/a/page.tsx"]);
+        assert_eq!(m.candidates, ["page:app/a/page.tsx"]);
+        assert!(
+            m.ambiguities
+                .iter()
+                .any(|a| matches!(a, Ambiguity::ConditionalRule { .. })),
+            "{:?}",
+            m.ambiguities
+        );
+        // The cycle was followed exactly, not cut short by the work budget.
+        assert!(!m.ambiguities.contains(&Ambiguity::RuleBudget));
+    }
+
+    /// An undecided redirect keeps its target's routes as candidates.
+    #[test]
+    fn conditional_redirect_keeps_target_candidates() {
+        let mut table = page_table();
+        table
+            .routes
+            .push(page("page:app/b/page.tsx", vec![Seg::Static("b".into())]));
+        let config = NextConfig {
+            rules_complete: true,
+            redirects: vec![rule("/a", "/b", "c0"), rule("/a", "/b", "c1")],
+            ..NextConfig::default()
+        };
+        let m = matched(&config, &table, "/a");
+        assert_eq!(m.routes, ["page:app/a/page.tsx"]);
+        assert_eq!(m.candidates, ["page:app/a/page.tsx", "page:app/b/page.tsx"]);
+    }
+
+    /// Rules that each add a segment branch at every level. The walk stops at
+    /// the work budget and reports it, rather than asking for a branch per
+    /// rule at each of [`MAX_DEPTH`] levels.
+    #[test]
+    fn branching_rules_report_a_budget() {
+        let config = NextConfig {
+            rules_complete: true,
+            redirects: (0..12)
+                .map(|i| rule("/:p*", &format!("/d{i}/:p*"), &format!("c{i}")))
+                .collect(),
+            ..NextConfig::default()
+        };
+        let m = matched(&config, &page_table(), "/a");
+        assert!(
+            m.ambiguities.contains(&Ambiguity::RuleBudget),
+            "{:?}",
+            m.ambiguities
+        );
+        // However many branches reach the page, the match collects it once.
+        assert_eq!(m.candidates, ["page:app/a/page.tsx"]);
+    }
 }

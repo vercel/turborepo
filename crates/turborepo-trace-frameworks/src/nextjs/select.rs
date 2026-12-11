@@ -739,6 +739,7 @@ pub fn select_e2e<G: GraphView>(
                         Ambiguity::MicrofrontendFlag { app, flag } => {
                             format!("microfrontend-flag: {app}/{flag}")
                         }
+                        Ambiguity::RuleBudget => "rules-budget: the walk stopped early".into(),
                         other => format!("{other:?}").to_ascii_lowercase(),
                     });
                 }
