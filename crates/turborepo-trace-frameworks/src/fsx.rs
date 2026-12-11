@@ -690,9 +690,9 @@ pub fn join_written(base: &Path, rel: &str) -> PathBuf {
         && let Some(fs) = active()
         && let Some(root) = fs.base()
         && let Ok(below) = base.strip_prefix(root)
-        && let [reading] =
+        && let seen =
             turborepo_trace_core::fs::seen_from_elsewhere(Some(below.components().count()), rel)
-                .as_slice()
+        && let [reading] = seen.readings.as_slice()
     {
         return root.join(&reading.rel);
     }
@@ -712,6 +712,7 @@ pub fn readings(spelled: &Path) -> Vec<(PathBuf, String)> {
         return Vec::new();
     };
     turborepo_trace_core::fs::seen_from_elsewhere(None, text)
+        .readings
         .into_iter()
         .map(|e| (root.join(&e.rel), e.sentence(text, &e.rel)))
         .collect()

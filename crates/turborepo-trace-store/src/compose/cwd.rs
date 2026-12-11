@@ -280,7 +280,8 @@ fn join_cwd(cwd: &str, spec: &str) -> Option<String> {
         return None;
     }
     let depth = cwd.split('/').filter(|s| !s.is_empty()).count();
-    match turborepo_trace_core::fs::seen_from_elsewhere(Some(depth), spec).as_slice() {
+    let seen = turborepo_trace_core::fs::seen_from_elsewhere(Some(depth), spec);
+    match seen.readings.as_slice() {
         [reading] => Some(reading.rel.clone()),
         _ => None,
     }
@@ -370,8 +371,9 @@ pub struct CwdDropped {
 
 impl CwdDropped {
     fn new(site: &str, line: u32, spec: &str, dir: &str, at: &str) -> Self {
-        let reading = turborepo_trace_core::fs::seen_from_elsewhere(Some(0), spec);
-        let (names, when) = reading
+        let seen = turborepo_trace_core::fs::seen_from_elsewhere(Some(0), spec);
+        let (names, when) = seen
+            .readings
             .first()
             .map(|e| (e.rel.clone(), e.when.clone()))
             .unwrap_or_default();
@@ -389,8 +391,9 @@ impl CwdDropped {
 
 /// One reading from the root that was not taken, as a sentence for `--explain`.
 fn assumed_sentence(site: &str, line: u32, spec: &str, dir: &str, at: &str) -> String {
-    let reading = turborepo_trace_core::fs::seen_from_elsewhere(Some(0), spec);
-    let (rel, when) = reading
+    let seen = turborepo_trace_core::fs::seen_from_elsewhere(Some(0), spec);
+    let (rel, when) = seen
+        .readings
         .first()
         .map(|e| (e.rel.as_str(), e.when.as_str()))
         .unwrap_or_default();

@@ -984,7 +984,8 @@ impl Graph {
             return Err(format!("glob characters in `{literal}`"));
         }
         let mut out = Vec::new();
-        for e in turborepo_trace_core::fs::seen_from_elsewhere(None, text) {
+        let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
+        for e in seen.readings {
             let known: Vec<&str> = e.rel.split('/').take_while(|c| !c.contains(WILD)).collect();
             if known.is_empty() {
                 continue;
