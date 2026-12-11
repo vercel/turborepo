@@ -786,6 +786,47 @@ fn ambient_npm_configuration_does_not_affect_tool_downloads_or_installed_repeats
 }
 
 #[test]
+fn a_fresh_home_can_install_from_restored_downloads() {
+    let first = Journey::new();
+    let cache = first.home.join("downloads");
+    first
+        .turbo(
+            &first.root,
+            TOOLS_ONLY,
+            &[("TURBO_SETUP_DOWNLOAD_CACHE", cache.to_str().unwrap())],
+        )
+        .succeeds();
+    let requests = first.upstream.origin.requests();
+    assert!(requests.iter().any(|path| path.ends_with(".tar.gz")));
+    assert!(requests.iter().any(|path| path.ends_with(".tgz")));
+
+    let second = Journey::new();
+    let restored = second.home.join("downloads");
+    fs::create_dir(&restored).unwrap();
+    for entry in fs::read_dir(cache).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), restored.join(entry.file_name())).unwrap();
+    }
+    fs::copy(
+        first.root.join("turbo.lock"),
+        second.root.join("turbo.lock"),
+    )
+    .unwrap();
+    drop(first);
+    second
+        .turbo(
+            &second.root,
+            TOOLS_ONLY,
+            &[("TURBO_SETUP_DOWNLOAD_CACHE", restored.to_str().unwrap())],
+        )
+        .succeeds();
+    // The registry still supplies integrity metadata, but neither archive transfers
+    // again.
+    assert_eq!(second.upstream.origin.requests(), ["/pnpm/10.0.0"]);
+    second.build(&second.web, "strict", "24.0.0", &[]);
+}
+
+#[test]
 fn repository_local_cli_pins_after_global_setup() {
     let j = Journey::new();
     let first = j.turbo(&j.root, TOOLS_ONLY, &[]);

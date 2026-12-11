@@ -142,7 +142,7 @@ impl Mirror {
         if self.loopback {
             return DownloadClient::loopback_http_for_tests(&self.origin);
         }
-        DownloadClient::new([ApprovedOrigin::https(&self.origin)?])
+        crate::download_client([ApprovedOrigin::https(&self.origin)?])
     }
 }
 

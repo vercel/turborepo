@@ -134,13 +134,13 @@ pub struct UvTransport {
     // Archive bytes kept by Python resolution's listing download so the same
     // setup run provisions that uv without downloading it again. Taken once
     // and re-verified against the locked digest before use.
-    pub(crate) retained: Mutex<Option<Vec<u8>>>,
+    pub(crate) retained: Mutex<Option<turborepo_download::VerifiedArtifact>>,
 }
 
 impl UvTransport {
     pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: DownloadClient::new([ApprovedOrigin::https(uv::ORIGIN)?])?,
+            client: crate::download_client([ApprovedOrigin::https(uv::ORIGIN)?])?,
             origin: uv::ORIGIN.into(),
             retained: Mutex::default(),
         })

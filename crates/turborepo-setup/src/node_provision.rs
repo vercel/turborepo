@@ -56,7 +56,7 @@ pub struct NodeTransport {
 impl NodeTransport {
     pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: DownloadClient::new([ApprovedOrigin::https("https://nodejs.org")?])?,
+            client: crate::download_client([ApprovedOrigin::https("https://nodejs.org")?])?,
             dist: "https://nodejs.org/dist".into(),
         })
     }
@@ -319,7 +319,7 @@ impl NodePlan {
         Ok(PreparedNode {
             tree,
             tool: self.tool.clone(),
-            downloaded_bytes: bytes.as_bytes().len() as u64,
+            downloaded_bytes: bytes.downloaded_bytes(),
         })
     }
 

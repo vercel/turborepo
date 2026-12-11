@@ -1,5 +1,4 @@
-//! Bounded, in-memory downloads, without extraction, installation, or CLI
-//! wiring.
+//! Bounded downloads with an optional cache for digest-verified artifacts.
 //!
 //! Callers explicitly approve origins and choose byte/time limits per
 //! operation. Metadata is **not verified**: a digest fetched alongside an
@@ -40,7 +39,9 @@
 //! }
 //! ```
 
-use std::{error::Error as StdError, sync::OnceLock, time::Duration};
+mod cache;
+
+use std::{error::Error as StdError, path::PathBuf, sync::OnceLock, time::Duration};
 
 use reqwest::{
     Client, ClientBuilder, StatusCode,
@@ -138,7 +139,7 @@ impl ApprovedOrigin {
 /// Nonzero body-byte limit and a total time budget for every request, retry,
 /// body, and verification of one download.
 /// Payload length is bounded, not total allocator/protocol overhead. Bytes are
-/// buffered in memory, never written to disk; timeouts are not CPU preemption.
+/// buffered in memory. The time budget excludes optional cache I/O.
 #[derive(Clone, Copy)]
 pub struct Limits {
     max_bytes: usize,
@@ -195,6 +196,7 @@ impl ExpectedSha512 {
 }
 
 // One streaming verification state inside the existing transport path.
+#[derive(Clone)]
 enum Verification {
     Sha256(ExpectedSha256, Sha256),
     Sha512(ExpectedSha512, Sha512, Option<ExpectedSha256>),
@@ -235,7 +237,10 @@ impl Verification {
 }
 
 /// Constructed only after successful verification; has no filesystem effects.
-pub struct VerifiedArtifact(Vec<u8>);
+pub struct VerifiedArtifact {
+    bytes: Vec<u8>,
+    downloaded: bool,
+}
 
 impl VerifiedArtifact {
     /// Synchronously verifies local bytes against a mandatory, caller-supplied
@@ -252,7 +257,10 @@ impl VerifiedArtifact {
         if actual != digest.0 {
             return Err(Error::DigestMismatch);
         }
-        Ok(Self(bytes))
+        Ok(Self {
+            bytes,
+            downloaded: false,
+        })
     }
 
     // As with verify_bytes, the caller must bound local input before calling.
@@ -264,21 +272,33 @@ impl VerifiedArtifact {
         let mut verification = Verification::Sha512(digest, Sha512::new(), sha256);
         verification.update(&bytes);
         verification.finish(&bytes)?;
-        Ok(Self(bytes))
+        Ok(Self {
+            bytes,
+            downloaded: false,
+        })
+    }
+
+    /// Body bytes transferred over HTTP, excluding local cache hits.
+    pub fn downloaded_bytes(&self) -> u64 {
+        if self.downloaded {
+            self.bytes.len() as u64
+        } else {
+            0
+        }
     }
 
     // Only verified or pinned bytes can produce this lock-ready artifact
     // identity.
     pub fn sha256_hex(&self) -> String {
-        hex::encode(Sha256::digest(&self.0))
+        hex::encode(Sha256::digest(&self.bytes))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+        self.bytes
     }
 }
 
@@ -298,7 +318,10 @@ impl UnpinnedArtifact {
     /// the bytes are for every later download, not that their publisher is
     /// trustworthy.
     pub fn pin(self) -> (VerifiedArtifact, String) {
-        let artifact = VerifiedArtifact(self.0);
+        let artifact = VerifiedArtifact {
+            bytes: self.0,
+            downloaded: true,
+        };
         let sha256 = artifact.sha256_hex();
         (artifact, sha256)
     }
@@ -331,6 +354,7 @@ pub struct DownloadClient {
     client: Option<Client>,
     origins: Vec<ApprovedOrigin>,
     redirects: Redirects,
+    cache_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -409,6 +433,7 @@ impl DownloadClient {
             client: None,
             origins: origins.into_iter().collect(),
             redirects: Redirects::Approved(Vec::new()),
+            cache_dir: None,
         })
     }
 
@@ -428,7 +453,17 @@ impl DownloadClient {
             client: Some(build(builder)?),
             origins: origins.into_iter().collect(),
             redirects: Redirects::Approved(Vec::new()),
+            cache_dir: None,
         })
+    }
+
+    /// Cache only digest-verified artifacts in a caller-selected directory.
+    /// Every hit is bounded and reverified. Cache failures never prevent a
+    /// download.
+    #[must_use]
+    pub fn with_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.cache_dir = Some(dir);
+        self
     }
 
     /// Follow at most three redirects, each only to one of these exactly
@@ -462,7 +497,8 @@ impl DownloadClient {
     /// this operation does not turn metadata-provided digests into trusted
     /// ones.
     pub async fn read_metadata(&self, url: &str, limits: Limits) -> Result<Vec<u8>, Error> {
-        self.fetch(url, limits, None, Payload::Metadata).await
+        self.fetch(self.approved_url(url)?, limits, None, Payload::Metadata)
+            .await
     }
 
     /// Buffer an artifact that has no digest yet, for a caller that pins the
@@ -492,7 +528,7 @@ impl DownloadClient {
         url: &str,
         limits: Limits,
     ) -> Result<UnpinnedArtifact, Error> {
-        self.fetch(url, limits, None, Payload::Artifact)
+        self.fetch(self.approved_url(url)?, limits, None, Payload::Artifact)
             .await
             .map(UnpinnedArtifact)
     }
@@ -505,14 +541,8 @@ impl DownloadClient {
         digest: ExpectedSha256,
         limits: Limits,
     ) -> Result<VerifiedArtifact, Error> {
-        self.fetch(
-            url,
-            limits,
-            Some(Verification::Sha256(digest, Sha256::new())),
-            Payload::Artifact,
-        )
-        .await
-        .map(VerifiedArtifact)
+        self.verified(url, limits, Verification::Sha256(digest, Sha256::new()))
+            .await
     }
 
     pub async fn download_verified_sha512(
@@ -522,27 +552,64 @@ impl DownloadClient {
         sha256: Option<ExpectedSha256>,
         limits: Limits,
     ) -> Result<VerifiedArtifact, Error> {
-        self.fetch(
+        self.verified(
             url,
             limits,
-            Some(Verification::Sha512(digest, Sha512::new(), sha256)),
-            Payload::Artifact,
+            Verification::Sha512(digest, Sha512::new(), sha256),
         )
         .await
-        .map(VerifiedArtifact)
     }
 
-    async fn fetch(
-        &self,
-        input: &str,
-        limits: Limits,
-        mut verification: Option<Verification>,
-        payload: Payload,
-    ) -> Result<Vec<u8>, Error> {
+    fn approved_url(&self, input: &str) -> Result<Url, Error> {
         let url = parse_url(input)?;
         if !self.origins.iter().any(|origin| origin.0 == url.origin()) {
             return Err(Error::UnapprovedOrigin);
         }
+        Ok(url)
+    }
+
+    async fn verified(
+        &self,
+        input: &str,
+        limits: Limits,
+        verification: Verification,
+    ) -> Result<VerifiedArtifact, Error> {
+        let url = self.approved_url(input)?;
+        let entry = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| cache::Entry::new(dir, &verification));
+        if let Some(entry) = &entry
+            && let Some(artifact) = entry.read(limits, verification.clone()).await
+        {
+            return Ok(artifact);
+        }
+        let bytes = self
+            .fetch(url, limits, Some(verification), Payload::Artifact)
+            .await?;
+        let bytes = if let Some(entry) = entry {
+            tokio::task::spawn_blocking(move || {
+                let _ = entry.write(&bytes);
+                bytes
+            })
+            .await
+            .map_err(|_| Error::RequestFailed)?
+        } else {
+            bytes
+        };
+        Ok(VerifiedArtifact {
+            bytes,
+            downloaded: true,
+        })
+    }
+
+    async fn fetch(
+        &self,
+        url: Url,
+        limits: Limits,
+        mut verification: Option<Verification>,
+        payload: Payload,
+    ) -> Result<Vec<u8>, Error> {
         let deadline = tokio::time::Instant::now()
             .checked_add(limits.timeout)
             .ok_or(Error::InvalidLimits)?;

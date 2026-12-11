@@ -70,7 +70,7 @@ impl RustupTransport {
     }
 
     pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
-        let client = DownloadClient::new([ApprovedOrigin::https(ORIGIN)?])?;
+        let client = crate::download_client([ApprovedOrigin::https(ORIGIN)?])?;
         Ok(Self::new(client, ORIGIN.into()))
     }
 
@@ -255,7 +255,7 @@ impl RustupPlan {
             )
             .await?;
         Ok(Some(PreparedRustup {
-            bytes: bytes.into_bytes(),
+            bytes,
             tool: self.tool.clone(),
         }))
     }
@@ -286,14 +286,14 @@ impl RustupPlan {
 
 /// Verified installer bytes, not yet staged or executed.
 pub struct PreparedRustup {
-    bytes: Vec<u8>,
+    bytes: turborepo_download::VerifiedArtifact,
     tool: Tool,
 }
 
 impl PreparedRustup {
     /// Verified installer bytes transferred for this preparation.
     pub fn downloaded_bytes(&self) -> u64 {
-        self.bytes.len() as u64
+        self.bytes.downloaded_bytes()
     }
 
     /// Staging callback for `SetupSession::ensure`: write the one
@@ -325,7 +325,7 @@ impl PreparedRustup {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
         // Store flushes the complete staged tree before publication.
-        io::Write::write_all(&mut options.open(path)?, &self.bytes)?;
+        io::Write::write_all(&mut options.open(path)?, self.bytes.as_bytes())?;
         Ok(())
     }
 }

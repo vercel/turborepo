@@ -268,7 +268,7 @@ impl UvPlan {
         let bytes = self.fetch(transport).await?;
         let prepared = self.extract(&bytes)?;
         if let Ok(mut retained) = transport.retained.lock() {
-            *retained = Some(bytes.into_bytes());
+            *retained = Some(bytes);
         }
         Ok(prepared)
     }
@@ -279,9 +279,9 @@ impl UvPlan {
         let retained = transport.retained.lock().ok().and_then(|mut r| r.take());
         // Bytes kept for another selection fail verification and are dropped.
         if let Some(bytes) = retained
-            && let Ok(verified) = VerifiedArtifact::verify_bytes(bytes, expected()?)
+            && bytes.sha256_hex().eq_ignore_ascii_case(sha256)
         {
-            return Ok(verified);
+            return Ok(bytes);
         }
         let path = self
             .artifact
@@ -324,9 +324,7 @@ impl UvPlan {
         Ok(PreparedUv {
             tree,
             tool: self.tool.clone(),
-            // Archive bytes retained from resolution were still transferred
-            // during this setup run.
-            downloaded_bytes: bytes.as_bytes().len() as u64,
+            downloaded_bytes: bytes.downloaded_bytes(),
             windows: self.windows,
             entrypoints: self.artifact.executables.clone(),
         })

@@ -110,7 +110,7 @@ impl ArtifactTransport {
             .map(ApprovedOrigin::https)
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::Transport)?;
-        let client = DownloadClient::new(approved).map_err(Error::Transport)?;
+        let client = crate::download_client(approved).map_err(Error::Transport)?;
         Ok(Self::with_client(client, None, None))
     }
 
@@ -330,7 +330,7 @@ impl ArtifactPlan {
     /// must be regular files inside the archive root.
     pub async fn download(&self, transport: &ArtifactTransport) -> Result<PreparedArtifact, Error> {
         let bytes = self.fetch(transport).await?;
-        let downloaded_bytes = bytes.as_bytes().len() as u64;
+        let downloaded_bytes = bytes.downloaded_bytes();
         let prepared = |payload| PreparedArtifact {
             payload,
             tool: self.tool.clone(),

@@ -14,6 +14,7 @@ use tokio::{
 
 use super::*;
 
+mod cache;
 mod redirects;
 mod retries;
 mod sha512;

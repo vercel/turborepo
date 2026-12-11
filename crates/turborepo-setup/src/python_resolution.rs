@@ -358,7 +358,7 @@ pub struct PythonTransport {
 impl PythonTransport {
     pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: DownloadClient::new([ApprovedOrigin::https(ORIGIN)?])?,
+            client: crate::download_client([ApprovedOrigin::https(ORIGIN)?])?,
             origin: ORIGIN.into(),
         })
     }

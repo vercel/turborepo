@@ -88,7 +88,7 @@ impl RegistryTransport {
     // public npm or forwards credentials across origins.
     pub fn official(policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: DownloadClient::new([ApprovedOrigin::https(policy.registry())?])?,
+            client: crate::download_client([ApprovedOrigin::https(policy.registry())?])?,
             origin: policy.registry().into(),
             mirrored: false,
         })
@@ -783,7 +783,7 @@ impl RegistryPlan {
                 Some(self.artifact.sha256_or(Error::InvalidLock)?),
             )
             .await?;
-        let mut downloaded_bytes = bytes.as_bytes().len() as u64;
+        let mut downloaded_bytes = bytes.downloaded_bytes();
         let (tree, native) = match &self.native {
             None => {
                 let executables = &self.artifact.executables;
@@ -810,7 +810,7 @@ impl RegistryPlan {
                             .await?
                     }
                 };
-                downloaded_bytes += bytes.as_bytes().len() as u64;
+                downloaded_bytes += bytes.downloaded_bytes();
                 let native = extract_native(&bytes, name, &self.tool.version, binary)?;
                 (tree, Some((native, binary.clone())))
             }

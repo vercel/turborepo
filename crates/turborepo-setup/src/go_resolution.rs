@@ -249,7 +249,7 @@ pub struct GoTransport {
 impl GoTransport {
     pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
-            client: DownloadClient::new([
+            client: crate::download_client([
                 ApprovedOrigin::https(METADATA_ORIGIN)?,
                 ApprovedOrigin::https(ARTIFACT_ORIGIN)?,
             ])?,

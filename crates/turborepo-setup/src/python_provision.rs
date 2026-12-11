@@ -232,7 +232,7 @@ impl PythonPlan {
             OFFICIAL_ARCHIVE,
         )?;
         Ok(Some(PreparedPython {
-            downloaded_bytes: bytes.as_bytes().len() as u64,
+            downloaded_bytes: bytes.downloaded_bytes(),
             tree,
             tool: self.tool.clone(),
             key: self.key.clone(),

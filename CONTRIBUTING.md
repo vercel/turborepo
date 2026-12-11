@@ -68,6 +68,8 @@ This repository commits `turbo.lock`, so `turbo run` uses the Node.js, pnpm, Rus
 
 Until you run `turbo setup`, `turbo run` exits with `managed setup validation failed`. The pre-push hook runs `turbo run format check:toml`, so `git push` fails the same way.
 
+To reuse tool downloads across fresh installations, [cache the verified downloads](crates/turborepo-setup/README.md) instead of the installed tool store.
+
 ### TLS Implementation
 
 Turborepo uses [`reqwest`](https://docs.rs/reqwest/latest/reqwest/) to make requests to the Remote Cache.

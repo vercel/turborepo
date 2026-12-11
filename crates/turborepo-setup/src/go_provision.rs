@@ -213,7 +213,7 @@ impl GoPlan {
             EXCLUDED,
         )?;
         Ok(PreparedGo {
-            downloaded_bytes: bytes.as_bytes().len() as u64,
+            downloaded_bytes: bytes.downloaded_bytes(),
             tree,
             tool: self.tool.clone(),
         })

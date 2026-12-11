@@ -151,7 +151,7 @@ impl BunTransport {
             .map(ApprovedOrigin::https)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            client: DownloadClient::new([ApprovedOrigin::https(RELEASES)?])?
+            client: crate::download_client([ApprovedOrigin::https(RELEASES)?])?
                 .with_redirect_origins(assets),
             origin: RELEASES.into(),
         })
@@ -342,7 +342,7 @@ impl BunPlan {
             },
         )?;
         Ok(Some(PreparedBun {
-            downloaded_bytes: bytes.as_bytes().len() as u64,
+            downloaded_bytes: bytes.downloaded_bytes(),
             tree,
             tool: self.tool.clone(),
         }))
