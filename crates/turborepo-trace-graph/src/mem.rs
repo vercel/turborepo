@@ -503,8 +503,11 @@ impl GraphBuilder {
                 check(t, "edge target")?;
             }
         }
-        for (f, _) in &self.uncs {
+        for (f, u) in &self.uncs {
             check(*f, "uncertainty")?;
+            if let Some(l) = u.loading_file {
+                check(l, "uncertainty loading file")?;
+            }
         }
         for (f, _) in &self.probes {
             check(*f, "probe")?;
