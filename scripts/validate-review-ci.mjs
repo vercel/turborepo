@@ -6,8 +6,6 @@ import { reviewBaseIdentity } from "./review-base.mjs";
 const WORKFLOW_PATH = ".github/workflows/turborepo-test.yml";
 const POLL_INTERVAL_MS = 15_000;
 const TIMEOUT_MS = 30 * 60 * 1000;
-const FETCH_RETRY_DELAYS_MS = [1_000, 3_000];
-const TRANSIENT_FETCH_STATUSES = new Set([502, 503, 504]);
 const ACTIVE_STATUSES = ["queued", "in_progress", "waiting", "pending", "requested"];
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const nonemptyString = (value) => typeof value === "string" && value.length > 0;
@@ -47,47 +45,21 @@ export async function validateReviewCI({
     return time;
   }
   request ??= async (path) => {
-    for (let attempt = 0; ; attempt += 1) {
-      let response;
-      try {
-        // Never follow payload URLs or redirects, and never use a write API.
-        response = await fetch(`https://api.github.com${path}`, {
-          method: "GET",
-          redirect: "error",
-          signal: AbortSignal.timeout(Math.min(30_000, remaining())),
-          headers: {
-            Accept: "application/vnd.github+json",
-            Authorization: `Bearer ${token}`,
-            "X-GitHub-Api-Version": "2022-11-28",
-          },
-        });
-      } catch (error) {
-        const delay = FETCH_RETRY_DELAYS_MS[attempt];
-        if (
-          error?.name === "TimeoutError" &&
-          delay !== undefined &&
-          deadline - Date.now() > delay
-        ) {
-          await wait(delay);
-          continue;
-        }
-        throw error;
-      }
-      if (response.ok) {
-        return response.json();
-      }
-      const delay = FETCH_RETRY_DELAYS_MS[attempt];
-      if (
-        TRANSIENT_FETCH_STATUSES.has(response.status) &&
-        delay !== undefined &&
-        deadline - Date.now() > delay
-      ) {
-        await response.body?.cancel?.().catch(() => {});
-        await wait(delay);
-        continue;
-      }
+    // Never follow payload URLs or redirects, and never use a write API.
+    const response = await fetch(`https://api.github.com${path}`, {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(Math.min(30_000, remaining())),
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+    if (!response.ok) {
       throw new Error(`GitHub API request failed (${response.status}): ${path}`);
     }
+    return response.json();
   };
   async function github(path) {
     remaining();

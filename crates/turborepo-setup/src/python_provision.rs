@@ -303,8 +303,7 @@ impl PreparedPython {
     /// Unchecked-hash bytecode never consults source mtimes, which neither the
     /// archive nor the copy preserves.
     fn compile_bytecode(&self, installation: &Path) -> io::Result<()> {
-        let mut command = compile_command(installation, &self.interpreter, &self.stdlib);
-        let status = crate::retry_executable_busy(|| command.status())?;
+        let status = compile_command(installation, &self.interpreter, &self.stdlib).status()?;
         if !status.success() {
             return Err(io::Error::other(
                 "the verified Python could not compile its standard library",

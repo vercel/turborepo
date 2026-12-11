@@ -18,7 +18,7 @@ use std::{
 
 #[cfg(not(windows))]
 pub(super) fn status(command: &mut Command) -> io::Result<ExitStatus> {
-    turborepo_setup::retry_executable_busy(|| command.status())
+    command.status()
 }
 
 #[cfg(windows)]

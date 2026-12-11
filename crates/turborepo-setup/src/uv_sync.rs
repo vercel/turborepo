@@ -53,7 +53,7 @@ impl UvSync<'_> {
 
     /// Runs uv with the caller's stdout and stderr.
     pub fn run(&self) -> Result<(), Error> {
-        self.run_with(|command| crate::retry_executable_busy(|| command.status()))
+        self.run_with(Command::status)
     }
 
     /// Runs uv through `status`, which spawns the configured command and

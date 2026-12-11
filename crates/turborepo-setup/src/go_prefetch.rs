@@ -117,7 +117,7 @@ impl Prefetch<'_> {
         if self.offline {
             process.envs(OFFLINE_ENV.iter().copied());
         }
-        let output = crate::retry_executable_busy(|| process.output())?;
+        let output = process.output()?;
         if output.status.success() {
             return Ok(Ok(output));
         }
