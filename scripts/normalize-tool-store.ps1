@@ -14,6 +14,19 @@ $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $allowed = @($sid.Value, $system.Value, $admins.Value)
 
+# The repository record and Cargo homes are private to the current user. Trees,
+# environments, and the store skeleton allow SYSTEM and Administrators too.
+function Test-PrivatePath {
+    param([string] $Path)
+
+    $relative = $Path.Substring($Store.Length).TrimStart('\')
+    $parts = $relative.Split('\')
+    if ($parts[0] -eq 'cargo') {
+        return $true
+    }
+    return $parts[0] -eq 'repos' -and $parts.Count -ge 2
+}
+
 function Set-StoreObjectAcl {
     param(
         [string] $Path,
@@ -30,7 +43,8 @@ function Set-StoreObjectAcl {
     }
 
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($principal in @($sid, $system, $admins)) {
+    $principals = if (Test-PrivatePath $Path) { @($sid) } else { @($sid, $system, $admins) }
+    foreach ($principal in $principals) {
         $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
             $principal,
             [System.Security.AccessControl.FileSystemRights]::FullControl,
@@ -93,8 +107,9 @@ while ($stack.Count -gt 0) {
         continue
     }
     $acl = Get-Acl -LiteralPath $current
+    $expected = if (Test-PrivatePath $current) { @($sid.Value) } else { $allowed }
     $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    if ($owner -notin $allowed) {
+    if ($owner -notin $expected) {
         Write-Host "Unsafe owner on $current for $owner"
         $offenders++
     }
@@ -103,7 +118,7 @@ while ($stack.Count -gt 0) {
             continue
         }
         $aceSid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        if ($aceSid -notin $allowed) {
+        if ($aceSid -notin $expected) {
             Write-Host "Unsafe ACE on $current for $($ace.IdentityReference) ($aceSid)"
             $offenders++
         }
