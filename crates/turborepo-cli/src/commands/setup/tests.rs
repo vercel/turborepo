@@ -374,6 +374,8 @@ mod catalog_tools;
 mod first_lock;
 #[path = "force_tests.rs"]
 mod force;
+#[path = "host_tools_tests.rs"]
+mod host_tools_tests;
 #[path = "managed_exec_tests.rs"]
 mod managed_exec;
 #[path = "managed_run_tests.rs"]
