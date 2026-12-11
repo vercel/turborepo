@@ -1,4 +1,9 @@
-use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use globwalk::{PackageInput, fix_glob_pattern};
 use ignore::WalkBuilder;
@@ -123,43 +128,86 @@ pub(crate) fn hash_discovered_files(
     Ok(hashes)
 }
 
-/// Entry filter for the manual `ignore` walkers that bounds directory links
-/// the same way `globwalk::Settings::follow_links_within_base` does.
+/// The canonical form of `path`, or the path itself when it cannot be resolved.
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The directories a walk of one package enters, and how often.
 ///
 /// A directory link below the walk root is entered only when its logical path
 /// has no `node_modules` component (package managers own those links, and the
 /// lockfile and package graph already capture them), when it resolves inside
 /// the repository and outside Git metadata, and when the walk hasn't already
-/// entered the same target. Without this, pnpm's workspace links make the walk
-/// revisit each dependency once per path through the package graph.
+/// entered the directory it resolves to. Without this, pnpm's workspace links
+/// make the walk revisit each dependency once per path through the package
+/// graph.
+///
+/// The directory a link resolves to is compared against every directory the
+/// walk entered, ordinary ones included. Links to nested ancestors of one
+/// subtree resolve to different targets, so counting link targets alone still
+/// walks that subtree once per link and keeps a copy of its files under each
+/// alias.
+///
+/// A directory reached without a link is walked whatever the walk entered
+/// before it. It is the path the repository holds, `.gitignore` and the cache
+/// key are stated in terms of it, and a link that sorts ahead of it must not
+/// stand in for it.
 ///
 /// `skipped_dir` is pruned along with its contents.
-fn bounded_entry_filter(
-    walk_root: &AbsoluteSystemPath,
-    repo_root: &AbsoluteSystemPath,
-    skipped_dir: Option<AbsoluteSystemPathBuf>,
-) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
-    let walk_root = walk_root.as_std_path().to_owned();
-    let repo_root = std::fs::canonicalize(repo_root.as_std_path())
-        .unwrap_or_else(|_| repo_root.as_std_path().to_owned());
-    let entered = Mutex::new(HashSet::<PathBuf>::new());
-    move |entry| {
+struct BoundedWalk {
+    walk_root: PathBuf,
+    repo_root: PathBuf,
+    skipped_dir: Option<PathBuf>,
+    /// The directory each entered path physically is, so that a directory
+    /// reached without a link costs no resolution.
+    canonical: HashMap<PathBuf, PathBuf>,
+    /// The physical directories those entries were, so that a second route to
+    /// one costs no walk.
+    entered: HashSet<PathBuf>,
+}
+
+impl BoundedWalk {
+    fn new(
+        walk_root: &AbsoluteSystemPath,
+        repo_root: &AbsoluteSystemPath,
+        skipped_dir: Option<AbsoluteSystemPathBuf>,
+    ) -> Self {
+        let walk_root = walk_root.as_std_path().to_owned();
+        let canonical = canonical_or_self(&walk_root);
+        Self {
+            repo_root: canonical_or_self(repo_root.as_std_path()),
+            skipped_dir: skipped_dir.map(|dir| dir.as_std_path().to_owned()),
+            canonical: HashMap::from([(walk_root.clone(), canonical.clone())]),
+            entered: HashSet::from([canonical]),
+            walk_root,
+        }
+    }
+
+    /// Whether the walk may yield `entry`, descending into it when it is a
+    /// directory.
+    fn allows(&mut self, entry: &ignore::DirEntry) -> bool {
         let path = entry.path();
-        if skipped_dir
-            .as_ref()
-            .is_some_and(|dir| path == dir.as_std_path())
-        {
+        if self.skipped_dir.as_deref() == Some(path) {
             return false;
         }
-        let is_dir_link = entry.depth() > 0
-            && entry.path_is_symlink()
-            && entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_dir());
-        if !is_dir_link {
+        let is_dir = entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_dir());
+        if entry.depth() == 0 || !is_dir {
             return true;
         }
-        let in_node_modules = path.strip_prefix(&walk_root).is_ok_and(|relative| {
+        if !entry.path_is_symlink() {
+            let canonical = self.canonical_of(path);
+            self.enter(path, canonical);
+            return true;
+        }
+        self.allows_link(path)
+    }
+
+    /// Whether the walk may enter the directory link `path`.
+    fn allows_link(&mut self, path: &Path) -> bool {
+        let in_node_modules = path.strip_prefix(&self.walk_root).is_ok_and(|relative| {
             relative
                 .components()
                 .any(|component| component.as_os_str() == "node_modules")
@@ -170,7 +218,7 @@ fn bounded_entry_filter(
         let Ok(target) = std::fs::canonicalize(path) else {
             return false;
         };
-        let inside_repo = target.strip_prefix(&repo_root).is_ok_and(|relative| {
+        let inside_repo = target.strip_prefix(&self.repo_root).is_ok_and(|relative| {
             !relative.components().any(|component| {
                 component
                     .as_os_str()
@@ -178,11 +226,39 @@ fn bounded_entry_filter(
                     .is_some_and(turbopath::is_git_metadata_component)
             })
         });
-        inside_repo
-            && entered
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(target)
+        inside_repo && self.enter(path, target)
+    }
+
+    /// Record that the walk entered `path`, which physically is `canonical`,
+    /// and say whether this is the first time it entered that directory.
+    fn enter(&mut self, path: &Path, canonical: PathBuf) -> bool {
+        self.canonical.insert(path.to_owned(), canonical.clone());
+        self.entered.insert(canonical)
+    }
+
+    /// The directory `path` physically is. A directory the walk reaches without
+    /// a link is its parent's directory plus its own name, so only a link pays
+    /// for resolution.
+    fn canonical_of(&self, path: &Path) -> PathBuf {
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(parent, name)| Some(self.canonical.get(parent)?.join(name)))
+            .unwrap_or_else(|| canonical_or_self(path))
+    }
+}
+
+/// The entry filter for the manual `ignore` walker, holding one [`BoundedWalk`]
+/// across the walk's entries.
+fn bounded_entry_filter(
+    walk_root: &AbsoluteSystemPath,
+    repo_root: &AbsoluteSystemPath,
+    skipped_dir: Option<AbsoluteSystemPathBuf>,
+) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
+    let walk = Mutex::new(BoundedWalk::new(walk_root, repo_root, skipped_dir));
+    move |entry| {
+        walk.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .allows(entry)
     }
 }
 
@@ -1402,6 +1478,96 @@ mod tests {
                 .all(|key| !key.as_str().starts_with("src/outside")),
             "links that leave the repository are pruned, got keys: {:?}",
             hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// Links to overlapping ancestors of one subtree are still one traversal of
+    /// it. Every link to a distinct ancestor resolves to a distinct target, so
+    /// deduplicating link targets alone still copies the subtree's files into
+    /// the input set once per link, and a handful of links over a small
+    /// tree retains as many hashes as the tree times the links.
+    #[cfg(unix)]
+    #[test]
+    fn test_overlapping_directory_links_are_entered_once() {
+        let (_tmp, turbo_root) = tmp_dir();
+        // A tree of seven files per package, with six links naming overlapping
+        // ancestors of it: the tree itself, then one level further down per
+        // link. `alias*` sorts before the tree it names and `zalias*` after it,
+        // so one package meets the links first and the other meets the tree
+        // first.
+        let build = |name: &str, tree: &str, link_prefix: &str| {
+            let package = turbo_root.join_components(&["packages", name]);
+            let mut dir = package.join_component(tree);
+            dir.create_dir_all().unwrap();
+            package
+                .join_component("package.json")
+                .create_with_contents("{}")
+                .unwrap();
+            dir.join_component("file0.txt")
+                .create_with_contents("0")
+                .unwrap();
+            for level in 1..=6 {
+                dir = dir.join_component(&format!("level{level}"));
+                dir.create_dir_all().unwrap();
+                dir.join_component(&format!("file{level}.txt"))
+                    .create_with_contents(format!("{level}"))
+                    .unwrap();
+            }
+            let mut target = PathBuf::from(tree);
+            for alias in 0..6 {
+                std::os::unix::fs::symlink(
+                    &target,
+                    package.join_component(&format!("{link_prefix}{alias}")),
+                )
+                .unwrap();
+                target.push(format!("level{}", alias + 1));
+            }
+        };
+        // The paths a package hashes: its tree under each of `roots`, all of
+        // them physically the same files.
+        let expected = |roots: &[&str]| {
+            let mut keys = vec!["package.json".to_owned()];
+            for root in roots {
+                let mut suffix = String::new();
+                for level in 0..=6 {
+                    if level > 0 {
+                        suffix.push_str(&format!("level{level}/"));
+                    }
+                    keys.push(format!("{root}/{suffix}file{level}.txt"));
+                }
+            }
+            keys.sort();
+            keys
+        };
+        let hashed = |name: &str| {
+            let mut keys = get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw(format!("packages/{name}")).unwrap(),
+                &["!**/*.md"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+            .keys()
+            .map(|key| key.as_str().to_owned())
+            .collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+
+        build("links-first", "zdata", "alias");
+        build("tree-first", "adata", "zalias");
+
+        assert_eq!(
+            hashed("links-first"),
+            expected(&["zdata", "alias0"]),
+            "the first link entered copies the tree, the rest add nothing"
+        );
+        assert_eq!(
+            hashed("tree-first"),
+            expected(&["adata"]),
+            "a link to a directory the walk already reached adds nothing"
         );
     }
 
