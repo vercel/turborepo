@@ -200,17 +200,45 @@ fn pattern(toks: &[ArchivedSpecTok]) -> Option<Vec<PatTok>> {
 }
 
 /// Whether `s` is `parts` with each wildcard standing for any text.
+///
+/// The offsets of `s` the parts so far can end at are carried forward as a set,
+/// so each part walks the path once instead of every split of a wildcard being
+/// searched over the parts before it.
 fn wild_match(parts: &[PatTok], s: &str) -> bool {
-    match parts.split_first() {
-        None => s.is_empty(),
-        Some((PatTok::Lit(l), rest)) => s
-            .strip_prefix(l.as_str())
-            .is_some_and(|t| wild_match(rest, t)),
-        Some((PatTok::Wild, [])) => true,
-        Some((PatTok::Wild, rest)) => (0..=s.len())
-            .filter(|&i| s.is_char_boundary(i))
-            .any(|i| wild_match(rest, &s[i..])),
+    let n = s.len();
+    // `reached[i]`: the parts so far match `s[..i]`.
+    let mut reached = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    reached[0] = true;
+    for part in parts {
+        match part {
+            PatTok::Lit(l) => {
+                next.fill(false);
+                for i in 0..=n {
+                    // `i` is a boundary of `s`: an offset is only ever reached by
+                    // matching a literal there, which ends on one.
+                    if reached[i] && s[i..].starts_with(l.as_str()) {
+                        next[i + l.len()] = true;
+                    }
+                }
+            }
+            // A wildcard stands for any text: every boundary at or after one the
+            // parts before it reach.
+            PatTok::Wild => {
+                next.fill(false);
+                let mut seen = false;
+                for i in 0..=n {
+                    seen |= reached[i];
+                    next[i] = seen && s.is_char_boundary(i);
+                }
+            }
+        }
+        std::mem::swap(&mut reached, &mut next);
+        if !reached.contains(&true) {
+            return false;
+        }
     }
+    reached[n]
 }
 
 /// A pattern as text: `./src/*`.
@@ -1122,6 +1150,116 @@ impl Graph {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = dropped;
         (patch, failed)
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{MODULE_EXTS, PatTok, wild_match};
+
+    fn lit(text: &str) -> PatTok {
+        PatTok::Lit(text.to_owned())
+    }
+
+    /// Whether one pattern matches one path, for the shapes a specifier can
+    /// take: a wildcard stands for any text, also across `/`.
+    #[test]
+    fn a_pattern_matches_literals_and_wildcards() {
+        let routes = [
+            lit("routes/"),
+            PatTok::Wild,
+            lit("/"),
+            PatTok::Wild,
+            lit(".tsx"),
+        ];
+        // Pattern, path, and whether the pattern matches the path.
+        let cases: &[(&[PatTok], &str, bool)] = &[
+            (&[lit("a.ts")], "a.ts", true),
+            (&[lit("a.ts")], "a.tsx", false),
+            (&[lit("a.ts")], "", false),
+            (&[lit("")], "", true),
+            (&[PatTok::Wild], "anything", true),
+            (&[PatTok::Wild], "", true),
+            (&[lit("./src/"), PatTok::Wild], "./src/routes", true),
+            (&[lit("./src/"), PatTok::Wild], "./lib/routes", false),
+            (
+                &[lit("src/"), PatTok::Wild, lit(".ts")],
+                "src/a/b/c.ts",
+                true,
+            ),
+            (
+                &[lit("src/"), PatTok::Wild, lit(".ts")],
+                "src/a/b/c.js",
+                false,
+            ),
+            (&routes, "routes/a/b.tsx", true),
+            (&routes, "routes/a/b/c.tsx", true),
+            (&routes, "routes/a/b/c.ts", false),
+            (&[lit("a"), PatTok::Wild, lit("a")], "a", false),
+            (&[lit("a"), PatTok::Wild, lit("a")], "aa", true),
+            (&[lit("a"), PatTok::Wild, lit("a")], "aba", true),
+            (&[lit("a"), PatTok::Wild, lit("a")], "ab", false),
+            // A wildcard splits `s` between characters, never inside one.
+            (&[lit("é"), PatTok::Wild, lit("é")], "é-é", true),
+            (&[lit("é"), PatTok::Wild, lit("é")], "é", false),
+            (&[lit("é"), PatTok::Wild, lit("x")], "éx", true),
+            (&[PatTok::Wild, lit("é")], "aé", true),
+            (&[PatTok::Wild, lit("é")], "aè", false),
+        ];
+        for (parts, s, expected) in cases {
+            assert_eq!(wild_match(parts, s), *expected, "{parts:?} on {s:?}");
+        }
+    }
+
+    /// Paths of files below the directory a pattern starts in, shaped so that a
+    /// form of the pattern fails only at its last literal: repeated `a/`, no
+    /// extension.
+    fn files(files: usize) -> Vec<String> {
+        (0..files).map(|i| "a/".repeat(300 + i) + "a").collect()
+    }
+
+    /// A module pattern with three wildcards and literal text between them
+    /// (`'src/a' + x + 'a' + y + 'a' + z`) is matched against every file below
+    /// its directory, once as written and once for each extension and `index`
+    /// form. Trying every split of every wildcard, and starting over for each
+    /// file, made that cubic in the length of a path.
+    #[test]
+    fn a_pattern_with_wildcards_matches_a_directory_in_bounded_time() {
+        let toks = vec![
+            lit("a"),
+            PatTok::Wild,
+            lit("a"),
+            PatTok::Wild,
+            lit("a"),
+            PatTok::Wild,
+        ];
+        // Every form but the one as written ends in a literal that these paths do
+        // not have.
+        let forms: Vec<Vec<PatTok>> = MODULE_EXTS
+            .iter()
+            .map(|e| (*e).to_owned())
+            .chain(MODULE_EXTS.iter().map(|e| format!("/index{e}")))
+            .map(|tail| {
+                let mut form = toks.clone();
+                form.push(lit(&tail));
+                form
+            })
+            .collect();
+        let paths = files(8);
+        let start = Instant::now();
+        for rel in &paths {
+            for form in &forms {
+                assert!(!wild_match(form, rel), "{form:?} on {rel:?}");
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "matching {} path(s) took {elapsed:?}",
+            paths.len()
+        );
     }
 }
 
