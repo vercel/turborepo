@@ -50,6 +50,19 @@ const MAX_LEN: usize = 200;
 /// Maximum path arguments emitted per file.
 const MAX_PER_FILE: usize = 256;
 
+/// The spans of the references the file already records, indexed for "is this
+/// argument already read" queries.
+///
+/// The query runs once per candidate argument, so it must not walk the list of
+/// references, which is why the spans are indexed up front (see
+/// [`Recognizer::deep_path_args`]).
+struct Covered {
+    /// Reference starts, ascending.
+    starts: Vec<u32>,
+    /// `reach[i]` is the largest end among the spans `0..=i`.
+    reach: Vec<u32>,
+}
+
 /// Whether `s` is written as a relative file path: `./` or `../` first, name
 /// characters only, and an extension on the last segment.
 pub(super) fn shape(s: &[u8]) -> bool {
@@ -115,6 +128,32 @@ fn tracked_module(m: &str) -> bool {
             | "vitest"
             | "@jest/globals"
     )
+}
+
+impl Covered {
+    /// Indexes the spans of the references the file already records.
+    fn new(spans: impl Iterator<Item = Span>) -> Self {
+        let mut spans: Vec<Span> = spans.collect();
+        spans.sort_unstable_by_key(|s| s.start);
+        let mut starts = Vec::with_capacity(spans.len());
+        let mut reach = Vec::with_capacity(spans.len());
+        let mut farthest = 0;
+        for s in spans {
+            starts.push(s.start);
+            farthest = farthest.max(s.end);
+            reach.push(farthest);
+        }
+        Self { starts, reach }
+    }
+
+    /// Whether some recorded reference contains `span`: one that starts at or
+    /// before `span.start` and ends at or after `span.end`. Among the
+    /// references that start early enough, the one that reaches farthest is the
+    /// only one that can cover the span, so `reach` is all the query needs.
+    fn covers(&self, span: Span) -> bool {
+        let before = self.starts.partition_point(|&s| s <= span.start);
+        before > 0 && self.reach[before - 1] >= span.end
+    }
 }
 
 impl<'s> Recognizer<'s, '_> {
@@ -194,7 +233,7 @@ impl<'s> Recognizer<'s, '_> {
         if imports.is_empty() {
             return;
         }
-        let covered: Vec<Span> = self.ex.refs.iter().map(|r| r.span).collect();
+        let covered = Covered::new(self.ex.refs.iter().map(|r| r.span));
         let mut sites: Vec<(Span, &'s str)> = Vec::new();
         for k in 2..toks.len().saturating_sub(1) {
             let t = &toks[k];
@@ -213,7 +252,7 @@ impl<'s> Recognizer<'s, '_> {
             let Some(content) = t.literal_content(src) else {
                 continue;
             };
-            if !shape(content) || covered.iter().any(|c| c.start <= t.start && t.end <= c.end) {
+            if !shape(content) {
                 continue;
             }
             // The callee: `root`, `root.a.b`, with `root` an import of an untracked module.
@@ -242,7 +281,14 @@ impl<'s> Recognizer<'s, '_> {
             let Ok(spec) = std::str::from_utf8(content) else {
                 continue;
             };
-            sites.push((t.span(), spec));
+            // Last: this is the only step that costs more than a constant, and
+            // the arguments of a tracked module (`fs.readFileSync('./x')`) are
+            // the common case that rejects before it.
+            let span = t.span();
+            if covered.covers(span) {
+                continue;
+            }
+            sites.push((span, spec));
             if sites.len() >= MAX_PER_FILE {
                 break;
             }
@@ -282,7 +328,7 @@ impl<'s> Recognizer<'s, '_> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::{Base, RefKind};
+    use turborepo_trace_core::{Base, RefKind, Span};
 
     use crate::{
         extract::{ScanOptions, scan_named},
@@ -414,5 +460,72 @@ mod tests {
         ] {
             assert!(assets(src).is_empty(), "{src}: {:?}", assets(src));
         }
+    }
+
+    /// The shape the quadratic report measured: every `readFileSync` records a
+    /// reference, and every argument is a candidate. `tracked_module` rejects
+    /// each candidate before the coverage query, so the file costs a constant
+    /// per call. Sized so that scanning every span per call takes minutes.
+    #[test]
+    fn covered_arguments_stay_linear() {
+        let mut src = String::from("import fs from 'node:fs';\n");
+        for _ in 0..200_000 {
+            src.push_str("fs.readFileSync('./a.json');\n");
+        }
+        let start = std::time::Instant::now();
+        let ex = scan_named(
+            src.as_bytes(),
+            Dialect::TS,
+            ScanOptions::default(),
+            Some("main.test.ts"),
+        );
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        // One reference per call, plus the import, and no path argument: the
+        // main pass reads the arguments of `fs`.
+        assert_eq!(ex.refs.len(), 200_001);
+        assert!(ex.refs.iter().all(|r| r.kind != RefKind::Asset));
+    }
+
+    /// A read records a reference over the whole call, and it covers an
+    /// argument nested inside it: `fs.readFileSync(load('./a.json'))` records a
+    /// read, and `load` is an untracked import, so the literal reaches the
+    /// coverage query and is covered. Those records are not capped per file, so
+    /// a file of them asks the query once per call against every record. Sized
+    /// so that scanning every record per call takes minutes.
+    #[test]
+    fn nested_covered_arguments_stay_linear() {
+        let mut src = String::from("import fs from 'node:fs';\nimport { load } from 'pkg';\n");
+        for _ in 0..200_000 {
+            src.push_str("fs.readFileSync(load('./a.json'));\n");
+        }
+        let start = std::time::Instant::now();
+        let ex = scan_named(
+            src.as_bytes(),
+            Dialect::TS,
+            ScanOptions::default(),
+            Some("main.js"),
+        );
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        // Two imports and one read per call, and no path argument: every
+        // argument is covered by the read it sits in.
+        assert_eq!(ex.refs.len(), 200_002);
+        assert!(ex.refs.iter().all(|r| r.kind != RefKind::Asset));
+    }
+
+    /// A recorded reference covers an argument when it starts at or before it
+    /// and ends at or after it, whatever order the references arrived in.
+    #[test]
+    fn coverage_is_by_containment() {
+        let recorded = [Span::new(40, 50), Span::new(10, 30), Span::new(20, 60)];
+        let covered = super::Covered::new(recorded.into_iter());
+        // Ends at the end of the reference that reaches farthest.
+        assert!(covered.covers(Span::new(55, 60)));
+        // Inside a reference recorded after one that starts earlier and ends sooner.
+        assert!(covered.covers(Span::new(45, 50)));
+        // Starts inside a reference but ends past every one that starts before it.
+        assert!(!covered.covers(Span::new(25, 61)));
+        // Before every reference.
+        assert!(!covered.covers(Span::new(0, 5)));
+        assert!(!super::Covered::new(std::iter::empty::<Span>()).covers(Span::new(0, 0)));
     }
 }

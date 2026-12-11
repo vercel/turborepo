@@ -304,7 +304,7 @@ fn locked_selections_must_satisfy_declarations_and_official_shapes() {
     assert_eq!(
         plan.inventory_tool().executables["rustc"],
         turborepo_tool_install::Export::Launch(turborepo_tool_install::Launch {
-            program: rustc,
+            program: turborepo_tool_install::LaunchProgram::Tree(rustc),
             args: Vec::new(),
             dyld_fallback: Some("toolchains/1.99.0-aarch64-apple-darwin/lib".into()),
         })
