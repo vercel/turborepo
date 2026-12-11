@@ -2716,42 +2716,216 @@ snapshots:
         ];
 
         for (after, expected) in cases {
-            let tempdir = tempfile::tempdir().unwrap();
-            setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
-            fs::write(
-                tempdir.path().join("package.json"),
-                r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
-            )
-            .unwrap();
-            let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-            let root_package_json =
-                PackageJson::load(&root.join_component("package.json")).unwrap();
-
-            fs::write(tempdir.path().join("pnpm-lock.yaml"), &base).unwrap();
-            let previous = PackageManager::Pnpm9
-                .read_lockfile(&root, &root_package_json)
-                .unwrap();
-
-            fs::write(tempdir.path().join("pnpm-lock.yaml"), &after).unwrap();
-            let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
-            assert!(
-                !graph.lockfile().unwrap().global_change(previous.as_ref()),
-                "override changes must not be global:\n{after}"
-            );
-            let mut changed = graph
-                .changed_packages_from_lockfile(previous.as_ref())
-                .unwrap()
-                .into_iter()
-                .map(|change| change.package.name)
-                .collect::<Vec<_>>();
-            changed.sort();
-
             assert_eq!(
-                changed,
+                pnpm_v9_changed_packages(&base, &after),
                 expected
                     .into_iter()
                     .map(PackageName::from)
                     .collect::<Vec<_>>(),
+                "{after}"
+            );
+        }
+    }
+
+    // The workspaces `changed_packages_from_lockfile` reports, sorted, when the
+    // lockfile_aware_caching fixture's pnpm v9 lockfile changes from `before`
+    // to `after`.
+    fn pnpm_v9_changed_packages(before: &str, after: &str) -> Vec<PackageName> {
+        let tempdir = tempfile::tempdir().unwrap();
+        setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
+        fs::write(
+            tempdir.path().join("package.json"),
+            r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
+        )
+        .unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let root_package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
+
+        fs::write(tempdir.path().join("pnpm-lock.yaml"), before).unwrap();
+        let previous = PackageManager::Pnpm9
+            .read_lockfile(&root, &root_package_json)
+            .unwrap();
+
+        fs::write(tempdir.path().join("pnpm-lock.yaml"), after).unwrap();
+        let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
+        assert!(
+            !graph.lockfile().unwrap().global_change(previous.as_ref()),
+            "override changes must not be global:\n{after}"
+        );
+        let names = |changes: Vec<ExternalDependencyChange>| {
+            let mut names = changes
+                .into_iter()
+                .map(|change| change.package.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let changed = names(
+            graph
+                .changed_packages_from_lockfile(previous.as_ref())
+                .unwrap(),
+        );
+        // Comparing two refs' lockfiles directly must agree with comparing
+        // against the checkout.
+        let between_refs = names(
+            graph
+                .changed_packages_from_lockfile_snapshots(
+                    AnchoredSystemPath::new("pnpm-lock.yaml").unwrap(),
+                    before.as_bytes(),
+                    after.as_bytes(),
+                    |path| fs::read(path.as_std_path()).ok(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(between_refs, changed, "comparing refs:\n{after}");
+        changed
+    }
+
+    // `a` reaches both `inner@1.0.0` and `inner@2.0.0` no matter which one
+    // `mid` gets, so moving `mid` between them leaves `a`'s package set as is.
+    // `b` reaches `inner` but not `mid`. `root` is the root importer's entry
+    // and `mid_dependency` is `mid`'s single dependency line.
+    fn pnpm_v9_lockfile_with_installed_override(
+        overrides: &str,
+        root: &str,
+        mid_dependency: &str,
+    ) -> String {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{overrides}importers:
+
+  .:{root}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@1.0.0:
+    resolution: {{integrity: sha512-inner-1}}
+
+  inner@2.0.0:
+    resolution: {{integrity: sha512-inner-2}}
+
+  mid@1.0.0:
+    resolution: {{integrity: sha512-mid}}
+
+  other@1.0.0:
+    resolution: {{integrity: sha512-other}}
+
+snapshots:
+
+  function-bind@1.1.1:
+    dependencies:
+      inner: 1.0.0
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: 1.0.0
+      mid: 1.0.0
+      other: 1.0.0
+
+  inner@1.0.0: {{}}
+
+  inner@2.0.0: {{}}
+
+  mid@1.0.0:
+    dependencies:
+      {mid_dependency}
+
+  other@1.0.0:
+    dependencies:
+      inner: 2.0.0
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_override_to_installed_version_affects_consumers() {
+        let lockfile = pnpm_v9_lockfile_with_installed_override;
+        let no_root = " {}";
+        let root_with_has_symbols = "\n    devDependencies:\n      has-symbols:\n        \
+                                     specifier: ^1.0.3\n        version: 1.0.3";
+        // (lockfile before, lockfile after the override change, expected
+        // changed workspaces): a scoped override that rewires `mid` to an
+        // installed `inner` affects the workspace that reaches `mid`, also
+        // when the root reaches it or the override is an `npm:` alias, and an
+        // unscoped override affects every workspace that reaches its target.
+        let cases = [
+            (
+                lockfile("", no_root, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  mid>inner: 2.0.0\n\n",
+                    no_root,
+                    "inner: 2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile("", root_with_has_symbols, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  mid>inner: 2.0.0\n\n",
+                    root_with_has_symbols,
+                    "inner: 2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile(
+                    "overrides:\n  mid>alias: npm:inner@1.0.0\n\n",
+                    no_root,
+                    "alias: inner@1.0.0",
+                ),
+                lockfile(
+                    "overrides:\n  mid>alias: npm:inner@2.0.0\n\n",
+                    no_root,
+                    "alias: inner@2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile("", no_root, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  '@scope/x@^1>mid@>=1': 1.0.0\n  function-bind@^1: 1.1.1\n\n",
+                    no_root,
+                    "inner: 1.0.0",
+                ),
+                vec!["b"],
+            ),
+        ];
+        for (before, after, expected) in cases {
+            let expected = expected
+                .into_iter()
+                .map(PackageName::from)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                pnpm_v9_changed_packages(&before, &after),
+                expected,
+                "{after}"
+            );
+            assert_eq!(
+                pnpm_v9_changed_packages(&after, &before),
+                expected,
                 "{after}"
             );
         }

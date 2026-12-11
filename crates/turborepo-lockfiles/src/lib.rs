@@ -96,6 +96,17 @@ pub struct Package {
     pub version: String,
 }
 
+/// A dependency override rule that differs between two lockfiles, e.g. an
+/// entry added to, removed from, or changed in pnpm's `overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangedOverride {
+    /// The package whose dependency the rule rewires, for a scoped rule such
+    /// as `parent>target`. `None` means it applies to every dependent.
+    pub parent: Option<String>,
+    /// The package the rule rewires.
+    pub target: String,
+}
+
 /// A workspace linked by the lockfile as a dependency of a single consumer
 /// workspace (for example, when a registry package's dependency resolves to
 /// a local workspace).
@@ -248,6 +259,21 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// setting changes where it is safer to view everything as changed rather
     /// than try to understand the change.
     fn global_change(&self, other: &dyn Lockfile) -> bool;
+
+    /// Override rules that differ between `previous` and this lockfile.
+    ///
+    /// An override can rewire a dependency to a version the lockfile already
+    /// installs elsewhere, so no workspace's set of resolved packages changes
+    /// even though which copy a package gets did. Callers use these rules to
+    /// find the workspaces that may be affected anyway.
+    fn changed_overrides(&self, _previous: &dyn Lockfile) -> Vec<ChangedOverride> {
+        Vec::new()
+    }
+
+    /// The package name a lockfile key refers to, when the format encodes one.
+    fn package_name<'a>(&self, _key: &'a str) -> Option<&'a str> {
+        None
+    }
 
     /// Return any turbo version found in the lockfile
     ///
