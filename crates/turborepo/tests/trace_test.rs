@@ -2236,6 +2236,107 @@ fn a_base_that_moved_on_is_compared_at_the_merge_base() {
     assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[JEST_GREET]);
 }
 
+/// A base commit that is in the clone without its tree (a shallow or partial
+/// clone): the changes cannot be read, so every test is selected, and the
+/// command says so on stderr in every output format, with what to do about
+/// it. `--json` carries the same sentence, and `--explain` fails with it.
+#[cfg(unix)]
+#[test]
+fn a_base_without_its_tree_selects_every_test_and_says_why() {
+    let dir = fixture("trace_jest");
+    let rev = |name: &str| {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", name])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output).trim().to_owned()
+    };
+    let (base, tree) = (rev("HEAD"), rev("HEAD^{tree}"));
+    edit_mul(dir.path());
+    git(dir.path(), &["commit", "--quiet", "-am", "mul"]);
+    // The commit object stays, its root tree goes.
+    let object = dir
+        .path()
+        .join(".git/objects")
+        .join(&tree[..2])
+        .join(&tree[2..]);
+    fs::remove_file(&object).unwrap_or_else(|e| panic!("{}: {e}", object.display()));
+
+    let all = [JEST_GREET, JEST_TOTAL, JEST_ADD, JEST_MUL];
+    let said = |err: &str| {
+        let line = err
+            .lines()
+            .find(|line| line.starts_with("turbo trace: every test is selected: "))
+            .unwrap_or_else(|| panic!("no line says that every test is selected:\n{err}"));
+        assert!(line.contains("the changes cannot be read"), "{line}");
+        assert!(line.contains("shallow or partial clone"), "{line}");
+        assert!(line.contains("git fetch origin <base>"), "{line}");
+    };
+    // Text: every test on stdout, the reason on stderr.
+    let output = trace(dir.path(), &["affected", "--base", &base]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).lines().collect::<Vec<_>>(), all);
+    said(&stderr(&output));
+    // `--json`: the reason of each item, and stderr.
+    let output = trace(dir.path(), &["affected", "--base", &base, "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    said(&stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), all.len(), "{json}");
+    for item in items {
+        assert_eq!(item["reason"]["__typename"], "AllTestsChanged", "{item}");
+        let description = item["reason"]["description"].as_str().unwrap();
+        assert!(description.contains("shallow or partial clone"), "{item}");
+        assert!(!description.contains('\n'), "{item}");
+    }
+    // `--for-runners`: `runAll`, and stderr.
+    let output = trace(dir.path(), &["affected", "--base", &base, "--for-runners"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    said(&stderr(&output));
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["runAll"], true, "{doc}");
+    // A filter that leaves no test to list (`--tests` of a runner the
+    // repository does not use): `runAll` still makes a runner run everything,
+    // so stderr still says why.
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--base",
+            &base,
+            "--tests",
+            "gotest",
+            "--for-runners",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["runAll"], true, "{doc}");
+    assert_eq!(doc["files"], serde_json::json!([]), "{doc}");
+    said(&stderr(&output));
+    // `--explain`: an error with the same sentence.
+    let output = trace(
+        dir.path(),
+        &["affected", "--base", &base, "--explain", JEST_ADD],
+    );
+    assert!(!output.status.success());
+    let err = stderr(&output).replace("\n  | ", " ").replace('\n', " ");
+    assert!(err.contains("the changes cannot be read"), "{err}");
+    assert!(err.contains("partial clone"), "{err}");
+
+    // A selection that is not of every test says nothing of the kind.
+    let output = trace(dir.path(), &["affected", "--base", "HEAD"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("every test is selected"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// The configuration `turbo trace` ships in, in a pull request's CI run: no
 /// debug variable, the base from GitHub Actions (`GITHUB_BASE_REF`) resolved by
 /// turbo's SCM layer and compared at the merge base, the caches in the user's

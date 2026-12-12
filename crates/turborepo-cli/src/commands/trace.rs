@@ -107,6 +107,16 @@ fn uncovered_text(tests: &AffectedTests) -> String {
         .collect()
 }
 
+/// Why every test is selected, when that is so, for stderr: a selection of
+/// everything looks like any other in the output, and a base that cannot be
+/// read (a shallow clone) selects everything on every run.
+fn all_tests_text(tests: &AffectedTests) -> String {
+    tests
+        .all_tests_reason()
+        .map(|why| format!("turbo trace: every test is selected: {}\n", one_line(why)))
+        .unwrap_or_default()
+}
+
 /// `text` with its control characters escaped: a name from the repository
 /// stays on its line of the output.
 fn one_line(text: &str) -> String {
@@ -327,6 +337,8 @@ async fn run_inner(
                     return Ok(0);
                 }
                 let tests = turborepo_trace::affected(&repo, &request)?;
+                // In every output format: stdout stays the selection.
+                turborepo_stdio::stderr!("{}", all_tests_text(&tests));
                 let rendered = if args.json {
                     affected_json(&tests)?
                 } else if args.for_runners {
@@ -400,6 +412,7 @@ mod tests {
                 description: "runs\rpytest".into(),
             }],
             run_all: false,
+            run_all_reason: None,
             run_whole: vec![],
             unselected: vec![],
             items: vec![],
@@ -414,6 +427,7 @@ mod tests {
         AffectedTests {
             uncovered_tasks: vec![],
             run_all: false,
+            run_all_reason: None,
             run_whole: vec!["packages/c/".into()],
             unselected: vec!["packages/a/other.test.ts".into()],
             items: vec![
@@ -483,6 +497,24 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_of_every_test_says_why_on_one_line() {
+        let mut tests = sample();
+        assert_eq!(all_tests_text(&tests), "");
+        tests.run_all = true;
+        tests.run_all_reason = Some("the changes cannot be read:\nfatal".into());
+        for item in &mut tests.items {
+            item.reason = Reason::AllTestsChanged {
+                description: "the changes cannot be read:\nfatal".into(),
+            };
+        }
+        let line = "turbo trace: every test is selected: the changes cannot be read:\\nfatal\n";
+        assert_eq!(all_tests_text(&tests), line);
+        // A filter that leaves no test to list: a runner still runs everything.
+        tests.items.clear();
+        assert_eq!(all_tests_text(&tests), line);
+    }
+
+    #[test]
     fn text_is_one_path_per_line() {
         assert_eq!(
             affected_text(&sample()),
@@ -493,6 +525,7 @@ mod tests {
                 items: vec![],
                 uncovered_tasks: vec![],
                 run_all: false,
+                run_all_reason: None,
                 run_whole: vec![],
                 unselected: vec![],
             }),

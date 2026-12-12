@@ -107,6 +107,10 @@ pub struct AffectedTests {
     /// Whether every test is selected (each item is
     /// [`Reason::AllTestsChanged`]).
     pub run_all: bool,
+    /// Why every test is selected, when `run_all` is set. It is kept apart
+    /// from `items`: the output filter and `--tests` can leave no item, and
+    /// a runner still runs everything.
+    pub run_all_reason: Option<String>,
     /// The directories of the packages of `uncovered_tasks`, as prefixes of
     /// paths relative to the repository root (`packages/legacy/`; empty: the
     /// root package, so every path), sorted.
@@ -118,6 +122,17 @@ pub struct AffectedTests {
 }
 
 impl AffectedTests {
+    /// Why every test is selected, when that is so ([`run_all`]): the
+    /// description of [`Reason::AllTestsChanged`], for a line on stderr. A
+    /// base whose objects are not in the clone says so here. It does not
+    /// depend on an item being listed: `--for-runners` tells a runner to run
+    /// everything also when the filter leaves no test to list.
+    ///
+    /// [`run_all`]: AffectedTests::run_all
+    pub fn all_tests_reason(&self) -> Option<&str> {
+        self.run_all_reason.as_deref().filter(|_| self.run_all)
+    }
+
     /// turbo's `--exit-code` contract: 0 when nothing must run, 1 when a test
     /// is selected or a task must run whole (errors are 2, from the caller).
     pub fn exit_code(&self) -> i32 {
@@ -362,6 +377,36 @@ fn scm_changes(
     Ok(changed)
 }
 
+/// What git says when an object a commit names is not in the clone: the
+/// commit is there and its tree or a file of it is not (a shallow clone cut
+/// below it, a partial clone that cannot fetch).
+const MISSING_OBJECT: &[&str] = &[
+    "unable to read tree",
+    "bad tree object",
+    "unable to read",
+    "missing blob",
+    "missing tree",
+    "bad object",
+    "could not get object info",
+    "promisor remote",
+];
+
+/// Why the changes cannot be read, from the error `e` of the SCM layer: one
+/// line, and for objects that are missing from the clone what to do about it.
+/// Every test is selected then, on every run, until the base can be read.
+fn unreadable_changes(e: &str) -> String {
+    let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = e.to_lowercase();
+    let hint = if MISSING_OBJECT.iter().any(|m| lower.contains(m)) {
+        ": an object of the base commit is not in this clone, as in a shallow or partial clone; \
+         fetch the base commit with its files (`git fetch origin <base>`, or `fetch-depth: 0` with \
+         actions/checkout) to select tests again"
+    } else {
+        ""
+    };
+    format!("the changes cannot be read: {e}{hint}")
+}
+
 /// The `SCM::changed_files` queries [`affected`] and [`explain`] make for
 /// `changes`, for `RunBuilder::prefetch_changed_files`: started while turbo
 /// builds its package graph, the git scans overlap the build, and the
@@ -436,11 +481,7 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
         Changes::Scm { base, head } => {
             match scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
                 Ok(changed) => changed,
-                Err(e) => {
-                    return Ok(Selection::Unknown(format!(
-                        "the changes cannot be read: {e}"
-                    )));
-                }
+                Err(e) => return Ok(Selection::Unknown(unreadable_changes(&e))),
             }
         }
     };
@@ -654,6 +695,7 @@ fn report(
         items,
         uncovered_tasks: uncovered,
         run_all: all.is_some(),
+        run_all_reason: all.map(str::to_owned),
         run_whole,
         unselected,
     }
@@ -740,7 +782,8 @@ fn explained_changes(
             .map(|_| ())
             .map_err(|e| {
                 Error::Failed(format!(
-                    "the changes cannot be read: {e} (every test is selected)"
+                    "{} (every test is selected)",
+                    unreadable_changes(&e)
                 ))
             }),
     }
