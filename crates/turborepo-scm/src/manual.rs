@@ -1852,6 +1852,49 @@ mod tests {
         assert_eq!(before, hashed(), "an ignored alias leaves the hashes alone");
     }
 
+    /// A `.gitignore` rule hiding a directory on the alias route hides the file
+    /// the exclusion dropped inside it, so a change to the file leaves the
+    /// package's hashes alone.
+    #[cfg(unix)]
+    #[test]
+    fn test_recovered_alias_honors_an_ignored_directory() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_components(&["adata", "sub"]);
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/zalias/sub/\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/sub/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        let mut keys: Vec<_> = before.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [".gitignore", "zalias"],
+            "a file inside an ignored directory is not read"
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_eq!(before, hashed(), "an ignored directory leaves the hashes alone");
+    }
+
     /// Two links to the same directory are both pruned. When `.gitignore` hides
     /// the dropped file under the first alias, the walk must still read it
     /// through the second, or an edit to the file would leave the hashes alone.
