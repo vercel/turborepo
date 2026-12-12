@@ -3,6 +3,7 @@ use std::{
     fmt,
     ops::Deref,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use camino::{Utf8Component, Utf8Components, Utf8Path, Utf8PathBuf};
@@ -18,6 +19,19 @@ impl TryFrom<&str> for AnchoredSystemPathBuf {
     type Error = PathError;
 
     fn try_from(path: &str) -> Result<Self, Self::Error> {
+        let path = Utf8Path::new(path);
+        if path.is_absolute() {
+            return Err(PathError::NotRelative(path.to_string()));
+        }
+
+        Ok(AnchoredSystemPathBuf(path.into()))
+    }
+}
+
+impl FromStr for AnchoredSystemPathBuf {
+    type Err = PathError;
+
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
         let path = Utf8Path::new(path);
         if path.is_absolute() {
             return Err(PathError::NotRelative(path.to_string()));

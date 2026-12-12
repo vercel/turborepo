@@ -2060,71 +2060,6 @@ pub(crate) fn required_literal(pattern: &str) -> Option<&str> {
         .max_by_key(|s| s.len())
 }
 
-#[cfg(test)]
-mod listing_tests {
-    use super::*;
-
-    #[test]
-    fn task_pseudo_paths() {
-        // A membership hub named after a `.dockerignore` exclude, a task, a part.
-        for p in [
-            "/r/services/svc-a/#members:{services/svc-a/app,services/svc-a/app/**} \
-             !{**/node_modules,**/node_modules/**}",
-            "/r/#members:**",
-            "/r/apps/web/#task:apps/web#build",
-            "/r/apps/web/#docker:apps/web/Dockerfile#builder",
-            "/r/packages/ui/#tsc:packages/ui/tsconfig.json",
-        ] {
-            assert!(is_task_pseudo_path(Path::new(p)), "{p}");
-        }
-        // Real files, also below node_modules and with a `#` in a name.
-        for p in [
-            "/r/node_modules/pkg/index.js",
-            "/r/src/#private/x.js",
-            "/r/docs/c#/notes.md",
-            "/r/src/#",
-        ] {
-            assert!(!is_task_pseudo_path(Path::new(p)), "{p}");
-        }
-    }
-
-    #[test]
-    fn literals() {
-        assert_eq!(required_literal("**/__mocks__/**"), Some("__mocks__"));
-        assert_eq!(required_literal("**/*.snap"), Some(".snap"));
-        assert_eq!(required_literal("*.{js,ts}"), None);
-        assert_eq!(required_literal("**"), None);
-        assert_eq!(required_literal("a.test.ts.snap"), Some("a.test.ts.snap"));
-    }
-
-    #[test]
-    fn listing_with_prefilter() {
-        let d = tempfile::tempdir().unwrap();
-        for f in [
-            "a/__mocks__/x.js",
-            "a/b/__mocks__/y.js",
-            "a/b/z.js",
-            "__mocks__/r.js",
-            "c.snap",
-            "a/d.snap",
-        ] {
-            let p = d.path().join(f);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, "").unwrap();
-        }
-        let fs = DirCache::new();
-        assert_eq!(
-            membership_listing(&fs, d.path(), "**/__mocks__/**"),
-            ["__mocks__/r.js", "a/__mocks__/x.js", "a/b/__mocks__/y.js"]
-        );
-        assert_eq!(
-            membership_listing(&fs, d.path(), "**/*.snap"),
-            ["a/d.snap", "c.snap"]
-        );
-        assert_eq!(membership_listing(&fs, d.path(), "*.snap"), ["c.snap"]);
-    }
-}
-
 /// One first-party package's state during a build.
 struct PkgState {
     def: PackageDef,
@@ -4546,4 +4481,69 @@ fn is_vendored_third_party(cx: &Cx, rel: &str) -> bool {
             .environment_roots()
             .iter()
             .any(|r| r.name.starts_with("python:") && abs.starts_with(&r.path))
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn task_pseudo_paths() {
+        // A membership hub named after a `.dockerignore` exclude, a task, a part.
+        for p in [
+            "/r/services/svc-a/#members:{services/svc-a/app,services/svc-a/app/**} \
+             !{**/node_modules,**/node_modules/**}",
+            "/r/#members:**",
+            "/r/apps/web/#task:apps/web#build",
+            "/r/apps/web/#docker:apps/web/Dockerfile#builder",
+            "/r/packages/ui/#tsc:packages/ui/tsconfig.json",
+        ] {
+            assert!(is_task_pseudo_path(Path::new(p)), "{p}");
+        }
+        // Real files, also below node_modules and with a `#` in a name.
+        for p in [
+            "/r/node_modules/pkg/index.js",
+            "/r/src/#private/x.js",
+            "/r/docs/c#/notes.md",
+            "/r/src/#",
+        ] {
+            assert!(!is_task_pseudo_path(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn literals() {
+        assert_eq!(required_literal("**/__mocks__/**"), Some("__mocks__"));
+        assert_eq!(required_literal("**/*.snap"), Some(".snap"));
+        assert_eq!(required_literal("*.{js,ts}"), None);
+        assert_eq!(required_literal("**"), None);
+        assert_eq!(required_literal("a.test.ts.snap"), Some("a.test.ts.snap"));
+    }
+
+    #[test]
+    fn listing_with_prefilter() {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            "a/__mocks__/x.js",
+            "a/b/__mocks__/y.js",
+            "a/b/z.js",
+            "__mocks__/r.js",
+            "c.snap",
+            "a/d.snap",
+        ] {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let fs = DirCache::new();
+        assert_eq!(
+            membership_listing(&fs, d.path(), "**/__mocks__/**"),
+            ["__mocks__/r.js", "a/__mocks__/x.js", "a/b/__mocks__/y.js"]
+        );
+        assert_eq!(
+            membership_listing(&fs, d.path(), "**/*.snap"),
+            ["a/d.snap", "c.snap"]
+        );
+        assert_eq!(membership_listing(&fs, d.path(), "*.snap"), ["c.snap"]);
+    }
 }

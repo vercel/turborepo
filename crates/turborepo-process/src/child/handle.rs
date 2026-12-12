@@ -365,14 +365,10 @@ fn descendant_pids(root_pid: libc::pid_t) -> Vec<libc::pid_t> {
 pub(crate) fn is_pid_alive(pid: libc::pid_t) -> bool {
     let result = unsafe { libc::kill(pid, 0) };
     let exists = result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if !exists {
-        return false;
+    cfg_select! {
+        target_os = "linux" => exists && !is_zombie(pid),
+        _ => exists,
     }
-    #[cfg(target_os = "linux")]
-    if is_zombie(pid) {
-        return false;
-    }
-    true
 }
 
 impl ChildHandle {

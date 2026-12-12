@@ -1730,7 +1730,7 @@ impl<'a> Cx<'a, '_> {
                 if !c
                     .arguments
                     .iter()
-                    .any(|a| a.as_expression().is_some_and(&is))
+                    .any(|a| a.as_expression().is_some_and(is))
                 {
                     return false;
                 }

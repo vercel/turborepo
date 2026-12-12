@@ -6,7 +6,7 @@
 //! For more, see the [LSP specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
 //! as well as the architecture documentation in `packages/turbo-vsc`.
 
-#![feature(box_patterns)]
+#![feature(deref_patterns)]
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
@@ -434,7 +434,9 @@ impl LanguageServer for Backend {
 
             let daemon = match daemon {
                 Ok(daemon) => daemon,
-                Err(DaemonConnectorError::Handshake(box DaemonError::VersionMismatch(message))) => {
+                Err(DaemonConnectorError::Handshake(
+                    deref!(DaemonError::VersionMismatch(message)),
+                )) => {
                     self.client
                         .show_message(
                             MessageType::ERROR,
