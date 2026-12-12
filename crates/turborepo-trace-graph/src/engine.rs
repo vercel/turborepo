@@ -365,7 +365,16 @@ impl<'g, G: GraphView> Engine<'g, G> {
     // ---------------------------------------------------------------------------------
 
     fn closure(&self, adj: &Adjacency, seeds: &NodeSet, depth: Option<u32>) -> NodeSet {
-        let filter = self.opts.traversal;
+        self.closure_over(adj, seeds, depth, self.opts.traversal)
+    }
+
+    fn closure_over(
+        &self,
+        adj: &Adjacency,
+        seeds: &NodeSet,
+        depth: Option<u32>,
+        filter: EdgeFilter,
+    ) -> NodeSet {
         let all = filter.is_all();
         let mut out = seeds.clone();
         let mut q = self.take_queue();
@@ -398,6 +407,14 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// Transitive dependents of `x` (including `x`), up to `depth` edges.
     pub fn rdeps(&self, x: &NodeSet, depth: Option<u32>) -> NodeSet {
         self.closure(self.reverse(), x, depth)
+    }
+
+    /// [`Engine::rdeps`] without `TYPE_ONLY` edges: the dependents as
+    /// [`Engine::affected_with`] sees them for an entry whose runner
+    /// transpiles file by file.
+    pub fn runtime_rdeps(&self, x: &NodeSet) -> NodeSet {
+        let filter = self.opts.traversal.without_flags(RefFlags::TYPE_ONLY);
+        self.closure_over(self.reverse(), x, None, filter)
     }
 
     /// Multi-source BFS over `adj` from `seeds`, recording in `parent` the node

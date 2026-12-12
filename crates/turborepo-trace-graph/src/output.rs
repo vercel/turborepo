@@ -540,6 +540,36 @@ pub fn elsewhere_steps<G: GraphView>(g: &G, witness: &[NodeId]) -> Vec<String> {
     out
 }
 
+/// The base of a record that says a tsconfig extends a package that is not
+/// there (``tsconfig base `@acme/tsconfig/base.json` not found``): the task
+/// could not read what the base sets (`include`, `exclude`, the emit
+/// directories), so it reads its whole package.
+pub fn missing_tsconfig_base(detail: &str) -> Option<&str> {
+    let (_, rest) = detail.split_once("tsconfig base `")?;
+    rest.strip_suffix("` not found")
+}
+
+/// For the tasks on a chain that read their whole package because a tsconfig
+/// base is not there ([`missing_tsconfig_base`]): what to say about the step.
+pub fn missing_base_steps<G: GraphView>(g: &G, witness: &[NodeId]) -> Vec<String> {
+    let mut out = Vec::new();
+    for &n in witness {
+        for u in g.uncertainties(n) {
+            if let Some(base) = missing_tsconfig_base(u.detail) {
+                let step = format!(
+                    "{} reads its whole package: tsconfig base `{base}` not found (run after an \
+                     install)",
+                    g.path(n)
+                );
+                if !out.contains(&step) {
+                    out.push(step);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// One readable line per affected or unknown entry, such as
 /// `affected test/b.test.ts: modified src/a.ts → src/b.ts → test/b.test.ts`. A
 /// step through a path that leaves the repository by the way it is written says
@@ -558,7 +588,8 @@ pub fn write_affected_explain<G: GraphView>(
             crate::change::Verdict::Unknown => "unknown",
             crate::change::Verdict::Unaffected => "unaffected",
         };
-        let steps = elsewhere_steps(g, &e.witness);
+        let mut steps = elsewhere_steps(g, &e.witness);
+        steps.extend(missing_base_steps(g, &e.witness));
         let steps = match steps.is_empty() {
             true => String::new(),
             false => format!(" ({})", steps.join("; ")),
