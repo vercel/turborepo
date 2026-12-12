@@ -118,10 +118,21 @@ impl PackageJson {
     pub fn dependencies_with_kind(
         &self,
     ) -> impl Iterator<Item = (&String, &String, DependencyKind)> + '_ {
+        // npm lets an `optionalDependencies` entry override a same-named
+        // `dependencies` entry (Yarn applies optional dependencies last for the
+        // same reason), so the optional declaration is the effective one.
+        // Consumers keep the first declaration of a name, so drop the shadowed
+        // entry here instead of letting it win classification and resolution.
+        let shadowed_by_optional = |name: &String| {
+            self.optional_dependencies
+                .as_ref()
+                .is_some_and(|optional| optional.contains_key(name))
+        };
         let normal = self
             .dependencies
             .iter()
             .flatten()
+            .filter(move |entry| !shadowed_by_optional(entry.0))
             .map(|(name, version)| (name, version, DependencyKind::Production));
         let optional = self
             .optional_dependencies

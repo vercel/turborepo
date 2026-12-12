@@ -9,8 +9,9 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     io::Write,
+    path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -37,6 +38,39 @@ use turborepo_repository::{
 use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 
 use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
+
+fn gitignore_walk(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .parents(true)
+        .require_git(false)
+        .follow_links(false);
+    builder
+}
+
+fn declaration_gitignore(
+    root: &AbsoluteSystemPath,
+) -> Result<impl Fn(&Path) -> bool + Sync, Error> {
+    // The resolver returns canonical paths, including for cross-package aliases.
+    let root = root.to_realpath()?;
+    let matchers = OnceLock::new();
+    Ok(move |path: &Path| {
+        let Ok(relative) = path.strip_prefix(root.as_std_path()) else {
+            return false;
+        };
+        matchers
+            .get_or_init(|| Mutex::new(gitignore_walk(root.as_std_path()).build_matchers()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .any(|matcher| matcher.matched(relative, false).is_ignore())
+    })
+}
 
 #[derive(Clone)]
 pub struct PackageScope<'a> {
@@ -259,8 +293,8 @@ pub enum BoundariesDiagnostic {
     },
     #[error("ambient module matching work limit exceeded in package `{package}`")]
     #[help(
-        "reduce wildcard declarations or import specifiers; unchecked wildcard matches are treated \
-         as undeclared dependencies"
+        "reduce wildcard declarations or import specifiers; unchecked wildcard matches are \
+         treated as undeclared dependencies"
     )]
     AmbientMatchingLimit { package: PackageName },
     #[error("failed to parse file {0}: {1}")]
@@ -605,6 +639,7 @@ impl BoundariesChecker {
             .map(|scope| (scope.name, scope.name_source, scope.directory))
             .collect();
 
+        let is_gitignored = declaration_gitignore(ctx.repo_root)?;
         let progress = if show_progress {
             turborepo_stdio::stdoutln!("Checking packages...");
             ProgressBar::new(packages_to_check.len() as u64)
@@ -630,6 +665,7 @@ impl BoundariesChecker {
                             *package_name_source,
                             package_directory,
                             &rules_map,
+                            &is_gitignored,
                             &global_implicit_dependencies,
                             &workspace_packages,
                         );
@@ -665,12 +701,14 @@ impl BoundariesChecker {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_package<G, T>(
         ctx: &BoundariesContext<'_, G, T>,
         package_name: &PackageName,
         package_name_source: Option<&Spanned<()>>,
         package_directory: &turbopath::AnchoredSystemPath,
         tag_rules: &Option<ProcessedRulesMap>,
+        is_gitignored: &(dyn Fn(&Path) -> bool + Sync),
         global_implicit_dependencies: &HashMap<String, Spanned<()>>,
         workspace_packages: &HashSet<PackageName>,
     ) -> Result<BoundariesResult, Error>
@@ -686,6 +724,7 @@ impl BoundariesChecker {
             ctx,
             package_name,
             package_directory,
+            is_gitignored,
             &implicit_dependencies,
             global_implicit_dependencies,
             workspace_packages,
@@ -714,6 +753,7 @@ impl BoundariesChecker {
         ctx: &BoundariesContext<'_, G, T>,
         package_name: &PackageName,
         package_directory: &turbopath::AnchoredSystemPath,
+        is_gitignored: &(dyn Fn(&Path) -> bool + Sync),
         implicit_dependencies: &HashMap<String, Spanned<()>>,
         global_implicit_dependencies: &HashMap<String, Spanned<()>>,
         workspace_packages: &HashSet<PackageName>,
@@ -756,15 +796,7 @@ impl BoundariesChecker {
         };
 
         if !files.is_empty() {
-            let unignored_files = ignore::WalkBuilder::new(package_root.as_std_path())
-                .hidden(false)
-                .ignore(false)
-                .git_ignore(true)
-                .git_exclude(true)
-                .git_global(true)
-                .parents(true)
-                .require_git(false)
-                .follow_links(false)
+            let unignored_files = gitignore_walk(package_root.as_std_path())
                 .build()
                 .filter_map(|entry| match entry {
                     Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
@@ -779,7 +811,10 @@ impl BoundariesChecker {
 
         // We assume the tsconfig.json is at the root of the package
         let tsconfig_path = package_root.join_component("tsconfig.json");
-        let resolver = PackageResolver::new(tsconfig_path.exists().then(|| tsconfig_path.as_ref()));
+        let resolver = PackageResolver::new(
+            tsconfig_path.exists().then(|| tsconfig_path.as_ref()),
+            is_gitignored,
+        );
 
         let mut not_supported_extensions = HashSet::new();
 
@@ -869,7 +904,7 @@ impl BoundariesChecker {
         package_root: &AbsoluteSystemPath,
         file_path: &AbsoluteSystemPath,
         dependency_locations: DependencyLocations<'_>,
-        resolver: &PackageResolver,
+        resolver: &PackageResolver<'_>,
     ) -> Result<(Vec<BoundariesDiagnostic>, Vec<String>), Error> {
         // Read the file once and share it across every diagnostic it
         // produces. Each emitted error keeps an Arc clone instead of a fresh

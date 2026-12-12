@@ -304,6 +304,53 @@ fn a_store_created_under_a_shared_directory_is_private() {
 }
 
 #[test]
+fn restored_trees_inherit_the_private_store_and_rebuild_local_shims() {
+    let source = fixture();
+    ensure(&source, Reuse::Sealed, &Cell::new(0));
+    let shared = tempfile::tempdir().unwrap();
+    icacls(shared.path(), USERS_MODIFY);
+    let repo = tempfile::tempdir().unwrap();
+    let path = shared.path().join("store");
+    // The locked plan creates the store before the cache extracts any files.
+    UserStore::at(&path, repo.path()).unwrap();
+    let old = source.store.sealed_tree(&tool()).unwrap().unwrap();
+    let root = path.join(old.strip_prefix(source.store.root()).unwrap());
+    fs::create_dir_all(root.join("bin")).unwrap();
+    // Extract bytes, not the source runner's ownership or links.
+    for name in ["resource", "bin/tool.exe"] {
+        fs::write(root.join(name), fs::read(old.join(name)).unwrap()).unwrap();
+    }
+    fs::write(
+        root.with_file_name("seal.json"),
+        fs::read(old.with_file_name("seal.json")).unwrap(),
+    )
+    .unwrap();
+    drop(source);
+
+    let store = UserStore::at(&path, repo.path()).unwrap();
+    let selection = Selection::new(vec![tool()]).unwrap();
+    let session = store.begin_setup(repo.path(), Reuse::Verified).unwrap();
+    let ensured = session
+        .ensure(
+            &selection,
+            |_, _| panic!("restaged a restored tool"),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let activation = store
+        .activate(&repo.path().canonicalize().unwrap(), &ensured.env)
+        .unwrap();
+    store.check(&selection).unwrap();
+    assert!(
+        Command::new(activation.bin().join("tool.exe"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn an_existing_store_others_can_write_is_refused() {
     let shared = tempfile::tempdir().unwrap();
     icacls(shared.path(), USERS_MODIFY);
