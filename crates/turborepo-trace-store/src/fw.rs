@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-21";
+pub const INTEGRATION_VERSION: &str = "frameworks-28";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -1984,6 +1984,10 @@ impl<'a> Fw<'a> {
                         // `<framework>:config <path>`: loaded by the runner, not by the
                         // test.
                         Some(label) if label.ends_with(":config") => RefFlags::CONFIG,
+                        // `<framework>:reporter <path>`: the runner runs it to report
+                        // results and no test executes it. It stays an input, with what
+                        // it imports; uncertainty below it is not the tests'.
+                        Some(label) if label.ends_with(":reporter") => RefFlags::DATA,
                         // A crate that cargo links into the tests of the file's crate (a
                         // dev-dependency of its unit tests): a crate that depends on the
                         // file's crate is built without it.

@@ -849,6 +849,10 @@ fn build_project(
             }
         }
     }
+    // Reporters that are files of the repository.
+    for field in ["reporters", "testResultsProcessor"] {
+        crate::common::add_reporters(r.get(field).as_ref(), &root, &mut global);
+    }
     // Resolution.
     let mut resolution = ResolutionOverrides {
         condition_requests,
