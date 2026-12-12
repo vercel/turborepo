@@ -176,11 +176,13 @@ impl<'a> DependencyLocations<'a> {
 /// Returns `Ok((false, None))` if the resolved path goes through
 /// `node_modules` (a real npm package) or if the resolver could not resolve
 /// the import. The caller should then fall through to `check_package_import`.
+#[expect(clippy::too_many_arguments)]
 fn check_import_as_tsconfig_path_alias(
     resolver: &PackageResolver,
     package_name: &PackageName,
     package_root: &AbsoluteSystemPath,
     span: SourceSpan,
+    statement_span: SourceSpan,
     file_path: &AbsoluteSystemPath,
     file_content: &Arc<str>,
     import: &str,
@@ -233,6 +235,7 @@ fn check_import_as_tsconfig_path_alias(
                 import,
                 resolved_import_path,
                 span,
+                statement_span,
                 file_content,
             )?;
             Ok((true, diag))
@@ -315,6 +318,9 @@ pub(crate) fn check_import(
     let end = span.end as usize;
 
     let span = SourceSpan::new(start.into(), end - start);
+    let statement_start = statement_span.start as usize;
+    let statement_end = statement_span.end as usize;
+    let statement_span = SourceSpan::new(statement_start.into(), statement_end - statement_start);
 
     let check_result = if import.starts_with(".") {
         // Relative file import
@@ -330,6 +336,7 @@ pub(crate) fn check_import(
             import,
             &resolved_import_path,
             span,
+            statement_span,
             file_content,
         )?
     } else {
@@ -342,6 +349,7 @@ pub(crate) fn check_import(
             package_name,
             package_root,
             span,
+            statement_span,
             file_path,
             file_content,
             import,
@@ -355,6 +363,7 @@ pub(crate) fn check_import(
                 import,
                 *import_type,
                 span,
+                statement_span,
                 file_path,
                 file_content,
                 dependency_locations,
@@ -374,6 +383,7 @@ pub(crate) fn check_import(
 ///
 /// Returns `Some(BoundariesDiagnostic::ImportLeavesPackage)` if the resolved
 /// path falls outside `package_path`, `None` otherwise.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn check_file_import(
     file_path: &AbsoluteSystemPath,
     package_path: &AbsoluteSystemPath,
@@ -381,6 +391,7 @@ pub(crate) fn check_file_import(
     import: &str,
     resolved_import_path: &AbsoluteSystemPath,
     source_span: SourceSpan,
+    statement_span: SourceSpan,
     file_content: &Arc<str>,
 ) -> Result<Option<BoundariesDiagnostic>, Error> {
     // We have to check for this case because `relation_to_path` returns `Parent` if
@@ -417,6 +428,7 @@ pub(crate) fn check_file_import(
             resolved_import_path,
             package_name: package_name.to_owned(),
             span: source_span,
+            statement_span,
             text: NamedSource::new(file_path.as_str(), file_content.clone()),
         }))
     } else {
@@ -466,10 +478,12 @@ pub(crate) fn get_package_name(import: &str) -> &str {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn check_package_import(
     import: &str,
     import_type: ImportType,
     span: SourceSpan,
+    statement_span: SourceSpan,
     file_path: &AbsoluteSystemPath,
     file_content: &Arc<str>,
     dependency_locations: DependencyLocations<'_>,
@@ -482,6 +496,7 @@ pub(crate) fn check_package_import(
             path: file_path.to_owned(),
             import: import.to_string(),
             span,
+            statement_span,
             text: NamedSource::new(file_path.as_str(), file_content.clone()),
         });
     }
@@ -509,6 +524,7 @@ pub(crate) fn check_package_import(
                     path: file_path.to_owned(),
                     import: import.to_string(),
                     span,
+                    statement_span,
                     text: NamedSource::new(file_path.as_str(), file_content.clone()),
                 }),
             };
@@ -526,6 +542,7 @@ pub(crate) fn check_package_import(
             path: file_path.to_owned(),
             name: package_node.to_string(),
             span,
+            statement_span,
             text: NamedSource::new(file_path.as_str(), file_content.clone()),
         });
     }
@@ -670,6 +687,7 @@ mod test {
             &package_name,
             package_root,
             span,
+            span,
             &file_path,
             &file_content,
             import,
@@ -698,6 +716,7 @@ mod test {
             &resolver,
             &package_name,
             package_root,
+            span,
             span,
             &file_path,
             &file_content,
@@ -751,6 +770,7 @@ mod test {
             "bun",
             ImportType::Value,
             span,
+            span,
             &file_path,
             &file_content,
             dependency_locations,
@@ -800,6 +820,7 @@ mod test {
         let result = check_package_import(
             "vscode",
             ImportType::Value,
+            span,
             span,
             &file_path,
             &file_content,
@@ -854,6 +875,7 @@ mod test {
         let result = check_package_import(
             import,
             ImportType::Value,
+            span,
             span,
             &file_path,
             &file_content,
@@ -970,6 +992,7 @@ mod test {
             &package_name,
             package_root,
             span,
+            span,
             &file_path,
             &file_content,
             "@/utils/helper",
@@ -1030,6 +1053,7 @@ mod test {
             &resolver,
             &package_name,
             package_root,
+            span,
             span,
             &file_path,
             &file_content,
@@ -1093,6 +1117,7 @@ mod test {
             &resolver,
             &package_name,
             package_root,
+            span,
             span,
             &file_path,
             &file_content,
@@ -1158,6 +1183,7 @@ mod test {
             &package_name,
             package_root,
             span,
+            span,
             &file_path,
             &file_content,
             "some-pkg",
@@ -1210,6 +1236,7 @@ mod test {
             &resolver,
             &package_name,
             package_root,
+            span,
             span,
             &file_path,
             &file_content,
@@ -1269,6 +1296,7 @@ mod test {
             &package_name,
             package_root,
             span,
+            span,
             &file_path,
             &file_content,
             import,
@@ -1312,6 +1340,7 @@ mod test {
             "../../../../node_modules/@sveltejs/kit/src/runtime/components/error.svelte",
             &resolved_import_path,
             SourceSpan::new(0.into(), 0),
+            SourceSpan::new(0.into(), 0),
             &Arc::from(""),
         )
         .expect("check file import");
@@ -1341,6 +1370,7 @@ mod test {
             &PackageName::from("web"),
             "../docs/utils",
             &resolved_import_path,
+            SourceSpan::new(0.into(), 0),
             SourceSpan::new(0.into(), 0),
             &Arc::from(""),
         )
@@ -1384,6 +1414,7 @@ mod test {
             if let Some(diag) = check_package_import(
                 import,
                 ImportType::Value,
+                SourceSpan::new(0.into(), 0),
                 SourceSpan::new(0.into(), 0),
                 &file_path,
                 &file_content,
