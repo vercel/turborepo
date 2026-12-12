@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use camino::Utf8Path;
@@ -71,14 +71,59 @@ impl<'a> PackageResolver<'a> {
     }
 }
 
+// Bound byte comparisons and hashing across all files in a package, not just
+// the number of patterns: long shared prefixes/suffixes are also attacker
+// input.
+const AMBIENT_MATCH_WORK_LIMIT: usize = 8 * 1024 * 1024;
+
+struct AmbientMatchState {
+    remaining_work: usize,
+    exhausted: bool,
+    cache: HashMap<String, bool>,
+}
+
+impl Default for AmbientMatchState {
+    fn default() -> Self {
+        Self {
+            remaining_work: AMBIENT_MATCH_WORK_LIMIT,
+            exhausted: false,
+            cache: HashMap::new(),
+        }
+    }
+}
+
+impl AmbientMatchState {
+    fn charge(&mut self, bytes: usize) -> bool {
+        if let Some(remaining) = self.remaining_work.checked_sub(bytes.max(1)) {
+            self.remaining_work = remaining;
+            true
+        } else {
+            self.exhausted = true;
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AmbientModules {
     exact: HashSet<String>,
-    wildcards: Vec<(String, String)>,
+    // Index by the literal prefix and deduplicate suffixes, including patterns
+    // repeated across declaration files. Lookups visit only prefixes of the import.
+    wildcards: HashMap<String, HashSet<String>>,
+    max_prefix_len: usize,
+    // Files are checked in parallel, but the budget and positive/negative cache
+    // must be shared by the whole package. Hold the lock through a cache miss so
+    // concurrent repeated specifiers cannot multiply matching work.
+    state: Mutex<AmbientMatchState>,
 }
 
 impl AmbientModules {
     pub(crate) fn collect_from(&mut self, source: &str) {
+        self.state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cache
+            .clear();
         let allocator = oxc_allocator::Allocator::default();
         let parsed =
             oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::d_ts()).parse();
@@ -111,7 +156,11 @@ impl AmbientModules {
                     Some((prefix, suffix))
                         if !suffix.contains('*') && (!prefix.is_empty() || !suffix.is_empty()) =>
                     {
-                        self.wildcards.push((prefix.to_owned(), suffix.to_owned()));
+                        self.max_prefix_len = self.max_prefix_len.max(prefix.len());
+                        self.wildcards
+                            .entry(prefix.to_owned())
+                            .or_default()
+                            .insert(suffix.to_owned());
                     }
                     Some(_) => {}
                 }
@@ -119,13 +168,61 @@ impl AmbientModules {
         }
     }
 
+    pub(crate) fn matching_limit_exceeded(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .exhausted
+    }
+
     fn matches(&self, import: &str) -> bool {
-        self.exact.contains(import)
-            || self.wildcards.iter().any(|(prefix, suffix)| {
-                import
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.ends_with(suffix))
-            })
+        if self.exact.contains(import) {
+            return true;
+        }
+        if self.wildcards.is_empty() {
+            return false;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&matched) = state.cache.get(import) {
+            return matched;
+        }
+        // Covers hashing/copying the specifier for the bounded cache as well.
+        if state.exhausted || !state.charge(import.len()) {
+            return false;
+        }
+
+        let mut matched = false;
+        for end in import
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([import.len()])
+            .take_while(|&end| end <= self.max_prefix_len)
+        {
+            if !state.charge(end) {
+                return false;
+            }
+            if let Some(suffixes) = self.wildcards.get(&import[..end]) {
+                let rest = &import[end..];
+                for suffix in suffixes {
+                    if !state.charge(suffix.len()) {
+                        return false;
+                    }
+                    if rest.ends_with(suffix) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        state.cache.insert(import.to_owned(), matched);
+        matched
     }
 }
 
@@ -540,10 +637,10 @@ pub(crate) fn check_package_import(
             };
         }
 
-        if dependency_locations.ambient_modules.matches(import)
-            && !dependency_locations
-                .workspace_packages
-                .contains(package_node.as_package_name())
+        if !dependency_locations
+            .workspace_packages
+            .contains(package_node.as_package_name())
+            && dependency_locations.ambient_modules.matches(import)
         {
             return None;
         }
@@ -571,6 +668,91 @@ mod test {
 
     use super::*;
     use crate::BoundariesResult;
+
+    #[test_case("remote/*", "remote/Card", true ; "prefix")]
+    #[test_case("*Card", "remote/Card", true ; "suffix")]
+    #[test_case("remote/*Card", "remote/Card", true ; "empty wildcard")]
+    #[test_case("remote/*Card", "remote/Other", false ; "suffix mismatch")]
+    #[test_case("remote/*Card", "other/Card", false ; "prefix mismatch")]
+    #[test_case("abc*bcd", "abcd", false ; "overlapping literals")]
+    #[test_case("ré/*卡", "ré/片卡", true ; "unicode boundaries")]
+    #[test_case("*", "remote/Card", false ; "catch all ignored")]
+    #[test_case("a*b*c", "a/b/c", false ; "multiple wildcards ignored")]
+    fn indexed_ambient_matching(pattern: &str, import: &str, expected: bool) {
+        let mut modules = AmbientModules::default();
+        modules.collect_from(&format!("declare module {pattern:?};"));
+        assert_eq!(modules.matches(import), expected);
+        assert!(!modules.matching_limit_exceeded());
+    }
+
+    #[test]
+    fn ambient_matching_deduplicates_and_caches_hits_and_misses() {
+        let mut modules = AmbientModules::default();
+        let declaration = r#"declare module "remote/*Card";"#;
+        modules.collect_from(&declaration.repeat(1000));
+        modules.collect_from(declaration);
+        assert_eq!(modules.wildcards.len(), 1);
+        assert_eq!(modules.wildcards["remote/"].len(), 1);
+        assert!(modules.matches("remote/Card"));
+        assert!(!modules.matches("remote/Missing"));
+        let work = modules.state.lock().unwrap().remaining_work;
+        // The original attack multiplied repeated declarations by imports.
+        for _ in 0..1000 {
+            assert!(modules.matches("remote/Card"));
+            assert!(!modules.matches("remote/Missing"));
+        }
+        assert_eq!(modules.state.lock().unwrap().remaining_work, work);
+        // Collection invalidates negative cache entries.
+        modules.collect_from(r#"declare module "remote/Missing*";"#);
+        assert!(modules.matches("remote/Missing"));
+    }
+
+    #[test]
+    fn ambient_matching_bounds_distinct_patterns_and_specifiers() {
+        let mut modules = AmbientModules::default();
+        modules.collect_from(
+            &(0..1000)
+                .map(|i| format!(r#"declare module "remote/*suffix{i}";"#))
+                .collect::<String>(),
+        );
+        assert!(!modules.matches("remote/missing0"));
+        let work = modules.state.lock().unwrap().remaining_work;
+        // Proves the package-wide budget is shared with parallel file checks.
+        std::thread::scope(|scope| {
+            for i in 1..100 {
+                let modules = &modules;
+                scope.spawn(move || assert!(!modules.matches(&format!("remote/missing{i}"))));
+            }
+        });
+        // Exhaust the production budget with distinct imports, not cache hits.
+        for i in 100..2000 {
+            assert!(!modules.matches(&format!("remote/missing{i}")));
+        }
+        assert!(modules.matching_limit_exceeded());
+        assert!(modules.state.lock().unwrap().remaining_work < work);
+        let remaining = modules.state.lock().unwrap().remaining_work;
+        assert!(!modules.matches("remote/new"));
+        assert_eq!(modules.state.lock().unwrap().remaining_work, remaining);
+    }
+
+    #[test]
+    fn ambient_matching_charges_bytes_and_fails_closed() {
+        let mut modules = AmbientModules::default();
+        modules.collect_from(&format!(r#"declare module "{}*suffix";"#, "a".repeat(5000)));
+        // No candidate prefix is found, but hashing progressively longer
+        // prefixes must still be bounded, not quadratic in specifier length.
+        assert!(!modules.matches(&"a".repeat(5000)));
+        assert!(modules.matching_limit_exceeded());
+
+        let mut modules = AmbientModules::default();
+        modules.collect_from(r#"declare module "remote/*Card"; declare module "exact";"#);
+        assert!(modules.matches("remote/Card"));
+        assert!(!modules.matches(&"x".repeat(AMBIENT_MATCH_WORK_LIMIT + 1)));
+        assert!(modules.matching_limit_exceeded());
+        assert!(!modules.matches("remote/NewCard"));
+        assert!(modules.matches("remote/Card"));
+        assert!(modules.matches("exact"));
+    }
 
     fn test_resolver(tsconfig: Option<&AbsoluteSystemPath>) -> PackageResolver<'static> {
         PackageResolver::new(tsconfig, &|_| false)

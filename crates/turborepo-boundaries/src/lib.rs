@@ -291,6 +291,12 @@ pub enum BoundariesDiagnostic {
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
+    #[error("ambient module matching work limit exceeded in package `{package}`")]
+    #[help(
+        "reduce wildcard declarations or import specifiers; unchecked wildcard matches are \
+         treated as undeclared dependencies"
+    )]
+    AmbientMatchingLimit { package: PackageName },
     #[error("failed to parse file {0}: {1}")]
     ParseError(AbsoluteSystemPathBuf, String),
     #[error("Circular package dependency detected: {cycle_path}")]
@@ -874,6 +880,14 @@ impl BoundariesChecker {
             result.warnings.extend(warnings);
         }
 
+        if ambient_modules.matching_limit_exceeded() {
+            result
+                .diagnostics
+                .push(BoundariesDiagnostic::AmbientMatchingLimit {
+                    package: package_name.clone(),
+                });
+        }
+
         for ext in &not_supported_extensions {
             result.warnings.push(format!(
                 "{ext} files are currently not supported, boundaries checks will not apply to them"
@@ -1447,6 +1461,59 @@ mod tests {
                 [BoundariesDiagnostic::PackageNotFound { name, .. }] if name == imports::get_package_name(import)
             ));
         }
+    }
+
+    #[test]
+    fn ambient_matching_limit_is_one_recoverable_diagnostic_per_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let src = repo_root.join_components(&["packages", "app", "src"]);
+        src.create_dir_all().unwrap();
+        let prefix = "a".repeat(5000);
+        src.join_component("env.d.ts")
+            .create_with_contents(format!(r#"declare module "{prefix}*suffix";"#))
+            .unwrap();
+        for i in 0..2 {
+            src.join_component(&format!("attack{i}.ts"))
+                .create_with_contents(format!("import '{prefix}/missing{i}';"))
+                .unwrap();
+        }
+        src.join_component("valid.ts")
+            .create_with_contents("import './local';")
+            .unwrap();
+        let app = PackageName::from("app");
+        let graph = MockGraph::new(vec![app.clone()]);
+        let result = BoundariesChecker::check_boundaries(
+            &BoundariesContext {
+                repo_root,
+                pkg_dep_graph: &graph,
+                turbo_json_provider: &MockTurboJson,
+                root_boundaries_config: None,
+                filtered_pkgs: &HashSet::from([app.clone()]),
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.files_checked, 4);
+        assert_eq!(result.diagnostics.len(), 3);
+        assert_eq!(
+            result.diagnostics.iter().filter(|diagnostic| matches!(
+                diagnostic, BoundariesDiagnostic::AmbientMatchingLimit { package } if package == &app
+            )).count(),
+            1,
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| matches!(
+                    diagnostic,
+                    BoundariesDiagnostic::PackageNotFound { .. }
+                ))
+                .count(),
+            2,
+        );
     }
 
     #[test]

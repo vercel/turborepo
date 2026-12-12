@@ -1816,7 +1816,8 @@ fn query_boundary_diagnostic(
                 reason: None,
             }
         }
-        turborepo_boundaries::BoundariesDiagnostic::CircularDependency { .. } => {
+        turborepo_boundaries::BoundariesDiagnostic::CircularDependency { .. }
+        | turborepo_boundaries::BoundariesDiagnostic::AmbientMatchingLimit { .. } => {
             turborepo_query_api::BoundaryDiagnostic {
                 message,
                 path: None,
