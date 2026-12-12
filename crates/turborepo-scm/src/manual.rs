@@ -1,4 +1,9 @@
-use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use globwalk::{PackageInput, fix_glob_pattern};
 use ignore::WalkBuilder;
@@ -123,43 +128,104 @@ pub(crate) fn hash_discovered_files(
     Ok(hashes)
 }
 
-/// Entry filter for the manual `ignore` walkers that bounds directory links
-/// the same way `globwalk::Settings::follow_links_within_base` does.
+/// The canonical form of `path`, or the path itself when it cannot be resolved.
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The directories a walk of one package enters, and how often.
 ///
 /// A directory link below the walk root is entered only when its logical path
 /// has no `node_modules` component (package managers own those links, and the
 /// lockfile and package graph already capture them), when it resolves inside
 /// the repository and outside Git metadata, and when the walk hasn't already
-/// entered the same target. Without this, pnpm's workspace links make the walk
-/// revisit each dependency once per path through the package graph.
+/// entered the directory it resolves to. Without this, pnpm's workspace links
+/// make the walk revisit each dependency once per path through the package
+/// graph.
+///
+/// The directory a link resolves to is compared against every directory the
+/// walk entered, ordinary ones included. Links to nested ancestors of one
+/// subtree resolve to different targets, so counting link targets alone still
+/// walks that subtree once per link and keeps a copy of its files under each
+/// alias.
+///
+/// A directory reached without a link is walked whatever the walk entered
+/// before it. It is the path the repository holds, `.gitignore` and the cache
+/// key are stated in terms of it, and a link that sorts ahead of it must not
+/// stand in for it.
+///
+/// Pruning a link costs the alias's copy of the tree, which is the point, but
+/// an exclusion names one path rather than every route to a file. A file the
+/// walk dropped because an exclusion matched its own path is still an input
+/// while a pruned link reaches the directory that holds it and no ignore rule
+/// hides the file under that link, so the walk hands the alias back for the
+/// file to be read through. Ignore rules still decide which files a package
+/// has at all, the same way they hide the alias's own spelling.
 ///
 /// `skipped_dir` is pruned along with its contents.
-fn bounded_entry_filter(
-    walk_root: &AbsoluteSystemPath,
-    repo_root: &AbsoluteSystemPath,
-    skipped_dir: Option<AbsoluteSystemPathBuf>,
-) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
-    let walk_root = walk_root.as_std_path().to_owned();
-    let repo_root = std::fs::canonicalize(repo_root.as_std_path())
-        .unwrap_or_else(|_| repo_root.as_std_path().to_owned());
-    let entered = Mutex::new(HashSet::<PathBuf>::new());
-    move |entry| {
+struct BoundedWalk {
+    walk_root: PathBuf,
+    repo_root: PathBuf,
+    skipped_dir: Option<PathBuf>,
+    /// The directory each entered path physically is, so that a directory
+    /// reached without a link costs no resolution.
+    canonical: HashMap<PathBuf, PathBuf>,
+    /// The physical directories those entries were, so that a second route to
+    /// one costs no walk.
+    entered: HashSet<PathBuf>,
+    /// Directory links pruned because the walk had already entered what they
+    /// name. Their own entry is still an input: it says which directory the
+    /// link points at.
+    pruned: Vec<PathBuf>,
+    /// Every link pruned for each directory the walk had already entered, so a
+    /// file an exclusion dropped at its own path can be read through any route
+    /// whose spelling the ignore rules allow.
+    pruned_aliases: HashMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl BoundedWalk {
+    fn new(
+        walk_root: &AbsoluteSystemPath,
+        repo_root: &AbsoluteSystemPath,
+        skipped_dir: Option<AbsoluteSystemPathBuf>,
+    ) -> Self {
+        let walk_root = walk_root.as_std_path().to_owned();
+        let canonical = canonical_or_self(&walk_root);
+        Self {
+            repo_root: canonical_or_self(repo_root.as_std_path()),
+            skipped_dir: skipped_dir.map(|dir| dir.as_std_path().to_owned()),
+            canonical: HashMap::from([(walk_root.clone(), canonical.clone())]),
+            entered: HashSet::from([canonical]),
+            pruned: Vec::new(),
+            pruned_aliases: HashMap::new(),
+            walk_root,
+        }
+    }
+
+    /// Whether the walk may yield `entry`, descending into it when it is a
+    /// directory.
+    fn allows(&mut self, entry: &ignore::DirEntry) -> bool {
         let path = entry.path();
-        if skipped_dir
-            .as_ref()
-            .is_some_and(|dir| path == dir.as_std_path())
-        {
+        if self.skipped_dir.as_deref() == Some(path) {
             return false;
         }
-        let is_dir_link = entry.depth() > 0
-            && entry.path_is_symlink()
-            && entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_dir());
-        if !is_dir_link {
+        let is_dir = entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_dir());
+        if entry.depth() == 0 || !is_dir {
             return true;
         }
-        let in_node_modules = path.strip_prefix(&walk_root).is_ok_and(|relative| {
+        if !entry.path_is_symlink() {
+            let canonical = self.canonical_of(path);
+            self.enter(path, canonical);
+            return true;
+        }
+        self.allows_link(path)
+    }
+
+    /// Whether the walk may enter the directory link `path`.
+    fn allows_link(&mut self, path: &Path) -> bool {
+        let in_node_modules = path.strip_prefix(&self.walk_root).is_ok_and(|relative| {
             relative
                 .components()
                 .any(|component| component.as_os_str() == "node_modules")
@@ -170,7 +236,7 @@ fn bounded_entry_filter(
         let Ok(target) = std::fs::canonicalize(path) else {
             return false;
         };
-        let inside_repo = target.strip_prefix(&repo_root).is_ok_and(|relative| {
+        let inside_repo = target.strip_prefix(&self.repo_root).is_ok_and(|relative| {
             !relative.components().any(|component| {
                 component
                     .as_os_str()
@@ -178,11 +244,113 @@ fn bounded_entry_filter(
                     .is_some_and(turbopath::is_git_metadata_component)
             })
         });
-        inside_repo
-            && entered
-                .lock()
+        if !inside_repo {
+            return false;
+        }
+        if self.enter(path, target.clone()) {
+            return true;
+        }
+        self.pruned_aliases
+            .entry(target)
+            .or_default()
+            .push(path.to_owned());
+        self.pruned.push(path.to_owned());
+        false
+    }
+
+    /// Record that the walk entered `path`, which physically is `canonical`,
+    /// and say whether this is the first time it entered that directory.
+    fn enter(&mut self, path: &Path, canonical: PathBuf) -> bool {
+        self.canonical.insert(path.to_owned(), canonical.clone());
+        self.entered.insert(canonical)
+    }
+
+    /// The directory `path` physically is. A directory the walk reaches without
+    /// a link is its parent's directory plus its own name, so only a link pays
+    /// for resolution.
+    fn canonical_of(&self, path: &Path) -> PathBuf {
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(parent, name)| Some(self.canonical.get(parent)?.join(name)))
+            .unwrap_or_else(|| canonical_or_self(path))
+    }
+
+    /// Where the walk reads `path` through links it pruned, when those links
+    /// reach the directory that holds it. Nearest aliases come first; every
+    /// alias is returned because an ignore rule can hide the file under one
+    /// spelling and not another.
+    fn aliased_paths(&self, path: &Path) -> Vec<PathBuf> {
+        let mut current = path;
+        let mut names = Vec::new();
+        let mut aliased_paths = Vec::new();
+        while let Some((parent, name)) = current.parent().zip(current.file_name()) {
+            names.push(name);
+            if let Some(physical) = self.canonical.get(parent)
+                && let Some(aliases) = self.pruned_aliases.get(physical)
+            {
+                for alias in aliases {
+                    let mut aliased = alias.clone();
+                    for name in names.iter().rev() {
+                        aliased.push(*name);
+                    }
+                    if !aliased_paths.contains(&aliased) {
+                        aliased_paths.push(aliased);
+                    }
+                }
+            }
+            current = parent;
+        }
+        aliased_paths
+    }
+}
+
+/// The entry filter for one manual `ignore` walk, holding its [`BoundedWalk`]
+/// across the walk's entries.
+struct BoundedEntryFilter {
+    walk: Arc<Mutex<BoundedWalk>>,
+}
+
+impl BoundedEntryFilter {
+    fn new(
+        walk_root: &AbsoluteSystemPath,
+        repo_root: &AbsoluteSystemPath,
+        skipped_dir: Option<AbsoluteSystemPathBuf>,
+    ) -> Self {
+        Self {
+            walk: Arc::new(Mutex::new(BoundedWalk::new(
+                walk_root,
+                repo_root,
+                skipped_dir,
+            ))),
+        }
+    }
+
+    /// The predicate to hand to `ignore::WalkBuilder::filter_entry`.
+    fn predicate(&self) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
+        let walk = Arc::clone(&self.walk);
+        move |entry| {
+            walk.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(target)
+                .allows(entry)
+        }
+    }
+
+    /// Where the walk reads a file it dropped at its own path, through every
+    /// link it pruned for a directory that holds the file.
+    fn dropped_aliases(&self, path: &Path) -> Vec<PathBuf> {
+        self.walk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .aliased_paths(path)
+    }
+
+    /// The directory links the walk pruned, in the order it met them.
+    fn pruned_links(&self) -> Vec<PathBuf> {
+        let mut walk = self
+            .walk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut walk.pruned)
     }
 }
 
@@ -206,6 +374,40 @@ fn is_missing_entry(error: &ignore::Error) -> bool {
     error
         .io_error()
         .is_some_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+/// Whether the ignore walk yields `path`, walking only the directories from
+/// `root` down to `path`.
+///
+/// The walk starts at `root` rather than at the directory that holds `path`:
+/// rooted at a symlink, the ignore matcher compares the physical target's name
+/// and misses a `.gitignore` rule stated in terms of the link. Walking from
+/// `root` keeps the spelling of every component, and the filter prunes every
+/// sibling so the walk stays proportional to the depth of `path`.
+fn walk_yields(root: &Path, path: &Path, entries: &mut HashMap<PathBuf, HashSet<PathBuf>>) -> bool {
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let target = path.to_owned();
+    let yielded = entries.entry(directory.to_owned()).or_insert_with(|| {
+        let mut builder = WalkBuilder::new(root);
+        builder
+            .max_depth(Some(relative.components().count().max(1)))
+            .follow_links(true)
+            .git_ignore(true)
+            .require_git(false)
+            .hidden(false)
+            .filter_entry(move |entry| entry.depth() == 0 || target.starts_with(entry.path()));
+        builder
+            .build()
+            .flatten()
+            .map(|entry| entry.path().to_owned())
+            .collect()
+    });
+    yielded.contains(path)
 }
 
 #[cfg(test)]
@@ -350,16 +552,47 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         hashes.retain(|key, _| !exclude_pattern.is_match(key.as_str()));
     }
 
+    // Files an exclusion dropped at their own path, in case a link the walk
+    // pruned reads the same content under a name the exclusion doesn't match.
+    let mut dropped: Vec<PathBuf> = Vec::new();
+
+    // Hash one discovered entry unless an exclusion drops it or an earlier walk
+    // hashed it already, and say whether it is an input now.
+    let insert_discovered =
+        |hashes: &mut GitHashes, path: &AbsoluteSystemPath| -> Result<bool, Error> {
+            if !exact_exclusions.is_empty() {
+                let repo_relative =
+                    AnchoredSystemPathBuf::relative_path_between(turbo_root, path).to_unix();
+                if exact_exclusions
+                    .iter()
+                    .any(|glob| glob.is_match(repo_relative.as_str()))
+                {
+                    return Ok(false);
+                }
+            }
+            let relative_path = full_package_path.anchor(path)?.to_unix();
+            if let Some(exclude_pattern) = exclude_pattern.as_ref()
+                && exclude_pattern.is_match(relative_path.as_str())
+            {
+                return Ok(false);
+            }
+            if hashes.contains_key(&relative_path) {
+                return Ok(true);
+            }
+            let attr_path = effective_attrs_root.anchor(path)?.to_unix();
+            if let Some(hash) = hash_discovered_file(turbo_root, path, attr_path.as_str(), attrs)? {
+                hashes.insert(relative_path, hash);
+            }
+            Ok(true)
+        };
+
     // Default files are the package's files that `.gitignore` doesn't hide, so
     // this walk honors ignore files even when the task has inputs of its own:
     // an exclusion is still an input. Files an explicit inclusion pulled out
     // of an ignored path are already in `hashes` from the glob walk above.
+    let bounded = BoundedEntryFilter::new(&full_package_path, turbo_root, Some(git_metadata_path));
     let walker = WalkBuilder::new(&full_package_path)
-        .filter_entry(bounded_entry_filter(
-            &full_package_path,
-            turbo_root,
-            Some(git_metadata_path),
-        ))
+        .filter_entry(bounded.predicate())
         .follow_links(true)
         .sort_by_file_name(|a, b| a.cmp(b))
         .git_ignore(true)
@@ -395,35 +628,38 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             continue;
         }
 
-        let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
-        if !exact_exclusions.is_empty() {
-            let repo_relative =
-                AnchoredSystemPathBuf::relative_path_between(turbo_root, path).to_unix();
-            if exact_exclusions
-                .iter()
-                .any(|glob| glob.is_match(repo_relative.as_str()))
-            {
+        let discovered = AbsoluteSystemPath::from_std_path(dirent.path())?;
+        if !insert_discovered(&mut hashes, discovered)? {
+            dropped.push(dirent.path().to_path_buf());
+        }
+    }
+
+    // A directory link whose target the walk had already entered is still an
+    // input: hash the link's own entry, the way the git hasher hashes a symlink,
+    // so pointing the link at another tree changes the package's hashes.
+    for link in bounded.pruned_links() {
+        insert_discovered(&mut hashes, AbsoluteSystemPath::from_std_path(&link)?)?;
+    }
+
+    // A file an exclusion dropped at its own path is still an input while a link
+    // the walk pruned reads it under a name no exclusion and no ignore rule
+    // covers: the exclusion names one path, not every alias of it. Reading it
+    // through that link keeps the package's hashes moving with its contents
+    // without hashing the tree once per alias.
+    let mut walked = HashMap::new();
+    for path in dropped {
+        for aliased in bounded.dropped_aliases(&path) {
+            if !walk_yields(full_package_path.as_std_path(), &aliased, &mut walked) {
                 continue;
             }
-        }
-        let relative_path = full_package_path.anchor(path)?;
-        let relative_path = relative_path.to_unix();
-
-        // if we have excludes, and this path matches one of them, skip it
-        if let Some(exclude_pattern) = exclude_pattern.as_ref()
-            && exclude_pattern.is_match(relative_path.as_str())
-        {
-            continue;
-        }
-
-        // Files the glob walk already hashed need no second read.
-        if hashes.contains_key(&relative_path) {
-            continue;
-        }
-
-        let attr_path = effective_attrs_root.anchor(path)?.to_unix();
-        if let Some(hash) = hash_discovered_file(turbo_root, path, attr_path.as_str(), attrs)? {
-            hashes.insert(relative_path, hash);
+            let Ok(aliased) = AbsoluteSystemPath::from_std_path(&aliased) else {
+                continue;
+            };
+            // The alias may itself be named by an input exclusion; that route is
+            // not an input, so keep looking for one that is.
+            if insert_discovered(&mut hashes, aliased)? {
+                break;
+            }
         }
     }
 
@@ -1402,6 +1638,312 @@ mod tests {
                 .all(|key| !key.as_str().starts_with("src/outside")),
             "links that leave the repository are pruned, got keys: {:?}",
             hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// A link the walk pruned because it had already reached the directory the
+    /// link names still shapes the package's inputs: retargeting it at another
+    /// tree the walk also reached must change the hashes, or a cached task
+    /// result would be reused for the new source.
+    #[cfg(unix)]
+    #[test]
+    fn test_retargeting_a_shared_directory_link_changes_hashes() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        for (tree, contents) in [("first", "one"), ("second", "two")] {
+            let file = package.join_components(&[tree, "file.txt"]);
+            file.ensure_dir().unwrap();
+            file.create_with_contents(contents).unwrap();
+        }
+        let link = package.join_component("zalias");
+        std::os::unix::fs::symlink("first", &link).unwrap();
+        let hashes = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!**/*.md"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashes();
+        link.remove().unwrap();
+        std::os::unix::fs::symlink("second", &link).unwrap();
+        let after = hashes();
+
+        assert_ne!(
+            before, after,
+            "retargeting the link must change the package's hashes"
+        );
+    }
+
+    /// Links to overlapping ancestors of one subtree are still one traversal of
+    /// it. Every link to a distinct ancestor resolves to a distinct target, so
+    /// deduplicating link targets alone still copies the subtree's files into
+    /// the input set once per link, and a handful of links over a small
+    /// tree retains as many hashes as the tree times the links.
+    #[cfg(unix)]
+    #[test]
+    fn test_overlapping_directory_links_are_entered_once() {
+        let (_tmp, turbo_root) = tmp_dir();
+        // A tree of seven files per package, with six links naming overlapping
+        // ancestors of it: the tree itself, then one level further down per
+        // link. `alias*` sorts before the tree it names and `zalias*` after it,
+        // so one package meets the links first and the other meets the tree
+        // first.
+        let build = |name: &str, tree: &str, link_prefix: &str| {
+            let package = turbo_root.join_components(&["packages", name]);
+            let mut dir = package.join_component(tree);
+            dir.create_dir_all().unwrap();
+            package
+                .join_component("package.json")
+                .create_with_contents("{}")
+                .unwrap();
+            dir.join_component("file0.txt")
+                .create_with_contents("0")
+                .unwrap();
+            for level in 1..=6 {
+                dir = dir.join_component(&format!("level{level}"));
+                dir.create_dir_all().unwrap();
+                dir.join_component(&format!("file{level}.txt"))
+                    .create_with_contents(format!("{level}"))
+                    .unwrap();
+            }
+            let mut target = PathBuf::from(tree);
+            for alias in 0..6 {
+                std::os::unix::fs::symlink(
+                    &target,
+                    package.join_component(&format!("{link_prefix}{alias}")),
+                )
+                .unwrap();
+                target.push(format!("level{}", alias + 1));
+            }
+        };
+        // The paths a package hashes under each tree it walks.
+        let tree_paths = |root: &str| {
+            let mut paths = Vec::new();
+            let mut suffix = String::new();
+            for level in 0..=6 {
+                if level > 0 {
+                    suffix.push_str(&format!("level{level}/"));
+                }
+                paths.push(format!("{root}/{suffix}file{level}.txt"));
+            }
+            paths
+        };
+        let hashed = |name: &str| {
+            let mut keys = get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw(format!("packages/{name}")).unwrap(),
+                &["!**/*.md"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+            .keys()
+            .map(|key| key.as_str().to_owned())
+            .collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+
+        build("links-first", "zdata", "alias");
+        build("tree-first", "adata", "zalias");
+
+        let mut links_first = vec!["package.json".to_owned()];
+        links_first.extend(tree_paths("zdata"));
+        links_first.extend(tree_paths("alias0"));
+        // Every link past the first names a directory the walk already entered,
+        // so it contributes its own entry and no copy of the tree.
+        links_first.extend((1..6).map(|alias| format!("alias{alias}")));
+        links_first.sort();
+        assert_eq!(hashed("links-first"), links_first);
+
+        let mut tree_first = vec!["package.json".to_owned()];
+        tree_first.extend(tree_paths("adata"));
+        tree_first.extend((0..6).map(|alias| format!("zalias{alias}")));
+        tree_first.sort();
+        assert_eq!(hashed("tree-first"), tree_first);
+    }
+
+    /// An exclusion names one path, not every route to a file. A file dropped
+    /// at its own path is still an input while a link the walk pruned reads it,
+    /// so changing it keeps changing the package's hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_excluded_at_its_own_path_is_still_read_through_a_pruned_link() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        let mut keys: Vec<_> = before.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["zalias", "zalias/file.txt"],
+            "the excluded file is read through the link the walk pruned"
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(before, hashed(), "changing the file changes the hashes");
+    }
+
+    /// A `.gitignore` rule hides the alias a dropped file would be read
+    /// through, so the file stays out of the input set and changing it leaves
+    /// the package's hashes alone.
+    #[cfg(unix)]
+    #[test]
+    fn test_recovered_alias_honors_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/zalias/file.txt\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        let mut keys: Vec<_> = before.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [".gitignore", "zalias"],
+            "the ignored alias is not read"
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_eq!(before, hashed(), "an ignored alias leaves the hashes alone");
+    }
+
+    /// A `.gitignore` rule hiding a directory on the alias route hides the file
+    /// the exclusion dropped inside it, so a change to the file leaves the
+    /// package's hashes alone.
+    #[cfg(unix)]
+    #[test]
+    fn test_recovered_alias_honors_an_ignored_directory() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_components(&["adata", "sub"]);
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/zalias/sub/\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/sub/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        let mut keys: Vec<_> = before.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [".gitignore", "zalias"],
+            "a file inside an ignored directory is not read"
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_eq!(
+            before,
+            hashed(),
+            "an ignored directory leaves the hashes alone"
+        );
+    }
+
+    /// Two links to the same directory are both pruned. When `.gitignore` hides
+    /// the dropped file under the first alias, the walk must still read it
+    /// through the second, or an edit to the file would leave the hashes alone.
+    #[cfg(unix)]
+    #[test]
+    fn test_recovered_alias_tries_every_pruned_link() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias1")).unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias2")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/zalias1/file.txt\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        let mut keys: Vec<_> = before.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [".gitignore", "zalias1", "zalias2", "zalias2/file.txt"],
+            "the first alias is ignored, so the second reads the excluded file"
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "an edit to the excluded file must change the hashes"
         );
     }
 
