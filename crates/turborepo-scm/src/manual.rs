@@ -1892,7 +1892,11 @@ mod tests {
         );
 
         file.create_with_contents("v2").unwrap();
-        assert_eq!(before, hashed(), "an ignored directory leaves the hashes alone");
+        assert_eq!(
+            before,
+            hashed(),
+            "an ignored directory leaves the hashes alone"
+        );
     }
 
     /// Two links to the same directory are both pruned. When `.gitignore` hides
