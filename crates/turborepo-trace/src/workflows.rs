@@ -190,6 +190,16 @@ impl JobRuns {
             .or_else(|| self.computed.as_deref().filter(|_| !self.tests.is_empty()))
     }
 
+    /// Whether a launch can't be mapped.
+    pub(crate) fn unknown(&self) -> bool {
+        self.unknown.is_some()
+    }
+
+    /// Whether a task runner is started with a computed task name.
+    pub(crate) fn computed(&self) -> bool {
+        self.computed.is_some()
+    }
+
     /// Whether the task runs any test.
     pub(crate) fn any(&self) -> bool {
         !self.tests.is_empty() || self.unknown.is_some()
@@ -349,17 +359,29 @@ impl<'g> Runs<'g> {
 
     /// What the command of the package script at `start` starts in its own
     /// package: its own records, and those of the scripts of the same package
-    /// that it runs (`pnpm run test:unit`). Not what the scripts of other
-    /// packages start (`turbo run test` in the root package).
+    /// that it runs (`pnpm run test:unit`). A task that is no package script
+    /// (a Makefile target, a recipe of a justfile, an image build) is of no
+    /// package: what a script reaches through it (`make test`) is started
+    /// where that script runs. Not what the scripts of other packages start
+    /// (`turbo run test` in the root package).
     pub(crate) fn of_own_command(&self, start: NodeId) -> JobRuns {
-        let package = |n: NodeId| {
-            let id = self.recs.get(&n)?.id.as_str();
+        let id = |n: NodeId| self.recs.get(&n).map(|rec| rec.id.as_str());
+        let package = |id: &'g str| {
             id.strip_prefix("task:")?
                 .rsplit_once('#')
                 .map(|(dir, _)| dir)
         };
-        let own = package(start);
-        self.walk_where(start, false, &|n| own.is_some() && package(n) == own)
+        let own = id(start).and_then(package);
+        self.walk_where(start, false, &|n| {
+            own.is_some()
+                && id(n).is_some_and(|id| {
+                    if id.starts_with("task:") {
+                        package(id) == own
+                    } else {
+                        !id.starts_with("gha:")
+                    }
+                })
+        })
     }
 
     /// [`Runs::of`]; with `own_deps` off, without the task dependencies of

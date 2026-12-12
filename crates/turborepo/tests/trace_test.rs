@@ -4488,7 +4488,7 @@ fn for_runners(dir: &Path, args: &[&str], dirs: &[(&str, &str)]) -> serde_json::
             "total"
         ]
     );
-    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["version"], 2);
     let items = json["affectedTests"]["items"].as_array().unwrap();
     let paths: Vec<&serde_json::Value> = items.iter().map(|item| &item["path"]).collect();
     assert_eq!(
@@ -4513,14 +4513,18 @@ fn for_runners(dir: &Path, args: &[&str], dirs: &[(&str, &str)]) -> serde_json::
             }
         })
         .collect();
-    assert_eq!(
-        doc["runWhole"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .collect::<Vec<_>>(),
-        whole.iter().collect::<Vec<_>>()
-    );
+    // Each runner whose tests are listed has a list, and the lists name
+    // directories of uncovered tasks only.
+    let lists = doc["runWhole"].as_object().unwrap();
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert!(lists[runner].is_array(), "{runner}: {doc}");
+    }
+    let listed: BTreeSet<String> = lists
+        .values()
+        .flat_map(|prefixes| prefixes.as_array().unwrap())
+        .map(|prefix| prefix.as_str().unwrap().to_owned())
+        .collect();
+    assert!(listed.is_subset(&whole), "{doc}");
     let unselected = doc["unselected"].as_array().unwrap();
     assert!(
         unselected.iter().all(|path| !paths.contains(&path)),
@@ -4542,9 +4546,15 @@ fn for_runners_lists_the_selected_and_the_unselected_tests() {
     assert_eq!(
         doc,
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "runAll": false,
-            "runWhole": [],
+            "runWhole": {
+                "cargo-test": [],
+                "gotest": [],
+                "jest": [],
+                "node-test": [],
+                "vitest": [],
+            },
             "files": [JEST_TOTAL, JEST_MUL],
             "unselected": [JEST_GREET, JEST_ADD],
             "total": 4,
@@ -4610,11 +4620,53 @@ fn for_runners_says_when_every_test_runs() {
     }
 }
 
+/// The lists of `runWhole` of a `--for-runners` document, by runner.
+#[cfg(unix)]
+fn run_whole(doc: &serde_json::Value) -> BTreeMap<&str, Vec<&str>> {
+    doc["runWhole"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(runner, prefixes)| {
+            let prefixes = prefixes.as_array().unwrap();
+            (
+                runner.as_str(),
+                prefixes.iter().map(|p| p.as_str().unwrap()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// `text` in place of `"private": true,` in the root manifest of the jest
+/// fixture.
+#[cfg(unix)]
+fn root_manifest_with(dir: &Path, text: &str) {
+    let root = dir.join("package.json");
+    let manifest = fs::read_to_string(&root).unwrap();
+    assert!(manifest.contains("\"private\": true,"), "{manifest}");
+    fs::write(
+        &root,
+        manifest.replace(
+            "\"private\": true,",
+            &format!("\"private\": true,\n  {text}"),
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+const JEST_ROOT_DIRS: &[(&str, &str)] = &[
+    ("//", ""),
+    ("math", "packages/math"),
+    ("app", "packages/app"),
+];
+
 /// A task of a runner the trace does not cover: its package's directory runs
-/// whole, whatever the lists say about the files below it.
+/// whole for that runner. The runs of jest are not that task's, so the plugin
+/// of jest has nothing to keep there.
 #[cfg(unix)]
 #[test]
-fn for_runners_names_the_directory_of_an_uncovered_task() {
+fn for_runners_names_the_directory_of_an_uncovered_task_for_its_runner() {
     let dir = fixture("trace_jest");
     let math = dir.path().join("packages/math/package.json");
     let manifest = fs::read_to_string(&math).unwrap();
@@ -4625,37 +4677,262 @@ fn for_runners_names_the_directory_of_an_uncovered_task() {
         &["--changed", "packages/app/src/greet.js"],
         JEST_DIRS,
     );
-    assert_eq!(doc["runWhole"], serde_json::json!(["packages/math/"]));
+    let whole = run_whole(&doc);
+    assert_eq!(whole["mocha"], ["packages/math/"], "{doc}");
+    assert_eq!(whole["jest"], [""; 0], "{doc}");
     assert_eq!(doc["runAll"], false);
 }
 
-/// A task of the root package that the trace does not cover: the directory
-/// that runs whole is the repository, written as the empty prefix. A plugin
-/// then drops nothing, though the lists still say what was selected.
+/// A script of the root package that starts Playwright, as a command, through
+/// a shell script, and next to a covered jest script of a package: the root's
+/// directory is every path, and it is in Playwright's list alone. The jest
+/// runs of the packages keep their selection.
 #[cfg(unix)]
 #[test]
-fn for_runners_runs_everything_for_an_uncovered_task_of_the_root_package() {
+fn for_runners_keeps_a_root_playwright_script_out_of_the_other_runners() {
     let dir = fixture("trace_jest");
-    let root = dir.path().join("package.json");
-    let manifest = fs::read_to_string(&root).unwrap();
-    let scripts = "\"private\": true,\n  \"scripts\": { \"test\": \"mocha\" },";
-    fs::write(&root, manifest.replace("\"private\": true,", scripts)).unwrap();
-    let doc = for_runners(
+    root_manifest_with(
         dir.path(),
-        &["--changed", "packages/app/src/greet.js"],
-        &[
-            ("//", ""),
-            ("math", "packages/math"),
-            ("app", "packages/app"),
-        ],
+        "\"scripts\": { \"e2e\": \"playwright test\", \"e2e:ci\": \"./scripts/e2e.sh\" },",
     );
-    assert_eq!(doc["runWhole"], serde_json::json!([""]), "{doc}");
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/e2e.sh"),
+        "#!/usr/bin/env bash\nset -e\ncd packages/app\nexec playwright test \"$@\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("scripts/e2e.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // A package with a covered jest script and a Playwright script of its own.
+    let app = dir.path().join("packages/app/package.json");
+    let manifest = fs::read_to_string(&app).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &app,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"test\": \"jest\",\n    \"test:e2e\": \"playwright test\"",
+        ),
+    )
+    .unwrap();
+    let args = ["--changed", "packages/app/src/greet.js"];
+    let doc = for_runners(dir.path(), &args, JEST_ROOT_DIRS);
+    let whole = run_whole(&doc);
+    assert_eq!(whole["playwright"], ["", "packages/app/"], "{doc}");
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], [""; 0], "{runner}: {doc}");
+    }
     assert_eq!(doc["runAll"], false);
     assert_eq!(doc["files"], serde_json::json!([JEST_GREET]));
     assert_eq!(
         doc["unselected"],
         serde_json::json!([JEST_TOTAL, JEST_ADD, JEST_MUL])
     );
+    // The tasks are still listed as tasks that run whole.
+    let output = trace(dir.path(), &[&["affected", "--json"][..], &args].concat());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let uncovered: Vec<&str> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(uncovered, ["//#e2e", "//#e2e:ci", "app#test:e2e"], "{json}");
+}
+
+/// A script whose text starts a runner and, in another command of the same
+/// line, a package manager with a test task: the second launch names no
+/// runner, so the root's directory runs whole for every runner, not for
+/// Playwright alone.
+#[cfg(unix)]
+#[test]
+fn for_runners_runs_everything_for_a_second_launch_on_the_line_of_a_runner() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"test:some\": \"node scripts/some.mjs\" },",
+    );
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/some.mjs"),
+        "import { execSync } from 'node:child_process';\nexecSync('playwright test && npm run \
+         test --workspace ' + process.argv[2], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_ROOT_DIRS,
+    );
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], [""], "{runner}: {doc}");
+    }
+    assert_eq!(doc["runAll"], false);
+}
+
+/// A script that starts a runner the trace does not cover through a Makefile
+/// target: the launch is in no package script, and the directory of the
+/// package whose script runs the target runs whole for that runner. A target
+/// that does not say which runner it starts makes it run whole for every
+/// runner.
+#[cfg(unix)]
+#[test]
+fn for_runners_names_the_directory_of_a_task_that_starts_tests_through_make() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &math,
+        manifest.replace("\"test\": \"jest\"", "\"test\": \"make check\""),
+    )
+    .unwrap();
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    fs::write(
+        dir.path().join("packages/math/Makefile"),
+        "check:\n\tmocha\n",
+    )
+    .unwrap();
+    let args = ["--changed", "packages/app/src/greet.js"];
+    let doc = for_runners(dir.path(), &args, JEST_DIRS);
+    let whole = run_whole(&doc);
+    assert_eq!(whole["mocha"], ["packages/math/"], "{doc}");
+    assert_eq!(whole["jest"], [""; 0], "{doc}");
+
+    fs::create_dir_all(dir.path().join("packages/math/scripts")).unwrap();
+    fs::write(
+        dir.path().join("packages/math/scripts/some.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test:all'], { \
+         stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("packages/math/Makefile"),
+        "check:\n\tnode scripts/some.mjs\n",
+    )
+    .unwrap();
+    let doc = for_runners(dir.path(), &args, JEST_DIRS);
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], ["packages/math/"], "{runner}: {doc}");
+    }
+}
+
+/// A task of the root package that does not say which runner it starts (a
+/// script whose text runs a package manager with a test task): a run of any
+/// runner may be its run, and the root's directory is every path. Each plugin
+/// then drops nothing, though the lists still say what was selected.
+#[cfg(unix)]
+#[test]
+fn for_runners_runs_everything_for_a_root_task_of_no_known_runner() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"test:some\": \"node scripts/some.mjs\" },",
+    );
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/some.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test', \
+         '--workspace', process.argv[2]], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_ROOT_DIRS,
+    );
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], [""], "{runner}: {doc}");
+    }
+    assert_eq!(doc["runAll"], false);
+    assert_eq!(doc["files"], serde_json::json!([JEST_GREET]));
+    assert_eq!(
+        doc["unselected"],
+        serde_json::json!([JEST_TOTAL, JEST_ADD, JEST_MUL])
+    );
+}
+
+/// A root script that runs the script of a package through turbo, where that
+/// script starts tests no runner is known for: both tasks run whole, and the
+/// directory that runs whole is the package's. The launch is the package
+/// script's, wherever it is started from, so the root's directory (every
+/// path) is not listed for it.
+#[cfg(unix)]
+#[test]
+fn for_runners_counts_an_uncovered_task_for_the_package_of_its_launch() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"check\": \"turbo run test:some\" },",
+    );
+    let app = dir.path().join("packages/app/package.json");
+    let manifest = fs::read_to_string(&app).unwrap();
+    assert!(manifest.contains("\"test\": \"jest\""), "{manifest}");
+    fs::write(
+        &app,
+        manifest.replace(
+            "\"test\": \"jest\"",
+            "\"test\": \"jest\",\n    \"test:some\": \"node scripts/some.mjs\"",
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("packages/app/scripts")).unwrap();
+    fs::write(
+        dir.path().join("packages/app/scripts/some.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('npm', ['run', 'test', '--', \
+         process.argv[2]], { stdio: 'inherit' });\n",
+    )
+    .unwrap();
+    let args = ["--changed", "packages/math/src/mul.js"];
+    let doc = for_runners(dir.path(), &args, JEST_ROOT_DIRS);
+    let whole = run_whole(&doc);
+    for runner in ["jest", "vitest", "node-test", "gotest", "cargo-test"] {
+        assert_eq!(whole[runner], ["packages/app/"], "{runner}: {doc}");
+    }
+    let output = trace(dir.path(), &[&["affected", "--json"][..], &args].concat());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let uncovered: Vec<&str> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(uncovered, ["//#check", "app#test:some"], "{json}");
+}
+
+/// A script whose text starts Playwright and, on another line, a package
+/// manager with a test task: the second launch may be of any runner, so the
+/// task counts for every runner, not for Playwright alone.
+#[cfg(unix)]
+#[test]
+fn for_runners_counts_every_launch_of_a_script() {
+    let dir = fixture("trace_jest");
+    root_manifest_with(
+        dir.path(),
+        "\"scripts\": { \"check\": \"node scripts/check.mjs\" },",
+    );
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/check.mjs"),
+        "import { spawnSync } from 'node:child_process';\nspawnSync('playwright', ['test'], { \
+         stdio: 'inherit' });\nspawnSync('npm', ['run', 'test', '--workspaces'], { stdio: \
+         'inherit' });\n",
+    )
+    .unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_ROOT_DIRS,
+    );
+    let whole = run_whole(&doc);
+    assert_eq!(whole["jest"], [""], "{doc}");
+    assert_eq!(whole["vitest"], [""], "{doc}");
 }
 
 /// A test the trace does not know (jest's defaults, no config) always runs:
@@ -4728,8 +5005,10 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         &[&args[..], &["--tests", "gotest"]].concat(),
         &dirs,
     );
-    assert_eq!(
-        doc["runWhole"],
-        serde_json::json!(["apps/web/", "crates/rates/"])
-    );
+    // The tasks of the frameworks that were not asked for run whole, each for
+    // its own runner.
+    let whole = run_whole(&doc);
+    assert_eq!(whole["vitest"], ["apps/web/"], "{doc}");
+    assert_eq!(whole["cargo-test"], ["crates/rates/"], "{doc}");
+    assert_eq!(whole["gotest"], [""; 0], "{doc}");
 }
