@@ -967,6 +967,11 @@ mod tests {
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0].specifier, "./helper.js");
         assert_eq!(
+            &source[imports[0].span.start as usize..imports[0].span.end as usize],
+            "'./helper.js'",
+            "a diagnostic labels the specifier, whether it arrived by import or by require"
+        );
+        assert_eq!(
             BoundariesChecker::get_ignored_comment(&comments, source, imports[0].statement_span)
                 .as_deref(),
             Some(" example")

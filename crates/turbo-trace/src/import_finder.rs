@@ -96,7 +96,7 @@ fn find_require_calls(statements: &[Statement], results: &mut Vec<ImportResult>)
                     };
                     results.push(ImportResult {
                         specifier: lit.value.display().to_string(),
-                        span: callee.span,
+                        span: lit.span,
                         statement_span: var_decl.span,
                         import_type: ImportType::Value,
                     });
