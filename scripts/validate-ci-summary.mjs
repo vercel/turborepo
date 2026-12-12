@@ -30,13 +30,16 @@ export function validateSummary(needs, eventName) {
   }
 
   const release = needs["release-pr"]?.outputs?.["is-release-pr"];
+  const runRust = needs["release-pr"]?.outputs?.["run-rust"];
   const runJsTests = needs["release-pr"]?.outputs?.["run-js-tests"];
   const runJsNative = needs["release-pr"]?.outputs?.["run-js-native"];
   if (
     !["true", "false"].includes(release) ||
+    !["true", "false"].includes(runRust) ||
     !["true", "false"].includes(runJsTests) ||
     !["true", "false"].includes(runJsNative) ||
-    (eventName === "push" && (release !== "false" || runJsNative !== "true"))
+    (eventName === "push" &&
+      (release !== "false" || runJsNative !== "true" || runRust !== "true"))
   ) {
     throw new Error("Missing or invalid release PR validation output");
   }
@@ -47,6 +50,9 @@ export function validateSummary(needs, eventName) {
     const allowedSkip =
       (release === "true" && RELEASE_TEST_JOBS.has(job)) ||
       (eventName === "push" && PR_ONLY_JOBS.has(job)) ||
+      (eventName === "pull_request" &&
+        job === "rust_test" &&
+        runRust === "false") ||
       (eventName === "pull_request" &&
         job === "js_tests" &&
         runJsTests === "false") ||

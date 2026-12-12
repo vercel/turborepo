@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -8,6 +9,7 @@ const JS_TEST_IGNORED_PREFIXES = [
   "packages/turbo-repository/",
   "turborepo-tests/",
   "docs/",
+  "apps/docs/content/",
   "examples/",
   "benchmark/",
   "scripts/"
@@ -28,6 +30,7 @@ const JS_TEST_IGNORED_FILES = new Set([
 
 const JS_NATIVE_IGNORED_PREFIXES = [
   "docs/",
+  "apps/docs/content/",
   "examples/",
   "turborepo-tests/",
   "benchmark/",
@@ -186,48 +189,51 @@ function affectsJsNative(file, napiCratePrefixes) {
   return true;
 }
 
-/**
- * Decide whether `js_tests` and `js_native_packages` need to run for a PR.
- * Fails closed (`true`) when the changed file list is empty or unreadable.
- */
+// Keep the skip list narrow: Rust reads fixtures, config and even files in
+// packages/ (for example turbo-types/src/json/frameworks.json).
+function affectsRust(file) {
+  return !(
+    ["README.md", "CONTRIBUTING.md", "AGENTS.md"].includes(file) ||
+    file.startsWith("apps/docs/content/") ||
+    file.startsWith("docs/link-checker/") ||
+    /^packages\/(?!turbo-repository\/)[^/]+\/src\/.+\.tsx?$/.test(file)
+  );
+}
+
+const ALL_JOBS = { runJsTests: true, runJsNative: true, runRust: true };
+
 export function classifyPrJobs(changedFiles, napiCratePrefixes) {
-  const files = (changedFiles ?? [])
-    .map((file) => String(file).trim())
-    .filter(Boolean);
-
-  if (files.length === 0) {
-    return { runJsTests: true, runJsNative: true };
-  }
-
-  let runJsTests = false;
-  let runJsNative = false;
-
-  for (const file of files) {
-    if (!runJsTests && affectsJsTests(file)) {
-      runJsTests = true;
-    }
-    if (!runJsNative && affectsJsNative(file, napiCratePrefixes)) {
-      runJsNative = true;
-    }
-    if (runJsTests && runJsNative) break;
-  }
-
-  return { runJsTests, runJsNative };
+  if (!changedFiles?.length) return ALL_JOBS;
+  return {
+    runJsTests: changedFiles.some(affectsJsTests),
+    runJsNative: changedFiles.some((file) =>
+      affectsJsNative(file, napiCratePrefixes)
+    ),
+    runRust: changedFiles.some(affectsRust)
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  let jobs = ALL_JOBS;
   try {
-    const repoRoot = process.env.REPO_ROOT || process.cwd();
-    const raw = process.env.CHANGED_FILES ?? "";
-    const files = raw.split(/\r?\n/).filter(Boolean);
-    const napiPrefixes = computeNapiCratePrefixes(repoRoot);
-    const { runJsTests, runJsNative } = classifyPrJobs(files, napiPrefixes);
-    console.log(`run-js-tests=${runJsTests}`);
-    console.log(`run-js-native=${runJsNative}`);
+    // Compare the checked-out merge tree, not a potentially paginated or
+    // outdated PR file list. A rename must classify both the old and new path.
+    const base = process.env.PR_BASE_SHA;
+    if (!/^[a-f0-9]{40}$/.test(base)) throw new Error("Invalid PR base");
+    const files = execFileSync(
+      "git",
+      ["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"],
+      { encoding: "utf8" }
+    )
+      .split("\0")
+      .filter(Boolean);
+    jobs = classifyPrJobs(files, computeNapiCratePrefixes(process.cwd()));
   } catch (error) {
-    // Fail closed if classification fails for any reason.
-    console.error(`::warning::PR job classification failed, running all jobs: ${error.message}`);
-    console.log("run-js-tests=true");
-    console.log("run-js-native=true");
+    console.error(
+      `::warning::PR job classification failed, running all jobs: ${error.message}`
+    );
   }
+  console.log(`run-js-tests=${jobs.runJsTests}`);
+  console.log(`run-js-native=${jobs.runJsNative}`);
+  console.log(`run-rust=${jobs.runRust}`);
 }

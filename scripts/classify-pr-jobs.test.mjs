@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -55,36 +63,38 @@ test("skips both JS jobs for Rust-only changes outside turborepo-napi", () => {
       ],
       NAPI_PREFIXES
     ),
-    { runJsTests: false, runJsNative: false }
+    { runJsTests: false, runJsNative: false, runRust: true }
   );
 });
 
-test("runs only js_native_packages when a turborepo-napi crate changes", () => {
+test("runs native and Rust tests for turborepo-napi changes", () => {
   assert.deepEqual(
     classifyPrJobs(["crates/turborepo-scm/src/lib.rs"], NAPI_PREFIXES),
-    { runJsTests: false, runJsNative: true }
+    { runJsTests: false, runJsNative: true, runRust: true }
   );
   assert.deepEqual(
     classifyPrJobs(["packages/turbo-repository/js/index.ts"], NAPI_PREFIXES),
-    { runJsTests: false, runJsNative: true }
+    { runJsTests: false, runJsNative: true, runRust: true }
   );
 });
 
 test("runs only js_tests when a non-repository JS package changes", () => {
   assert.deepEqual(
     classifyPrJobs(["packages/turbo-utils/src/index.ts"], NAPI_PREFIXES),
-    { runJsTests: true, runJsNative: false }
+    { runJsTests: true, runJsNative: false, runRust: false }
   );
 });
 
 test("runs js_native_packages on Cargo.toml or Cargo.lock changes while skipping js_tests", () => {
   assert.deepEqual(classifyPrJobs(["Cargo.lock"], NAPI_PREFIXES), {
     runJsTests: false,
-    runJsNative: true
+    runJsNative: true,
+    runRust: true
   });
   assert.deepEqual(classifyPrJobs(["rust-toolchain.toml"], NAPI_PREFIXES), {
     runJsTests: false,
-    runJsNative: true
+    runJsNative: true,
+    runRust: true
   });
 });
 
@@ -99,7 +109,7 @@ test("runs both JS jobs on shared workspace, workflow, or unknown root changes",
   ]) {
     assert.deepEqual(
       classifyPrJobs([file], NAPI_PREFIXES),
-      { runJsTests: true, runJsNative: true },
+      { runJsTests: true, runJsNative: true, runRust: true },
       `expected both jobs for ${file}`
     );
   }
@@ -115,49 +125,101 @@ test("skips both JS jobs for docs, scripts, and integration test changes", () =>
       ],
       NAPI_PREFIXES
     ),
-    { runJsTests: false, runJsNative: false }
+    { runJsTests: false, runJsNative: false, runRust: true }
   );
 });
 
 test("fails closed when the changed file list is empty", () => {
   assert.deepEqual(classifyPrJobs([], NAPI_PREFIXES), {
     runJsTests: true,
-    runJsNative: true
+    runJsNative: true,
+    runRust: true
   });
   assert.deepEqual(classifyPrJobs(undefined, NAPI_PREFIXES), {
     runJsTests: true,
-    runJsNative: true
+    runJsNative: true,
+    runRust: true
   });
 });
 
-test("CLI outputs key=value lines and fails closed on invalid REPO_ROOT", () => {
-  const ok = spawnSync(
-    process.execPath,
-    [new URL("classify-pr-jobs.mjs", import.meta.url).pathname],
-    {
-      env: {
-        ...process.env,
-        REPO_ROOT,
-        CHANGED_FILES: "crates/turborepo-setup/src/lib.rs\n"
-      },
-      encoding: "utf8"
-    }
-  );
-  assert.equal(ok.status, 0);
-  assert.equal(ok.stdout.trim(), "run-js-tests=false\nrun-js-native=false");
+test("skips the test matrices only for known documentation paths", () => {
+  const docs = ["apps/docs/content/docs/index.mdx", "README.md"];
+  assert.deepEqual(classifyPrJobs(docs, NAPI_PREFIXES), {
+    runJsTests: false,
+    runJsNative: false,
+    runRust: false
+  });
+  for (const file of [
+    "crates/turborepo/README.md",
+    "turborepo-tests/integration/fixtures/test.json",
+    "packages/turbo-types/src/json/frameworks.json",
+    "packages/turbo-repository/rust/src/lib.rs",
+    "scripts/partition-rust-tests.mjs",
+    "apps/docs/package.json",
+    "unknown"
+  ]) {
+    assert.equal(
+      classifyPrJobs([...docs, file], NAPI_PREFIXES).runRust,
+      true,
+      file
+    );
+  }
+});
 
-  const fallback = spawnSync(
-    process.execPath,
-    [new URL("classify-pr-jobs.mjs", import.meta.url).pathname],
-    {
-      env: {
-        ...process.env,
-        REPO_ROOT: "/nonexistent-path-for-test",
-        CHANGED_FILES: "crates/turborepo-setup/src/lib.rs\n"
-      },
-      encoding: "utf8"
-    }
+test("CLI classifies both sides of renames and runs everything without a base", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "classify-pr-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const commit = () => {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-qm",
+      "fixture"
+    );
+    return git("rev-parse", "HEAD");
+  };
+  const classify = (base) => {
+    const result = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "scripts/classify-pr-jobs.mjs")],
+      {
+        cwd,
+        env: { ...process.env, PR_BASE_SHA: base },
+        encoding: "utf8"
+      }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "-q");
+  const napi = path.join(cwd, "packages/turbo-repository/rust");
+  mkdirSync(napi, { recursive: true });
+  writeFileSync(
+    path.join(napi, "Cargo.toml"),
+    '[package]\nname = "turborepo-napi"\n'
   );
-  assert.equal(fallback.status, 0);
-  assert.equal(fallback.stdout.trim(), "run-js-tests=true\nrun-js-native=true");
+  writeFileSync(path.join(napi, "lib.rs"), "rust");
+  const base = commit();
+  renameSync(path.join(napi, "lib.rs"), path.join(cwd, "README.md"));
+  const renamed = commit();
+  assert.equal(
+    classify(base),
+    "run-js-tests=false\nrun-js-native=true\nrun-rust=true"
+  );
+  writeFileSync(path.join(cwd, "README.md"), "docs");
+  commit();
+  assert.equal(
+    classify(renamed),
+    "run-js-tests=false\nrun-js-native=false\nrun-rust=false"
+  );
+  assert.equal(
+    classify(""),
+    "run-js-tests=true\nrun-js-native=true\nrun-rust=true"
+  );
 });

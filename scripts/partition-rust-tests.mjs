@@ -27,8 +27,8 @@ const UNIX_ONLY = /^turborepo-trace/;
 
 // Relative test-execution weights (seconds measured on macOS CI) so shards
 // balance heavy crates instead of putting all slow crates on one runner.
-// Shard 1 always gets `turbo` (highest weight) so `Save Cargo target` caches
-// the full dependency graph.
+// When selected, `turbo` has the highest weight, so shard 1 seeds the
+// Cargo library cache with the CLI dependency graph.
 const CRATE_WEIGHTS = new Map([
   ["turbo", 190],
   ["turborepo-trace-lang-js", 150],

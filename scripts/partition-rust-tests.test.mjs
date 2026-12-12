@@ -61,17 +61,17 @@ test("returns no crates when turbo skipped the inferred test task", () => {
   assert.deepEqual(cratesFromDryRun({ tasks: [] }, CRATES), []);
 });
 
-test("partitions every crate across shards exactly once and puts turbo on shard 1", () => {
-  const s1 = partitionCrates(CRATES, 1, 3);
-  const s2 = partitionCrates(CRATES, 2, 3);
-  const s3 = partitionCrates(CRATES, 3, 3);
-
-  assert.ok(s1.includes("turbo"));
-  assert.deepEqual([...s1, ...s2, ...s3].sort(), [...CRATES].sort());
-  // Heavy crates should not all land on one shard.
-  assert.ok(!s1.includes("turborepo-trace-lang-js"));
-  assert.ok(!s1.includes("turborepo-trace"));
-});
+for (const total of [2, 3]) {
+  test(`partitions every crate exactly once across ${total} shards`, () => {
+    const shards = Array.from({ length: total }, (_, i) =>
+      partitionCrates(CRATES, i + 1, total)
+    );
+    assert.deepEqual(shards.flat().sort(), [...CRATES].sort());
+    assert.ok(shards[0].includes("turbo"));
+    assert.ok(!shards[0].includes("turborepo-trace-lang-js"));
+    assert.ok(!shards[0].includes("turborepo-trace"));
+  });
+}
 
 test("skips empty shards and drops trace crates on Windows", () => {
   assert.equal(
