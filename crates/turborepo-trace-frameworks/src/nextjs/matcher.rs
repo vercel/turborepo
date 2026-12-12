@@ -165,9 +165,11 @@ pub struct UrlMatch {
 
 /// The work one match may spend, shared by every branch of its redirect walk.
 struct Work {
-    /// Rendered path → the shallowest depth it was resolved at. Reaching a path
-    /// again at that depth or deeper finds nothing new: its first visit walked
-    /// what it reaches, with at least as much depth left.
+    /// A conditional branch's destination → the shallowest depth a branch to it
+    /// was explored at. Candidates are collected once for the whole match, so a
+    /// target a branch already reached adds nothing. The match's own walk is
+    /// never skipped this way: it is what fills the match's routes, target and
+    /// outcome.
     seen: HashMap<String, u32>,
     /// Sound candidate ids, collected once each however many branches reach
     /// them. A side branch's routes belong here too: their outcome is
@@ -208,6 +210,19 @@ impl Work {
     fn candidate(&mut self, id: String) {
         if self.found.insert(id.clone()) {
             self.candidates.push(id);
+        }
+    }
+
+    /// Whether a conditional branch to `dest` was explored already at `depth`
+    /// or a shallower one, which means it has nothing to add; records it
+    /// otherwise.
+    fn side_visited(&mut self, dest: &str, depth: u32) -> bool {
+        match self.seen.get(dest) {
+            Some(&d) if d <= depth => true,
+            _ => {
+                self.seen.insert(dest.to_string(), depth);
+                false
+            }
         }
     }
 }
@@ -579,13 +594,9 @@ impl<'a> Matcher<'a> {
             return;
         };
         let rendered = p.render(SENTINEL);
-        if w.seen.get(&rendered).is_some_and(|&d| d <= depth) {
-            return;
-        }
         if !w.step() {
             return;
         }
-        w.seen.insert(rendered.clone(), depth);
         // Microfrontends.
         for o in &self.mfe.others {
             if o.pattern.as_ref().is_some_and(|x| x.is_match(&rendered)) {
@@ -640,6 +651,9 @@ impl<'a> Matcher<'a> {
                             source: r.source.clone(),
                         });
                         // Keep the redirect target as a candidate, then go on.
+                        if w.side_visited(&dest, depth + 1) {
+                            continue;
+                        }
                         let mut side = self.side(m);
                         self.follow(&dest, soft, depth, w, &mut side);
                         continue;
@@ -1023,6 +1037,29 @@ mod tests {
         );
         // The cycle was followed exactly, not cut short by the work budget.
         assert!(!m.ambiguities.contains(&Ambiguity::RuleBudget));
+    }
+
+    /// An undecided redirect that reaches a path before an unconditional rule
+    /// does must not hide the match's own answer: the side branch only adds
+    /// candidates, so the primary walk still fills routes, target and outcome.
+    #[test]
+    fn a_side_branch_does_not_skip_the_primary_redirect() {
+        let mut table = page_table();
+        table
+            .routes
+            .push(page("page:app/b/page.tsx", vec![Seg::Static("b".into())]));
+        let mut plain = rule("/a", "/b", "unused");
+        plain.has = Vec::new();
+        let config = NextConfig {
+            rules_complete: true,
+            redirects: vec![rule("/a", "/b", "c0"), plain],
+            ..NextConfig::default()
+        };
+        let m = matched(&config, &table, "/a");
+        assert_eq!(m.target, "/b");
+        assert_eq!(m.outcome, Outcome::Routes);
+        assert_eq!(m.routes, ["page:app/b/page.tsx"]);
+        assert_eq!(m.candidates, ["page:app/b/page.tsx"]);
     }
 
     /// An undecided redirect keeps its target's routes as candidates.
