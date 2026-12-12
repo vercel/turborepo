@@ -126,6 +126,11 @@ expression: s
     ],
     "memberships": [
       {
+        "dir": ".",
+        "pattern": "**",
+        "reason": "outputs written by a script"
+      },
+      {
         "dir": "cmd/server",
         "pattern": "*.go",
         "reason": "go package directory"
@@ -317,6 +322,13 @@ expression: s
       {
         "path": "scripts/gen.mjs",
         "lang": "js"
+      }
+    ],
+    "memberships": [
+      {
+        "dir": ".",
+        "pattern": "**",
+        "reason": "outputs written by a script"
       }
     ],
     "definition": [

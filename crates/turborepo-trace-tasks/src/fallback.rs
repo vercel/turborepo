@@ -61,6 +61,7 @@ pub fn is_fallback(reason: &str) -> bool {
         "computed script",
         "inline code",
         "without a script",
+        crate::entries::SCRIPT_REASON,
     ]
     .iter()
     .any(|k| reason.contains(k))
