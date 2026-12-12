@@ -40,6 +40,8 @@ The variable is read only from the environment. It is not a `turbo.json` key, an
 - **Not supported on Windows yet.** On Windows, the command exits with an error.
 - **Flags only.** The command reads its options from flags. There is no configuration file, and `turbo trace lint` reads no baseline file.
 - **The root `turbo.json`.** The trace reads `turbo.json` (or `turbo.jsonc`) at the repository root. With another one (`--root-turbo-json`), `turbo trace affected` selects every test, and `why` and `lint` stop with an error.
+- **Task definitions in `turbo.json`.** A change to a task's entry (`dependsOn`, `env`, `inputs`, and every other key) selects the tests that the tasks of that name start, in every package the file governs. A change outside the task table (`globalEnv`, `globalDependencies`) selects the tests of every task. The command does not work out which tests a new variable or input reaches. Changes to `$schema`, `ui`, `daemon`, `cacheDir`, `remoteCache`, `boundaries` and `tags` select nothing, and neither does a change to a task that starts no tests.
+- **Dependencies declared above a package.** A package can run a tool that only a manifest above it declares, such as a test runner in the root `package.json`. A change to that dependency, in the manifest or in the lockfile, selects the tests of every package below the manifest that uses it and does not declare it itself. That holds when the installed packages are older than the lockfile, too.
 - **Static analysis.** Selection is a function of the base and head trees and the repository's configuration. It never runs your tests or your build.
 
 ## Storage and caching
@@ -179,7 +181,7 @@ Each item has:
 | `FileChanged`              | A changed file is reached through imports.                                         | `filePath`    |
 | `PackageDependencyChanged` | A third-party package that the test uses resolves differently.                    | `packageName` |
 | `NameReferenced`           | A string in loaded code names a changed path.                                      | `filePath`    |
-| `TaskChanged`              | A CI job, script or service that runs the test changed.                            | `filePath`    |
+| `TaskChanged`              | A CI job, script or service that runs the test changed, or the task's entry in `turbo.json`. | `filePath`    |
 | `Uncertain`                | The test reaches code that cannot be analyzed statically, so any change selects it. | `filePath`    |
 | `NotInGraph`               | A test file that is not a traced source file.                                      |               |
 | `UnknownTest`              | A file that looks like a test in a package whose list of tests cannot be told (a runner's defaults, a pattern that leaves it out): always selected. |               |
@@ -270,7 +272,7 @@ apps/web/test/cart.test.ts: selected by the change to packages/math/src/add.ts (
 | `scope membership`   | The changed path matches the pattern that bounds a read.                                                                 | `FileChanged`         |
 | `directory listing`  | The changed path was added to or removed from a directory that the code lists.                                           | `FileChanged`         |
 | `task input`         | The changed file is an input of a task whose output the test loads.                                                      | `FileChanged`         |
-| `task definition`    | A script, CI job or service that runs the test changed.                                                                  | `TaskChanged`         |
+| `task definition`    | A script, CI job or service that runs the test changed, or the task's entry in `turbo.json`.                             | `TaskChanged`         |
 | `bounded load`       | A load with a computed target can reach a package that the change affects.                                               | `Uncertain`           |
 | `open load or read`  | The test reaches code that cannot be analyzed. It is selected whatever changes.                                          | `Uncertain`           |
 | `package dependency` | A third-party package resolves differently.                                                                              | `PackageDependencyChanged` |
