@@ -978,7 +978,8 @@ mod test {
         package_gitignore: bool,
     ) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = AbsoluteSystemPath::from_std_path(&root).unwrap();
         let app = root.join_components(&["apps", "host"]);
         app.create_dir_all().unwrap();
         let gitignore_dir = if package_gitignore { &app } else { root };
@@ -1049,7 +1050,8 @@ mod test {
         crosses_boundary: bool,
     ) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = AbsoluteSystemPath::from_std_path(&root).unwrap();
         let app = root.join_component("app");
         app.create_dir_all().unwrap();
         let target = app.as_std_path().join(alias);
