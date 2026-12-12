@@ -345,6 +345,18 @@ impl Lockfile for NpmLockfile {
         }
     }
 
+    fn artifact_identity(&self, package: &Package) -> Option<String> {
+        let entry = self.packages.get(&package.key)?;
+        let resolved = entry.resolved.as_deref().unwrap_or_default();
+        let integrity = entry.integrity.as_deref().unwrap_or_default();
+        if resolved.is_empty() && integrity.is_empty() {
+            return None;
+        }
+        // Opaque and length-prefixed: `resolved` is a URL that can itself contain
+        // any separator, and no pair may read back as a different pair.
+        Some(format!("{}:{resolved}{integrity}", resolved.len()))
+    }
+
     fn format_version(&self) -> Option<String> {
         Some(self.lockfile_version.to_string())
     }
@@ -779,6 +791,40 @@ impl NpmPackage {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn artifact_identity_tracks_the_tarball_and_its_integrity() {
+        let artifact = |resolved: &str, integrity: &str| {
+            let mut entry = serde_json::json!({"version": "1.0.0"});
+            if !resolved.is_empty() {
+                entry["resolved"] = resolved.into();
+            }
+            if !integrity.is_empty() {
+                entry["integrity"] = integrity.into();
+            }
+            let json = serde_json::json!({
+                "lockfileVersion": 3,
+                "packages": {"": {}, "node_modules/foo": entry}
+            });
+            let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+            let package = Package {
+                key: "node_modules/foo".into(),
+                version: "1.0.0".into(),
+            };
+            lockfile.artifact_identity(&package)
+        };
+
+        let tarball = "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz";
+        let original = artifact(tarball, "sha512-first");
+        assert!(original.is_some());
+        assert_eq!(original, artifact(tarball, "sha512-first"));
+        assert_ne!(original, artifact(tarball, "sha512-second"));
+        assert_ne!(
+            original,
+            artifact("https://example.com/foo-1.0.0.tgz", "sha512-first")
+        );
+        assert_eq!(artifact("", ""), None);
+    }
 
     #[test_case::test_case(serde_json::json!({"encoding": {"optional": true}}), false; "optional peer")]
     #[test_case::test_case(serde_json::json!({"encoding": {"optional": false}}), true; "required peer")]

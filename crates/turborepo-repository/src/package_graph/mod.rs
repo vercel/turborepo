@@ -2039,14 +2039,17 @@ impl PackageGraph {
 
     /// Resolve a lockfile package to the generation identity that shares its
     /// exact `(key, version)`, retaining any stored human name.
+    ///
+    /// A lockfile `Package` names the entry only, while an identity also
+    /// records the artifact that entry installs, so the match is on key and
+    /// version.
     pub fn resolve_external_package_identity(
         &self,
         package: &turborepo_lockfiles::Package,
     ) -> Option<&ExternalPackageIdentity> {
-        let needle = ExternalPackageIdentity::new(package.key.clone(), package.version.clone());
-        self.external_package_identities()
-            .iter()
-            .find(|identity| *identity == &needle)
+        self.external_package_identities().iter().find(|identity| {
+            identity.key() == package.key.as_str() && identity.version() == package.version.as_str()
+        })
     }
 
     /// JavaScript-domain external resolution outcome, preserving the reason a
@@ -2117,11 +2120,8 @@ impl PackageGraph {
         &self,
         external_package: &turborepo_lockfiles::Package,
     ) -> Option<Arc<HashSet<PackageNode>>> {
-        let identity = ExternalPackageIdentity::new(
-            external_package.key.clone(),
-            external_package.version.clone(),
-        );
-        self.internal_dependencies_for_external_identity(&identity)
+        let identity = self.resolve_external_package_identity(external_package)?;
+        self.internal_dependencies_for_external_identity(identity)
     }
 
     /// Internal dependents of one external identity, computed on first request

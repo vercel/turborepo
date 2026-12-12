@@ -236,6 +236,9 @@ fn package_resolutions(
             if let Some(human_name) = lockfile.human_name(package) {
                 identity = identity.with_human_name(human_name);
             }
+            if let Some(artifact) = lockfile.artifact_identity(package) {
+                identity = identity.with_artifact(artifact);
+            }
             identity
         })
         .collect();
@@ -382,7 +385,7 @@ mod tests {
     use std::hash::Hasher;
 
     use turbopath::AbsoluteSystemPath;
-    use turborepo_lockfiles::BunLockfile;
+    use turborepo_lockfiles::{BunLockfile, NpmLockfile};
 
     use super::*;
     use crate::{
@@ -412,6 +415,35 @@ mod tests {
         .to_string()
         .parse()
         .unwrap()
+    }
+
+    fn npm_lockfile(foo_integrity: &str) -> NpmLockfile {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "root", "dependencies": { "foo": "1.0.0" } },
+                "direct": { "name": "direct", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } },
+                "transitive": { "name": "transitive", "version": "1.0.0", "dependencies": { "parent": "1.0.0" } },
+                "unrelated": { "name": "unrelated", "version": "1.0.0", "dependencies": { "bar": "1.0.0" } },
+                "node_modules/foo": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                    "integrity": foo_integrity
+                },
+                "node_modules/parent": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/parent/-/parent-1.0.0.tgz",
+                    "integrity": "sha512-parent",
+                    "dependencies": { "foo": "1.0.0" }
+                },
+                "node_modules/bar": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz",
+                    "integrity": "sha512-bar"
+                }
+            }
+        });
+        NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap()
     }
 
     fn test_repository(root: &AbsoluteSystemPath) -> RepositoryKnowledge {
@@ -466,6 +498,88 @@ mod tests {
             false,
             AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
         )
+    }
+
+    #[test]
+    fn npm_artifact_substitution_invalidates_only_consuming_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        // The root workspace declares nothing, so only the workspaces whose own
+        // closure contains `foo` can be selected by the substitution.
+        let dependencies: HashMap<String, BTreeMap<String, String>> = [
+            ("direct", "foo"),
+            ("transitive", "parent"),
+            ("unrelated", "bar"),
+        ]
+        .into_iter()
+        .map(|(workspace, dependency)| {
+            (
+                workspace.to_string(),
+                BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+            )
+        })
+        .collect();
+        let resolve = |integrity: &str| {
+            let snapshot = resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                &npm_lockfile(integrity),
+                dependencies.clone(),
+                false,
+                AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+            )
+            .unwrap();
+            resolution_data(&snapshot.generation).unwrap().clone()
+        };
+        // The lockfile keeps `foo`'s name and version and swaps only the bytes it
+        // installs.
+        let before = resolve("sha512-before");
+        let after = resolve("sha512-after");
+        let foo_version = |data: &ExternalResolutionData| {
+            data.package_resolution("direct")
+                .unwrap()
+                .identities()
+                .first()
+                .unwrap()
+                .version()
+                .to_string()
+        };
+        assert_eq!(foo_version(&before), foo_version(&after));
+
+        for name in ["direct", "transitive", "unrelated"] {
+            let before_package = before.package_resolution(name).unwrap();
+            let after_package = after.package_resolution(name).unwrap();
+            if name == "unrelated" {
+                assert_eq!(before_package.identities(), after_package.identities());
+                assert_eq!(before_package.fingerprint(), after_package.fingerprint());
+            } else {
+                assert_ne!(
+                    before_package.identities(),
+                    after_package.identities(),
+                    "{name}"
+                );
+                assert_ne!(
+                    before_package.fingerprint(),
+                    after_package.fingerprint(),
+                    "{name}"
+                );
+            }
+        }
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a dependency-level change must not invalidate every workspace");
+        };
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.package.as_str())
+                .collect::<Vec<_>>(),
+            ["direct", "transitive"]
+        );
     }
 
     #[test]
