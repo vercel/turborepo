@@ -19,7 +19,7 @@
 //! |---|---|---|
 //! | first-party JS bin | the target file as a JS `entry` (its closure and fs reads are traced), existing-file arguments as inputs, the bin package's `package.json` as config; the entry and the files of its package it imports ([`wrapper::Scan::files`]) as definition files of the task | `Full` (`Partial` plus a cwd membership if the bin reads relative to the cwd) |
 //! | first-party bin that forwards its arguments to the program named first ([`forward`]: `tool-run node --test x`) | the bin's file as a JS `entry`, and the command behind it, recognized as if written without the bin | the forwarded command's |
-//! | first-party bin wrapping a known tool ([`wrapper`]) | the above, plus the remaining argv forwarded to the tool's recognizer (`jest-ci -c x` → jest with config `x`) and an `unknown_command` uncertainty naming the inference | `Partial` |
+//! | first-party bin wrapping a known tool ([`wrapper`]) | the above, plus the remaining argv forwarded to the tool's recognizer (`jest-ci -c x` → jest with config `x`) and an `unknown_command` uncertainty naming the inference; for a test runner whose command with those arguments starts no test (`playwright` without the `test` the bin adds), a test run of that runner where the command starts | `Partial` |
 //! | first-party Python bin (shebang) / shell bin | Python entry / `Auto` entry plus uncertainty | `Full` / `Partial` |
 //! | bin target missing (a build output) | the entry as a probe, the bin package as a membership, a `generated_file` uncertainty | `Partial` |
 //! | third-party bin | `tool` (`npm:<package>`, lockfile-diffed), existing-file arguments, uncertainty (inputs not modelled) | `Partial` |
@@ -222,6 +222,20 @@ fn scan_memo(file: &Path, pkg_dir: &Path) -> wrapper::Scan {
         .0
 }
 
+/// The framework of the test runner `tool` (a program a bin wraps), as run
+/// records name it; `None` for a tool that runs no tests.
+fn test_runner(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "jest" => "jest",
+        "vitest" => "vitest",
+        "playwright" => "playwright",
+        "mocha" => "mocha",
+        "cypress" => "cypress",
+        "pytest" | "py.test" => "pytest",
+        _ => return None,
+    })
+}
+
 /// Whether `prog` (as written) is an explicit `node_modules/.bin/x` path.
 fn is_dot_bin(prog: &str) -> bool {
     prog.starts_with("node_modules/.bin/") || prog.contains("/node_modules/.bin/")
@@ -382,7 +396,20 @@ fn first_party(
                     let mut fwd = cmd.clone();
                     fwd.argv[0] = Word::lit(*t);
                     fwd.redirects.clear();
+                    let runs_of_tool = out.runs.len();
                     registry().recognize(&fwd, cx, out);
+                    // The bin starts a test runner, and the runner's command with the
+                    // bin's arguments starts no test: the bin says the rest itself
+                    // (`spawn('playwright', ['test', ...])` behind a script that is
+                    // the bin's name alone, where `playwright` without `test` runs
+                    // nothing). What it runs is not read from its source, so the run
+                    // is recorded where the command starts: the task starts that
+                    // runner's tests.
+                    if out.runs.len() == runs_of_tool
+                        && let Some(framework) = test_runner(t)
+                    {
+                        out.test_run(framework, cmd.cwd.clone());
+                    }
                     out.uncertain(
                         UncertaintyKind::UnknownCommand,
                         format!(
