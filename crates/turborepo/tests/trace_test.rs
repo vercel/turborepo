@@ -4733,3 +4733,109 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// A Go toolchain on the machine: what is in the standard library is the
+// bundled list, also for packages of other platforms; what only an installed
+// toolchain knows is part of the graph's key.
+
+/// `trace_jest` with a Go program that imports `import`, and a jest test
+/// that reads the program's source.
+#[cfg(unix)]
+fn go_source_fixture(import: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    for (path, text) in [
+        (
+            "packages/math/wasm/go.mod",
+            "module example.com/wasm\n\ngo 1.22\n".to_owned(),
+        ),
+        (
+            "packages/math/wasm/main.go",
+            format!("package main\n\nimport _ \"{import}\"\n\nfunc main() {{}}\n"),
+        ),
+        (
+            GO_SOURCE_TEST,
+            "const fs = require(\"fs\");\nconst path = require(\"path\");\n\ntest(\"the \
+             program\", () => {\n  const source = fs.readFileSync(path.join(__dirname, \
+             \"../wasm/main.go\"), \"utf8\");\n  expect(source).toContain(\"package \
+             main\");\n});\n"
+                .to_owned(),
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+const GO_SOURCE_TEST: &str = "packages/math/test/wasm.test.js";
+
+/// A directory that passes for a `GOROOT` and holds the packages `packages`
+/// besides `fmt`.
+#[cfg(unix)]
+fn goroot_with(packages: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for package in ["fmt"].iter().chain(packages) {
+        let src = dir.path().join("src").join(package);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("doc.go"), "package doc\n").unwrap();
+    }
+    dir
+}
+
+/// The tests selected for a change of `changed` with the toolchain at
+/// `goroot`.
+#[cfg(unix)]
+fn affected_with_goroot(dir: &Path, goroot: &Path, changed: &str) -> BTreeSet<String> {
+    let output = trace_with_env(
+        dir,
+        &["affected", "--changed", changed],
+        &[("GOROOT", goroot.to_str().unwrap())],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output).lines().map(str::to_owned).collect()
+}
+
+/// `syscall/js` exists for one platform only, so a toolchain's list of the
+/// standard library on another platform leaves it out. It is a standard
+/// library package all the same: with a toolchain that does not hold it, the
+/// import is not an open question that selects the test on every change.
+#[cfg(unix)]
+#[test]
+fn a_standard_library_package_of_another_platform_needs_no_toolchain() {
+    let dir = go_source_fixture("syscall/js");
+    let goroot = goroot_with(&[]);
+    let selected = affected_with_goroot(dir.path(), goroot.path(), "packages/app/src/greet.js");
+    assert_selects(&selected, &[JEST_GREET], &[GO_SOURCE_TEST]);
+    let selected = affected_with_goroot(dir.path(), goroot.path(), "packages/math/wasm/main.go");
+    assert_selects(&selected, &[GO_SOURCE_TEST], &[]);
+}
+
+/// A package that only a newer toolchain knows resolves with that toolchain
+/// and is an open question without it. The answer follows the toolchain that
+/// is there now, in both directions: a graph stored under one is not the graph
+/// of the other.
+#[cfg(unix)]
+#[test]
+fn what_only_the_toolchain_knows_is_part_of_the_graph_key() {
+    let older = goroot_with(&[]);
+    let newer = goroot_with(&["newstd/thing"]);
+    let unrelated = "packages/app/src/greet.js";
+    for order in [[true, false, true], [false, true, false]] {
+        let dir = go_source_fixture("newstd/thing");
+        for known in order {
+            let goroot = if known { &newer } else { &older };
+            let selected = affected_with_goroot(dir.path(), goroot.path(), unrelated);
+            if known {
+                assert_selects(&selected, &[JEST_GREET], &[GO_SOURCE_TEST]);
+            } else {
+                // Never the smaller answer without it.
+                assert_selects(&selected, &[JEST_GREET, GO_SOURCE_TEST], &[]);
+            }
+        }
+    }
+}
