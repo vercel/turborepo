@@ -185,6 +185,8 @@ Each item has:
 | `UnknownTest`              | A file that looks like a test in a package whose list of tests cannot be told (a runner's defaults, a pattern that leaves it out): always selected. |               |
 | `AllTestsChanged`          | Every test is selected: the changes could not be read, or a file that steers the selection changed. | `description` |
 
+A spec of Playwright is not an `UnknownTest`. A file such as `e2e/home.spec.ts` looks like a jest or vitest test by its name, but when a Playwright configuration lists it and a task starts Playwright at or above it, the command assumes that Playwright runs it and that jest and vitest do not. The file is then not listed: it runs with its Playwright task, which is in `uncoveredTasks`. The command does not assume this below a jest or vitest run whose tests it does not know (a run with the runner's defaults takes every `*.spec.*` file), in a package with a script that starts tests of no known runner, or with `--strict`. `--explain` states the assumption for such a file.
+
 `uncoveredTasks` lists the tasks that start tests the command cannot map to files, such as a runner it does not cover (mocha, `node --test`): each must run whole. Each has `task` (`<package>#<script>`), `package` and `description`. Without `--json`, they are printed to stderr.
 
 With `--tests`, the tasks that start a framework you did not ask for are listed too, because the command selected none of their tests: for example, `--tests vitest` lists every task that runs jest. Run those tasks whole, or select their tests with another call (`--tests jest`).

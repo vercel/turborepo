@@ -365,6 +365,8 @@ pub(crate) struct Input<'a> {
     pub(crate) not_tests: &'a [Glob],
     /// `--full-package` globs over package directories.
     pub(crate) full_packages: &'a [Glob],
+    /// The specs of Playwright, which are no unknown tests.
+    pub(crate) playwright: &'a PlaywrightSpecs,
 }
 
 /// The files that look like tests of the asked `frameworks` and are no entry
@@ -421,6 +423,302 @@ pub(crate) fn unknown_tests(
                 && !not_tests.iter().any(|x| x.matches(path))
         })
         .collect()
+}
+
+/// The specs of Playwright among the files that look like tests.
+///
+/// A file such as `e2e/home.spec.ts` looks like a test of jest or vitest by
+/// its name. When no configuration of a framework the selection lists takes
+/// it, it is an unknown test, which always runs: a run the trace does not see
+/// could take it. A spec that a Playwright configuration lists is not such a
+/// file. It is a test of Playwright, whose tasks run whole
+/// (`uncoveredTasks`), and jest and vitest have nothing to run in it.
+///
+/// **The assumption**: a file that a Playwright configuration lists, below a
+/// directory where a task starts Playwright, is run by Playwright and by no
+/// jest or vitest run. It is made only where the runs that are known leave no
+/// room for another reading: not below the directory of a jest or vitest run
+/// whose own tests the trace does not know (a run with the runner's defaults
+/// takes every `*.spec.*` file), and not in a package with a script that
+/// starts tests of no known runner. `--explain` states it, `--strict` does
+/// not make it, and `TURBO_TRACE_DEBUG_PLAYWRIGHT_SPECS=0` turns it off for
+/// A/B measurements.
+#[derive(Default)]
+pub(crate) struct PlaywrightSpecs {
+    /// The repository root.
+    root: std::path::PathBuf,
+    /// The Playwright configurations that were read in full: the path from
+    /// the root, and what each project takes.
+    configs: Vec<(String, Vec<turborepo_trace_frameworks::TestDiscovery>)>,
+    /// The directories where a task starts Playwright (`.`: the root).
+    launches: Vec<String>,
+    /// The directories below which a file may be a test of a jest or vitest
+    /// run that the trace cannot list, each with why.
+    open: Vec<(String, &'static str)>,
+    /// The Playwright configurations that could not be read in full.
+    unread: Vec<String>,
+}
+
+/// Whether [`PlaywrightSpecs`] makes its assumption.
+pub(crate) fn playwright_specs_assumed(strict: bool) -> bool {
+    !strict && turborepo_trace_core::debug::var_os("PLAYWRIGHT_SPECS").is_none_or(|v| v != "0")
+}
+
+impl PlaywrightSpecs {
+    /// Reads the Playwright configurations and the runs of the tasks of `g`.
+    /// With `strict`, nothing is a spec of Playwright.
+    pub(crate) fn new(g: &Graph, strict: bool) -> Self {
+        use turborepo_trace_frameworks::{Framework, playwright};
+        let mut out = PlaywrightSpecs {
+            root: std::path::PathBuf::from(g.root()),
+            ..Default::default()
+        };
+        if !playwright_specs_assumed(strict) {
+            return out;
+        }
+        // The runs the tasks start themselves.
+        let mut js: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut defs: BTreeSet<&str> = BTreeSet::new();
+        for (_, rec) in g.tasks() {
+            let script_dir = rec
+                .id
+                .as_str()
+                .strip_prefix("task:")
+                .and_then(|rest| rest.rsplit_once('#'))
+                .map(|(dir, _)| if dir.is_empty() { "." } else { dir });
+            let mut starts_playwright = false;
+            for r in rec.runs.iter() {
+                let r = r.as_str();
+                if let Some((fw, dir)) = r.strip_prefix("tests:").and_then(|r| r.split_once(':')) {
+                    match fw {
+                        "playwright" => {
+                            starts_playwright = true;
+                            out.launches.push(dir.to_owned());
+                        }
+                        "jest" | "vitest" => {
+                            js.insert((fw, dir));
+                        }
+                        _ => {}
+                    }
+                } else if r.starts_with("unknown:") {
+                    // Tests of no known runner: a jest run among them, maybe. (A
+                    // task runner with a computed task name starts one of the
+                    // scripts, and each script counts by its own records.)
+                    if let Some(dir) = script_dir {
+                        out.open.push((
+                            dir.to_owned(),
+                            "a script there starts tests of no known runner",
+                        ));
+                    }
+                }
+            }
+            if starts_playwright {
+                defs.extend(
+                    rec.runs
+                        .iter()
+                        .filter_map(|r| r.as_str().strip_prefix("def:")),
+                );
+            }
+        }
+        if out.launches.is_empty() {
+            return out;
+        }
+        // A jest or vitest run none of whose tests are known has the runner's
+        // defaults, or a configuration the trace did not read.
+        for fw in ["jest", "vitest"] {
+            let mut tests: Vec<&str> = g.tests(Some(fw)).into_iter().map(|t| g.path(t)).collect();
+            tests.sort_unstable();
+            for (_, dir) in js.iter().filter(|(f, _)| *f == fw) {
+                let known = if matches!(*dir, "." | "") {
+                    !tests.is_empty()
+                } else {
+                    let prefix = format!("{dir}/");
+                    let at = tests.partition_point(|t| *t < prefix.as_str());
+                    tests.get(at).is_some_and(|t| t.starts_with(&prefix))
+                };
+                if !known {
+                    out.open.push((
+                        (*dir).to_owned(),
+                        "a jest or vitest run there has no tests the trace knows, so it may take \
+                         every file that looks like a test",
+                    ));
+                }
+            }
+        }
+        // The configurations: by name (`playwright.config.*`), and a file that a
+        // task that starts Playwright names, when it is called a Playwright
+        // configuration (`playwright-ct.config.ts`) and imports Playwright. Any
+        // other file such a task names (a script that starts the runner) is no
+        // configuration: read as one, it would list every file below it.
+        let mut paths: BTreeSet<&str> = defs
+            .into_iter()
+            .filter(|d| {
+                let name = d.rsplit('/').next().unwrap_or(d);
+                matches!(
+                    name.rsplit('.').next(),
+                    Some("ts" | "js" | "mts" | "mjs" | "cts" | "cjs")
+                ) && name.contains("playwright")
+                    && name.contains(".config.")
+                    && checkout_text(&out.root, d).is_some_and(|text| text.contains("@playwright/"))
+            })
+            .collect();
+        for n in (0..g.node_count()).map(NodeId) {
+            let path = g.path(n);
+            let name = path.rsplit('/').next().unwrap_or(path);
+            if playwright::CONFIG_NAMES.contains(&name)
+                && !g.is_external(n)
+                && !path.contains("node_modules/")
+            {
+                paths.insert(path);
+            }
+        }
+        for path in paths {
+            let inputs = playwright::Playwright.load(&out.root.join(path));
+            // A configuration says which files it lists only when what decides that
+            // was read: the projects, and each one's `testDir`, `testMatch` and
+            // `testIgnore`. A value of another field that was not read (`use`,
+            // `webServer`, `workers`) changes no list. A problem that names no
+            // field is one of the configuration as a whole. One problem behind
+            // several fields names them all (`globalSetup, testDir, testMatch`
+            // for a spread that was not read).
+            let decides = |u: &turborepo_trace_frameworks::FrameworkUncertainty| {
+                u.field.as_deref().is_none_or(|fields| {
+                    fields.split(", ").any(|f| {
+                        ["projects", "testDir", "testMatch", "testIgnore"]
+                            .iter()
+                            .any(|d| f == *d || f.ends_with(&format!(".{d}")))
+                    })
+                })
+            };
+            let unread = inputs
+                .uncertainties
+                .iter()
+                .chain(inputs.projects.iter().flat_map(|p| &p.uncertainties))
+                .find(|u| decides(u));
+            if let Some(u) = unread {
+                let detail: String = u.detail.chars().take(60).collect();
+                out.unread.push(format!(
+                    "{path} ({}: {detail})",
+                    u.field.as_deref().unwrap_or("the configuration")
+                ));
+                continue;
+            }
+            if inputs.projects.is_empty() {
+                out.unread.push(format!("{path} (no project)"));
+                continue;
+            }
+            out.configs.push((
+                path.to_owned(),
+                inputs.projects.into_iter().map(|p| p.discovery).collect(),
+            ));
+        }
+        out.launches.sort();
+        out.launches.dedup();
+        out
+    }
+
+    /// Why the file at `path`, an unknown test, is not taken for a spec of
+    /// Playwright although a Playwright configuration lists it, or may list
+    /// it: for `--explain`. `None` for a file no configuration lists.
+    pub(crate) fn why_not(&self, path: &str) -> Option<String> {
+        let within = |dir: &str, path: &str| {
+            matches!(dir, "." | "")
+                || path
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let abs = self.root.join(path);
+        let listed = self.configs.iter().any(|(_, projects)| {
+            projects
+                .iter()
+                .any(|d| d.matcher().rooted(&self.root).is_test(&abs))
+        });
+        if !listed {
+            // A configuration that was not read may list it, if it is at or above it.
+            let unread: Vec<&str> = self
+                .unread
+                .iter()
+                .map(String::as_str)
+                .filter(|c| {
+                    let file = c.split(" (").next().unwrap_or(c);
+                    within(file.rsplit_once('/').map_or("", |(dir, _)| dir), path)
+                })
+                .collect();
+            return (!unread.is_empty()).then(|| {
+                format!(
+                    "not taken for a spec of Playwright: {} could not be read in full",
+                    unread.join(", ")
+                )
+            });
+        }
+        if let Some((dir, why)) = self.open.iter().find(|(d, _)| within(d, path)) {
+            let place = if matches!(dir.as_str(), "." | "") {
+                "the repository root"
+            } else {
+                dir.as_str()
+            };
+            return Some(format!(
+                "a Playwright configuration lists it, and it is not taken for a spec of \
+                 Playwright: {why} ({place})"
+            ));
+        }
+        (!self.launches.iter().any(|d| within(d, path))).then(|| {
+            "a Playwright configuration lists it, and it is not taken for a spec of Playwright: no \
+             task starts Playwright at or above it"
+                .to_owned()
+        })
+    }
+
+    /// Splits `unknown`, files that look like tests and that no framework of
+    /// the selection lists, into those that stay unknown tests and the specs
+    /// of Playwright, each with the configuration that lists it.
+    pub(crate) fn split(
+        &self,
+        g: &Graph,
+        unknown: Vec<NodeId>,
+    ) -> (Vec<NodeId>, Vec<(NodeId, String)>) {
+        if self.configs.is_empty() || self.launches.is_empty() {
+            return (unknown, Vec::new());
+        }
+        let within = |dir: &str, path: &str| {
+            matches!(dir, "." | "")
+                || path
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let matchers: Vec<(&str, Vec<turborepo_trace_frameworks::DiscoveryMatcher<'_>>)> = self
+            .configs
+            .iter()
+            .map(|(path, projects)| {
+                (
+                    path.as_str(),
+                    projects
+                        .iter()
+                        .map(|d| d.matcher().rooted(&self.root))
+                        .collect(),
+                )
+            })
+            .collect();
+        let (mut kept, mut specs) = (Vec::new(), Vec::new());
+        for n in unknown {
+            let path = g.path(n);
+            let config = (!self.open.iter().any(|(d, _)| within(d, path))
+                && self.launches.iter().any(|d| within(d, path)))
+            .then(|| {
+                let abs = self.root.join(path);
+                matchers
+                    .iter()
+                    .find(|(_, projects)| projects.iter().any(|m| m.is_test(&abs)))
+                    .map(|(config, _)| (*config).to_owned())
+            })
+            .flatten();
+            match config {
+                Some(config) => specs.push((n, config)),
+                None => kept.push(n),
+            }
+        }
+        (kept, specs)
+    }
 }
 
 /// The test files jest and vitest take without a config: jest's default
@@ -649,7 +947,10 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     let asked = |f: &str| {
         crate::api::FRAMEWORKS.contains(&f) && i.frameworks.iter().any(|t| t == f || t == "all")
     };
-    for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
+    let (unknown, _) = i
+        .playwright
+        .split(g, unknown_tests(g, i.entries, i.frameworks, i.not_tests));
+    for n in unknown {
         acc.entry(dir_of_node(n))
             .or_default()
             .unknown
@@ -972,9 +1273,52 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     }
 }
 
+/// The text of the checkout's file `rel`: of a file that is below `root`
+/// after its links are followed, and no larger than a configuration is. A
+/// link out of the checkout, a device and a pipe are not read.
+fn checkout_text(root: &std::path::Path, rel: &str) -> Option<String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let path = root.join(rel).canonicalize().ok()?;
+    if !path.starts_with(root.canonicalize().ok()?) || !std::fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_text_of_a_file_is_read_inside_the_checkout_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("apps/web/a.config.ts"), "inside").unwrap();
+        std::fs::write(temp.path().join("host.json"), "outside").unwrap();
+        // A link to a file of the checkout is read; one that leaves the
+        // checkout, a directory and a device are not.
+        std::os::unix::fs::symlink("a.config.ts", root.join("apps/web/b.config.ts")).unwrap();
+        std::os::unix::fs::symlink("../../../host.json", root.join("apps/web/c.config.ts"))
+            .unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("apps/web/d.config.ts")).unwrap();
+        let read = |rel: &str| checkout_text(&root, rel);
+        assert_eq!(read("apps/web/a.config.ts").as_deref(), Some("inside"));
+        assert_eq!(read("apps/web/b.config.ts").as_deref(), Some("inside"));
+        assert_eq!(read("apps/web/c.config.ts"), None);
+        assert_eq!(read("apps/web/d.config.ts"), None);
+        assert_eq!(read("apps/web"), None);
+        assert_eq!(read("apps/web/missing.ts"), None);
+    }
 
     #[test]
     fn mode_precedence() {
