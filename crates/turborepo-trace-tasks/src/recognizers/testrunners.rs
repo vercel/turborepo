@@ -163,6 +163,19 @@ fn up_to_package<'a>(cmd: &'a Command, cx: &'a RecognizeCx<'_>) -> impl Iterator
     cmd.cwd.ancestors().take_while(move |d| d.starts_with(stop))
 }
 
+/// The configuration a `jest` or `vitest` command names, in every spelling the
+/// runner's own parser reads (`-c=x`, `-ic x`, `--config=x`:
+/// [`turborepo_trace_frameworks::cmdline`]).
+fn named_config(cmd: &Command, runner: &str) -> Option<String> {
+    let mut words = vec![(runner.to_owned(), false)];
+    words.extend(cmd.arg_words().iter().map(|w| (w.text.clone(), w.dynamic)));
+    // (A relative one: an absolute path is left to the plain reading of the
+    // options, which says where it leads.)
+    turborepo_trace_frameworks::cmdline::parse(&words, None)?
+        .config
+        .filter(|c| !c.starts_with('/'))
+}
+
 /// `jest`.
 pub struct Jest;
 
@@ -209,7 +222,8 @@ impl Recognizer for Jest {
         if let Some(o) = opt(&args, &["--coverageDirectory"]) {
             out.output(cmd.path(o));
         }
-        let config = match opt(&args, &["-c", "--config"]) {
+        let named = named_config(cmd, "jest");
+        let config = match named.as_deref().or_else(|| opt(&args, &["-c", "--config"])) {
             Some(c) if c.trim_start().starts_with('{') => {
                 out.uncertain(
                     UncertaintyKind::ParseIncomplete,
@@ -316,7 +330,8 @@ impl Recognizer for Vitest {
         let root = opt(&args, &["-r", "--root"])
             .map(|r| cmd.path(r))
             .unwrap_or_else(|| cmd.cwd.clone());
-        let config = match opt(&args, &["-c", "--config"]) {
+        let named = named_config(cmd, "vitest");
+        let config = match named.as_deref().or_else(|| opt(&args, &["-c", "--config"])) {
             Some(c) => Some(cmd.path(c)),
             None => find_config(&root, VITEST_CONFIGS),
         };
