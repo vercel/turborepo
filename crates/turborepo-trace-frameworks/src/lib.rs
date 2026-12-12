@@ -73,6 +73,7 @@ pub mod playwright;
 #[cfg(feature = "python")]
 pub mod pytest;
 pub mod scan;
+pub mod tsjest;
 pub mod viteplugins;
 pub mod vitest;
 
