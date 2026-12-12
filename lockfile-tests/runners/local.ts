@@ -1,4 +1,4 @@
-import { exec as execCb } from "node:child_process";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,21 +10,34 @@ interface ExecResult {
   stderr: string;
 }
 
+/** One program invocation. Fixture values only ever reach `args`. */
+interface CommandStep {
+  bin: string;
+  args: string[];
+}
+
 interface LockfileValidationCommand {
-  command: string;
+  /** Run in order, stopping at the first failure. */
+  steps: CommandStep[];
   env?: Record<string, string>;
   acceptsFailure?: (result: ExecResult) => boolean;
   verifyLockfileUnchanged?: boolean;
 }
 
-function exec(
-  command: string,
+function describeCommand(steps: CommandStep[]): string {
+  return steps.map((step) => [step.bin, ...step.args].join(" ")).join(" && ");
+}
+
+function run(
+  bin: string,
+  args: string[],
   cwd: string,
   env?: Record<string, string>
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
-    execCb(
-      command,
+    execFile(
+      bin,
+      args,
       {
         cwd,
         env: { ...process.env, ...env },
@@ -91,8 +104,19 @@ function lockfileValidationCommand(
       fs.mkdirSync(storeDir, { recursive: true });
 
       return {
-        command:
-          "pnpm install --frozen-lockfile --ignore-scripts --offline --store-dir ./.pnpm-validation-store",
+        steps: [
+          {
+            bin: "pnpm",
+            args: [
+              "install",
+              "--frozen-lockfile",
+              "--ignore-scripts",
+              "--offline",
+              "--store-dir",
+              "./.pnpm-validation-store"
+            ]
+          }
+        ],
         // pnpm 12 checks every locked version against `minimumReleaseAge`
         // using registry metadata, which fails offline before the tarball
         // fetch this validation relies on.
@@ -115,11 +139,14 @@ function lockfileValidationCommand(
       // position. When requested, `npm ls --all` additionally walks the tree
       // and fails (ELSPROBLEMS) if any package can't resolve a declared dep.
       // See https://github.com/vercel/turborepo/issues/13109
-      const ci = "npm ci --dry-run --ignore-scripts --no-audit --no-fund";
+      const ci: CommandStep = {
+        bin: "npm",
+        args: ["ci", "--dry-run", "--ignore-scripts", "--no-audit", "--no-fund"]
+      };
       return {
-        command: validateResolution
-          ? `${ci} && npm ls --package-lock-only --all`
-          : ci
+        steps: validateResolution
+          ? [ci, { bin: "npm", args: ["ls", "--package-lock-only", "--all"] }]
+          : [ci]
       };
     }
     case "yarn": {
@@ -130,8 +157,19 @@ function lockfileValidationCommand(
       fs.mkdirSync(cacheFolder, { recursive: true });
 
       return {
-        command:
-          "yarn install --frozen-lockfile --ignore-scripts --offline --cache-folder ./.yarn-offline-cache",
+        steps: [
+          {
+            bin: "yarn",
+            args: [
+              "install",
+              "--frozen-lockfile",
+              "--ignore-scripts",
+              "--offline",
+              "--cache-folder",
+              "./.yarn-offline-cache"
+            ]
+          }
+        ],
         acceptsFailure(result) {
           const output = combinedOutput(result);
           return (
@@ -143,13 +181,13 @@ function lockfileValidationCommand(
     }
     case "yarn-berry": {
       return {
-        command: "yarn install --mode=update-lockfile",
+        steps: [{ bin: "yarn", args: ["install", "--mode=update-lockfile"] }],
         verifyLockfileUnchanged: true
       };
     }
     case "bun": {
       return {
-        command: "bun install --frozen-lockfile",
+        steps: [{ bin: "bun", args: ["install", "--frozen-lockfile"] }],
         env: { BUN_CONFIG_SKIP_INSTALL_PACKAGES: "1" }
       };
     }
@@ -166,7 +204,7 @@ function lockfileValidationCommand(
       // missing `resolved` URL or dropped `options`, so the lockfile must
       // also be byte-identical afterwards.
       return {
-        command: "vlt install --frozen-lockfile",
+        steps: [{ bin: "vlt", args: ["install", "--frozen-lockfile"] }],
         verifyLockfileUnchanged: true
       };
     }
@@ -243,18 +281,38 @@ export class LocalRunner {
 
     const corepackBin = path.join(envDir, "corepack-bin");
     fs.mkdirSync(corepackBin, { recursive: true });
-    await exec(`corepack enable --install-directory "${corepackBin}"`, envDir);
+    await run(
+      "corepack",
+      ["enable", "--install-directory", corepackBin],
+      envDir
+    );
     pmBinDirs.push(corepackBin);
 
     if (fixture.packageManager === "bun") {
       const bunVersion = fixture.packageManagerVersion.replace("bun@", "");
       const bunDir = path.join(envDir, "bun-install");
+      const installerPath = path.join(envDir, "bun-install.sh");
+      const pmPath = `${corepackBin}:${process.env.PATH}`;
 
       log(`[pmenv] Installing bun@${bunVersion} (shared)`);
-      const bunInstall = await exec(
-        `curl -fsSL https://bun.sh/install | BUN_INSTALL="${bunDir}" bash -s "bun-v${bunVersion}"`,
+      const download = await run(
+        "curl",
+        ["-fsSL", "https://bun.sh/install"],
         envDir,
-        { PATH: `${corepackBin}:${process.env.PATH}` }
+        { PATH: pmPath }
+      );
+      if (download.exitCode !== 0) {
+        throw new Error(
+          `Failed to download the bun installer: ${combinedOutput(download)}`
+        );
+      }
+      fs.writeFileSync(installerPath, download.stdout);
+
+      const bunInstall = await run(
+        "bash",
+        [installerPath, `bun-v${bunVersion}`],
+        envDir,
+        { PATH: pmPath, BUN_INSTALL: bunDir }
       );
       if (bunInstall.exitCode !== 0) {
         throw new Error(
@@ -268,8 +326,17 @@ export class LocalRunner {
       const vltDir = path.join(envDir, "vlt");
 
       log(`[pmenv] Installing vlt@${vltVersion} (shared)`);
-      const vltInstall = await exec(
-        `npm install --prefix "${vltDir}" --no-audit --no-fund --ignore-scripts vlt@${vltVersion}`,
+      const vltInstall = await run(
+        "npm",
+        [
+          "install",
+          "--prefix",
+          vltDir,
+          "--no-audit",
+          "--no-fund",
+          "--ignore-scripts",
+          `vlt@${vltVersion}`
+        ],
         envDir
       );
       if (vltInstall.exitCode !== 0) {
@@ -282,8 +349,9 @@ export class LocalRunner {
       return { pmBinDirs, env: vltIsolationEnv(envDir) };
     } else {
       log(`[pmenv] corepack prepare ${fixture.packageManagerVersion} (shared)`);
-      const prep = await exec(
-        `corepack prepare ${fixture.packageManagerVersion} --activate`,
+      const prep = await run(
+        "corepack",
+        ["prepare", fixture.packageManagerVersion, "--activate"],
         envDir,
         {
           PATH: `${corepackBin}:${process.env.PATH}`,
@@ -346,7 +414,7 @@ export class LocalRunner {
         fixture.validateResolution
       );
       console.log(
-        `[${fixture.filename}] Validating fixture (${validation.command})...`
+        `[${fixture.filename}] Validating fixture (${describeCommand(validation.steps)})...`
       );
       const validationResult = await this.runLockfileValidation(
         fixture,
@@ -384,22 +452,27 @@ export class LocalRunner {
       };
     }
 
-    const result = await exec(validation.command, cwd, {
+    const env = {
       PATH: fullPath,
       COREPACK_ENABLE_STRICT: "0",
       // Every caller builds `fullPath` first, so the env is already cached.
       ...this.pmEnvCache.get(fixture.packageManagerVersion)?.env,
       ...validation.env
-    });
-    const output = combinedOutput(result);
-    const success =
-      result.exitCode === 0 || (validation.acceptsFailure?.(result) ?? false);
+    };
 
-    if (!success) {
-      return {
-        output,
-        error: `Lockfile validation failed (exit ${result.exitCode}).\n\n${output}`
-      };
+    let output = "";
+    for (const step of validation.steps) {
+      const result = await run(step.bin, step.args, cwd, env);
+      output = [output, combinedOutput(result)].filter(Boolean).join("\n");
+      const success =
+        result.exitCode === 0 || (validation.acceptsFailure?.(result) ?? false);
+
+      if (!success) {
+        return {
+          output,
+          error: `Lockfile validation failed (exit ${result.exitCode}).\n\n${output}`
+        };
+      }
     }
 
     if (validation.verifyLockfileUnchanged) {
@@ -492,16 +565,20 @@ export class LocalRunner {
       );
 
       // Git init once for all workspace targets
-      await exec(
-        'git init && git add . && git commit --allow-empty -m "init"',
+      const gitEnv = {
+        PATH: fullPath,
+        GIT_AUTHOR_NAME: "test",
+        GIT_AUTHOR_EMAIL: "test@test.com",
+        GIT_COMMITTER_NAME: "test",
+        GIT_COMMITTER_EMAIL: "test@test.com"
+      };
+      await run("git", ["init"], tmpDir, gitEnv);
+      await run("git", ["add", "."], tmpDir, gitEnv);
+      await run(
+        "git",
+        ["commit", "--allow-empty", "-m", "init"],
         tmpDir,
-        {
-          PATH: fullPath,
-          GIT_AUTHOR_NAME: "test",
-          GIT_AUTHOR_EMAIL: "test@test.com",
-          GIT_COMMITTER_NAME: "test",
-          GIT_COMMITTER_EMAIL: "test@test.com"
-        }
+        gitEnv
       );
 
       for (const tc of testCases) {
@@ -519,11 +596,15 @@ export class LocalRunner {
 
         try {
           // turbo prune
-          const pruneCommand = `turbo prune ${targetWorkspace.name}${
-            tc.docker ? " --docker" : ""
-          }${tc.production ? " --production" : ""}`;
+          const pruneArgs = [
+            "prune",
+            targetWorkspace.name,
+            ...(tc.docker ? ["--docker"] : []),
+            ...(tc.production ? ["--production"] : [])
+          ];
+          const pruneCommand = ["turbo", ...pruneArgs].join(" ");
           log(`[${label}] ${pruneCommand}`);
-          const pruneResult = await exec(pruneCommand, tmpDir, {
+          const pruneResult = await run("turbo", pruneArgs, tmpDir, {
             PATH: fullPath
           });
 
@@ -553,7 +634,7 @@ export class LocalRunner {
             fixture.validateResolution
           );
           log(
-            `[${label}] ${validation.command} (lockfile validation in ${outLabel}/)`
+            `[${label}] ${describeCommand(validation.steps)} (lockfile validation in ${outLabel}/)`
           );
 
           const validationResult = await this.runLockfileValidation(
