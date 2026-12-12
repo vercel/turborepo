@@ -1,12 +1,7 @@
 //! The compiled-in plugin model: [`Language`] and [`Resolver`] plus
 //! the contexts passed to them.
 
-use std::{
-    borrow::Cow,
-    fmt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{borrow::Cow, fmt, path::Path, sync::Arc};
 
 use smallvec::SmallVec;
 
@@ -349,29 +344,21 @@ impl ResolveCx<'_> {
     /// the source of the referencing file writes as `spec`, relative to
     /// `dir`, when it is a host path by the way it is written
     /// ([`ResolveCx::names_host_path`]): the repository seen from
-    /// another place ([`crate::fs::seen_from_elsewhere`]), as absolute paths
-    /// inside the base with the condition under which the written path
-    /// names them. Empty for every other path, and for one that names no
-    /// place a checkout is kept at.
+    /// another place ([`crate::fs::seen_from_elsewhere`]), each reading with
+    /// the condition under which the written path names it. Empty for every
+    /// other path, and for one that names no place a checkout is kept at.
     ///
     /// The same list wherever the checkout is: it is made from what the source
     /// writes.
-    pub fn seen_from_elsewhere(
-        &self,
-        dir: &Path,
-        spec: &str,
-    ) -> Vec<(PathBuf, crate::fs::Elsewhere)> {
+    pub fn seen_from_elsewhere(&self, dir: &Path, spec: &str) -> crate::fs::ElsewhereReadings {
         if !self.names_host_path(dir, spec) {
-            return Vec::new();
+            return crate::fs::ElsewhereReadings::default();
         }
         let depth = dir
             .strip_prefix(&self.options.base)
             .ok()
             .map(|rel| rel.components().count());
         crate::fs::seen_from_elsewhere(depth, spec)
-            .into_iter()
-            .map(|e| (self.options.base.join(&e.rel), e))
-            .collect()
     }
 
     /// The directory `base` refers to, or `None` for [`Base::Language`]

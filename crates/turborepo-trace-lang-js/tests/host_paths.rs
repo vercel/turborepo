@@ -373,6 +373,50 @@ fn a_host_glob_is_not_expanded_and_counts_nothing() {
 }
 
 #[test]
+fn a_path_of_more_components_than_a_checkout_is_read_as_open() {
+    let lab = Lab::new();
+    let long = format!("/{}", vec!["a"; 200].join("/"));
+    let read =
+        format!("const {{ readFileSync }} = require('node:fs');\nreadFileSync('{long}/x.json');\n");
+    let new = lab.analyze("long-read.js", &read, true);
+    assert_eq!(
+        new.edges(),
+        [
+            "require node:fs -> ".to_owned(),
+            format!("fs_read {long}/x.json ->  [pattern_too_broad]"),
+        ]
+    );
+    assert_eq!(
+        new.details(),
+        [format!(
+            "pattern_too_broad: {long}/x.json: more than {} path components or {} bytes of \
+             readings is not read as the repository seen from another place",
+            turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS,
+            turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES
+        )]
+    );
+    assert_eq!(new.host_observations(), [] as [&str; 0]);
+    // A module loaded by one keeps no record of its own that says it was resolved:
+    // the import is open, because the readings it was cut short of made no
+    // probes.
+    let load = format!("import '{long}/x.js';\n");
+    let new = lab.analyze("long-load.js", &load, true);
+    assert_eq!(
+        new.edges(),
+        [format!("import {long}/x.js ->  [pattern_too_broad]")]
+    );
+    assert_eq!(
+        new.details(),
+        [format!(
+            "pattern_too_broad: {long}/x.js: more than {} path components or {} bytes of readings \
+             is not read as the repository seen from another place",
+            turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS,
+            turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES
+        )]
+    );
+}
+
+#[test]
 fn a_module_loaded_from_outside_the_repository_keeps_a_record() {
     let lab = Lab::new();
     let new = lab.analyze("addon.js", ADDON, true);

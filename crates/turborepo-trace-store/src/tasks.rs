@@ -310,6 +310,7 @@ impl<'a> Tasks<'a> {
     fn named(&self, p: &Path, written: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> {
         if let Some(text) = p.to_str().filter(|_| written.iter().any(|w| w == p)) {
             return turborepo_trace_core::fs::seen_from_elsewhere(None, text)
+                .readings
                 .into_iter()
                 .map(|e| {
                     let label = format!(

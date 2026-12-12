@@ -434,6 +434,25 @@ pub const SYSTEM_DIRS: &[&str] = &[
     "/private/etc",
 ];
 
+/// Most components of an absolute path that [`seen_from_elsewhere`] reads, and
+/// most readings it makes for one path.
+///
+/// Each directory the repository could be mounted at is a prefix of the path,
+/// so a path of `n` components is read as `n` readings that hold `n²/2` bytes
+/// between them. A checkout's own path has a handful of components (the
+/// longest, a package's in a store, a few dozen), so a longer one is not a path
+/// a checkout is written by.
+pub const MAX_ELSEWHERE_COMPONENTS: usize = 64;
+
+/// Most bytes [`seen_from_elsewhere`] writes for the readings of one absolute
+/// path, its mount points and what each leaves ([`Elsewhere::when`],
+/// [`Elsewhere::rel`]).
+///
+/// [`MAX_ELSEWHERE_COMPONENTS`] bounds how many readings there are; this bounds
+/// how long each is, where a path of a few long components would otherwise
+/// reach the square on its own.
+pub const MAX_ELSEWHERE_BYTES: usize = 256 * 1024;
+
 /// One file or directory of the repository that a path may name which leaves
 /// the repository by the way it is written ([`seen_from_elsewhere`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -463,6 +482,17 @@ impl Elsewhere {
         };
         format!("{spelled}, {how}: it names {what} if {}", self.when)
     }
+}
+
+/// What [`seen_from_elsewhere`] read of one written path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElsewhereReadings {
+    /// The readings, the first place the repository could be mounted at first.
+    pub readings: Vec<Elsewhere>,
+    /// An absolute path was too much to read ([`MAX_ELSEWHERE_COMPONENTS`],
+    /// [`MAX_ELSEWHERE_BYTES`]): not every place the repository could be
+    /// mounted at was read, so what the path names is open rather than empty.
+    pub truncated: bool,
 }
 
 /// What a path that the code writes as `spec` may name inside the repository
@@ -497,14 +527,17 @@ impl Elsewhere {
 ///
 /// Whether a candidate exists is the caller's question: one that does is a
 /// dependency, one that does not is a probe (a file appearing there changes
-/// what the path names).
+/// what the path names). An absolute path of more components than
+/// [`MAX_ELSEWHERE_COMPONENTS`], or whose readings add up to more than
+/// [`MAX_ELSEWHERE_BYTES`], is not read that far: it is
+/// [`ElsewhereReadings::truncated`], since what it names is open.
 ///
 /// Not read this way, because no checkout is kept there under a name the code
 /// writes out: a path below a temporary directory ([`TEMP_DIRS`]: whatever is
 /// there was made at run time, under a name of that run) and below the kernel's
 /// file systems ([`is_pseudo_fs`]). Neither is a path through a `.git`
 /// directory: the metadata of some checkout, wherever it is.
-pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
+pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> ElsewhereReadings {
     if spec.starts_with('/') {
         let mut parts: Vec<&str> = Vec::new();
         for c in spec.split('/') {
@@ -518,20 +551,43 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
         }
         let whole = PathBuf::from(format!("/{}", parts.join("/")));
         if is_temp_path(&whole) || is_pseudo_fs(&whole) || parts.contains(&".git") {
-            return Vec::new();
+            return ElsewhereReadings::default();
         }
-        return (0..parts.len())
-            .map(|i| (i, format!("/{}", parts[..i].join("/"))))
-            .filter(|(_, mount)| !SYSTEM_DIRS.contains(&mount.as_str()))
-            .map(|(i, mount)| Elsewhere {
-                rel: parts[i..].join("/"),
-                when: format!("the repository is mounted at {mount}"),
+        if parts.len() > MAX_ELSEWHERE_COMPONENTS {
+            return ElsewhereReadings {
+                readings: Vec::new(),
+                truncated: true,
+            };
+        }
+        let mut readings = Vec::with_capacity(parts.len());
+        let mut bytes = 0;
+        for i in 0..parts.len() {
+            let mount = format!("/{}", parts[..i].join("/"));
+            if SYSTEM_DIRS.contains(&mount.as_str()) {
+                continue;
+            }
+            let rel = parts[i..].join("/");
+            let when = format!("the repository is mounted at {mount}");
+            bytes += rel.len() + when.len();
+            if bytes > MAX_ELSEWHERE_BYTES {
+                return ElsewhereReadings {
+                    readings,
+                    truncated: true,
+                };
+            }
+            readings.push(Elsewhere {
+                rel,
+                when,
                 absolute: true,
-            })
-            .collect();
+            });
+        }
+        return ElsewhereReadings {
+            readings,
+            truncated: false,
+        };
     }
     let Some(mut below) = depth else {
-        return Vec::new();
+        return ElsewhereReadings::default();
     };
     // Levels above the root, and the names that follow them.
     let mut up = 0;
@@ -548,16 +604,19 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
         }
     }
     if up == 0 || parts.len() <= up || parts.contains(&".git") {
-        return Vec::new();
+        return ElsewhereReadings::default();
     }
-    vec![Elsewhere {
-        rel: parts[up..].join("/"),
-        when: format!(
-            "the repository is checked out in a directory called {}",
-            parts[..up].join("/")
-        ),
-        absolute: false,
-    }]
+    ElsewhereReadings {
+        readings: vec![Elsewhere {
+            rel: parts[up..].join("/"),
+            when: format!(
+                "the repository is checked out in a directory called {}",
+                parts[..up].join("/")
+            ),
+            absolute: false,
+        }],
+        truncated: false,
+    }
 }
 
 /// The reading of `spec`, an absolute path that the code writes for a directory
@@ -1570,6 +1629,7 @@ mod tests {
     fn a_path_that_leaves_the_repository_names_what_its_trailing_components_name() {
         let rels = |depth: Option<usize>, spec: &str| -> Vec<String> {
             seen_from_elsewhere(depth, spec)
+                .readings
                 .into_iter()
                 .map(|e| e.rel)
                 .collect()
@@ -1600,14 +1660,14 @@ mod tests {
         // The mount point itself names no file.
         assert_eq!(rels(Some(0), "/"), [""; 0]);
         assert_eq!(rels(Some(0), "/app"), ["app"]);
-        let e = &seen_from_elsewhere(Some(0), "/vercel/cmp/repo/data/abs.json")[3];
+        let e = &seen_from_elsewhere(Some(0), "/vercel/cmp/repo/data/abs.json").readings[3];
         assert_eq!(
             e.sentence("/vercel/cmp/repo/data/abs.json", &e.rel),
             "/vercel/cmp/repo/data/abs.json, an absolute path: it names data/abs.json if the \
              repository is mounted at /vercel/cmp/repo"
         );
         assert_eq!(
-            seen_from_elsewhere(Some(0), "/x.json")[0].when,
+            seen_from_elsewhere(Some(0), "/x.json").readings[0].when,
             "the repository is mounted at /"
         );
         // Places no checkout is kept at under a name the code writes out.
@@ -1668,7 +1728,7 @@ mod tests {
         );
         assert_eq!(rels(Some(0), "a/../../repo/./data/x.json"), ["data/x.json"]);
         assert_eq!(rels(Some(0), "../sibling/x.js"), ["x.js"]);
-        let e = &seen_from_elsewhere(Some(1), "../../../a/repo/data/x.json")[0];
+        let e = &seen_from_elsewhere(Some(1), "../../../a/repo/data/x.json").readings[0];
         assert_eq!(
             e.sentence("../../../a/repo/data/x.json", &e.rel),
             "../../../a/repo/data/x.json, a path that leaves the repository: it names data/x.json \
@@ -1690,6 +1750,38 @@ mod tests {
         }
         // From a directory that is not in the repository only an absolute path counts.
         assert_eq!(rels(None, "../repo/data/x.json"), [""; 0]);
+    }
+
+    #[test]
+    fn a_path_of_more_components_than_a_checkout_is_not_read() {
+        let long = format!("/{}", vec!["a"; 10_000].join("/"));
+        let seen = seen_from_elsewhere(Some(0), &long);
+        assert!(seen.truncated);
+        assert!(seen.readings.is_empty());
+        // Exactly the budget is read.
+        let deep = format!("/{}", vec!["a"; MAX_ELSEWHERE_COMPONENTS].join("/"));
+        let seen = seen_from_elsewhere(Some(0), &deep);
+        assert!(!seen.truncated);
+        assert_eq!(seen.readings.len(), MAX_ELSEWHERE_COMPONENTS);
+        // A component long enough to reach the byte budget on its own keeps the places
+        // read up to it and stops there.
+        let wide = format!("/{}", vec!["a".repeat(50_000); 4].join("/"));
+        let seen = seen_from_elsewhere(Some(0), &wide);
+        assert!(seen.truncated);
+        assert_eq!(seen.readings.len(), 1);
+        assert!(
+            seen.readings
+                .iter()
+                .map(|e| e.rel.len() + e.when.len())
+                .sum::<usize>()
+                <= MAX_ELSEWHERE_BYTES
+        );
+        // The deepest path a checkout is kept at is read as before.
+        let at = format!("/home/runner/work/repo/repo/{}", vec!["pkg"; 40].join("/"));
+        let seen = seen_from_elsewhere(Some(0), &at);
+        assert!(!seen.truncated);
+        assert_eq!(seen.readings.len(), 44);
+        assert_eq!(seen.readings.last().unwrap().rel, "pkg");
     }
 
     #[test]

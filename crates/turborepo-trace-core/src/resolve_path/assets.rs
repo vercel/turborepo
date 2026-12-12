@@ -284,10 +284,16 @@ impl AssetRules {
         // climb above the base that comes back in through the checkout's own name): not
         // looked up where it lands, and read as the repository seen from another place.
         if cx.is_host_path(&path) || cx.names_host_path(base, spec) {
-            let host = host_reference(r, &path, spec, cx);
-            let mut readings = self.readings(base, located, spec, spec, false, cx);
+            let mut host = host_reference(r, &path, spec, cx);
+            let Readings {
+                mut readings,
+                truncated,
+            } = self.readings(base, located, spec, spec, false, cx);
             if r.kind == RefKind::FsReadDir {
                 readings.extend(self.root_reading(spec, spec, cx));
+            }
+            if truncated {
+                host.uncertainty = Some(elsewhere_truncated(r, spec));
             }
             return with_readings(host, r, &readings, |reading| {
                 self.resolve_path_in(r, &reading.rel, &cx.options.base, cx)
@@ -424,7 +430,13 @@ impl AssetRules {
             // below each directory it may name.
             let prefix = static_prefix(first);
             let shown = format!("{first}*");
-            let mut readings = self.readings(base, located, prefix, &shown, true, cx);
+            let Readings {
+                mut readings,
+                truncated,
+            } = self.readings(base, located, prefix, &shown, true, cx);
+            if truncated {
+                host.uncertainty = Some(elsewhere_truncated(r, &shown));
+            }
             // A directory computed directly below a place the repository may be mounted at
             // (`/app/${dir}/x.json`): mounted there, the path would be `*/x.json` from the
             // root, a glob over the whole repository, and is not read that way. An
@@ -646,18 +658,20 @@ impl AssetRules {
         shown: &str,
         below: bool,
         cx: &ResolveCx<'_>,
-    ) -> Vec<Reading> {
+    ) -> Readings {
         if !cx.fs.confined()
             || (!located && !spelled.starts_with('/'))
             || self
                 .boundary
                 .contains_from(cx.from_path, cx.fs.local_offset(cx.from_path))
         {
-            return Vec::new();
+            return Readings::default();
         }
-        cx.seen_from_elsewhere(base, spelled)
+        let seen = cx.seen_from_elsewhere(base, spelled);
+        let readings = seen
+            .readings
             .into_iter()
-            .map(|(_, e)| {
+            .map(|e| {
                 let what = if below {
                     format!("the files below {}", e.rel)
                 } else {
@@ -668,7 +682,11 @@ impl AssetRules {
                     rel: e.rel,
                 }
             })
-            .collect()
+            .collect();
+        Readings {
+            readings,
+            truncated: seen.truncated,
+        }
     }
 
     /// The reading of `spelled`, an absolute path the code writes for a
@@ -764,10 +782,16 @@ impl AssetRules {
                 if !cx.is_host_path(&p) && !cx.names_host_path(base, s) {
                     return None;
                 }
-                let host = host_reference(r, &p, s, cx);
-                let mut readings = self.readings(base, located, s, s, false, cx);
+                let mut host = host_reference(r, &p, s, cx);
+                let Readings {
+                    mut readings,
+                    truncated,
+                } = self.readings(base, located, s, s, false, cx);
                 if r.kind == RefKind::FsReadDir {
                     readings.extend(self.root_reading(s, s, cx));
+                }
+                if truncated {
+                    host.uncertainty = Some(elsewhere_truncated(r, s));
                 }
                 Some(with_readings(host, r, &readings, |reading| {
                     inside(&at_root(Specifier::Literal(
@@ -786,7 +810,13 @@ impl AssetRules {
                     let mut host = host_reference(r, &dir, first, cx);
                     let prefix = static_prefix(first);
                     let shown = format!("{first}*");
-                    let mut readings = self.readings(base, located, prefix, &shown, true, cx);
+                    let Readings {
+                        mut readings,
+                        truncated,
+                    } = self.readings(base, located, prefix, &shown, true, cx);
+                    if truncated {
+                        host.uncertainty = Some(elsewhere_truncated(r, &shown));
+                    }
                     // (A directory computed directly below a place the repository may be
                     // mounted at: see [`AssetRules::computed_below_mount`].)
                     if is_probe_kind(r.kind)
@@ -860,6 +890,26 @@ fn mount_record(r: &RawRef<'_>) -> Uncertainty {
         format!("{} {}", r.spec, crate::output::MOUNT_READ_NOTE),
     )
     .with_origin(Origin::Data)
+}
+
+/// The record of a written path too long to be read as the repository seen from
+/// another place ([`turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS`],
+/// [`turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES`]): what it names is open,
+/// not empty. It replaces the record the reference has (a host path's
+/// `unresolved_specifier` says only that it was not looked up), which counts as
+/// resolved once its probes are tracked, and the readings it was cut short of
+/// made no probes.
+fn elsewhere_truncated(r: &RawRef<'_>, shown: &str) -> Uncertainty {
+    Uncertainty::new(
+        UncertaintyKind::PatternTooBroad,
+        r.span,
+        format!(
+            "{shown}: more than {} path components or {} bytes of readings is not read as the \
+             repository seen from another place",
+            crate::fs::MAX_ELSEWHERE_COMPONENTS,
+            crate::fs::MAX_ELSEWHERE_BYTES
+        ),
+    )
 }
 
 /// The result for a reference whose path, or whose pattern's static directory,
@@ -1049,6 +1099,19 @@ impl Reading {
             format!("{}/{rest}", self.rel)
         }
     }
+}
+
+/// What [`AssetRules::readings`] read of one written path: a reading for each
+/// place the repository could be mounted at, and whether it read them all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Readings {
+    /// The readings, the first place the repository could be mounted at first.
+    pub readings: Vec<Reading>,
+    /// An absolute path was too much to read
+    /// ([`turborepo_trace_core::fs::ElsewhereReadings::truncated`]): the
+    /// readings are part of what it names and the rest is open, which the
+    /// reference records ([`elsewhere_truncated`]).
+    pub truncated: bool,
 }
 
 /// `host`, the result for a path that leaves the repository by the way it is

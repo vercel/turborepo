@@ -960,18 +960,75 @@ fn normalize(dir: &str, text: &str) -> Option<Result<String, String>> {
     Some(Ok(parts.join("/")))
 }
 
+/// The repository paths that `text`, an absolute path the code writes out,
+/// names for a reference that loads a module (`module`) or reads a file: the
+/// repository seen from another place
+/// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), each reading that the
+/// walked files have. A reading that starts with unknown text names nothing
+/// (the mount point itself), and neither does one whose known part is no file
+/// or directory of the tree (`walked`, sorted): the layer is made again for a
+/// tree that has it.
+///
+/// `Err` for a value whose name is open: a pattern, or a path too long to read
+/// in full ([`turborepo_trace_core::fs::ElsewhereReadings::truncated`]). The
+/// caller keeps the reference's uncertainty on an `Err`, where a partial
+/// enumeration reported as [`Target::Nothing`] would resolve it away.
+fn absolute_targets(text: &str, module: bool, walked: &[&str]) -> Result<Vec<Target>, String> {
+    let literal = text.replace(WILD, "");
+    if is_glob(&literal) {
+        return Err(format!("glob characters in `{literal}`"));
+    }
+    let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
+    if seen.truncated {
+        return Err(format!(
+            "`{literal}` is too long to read as the repository seen from another place"
+        ));
+    }
+    let mut out = Vec::new();
+    for e in seen.readings {
+        let known: Vec<&str> = e.rel.split('/').take_while(|c| !c.contains(WILD)).collect();
+        if known.is_empty() {
+            continue;
+        }
+        let known = known.join("/");
+        let below = format!("{known}/");
+        let at = walked.partition_point(|f| *f < known.as_str());
+        // A module path may name the file with an extension added.
+        let with_extension = module && known == e.rel;
+        let in_tree = walked[at..]
+            .iter()
+            .take_while(|f| f.starts_with(known.as_str()))
+            .any(|f| {
+                *f == known
+                    || f.starts_with(below.as_str())
+                    || (with_extension && f[known.len()..].starts_with('.'))
+            });
+        if !in_tree {
+            continue;
+        }
+        match normalize("", &e.rel) {
+            None => {}
+            Some(Err(e)) => return Err(e),
+            Some(Ok(p)) if is_glob(&p) => out.push(Target::Glob(p)),
+            Some(Ok(p)) => out.push(Target::Exact(p)),
+        }
+    }
+    if out.is_empty() {
+        out.push(Target::Nothing);
+    }
+    Ok(out)
+}
+
 impl Graph {
     /// What the evaluated value `c` names for a reference of `kind`: one
     /// target, or for a value that is an absolute path every file of the
-    /// repository that its trailing components name. The code that sets the
+    /// repository that its trailing components name
+    /// ([`absolute_targets`]). The code that sets the
     /// variable writes the path of the place it runs at (`process.env.DATA
     /// = '/app/data/x.json'`), and the tree does not say where that is: the
     /// repository seen from another place
     /// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), the same wherever
-    /// the checkout is. A reading that starts with unknown text names
-    /// nothing (the mount point itself), and neither does one whose known
-    /// part is no file or directory of the tree (`walked`, sorted): the
-    /// layer is made again for a tree that has it.
+    /// the checkout is.
     fn env_targets(&self, c: &Conc, module: bool, walked: &[&str]) -> Result<Vec<Target>, String> {
         let text = c.text.strip_prefix("file://").unwrap_or(&c.text);
         let absolute =
@@ -979,43 +1036,7 @@ impl Graph {
         if !absolute {
             return Ok(vec![self.env_target(c, module)?]);
         }
-        let literal = text.replace(WILD, "");
-        if is_glob(&literal) {
-            return Err(format!("glob characters in `{literal}`"));
-        }
-        let mut out = Vec::new();
-        for e in turborepo_trace_core::fs::seen_from_elsewhere(None, text) {
-            let known: Vec<&str> = e.rel.split('/').take_while(|c| !c.contains(WILD)).collect();
-            if known.is_empty() {
-                continue;
-            }
-            let known = known.join("/");
-            let below = format!("{known}/");
-            let at = walked.partition_point(|f| *f < known.as_str());
-            // A module path may name the file with an extension added.
-            let with_extension = module && known == e.rel;
-            let in_tree = walked[at..]
-                .iter()
-                .take_while(|f| f.starts_with(known.as_str()))
-                .any(|f| {
-                    *f == known
-                        || f.starts_with(below.as_str())
-                        || (with_extension && f[known.len()..].starts_with('.'))
-                });
-            if !in_tree {
-                continue;
-            }
-            match normalize("", &e.rel) {
-                None => {}
-                Some(Err(e)) => return Err(e),
-                Some(Ok(p)) if is_glob(&p) => out.push(Target::Glob(p)),
-                Some(Ok(p)) => out.push(Target::Exact(p)),
-            }
-        }
-        if out.is_empty() {
-            out.push(Target::Nothing);
-        }
-        Ok(out)
+        absolute_targets(text, module, walked)
     }
 
     /// What the evaluated value `c` names for a reference of `kind` (a value
@@ -1733,6 +1754,34 @@ mod tests {
         assert_eq!(
             split_glob("a/b/**/x.json"),
             ("a/b".to_owned(), "**/x.json".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_absolute_value_of_an_unreadable_length_is_open_not_nothing() {
+        let walked = ["data/x.json", "packages/lib/index.js"];
+        // A reading whose known part is in the tree names it.
+        assert_eq!(
+            absolute_targets("/app/data/x.json", false, &walked),
+            Ok(vec![Target::Exact("data/x.json".to_owned())])
+        );
+        // None in the tree: the value names nothing there, as before.
+        assert_eq!(
+            absolute_targets("/app/data/missing.json", false, &walked),
+            Ok(vec![Target::Nothing])
+        );
+        // Past the budget the enumeration is incomplete: an error the caller keeps the
+        // reference's record for, never a resolved Nothing.
+        let long = format!("/{}/data/x.json", vec!["a"; 200].join("/"));
+        let got = absolute_targets(&long, true, &walked);
+        assert!(got.is_err(), "{got:?}");
+        assert!(!got.as_ref().unwrap_err().contains("glob"), "{got:?}");
+        // Exactly the budget is still read: 64 components, none of which the tree has.
+        let deep = format!("/{}/x.json", vec!["a"; 63].join("/"));
+        assert_eq!(
+            absolute_targets(&deep, true, &walked),
+            Ok(vec![Target::Nothing]),
+            "the deep reading names no file of the tree"
         );
     }
 
