@@ -166,6 +166,14 @@ pub const RULES: &[Rule] = &[
         run: unconstrained::unresolved_references,
     },
     Rule {
+        name: "unexpanded-module-read",
+        default: Severity::Warn,
+        summary: "a read of a directory or a pattern next to a module that require.resolve or \
+                  import.meta.resolve found, whose files turbo trace neither expands nor takes to \
+                  stay in an installed package",
+        run: unconstrained::module_reads,
+    },
+    Rule {
         name: "undeclared-dependency",
         default: Severity::Off,
         summary: "a file that requires, imports or reads a file of a package its own package does \

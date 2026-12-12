@@ -20,14 +20,60 @@
 //! Then the relative part is joined onto the file found:
 //!
 //! - a read (`readFileSync`, an asset) is that path: a file is a leaf, a
-//!   directory is reported and not expanded, a missing path is a quiet probe;
+//!   missing path is a quiet probe, and a directory is read by where it really
+//!   is (see "A directory next to a module"). A relative part that climbs above
+//!   the directory of the file is joined onto the real path of the file, which
+//!   is what Node hands out: next to a package that is reached through a link,
+//!   it names what is next to the package's real directory;
 //! - a `require` of it searches extensions, `index` files and a directory's
 //!   `package.json` as for any path; `import()` loads exactly that file. A
 //!   target in a third-party package is the package ([`Target::External`])
 //!   unless externals are followed, like a bare import of a file of that
 //!   package;
 //! - a pattern (a module load with a computed rest) is a glob below the located
-//!   file.
+//!   file; a read with a computed rest is a read of the directory its literal
+//!   start names.
+//!
+//! # A directory next to a module
+//!
+//! A read (not a module load) of a directory next to a located module, or of a
+//! pattern below one
+//! (`cpSync(join(dirname(require.resolve('pkg/package.json')), 'assets'),
+//! out)`), names its files through the module system and not through
+//! a string or the file's own location: nothing the code spells says where the
+//! directory is. So it is decided on the real path of the directory (every
+//! symbolic link resolved; the links crossed are observations):
+//!
+//! 1. **In the repository and outside `node_modules`** (a workspace package or
+//!    a `link:` dependency reached through its link): the reference depends on
+//!    every file below the directory, exactly like a read of that directory
+//!    written as a literal path. A directory that is not expanded as a whole
+//!    (the referencing file's own directory or one above it, the working
+//!    directory:
+//!    [`turborepo_trace_core::resolve_path::AssetRules::invalid_dir`]) is the
+//!    scope of the reference's record instead: a change below it selects what
+//!    loads the file. Not for a file that is itself below `node_modules`.
+//! 2. **Inside the directory of the installed package the module was found in**
+//!    (`node_modules/<pkg>`, hoisted or in a store, with no `node_modules`
+//!    below it on the way and no start other than the file): the reference gets
+//!    what it has when the package is not installed. The manifest of the
+//!    package links the reference to the installed package, and the record is
+//!    an `unresolved_specifier` on an edge of the form
+//!    [`turborepo_trace_core::located::installed_spec`]: **the read is taken to
+//!    stay inside the package tree its lockfile entry stands for**. The graph
+//!    store keeps that record only when the lockfile entry of the importer pins
+//!    the contents of the package (see there): a package that is installed as a
+//!    copy of a directory of the repository (`file:`, an injected workspace
+//!    package) has its files in the repository.
+//!    `TURBO_TRACE_DEBUG_LOCATED_PACKAGE=0` turns the assumption off.
+//! 3. **Anywhere else** (a relative part that climbs out of the package into
+//!    another one, a path outside the repository, a module of an installed
+//!    package searched from another place): the record stays open
+//!    ([`turborepo_trace_core::located::NOT_EXPANDED`]), and `lint` reports it.
+//!
+//! A value with several reaching definitions is several branches
+//! ([`JsResolver::alternatives_next_to`]): each is decided by itself, and the
+//! record of a branch that stays open is the record of the reference.
 //!
 //! # A module that is not installed
 //!
@@ -63,6 +109,19 @@
 //! - The search started in an installed third-party package and found nothing:
 //!   Node finds nothing either (an `unresolved_specifier`; what the search
 //!   probed is recorded).
+//! - The reference is a read (not a module load) of a path next to the module:
+//!   the path is probed when the module appears, and until then it is taken to
+//!   stay in the package tree like a load, with the same record on an edge of
+//!   the same form and under the same switch. For a module that the lockfile
+//!   links to a package of the repository, the graph store gives the record
+//!   that package's directory as its scope when the path is a file below it:
+//!   the request names a file of the package by a subpath (`pkg/package.json`),
+//!   and the relative part does not climb above that file's directory. A path
+//!   that may leave the package
+//!   (`dirname(require.resolve('pkg/package.json'))/../other`, a path next to
+//!   the package's entry) is an edge of the form
+//!   [`turborepo_trace_core::located::spec_leaving`], and its record is open
+//!   for a package of the repository, as that of a load.
 //! - The package of the module is there (installed, or linked from the
 //!   repository) and does not have the request (an `exports` map without the
 //!   subpath, no file at the path): Node finds nothing either, and the
@@ -85,9 +144,10 @@ use std::path::{Path, PathBuf};
 use oxc_resolver::ResolveError;
 use turborepo_trace_core::{
     Externals, ExtraEdge, Part, RawRef, RefKind, Resolution, ResolveCx, Specifier, Target,
-    Uncertainty, UncertaintyKind,
+    Uncertainty, UncertaintyKind, UncertaintyScope,
     eval::PatPart,
     fs::{FileKind, normalize},
+    located::NOT_EXPANDED,
     record,
     resolve_path::assets::{
         computed_specifier, refused_module_pattern, resolve_value_alternatives,
@@ -97,7 +157,7 @@ use turborepo_trace_core::{
 use super::{
     At, JS_EXTENSIONS, JsResolver, System, TS_EXTENSIONS,
     assets::{self, JS_ASSET_RULES},
-    is_dts, is_package_spec, is_ts_file, not_expanded, oxc_resolve, package_name,
+    in_node_modules, is_dts, is_package_spec, is_ts_file, not_expanded, oxc_resolve, package_name,
 };
 use crate::extract::evaluator::{Located, Start};
 
@@ -132,6 +192,18 @@ fn stays_in_package() -> bool {
         turborepo_trace_core::debug::var_os("LOCATED_PACKAGE").is_none_or(|v| v != "0")
     });
     *ON
+}
+
+/// Whether the request `module` of `package` names a file by a subpath
+/// without a parent step (`pkg/package.json`, `@scope/pkg/dist/x.js`): such a
+/// file is below the package's directory, by its `exports` or as a path.
+fn names_file_of_package(module: &str, package: &str) -> bool {
+    module
+        .strip_prefix(package)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|sub| {
+            !sub.is_empty() && sub.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+        })
 }
 
 /// Where a search that found nothing started.
@@ -175,6 +247,15 @@ fn package_of(path: &Path) -> Option<String> {
     (!name.is_empty() && !name.starts_with('.')).then(|| name.to_owned())
 }
 
+/// The directory of the installed package a real path lies in: up to the name
+/// after the last `node_modules`.
+fn installed_root(path: &Path) -> Option<PathBuf> {
+    let s = path.to_str()?;
+    let at = s.rfind("/node_modules/")? + "/node_modules/".len();
+    let name = package_name(&s[at..]);
+    (!name.is_empty() && !name.starts_with('.')).then(|| PathBuf::from(&s[..at + name.len()]))
+}
+
 impl JsResolver {
     /// Resolves a reference with the
     /// [`RESOLVED_BASE`](crate::extract::evaluator::RESOLVED_BASE)
@@ -210,13 +291,7 @@ impl JsResolver {
                     return computed_specifier(r, spec);
                 };
                 if !is_load(r.kind) {
-                    return Resolution::unresolved(not_expanded(
-                        r,
-                        format!(
-                            "pattern {} next to a resolved module is not expanded",
-                            r.spec
-                        ),
-                    ));
+                    return self.read_pattern_next_to(&located, rest, parts, r, cx);
                 }
                 let mut res = self.pattern_next_to(&located, rest, parts, r, cx);
                 self.add_self_reference(&located, r, cx, &mut res, |own| {
@@ -411,22 +486,42 @@ impl JsResolver {
     ) -> Resolution {
         let file = match self.locate(located, cx, true) {
             Ok(f) => f,
-            Err(m) => return self.not_located(m, rel.is_empty(), r, cx),
+            Err(m) => {
+                let stays = !turborepo_trace_core::located::climbs(rel);
+                return self.not_located(m, rel.is_empty(), stays, r, cx);
+            }
         };
-        let path = normalize(&file.join(rel.trim_start_matches('/')));
+        let mut path = normalize(&file.join(rel.trim_start_matches('/')));
         let mut res = if is_load(r.kind) {
             self.load_path(r, &path, cx)
         } else {
+            // Node hands out the real path of the module (a package reached through
+            // a link is where the link leads). For a path that stays in the file's
+            // directory that is the same place. One that climbs above it is
+            // somewhere else: next to the real directory, not next to the link.
+            if turborepo_trace_core::located::climbs(rel) {
+                let real = record::pause(|| cx.fs.canonicalize(&file));
+                if real.path != file {
+                    for (link, _) in &real.links {
+                        record::link(link);
+                    }
+                    path = normalize(&real.path.join(rel.trim_start_matches('/')));
+                }
+            }
             match cx.fs.stat(&path).map(|st| st.kind) {
                 Some(FileKind::File) => Resolution::file(cx.intern(&path)),
-                Some(FileKind::Dir) => Resolution::unresolved(Uncertainty::new(
-                    UncertaintyKind::PatternTooBroad,
-                    r.span,
-                    format!(
-                        "directory {} next to {located} is not expanded",
-                        path.display()
-                    ),
-                )),
+                Some(FileKind::Dir) => self
+                    .directory_next_to(located, &file, &path, r, cx)
+                    .unwrap_or_else(|| {
+                        Resolution::unresolved(Uncertainty::new(
+                            UncertaintyKind::PatternTooBroad,
+                            r.span,
+                            format!(
+                                "directory {} next to {located} {NOT_EXPANDED}",
+                                path.display()
+                            ),
+                        ))
+                    }),
                 _ => Resolution::target(Target::Unresolved),
             }
         };
@@ -435,6 +530,142 @@ impl JsResolver {
             && let Some(m) = file
                 .parent()
                 .and_then(|d| self.nearest_package_json(cx.fs, d))
+        {
+            res.manifests.push(cx.intern(&m));
+        }
+        res
+    }
+
+    /// A read of the directory `dir` next to the module `located`, found at
+    /// `file`, or of a pattern below `dir`, decided on where the directory
+    /// really is (see "A directory next to a module" in the module docs).
+    /// `None`: the record stays open.
+    fn directory_next_to(
+        &self,
+        located: &Located,
+        file: &Path,
+        dir: &Path,
+        r: &RawRef<'_>,
+        cx: &ResolveCx<'_>,
+    ) -> Option<Resolution> {
+        // Memoized per directory inside the cache: what the walk looks at is not
+        // recorded, the links it crossed are.
+        let (real, real_file) =
+            record::pause(|| (cx.fs.canonicalize(dir), cx.fs.canonicalize(file).path));
+        if cx.is_host_path(&real.path) || !record::pause(|| cx.fs.is_dir(&real.path)) {
+            return None;
+        }
+        if !in_node_modules(cx.fs, &real.path) {
+            // A file of an installed package emits nothing outside its tree.
+            if in_node_modules(cx.fs, cx.from_path) {
+                return None;
+            }
+            for (link, _) in &real.links {
+                record::link(link);
+            }
+            // A directory that is not expanded as a whole (the file's own, one above it,
+            // the working directory) bounds the read all the same: no string and no
+            // location of the code names it.
+            if let Some(why) =
+                JS_ASSET_RULES.invalid_dir(&real.path, cx, r.kind == RefKind::FsReadDir)
+            {
+                return Some(Resolution::unresolved(
+                    Uncertainty::new(
+                        UncertaintyKind::PatternTooBroad,
+                        r.span,
+                        format!(
+                            "directory {} next to {located} is {why}; not expanded",
+                            real.path.display()
+                        ),
+                    )
+                    .with_scope(UncertaintyScope::below(real.path)),
+                ));
+            }
+            return Some(JS_ASSET_RULES.resolve_dir(r, &real.path, cx));
+        }
+        // Inside the package the module was found in, searched from the file itself:
+        // the lockfile entry of the file's importer is the one that stands for it.
+        if !stays_in_package() || located.start().is_some() || !is_package_spec(located.module()) {
+            return None;
+        }
+        let package = package_name(located.module());
+        let root = installed_root(&real_file)?;
+        let below = real.path.strip_prefix(&root).ok()?;
+        if !root.ends_with(Path::new("node_modules").join(package))
+            || below.components().any(|c| c.as_os_str() == "node_modules")
+        {
+            return None;
+        }
+        for (link, _) in &real.links {
+            record::link(link);
+        }
+        let mut res = Resolution::none();
+        res.extra.push(
+            ExtraEdge::new(
+                r.kind,
+                Target::Unresolved,
+                turborepo_trace_core::located::installed_spec(&r.spec.to_string(), package),
+            )
+            .with_uncertainty(Uncertainty::new(
+                UncertaintyKind::UnresolvedSpecifier,
+                r.span,
+                format!(
+                    "{}: directory {} of the installed package '{package}' is not expanded; the \
+                     read is taken to stay in the package tree of the lockfile entry of \
+                     '{package}'",
+                    r.spec,
+                    dir.display()
+                ),
+            )),
+        );
+        Some(res)
+    }
+
+    /// A read whose path is a pattern next to a located module (`rest` is what
+    /// follows the module in the first literal, starting with `/`): a read of
+    /// the directory the literal start names
+    /// ([`JsResolver::directory_next_to`]), which every path of the pattern is
+    /// below unless a later part climbs.
+    fn read_pattern_next_to(
+        &self,
+        located: &Located,
+        rest: &str,
+        parts: &[Part<'_>],
+        r: &RawRef<'_>,
+        cx: &ResolveCx<'_>,
+    ) -> Resolution {
+        let open = || {
+            Resolution::unresolved(not_expanded(
+                r,
+                format!(
+                    "pattern {} next to a resolved module {NOT_EXPANDED}",
+                    r.spec
+                ),
+            ))
+        };
+        // A parent step after the literal start can leave the directory it names.
+        let climbs = parts
+            .iter()
+            .skip(1)
+            .any(|p| matches!(p, Part::Lit(s) if s.split('/').any(|seg| seg == "..")));
+        let file = match self.locate(located, cx, true) {
+            Ok(f) => f,
+            Err(m) => {
+                let stays = !climbs && !turborepo_trace_core::located::climbs(rest);
+                return self.not_located(m, false, stays, r, cx);
+            }
+        };
+        if climbs {
+            return open();
+        }
+        let (head, _) = rest.rsplit_once('/').unwrap_or(("", rest));
+        let dir = normalize(&file.join(head.trim_start_matches('/')));
+        let Some(mut res) = self.directory_next_to(located, &file, &dir, r, cx) else {
+            return open();
+        };
+        if let Some(m) = file
+            .parent()
+            .and_then(|d| self.nearest_package_json(cx.fs, d))
         {
             res.manifests.push(cx.intern(&m));
         }
@@ -546,7 +777,8 @@ impl JsResolver {
     ) -> Resolution {
         let file = match self.locate(located, cx, true) {
             Ok(f) => f,
-            Err(m) => return self.not_located(m, false, r, cx),
+            // (A module load: where a read stays is not asked.)
+            Err(m) => return self.not_located(m, false, false, r, cx),
         };
         // The literal start as an absolute path: its directory part is steps from the
         // file.
@@ -582,11 +814,14 @@ impl JsResolver {
 
     /// The resolution when a module was not found (see "A module that is not
     /// installed" in the module docs). `exact`: the reference is exactly
-    /// the located module (nothing is joined onto it).
+    /// the located module (nothing is joined onto it). `stays`: what is joined
+    /// onto it does not climb above the directory of the file the module is
+    /// (asked for a read only).
     fn not_located(
         &self,
         m: Missing,
         exact: bool,
+        stays: bool,
         r: &RawRef<'_>,
         cx: &ResolveCx<'_>,
     ) -> Resolution {
@@ -598,8 +833,67 @@ impl JsResolver {
             )
         };
         if !is_load(r.kind) {
-            // A read: the path is probed when the module appears.
-            return Resolution::unresolved(cannot());
+            // A read: the path is probed when the module appears. Next to a package (a
+            // path joined onto it) it is taken to stay in that package's tree, like a
+            // load; a package that the lockfile links to a directory of the repository
+            // has its files there, so the edge says whose lockfile entry decides, and
+            // the store bounds the read by that directory. Only a path that is known to
+            // be below it: the request names a file inside the package (a subpath:
+            // through `exports` or as a path, the file is below the package's
+            // directory; the entry of a package is where its `main` says), and the
+            // relative part stays in the directory of that file. Anything else may
+            // be a file of another package of the repository, and the edge says so.
+            let from = match m.place {
+                Place::Own => Some(None),
+                Place::Repository => Some(Some(m.from.as_path())),
+                Place::Installed => None,
+            };
+            let package = package_name(&m.module);
+            return match from {
+                Some(from)
+                    if !exact
+                        && m.outer
+                        && !m.present
+                        && m.builtin.is_none()
+                        && is_package_spec(&m.module) =>
+                {
+                    let not_installed = format!(
+                        "{}: '{}' is not installed (searched from {})",
+                        r.spec,
+                        m.module,
+                        m.from.display()
+                    );
+                    if !stays_in_package() {
+                        return Resolution::unresolved(Uncertainty::new(
+                            UncertaintyKind::ComputedSpecifier,
+                            r.span,
+                            format!("{not_installed}, so the file is not known"),
+                        ));
+                    }
+                    let inside = stays && names_file_of_package(&m.module, package);
+                    let text = r.spec.to_string();
+                    let spec = if inside {
+                        turborepo_trace_core::located::spec(&text, package, from)
+                    } else {
+                        turborepo_trace_core::located::spec_leaving(&text, package, from)
+                    };
+                    let mut res = Resolution::none();
+                    res.extra.push(
+                        ExtraEdge::new(r.kind, Target::Unresolved, spec).with_uncertainty(
+                            Uncertainty::new(
+                                UncertaintyKind::UnresolvedSpecifier,
+                                r.span,
+                                format!(
+                                    "{not_installed}; the read is taken to stay in the package \
+                                     tree of the lockfile entry of '{package}'"
+                                ),
+                            ),
+                        ),
+                    );
+                    res
+                }
+                _ => Resolution::unresolved(cannot()),
+            };
         }
         // A builtin module resolves to itself from every place.
         if let Some(b) = &m.builtin
