@@ -55,6 +55,8 @@ struct Added {
     detail: String,
     effect: Effect,
     origin: Origin,
+    /// See [`Uncertainty::loading_file`].
+    loading_file: Option<u32>,
 }
 
 /// Derived facts to layer on a graph (see the module documentation).
@@ -83,7 +85,10 @@ pub struct Patch {
 }
 
 /// Version of [`Patch::to_bytes`].
-const PATCH_MAGIC: &[u8; 8] = b"DTPATCH2";
+const PATCH_MAGIC: &[u8; 8] = b"DTPATCH3";
+
+/// [`Added::loading_file`] in [`Patch::to_bytes`]: no loading file.
+const NONE_FILE: u32 = u32::MAX;
 
 struct Enc(Vec<u8>);
 
@@ -204,6 +209,7 @@ impl Patch {
                 e.str(&a.detail);
                 e.str(a.effect.as_str());
                 e.str(a.origin.as_str());
+                e.u32(a.loading_file.unwrap_or(NONE_FILE));
             }
         }
         let mut resolved: Vec<(&UncKey, &String)> = self.resolved.iter().collect();
@@ -285,6 +291,10 @@ impl Patch {
                     detail: d.str()?.to_owned(),
                     effect: Effect::parse(d.str()?)?,
                     origin: Origin::parse(d.str()?)?,
+                    loading_file: match d.u32()? {
+                        NONE_FILE => None,
+                        f => Some(f),
+                    },
                 });
             }
             p.added.insert(n, v);
@@ -474,6 +484,34 @@ impl Patch {
         self.add_uncertainty_from(n, kind, line, detail, effect, Origin::Unknown);
     }
 
+    /// [`Patch::add_uncertainty_from`] for a record that sits on the file which
+    /// supplies the value of a load in `loading` (cross-file binding): the
+    /// record then says where the value was passed to, and the load is resolved
+    /// from `loading` ([`Uncertainty::loading_file`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_uncertainty_loading_from(
+        &mut self,
+        n: NodeId,
+        kind: UncertaintyKind,
+        line: u32,
+        detail: &str,
+        effect: Effect,
+        origin: Origin,
+        loading: NodeId,
+    ) {
+        self.add_record(
+            n.0,
+            Added {
+                kind,
+                line,
+                detail: detail.to_owned(),
+                effect,
+                origin,
+                loading_file: Some(loading.0),
+            },
+        );
+    }
+
     /// [`Patch::add_uncertainty`] with the origin of the unknown value.
     pub fn add_uncertainty_from(
         &mut self,
@@ -484,14 +522,21 @@ impl Patch {
         effect: Effect,
         origin: Origin,
     ) {
-        let v = self.added.entry(n.0).or_default();
-        let a = Added {
-            kind,
-            line,
-            detail: detail.to_owned(),
-            effect,
-            origin,
-        };
+        self.add_record(
+            n.0,
+            Added {
+                kind,
+                line,
+                detail: detail.to_owned(),
+                effect,
+                origin,
+                loading_file: None,
+            },
+        );
+    }
+
+    fn add_record(&mut self, n: u32, a: Added) {
+        let v = self.added.entry(n).or_default();
         if !v.contains(&a) {
             v.push(a);
         }
@@ -571,7 +616,7 @@ impl Patch {
         self.dropped.extend(other.dropped);
         for (n, v) in other.added {
             for a in v {
-                self.add_uncertainty_from(NodeId(n), a.kind, a.line, &a.detail, a.effect, a.origin);
+                self.add_record(n, a);
             }
         }
         self.resolved.extend(other.resolved);
@@ -883,6 +928,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
                 scope: None,
                 effect: a.effect,
                 origin: a.origin,
+                loading_file: a.loading_file.map(NodeId),
             }))
     }
 

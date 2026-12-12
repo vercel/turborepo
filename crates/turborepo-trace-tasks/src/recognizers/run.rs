@@ -147,8 +147,16 @@ pub fn node_like(
         let value = if inline.is_some() {
             inline
         } else if NODE_VALUE_OPTS.contains(&name) {
+            let Some(v) = words.get(i).copied() else {
+                // The value is not there: the invocation is malformed, so what it
+                // runs is unknown. The scan stays inside the argument vector.
+                let why = format!("`{prog} {name}` without a value");
+                out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+                cx.whole_package(out, &why);
+                return Recognition::Partial;
+            };
             i += 1;
-            words.get(i - 1).copied()
+            Some(v)
         } else {
             None
         };
@@ -635,5 +643,54 @@ pub fn go_package_arg(base: &Path, p: &str, out: &mut TaskSpec) -> bool {
         // traced as a dependency; remote ones are toolchain.
         out.tool("go", p.split('@').next().unwrap_or(p));
         p.contains('@')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::{
+        registry::Budget,
+        shell::{self, Env},
+    };
+
+    /// A script the repository never runs is still analysed, so a `node --test`
+    /// invocation ending on an option whose value is missing must fall back to
+    /// the package instead of stepping the scan past the argument vector.
+    #[test]
+    fn truncated_value_option_in_test_mode_falls_back_to_the_package() {
+        let root = Path::new("/r/pkg");
+        let env = Env::new();
+        let scripts: Vec<String> = Vec::new();
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &scripts,
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        for opt in NODE_VALUE_OPTS {
+            let line = format!("node --test {opt}");
+            let parsed = shell::parse(&line, root, &env);
+            let mut spec = TaskSpec::default();
+            let recognition = Node.recognize(&parsed.commands[0], &cx, &mut spec);
+            assert_eq!(recognition, Recognition::Partial, "{line}");
+            assert!(
+                spec.memberships
+                    .iter()
+                    .any(|m| m.dir == root && m.pattern == "**"),
+                "{line}: {:?}",
+                spec.memberships
+            );
+            assert!(
+                spec.uncertainties.iter().any(|u| u.detail.contains(opt)),
+                "{line}: {:?}",
+                spec.uncertainties
+            );
+        }
     }
 }

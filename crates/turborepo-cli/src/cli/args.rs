@@ -1223,14 +1223,14 @@ impl Args {
 /// Controls for repository provisioning, deliberately separate from task args.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
 pub struct SetupArgs {
-    /// Report the proposed setup without writing or installing
+    /// Report setup without changing the repository or installing tools
     #[usage(long, conflicts = "check")]
     pub plan: bool,
     /// Re-hash installed tools without writing, resolving, or downloading.
     /// Lists dependency steps but does not check them
     #[usage(long, conflicts("force", "update_lock", "no_lock"))]
     pub check: bool,
-    /// Reinstall selected versions without refreshing resolution
+    /// Re-verify locked tools and reinstall missing or damaged trees
     #[usage(long)]
     pub force: bool,
     /// Require an existing, current turbo.lock (the default in CI)
@@ -1448,9 +1448,12 @@ pub enum Command {
     /// Windows, setup skips the link when the user cannot create symbolic
     /// links. 'turbo exec --print-env' prints the same environment.
     ///
-    /// In CI, cache the directory that TURBO_TOOL_STORE names, keyed on
-    /// turbo.lock. Setup trusts the tools in a restored store. 'turbo setup
-    /// --check' re-hashes them.
+    /// In CI, cache only the tool store's trees directory, keyed on turbo.lock.
+    /// Use a trusted cache: each tree includes its own integrity seal. On
+    /// Windows, run 'turbo setup --tools-only --plan --frozen' before restoring
+    /// trees so they inherit the store's private permissions. After restoring,
+    /// 'turbo setup --tools-only --force' re-hashes trees and rebuilds missing
+    /// environments and links.
     Setup {
         #[usage(flatten)]
         setup_args: SetupArgs,

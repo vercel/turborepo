@@ -7,11 +7,12 @@ use std::{
 
 use turborepo_setup::{
     activation::ActivationPlan,
+    host_tools::{HostToolConfig, HostToolRecord},
     lock::{Declaration, Installation, Platform, Snapshot, Tool, reconcile},
     native_resolution::UvExecution,
     source_policy::ToolDownloadPolicy,
 };
-use turborepo_tool_install::{Export, UserStore};
+use turborepo_tool_install::{Export, LaunchProgram, UserStore};
 
 use super::{
     Error, LockMode, SetupRequest, check,
@@ -23,10 +24,36 @@ use super::{
 
 /// A missing lock, local declaration drift or `--update-lock` proposes the
 /// candidate setup would publish. `--force` only reinstalls locked selections.
+/// A missing lock, local declaration drift or `--update-lock` proposes the
+/// candidate setup would publish. `--force` only reinstalls locked selections.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn report(
     discovery: &Discovery,
     sources: Snapshot,
     request: &SetupRequest,
+    dependencies: &Dependencies,
+    transports: Option<provision::Transports>,
+    preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
+    status: &dyn Fn(Option<&str>),
+) -> Result<String, Error> {
+    report_with_host(
+        discovery,
+        sources,
+        request,
+        &HostToolConfig::default(),
+        dependencies,
+        transports,
+        preflight,
+        status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn report_with_host(
+    discovery: &Discovery,
+    sources: Snapshot,
+    request: &SetupRequest,
+    host_config: &HostToolConfig,
     dependencies: &Dependencies,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
@@ -49,6 +76,7 @@ pub(super) fn report(
             discovery,
             sources,
             request.force,
+            host_config,
             dependencies,
             tool_store.as_deref(),
             preflight,
@@ -58,6 +86,7 @@ pub(super) fn report(
         discovery,
         sources,
         request,
+        host_config,
         dependencies,
         transports,
         preflight,
@@ -88,20 +117,33 @@ pub(super) fn inspect(
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
 ) -> Result<String, Error> {
     let dependencies = Dependencies::tools_only();
+    let host_config = HostToolConfig::default();
     inspect_with(
         discovery,
         sources,
         force,
+        &host_config,
         &dependencies,
         Some(tool_store),
         preflight,
     )
 }
 
+fn exclude_dirs(root: &Path, tool_store: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join(".turbo/bin")];
+    if let Some(store) = tool_store {
+        dirs.push(store.to_owned());
+    } else if let Ok(default_store) = UserStore::default_root() {
+        dirs.push(default_store);
+    }
+    dirs
+}
+
 fn inspect_with(
     discovery: &Discovery,
     sources: Snapshot,
     force: bool,
+    host_config: &HostToolConfig,
     dependencies: &Dependencies,
     tool_store: Option<&std::path::Path>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
@@ -112,11 +154,14 @@ fn inspect_with(
     let lock = sources.previous_lock().ok_or(Error::Unsupported(
         "--plan --force reports reinstalls of locked selections and requires turbo.lock",
     ))?;
-    // Share frozen provisioning's native request, artifact and integrity gates.
-    let inventory = provision::plans(&sources, lock)?.tools();
     provision::storage(discovery.snapshot_root()?.as_std_path())?;
     let root = discovery.snapshot_root()?.as_std_path();
-    let plan = ActivationPlan::captured(&sources, context)?;
+    let excludes = exclude_dirs(root, tool_store);
+    let host_tools =
+        turborepo_setup::host_tools::probe_active_for_lock(&sources, lock, host_config, &excludes)?;
+    // Share frozen provisioning's native request, artifact and integrity gates.
+    let inventory = provision::plans_with_host(&sources, lock, &host_tools)?.tools();
+    let plan = ActivationPlan::captured_with_host(&sources, context, &host_tools)?;
     let store = super::trust::user_store(tool_store, root)?;
     let recorded = super::trust::TrustStore::new(&store, root)?.recorded_env()?;
     enum Env {
@@ -142,17 +187,38 @@ fn inspect_with(
         .tools()
         .iter()
         .map(|(id, tool)| {
-            let path = match env {
-                Env::Healthy | Env::Damaged if !force => installed(&store, &inventory, id, tool)?,
-                _ => None,
+            let path = if host_tools.contains(id) {
+                None
+            } else {
+                match env {
+                    Env::Healthy | Env::Damaged if !force => {
+                        installed(&store, &inventory, id, tool)?
+                    }
+                    _ => None,
+                }
             };
             Ok((id, tool, path))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let trees_damaged =
-        matches!(env, Env::Damaged) && tools.iter().any(|(.., path)| path.is_none());
+    let trees_damaged = matches!(env, Env::Damaged)
+        && tools.iter().any(|(id, _, path)| {
+            !host_tools.contains(id)
+                && !(id.as_str() == "rustup" && host_tools.contains("rust"))
+                && path.is_none()
+        });
     let mut toolchains = Vec::new();
     for (id, tool, path) in tools {
+        if let Some(host) = host_tools.get(id) {
+            toolchains.push(describe_host(id, tool, host));
+            continue;
+        }
+        if id == "rustup" && host_tools.contains("rust") {
+            toolchains.push(vec![format!(
+                "rustup {}: skipped (host rust)",
+                tool.version
+            )]);
+            continue;
+        }
         let (action, path) = match (&env, path) {
             _ if force => ("re-verify (--force)", None),
             (Env::Missing, _) => ("install (missing installation)", None),
@@ -169,10 +235,12 @@ fn inspect_with(
     Ok(lines.join("\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propose(
     discovery: &Discovery,
     sources: Snapshot,
     request: &SetupRequest,
+    host_config: &HostToolConfig,
     dependencies: &Dependencies,
     mut transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
@@ -230,15 +298,34 @@ fn propose(
         },
         || check().map_err(io::Error::other),
     )?;
-    let desired = provision::plans(&sources, &outcome.lock)?.tools();
+    let excludes = exclude_dirs(root, tool_store.as_deref());
+    let host_tools = turborepo_setup::host_tools::probe_active_for_lock(
+        &sources,
+        &outcome.lock,
+        host_config,
+        &excludes,
+    )?;
+    let desired = provision::plans_with_host(&sources, &outcome.lock, &host_tools)?.tools();
     // Same per-tool reuse as setup's preparation: a sealed tree in the store.
     let tools = outcome
         .lock
         .tools()
         .iter()
-        .map(|(id, tool)| Ok((id, tool, installed(&store, &desired, id, tool)?)))
+        .map(|(id, tool)| {
+            let path = if host_tools.contains(id) {
+                None
+            } else {
+                installed(&store, &desired, id, tool)?
+            };
+            Ok((id, tool, path))
+        })
         .collect::<Result<Vec<_>, Error>>()?;
-    let none_installed = tools.iter().all(|(.., path)| path.is_none());
+    let none_installed = tools
+        .iter()
+        .filter(|(id, ..)| {
+            !host_tools.contains(id) && !(id.as_str() == "rustup" && host_tools.contains("rust"))
+        })
+        .all(|(.., path)| path.is_none());
     let previous = sources.previous_lock();
     let change = match previous {
         None => Some("created"),
@@ -254,6 +341,12 @@ fn propose(
         .to_owned(),
     ];
     let toolchains = tools.iter().map(|(id, tool, path)| {
+        if let Some(host) = host_tools.get(id) {
+            return describe_host(id, tool, host);
+        }
+        if id.as_str() == "rustup" && host_tools.contains("rust") {
+            return vec![format!("rustup {}: skipped (host rust)", tool.version)];
+        }
         let action = match path {
             Some(_) => "reuse",
             None if none_installed => "install (missing installation)",
@@ -300,7 +393,10 @@ fn installed(
     };
     let path = match owner.executables.get(id) {
         Some(Export::File(path) | Export::InPlace { in_place: path }) => path,
-        Some(Export::Launch(launch)) if launch.program.tool == owner.id => &launch.program.path,
+        Some(Export::Launch(launch)) => match &launch.program {
+            LaunchProgram::Tree(tree) if tree.tool == owner.id => &tree.path,
+            _ => return Ok(Some(root)),
+        },
         _ => return Ok(Some(root)),
     };
     Ok(Some(
@@ -338,6 +434,33 @@ fn name_and_version<'a>(
         let version = next.request.as_deref().unwrap_or_default();
         (parent, format!("{name}@{version}"))
     })
+}
+
+fn describe_host(id: &str, tool: &Tool, host: &HostToolRecord) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{id} {}: reuse (host; turbo.lock {})",
+        host.version, tool.version
+    )];
+    lines.push(format!("  Host: {}", host.executable.display()));
+    let mut declarations = tool.declarations.iter().peekable();
+    while let Some(declaration) = declarations.next() {
+        let (field, request) = match name_and_version(declaration, declarations.peek().copied()) {
+            Some((parent, request)) => {
+                declarations.next();
+                (Some(parent), request)
+            }
+            None => (
+                declaration.field.as_deref(),
+                declaration.request.clone().unwrap_or_default(),
+            ),
+        };
+        lines.push(format!(
+            "  Declaration: {}{} ({request})",
+            declaration.file,
+            field.map(|field| format!("#{field}")).unwrap_or_default(),
+        ));
+    }
+    lines
 }
 
 pub(super) fn describe(

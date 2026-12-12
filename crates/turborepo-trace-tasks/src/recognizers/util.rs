@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::{fsx, jsconfig};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
@@ -131,14 +132,42 @@ pub fn add_path_input(cmd: &Command, arg: &str, reason: &str, out: &mut TaskSpec
     }
 }
 
+/// Excluding globs one task keeps across its memberships. A negation is
+/// copied into every membership of a directory that contains it, and both
+/// lists come from the analyzed command or config, so N glob arguments and N
+/// negations ask for N² globs from a few KiB of input. Real commands keep a
+/// few dozen pairs at most.
+const MAX_TASK_EXCLUDES: usize = 4096;
+
+/// The exclusions the task may still keep, counting the ones its memberships
+/// already hold. Counting stops once the budget is gone, so a spent task is
+/// not walked in full again.
+fn excludes_left(out: &TaskSpec) -> usize {
+    let mut kept = 0;
+    for m in &out.memberships {
+        kept += m.exclude.len();
+        if kept >= MAX_TASK_EXCLUDES {
+            return 0;
+        }
+    }
+    MAX_TASK_EXCLUDES - kept
+}
+
 /// Adds a glob (relative to `base`, or absolute) as a membership rooted at its
-/// static prefix. A leading `!` adds an exclude to the last membership with the
-/// same base instead.
+/// static prefix. A leading `!` adds an exclude to every membership whose
+/// directory contains it instead, up to [`MAX_TASK_EXCLUDES`].
 pub fn add_glob(base: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
     if let Some(neg) = pattern.strip_prefix('!') {
         let (prefix, rest) = crate::glob::split_static_prefix(neg);
         let dir = fsx::join(base, prefix);
-        // Exclude from every membership whose dir contains it.
+        // Exclude from every membership whose dir contains it. Past the budget a
+        // negation is dropped: its memberships then cover files the command does
+        // not read as well, and cover nothing less.
+        let mut left = excludes_left(out);
+        if left == 0 {
+            // The negation that spent the budget recorded why.
+            return;
+        }
         for m in out
             .memberships
             .iter_mut()
@@ -152,8 +181,21 @@ pub fn add_glob(base: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
                 (false, false) => format!("{rel}/{rest}"),
             };
             if !pat.is_empty() {
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
                 m.exclude.push(pat);
             }
+        }
+        if left == 0 {
+            out.uncertain(
+                UncertaintyKind::PatternTooBroad,
+                format!(
+                    "more than {MAX_TASK_EXCLUDES} exclusions in this task; the memberships keep \
+                     no further exclusions, so files the command does not read are inputs too"
+                ),
+            );
         }
         return;
     }
@@ -304,4 +346,78 @@ pub fn is_pathish(s: &str) -> bool {
         ]
         .iter()
         .any(|e| s.ends_with(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn excludes(out: &TaskSpec) -> usize {
+        out.memberships.iter().map(|m| m.exclude.len()).sum()
+    }
+
+    fn broad_notes(out: &TaskSpec) -> usize {
+        out.uncertainties
+            .iter()
+            .filter(|u| u.kind == UncertaintyKind::PatternTooBroad)
+            .count()
+    }
+
+    /// A script of N glob arguments and N negations used to keep N² exclusion
+    /// globs. The memberships stay, so the task still reads every file it read.
+    #[test]
+    fn negations_stay_within_the_exclusion_budget() {
+        let base = Path::new("/repo/packages/app");
+        let mut out = TaskSpec::default();
+        let n = 1000;
+        for i in 0..n {
+            add_glob(base, &format!("src/*{i}.ts"), "test files", &mut out);
+        }
+        for i in 0..n {
+            add_glob(base, &format!("!src/x{i}.ts"), "test files", &mut out);
+        }
+        assert!(excludes(&out) <= MAX_TASK_EXCLUDES, "{}", excludes(&out));
+        assert_eq!(out.memberships.len(), n, "no membership was dropped");
+        assert_eq!(broad_notes(&out), 1, "{:?}", out.uncertainties);
+    }
+
+    /// The same script written as one repeated glob: the duplicates are
+    /// separate memberships until `normalize`, so they must not multiply
+    /// the exclusions either.
+    #[test]
+    fn repeated_positive_globs_do_not_multiply_exclusions() {
+        let base = Path::new("/repo/packages/app");
+        let mut out = TaskSpec::default();
+        let n = 1000;
+        for _ in 0..n {
+            add_glob(base, "src/*.ts", "test files", &mut out);
+        }
+        for i in 0..n {
+            add_glob(base, &format!("!src/x{i}.ts"), "test files", &mut out);
+        }
+        assert!(excludes(&out) <= MAX_TASK_EXCLUDES, "{}", excludes(&out));
+        assert_eq!(broad_notes(&out), 1, "{:?}", out.uncertainties);
+    }
+
+    /// An ordinary command keeps every negation on every membership it reaches,
+    /// and no note about a budget.
+    #[test]
+    fn ordinary_negations_apply_everywhere() {
+        let base = Path::new("/repo/packages/app");
+        let mut out = TaskSpec::default();
+        add_glob(base, "src/**/*.ts", "test files", &mut out);
+        add_glob(base, "src/lib/**/*.ts", "test files", &mut out);
+        add_glob(base, "!src/lib/gen", "test files", &mut out);
+        let got: Vec<&[String]> = out.memberships.iter().map(|m| &m.exclude[..]).collect();
+        assert_eq!(
+            got,
+            [
+                ["lib/gen".to_string()].as_slice(),
+                ["gen".to_string()].as_slice()
+            ],
+            "{:?}",
+            out.memberships
+        );
+        assert_eq!(broad_notes(&out), 0, "{:?}", out.uncertainties);
+    }
 }

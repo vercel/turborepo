@@ -16,7 +16,7 @@
 //! memberships of the adapter's discovery roots. `c8`, `nyc` and `istanbul
 //! cover` wrap another command.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget, fsx};
@@ -29,7 +29,7 @@ use crate::{
             resolve_js_file,
         },
     },
-    registry::{Recognition, RecognizeCx, Recognizer, registry},
+    registry::{MAX_DEPTH, Recognition, RecognizeCx, Recognizer, registry},
     spec::{Command, EntryLang, TaskSpec},
 };
 
@@ -729,9 +729,13 @@ impl Recognizer for GoTest {
             ],
         )
         .collect_all();
+        // What follows `-args` belongs to the test binary, so only a package the words
+        // before it name counts. Indexed once: a lookup per positional, not a scan of
+        // the words for each one of them.
+        let package_words: HashSet<&str> = words[..stop].iter().copied().collect();
         let mut pos: Vec<&str> = positionals(&args)
             .into_iter()
-            .filter(|p| words[..stop].contains(p))
+            .filter(|p| package_words.contains(p))
             .collect();
         for o in [
             opt(&args, &["-coverprofile"]),
@@ -749,9 +753,14 @@ impl Recognizer for GoTest {
             .unwrap_or_else(|| cmd.cwd.clone());
         // A computed package argument (`go test "$1" "$@"`) names packages the command
         // line does not say: the one of the working directory or any below it.
-        let computed = |p: &str| cmd.argv.iter().any(|w| w.text == p && w.dynamic);
-        if pos.iter().any(|p| computed(p)) {
-            pos.retain(|p| !computed(p));
+        let computed_values: HashSet<&str> = cmd
+            .argv
+            .iter()
+            .filter(|w| w.dynamic)
+            .map(|w| w.text.as_str())
+            .collect();
+        if pos.iter().any(|p| computed_values.contains(p)) {
+            pos.retain(|p| !computed_values.contains(p));
             for all in [".", "./..."] {
                 if !pos.contains(&all) {
                     pos.push(all);
@@ -761,6 +770,8 @@ impl Recognizer for GoTest {
         if pos.is_empty() {
             pos.push(".");
         }
+        // A `..` path is only known to stay inside when no word computes anything.
+        let computes_a_word = words.iter().any(|w| w.contains('$'));
         let mut partial = false;
         for p in pos {
             partial |= go_package_arg(&base, p, out);
@@ -770,7 +781,7 @@ impl Recognizer for GoTest {
             let relative = run_dir.is_empty()
                 || run_dir == "."
                 || run_dir.starts_with("./")
-                || (run_dir.starts_with("../") && !words.iter().any(|w| w.contains('$')));
+                || (run_dir.starts_with("../") && !computes_a_word);
             if relative {
                 out.test_run("gotest", fsx::join(&base, run_dir));
             } else {
@@ -1123,6 +1134,60 @@ impl Recognizer for GenericTest {
 /// command.
 pub struct Coverage;
 
+/// The base name of the program at `index` in `cmd`'s arguments (`c8` for
+/// `./node_modules/.bin/c8`), empty when there is no word there.
+fn program_at(cmd: &Command, index: usize) -> &str {
+    cmd.argv
+        .get(index)
+        .map_or("", |w| w.text.rsplit('/').next().unwrap_or_default())
+}
+
+/// Where the command a coverage wrapper wraps starts, relative to the wrapper
+/// at `start`, or `None` when it runs none (`c8 report`, `nyc
+/// check-coverage`).
+fn wrapped_index(cmd: &Command, start: usize) -> Option<usize> {
+    // Skip options (values attached with `=` or known value options).
+    const VALUE: &[&str] = &[
+        "-r",
+        "--reporter",
+        "--reports-dir",
+        "-o",
+        "--temp-directory",
+        "--include",
+        "-n",
+        "--exclude",
+        "-x",
+        "--extension",
+        "-e",
+        "--src",
+        "--report-dir",
+        "--cwd",
+        "--check-coverage",
+        "--lines",
+        "--branches",
+        "--functions",
+        "--statements",
+    ];
+    let mut i = start + 1;
+    if program_at(cmd, start) == "istanbul" && cmd.argv.get(i).is_some_and(|w| w.text == "cover") {
+        i += 1;
+    }
+    while let Some(w) = cmd.argv.get(i).map(|w| w.text.as_str()) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if VALUE.contains(&w) { 2 } else { 1 };
+    }
+    match cmd.argv.get(i).map(|w| w.text.as_str()) {
+        Some("report" | "check-coverage" | "merge" | "instrument") | None => None,
+        Some(_) => Some(i - start),
+    }
+}
+
 impl Recognizer for Coverage {
     fn id(&self) -> &'static str {
         "coverage"
@@ -1131,59 +1196,45 @@ impl Recognizer for Coverage {
         &["c8", "nyc", "istanbul"]
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
-        let prog = cmd.program_name().unwrap_or("");
-        out.tool("npm", prog);
-        for n in [".c8rc", ".c8rc.json", ".nycrc", ".nycrc.json", ".nycrc.yml"] {
-            out.input(cmd.cwd.join(n));
-        }
-        // Skip options (values attached with `=` or known value options).
-        const VALUE: &[&str] = &[
-            "-r",
-            "--reporter",
-            "--reports-dir",
-            "-o",
-            "--temp-directory",
-            "--include",
-            "-n",
-            "--exclude",
-            "-x",
-            "--extension",
-            "-e",
-            "--src",
-            "--report-dir",
-            "--cwd",
-            "--check-coverage",
-            "--lines",
-            "--branches",
-            "--functions",
-            "--statements",
-        ];
-        let mut i = 1;
-        let words: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
-        if prog == "istanbul" && words.get(1) == Some(&"cover") {
-            i = 2;
-        }
-        while let Some(w) = words.get(i) {
-            if *w == "--" {
-                i += 1;
-                break;
+        // `c8 c8 jest` is one command line, not a nesting: the chain is unwrapped
+        // by moving along `cmd`'s own words, so one wrapper costs nothing and no
+        // level keeps a copy of the remaining arguments. [`MAX_DEPTH`] already
+        // holds this recognizer's own level, which is the first wrapper's, so each
+        // further wrapper consumed is one more level; past the bound the chain is
+        // an uncertainty.
+        let mut start = 0;
+        let mut wrappers = 0;
+        loop {
+            let prog = program_at(cmd, start);
+            out.tool("npm", prog);
+            for n in [".c8rc", ".c8rc.json", ".nycrc", ".nycrc.json", ".nycrc.yml"] {
+                out.input(cmd.cwd.join(n));
             }
-            if !w.starts_with('-') {
-                break;
+            let Some(i) = wrapped_index(cmd, start) else {
+                return Recognition::Ignored;
+            };
+            out.output(cmd.cwd.join("coverage"));
+            out.output(cmd.cwd.join(".nyc_output"));
+            start += i;
+            wrappers += 1;
+            let inner_depth = cx.depth + wrappers - 1;
+            if inner_depth >= MAX_DEPTH {
+                out.uncertain(
+                    UncertaintyKind::UnknownCommand,
+                    format!("`{}` nested too deeply", cmd.text.trim()),
+                );
+                return Recognition::Partial;
             }
-            i += if VALUE.contains(w) { 2 } else { 1 };
+            if self.programs().contains(&program_at(cmd, start)) {
+                continue;
+            }
+            let deeper = RecognizeCx {
+                depth: inner_depth,
+                ..*cx
+            };
+            return registry()
+                .recognize(&cmd.shifted(start), &deeper, out)
+                .recognition;
         }
-        if matches!(
-            words.get(i),
-            Some(&("report" | "check-coverage" | "merge" | "instrument"))
-        ) || i >= words.len()
-        {
-            return Recognition::Ignored;
-        }
-        out.output(cmd.cwd.join("coverage"));
-        out.output(cmd.cwd.join(".nyc_output"));
-        let inner = cmd.shifted(i);
-        let rep = registry().recognize(&inner, cx, out);
-        rep.recognition
     }
 }

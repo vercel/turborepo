@@ -38,7 +38,9 @@ impl Fixture {
     fn publish(&self) -> TrustStore {
         let trust = self.trust();
         trust.preflight().unwrap();
-        trust.write_record(&env(), None).unwrap();
+        trust
+            .write_record(&env(), None, &HostTools::empty())
+            .unwrap();
         trust
     }
 }
@@ -78,7 +80,9 @@ fn records_are_owner_only_and_round_trip_with_the_path_spelling() {
     assert!(icacls(&shared, &["/grant", "*S-1-1-0:(OI)(CI)(M)"]));
     assert!(trust.load().unwrap().is_some());
     let bytes = fs::read(trust.path()).unwrap();
-    trust.write_record(&env(), None).unwrap();
+    trust
+        .write_record(&env(), None, &HostTools::empty())
+        .unwrap();
     assert_eq!(fs::read(trust.path()).unwrap(), bytes);
 }
 
@@ -138,7 +142,11 @@ fn unsafe_windows_user_state_fails_closed_without_following_links() {
                 junction(&f.records(), &elsewhere);
             }
             _ => {
-                assert!(trust.write_record(&env(), None).is_err());
+                assert!(
+                    trust
+                        .write_record(&env(), None, &HostTools::empty())
+                        .is_err()
+                );
                 assert_eq!(fs::read_dir(f.records()).unwrap().count(), 0);
             }
         }
