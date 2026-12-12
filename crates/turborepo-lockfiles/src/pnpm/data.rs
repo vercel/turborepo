@@ -1465,6 +1465,45 @@ impl crate::Lockfile for PnpmLockfile {
         }
     }
 
+    fn changed_overrides(&self, previous: &dyn crate::Lockfile) -> Vec<crate::ChangedOverride> {
+        let Some(previous) = (previous as &dyn Any).downcast_ref::<Self>() else {
+            return Vec::new();
+        };
+        let empty = Map::new();
+        let current = self.overrides.as_ref().unwrap_or(&empty);
+        let previous = previous.overrides.as_ref().unwrap_or(&empty);
+        let mut changed = Vec::new();
+        for selector in current.keys().chain(previous.keys()) {
+            let (before, after) = (previous.get(selector), current.get(selector));
+            if before == after {
+                continue;
+            }
+            let rule = parse_override_selector(selector);
+            // An alias (`npm:other@1.0.0`) installs `other`, so consumers
+            // reach it under that name rather than the selector's target.
+            for alias in [before, after]
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.strip_prefix("npm:"))
+            {
+                changed.push(crate::ChangedOverride {
+                    parent: rule.parent.clone(),
+                    target: override_spec_name(alias).to_string(),
+                });
+            }
+            changed.push(rule);
+        }
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
+    fn package_name<'a>(&self, key: &'a str) -> Option<&'a str> {
+        DepPath::parse(self.version(), key)
+            .ok()
+            .map(|dep_path| dep_path.name)
+    }
+
     fn turbo_version(&self) -> Option<String> {
         let turbo_version = self
             .importers
@@ -1675,6 +1714,38 @@ impl PackageSnapshotV7 {
         }
 
         combined
+    }
+}
+
+/// The package name in `name` or `name@range`, scoped or not.
+fn override_spec_name(spec: &str) -> &str {
+    let start = usize::from(spec.starts_with('@'));
+    spec[start..]
+        .find('@')
+        .map_or(spec, |at| &spec[..start + at])
+}
+
+/// Splits a pnpm override selector (`target`, `target@range`,
+/// `parent>target`, `@scope/parent@range>@scope/target@range`) into its
+/// parent and target package names. Version ranges are dropped, so a rule
+/// is treated as applying to every version of its target.
+fn parse_override_selector(selector: &str) -> crate::ChangedOverride {
+    let name = override_spec_name;
+    // A `>` right after `@` starts a version range (`parent@>1>target`), not
+    // the parent separator.
+    let separator = selector
+        .match_indices('>')
+        .map(|(index, _)| index)
+        .find(|&index| index > 0 && !selector[..index].ends_with('@'));
+    match separator {
+        Some(index) => crate::ChangedOverride {
+            parent: Some(name(&selector[..index]).to_string()),
+            target: name(&selector[index + 1..]).to_string(),
+        },
+        None => crate::ChangedOverride {
+            parent: None,
+            target: name(selector).to_string(),
+        },
     }
 }
 
@@ -2457,6 +2528,50 @@ snapshots:
                 lockfile("6.0", patches).as_bytes(),
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_pnpm_changed_overrides() {
+        let lockfile = |overrides: &str| {
+            PnpmLockfile::from_bytes(
+                format!("lockfileVersion: '9.0'\n\n{overrides}importers:\n  .: {{}}\n").as_bytes(),
+            )
+            .unwrap()
+        };
+        let rule = |parent: Option<&str>, target: &str| crate::ChangedOverride {
+            parent: parent.map(str::to_string),
+            target: target.to_string(),
+        };
+        let previous =
+            lockfile("overrides:\n  kept: 1.0.0\n  changed: 1.0.0\n  removed: 1.0.0\n\n");
+        let current = lockfile(concat!(
+            "overrides:\n",
+            "  kept: 1.0.0\n",
+            "  changed: 2.0.0\n",
+            "  a>added: 1.0.0\n",
+            "  '@s/p@>1>@s/t@^2': 1.0.0\n",
+            "  'p@1>t@>=2': 1.0.0\n",
+            "  m>aliased: 'npm:@s/real@^2'\n",
+            "\n",
+        ));
+
+        assert_eq!(
+            current.changed_overrides(&previous),
+            vec![
+                rule(None, "changed"),
+                rule(None, "removed"),
+                rule(Some("@s/p"), "@s/t"),
+                rule(Some("a"), "added"),
+                rule(Some("m"), "@s/real"),
+                rule(Some("m"), "aliased"),
+                rule(Some("p"), "t"),
+            ]
+        );
+        assert_eq!(current.changed_overrides(&current), vec![]);
+        assert_eq!(
+            current.package_name("@s/t@2.0.0(react@18.0.0)"),
+            Some("@s/t")
         );
     }
 

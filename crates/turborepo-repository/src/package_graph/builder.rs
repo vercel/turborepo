@@ -1642,6 +1642,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             external_declarations: std::sync::OnceLock::new(),
             relationship_projections: std::sync::OnceLock::new(),
             external_resolution: std::sync::Mutex::new(ExternalResolutionKnowledge::absent()),
+            external_package_identities: std::sync::OnceLock::new(),
             external_dep_to_internal_dependents: std::sync::OnceLock::new(),
             root_internal_dependencies: std::sync::OnceLock::new(),
             native_task_knowledge,
@@ -2150,6 +2151,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             external_declarations: std::sync::OnceLock::new(),
             relationship_projections: std::sync::OnceLock::new(),
             external_resolution: std::sync::Mutex::new(external_resolution),
+            external_package_identities: std::sync::OnceLock::new(),
             external_dep_to_internal_dependents: std::sync::OnceLock::new(),
             root_internal_dependencies: std::sync::OnceLock::new(),
             native_task_knowledge,
@@ -2384,6 +2386,77 @@ mod test {
                 if message.contains("missing.patch") && message.contains("foo@1.0.0")),
             "{error}"
         );
+    }
+
+    // npm lets an `optionalDependencies` entry override a same-named
+    // `dependencies` entry, so the workspace declaration it shadows must not
+    // keep the installed registry package out of the external resolution.
+    #[tokio::test]
+    async fn optional_override_resolves_the_installed_external_package() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let manifest = |value: serde_json::Value| PackageJson::from_value(value).unwrap();
+
+        let package_jsons = HashMap::from([
+            (
+                root.join_components(&["packages", "app", "package.json"]),
+                manifest(serde_json::json!({
+                    "name": "app",
+                    "version": "1.0.0",
+                    "dependencies": { "lib": "workspace:*" },
+                    "optionalDependencies": { "lib": "npm:external-lib@^1.0.0" }
+                })),
+            ),
+            (
+                root.join_components(&["packages", "lib", "package.json"]),
+                manifest(serde_json::json!({ "name": "lib", "version": "1.0.0" })),
+            ),
+        ]);
+        // npm installs the optional override, so `lib` under `node_modules` is
+        // the registry package the lockfile pins, not the workspace link.
+        let lockfile = turborepo_lockfiles::NpmLockfile::load(
+            br#"{
+                "name": "root",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] },
+                    "node_modules/app": { "resolved": "packages/app", "link": true },
+                    "packages/app": { "name": "app", "version": "1.0.0" },
+                    "packages/lib": { "name": "lib", "version": "1.0.0" },
+                    "node_modules/lib": {
+                        "name": "external-lib",
+                        "version": "1.2.0",
+                        "resolved": "https://registry.npmjs.org/external-lib/-/external-lib-1.2.0.tgz",
+                        "dependencies": { "transitive": "^1.0.0" }
+                    },
+                    "node_modules/transitive": {
+                        "version": "1.0.0",
+                        "resolved": "https://registry.npmjs.org/transitive/-/transitive-1.0.0.tgz"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let graph =
+            PackageGraphBuilder::new(&root, manifest(serde_json::json!({ "name": "root" })))
+                .with_single_package_mode(false)
+                .with_package_discovery(MockDiscovery)
+                .with_package_jsons(Some(package_jsons))
+                .with_lockfile(Some(Box::new(lockfile)))
+                .build()
+                .await
+                .unwrap();
+
+        let mut identities: Vec<&str> = graph
+            .external_package_identities()
+            .iter()
+            .map(|identity| identity.display_name())
+            .collect();
+        identities.sort_unstable();
+        assert_eq!(identities, vec!["external-lib@1.2.0", "transitive@1.0.0"]);
     }
 
     struct RootObservingContributor {

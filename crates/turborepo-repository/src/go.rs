@@ -611,9 +611,10 @@ fn member_resolves_elsewhere(
     false
 }
 
-fn module_package_inputs(
-    module_dir: &AbsoluteSystemPath,
-) -> Result<(Option<String>, Option<HashSet<String>>), Error> {
+/// A module's sole runnable package pattern and its module-root source inputs.
+type PackageInputs = (Option<String>, Option<HashSet<String>>);
+
+fn module_package_inputs(module_dir: &AbsoluteSystemPath) -> Result<PackageInputs, Error> {
     const COMMAND: &str = "go list -find -json ./...";
 
     let output = run_go(module_dir, &["list", "-find", "-json", "./..."], COMMAND)?;
@@ -1186,6 +1187,29 @@ fn external_resolutions(
     Ok(resolutions)
 }
 
+/// One member's Go command output, gathered outside the validation loop so
+/// members can be probed at once.
+struct MemberProbe {
+    manifest: Result<GoModEditJson, Error>,
+    /// None when the member resolves elsewhere and its sources are never
+    /// hashed.
+    package_inputs: Option<Result<PackageInputs, Error>>,
+}
+
+impl MemberProbe {
+    fn new(repo_root: &AbsoluteSystemPath, member_dir: &AbsoluteSystemPath) -> Self {
+        // File hashing does not follow a member reached through an
+        // in-repository symlink, so its sources would be missing from the
+        // task hash. Infer nothing rather than cache its build.
+        let package_inputs = (!member_resolves_elsewhere(repo_root, member_dir))
+            .then(|| module_package_inputs(member_dir));
+        Self {
+            manifest: go_mod_edit_json(repo_root, member_dir),
+            package_inputs,
+        }
+    }
+}
+
 /// Discover all Go modules listed by the repository-root `go.work`.
 pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorkspace, Error> {
     let work_path = repo_root.join_component(GO_WORK);
@@ -1216,13 +1240,26 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
         None
     };
 
+    // Every member's commands only read that member's directory, so probe them
+    // all at once instead of paying one subprocess round trip per member on
+    // every plan. The loop below still validates members in `go.work` order and
+    // reports the same first error a serial probe would.
+    let probes = {
+        use rayon::prelude::*;
+
+        member_dirs
+            .par_iter()
+            .map(|member_dir| MemberProbe::new(repo_root, member_dir))
+            .collect::<Vec<_>>()
+    };
+
     let tracked_sources = tracked_source_files(repo_root);
     let mut modules = Vec::new();
     let mut identities: HashMap<String, String> = HashMap::new();
     let mut package_directories = HashMap::new();
     let mut member_paths = HashSet::new();
 
-    for (entry, member_dir) in uses.into_iter().zip(member_dirs) {
+    for ((entry, member_dir), probe) in uses.into_iter().zip(member_dirs).zip(probes) {
         if !member_dir.join_component(GO_MOD).exists() {
             return Err(Error::MissingGoMod {
                 path: member_dir.to_string(),
@@ -1234,7 +1271,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
             });
         }
 
-        let module_json = go_mod_edit_json(repo_root, &member_dir)?;
+        let module_json = probe.manifest?;
         let module_path = match entry.module_path.filter(|path| !path.is_empty()) {
             Some(path) => path,
             None => {
@@ -1272,15 +1309,10 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
         );
         member_paths.insert(module_path.clone());
 
-        // File hashing does not follow a member reached through an
-        // in-repository symlink, so its sources would be missing from the
-        // task hash. Infer nothing rather than cache its build.
-        let (runnable_target, root_source_inputs) =
-            if member_resolves_elsewhere(repo_root, &member_dir) {
-                (None, None)
-            } else {
-                module_package_inputs(&member_dir)?
-            };
+        let (runnable_target, root_source_inputs) = match probe.package_inputs {
+            Some(package_inputs) => package_inputs?,
+            None => (None, None),
+        };
         let mut module = GoModule {
             module_path,
             manifest_path: member_dir.join_component(GO_MOD),
@@ -2154,7 +2186,7 @@ impl RepositoryContributor for GoContributor {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::Instant};
 
     use super::*;
     use crate::{
@@ -2431,6 +2463,96 @@ mod tests {
             .collect::<HashSet<_>>();
         assert!(paths.contains("example.com/api"));
         assert!(paths.contains("example.com/lib"));
+    }
+
+    /// Members are probed at once, so discovery grows by a fraction of the
+    /// serial per-member probe instead of by a full round trip per member.
+    #[test]
+    fn discovery_probes_members_concurrently() {
+        if !go_available() {
+            return;
+        }
+        if rayon::current_num_threads() < 2 {
+            // One worker cannot overlap members, so there is no speedup to see.
+            return;
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let layout = (0..16)
+            .map(|index| {
+                (
+                    format!("services/svc{index}"),
+                    format!("example.com/svc{index}"),
+                    String::new(),
+                )
+            })
+            .collect::<Vec<_>>();
+        write_workspace(
+            &root,
+            &layout
+                .iter()
+                .map(|(dir, module_path, contents)| {
+                    (dir.as_str(), module_path.as_str(), contents.as_str())
+                })
+                .collect::<Vec<_>>(),
+        );
+        let member_dirs = layout
+            .iter()
+            .map(|(dir, _, _)| {
+                let member_dir = join_relative_path(&root, dir).unwrap();
+                member_dir
+                    .join_component("main.go")
+                    .create_with_contents("package main\n\nfunc main() {}\n")
+                    .unwrap();
+                member_dir
+            })
+            .collect::<Vec<_>>();
+
+        // Warm the Go caches so the comparison measures process round trips.
+        discover_workspace(&root).unwrap();
+
+        // Discovery also runs workspace-level work, so charge the same commands
+        // to the baseline instead of leaving them out of one side. Best of two
+        // on each side, so neither a warm cache nor a spike from a concurrent
+        // test decides the comparison.
+        let mut serial = std::time::Duration::MAX;
+        for _ in 0..2 {
+            let start = Instant::now();
+            go_work_json(&root).unwrap();
+            go_list_modules(&root).unwrap();
+            go_mod_graph(&root).unwrap();
+            let _ = tracked_source_files(&root);
+            validate_single_workspace(&root, &member_dirs).unwrap();
+            let mut total = start.elapsed();
+            for member_dir in &member_dirs {
+                let member_start = Instant::now();
+                go_mod_edit_json(&root, member_dir).unwrap();
+                module_package_inputs(member_dir).unwrap();
+                total += member_start.elapsed();
+            }
+            serial = serial.min(total);
+        }
+
+        let mut concurrent = std::time::Duration::MAX;
+        let mut workspace = None;
+        for _ in 0..3 {
+            let start = Instant::now();
+            workspace = Some(discover_workspace(&root).unwrap());
+            concurrent = concurrent.min(start.elapsed());
+        }
+        let workspace = workspace.unwrap();
+
+        assert_eq!(workspace.modules.len(), member_dirs.len());
+        for module in &workspace.modules {
+            assert_eq!(module.runnable_target.as_deref(), Some("."));
+        }
+        assert!(
+            concurrent.as_secs_f64() < serial.as_secs_f64() * 0.75,
+            "probing {} members took {concurrent:?}, no better than the {serial:?} a serial \
+             per-member probe costs",
+            member_dirs.len()
+        );
     }
 
     #[test]
