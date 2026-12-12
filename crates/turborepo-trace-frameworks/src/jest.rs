@@ -849,6 +849,13 @@ fn build_project(
             }
         }
     }
+    // What the transformers' compilers find by themselves (`babel.config.*`,
+    // `.babelrc*`, `.swcrc`, the browserslist files).
+    crate::transformcfg::add_inputs(
+        crate::transformcfg::compilers(r.get("transform").as_ref(), &root, uses_next_jest(loaded)),
+        &root,
+        &mut global,
+    );
     // Resolution.
     let mut resolution = ResolutionOverrides {
         condition_requests,

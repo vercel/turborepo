@@ -48,6 +48,14 @@ expression: r.json()
           ],
           "edges": [],
           "probes": [
+            "<fixture>/packages/a/babel.config.js",
+            "<fixture>/packages/a/babel.config.cjs",
+            "<fixture>/packages/a/babel.config.mjs",
+            "<fixture>/packages/a/babel.config.json",
+            "<fixture>/packages/a/babel.config.cts",
+            "<fixture>/packages/a/babel.config.ts",
+            "<fixture>/packages/a/.browserslistrc",
+            "<fixture>/packages/a/browserslist",
             "<fixture>/packages/a/jest.config.js",
             "<fixture>/packages/a/jest.config.mjs",
             "<fixture>/packages/a/jest.config.cjs",
@@ -56,6 +64,11 @@ expression: r.json()
             "<fixture>/packages/a/jest.config.json"
           ],
           "memberships": [
+            {
+              "dir": "<fixture>/packages/a",
+              "pattern": "**/.babelrc*",
+              "reason": "file-relative Babel configuration"
+            },
             {
               "dir": "<fixture>/packages/a",
               "pattern": "**/__mocks__/**",
@@ -181,6 +194,14 @@ expression: r.json()
           ],
           "edges": [],
           "probes": [
+            "<fixture>/packages/b/babel.config.js",
+            "<fixture>/packages/b/babel.config.cjs",
+            "<fixture>/packages/b/babel.config.mjs",
+            "<fixture>/packages/b/babel.config.json",
+            "<fixture>/packages/b/babel.config.cts",
+            "<fixture>/packages/b/babel.config.ts",
+            "<fixture>/packages/b/.browserslistrc",
+            "<fixture>/packages/b/browserslist",
             "<fixture>/packages/b/jest.config.js",
             "<fixture>/packages/b/jest.config.ts",
             "<fixture>/packages/b/jest.config.mjs",
@@ -190,6 +211,11 @@ expression: r.json()
             "<fixture>/packages/b/jest.config.json"
           ],
           "memberships": [
+            {
+              "dir": "<fixture>/packages/b",
+              "pattern": "**/.babelrc*",
+              "reason": "file-relative Babel configuration"
+            },
             {
               "dir": "<fixture>/packages/b",
               "pattern": "**/__mocks__/**",
@@ -303,8 +329,22 @@ expression: r.json()
             }
           ],
           "edges": [],
-          "probes": [],
+          "probes": [
+            "<fixture>/packages/c/babel.config.js",
+            "<fixture>/packages/c/babel.config.cjs",
+            "<fixture>/packages/c/babel.config.mjs",
+            "<fixture>/packages/c/babel.config.json",
+            "<fixture>/packages/c/babel.config.cts",
+            "<fixture>/packages/c/babel.config.ts",
+            "<fixture>/packages/c/.browserslistrc",
+            "<fixture>/packages/c/browserslist"
+          ],
           "memberships": [
+            {
+              "dir": "<fixture>/packages/c",
+              "pattern": "**/.babelrc*",
+              "reason": "file-relative Babel configuration"
+            },
             {
               "dir": "<fixture>/packages/c",
               "pattern": "**/__mocks__/**",
@@ -422,6 +462,14 @@ expression: r.json()
           ],
           "edges": [],
           "probes": [
+            "<fixture>/tools/babel.config.js",
+            "<fixture>/tools/babel.config.cjs",
+            "<fixture>/tools/babel.config.mjs",
+            "<fixture>/tools/babel.config.json",
+            "<fixture>/tools/babel.config.cts",
+            "<fixture>/tools/babel.config.ts",
+            "<fixture>/tools/.browserslistrc",
+            "<fixture>/tools/browserslist",
             "<fixture>/jest.config.ts",
             "<fixture>/jest.config.mjs",
             "<fixture>/jest.config.cjs",
@@ -430,6 +478,11 @@ expression: r.json()
             "<fixture>/jest.config.json"
           ],
           "memberships": [
+            {
+              "dir": "<fixture>/tools",
+              "pattern": "**/.babelrc*",
+              "reason": "file-relative Babel configuration"
+            },
             {
               "dir": "<fixture>/tools",
               "pattern": "**/__mocks__/**",
