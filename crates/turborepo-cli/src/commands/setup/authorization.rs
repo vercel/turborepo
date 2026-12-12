@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use turborepo_setup::{
     activation::ActivationPlan,
     execution_identity::ExecutionContext,
-    lock::{Ecosystems, Snapshot},
+    host_tools::{self, HostToolSet, HostTools},
+    lock::{Ecosystems, Lock, Snapshot},
 };
 use turborepo_tool_install::Activation;
 
@@ -33,6 +34,12 @@ pub(crate) enum Error {
     State(#[from] std::io::Error),
     #[error(transparent)]
     Store(#[from] turborepo_tool_install::Error),
+    #[error(transparent)]
+    HostTools(#[from] host_tools::Error),
+    #[error(
+        "TURBO_SETUP_HOST_TOOLS does not match the tools recorded by turbo setup; run turbo setup"
+    )]
+    HostToolsMismatch,
 }
 
 impl Error {
@@ -64,6 +71,11 @@ impl Error {
             Self::Store(error) => repair(&format!("managed tools are not ready ({error})")),
             Self::Untrusted => repair(&"managed tools have no matching trusted setup record"),
             Self::Changed => repair(&"managed tools changed after this run selected them"),
+            Self::HostToolsMismatch => {
+                repair(&"TURBO_SETUP_HOST_TOOLS does not match this clone's recorded setup tools")
+            }
+            Self::HostTools(error) => error.to_string(),
+            Self::Plan(Plan::HostTools(error)) => error.to_string(),
             Self::Plan(Plan::InvalidLock) => invalid(&"its tool metadata does not apply here"),
             Self::Plan(Plan::Selection(error)) => invalid(error),
             Self::Plan(Plan::Sources(Storage::Lock(
@@ -100,6 +112,11 @@ impl Error {
             Self::Plan(Plan::InvalidSelection) => "the clone-local selection is invalid".into(),
             Self::Untrusted => "managed tools have no matching trusted setup record".into(),
             Self::Changed => "managed tools changed after this run selected them".into(),
+            Self::HostToolsMismatch => {
+                "TURBO_SETUP_HOST_TOOLS does not match this clone's recorded setup tools".into()
+            }
+            Self::HostTools(error) => return error.to_string(),
+            Self::Plan(Plan::HostTools(error)) => return error.to_string(),
             Self::Plan(Plan::Sources(Storage::Conflict)) | Self::Sources(Storage::Conflict) => {
                 return "turbo.lock or tool declarations changed during this run; rerun it, after \
                         turbo setup if a turbo.lock was added"
@@ -129,6 +146,7 @@ pub(crate) struct Authorization {
     ecosystems: Ecosystems,
     plan: ActivationPlan,
     trust: TrustStore,
+    host_tools: HostTools,
     clone_local: bool,
 }
 
@@ -144,7 +162,20 @@ impl Authorization {
         context: ExecutionContext,
         ecosystems: Ecosystems,
     ) -> Result<Self, Error> {
-        Self::authorize(root, store, context, ecosystems, false)
+        let requested = HostToolSet::from_env()?;
+        Self::authorize(root, store, context, ecosystems, requested, false)
+    }
+
+    /// [`Authorization::inspect`] with an explicit `TURBO_SETUP_HOST_TOOLS`
+    /// set (used by offline inspection and tests without mutating process env).
+    pub(crate) fn inspect_with_host_env(
+        root: &Path,
+        store: Option<&Path>,
+        context: ExecutionContext,
+        ecosystems: Ecosystems,
+        requested: HostToolSet,
+    ) -> Result<Self, Error> {
+        Self::authorize(root, store, context, ecosystems, requested, false)
     }
 
     /// `inspect` for a `turbo setup --no-lock` clone: the clone-local
@@ -155,7 +186,8 @@ impl Authorization {
         store: Option<&Path>,
         context: ExecutionContext,
     ) -> Result<Self, Error> {
-        Self::authorize(root, store, context, Ecosystems::default(), true)
+        let requested = HostToolSet::from_env()?;
+        Self::authorize(root, store, context, Ecosystems::default(), requested, true)
     }
 
     fn authorize(
@@ -163,6 +195,7 @@ impl Authorization {
         store: Option<&Path>,
         context: ExecutionContext,
         ecosystems: Ecosystems,
+        requested: HostToolSet,
         clone_local: bool,
     ) -> Result<Self, Error> {
         let root = root.canonicalize()?;
@@ -173,8 +206,30 @@ impl Authorization {
         let store = super::trust::existing_user_store(store, &root)?.ok_or(Error::Untrusted)?;
         let trust = TrustStore::new(&store, &root)?;
         trust.preflight()?;
-        let plan = Self::plan(&sources, context.clone(), &trust, clone_local)?;
-        trust.authorize(&plan)?.ok_or(Error::Untrusted)?;
+        let host_tools = trust.recorded_host_tools()?;
+        if !requested.is_empty() {
+            let active_lock = if clone_local {
+                let recorded = trust.clone_local_selection()?.ok_or(Error::Untrusted)?;
+                Some(
+                    turborepo_setup::native_baseline::NativeRecord::decode(&recorded)
+                        .map_err(|_| turborepo_setup::activation::Error::InvalidSelection)?
+                        .selection()
+                        .clone(),
+                )
+            } else {
+                sources.previous_lock().cloned()
+            };
+            if let Some(lock) = active_lock.as_ref() {
+                check_host_request_matches_recorded(&requested, &host_tools, lock)?;
+            }
+        }
+        if !host_tools.is_empty() {
+            host_tools.verify_all()?;
+        }
+        let plan = Self::plan(&sources, context.clone(), &trust, clone_local, &host_tools)?;
+        trust
+            .authorize_with_host(&plan, &host_tools)?
+            .ok_or(Error::Untrusted)?;
         sources.ensure_current()?;
         Ok(Self {
             root,
@@ -183,6 +238,7 @@ impl Authorization {
             ecosystems,
             plan,
             trust,
+            host_tools,
             clone_local,
         })
     }
@@ -192,12 +248,13 @@ impl Authorization {
         context: ExecutionContext,
         trust: &TrustStore,
         clone_local: bool,
+        host_tools: &HostTools,
     ) -> Result<ActivationPlan, Error> {
         Ok(if clone_local {
             let recorded = trust.clone_local_selection()?.ok_or(Error::Untrusted)?;
-            ActivationPlan::clone_local(sources, context, &recorded)?
+            ActivationPlan::clone_local_with_host(sources, context, &recorded, host_tools)?
         } else {
-            ActivationPlan::captured(sources, context)?
+            ActivationPlan::captured_with_host(sources, context, host_tools)?
         })
     }
 
@@ -212,19 +269,45 @@ impl Authorization {
     ) -> Result<T, Error> {
         self.sources.ensure_current()?;
         let sources = Snapshot::capture_with(&self.root, self.ecosystems)?;
+        let recorded_host = self.trust.recorded_host_tools()?;
+        if recorded_host != self.host_tools {
+            return Err(Error::Changed);
+        }
+        if !self.host_tools.is_empty() {
+            self.host_tools.verify_all()?;
+        }
         let current = Self::plan(
             &sources,
             self.context.clone(),
             &self.trust,
             self.clone_local,
+            &self.host_tools,
         )?;
         if current.selection() != self.plan.selection()
             || current.snapshot().canonical_identity() != self.plan.snapshot().canonical_identity()
         {
             return Err(Error::Changed);
         }
-        let activation = self.trust.authorize(&current)?.ok_or(Error::Untrusted)?;
+        let activation = self
+            .trust
+            .authorize_with_host(&current, &self.host_tools)?
+            .ok_or(Error::Untrusted)?;
         self.sources.ensure_current()?;
         Ok(use_plan(&current, &activation))
     }
+}
+
+fn check_host_request_matches_recorded(
+    requested: &HostToolSet,
+    recorded: &HostTools,
+    lock: &Lock,
+) -> Result<(), Error> {
+    let expected: std::collections::BTreeSet<_> = requested
+        .iter()
+        .filter(|tool| lock.tools().contains_key(tool.id()))
+        .collect();
+    if recorded.ids() != expected {
+        return Err(Error::HostToolsMismatch);
+    }
+    Ok(())
 }

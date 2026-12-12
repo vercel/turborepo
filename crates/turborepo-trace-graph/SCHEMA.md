@@ -50,7 +50,7 @@ directory path has no trailing slash, and the root directory is `""`.
 | `packages[]` | object | no (default `[]`) | `name`; `version` (`"workspace"` for first-party packages, otherwise the resolved version); `root` (default `""`) |
 | `files[]` | object | no (default `[]`) | `path` (unique); `package` (index); `lang` (language id such as `js`, `py`, `go`, `rust`; omitted for non-source files); `external` (default `false`; true for third-party files and opaque package nodes) |
 | `edges[]` | object | no | `from` (file index); `to` (file index, omitted or `null` when unresolved); `kind`; `phase` (default: the kind's default phase); `flags` (default `[]`); `line` (1-based, default `0` = unknown); `span` (`[start, end]` byte offsets, optional); `specifier` (optional) |
-| `uncertainties[]` | object | no | `file`; `kind`; `line` (default `0`); `detail` (default `""`) |
+| `uncertainties[]` | object | no | `file`; `kind`; `line` (default `0`); `detail` (default `""`, text for readers, never parsed); `loading_file` (optional file index: the file that has the load, when the record sits on the file that supplies its value) |
 | `probes[]` | object | no | `file`; `path`: a missing path that resolution of `file` looked for. Adding a file at `path`, or anywhere below it, can change how `file` resolves |
 | `memberships[]` | object | no | `file`; `dir`; `pattern`: `file` depends on the listing of `dir` filtered by the glob `pattern`, which is relative to `dir`. `*`, `?` and `[..]` never cross `/`, `**` spans directories, and `{a,b}` is supported. Adding or deleting a matching file affects `file` |
 
