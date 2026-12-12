@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -28,13 +29,17 @@ use crate::{BoundariesChecker, BoundariesDiagnostic, Error};
 /// `extends` resolution, and fail with the same error. The tsconfig is loaded
 /// once up front instead, and a load error is reused for every resolution it
 /// would decide.
-pub(crate) struct PackageResolver {
+pub(crate) struct PackageResolver<'a> {
+    is_gitignored: &'a (dyn Fn(&Path) -> bool + Sync),
     resolver: Resolver,
     tsconfig_error: Option<ResolveError>,
 }
 
-impl PackageResolver {
-    pub(crate) fn new(tsconfig: Option<&AbsoluteSystemPath>) -> Self {
+impl<'a> PackageResolver<'a> {
+    pub(crate) fn new(
+        tsconfig: Option<&AbsoluteSystemPath>,
+        is_gitignored: &'a (dyn Fn(&Path) -> bool + Sync),
+    ) -> Self {
         let resolver = Tracer::create_resolver(tsconfig);
         // This is the same load `resolve` performs. On success the resolver
         // caches the tsconfig, so later resolutions reuse it as before.
@@ -43,6 +48,7 @@ impl PackageResolver {
         Self {
             resolver,
             tsconfig_error,
+            is_gitignored,
         }
     }
 
@@ -159,6 +165,14 @@ impl<'a> DependencyLocations<'a> {
     }
 }
 
+fn is_declaration_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts")
+        })
+}
+
 /// Checks if the given import can be resolved as a tsconfig path alias via the
 /// resolver, e.g. `@/types/foo` -> `./src/foo` or `features/foo` ->
 /// `./src/features/foo`, and if so, checks the resolved path against package
@@ -174,10 +188,10 @@ impl<'a> DependencyLocations<'a> {
 /// `ImportLeavesPackage` diagnostic via [`check_file_import`]).
 ///
 /// Returns `Ok((false, None))` if the resolved path goes through
-/// `node_modules` (a real npm package) or if the resolver could not resolve
-/// the import. The caller should then fall through to `check_package_import`.
+/// `node_modules`, points to a gitignored declaration, or cannot be resolved.
+/// The caller should then fall through to `check_package_import`.
 fn check_import_as_tsconfig_path_alias(
-    resolver: &PackageResolver,
+    resolver: &PackageResolver<'_>,
     package_name: &PackageName,
     package_root: &AbsoluteSystemPath,
     span: SourceSpan,
@@ -226,6 +240,18 @@ fn check_import_as_tsconfig_path_alias(
                 ));
             };
             let resolved_import_path = AbsoluteSystemPath::new(utf8_path)?;
+            let canonical_root;
+            let package_root = if is_declaration_file(path) {
+                // A generated declaration must produce the same dependency check
+                // before and after it appears on disk.
+                if (resolver.is_gitignored)(path) {
+                    return Ok((false, None));
+                }
+                canonical_root = package_root.to_realpath()?;
+                &canonical_root
+            } else {
+                package_root
+            };
             let diag = check_file_import(
                 file_path,
                 package_root,
@@ -287,7 +313,7 @@ pub(crate) fn check_import(
     file_path: &AbsoluteSystemPath,
     file_content: &Arc<str>,
     dependency_locations: DependencyLocations<'_>,
-    resolver: &PackageResolver,
+    resolver: &PackageResolver<'_>,
 ) -> Result<(), Error> {
     // If the import is prefixed with `@boundaries-ignore`, we ignore it, but print
     // a warning
@@ -473,7 +499,7 @@ pub(crate) fn check_package_import(
     file_path: &AbsoluteSystemPath,
     file_content: &Arc<str>,
     dependency_locations: DependencyLocations<'_>,
-    resolver: &PackageResolver,
+    resolver: &PackageResolver<'_>,
 ) -> Option<BoundariesDiagnostic> {
     let package_name = get_package_name(import);
 
@@ -545,6 +571,10 @@ mod test {
 
     use super::*;
     use crate::BoundariesResult;
+
+    fn test_resolver(tsconfig: Option<&AbsoluteSystemPath>) -> PackageResolver<'static> {
+        PackageResolver::new(tsconfig, &|_| false)
+    }
 
     fn declarations(package_json: &PackageJson) -> Vec<ExternalDeclaration> {
         package_json
@@ -633,13 +663,13 @@ mod test {
     fn make_tsconfig_alias_test_args(
         import: &str,
     ) -> (
-        PackageResolver,
+        PackageResolver<'static>,
         PackageName,
         SourceSpan,
         Arc<str>,
         BoundariesResult,
     ) {
-        let resolver = PackageResolver::new(None);
+        let resolver = test_resolver(None);
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
         let file_content: Arc<str> = format!("import {{ x }} from \"{import}\";").into();
@@ -720,7 +750,7 @@ mod test {
         let file_content: Arc<str> = "import { $, which } from \"bun\";".into();
         std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
 
-        let resolver = PackageResolver::new(None);
+        let resolver = test_resolver(None);
         let package_name = PackageName::from("my-app");
 
         // `@types/bun` is listed as a devDependency, but `bun` itself is not
@@ -771,7 +801,7 @@ mod test {
         let file_content: Arc<str> = "import { window, commands } from \"vscode\";".into();
         std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
 
-        let resolver = PackageResolver::new(None);
+        let resolver = test_resolver(None);
         let package_name = PackageName::from("my-vscode-ext");
 
         let mut dev_deps = BTreeMap::new();
@@ -822,7 +852,7 @@ mod test {
         let file_content: Arc<str> = format!("import {{ Ship }} from '{import}';").into();
         std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
 
-        let resolver = PackageResolver::new(None);
+        let resolver = test_resolver(None);
         let package_name = PackageName::from("my-app");
 
         // Only @types/ship exists, not ship itself
@@ -901,7 +931,7 @@ mod test {
         );
         let tsconfig = root.join_component("tsconfig.json");
 
-        let package_resolver = PackageResolver::new(Some(&tsconfig));
+        let package_resolver = test_resolver(Some(&tsconfig));
         assert!(package_resolver.tsconfig_error.is_some());
 
         let expected = Tracer::create_resolver(Some(&tsconfig))
@@ -923,7 +953,7 @@ mod test {
         );
         let tsconfig = root.join_component("tsconfig.json");
 
-        let package_resolver = PackageResolver::new(Some(&tsconfig));
+        let package_resolver = test_resolver(Some(&tsconfig));
         assert!(package_resolver.tsconfig_error.is_none());
 
         let expected = Tracer::create_resolver(Some(&tsconfig))
@@ -934,6 +964,130 @@ mod test {
             .resolve(root, "@/utils/helper")
             .map(Resolution::into_path_buf);
         assert_eq!(actual, expected);
+    }
+
+    #[test_case("./@mf-types", "Button", "d.ts", false ; "local declarations")]
+    #[test_case("./@mf-types", "Button", "d.ts", true ; "package gitignore declarations")]
+    #[test_case("../../apps/remote/@mf-types", "Button", "d.ts", false ; "cross-package declarations")]
+    #[test_case("./@mf-types", "Button.mjs", "d.mts", false ; "esm declarations")]
+    #[test_case("./@mf-types", "Button.cjs", "d.cts", false ; "commonjs declarations")]
+    fn ignored_declarations_check_dependencies_before_and_after_generation(
+        alias: &str,
+        module: &str,
+        extension: &str,
+        package_gitignore: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = AbsoluteSystemPath::from_std_path(&root).unwrap();
+        let app = root.join_components(&["apps", "host"]);
+        app.create_dir_all().unwrap();
+        let gitignore_dir = if package_gitignore { &app } else { root };
+        gitignore_dir
+            .join_component(".gitignore")
+            .create_with_contents("@mf-types/\n")
+            .unwrap();
+        let tsconfig = app.join_component("tsconfig.json");
+        tsconfig
+            .create_with_contents(format!(
+                r#"{{"compilerOptions":{{"paths":{{"*":["{alias}/*"]}}}}}}"#
+            ))
+            .unwrap();
+        let source = app.join_component("index.ts");
+        source
+            .create_with_contents(format!("import 'remote/{module}';"))
+            .unwrap();
+        let target_dir = app.as_std_path().join(alias).join("remote");
+        let target = target_dir.join(format!("Button.{extension}"));
+
+        let package = PackageName::from("host");
+        let remote = PackageNode::Workspace(PackageName::from("remote"));
+        for warm in [false, true] {
+            if warm {
+                std::fs::create_dir_all(&target_dir).unwrap();
+                std::fs::write(&target, "export {};").unwrap();
+            }
+            let is_gitignored = crate::declaration_gitignore(root).unwrap();
+            let resolver = PackageResolver::new(Some(&tsconfig), &is_gitignored);
+            assert_eq!(
+                resolver.resolve(&app, &format!("remote/{module}")).is_ok(),
+                warm
+            );
+            for (declared, implicit) in [(false, false), (true, false), (false, true)] {
+                let locations = DependencyLocations {
+                    package: &package,
+                    workspace_packages: &HashSet::new(),
+                    ambient_modules: &AmbientModules::default(),
+                    internal_dependencies: &declared.then_some(&remote).into_iter().collect(),
+                    external_declarations: PackageExternalDeclarations::new(&[], "host"),
+                    implicit_dependencies: &implicit
+                        .then(|| ("remote".into(), Spanned::new(())))
+                        .into_iter()
+                        .collect(),
+                    global_implicit_dependencies: &HashMap::new(),
+                };
+                let (diagnostics, _) =
+                    BoundariesChecker::process_file(&package, &app, &source, locations, &resolver)
+                        .unwrap();
+                if declared || implicit {
+                    assert!(diagnostics.is_empty());
+                } else {
+                    assert!(matches!(diagnostics.as_slice(),
+                        [BoundariesDiagnostic::PackageNotFound {name, ..}] if name == "remote"
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test_case("./src/types.d.ts", "@mf-types/", false ; "local tracked declaration")]
+    #[test_case("./src/types.d.ts", "*.d.ts\n!app/src/types.d.ts\n", false ; "negated declaration ignore rule")]
+    #[test_case("../src/types.d.ts", "@mf-types/", true ; "cross-package tracked declaration")]
+    #[test_case("../src/types.ts", "*.ts", true ; "cross-package source")]
+    fn tracked_alias_still_checks_package_boundaries(
+        alias: &str,
+        ignore_rule: &str,
+        crosses_boundary: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = AbsoluteSystemPath::from_std_path(&root).unwrap();
+        let app = root.join_component("app");
+        app.create_dir_all().unwrap();
+        let target = app.as_std_path().join(alias);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "export {};").unwrap();
+        root.join_component(".gitignore")
+            .create_with_contents(ignore_rule)
+            .unwrap();
+
+        let tsconfig = app.join_component("tsconfig.json");
+        tsconfig
+            .create_with_contents(format!(
+                r#"{{"compilerOptions":{{"paths":{{"@/types":["{alias}"]}}}}}}"#
+            ))
+            .unwrap();
+        let is_gitignored = crate::declaration_gitignore(root).unwrap();
+        let resolver = PackageResolver::new(Some(&tsconfig), &is_gitignored);
+        let (resolved, diagnostic) = check_import_as_tsconfig_path_alias(
+            &resolver,
+            &PackageName::from("app"),
+            &app,
+            (0, 0).into(),
+            &app.join_component("index.ts"),
+            &"import '@/types';".into(),
+            "@/types",
+        )
+        .unwrap();
+        assert!(resolved);
+        if crosses_boundary {
+            assert!(matches!(
+                diagnostic,
+                Some(BoundariesDiagnostic::ImportLeavesPackage { .. })
+            ));
+        } else {
+            assert!(diagnostic.is_none());
+        }
     }
 
     #[test]
@@ -963,7 +1117,7 @@ mod test {
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
 
-        let resolver = PackageResolver::new(Some(tsconfig_path));
+        let resolver = test_resolver(Some(tsconfig_path));
 
         let (resolved, _diag) = check_import_as_tsconfig_path_alias(
             &resolver,
@@ -1024,7 +1178,7 @@ mod test {
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
 
-        let resolver = PackageResolver::new(Some(tsconfig_path));
+        let resolver = test_resolver(Some(tsconfig_path));
 
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             &resolver,
@@ -1087,7 +1241,7 @@ mod test {
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
 
-        let resolver = PackageResolver::new(Some(tsconfig_path));
+        let resolver = test_resolver(Some(tsconfig_path));
 
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             &resolver,
@@ -1151,7 +1305,7 @@ mod test {
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
 
-        let resolver = PackageResolver::new(Some(tsconfig_path));
+        let resolver = test_resolver(Some(tsconfig_path));
 
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             &resolver,
@@ -1204,7 +1358,7 @@ mod test {
         let package_name = PackageName::from("my-app");
         let span = SourceSpan::new(0.into(), 0);
 
-        let resolver = PackageResolver::new(Some(tsconfig_path));
+        let resolver = test_resolver(Some(tsconfig_path));
 
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             &resolver,
@@ -1262,7 +1416,7 @@ mod test {
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
 
-        let resolver = PackageResolver::new(Some(tsconfig_path));
+        let resolver = test_resolver(Some(tsconfig_path));
 
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             &resolver,
@@ -1362,7 +1516,7 @@ mod test {
         let file_content: Arc<str> =
             "import { a } from \"undeclared-a\"; import { b } from \"undeclared-b\";".into();
 
-        let resolver = PackageResolver::new(None);
+        let resolver = test_resolver(None);
         let package_name = PackageName::from("my-app");
         let package_json = PackageJson::default();
         let internal_deps = HashSet::new();
