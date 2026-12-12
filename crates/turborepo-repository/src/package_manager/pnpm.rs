@@ -243,11 +243,53 @@ struct PnpmWorkspace {
     patched_dependencies:
         Option<std::collections::BTreeMap<String, turbopath::RelativeUnixPathBuf>>,
     /// Default catalog (`catalog:` protocol resolves to these)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_catalog")]
     pub catalog: HashMap<String, String>,
     /// Named catalogs (`catalog:<name>` protocol resolves to these)
     #[serde(default)]
     pub catalogs: HashMap<String, HashMap<String, String>>,
+}
+
+/// Read the `catalog` field of `pnpm-workspace.yaml`.
+///
+/// pnpm 12 lets the default catalog carry its settings beside its entries, as
+/// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. Without `entries`
+/// every key is a package, `unused` included, which is how pnpm reads it.
+fn deserialize_catalog<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    let serde_yaml_ng::Value::Mapping(mapping) = value else {
+        return Err(serde::de::Error::custom(
+            "catalog must be a map of package versions",
+        ));
+    };
+
+    let entries = match mapping.get("entries") {
+        Some(serde_yaml_ng::Value::Mapping(entries)) => entries,
+        _ => &mapping,
+    };
+
+    let mut catalog = HashMap::with_capacity(entries.len());
+    for (name, version) in entries {
+        catalog.insert(
+            catalog_scalar(name).map_err(serde::de::Error::custom)?,
+            catalog_scalar(version).map_err(serde::de::Error::custom)?,
+        );
+    }
+    Ok(catalog)
+}
+
+/// A YAML scalar as its text, so an unquoted `123:` package name or `zod: 19`
+/// version range reads the way pnpm reads it.
+fn catalog_scalar(value: &serde_yaml_ng::Value) -> Result<String, &'static str> {
+    match value {
+        serde_yaml_ng::Value::String(text) => Ok(text.clone()),
+        serde_yaml_ng::Value::Number(number) => Ok(number.to_string()),
+        serde_yaml_ng::Value::Bool(flag) => Ok(flag.to_string()),
+        _ => Err("catalog entries must be strings"),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -697,5 +739,46 @@ catalogs:
             .create_with_contents("packages:\n  - \"packages/*\"\n")
             .unwrap();
         assert!(read_catalogs(repo_root).is_none());
+    }
+
+    /// pnpm 12 moved the default catalog's entries under `catalog.entries` so
+    /// that `catalog.unused` can sit beside them.
+    const PNPM_12_WORKSPACE: &str =
+        "packages:\n  - \"apps/*\"\ncatalog:\n  unused: prune\n  entries:\n    zod: \"^4.0.0\"\n";
+
+    #[test]
+    fn test_workspace_globs_with_catalog_entries() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(PNPM_12_WORKSPACE)
+            .unwrap();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root),
+            Some(vec!["apps/*".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_read_catalogs_with_catalog_entries() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(PNPM_12_WORKSPACE)
+            .unwrap();
+        let catalogs = read_catalogs(repo_root).expect("should read catalogs");
+        assert_eq!(catalogs.resolve("zod", "catalog:"), Some("^4.0.0"));
+        // `unused` configures the catalog, it is not an entry in it.
+        assert_eq!(catalogs.resolve("unused", "catalog:"), None);
+    }
+
+    #[test]
+    fn test_workspace_parses_unquoted_catalog_scalars() {
+        let yaml = "packages:\n  - \"apps/*\"\ncatalog:\n  123: \"workspace:*\"\n  zod: 19\n";
+        let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(config.catalog.get("123").unwrap(), "workspace:*");
+        assert_eq!(config.catalog.get("zod").unwrap(), "19");
     }
 }
