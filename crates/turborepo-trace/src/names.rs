@@ -644,7 +644,10 @@ struct DataEntry {
     fact: String,
 }
 
-const DATA_MAGIC: &[u8; 8] = b"TTNAMES3";
+/// Bump whenever the scanner or the encoding of a fact changes: an entry is
+/// validated per file by size and modification time, so a cache written by an
+/// older `turbo` would otherwise keep the names that older scanner read.
+const DATA_MAGIC: &[u8; 8] = b"TTNAMES4";
 
 /// What the list of data files is a function of: the manifest's shards.
 fn graph_key(g: &Graph) -> u64 {

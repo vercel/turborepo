@@ -334,6 +334,7 @@ fn run<'s>(
         url_suppress_until: 0,
         sites: Vec::new(),
         decl_budget: Some(src.len().saturating_mul(DECL_LOOKAHEAD_PER_BYTE)),
+        stat_uses: None,
     };
     r.run();
     if r.ts.lx.jsx_failed() {
@@ -541,6 +542,10 @@ struct Recognizer<'s, 'e> {
     /// Declaration-lookahead tokens left, or `None` once the budget is spent
     /// and the file reported incomplete (see [`DECL_LOOKAHEAD_PER_BYTE`]).
     decl_budget: Option<usize>,
+    /// Which names ask only for the kind of a `stat` result, classified once
+    /// for the file by the first bound `stat` result it reaches
+    /// ([`statuse::Uses`]).
+    stat_uses: Option<statuse::Uses<'s>>,
 }
 
 impl<'s> Recognizer<'s, '_> {
@@ -2597,9 +2602,16 @@ impl<'s> Recognizer<'s, '_> {
         // contents.
         if api::is_stat(e)
             && let Some(close) = cap.close
-            && statuse::kind_only(self.src, t.start as usize, self.ts.peek(close).end as usize)
         {
-            flags |= RefFlags::NAMES;
+            let end = self.ts.peek(close).end as usize;
+            let src = self.src;
+            // One classification shared by every `stat` in the file. Holding it
+            // reads nothing, because the file is classified the first time a
+            // bound result asks about a name.
+            let uses = self.stat_uses.get_or_insert_with(|| statuse::Uses::of(src));
+            if uses.kind_only(t.start as usize, end) {
+                flags |= RefFlags::NAMES;
+            }
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));

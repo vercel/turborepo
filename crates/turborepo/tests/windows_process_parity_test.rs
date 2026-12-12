@@ -26,7 +26,7 @@ use common::{
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
     System::{
         Console::SetConsoleCtrlHandler,
         Diagnostics::ToolHelp::{
@@ -34,8 +34,9 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            CREATE_NEW_CONSOLE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+            CREATE_NEW_CONSOLE, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -117,6 +118,34 @@ fn repo(root: &Path) {
     common::git(root, &["init", "--quiet"]);
 }
 
+fn creation_time(handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = created;
+    let mut kernel = created;
+    let mut user = created;
+    // SAFETY: `handle` is open with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) };
+    (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+fn image_name(handle: HANDLE) -> String {
+    let mut buffer = [0u16; 512];
+    let mut len = buffer.len() as u32;
+    // SAFETY: `handle` is open with `PROCESS_QUERY_LIMITED_INFORMATION` and
+    // `buffer` holds `len` UTF-16 code units.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len)
+    };
+    if ok != 0 {
+        String::from_utf16_lossy(&buffer[..len as usize])
+    } else {
+        String::from("<unknown>")
+    }
+}
+
 /// Open handles pin process identity, so PID reuse cannot fake a survivor.
 struct Tree(Vec<(u32, HANDLE)>);
 
@@ -138,28 +167,57 @@ impl Tree {
             }
             CloseHandle(snapshot);
         }
-        let mut pids = vec![root];
+        let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        // Open each matched process and verify it was created at or after its
+        // parent. Windows does not clear `th32ParentProcessID` when a parent
+        // exits, so PID reuse can otherwise sweep unrelated long-lived
+        // processes (including runner processes) into `Tree`.
+        let mut captured: Vec<(u32, HANDLE, u64)> = Vec::new();
+        // SAFETY: Null handles (already exited processes) are skipped.
+        let root_handle = unsafe { OpenProcess(access, 0, root) };
+        if !root_handle.is_null() {
+            if let Some(root_created) = creation_time(root_handle) {
+                captured.push((root, root_handle, root_created));
+            } else {
+                // SAFETY: Owned handle that failed time lookup.
+                unsafe { CloseHandle(root_handle) };
+            }
+        }
         let mut next = 0;
-        while let Some(&parent) = pids.get(next) {
+        while let Some(&(parent, _, parent_created)) = captured.get(next) {
             next += 1;
             for &(pid, ppid) in &table {
-                if ppid == parent && pid != parent && !pids.contains(&pid) {
-                    pids.push(pid);
+                if ppid != parent || pid == parent || captured.iter().any(|(p, _, _)| *p == pid) {
+                    continue;
+                }
+                // SAFETY: Null handles (already exited processes) are skipped.
+                let handle = unsafe { OpenProcess(access, 0, pid) };
+                if handle.is_null() {
+                    continue;
+                }
+                match creation_time(handle) {
+                    Some(child_created) if child_created >= parent_created => {
+                        captured.push((pid, handle, child_created));
+                    }
+                    _ => {
+                        // SAFETY: Unrelated older process whose dead parent's
+                        // PID was reused, or inaccessible process; release it.
+                        unsafe { CloseHandle(handle) };
+                    }
                 }
             }
         }
+        let pids: Vec<u32> = captured.iter().map(|(pid, _, _)| *pid).collect();
         for pid in required {
             assert!(
                 pids.contains(pid),
                 "process {pid} is not below {root}: {pids:?}"
             );
         }
-        let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
-        // SAFETY: Null handles (already exited processes) are skipped.
         Self(
-            pids.into_iter()
-                .map(|pid| (pid, unsafe { OpenProcess(access, 0, pid) }))
-                .filter(|(_, handle)| !handle.is_null())
+            captured
+                .into_iter()
+                .map(|(pid, handle, _)| (pid, handle))
                 .collect(),
         )
     }
@@ -170,7 +228,12 @@ impl Tree {
             let left = TIMEOUT.saturating_sub(start.elapsed()).as_millis() as u32;
             // SAFETY: The handle stays open until drop.
             let waited = unsafe { WaitForSingleObject(*handle, left) };
-            assert_ne!(waited, WAIT_TIMEOUT, "process {pid} outlived the run");
+            assert_ne!(
+                waited,
+                WAIT_TIMEOUT,
+                "process {pid} ({}) outlived the run",
+                image_name(*handle)
+            );
         }
     }
 }

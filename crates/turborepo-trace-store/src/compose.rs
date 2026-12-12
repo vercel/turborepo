@@ -2342,6 +2342,7 @@ impl GraphView for Graph {
                 }),
                 effect: crate::convert::query_effect(u.effect),
                 origin: crate::convert::query_origin(u.origin),
+                loading_file: None,
             })
     }
 
