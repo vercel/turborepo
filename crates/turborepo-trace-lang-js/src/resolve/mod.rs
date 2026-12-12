@@ -299,6 +299,11 @@ pub struct JsResolver {
     /// Resolvers for `--all-conditions` and `module-sync`, by `(conditions,
     /// system is CJS, is TS)`.
     cond_variants: DashMap<(Vec<String>, bool, bool), Oxc>,
+    /// [`turborepo_trace_core::TraceOptions::first_party_branches`].
+    first_party_branches: bool,
+    /// The condition sets that reach each branch of the `exports` and of the
+    /// `imports` of a first-party manifest ([`JsResolver::every_branch`]).
+    branch_sets: DashMap<PathBuf, Arc<[Vec<Vec<String>>; 2]>>,
     /// `browser` is one of the conditions: apply `package.json` `browser`
     /// remappings.
     browser: bool,
@@ -406,6 +411,8 @@ impl JsResolver {
             reported_configs: DashMap::new(),
             workspace_roots: DashMap::new(),
             cond_variants: DashMap::new(),
+            first_party_branches: trace.first_party_branches,
+            branch_sets: DashMap::new(),
             browser,
         }
     }
@@ -1077,6 +1084,12 @@ impl JsResolver {
         if self.all_conditions && is_package_spec(spec) {
             self.other_conditions(spec, system, cx, &mut res);
         }
+        if self.first_party_branches
+            && matches!(r.base, Base::FileDir)
+            && (is_package_spec(spec) || spec.starts_with('#'))
+        {
+            self.every_branch(spec, system, cx, &mut res);
+        }
         if (is_package_spec(spec) || spec.starts_with('#'))
             && res.targets.iter().any(|t| matches!(t, Target::File(_)))
             && self.mentions_module_sync(spec, &res, cx)
@@ -1162,6 +1175,92 @@ impl JsResolver {
                     res.manifests.push(cx.intern(&m));
                 }
             }
+        }
+    }
+
+    /// A first-party package with conditions in its `exports` (or, for a
+    /// `#name`, in the `imports` of the importing file's package) has one file
+    /// per condition branch, and which branch a run takes is decided where the
+    /// resolver does not look: a jest environment (`jsdom` adds `browser`), its
+    /// `customExportConditions`, a docblock of the test file, vite's
+    /// `resolve.conditions`, `node --conditions`. A reference to such a package
+    /// therefore depends on the file behind **every** branch: `spec` is
+    /// resolved once more for each chain of conditions that leads to a target,
+    /// and each result is added. An installed package is not expanded: its
+    /// files change with the lockfile. A branch behind `types` is taken by the
+    /// type checker only: its file is added when it is in the tree, and not
+    /// looked for when it is not (a declaration that a build writes).
+    fn every_branch(&self, spec: &str, system: System, cx: &ResolveCx<'_>, res: &mut Resolution) {
+        let fs = cx.fs;
+        let imports = spec.starts_with('#');
+        let manifest = record::pause(|| {
+            if in_node_modules(fs, cx.from_path) {
+                return None;
+            }
+            if imports {
+                return self.nearest_package_json_memo(fs, cx.from_dir);
+            }
+            match assets::find_package_dir(cx, cx.from_dir, package_name(spec)) {
+                Some(dir) => (!self.is_third_party(&dir.join("package.json"), cx))
+                    .then(|| Arc::from(dir.join("package.json"))),
+                // A package that names itself.
+                None => self.nearest_package_json_memo(fs, cx.from_dir),
+            }
+        });
+        let Some(manifest) = manifest else { return };
+        let sets = match self.branch_sets.get(&*manifest) {
+            Some(s) => s.clone(),
+            None => {
+                let pj = record::pause(|| fs.read_manifest(&manifest))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                let of = |field: &str| {
+                    let mut out = Vec::new();
+                    if let Some(v) = pj.as_ref().and_then(|pj| pj.get(field)) {
+                        condition_chains(v, &mut Vec::new(), &mut out);
+                    }
+                    out.sort();
+                    out.dedup();
+                    // No condition anywhere: the one resolution is the only one.
+                    if out.iter().all(|c: &Vec<String>| c.is_empty()) {
+                        out.clear();
+                    }
+                    out
+                };
+                let s = Arc::new([of("exports"), of("imports")]);
+                self.branch_sets.insert(manifest.to_path_buf(), s.clone());
+                s
+            }
+        };
+        let ts = is_ts_file(cx.from_path);
+        let cjs = system == System::Cjs;
+        // As the reference itself is resolved: an alias of the governing config
+        // names the same file under every condition.
+        let governing = self.governing(cx);
+        let at = || At::File(cx.from_dir, governing.as_deref());
+        for set in &sets[usize::from(imports)] {
+            let key = (set.clone(), cjs, ts);
+            if !self.cond_variants.contains_key(&key) {
+                let mut o = self.oxc(system, cx.from_path).options().clone();
+                o.condition_names = set.clone();
+                let v = self.oxc[0][0].clone_with_options(o);
+                self.cond_variants.entry(key.clone()).or_insert(v);
+            }
+            let Some(oxc) = self.cond_variants.get(&key) else {
+                continue;
+            };
+            // `types` is the type checker's condition and no run's. Its branch is a
+            // declaration: one that is in the tree is followed with the types; one
+            // that a build writes is not looked for (the lookup would tie every
+            // importer to that build, and the source it is made from is behind
+            // the other branches).
+            let found = if set.iter().any(|c| c == "types") {
+                record::pause(|| oxc_resolve(&oxc, at(), spec, cx))
+            } else {
+                oxc_resolve(&oxc, at(), spec, cx)
+            };
+            let Ok(found) = found else { continue };
+            self.add_file_target(&normalize(found.path()), cx, res);
         }
     }
 
@@ -1562,6 +1661,8 @@ impl Resolver for JsResolver {
         }
         self.reported_configs.clear();
         self.workspace_roots.clear();
+        // Read from manifests, which may have changed.
+        self.branch_sets.clear();
     }
 }
 
@@ -2071,6 +2172,38 @@ fn collect_conditions(v: &serde_json::Value, out: &mut Vec<String>) {
             }
         }
         serde_json::Value::Array(a) => a.iter().for_each(|v| collect_conditions(v, out)),
+        _ => {}
+    }
+}
+
+/// The chains of condition names that lead to a target in an `exports` or
+/// `imports` value: one chain per string behind at least one condition, the
+/// names of the nested condition objects on the way (subpath keys, which
+/// start with `.` or `#`, are no conditions). With exactly the names of a
+/// chain as the conditions, resolution takes that branch, unless an earlier
+/// branch needs a subset of them, and then no set of conditions reaches it.
+/// `default` always holds and is no part of a chain: the empty chain is the
+/// branch taken when no named condition holds.
+fn condition_chains(v: &serde_json::Value, chain: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match v {
+        serde_json::Value::String(_) => {
+            let mut c: Vec<String> = chain.iter().filter(|c| *c != "default").cloned().collect();
+            c.sort();
+            c.dedup();
+            out.push(c);
+        }
+        serde_json::Value::Object(m) => {
+            for (k, v) in m {
+                if k.starts_with(['.', '#']) {
+                    condition_chains(v, chain, out);
+                } else {
+                    chain.push(k.clone());
+                    condition_chains(v, chain, out);
+                    chain.pop();
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| condition_chains(v, chain, out)),
         _ => {}
     }
 }
