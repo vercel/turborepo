@@ -181,10 +181,11 @@ impl PackageGraph {
             let current_resolution =
                 lockfile_identity_resolution(&self.knowledge, current.as_ref(), dependencies)
                     .map_err(ChangedPackagesError::Resolution)?;
-            self.compare_lockfile_resolutions(
+            self.compare_lockfiles(
+                current.as_ref(),
+                previous.as_ref(),
                 &current_resolution,
                 &previous_resolution,
-                current.global_change(previous.as_ref()),
             )
         })
     }

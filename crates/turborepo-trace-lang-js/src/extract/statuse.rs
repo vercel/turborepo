@@ -7,7 +7,8 @@
 //! ([`turborepo_trace_core::RefFlags::NAMES`]): no edit of a file can change
 //! the answer, only adding or removing a path can.
 //!
-//! [`kind_only`] recognizes three shapes, on the source bytes around the call:
+//! [`Uses::kind_only`] recognizes three shapes, on the source bytes around the
+//! call:
 //!
 //! - the kind is asked right away: `statSync(p).isDirectory()`, `(await
 //!   stat(p)).isFile()`;
@@ -22,6 +23,13 @@
 //! comment. The name rule looks at the whole file instead of the binding's
 //! scope: whichever variable an occurrence refers to, an occurrence that only
 //! asks for the kind cannot observe contents.
+//!
+//! That name rule is a property of the file and not of one call, so [`Uses`]
+//! answers it for every name in one pass over the source, and every `stat` in
+//! the file reads that answer. Rescanning the file per binding would cost
+//! quadratic time on a file a contributor controls.
+
+use std::{collections::HashMap, sync::OnceLock};
 
 /// `fs.Stats` methods that depend only on the kind of the entry.
 const KIND_METHODS: &[&[u8]] = &[
@@ -80,98 +88,139 @@ fn kind_method_at(src: &[u8], i: usize) -> bool {
     KIND_METHODS.contains(&&src[s..j]) && src.get(skip_ws(src, j)) == Some(&b'(')
 }
 
-/// Whether every occurrence of the variable `name` in `src`, other than
-/// declarations, asks for the kind. Property names (`x.name`) are not
-/// occurrences of the variable.
-fn every_use_asks_kind(src: &[u8], name: &[u8]) -> bool {
-    let n = name.len();
-    let mut k = 0;
-    while k + n <= src.len() {
-        if &src[k..k + n] != name
-            || (k > 0 && is_ident_byte(src[k - 1]))
-            || src.get(k + n).is_some_and(|&b| is_ident_byte(b))
-        {
-            k += 1;
-            continue;
-        }
-        let before = skip_ws_back(src, k);
-        let property = before > 0 && src[before - 1] == b'.';
-        let declared = matches!(ident_back(src, before).0, b"const" | b"let" | b"var");
-        if !property && !declared && !kind_method_at(src, k + n) {
-            return false;
-        }
-        k += n;
-    }
-    true
+/// What each name in one file is used for, classified once for the whole file.
+///
+/// Classified on the first `stat` result the file binds to a `const`, so a file
+/// whose `stat` results are never bound to one pays nothing for it. One pass
+/// over the source, so the file is never scanned a second time for the next
+/// binding. `n` bound `stat` results cost `n` lookups, not `n` scans.
+pub struct Uses<'s> {
+    src: &'s [u8],
+    /// Whether every occurrence of the name, other than declarations and
+    /// property names, asks for the kind. A name that only occurs as a
+    /// declaration is `true`. A name that is absent is not: the answer stays a
+    /// content read when the classification does not have one. Filled on the
+    /// first question about a name, which only a bound `stat` result asks.
+    asks_kind: OnceLock<HashMap<&'s [u8], bool>>,
 }
 
-/// Whether the result of the `stat` call spanning `start..end` of `src` (from
-/// the start of the callee to just past its closing parenthesis) is used only
-/// for the kind of the entry, or not at all. See the module documentation.
-pub fn kind_only(src: &[u8], start: usize, end: usize) -> bool {
-    if start > end || end > src.len() {
-        return false;
+impl<'s> Uses<'s> {
+    /// Holds `src` without reading it. [`Uses::every_use_asks_kind`] classifies
+    /// the file the first time a name is asked about.
+    pub fn of(src: &'s [u8]) -> Uses<'s> {
+        Uses {
+            src,
+            asks_kind: OnceLock::new(),
+        }
     }
-    // `statSync(p).isDirectory()`
-    if kind_method_at(src, end) {
-        return true;
+
+    /// Every identifier occurrence in `src`, classified by name.
+    fn classify(src: &'s [u8]) -> HashMap<&'s [u8], bool> {
+        let mut asks_kind: HashMap<&'s [u8], bool> = HashMap::new();
+        let mut k = 0;
+        while k < src.len() {
+            // Skip to the first byte of an identifier run.
+            if !is_ident_byte(src[k]) || (k > 0 && is_ident_byte(src[k - 1])) {
+                k += 1;
+                continue;
+            }
+            let mut end = k + 1;
+            while end < src.len() && is_ident_byte(src[end]) {
+                end += 1;
+            }
+            let asks_for_kind = {
+                let before = skip_ws_back(src, k);
+                let property = before > 0 && src[before - 1] == b'.';
+                let declared = matches!(ident_back(src, before).0, b"const" | b"let" | b"var");
+                property || declared || kind_method_at(src, end)
+            };
+            *asks_kind.entry(&src[k..end]).or_insert(true) &= asks_for_kind;
+            k = end;
+        }
+        asks_kind
     }
-    // An `await` in front of the call belongs to the expression.
-    let mut expr = skip_ws_back(src, start);
-    let awaited = ident_back(src, expr).0 == b"await";
-    if awaited {
-        expr = skip_ws_back(src, ident_back(src, expr).1);
+
+    /// Whether every occurrence of the variable `name` in the file, other than
+    /// declarations, asks for the kind. Property names (`x.name`) are not
+    /// occurrences of the variable.
+    fn every_use_asks_kind(&self, name: &[u8]) -> bool {
+        self.asks_kind
+            .get_or_init(|| Uses::classify(self.src))
+            .get(name)
+            .copied()
+            .unwrap_or(false)
     }
-    let prev = expr.checked_sub(1).map(|i| src[i]);
-    let after = skip_ws(src, end);
-    let next = src.get(after).copied();
-    // `(await stat(p)).isFile()`
-    if awaited && prev == Some(b'(') && next == Some(b')') {
-        return kind_method_at(src, after + 1);
+
+    /// Whether the result of the `stat` call spanning `start..end` of the file
+    /// (from the start of the callee to just past its closing parenthesis) is
+    /// used only for the kind of the entry, or not at all. See the module
+    /// documentation.
+    pub fn kind_only(&self, start: usize, end: usize) -> bool {
+        let src = self.src;
+        if start > end || end > src.len() {
+            return false;
+        }
+        // `statSync(p).isDirectory()`
+        if kind_method_at(src, end) {
+            return true;
+        }
+        // An `await` in front of the call belongs to the expression.
+        let mut expr = skip_ws_back(src, start);
+        let awaited = ident_back(src, expr).0 == b"await";
+        if awaited {
+            expr = skip_ws_back(src, ident_back(src, expr).1);
+        }
+        let prev = expr.checked_sub(1).map(|i| src[i]);
+        let after = skip_ws(src, end);
+        let next = src.get(after).copied();
+        // `(await stat(p)).isFile()`
+        if awaited && prev == Some(b'(') && next == Some(b')') {
+            return kind_method_at(src, after + 1);
+        }
+        // A statement of its own: the result is dropped.
+        if matches!(prev, None | Some(b';' | b'{' | b'}')) && matches!(next, Some(b';' | b'}')) {
+            return true;
+        }
+        // `const name = <call>` and nothing more in the initializer.
+        let ends_statement =
+            matches!(next, None | Some(b';' | b'}')) || src[end..after].contains(&b'\n');
+        if prev != Some(b'=') || !ends_statement {
+            return false;
+        }
+        let eq = expr - 1;
+        if eq > 0
+            && matches!(
+                src[eq - 1],
+                b'=' | b'!'
+                    | b'<'
+                    | b'>'
+                    | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'%'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'?'
+            )
+        {
+            return false;
+        }
+        let (name, name_start) = ident_back(src, skip_ws_back(src, eq));
+        if name.is_empty() || name[0].is_ascii_digit() {
+            return false;
+        }
+        if ident_back(src, skip_ws_back(src, name_start)).0 != b"const" {
+            return false;
+        }
+        self.every_use_asks_kind(name)
     }
-    // A statement of its own: the result is dropped.
-    if matches!(prev, None | Some(b';' | b'{' | b'}')) && matches!(next, Some(b';' | b'}')) {
-        return true;
-    }
-    // `const name = <call>` and nothing more in the initializer.
-    let ends_statement =
-        matches!(next, None | Some(b';' | b'}')) || src[end..after].contains(&b'\n');
-    if prev != Some(b'=') || !ends_statement {
-        return false;
-    }
-    let eq = expr - 1;
-    if eq > 0
-        && matches!(
-            src[eq - 1],
-            b'=' | b'!'
-                | b'<'
-                | b'>'
-                | b'+'
-                | b'-'
-                | b'*'
-                | b'/'
-                | b'%'
-                | b'&'
-                | b'|'
-                | b'^'
-                | b'?'
-        )
-    {
-        return false;
-    }
-    let (name, name_start) = ident_back(src, skip_ws_back(src, eq));
-    if name.is_empty() || name[0].is_ascii_digit() {
-        return false;
-    }
-    if ident_back(src, skip_ws_back(src, name_start)).0 != b"const" {
-        return false;
-    }
-    every_use_asks_kind(src, name)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::kind_only;
+    use super::Uses;
 
     /// `kind_only` for the first `statSync(`/`stat(`/`lstatSync(` call of
     /// `src`.
@@ -203,7 +252,7 @@ mod tests {
                 _ => {}
             }
         }
-        kind_only(b, call, end)
+        Uses::of(b).kind_only(call, end)
     }
 
     #[test]

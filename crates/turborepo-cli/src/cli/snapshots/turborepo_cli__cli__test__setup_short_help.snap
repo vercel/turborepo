@@ -7,13 +7,13 @@ EXPERIMENTAL: Provision repository tools and dependencies (not yet implemented)
 Usage: turbo setup [FLAGS]
 
 Flags:
-      --plan                      Report the proposed setup without writing or
-                                  installing
+      --plan                      Report setup without changing the repository
+                                  or installing tools
       --check                     Re-hash installed tools without writing,
                                   resolving, or downloading. Lists dependency
                                   steps but does not check them
-      --force                     Reinstall selected versions without refreshing
-                                  resolution
+      --force                     Re-verify locked tools and reinstall missing
+                                  or damaged trees
       --frozen                    Require an existing, current turbo.lock (the
                                   default in CI)
       --no-frozen                 Allow lock creation or updates, including in

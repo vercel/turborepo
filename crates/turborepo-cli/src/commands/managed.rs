@@ -42,7 +42,8 @@ fn peer_requirement(snapshot: &ExecutionSnapshot) -> Requirement {
             .tools()
             .values()
             .map(|tool| tool.adapter.as_str())
-            .chain(snapshot.clone_local().then_some("clone-local")),
+            .chain(snapshot.clone_local().then_some("clone-local"))
+            .chain(snapshot.has_host_tools().then_some("host-tools")),
     )
 }
 
@@ -512,10 +513,52 @@ mod requirement_tests {
     }
 
     #[test]
+    fn requirements_include_host_tools_only_when_host_tools_are_active() {
+        use std::collections::BTreeMap;
+
+        use turborepo_setup::host_tools::{HostKind, HostToolRecord, HostTools};
+
+        let tool = |adapter: &str, version: &str| {
+            serde_json::json!({"adapter": adapter, "version": version,
+                "declarations": [{"file": "package.json", "field": adapter}],
+                "installation": {"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/tool.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{adapter:"bin/tool"}}}}}})
+        };
+        let lock = serde_json::json!({"schemaVersion": 0, "tools": {
+            "node": tool("node", "24.0.0"), "pnpm": tool("pnpm", "10.0.0")}});
+        let lock = Lock::parse(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        let context = ExecutionContext::new(
+            Platform::new(OperatingSystem::Linux, Architecture::X64),
+            Libc::Gnu { abi: "2.39".into() },
+            "x86_64-linux".into(),
+            ["baseline".into()].into(),
+        )
+        .unwrap();
+        let ids = ["node", "pnpm"].map(String::from).into();
+        let host = HostTools::from_map(BTreeMap::from([(
+            "node".into(),
+            HostToolRecord {
+                kind: HostKind::Host,
+                executable: "/usr/local/bin/node".into(),
+                version: "24.9.1".into(),
+                bundled_npm_version: None,
+                executables: BTreeMap::from([("node".into(), "/usr/local/bin/node".into())]),
+            },
+        )]))
+        .unwrap();
+        let snapshot = ExecutionSnapshot::select_with_host(&lock, context, &ids, &host).unwrap();
+        let requirement = super::peer_requirement(&snapshot);
+        let features: Vec<_> = requirement.features().collect();
+        assert_eq!(features, ["host-tools", "node", "pnpm"]);
+        if super::context().is_ok() {
+            assert_eq!(Capabilities::current("v").shortfall(&requirement), None);
+        }
+    }
+
+    #[test]
     fn every_selectable_adapter_and_mode_is_advertised_for_the_lock_schema() {
         assert_eq!(EXPERIMENTAL_LOCK_SCHEMA, SCHEMA_VERSION);
         assert!(ADAPTERS.contains(&additional::ADAPTER));
-        for name in ADAPTERS.iter().chain(&["clone-local"]) {
+        for name in ADAPTERS.iter().chain(&["clone-local", "host-tools"]) {
             assert!(FEATURES.contains(name), "{name} is not advertised");
         }
     }

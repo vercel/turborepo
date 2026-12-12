@@ -786,6 +786,36 @@ fn ambient_npm_configuration_does_not_affect_tool_downloads_or_installed_repeats
 }
 
 #[test]
+fn a_fresh_store_rebuilds_the_environment_from_cached_trees_without_network() {
+    let first = Journey::new();
+    first.turbo(&first.root, TOOLS_ONLY, &[]).succeeds();
+    let second = Journey::new();
+    fs::copy(
+        first.root.join("turbo.lock"),
+        second.root.join("turbo.lock"),
+    )
+    .unwrap();
+    let ci = [("CI", "1")];
+    second
+        .turbo(
+            &second.root,
+            &["setup", "--tools-only", "--plan", "--frozen"],
+            &ci,
+        )
+        .succeeds()
+        .offline();
+    assert!(second.store().is_dir());
+    common::setup::copy_dir_all(&first.store().join("trees"), &second.store().join("trees"))
+        .unwrap();
+    drop(first);
+    second
+        .turbo(&second.root, &["setup", "--tools-only", "--force"], &ci)
+        .succeeds()
+        .offline();
+    second.build(&second.web, "strict", "24.0.0", &[]);
+}
+
+#[test]
 fn repository_local_cli_pins_after_global_setup() {
     let j = Journey::new();
     let first = j.turbo(&j.root, TOOLS_ONLY, &[]);

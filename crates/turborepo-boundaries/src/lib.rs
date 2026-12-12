@@ -9,8 +9,9 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     io::Write,
+    path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -36,7 +37,40 @@ use turborepo_repository::{
 };
 use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 
-use crate::imports::{DependencyLocations, PackageResolver};
+use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
+
+fn gitignore_walk(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .parents(true)
+        .require_git(false)
+        .follow_links(false);
+    builder
+}
+
+fn declaration_gitignore(
+    root: &AbsoluteSystemPath,
+) -> Result<impl Fn(&Path) -> bool + Sync, Error> {
+    // The resolver returns canonical paths, including for cross-package aliases.
+    let root = root.to_realpath()?;
+    let matchers = OnceLock::new();
+    Ok(move |path: &Path| {
+        let Ok(relative) = path.strip_prefix(root.as_std_path()) else {
+            return false;
+        };
+        matchers
+            .get_or_init(|| Mutex::new(gitignore_walk(root.as_std_path()).build_matchers()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .any(|matcher| matcher.matched(relative, false).is_ignore())
+    })
+}
 
 #[derive(Clone)]
 pub struct PackageScope<'a> {
@@ -566,6 +600,8 @@ impl BoundariesChecker {
         let _span = info_span!("check_boundaries").entered();
         let rules_map = Self::get_processed_rules_map(ctx.root_boundaries_config);
         let packages: Vec<_> = ctx.pkg_dep_graph.package_scopes().collect();
+        let workspace_packages: HashSet<_> =
+            packages.iter().map(|scope| scope.name.clone()).collect();
         let mut result = BoundariesResult::default();
 
         {
@@ -597,6 +633,7 @@ impl BoundariesChecker {
             .map(|scope| (scope.name, scope.name_source, scope.directory))
             .collect();
 
+        let is_gitignored = declaration_gitignore(ctx.repo_root)?;
         let progress = if show_progress {
             turborepo_stdio::stdoutln!("Checking packages...");
             ProgressBar::new(packages_to_check.len() as u64)
@@ -622,7 +659,9 @@ impl BoundariesChecker {
                             *package_name_source,
                             package_directory,
                             &rules_map,
+                            &is_gitignored,
                             &global_implicit_dependencies,
+                            &workspace_packages,
                         );
                         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                         if done.is_multiple_of(PROGRESS_UPDATE_BATCH_SIZE) {
@@ -656,13 +695,16 @@ impl BoundariesChecker {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_package<G, T>(
         ctx: &BoundariesContext<'_, G, T>,
         package_name: &PackageName,
         package_name_source: Option<&Spanned<()>>,
         package_directory: &turbopath::AnchoredSystemPath,
         tag_rules: &Option<ProcessedRulesMap>,
+        is_gitignored: &(dyn Fn(&Path) -> bool + Sync),
         global_implicit_dependencies: &HashMap<String, Spanned<()>>,
+        workspace_packages: &HashSet<PackageName>,
     ) -> Result<BoundariesResult, Error>
     where
         G: PackageGraphProvider,
@@ -676,8 +718,10 @@ impl BoundariesChecker {
             ctx,
             package_name,
             package_directory,
+            is_gitignored,
             &implicit_dependencies,
             global_implicit_dependencies,
+            workspace_packages,
         )?;
         result.merge(file_result);
 
@@ -703,8 +747,10 @@ impl BoundariesChecker {
         ctx: &BoundariesContext<'_, G, T>,
         package_name: &PackageName,
         package_directory: &turbopath::AnchoredSystemPath,
+        is_gitignored: &(dyn Fn(&Path) -> bool + Sync),
         implicit_dependencies: &HashMap<String, Spanned<()>>,
         global_implicit_dependencies: &HashMap<String, Spanned<()>>,
+        workspace_packages: &HashSet<PackageName>,
     ) -> Result<BoundariesResult, Error>
     where
         G: PackageGraphProvider,
@@ -719,11 +765,13 @@ impl BoundariesChecker {
 
         let mut files = {
             let _span = info_span!("globwalk", package = %package_name).entered();
-            let include_patterns: [ValidatedGlob; 8] = [
+            let include_patterns: [ValidatedGlob; 10] = [
                 "**/*.js".parse()?,
                 "**/*.jsx".parse()?,
                 "**/*.ts".parse()?,
                 "**/*.tsx".parse()?,
+                "**/*.d.mts".parse()?,
+                "**/*.d.cts".parse()?,
                 "**/*.cjs".parse()?,
                 "**/*.mjs".parse()?,
                 "**/*.svelte".parse()?,
@@ -742,15 +790,7 @@ impl BoundariesChecker {
         };
 
         if !files.is_empty() {
-            let unignored_files = ignore::WalkBuilder::new(package_root.as_std_path())
-                .hidden(false)
-                .ignore(false)
-                .git_ignore(true)
-                .git_exclude(true)
-                .git_global(true)
-                .parents(true)
-                .require_git(false)
-                .follow_links(false)
+            let unignored_files = gitignore_walk(package_root.as_std_path())
                 .build()
                 .filter_map(|entry| match entry {
                     Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
@@ -765,7 +805,10 @@ impl BoundariesChecker {
 
         // We assume the tsconfig.json is at the root of the package
         let tsconfig_path = package_root.join_component("tsconfig.json");
-        let resolver = PackageResolver::new(tsconfig_path.exists().then(|| tsconfig_path.as_ref()));
+        let resolver = PackageResolver::new(
+            tsconfig_path.exists().then(|| tsconfig_path.as_ref()),
+            is_gitignored,
+        );
 
         let mut not_supported_extensions = HashSet::new();
 
@@ -779,7 +822,22 @@ impl BoundariesChecker {
             }
         }
 
+        let mut ambient_modules = AmbientModules::default();
+        for file in &files {
+            if [".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|ext| file.as_str().ends_with(ext))
+            {
+                let source = file
+                    .read_to_string()
+                    .map_err(|_| Error::FileNotFound(file.clone()))?;
+                ambient_modules.collect_from(&source);
+            }
+        }
+
         let dependency_locations = DependencyLocations {
+            workspace_packages,
+            ambient_modules: &ambient_modules,
             package: package_name,
             internal_dependencies: &internal_dependencies,
             external_declarations: ctx.pkg_dep_graph.external_declarations(package_name),
@@ -832,7 +890,7 @@ impl BoundariesChecker {
         package_root: &AbsoluteSystemPath,
         file_path: &AbsoluteSystemPath,
         dependency_locations: DependencyLocations<'_>,
-        resolver: &PackageResolver,
+        resolver: &PackageResolver<'_>,
     ) -> Result<(Vec<BoundariesDiagnostic>, Vec<String>), Error> {
         // Read the file once and share it across every diagnostic it
         // produces. Each emitted error keeps an Arc clone instead of a fresh
@@ -1326,6 +1384,69 @@ mod tests {
             "local imports should not produce diagnostics, got: {:?}",
             result.diagnostics.len()
         );
+    }
+
+    #[test_case::test_case("env.d.ts", r#"declare module "remote_calendar/Calendar" {}"#,
+        "remote_calendar/Calendar", true ; "block declaration")]
+    #[test_case::test_case("env.d.ts", r#"declare module "remote_calendar/BookingCard";"#,
+        "remote_calendar/BookingCard", true ; "shorthand declaration")]
+    #[test_case::test_case("env.d.ts", r#"declare module "remote_calendar/BookingCard";"#,
+        "remote_calendar/Calendar", false ; "undeclared subpath")]
+    #[test_case::test_case("env.d.mts", r#"declare module "remote_calendar/*";"#,
+        "remote_calendar/DayPreview", true ; "wildcard declaration")]
+    #[test_case::test_case("env.d.mts", r#"declare module "remote_calendar/*";"#,
+        "other_remote/Card", false ; "different remote")]
+    #[test_case::test_case("env.d.cts", r#"declare module "remote_calendar/*Card";"#,
+        "remote_calendar/BookingCard", true ; "wildcard with suffix")]
+    #[test_case::test_case("env.d.ts", r#"declare module "internal-lib";"#,
+        "internal-lib", false ; "undeclared workspace dependency")]
+    #[test_case::test_case("env.d.ts", r#"declare module "*";"#,
+        "remote_calendar/Calendar", false ; "bare catch-all wildcard")]
+    #[test_case::test_case("env.d.ts", r#"export {}; declare module "remote_calendar/Calendar" {}"#,
+        "remote_calendar/Calendar", false ; "module augmentation file")]
+    #[test_case::test_case("@mf-types/remote.d.ts", r#"declare module "remote_calendar/*";"#,
+        "remote_calendar/Calendar", false ; "gitignored declaration")]
+    fn check_ambient_module(
+        declaration_file: &str,
+        declaration: &str,
+        import: &str,
+        allowed: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let src = repo_root.join_components(&["packages", "app", "src"]);
+        let path = src.as_std_path().join(declaration_file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, declaration).unwrap();
+        repo_root
+            .join_component(".gitignore")
+            .create_with_contents("@mf-types/\n")
+            .unwrap();
+        src.join_component("index.ts")
+            .create_with_contents(format!("import('{import}');"))
+            .unwrap();
+
+        let app = PackageName::from("app");
+        let graph = MockGraph::new(vec![app.clone(), PackageName::from("internal-lib")]);
+        let result = BoundariesChecker::check_boundaries(
+            &BoundariesContext {
+                repo_root,
+                pkg_dep_graph: &graph,
+                turbo_json_provider: &MockTurboJson,
+                root_boundaries_config: None,
+                filtered_pkgs: &HashSet::from([app]),
+            },
+            false,
+        )
+        .unwrap();
+
+        if allowed {
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        } else {
+            assert!(matches!(result.diagnostics.as_slice(),
+                [BoundariesDiagnostic::PackageNotFound { name, .. }] if name == imports::get_package_name(import)
+            ));
+        }
     }
 
     #[test]

@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
 
 struct Fixture {
@@ -23,8 +21,7 @@ impl Fixture {
     /// A mock managed npm that runs `body` in the repository.
     fn npm(&self, body: &str) -> std::path::PathBuf {
         let npm = self.temp.path().join("npm");
-        fs::write(&npm, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_store::write_executable_script(&npm, &format!("#!/bin/sh\n{body}\n"));
         npm
     }
 }
@@ -183,7 +180,7 @@ fn bun_installs_frozen_from_either_lock_and_never_migrates_it() {
     // A text lock written beside the committed binary one is removed.
     let migrate = f.npm("echo text > bun.lock");
     let error = bun.run(&migrate, args, &f.root(), &BTreeMap::new(), Command::status);
-    assert!(matches!(error, Err(Error::LockChanged { .. })));
+    assert!(matches!(error, Err(Error::LockChanged { .. })), "{error:?}");
     assert!(!f.root().join("bun.lock").exists());
     assert_eq!(fs::read(f.root().join("bun.lockb")).unwrap(), b"binary");
 }
