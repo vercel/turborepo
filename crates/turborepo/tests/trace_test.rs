@@ -4733,3 +4733,90 @@ fn for_runners_lists_the_tests_of_every_framework_together() {
         serde_json::json!(["apps/web/", "crates/rates/"])
     );
 }
+
+// ---------------------------------------------------------------------------
+// The directories jest searches for a module name besides `node_modules`:
+// `NODE_PATH` of the script that starts it, `modulePaths`, and the other names
+// of `moduleDirectories`.
+
+/// `trace_jest` with a module that `math`'s tests find through `NODE_PATH`,
+/// and modules that `app`'s tests find through `modulePaths` and through a
+/// directory name of `moduleDirectories`.
+#[cfg(unix)]
+fn module_search_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    let manifest = dir.path().join("packages/math/package.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"test\": \"jest\""));
+    fs::write(
+        &manifest,
+        text.replace("\"test\": \"jest\"", "\"test\": \"NODE_PATH=src jest\""),
+    )
+    .unwrap();
+    let prepend = |path: &str, line: &str| {
+        let path = dir.path().join(path);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{line}\n{text}")).unwrap();
+    };
+    prepend(JEST_ADD, "require(\"helper\");");
+    prepend(JEST_GREET, "require(\"tools/fmt\");");
+    prepend(JEST_TOTAL, "require(\"constants\");");
+    for (path, text) in [
+        ("packages/math/src/helper.js", "module.exports = 1;\n"),
+        ("packages/app/lib/tools/fmt.js", "module.exports = 1;\n"),
+        ("packages/app/shared/constants.js", "module.exports = 1;\n"),
+        (
+            "packages/app/jest.config.js",
+            "module.exports = {\n  testEnvironment: \"node\",\n  testMatch: \
+             [\"<rootDir>/test/**/*.test.js\"],\n  modulePaths: [\"<rootDir>/lib\"],\n  \
+             moduleDirectories: [\"node_modules\", \"shared\"],\n};\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_module_found_through_node_path_of_the_script_selects_its_importers() {
+    let dir = module_search_fixture();
+    let selected = affected(dir.path(), &["--changed", "packages/math/src/helper.js"]);
+    assert_selects(&selected, &[JEST_ADD], &[JEST_MUL, JEST_GREET, JEST_TOTAL]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_module_found_through_module_paths_or_directories_selects_its_importers() {
+    let dir = module_search_fixture();
+    let selected = affected(dir.path(), &["--changed", "packages/app/lib/tools/fmt.js"]);
+    assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL, JEST_ADD]);
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/app/shared/constants.js"],
+    );
+    assert_selects(&selected, &[JEST_TOTAL], &[JEST_GREET, JEST_ADD]);
+}
+
+/// A module that appears in a searched directory is a change for the files
+/// that ask for its name.
+#[cfg(unix)]
+#[test]
+fn a_module_that_appears_in_a_searched_directory_selects_its_importers() {
+    let dir = module_search_fixture();
+    fs::remove_file(dir.path().join("packages/math/src/helper.js")).unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "no helper"]);
+    affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+    fs::write(
+        dir.path().join("packages/math/src/helper.js"),
+        "module.exports = 2;\n",
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--changed", "packages/math/src/helper.js"]);
+    assert_selects(&selected, &[JEST_ADD], &[JEST_GREET, JEST_TOTAL]);
+}

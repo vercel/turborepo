@@ -51,11 +51,23 @@ pub const INERT_FIELDS: &[&str] = &[
 /// members byte for byte and in order, separated by commas. `None` when `bytes`
 /// is not a JSON object: such a manifest has no view, and a reader depends on
 /// the file as it is.
+///
+/// One exception: the `scripts` of a manifest that assigns `NODE_PATH`
+/// somewhere stay. The variable names directories a runner searches for
+/// modules, so those scripts are read for resolution
+/// ([`assigns_node_path`]).
 pub fn view(bytes: &[u8]) -> Option<Vec<u8>> {
+    let node_path = assigns_node_path(bytes);
     // A key written with escapes is not recognized, and kept: the safe side.
     project(bytes, |key| {
-        !INERT_FIELDS.iter().any(|f| f.as_bytes() == key)
+        (node_path && key == b"scripts") || !INERT_FIELDS.iter().any(|f| f.as_bytes() == key)
     })
+}
+
+/// Whether the manifest text assigns `NODE_PATH` (in a script).
+pub fn assigns_node_path(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"NODE_PATH=";
+    bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
 }
 
 /// The top-level fields of a `package.json` that the loader of a
