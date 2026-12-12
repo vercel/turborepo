@@ -2047,12 +2047,9 @@ impl PackageGraph {
         &self,
         package: &turborepo_lockfiles::Package,
     ) -> Option<&ExternalPackageIdentity> {
-        self.external_package_identities()
-            .iter()
-            .find(|identity| {
-                identity.key() == package.key.as_str()
-                    && identity.version() == package.version.as_str()
-            })
+        self.external_package_identities().iter().find(|identity| {
+            identity.key() == package.key.as_str() && identity.version() == package.version.as_str()
+        })
     }
 
     /// JavaScript-domain external resolution outcome, preserving the reason a
