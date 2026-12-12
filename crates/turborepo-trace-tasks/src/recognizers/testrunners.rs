@@ -16,7 +16,7 @@
 //! memberships of the adapter's discovery roots. `c8`, `nyc` and `istanbul
 //! cover` wrap another command.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget, fsx};
@@ -729,9 +729,13 @@ impl Recognizer for GoTest {
             ],
         )
         .collect_all();
+        // What follows `-args` belongs to the test binary, so only a package the words
+        // before it name counts. Indexed once: a lookup per positional, not a scan of
+        // the words for each one of them.
+        let package_words: HashSet<&str> = words[..stop].iter().copied().collect();
         let mut pos: Vec<&str> = positionals(&args)
             .into_iter()
-            .filter(|p| words[..stop].contains(p))
+            .filter(|p| package_words.contains(p))
             .collect();
         for o in [
             opt(&args, &["-coverprofile"]),
@@ -749,9 +753,14 @@ impl Recognizer for GoTest {
             .unwrap_or_else(|| cmd.cwd.clone());
         // A computed package argument (`go test "$1" "$@"`) names packages the command
         // line does not say: the one of the working directory or any below it.
-        let computed = |p: &str| cmd.argv.iter().any(|w| w.text == p && w.dynamic);
-        if pos.iter().any(|p| computed(p)) {
-            pos.retain(|p| !computed(p));
+        let computed_values: HashSet<&str> = cmd
+            .argv
+            .iter()
+            .filter(|w| w.dynamic)
+            .map(|w| w.text.as_str())
+            .collect();
+        if pos.iter().any(|p| computed_values.contains(p)) {
+            pos.retain(|p| !computed_values.contains(p));
             for all in [".", "./..."] {
                 if !pos.contains(&all) {
                     pos.push(all);
@@ -761,6 +770,8 @@ impl Recognizer for GoTest {
         if pos.is_empty() {
             pos.push(".");
         }
+        // A `..` path is only known to stay inside when no word computes anything.
+        let computes_a_word = words.iter().any(|w| w.contains('$'));
         let mut partial = false;
         for p in pos {
             partial |= go_package_arg(&base, p, out);
@@ -770,7 +781,7 @@ impl Recognizer for GoTest {
             let relative = run_dir.is_empty()
                 || run_dir == "."
                 || run_dir.starts_with("./")
-                || (run_dir.starts_with("../") && !words.iter().any(|w| w.contains('$')));
+                || (run_dir.starts_with("../") && !computes_a_word);
             if relative {
                 out.test_run("gotest", fsx::join(&base, run_dir));
             } else {
