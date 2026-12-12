@@ -43,6 +43,16 @@ const packageJsonDepCache = new Map<string, Set<string>>();
 // lint pass), while subsequent lint runs still pick up config changes.
 const CONFIG_VALIDATION_INTERVAL_MS = 1_000;
 
+// Objects whose `process` property is Node's global process, e.g.
+// `globalThis.process.env.KEY`.
+const globalObjects = new Set(["globalThis", "window", "self"]);
+
+// The parts of an ESLint scope this rule needs to resolve a name.
+interface ScopeLike {
+  set: Map<string, { defs: Array<unknown> }>;
+  upper: ScopeLike | null;
+}
+
 export interface RuleContextWithOptions extends Rule.RuleContext {
   options: Array<{
     cwd?: string;
@@ -432,6 +442,40 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     });
   };
 
+  // A name resolves to the global unless a binding in an enclosing scope
+  // shadows it. A parameter, import or local named `process` is not Node's
+  // process, so its keys must not be checked against turbo.json.
+  const isGlobal = (node: Node): boolean => {
+    const sourceCode =
+      (context as { sourceCode?: { getScope?: (node: Node) => unknown } })
+        .sourceCode ??
+      (
+        context as {
+          getSourceCode?: () => { getScope?: (node: Node) => unknown };
+        }
+      ).getSourceCode?.();
+    const legacyGetScope = (
+      context as { getScope?: () => unknown }
+    ).getScope;
+    const scope =
+      typeof sourceCode?.getScope === "function"
+        ? sourceCode.getScope(node)
+        : typeof legacyGetScope === "function"
+          ? legacyGetScope.call(context)
+          : undefined;
+
+    let current = scope as ScopeLike | null | undefined;
+    while (current) {
+      const variable = current.set.get("process");
+      if (variable) {
+        return variable.defs.length === 0;
+      }
+      current = current.upper;
+    }
+
+    return true;
+  };
+
   const isComputed = (
     node: MemberExpression & Rule.NodeParentExtension
   ): boolean => {
@@ -443,12 +487,34 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
   };
 
   const isProcessEnv = (node: MemberExpression): boolean => {
-    return (
-      "name" in node.object &&
-      "name" in node.property &&
-      node.object.name === "process" &&
-      node.property.name === "env"
-    );
+    const property = node.property;
+    const isEnvProperty = node.computed
+      ? property.type === "Literal" && property.value === "env"
+      : "name" in property && property.name === "env";
+
+    if (!isEnvProperty) {
+      return false;
+    }
+
+    const object = node.object;
+    // process.env
+    if (object.type === "Identifier" && object.name === "process") {
+      return isGlobal(object);
+    }
+
+    // globalThis.process.env (and the browser equivalents)
+    if (
+      object.type === "MemberExpression" &&
+      !object.computed &&
+      object.object.type === "Identifier" &&
+      globalObjects.has(object.object.name) &&
+      "name" in object.property &&
+      object.property.name === "process"
+    ) {
+      return isGlobal(object.object);
+    }
+
+    return false;
   };
 
   const isImportMetaEnv = (node: MemberExpression): boolean => {
