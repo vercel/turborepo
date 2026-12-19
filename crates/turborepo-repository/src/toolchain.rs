@@ -34,6 +34,11 @@
 //! - The prune command's JavaScript machinery (lockfile subgraphing,
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
+//! - [`DiscoveredPackages`] carries in-process trait objects ([`PruneDomain`]
+//!   and [`crate::resolution_diff::ResolutionDiff`]) so ecosystem-specific
+//!   pruning and lockfile diffing stay in their own modules without hardcoding
+//!   ecosystems in `package_graph`. An out-of-process plugin boundary would
+//!   replace these hooks with serializable request/response messages.
 
 use std::{
     borrow::Cow, collections::HashMap, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc,
