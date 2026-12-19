@@ -124,6 +124,50 @@ fn test_run_summary_monorepo() {
 }
 
 #[test]
+fn test_run_summary_single_package() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false).unwrap();
+
+    let _ = fs::remove_dir_all(tempdir.path().join(".turbo/runs"));
+
+    let output = run_turbo(tempdir.path(), &["run", "build", "--summarize"]);
+    assert!(output.status.success());
+
+    let summaries = read_run_summaries(tempdir.path());
+    assert_eq!(summaries.len(), 1);
+    let summary = &summaries[0];
+
+    // A single package renders the run summary without a package list, and its
+    // task is named without a package. Every other field is the run summary's.
+    let mut keys: Vec<String> = summary.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "envMode",
+            "execution",
+            "frameworkInference",
+            "globalCacheInputs",
+            "id",
+            "monorepo",
+            "scm",
+            "tasks",
+            "turboVersion",
+            "user",
+            "version",
+        ]
+    );
+    assert_eq!(summary["monorepo"], serde_json::json!(false));
+    assert_eq!(summary["execution"]["exitCode"], 0);
+
+    let task = get_task(summary, "build");
+    assert!(!task.is_null());
+    assert_eq!(task["taskId"], "build");
+    assert_eq!(task["task"], "build");
+    assert_eq!(task["execution"]["exitCode"], 0);
+}
+
+#[test]
 fn test_run_summary_error() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();

@@ -63,6 +63,7 @@ use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{
     GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
+    SummaryConfig,
 };
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_signals::{ShutdownReason, SignalHandler};
@@ -222,6 +223,16 @@ fn hash_config(run_opts: &turborepo_run_opts::RunOpts) -> turborepo_task_hash::H
         framework_inference: run_opts.framework_inference,
         single_package: run_opts.single_package,
         env_mode: run_opts.env_mode,
+        pass_through_args: run_opts.pass_through_args.clone(),
+    }
+}
+
+fn summary_config(run_opts: &turborepo_run_opts::RunOpts) -> SummaryConfig {
+    SummaryConfig {
+        dry_run: run_opts.dry_run,
+        should_save: run_opts.summarize,
+        single_package: run_opts.single_package,
+        framework_inference: run_opts.framework_inference,
         pass_through_args: run_opts.pass_through_args.clone(),
     }
 }
@@ -1567,8 +1578,8 @@ impl Run {
             self.services.run_cache.clone(),
             run_tracker,
             &self.execution.task_access,
-            run_opts,
             exec,
+            summary_config(run_opts),
             hash_config(run_opts),
             hash_inputs.package_inputs_hashes.clone(),
             &self.execution.env_at_execution_start,
