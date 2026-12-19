@@ -5,7 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use console::StyledObject;
 use turborepo_engine::{TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::ProcessManager;
@@ -181,8 +180,6 @@ impl<'a> ExecContextFactory<'a> {
             return Ok(None);
         };
 
-        let pretty_prefix = self.prefix_with_color(&task_id);
-
         Ok(Some(TaskExecutor {
             task_id,
             task_id_for_display,
@@ -193,10 +190,6 @@ impl<'a> ExecContextFactory<'a> {
             managed_environment: self.visitor.managed_environment.clone(),
             takes_input,
             continue_on_error: self.visitor.exec.continue_on_error,
-            ui_mode: self.visitor.exec.ui_mode,
-            color_config: self.visitor.repo.color_config,
-            is_github_actions: self.visitor.exec.is_github_actions,
-            pretty_prefix,
             task_cache,
             errors: TaskErrorCollectorWrapper::from_arc(self.errors.clone()),
             warnings: TaskWarningCollectorWrapper::from_arc(self.visitor.warnings.clone()),
@@ -214,14 +207,6 @@ impl<'a> ExecContextFactory<'a> {
             task_id,
             task_cache,
         }
-    }
-
-    /// Get a colored prefix for the task.
-    fn prefix_with_color(&self, task_id: &TaskId) -> StyledObject<String> {
-        let task_id_string = &task_id.to_string();
-        self.visitor
-            .color_cache
-            .prefix_with_color(task_id_string, &self.visitor.prefix(task_id))
     }
 
     /// Add turbo-specific env vars to the task environment.

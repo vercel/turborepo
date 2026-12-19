@@ -3,8 +3,8 @@ use std::time::Duration;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::{APIAuth, APIClient};
 use turborepo_run_opts::Opts;
+use turborepo_style::ColorConfig;
 use turborepo_turbo_json::RootConfig;
-use turborepo_ui::ColorConfig;
 
 use crate::{
     Args,

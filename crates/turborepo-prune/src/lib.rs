@@ -38,9 +38,9 @@ use turborepo_repository::{
     repo_files::RepoFiles,
     task_contracts::PrunePackageMode,
 };
+use turborepo_style::{BOLD, ColorConfig};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_turbo_json::{FutureFlags, RawRootTurboJson, RawTurboJson};
-use turborepo_ui::{BOLD, ColorConfig};
 
 pub const DEFAULT_OUTPUT_DIR: &str = "out";
 

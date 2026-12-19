@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use console::StyledObject;
 use tokio::sync::oneshot;
 use tracing::{Instrument, error};
 use turbopath::AnchoredSystemPathBuf;
@@ -26,8 +25,7 @@ use turborepo_run_cache::TaskCache;
 use turborepo_run_summary::TaskTracker;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
-use turborepo_types::{ContinueMode, StopExecution, UIMode};
-use turborepo_ui::ColorConfig;
+use turborepo_types::{ContinueMode, StopExecution};
 
 use crate::{TaskAccessProvider, TaskOutput};
 
@@ -235,10 +233,6 @@ pub struct TaskExecutor<E, W, A> {
 
     // Configuration
     pub continue_on_error: ContinueMode,
-    pub ui_mode: UIMode,
-    pub color_config: ColorConfig,
-    pub is_github_actions: bool,
-    pub pretty_prefix: StyledObject<String>,
 
     // Cache
     pub task_cache: TaskCache,

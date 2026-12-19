@@ -16,7 +16,7 @@ use turborepo_repository::{
     inference::{RepoMode, RepoState},
     package_manager::PackageManager,
 };
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 use which::which;
 
 use crate::{

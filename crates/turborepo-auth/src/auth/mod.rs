@@ -12,8 +12,8 @@ use turbopath::AbsoluteSystemPathBuf;
 use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 use turborepo_api_client::{Client, TokenClient};
 use turborepo_secret::Credential;
+use turborepo_style::ColorConfig;
 use turborepo_types::ConfigurationSource;
-use turborepo_ui::ColorConfig;
 use url::Url;
 
 use crate::AuthPaths;

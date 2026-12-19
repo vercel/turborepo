@@ -20,9 +20,9 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::SCM;
+use turborepo_style::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
 use turborepo_task_id::TaskId;
 use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo};
-use turborepo_ui::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
 
 use crate::{
     GlobalHashSummary, SCMState, SummaryConfig, TaskTracker,

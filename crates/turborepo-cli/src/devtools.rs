@@ -17,9 +17,9 @@ use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
 use turborepo_repository::package_graph::{PackageGraph, PackageGraphBuilder, PackageName};
 use turborepo_run::engine_loader::EngineTurboJsonLoader;
 use turborepo_run_opts::Opts;
+use turborepo_style::ColorConfig;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::TurboJsonReader;
-use turborepo_ui::ColorConfig;
 
 use crate::{
     Args,

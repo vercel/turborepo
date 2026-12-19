@@ -16,9 +16,9 @@ use turborepo_filewatch::PackageChangeEvent;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::RunBuilderInput;
 use turborepo_run_opts::{ExecutionSelector, Opts, RunSelector};
+use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::ColorConfig;
 
 use super::{Error, WatchClient};
 

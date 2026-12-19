@@ -28,7 +28,7 @@ use tracing_subscriber::{
     registry::LookupSpan,
     reload::{self, Handle},
 };
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 // a lot of types to make sure we record the right relationships
 

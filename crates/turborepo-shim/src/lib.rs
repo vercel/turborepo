@@ -32,7 +32,7 @@ pub use turbo_state::TurboState;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_dirs::ConfigDirs;
 use turborepo_repository::inference::RepoState;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 /// Startup state the shim hands to the CLI when it runs this binary in-process.
 ///

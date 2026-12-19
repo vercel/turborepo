@@ -6,13 +6,13 @@
 
 use std::time::Duration;
 
+use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::{
     EventBuilder,
     command::CommandEventBuilder,
     generic::GenericEventBuilder,
     setup::{SetupDependencies, SetupFailure, SetupLock, SetupMode, SetupReady},
 };
-use turborepo_ui::ColorConfig;
 
 use super::{Error, LockMode, Mode, SetupRequest};
 

@@ -14,7 +14,7 @@ use std::{
 };
 
 use turborepo_repository::toolchain::ToolchainId;
-use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, GREY, YELLOW};
+use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, GREY, YELLOW};
 
 use super::provision::LockAction;
 
@@ -670,7 +670,7 @@ impl Console {
     /// Interactive.
     pub fn spinner(&self, message: &str) -> Spinner {
         Spinner(self.spinner.then(|| {
-            let spinner = turborepo_ui::start_spinner(message);
+            let spinner = turborepo_style::start_spinner(&self.style.color, message);
             let (messages, suspends) = (spinner.clone(), spinner.clone());
             ActiveSpinner {
                 clear: Box::new(move || spinner.finish_and_clear()),

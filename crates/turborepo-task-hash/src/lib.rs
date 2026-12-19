@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod global_hash;
+pub mod plan;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -15,6 +16,7 @@ use std::{
 
 use dashmap::DashMap;
 pub use global_hash::*;
+pub use plan::*;
 use rayon::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
@@ -66,6 +68,8 @@ pub enum Error {
     MissingPackageFileHash(String),
     #[error("Missing hash for dependent task {0}.")]
     MissingDependencyTaskHash(String),
+    #[error("The task graph contains a cycle.")]
+    TaskGraphCycle,
     #[error("Cannot acquire lock for task hash tracker.")]
     Mutex,
     #[error("Missing environment variables for {0}.")]
@@ -839,6 +843,11 @@ impl<'a> TaskHasher<'a> {
 
     pub fn task_hash_tracker(&self) -> TaskHashTracker {
         self.task_hash_tracker.clone()
+    }
+
+    /// The repository root every package context is validated against.
+    pub fn repository_root(&self) -> &'a AbsoluteSystemPath {
+        self.repository_root
     }
 
     pub fn env<T: TaskDefinitionHashInfo>(

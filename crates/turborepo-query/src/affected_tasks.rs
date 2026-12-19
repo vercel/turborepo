@@ -284,10 +284,10 @@ mod tests {
     };
     use turborepo_run_context::RepoContext;
     use turborepo_scm::SCM;
+    use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
     use turborepo_turbo_json::TurboJson;
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
-    use turborepo_ui::ColorConfig;
 
     use super::*;
     use crate::{Package, QueryRun};

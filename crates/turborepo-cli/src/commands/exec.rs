@@ -8,7 +8,7 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_run::{EnvironmentVariableMap, ManagedEnvironment};
 use turborepo_shim::{INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR};
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 use crate::{
     cli::{self, Args, PrintEnv},

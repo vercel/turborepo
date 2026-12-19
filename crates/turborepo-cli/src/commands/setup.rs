@@ -12,8 +12,8 @@ use turborepo_setup::{
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
+use turborepo_style::ColorConfig;
 use turborepo_turbo_json::ToolPolicy;
-use turborepo_ui::ColorConfig;
 
 use crate::cli::{Args, SetupArgs};
 
