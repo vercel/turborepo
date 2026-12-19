@@ -3309,6 +3309,10 @@ impl ResolutionDiff for UvResolutionDiff {
             .join_component(UV_LOCK)
             .read_to_string()
             .map_err(crate::package_manager::Error::Io)?;
+        let changed_names = turborepo_lockfiles::uv_changed_packages(previous, &current)?;
+        if changed_names.is_empty() {
+            return Ok(Vec::new());
+        }
         let domain = context
             .domain()
             .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
@@ -3326,10 +3330,6 @@ impl ResolutionDiff for UvResolutionDiff {
         let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
             return Err(ChangedPackagesError::ResolutionUnavailable);
         };
-        let changed_names = turborepo_lockfiles::uv_changed_packages(previous, &current)?;
-        if changed_names.is_empty() {
-            return Ok(Vec::new());
-        }
 
         let mut changes = Vec::new();
         for resolution in packages {
@@ -4081,7 +4081,7 @@ mod test {
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(ConservativeUv {
                 root: root.clone(),
-                lockfile: current,
+                lockfile: current.clone(),
             }))
             .build()
             .await
@@ -4108,6 +4108,28 @@ mod test {
                 )
             ),
             "a lockfile change no closure can explain must be undetermined, not empty: {changes:?}"
+        );
+
+        let comment_only_previous = format!("# leading comment\n{current}");
+        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let PackageChanges::Some(comment_only_changes) = mapper
+            .changed_packages(
+                HashSet::from([lock_path.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: lock_path,
+                    previous_contents: comment_only_previous.into_bytes(),
+                }]),
+            )
+            .unwrap()
+        else {
+            panic!("a comment-only lockfile diff must not cause global invalidation");
+        };
+        assert!(
+            comment_only_changes
+                .keys()
+                .all(|package| package.name == PackageName::Root),
+            "a comment-only lockfile diff needs no closures and must not affect members: \
+             {comment_only_changes:?}"
         );
     }
 
