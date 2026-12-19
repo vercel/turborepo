@@ -35,7 +35,6 @@ use crate::{
     native_tasks::{
         NativeTaskContract, PassThroughPlacement, TaskEntrypoint, WorkingDirectoryPolicy,
     },
-    package_json::PackageJson,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship, RelationshipTarget},
     task_contracts::{
@@ -2008,11 +2007,7 @@ fn package_from_module(
     go_flags: &str,
 ) -> DiscoveredPackage {
     let name = module.package_name().to_string();
-    let descriptor = PackageJson {
-        name: Some(turborepo_errors::Spanned::new(name.clone())),
-        ..Default::default()
-    };
-    DiscoveredPackage::package(Some(name), descriptor, module.manifest_path.clone())
+    DiscoveredPackage::package(Some(name), module.manifest_path.clone())
         .with_native_relationships(module.relationships.clone())
         .with_native_tasks(native_tasks_for_module(module))
         .with_task_contract(
@@ -2119,7 +2114,6 @@ fn contributed_packages(
     packages.push(
         DiscoveredPackage::aggregate(
             GO_WORKSPACE_NAME.to_string(),
-            PackageJson::default(),
             repo_root.join_component(GO_WORK),
         )
         .with_native_relationships(workspace_relationships)
@@ -2220,6 +2214,7 @@ mod tests {
     use crate::{
         discovery::DiscoveryResponse,
         package_graph::{PackageGraph, PackageName},
+        package_json::PackageJson,
         package_manager::PackageManager,
     };
 

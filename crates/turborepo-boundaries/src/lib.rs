@@ -33,8 +33,8 @@ use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageGraph, PackageGraphNodeKind, PackageName, PackageNode},
 };
+use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
-use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 
 use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
 

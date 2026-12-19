@@ -18,8 +18,8 @@ use turborepo_query_api::{QueryRun, QueryServer};
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run::builder::RunBuilder;
 use turborepo_signals::{SignalHandler, listeners::get_signal};
+use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_ui::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 
 use crate::{cli, cli::OutputFormat, commands::CommandBase};
 

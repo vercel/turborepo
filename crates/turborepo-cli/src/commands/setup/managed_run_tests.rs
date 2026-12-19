@@ -82,7 +82,7 @@ fn input(f: &Fixture, mode: &str) -> turborepo_run::RunBuilderInput {
         args,
         root,
         "managed-fixture",
-        turborepo_ui::ColorConfig::new(true),
+        turborepo_style::ColorConfig::new(true),
         &crate::Env::capture(),
     )
     .unwrap()

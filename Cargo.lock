@@ -7892,7 +7892,6 @@ dependencies = [
  "insta",
  "reqwest",
  "rustc_version_runtime",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.8",
@@ -7902,8 +7901,8 @@ dependencies = [
  "tracing",
  "turborepo-ai-agents",
  "turborepo-ci",
+ "turborepo-http",
  "turborepo-secret",
- "turborepo-tls",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "url",
@@ -7949,8 +7948,8 @@ dependencies = [
  "turborepo-json-rewrite",
  "turborepo-secret",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-types",
- "turborepo-ui",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "url",
@@ -7986,8 +7985,8 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-turbo-json",
- "turborepo-ui",
  "unrs_resolver",
 ]
 
@@ -8120,6 +8119,7 @@ dependencies = [
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tool-install",
@@ -8256,7 +8256,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
- "turborepo-tls",
+ "turborepo-http",
  "url",
 ]
 
@@ -8306,7 +8306,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "turborepo-ci",
- "turborepo-ui",
+ "turborepo-style",
 ]
 
 [[package]]
@@ -8407,6 +8407,19 @@ dependencies = [
  "turbopath",
  "turborepo-types",
  "xxhash-rust",
+]
+
+[[package]]
+name = "turborepo-http"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-webpki",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -8689,9 +8702,9 @@ dependencies = [
  "turborepo-repository",
  "turborepo-setup",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-telemetry",
  "turborepo-turbo-json",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -8721,10 +8734,10 @@ dependencies = [
  "turborepo-scm",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
- "turborepo-ui",
  "webbrowser",
 ]
 
@@ -8849,6 +8862,7 @@ dependencies = [
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-access",
  "turborepo-task-filter",
  "turborepo-task-graph",
@@ -8880,6 +8894,7 @@ dependencies = [
  "turborepo-log",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
@@ -8895,8 +8910,8 @@ dependencies = [
  "turborepo-microfrontends-config",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-style",
  "turborepo-turbo-json",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -8955,9 +8970,9 @@ dependencies = [
  "turborepo-scm",
  "turborepo-secret",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-types",
- "turborepo-ui",
  "url",
 ]
 
@@ -9121,7 +9136,7 @@ dependencies = [
  "turborepo-platform",
  "turborepo-process",
  "turborepo-repository",
- "turborepo-ui",
+ "turborepo-style",
  "which",
 ]
 
@@ -9138,6 +9153,16 @@ dependencies = [
 [[package]]
 name = "turborepo-stdio"
 version = "0.1.0"
+
+[[package]]
+name = "turborepo-style"
+version = "0.1.0"
+dependencies = [
+ "console 0.16.2",
+ "dialoguer",
+ "indicatif",
+ "turborepo-stdio",
+]
 
 [[package]]
 name = "turborepo-task-access"
@@ -9167,7 +9192,6 @@ name = "turborepo-task-executor"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "console 0.16.2",
  "serde",
  "shell-words",
  "tempfile",
@@ -9214,15 +9238,12 @@ dependencies = [
 name = "turborepo-task-graph"
 version = "0.1.0"
 dependencies = [
- "console 0.16.2",
  "convert_case 0.6.0",
  "futures",
  "insta",
  "itertools 0.14.0",
  "miette",
- "petgraph 0.8.3",
  "pretty_assertions",
- "rayon",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -9262,6 +9283,7 @@ dependencies = [
  "either",
  "globwalk",
  "itertools 0.14.0",
+ "petgraph 0.8.3",
  "rayon",
  "serde",
  "serde_json",
@@ -9314,7 +9336,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-dirs",
  "turborepo-stdio",
- "turborepo-ui",
+ "turborepo-style",
  "turborepo-vercel-api",
  "url",
  "uuid",
@@ -9328,14 +9350,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "which",
-]
-
-[[package]]
-name = "turborepo-tls"
-version = "0.1.0"
-dependencies = [
- "rustls",
- "rustls-webpki",
 ]
 
 [[package]]
@@ -9601,7 +9615,7 @@ dependencies = [
  "tracing-chrome",
  "tracing-subscriber",
  "turborepo-stdio",
- "turborepo-ui",
+ "turborepo-style",
 ]
 
 [[package]]
@@ -9666,9 +9680,7 @@ dependencies = [
  "clipboard-win",
  "console 0.16.2",
  "crossterm 0.29.0",
- "dialoguer",
  "futures",
- "indicatif",
  "nix 0.26.2",
  "ratatui",
  "serde",
@@ -9683,6 +9695,7 @@ dependencies = [
  "turborepo-ghostty",
  "turborepo-log",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-types",
  "which",
  "windows-sys 0.59.0",
@@ -9752,6 +9765,7 @@ dependencies = [
  "turborepo-scope",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-style",
  "turborepo-task-filter",
  "turborepo-task-id",
  "turborepo-telemetry",

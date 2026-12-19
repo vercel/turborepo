@@ -30,6 +30,8 @@ const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How long the pane footer shows "Copied to clipboard" after a copy.
 const CLIPBOARD_NOTICE_DURATION: Duration = Duration::from_secs(2);
 
+use turborepo_style::{ColorConfig, GREY};
+
 use super::{
     AppReceiver, Debouncer, Error, Event, InputOptions, SizeInfo, TaskTable, TerminalPane,
     event::{CacheResult, Direction, OutputLogs, PaneSize, StreamScope, TaskResult},
@@ -38,7 +40,7 @@ use super::{
     search::SearchResults,
 };
 use crate::{
-    ColorConfig, ScreenGuard, TerminalSink,
+    ScreenGuard, TerminalSink,
     tui::{
         scroll::ScrollMomentum,
         task::{Task, TasksByStatus},
@@ -1264,7 +1266,7 @@ pub async fn run_app(
 pub fn spawn_run_app(
     tasks: Vec<String>,
     receiver: AppReceiver,
-    color_config: crate::ColorConfig,
+    color_config: ColorConfig,
     repo_root: AbsoluteSystemPathBuf,
     scrollback_len: u64,
     interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1501,7 +1503,7 @@ fn print_stream_banner(color_config: ColorConfig, task: Option<&str>) {
         Some(task) => format!("Streaming logs for {task}. Press h to return to the TUI."),
         None => "Streaming logs for all tasks. Press s to return to the TUI.".to_string(),
     };
-    let styled = color_config.apply(crate::GREY.apply_to(label));
+    let styled = color_config.apply(GREY.apply_to(label));
     let mut stdout = turborepo_stdio::stdout();
     let _ = write!(stdout, "\r\n{styled}\r\n");
     let _ = stdout.flush();
@@ -2020,9 +2022,10 @@ mod test {
     use tempfile::tempdir;
     use tokio::time::Instant;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_style::ColorConfig;
 
     use super::*;
-    use crate::{ColorConfig, tui::event::CacheResult};
+    use crate::tui::event::CacheResult;
 
     fn mouse_event(
         kind: crossterm::event::MouseEventKind,

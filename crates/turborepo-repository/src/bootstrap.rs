@@ -1086,23 +1086,18 @@ mod tests {
         fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                use crate::{
-                    package_json::PackageJson,
-                    toolchain::{DiscoveredPackage, DiscoveredPackages},
-                };
+                use crate::toolchain::{DiscoveredPackage, DiscoveredPackages};
                 let root = &self.inventory.root;
                 Ok(DiscoveredPackages::new(
                     vec![
                         DiscoveredPackage::package(
                             Some("member".into()),
-                            PackageJson::default(),
                             AbsoluteSystemPathBuf::from_unknown(root, "member/fourth.manifest"),
                         )
                         .with_native_relationships(Vec::new())
                         .with_native_tasks(Vec::new()),
                         DiscoveredPackage::aggregate(
                             "aggregate".into(),
-                            PackageJson::default(),
                             root.join_component("fourth.workspace"),
                         )
                         .with_native_relationships(Vec::new())

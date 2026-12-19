@@ -33,7 +33,7 @@ fn installation_races_and_preserves_existing_provider() -> Result<(), Box<dyn st
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                turborepo_tls::ensure_crypto_provider();
+                turborepo_http::ensure_crypto_provider();
                 CryptoProvider::get_default().cloned()
             })
         })

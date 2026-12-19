@@ -270,32 +270,22 @@ impl RepositoryContributor for MatrixContributor {
             };
             Ok(DiscoveredPackages::new(
                 vec![
-                    DiscoveredPackage::package(
-                        Some(app.into()),
-                        PackageJson::default(),
-                        path(app_manifest),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        lib,
-                        DependencyKind::Production,
-                    )]),
-                    DiscoveredPackage::package(
-                        Some(lib.into()),
-                        PackageJson::default(),
-                        path(lib_manifest),
-                    )
-                    .with_native_relationships(Vec::new()),
-                    DiscoveredPackage::aggregate(
-                        aggregate.into(),
-                        PackageJson::default(),
-                        path(root_manifest),
-                    )
-                    .with_native_relationships(
-                        [app, lib]
-                            .into_iter()
-                            .map(|name| Relationship::internal(name, DependencyKind::Production))
-                            .collect(),
-                    ),
+                    DiscoveredPackage::package(Some(app.into()), path(app_manifest))
+                        .with_native_relationships(vec![Relationship::internal(
+                            lib,
+                            DependencyKind::Production,
+                        )]),
+                    DiscoveredPackage::package(Some(lib.into()), path(lib_manifest))
+                        .with_native_relationships(Vec::new()),
+                    DiscoveredPackage::aggregate(aggregate.into(), path(root_manifest))
+                        .with_native_relationships(
+                            [app, lib]
+                                .into_iter()
+                                .map(|name| {
+                                    Relationship::internal(name, DependencyKind::Production)
+                                })
+                                .collect(),
+                        ),
                 ],
                 vec![WorkspaceRoot::new(
                     self.toolchain.as_str(),

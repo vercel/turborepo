@@ -17,7 +17,7 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use tokio::{sync::mpsc, task::JoinError};
 use tracing::{Instrument, Span, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
-use turborepo_engine::{ExecuteError, ExecutionOptions, Message, TaskError, TaskNode, TaskWarning};
+use turborepo_engine::{ExecuteError, ExecutionOptions, Message, TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_errors::TURBO_SITE;
 use turborepo_log::grouping::{GroupingLayer, GroupingMode};
@@ -35,22 +35,21 @@ use turborepo_task_executor::{
     InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
 };
 use turborepo_task_hash::{
-    DeferredHashInputs, Error as TaskHashError, GlobalHashes, HashConfig, PackageInputsHashes,
-    TaskHashRequest, TaskHasher,
+    DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
+    PackageInputsHashes, PrecomputedTask, TaskHasher,
 };
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
 use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
-use turborepo_ui::{ColorSelector, sender::UISender};
+use turborepo_ui::sender::UISender;
 use wax::Program;
 
 use crate::{Engine, ExecConfig};
 
 // This holds the whole world
 pub struct Visitor<'a> {
-    color_cache: ColorSelector,
     dry: bool,
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
@@ -61,7 +60,7 @@ pub struct Visitor<'a> {
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
     task_access: &'a TaskAccess,
-    task_hasher: TaskHasher<'a>,
+    hash_plan: HashPlan<'a>,
     _repo_index: Option<&'a RepoGitIndex>,
     is_watch: bool,
     ui_sender: Option<UISender>,
@@ -123,14 +122,6 @@ fn recursive_root_script(
         span,
         text,
     })
-}
-
-enum PrecomputedTask {
-    Ready {
-        task_hash: String,
-        execution_env: EnvironmentVariableMap,
-    },
-    Deferred,
 }
 
 #[derive(Debug, thiserror::Error, Diagnostic)]
@@ -229,13 +220,6 @@ fn write_join_error(f: &mut fmt::Formatter<'_>, context: &str, err: &JoinError) 
     }
 }
 
-/// The hashed outputs of a task's dependencies, with the tasks that produced
-/// them.
-type DependencyOutputHashes = (
-    Option<Arc<turborepo_hash::FileHashes<OidHash>>>,
-    HashSet<TaskId<'static>>,
-);
-
 impl<'a> Visitor<'a> {
     pub fn with_managed_environment(
         mut self,
@@ -269,7 +253,7 @@ impl<'a> Visitor<'a> {
         micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
         external_deps_hashes: Option<HashMap<String, String>>,
     ) -> Result<Self, Error> {
-        let (task_hasher, color_cache, grouping_layer) = {
+        let (task_hasher, grouping_layer) = {
             let _span = tracing::info_span!("visitor_new").entered();
             let mut task_hasher = TaskHasher::new(
                 package_inputs_hashes,
@@ -291,8 +275,6 @@ impl<'a> Visitor<'a> {
                 })?,
             }
 
-            let color_cache = ColorSelector::default();
-
             let grouping_mode = match exec.log_order {
                 ResolvedLogOrder::Stream => GroupingMode::Passthrough,
                 ResolvedLogOrder::Grouped => GroupingMode::Grouped,
@@ -301,7 +283,7 @@ impl<'a> Visitor<'a> {
                 .unwrap_or_else(|| Arc::new(turborepo_log::Logger::new(vec![])));
             let grouping_layer = GroupingLayer::new(logger, grouping_mode);
 
-            (task_hasher, color_cache, grouping_layer)
+            (task_hasher, grouping_layer)
         };
 
         // Set up correct size for underlying pty (requires .await, so outside span)
@@ -315,7 +297,6 @@ impl<'a> Visitor<'a> {
         }
 
         Ok(Self {
-            color_cache,
             dry: false,
             global_env_mode: exec.env_mode,
             grouping_layer,
@@ -326,64 +307,13 @@ impl<'a> Visitor<'a> {
             run_cache,
             run_tracker,
             task_access,
-            task_hasher,
+            hash_plan: HashPlan::new(task_hasher, &repo.pkg_dep_graph, &repo.scm, exec.env_mode),
             _repo_index: repo_index,
             ui_sender,
             is_watch,
             warnings: Default::default(),
             managed_environment: None,
             micro_frontends_configs,
-        })
-    }
-
-    /// Pre-compute task hashes and execution environments for all tasks in
-    /// parallel. Tasks are processed in topological waves so dependency
-    /// hashes are always available when needed. Returns a map from TaskId
-    /// to (hash, execution_env).
-    fn precompute_ready_task_hash(
-        &self,
-        engine: &Engine,
-        telemetry: &GenericEventBuilder,
-        task_id: &TaskId<'static>,
-    ) -> Result<PrecomputedTask, Error> {
-        let package_name = PackageName::from(task_id.package());
-        let package_context = self
-            .repo
-            .pkg_dep_graph
-            .package_task_context(&package_name)
-            .ok_or_else(|| Error::MissingPackage {
-                package_name: package_name.clone(),
-                task_id: task_id.clone(),
-            })?;
-
-        let task_definition = engine
-            .task_definition(task_id)
-            .ok_or(Error::MissingDefinition)?;
-
-        let task_env_mode = self.task_hasher.task_env_mode(task_definition);
-
-        let dependency_set = engine
-            .dependencies(task_id)
-            .ok_or(Error::MissingDefinition)?;
-
-        let package_task_event =
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()).with_parent(telemetry);
-        package_task_event.track_env_mode(&task_env_mode.to_string());
-
-        let task_hash_telemetry = package_task_event.child();
-        let task_hash = self.task_hasher.calculate_task_hash(
-            task_id,
-            task_definition,
-            &package_context,
-            &dependency_set,
-            task_hash_telemetry,
-        )?;
-
-        let execution_env = self.task_hasher.env(task_id, task_definition)?;
-
-        Ok(PrecomputedTask::Ready {
-            task_hash,
-            execution_env,
         })
     }
 
@@ -396,7 +326,10 @@ impl<'a> Visitor<'a> {
             return Err(Error::MissingDefinition);
         };
         let Some(dependency_outputs) = task_definition.inputs.dependency_outputs.as_ref() else {
-            return Ok((None, HashSet::new()));
+            return Ok(DependencyOutputHashes {
+                hashes: None,
+                producers: HashSet::new(),
+            });
         };
 
         let selected_tasks =
@@ -478,243 +411,18 @@ impl<'a> Visitor<'a> {
         }
 
         if selected_any {
-            Ok((
-                Some(Arc::new(turborepo_hash::FileHashes::<OidHash>(
+            Ok(DependencyOutputHashes {
+                hashes: Some(Arc::new(turborepo_hash::FileHashes::<OidHash>(
                     combined.into_iter().collect(),
                 ))),
-                selected_task_set,
-            ))
+                producers: selected_task_set,
+            })
         } else {
-            Ok((None, selected_task_set))
+            Ok(DependencyOutputHashes {
+                hashes: None,
+                producers: selected_task_set,
+            })
         }
-    }
-
-    fn precompute_unblocked_deferred_hashes(
-        &self,
-        engine: &Engine,
-        telemetry: &GenericEventBuilder,
-        precomputed: &mut HashMap<TaskId<'static>, PrecomputedTask>,
-    ) -> Result<(), Error> {
-        use rayon::prelude::*;
-
-        // Build incremental readiness once: an unresolved-dependency count
-        // per deferred task and reverse edges from each unhashed dependency
-        // to the deferred tasks waiting on it. Hashing a task then touches
-        // only its dependents instead of rescanning every candidate each
-        // round.
-        let task_hash_tracker = self.task_hasher.task_hash_tracker();
-        let mut pending_deps: HashMap<TaskId<'static>, usize> = HashMap::new();
-        let mut waiting_on: HashMap<TaskId<'static>, Vec<TaskId<'static>>> = HashMap::new();
-        let mut ready: Vec<TaskId<'static>> = Vec::new();
-
-        for (task_id, precomputed_task) in precomputed.iter() {
-            if !matches!(precomputed_task, PrecomputedTask::Deferred) {
-                continue;
-            }
-
-            let Some(task_definition) = engine.task_definition(task_id) else {
-                return Err(Error::MissingDefinition);
-            };
-            if task_definition.inputs.has_deferred_inputs() {
-                continue;
-            }
-
-            let mut pending = 0;
-            for dependency in engine
-                .dependencies(task_id)
-                .ok_or(Error::MissingDefinition)?
-                .iter()
-            {
-                let TaskNode::Task(dependency_task_id) = dependency else {
-                    continue;
-                };
-                if task_hash_tracker.hash(dependency_task_id).is_none() {
-                    pending += 1;
-                    waiting_on
-                        .entry(dependency_task_id.clone())
-                        .or_default()
-                        .push(task_id.clone());
-                }
-            }
-
-            if pending == 0 {
-                ready.push(task_id.clone());
-            } else {
-                pending_deps.insert(task_id.clone(), pending);
-            }
-        }
-
-        while !ready.is_empty() {
-            type HashResult = Result<(TaskId<'static>, PrecomputedTask), Error>;
-            let hash_results: Vec<HashResult> = ready
-                .par_iter()
-                .map(|task_id| {
-                    self.precompute_ready_task_hash(engine, telemetry, task_id)
-                        .map(|precomputed_task| (task_id.clone(), precomputed_task))
-                })
-                .collect();
-
-            let mut next_ready = Vec::new();
-            for result in hash_results {
-                let (task_id, precomputed_task) = result?;
-                precomputed.insert(task_id.clone(), precomputed_task);
-
-                // Unblock the deferred tasks that were waiting only on this
-                // hash (among others they still wait for).
-                if let Some(waiters) = waiting_on.remove(&task_id) {
-                    for waiter in waiters {
-                        let Some(pending) = pending_deps.get_mut(&waiter) else {
-                            continue;
-                        };
-                        *pending -= 1;
-                        if *pending == 0 {
-                            pending_deps.remove(&waiter);
-                            next_ready.push(waiter);
-                        }
-                    }
-                }
-            }
-            ready = next_ready;
-        }
-
-        Ok(())
-    }
-
-    /// Outside dry runs, also returns the task IDs in the order they were
-    /// hashed: by topological level, dependencies first.
-    fn precompute_task_hashes(
-        &self,
-        engine: &Engine,
-        telemetry: &GenericEventBuilder,
-    ) -> Result<
-        (
-            HashMap<TaskId<'static>, PrecomputedTask>,
-            Vec<TaskId<'static>>,
-        ),
-        Error,
-    > {
-        use petgraph::algo::toposort;
-        use rayon::prelude::*;
-        let graph = engine.task_graph();
-        let mut sorted = toposort(graph, None).map_err(|_| Error::MissingDefinition)?;
-        // toposort returns dependents before dependencies (edges point
-        // dependent→dependency via Outgoing). Reverse so dependencies
-        // come first.
-        sorted.reverse();
-
-        // Compute depth (topological level) for each node so we can process
-        // independent tasks in parallel within each wave. Dependencies
-        // (Outgoing neighbors) must have lower depth.
-        let mut depth: HashMap<petgraph::graph::NodeIndex, usize> = HashMap::new();
-        for &node_idx in &sorted {
-            let max_dep_depth = graph
-                .neighbors_directed(node_idx, petgraph::Direction::Outgoing)
-                .filter_map(|dep| depth.get(&dep))
-                .max()
-                .copied();
-            let d = match max_dep_depth {
-                Some(dd) => dd + 1,
-                None => 0,
-            };
-            depth.insert(node_idx, d);
-        }
-
-        let max_depth = depth.values().max().copied().unwrap_or(0);
-
-        // Group task nodes by depth level.
-        let mut waves: Vec<Vec<petgraph::graph::NodeIndex>> = vec![Vec::new(); max_depth + 1];
-        for &node_idx in &sorted {
-            let d = depth[&node_idx];
-            waves[d].push(node_idx);
-        }
-
-        let mut results: HashMap<TaskId<'static>, PrecomputedTask> =
-            HashMap::with_capacity(sorted.len());
-        let mut order: Vec<TaskId<'static>> = Vec::with_capacity(sorted.len());
-        // Task IDs that resolved to `PrecomputedTask::Deferred` so far.
-        // Deferral is rare (JIT inputs or dependency-output inputs), so
-        // most runs never insert here and the per-task dependency scan
-        // below short-circuits on `is_empty`.
-        let mut deferred: HashSet<TaskId<'static>> = HashSet::new();
-
-        // Process each wave in parallel. Within a wave, all dependencies
-        // have already been hashed in earlier waves, and `results` /
-        // `deferred` are only written between waves, so wave workers read
-        // them without locking.
-        //
-        // Deep dependency chains produce long tails of single-task waves;
-        // dispatching those through rayon costs more than the hashing
-        // itself, so small waves run inline.
-        const PAR_WAVE_MIN_TASKS: usize = 4;
-        type HashResult = Result<Option<(TaskId<'static>, PrecomputedTask)>, Error>;
-        for wave in &waves {
-            let hash_one = |&node_idx: &petgraph::graph::NodeIndex| -> HashResult {
-                let node = &graph[node_idx];
-                let TaskNode::Task(task_id) = node else {
-                    return Ok(None);
-                };
-
-                let task_definition = engine
-                    .task_definition(task_id)
-                    .ok_or(Error::MissingDefinition)?;
-
-                let dependency_set = engine
-                    .dependencies(task_id)
-                    .ok_or(Error::MissingDefinition)?;
-
-                let has_deferred_dependency = !deferred.is_empty()
-                    && dependency_set.iter().any(|dependency| {
-                        let TaskNode::Task(dependency_task_id) = dependency else {
-                            return false;
-                        };
-
-                        deferred.contains(dependency_task_id)
-                    });
-
-                if task_definition.inputs.has_deferred_inputs() || has_deferred_dependency {
-                    if self.dry {
-                        let package_name = PackageName::from(task_id.package());
-                        let package_context = self
-                            .repo
-                            .pkg_dep_graph
-                            .package_task_context(&package_name)
-                            .ok_or_else(|| Error::MissingPackage {
-                                package_name,
-                                task_id: task_id.clone(),
-                            })?;
-                        self.task_hasher.insert_deferred_hash(
-                            task_id,
-                            task_definition,
-                            &package_context,
-                        )?;
-                    }
-                    return Ok(Some((task_id.clone(), PrecomputedTask::Deferred)));
-                }
-
-                self.precompute_ready_task_hash(engine, telemetry, task_id)
-                    .map(|precomputed_task| Some((task_id.clone(), precomputed_task)))
-            };
-
-            let wave_results: Vec<HashResult> = if wave.len() >= PAR_WAVE_MIN_TASKS {
-                wave.par_iter().map(hash_one).collect()
-            } else {
-                wave.iter().map(hash_one).collect()
-            };
-
-            for result in wave_results {
-                if let Some((task_id, precomputed)) = result? {
-                    if matches!(precomputed, PrecomputedTask::Deferred) {
-                        deferred.insert(task_id.clone());
-                    }
-                    if !self.dry {
-                        order.push(task_id.clone());
-                    }
-                    results.insert(task_id, precomputed);
-                }
-            }
-        }
-
-        Ok((results, order))
     }
 
     #[tracing::instrument(skip_all)]
@@ -723,18 +431,14 @@ impl<'a> Visitor<'a> {
         engine: Arc<Engine>,
         telemetry: &GenericEventBuilder,
     ) -> Result<Vec<TaskError>, Error> {
-        for task in engine.tasks().sorted() {
-            self.color_cache.color_for_key(&task.to_string());
-        }
-
         // Pre-compute all task hashes and execution envs in parallel using
         // rayon. Tasks are grouped into topological waves so that each
         // task's dependency hashes are available before it is hashed.
         // This replaces the per-task serial hashing that was inside the
         // dispatch loop.
-        let (mut precomputed, hash_order) = turborepo_rayon_compat::block_in_place(|| {
+        let mut task_hashes = turborepo_rayon_compat::block_in_place(|| {
             let _span = tracing::info_span!("precompute_task_hashes").entered();
-            self.precompute_task_hashes(&engine, telemetry)
+            self.hash_plan.compute(&engine, telemetry, self.dry)
         })?;
 
         let concurrency = self.exec.concurrency as usize;
@@ -757,16 +461,16 @@ impl<'a> Visitor<'a> {
         if !self.dry {
             self.run_cache.prefetch_remote(
                 || {
-                    hash_order
+                    task_hashes
+                        .order()
                         .iter()
                         .filter_map(|task_id| {
-                            let PrecomputedTask::Ready { task_hash, .. } =
-                                precomputed.get(task_id)?
-                            else {
+                            let PrecomputedTask::Ready(hashed) = task_hashes.get(task_id)? else {
                                 return None;
                             };
                             let caches = engine.task_definition(task_id)?.cache;
-                            (caches && factory.has_command(task_id)).then(|| task_hash.clone())
+                            (caches && factory.has_command(task_id))
+                                .then(|| hashed.task_hash.clone())
                         })
                         .collect()
                 },
@@ -815,18 +519,15 @@ impl<'a> Visitor<'a> {
                 break;
             };
 
-            // Move pre-computed hash and env out of the map — each task is
-            // dispatched exactly once, so remove avoids cloning the env map.
-            let Some(precomputed_task) = precomputed.remove(&info) else {
+            // Move pre-computed hash and env out of the plan — each task is
+            // dispatched exactly once, so taking avoids cloning the env map.
+            let Some(precomputed_task) = task_hashes.take(&info) else {
                 dispatch_error = Some(Error::MissingDefinition);
                 break;
             };
 
             let (task_hash, execution_env) = match precomputed_task {
-                PrecomputedTask::Ready {
-                    task_hash,
-                    execution_env,
-                } => (task_hash, execution_env),
+                PrecomputedTask::Ready(hashed) => (hashed.task_hash, hashed.execution_env),
                 PrecomputedTask::Deferred => {
                     if self.dry {
                         (
@@ -837,81 +538,27 @@ impl<'a> Visitor<'a> {
                             EnvironmentVariableMap::default(),
                         )
                     } else {
-                        let dependency_set = match engine.dependencies(&info) {
-                            Some(dependency_set) => dependency_set,
-                            None => {
-                                dispatch_error = Some(Error::MissingDefinition);
-                                break;
-                            }
-                        };
-                        let package_task_event =
-                            PackageTaskEventBuilder::new(info.package(), info.task())
-                                .with_parent(telemetry);
-                        let task_hash_telemetry = package_task_event.child();
-                        let task_hash = if task_definition.inputs.has_deferred_inputs() {
-                            let (dependency_output_hashes, dependency_output_producers) =
-                                match self.dependency_output_hashes(&engine, &info) {
-                                    Ok(hashes) => hashes,
-                                    Err(err) => {
-                                        dispatch_error = Some(err);
-                                        break;
-                                    }
-                                };
-                            match self.task_hasher.calculate_task_hash_with_deferred_inputs(
-                                TaskHashRequest {
-                                    task_id: &info,
-                                    task_definition,
-                                    package_context: &package_context,
-                                    dependency_set: &dependency_set,
-                                    telemetry: task_hash_telemetry,
-                                },
-                                DeferredHashInputs {
-                                    scm: &self.repo.scm,
-                                    repo_root: &self.repo.repo_root,
-                                    // Deferred inputs are hashed after dependencies run. Read them
-                                    // from disk instead of consulting the run-start repo index.
-                                    repo_index: None,
-                                    dependency_output_hashes,
-                                    dependency_output_producers: &dependency_output_producers,
-                                },
-                            ) {
-                                Ok(hash) => hash,
+                        let dependency_output_hashes =
+                            match self.dependency_output_hashes(&engine, &info) {
+                                Ok(hashes) => hashes,
                                 Err(err) => {
-                                    dispatch_error = Some(Error::TaskHash(err));
+                                    dispatch_error = Some(err);
                                     break;
                                 }
-                            }
-                        } else {
-                            match self.task_hasher.calculate_task_hash(
-                                &info,
-                                task_definition,
-                                &package_context,
-                                &dependency_set,
-                                task_hash_telemetry,
-                            ) {
-                                Ok(hash) => hash,
-                                Err(err) => {
-                                    dispatch_error = Some(Error::TaskHash(err));
-                                    break;
-                                }
-                            }
-                        };
-                        let execution_env = match self.task_hasher.env(&info, task_definition) {
-                            Ok(env) => env,
+                            };
+                        match self.hash_plan.resolve(
+                            &mut task_hashes,
+                            &engine,
+                            &info,
+                            telemetry,
+                            dependency_output_hashes,
+                        ) {
+                            Ok(hashed) => (hashed.task_hash, hashed.execution_env),
                             Err(err) => {
                                 dispatch_error = Some(Error::TaskHash(err));
                                 break;
                             }
-                        };
-                        if let Err(err) = self.precompute_unblocked_deferred_hashes(
-                            &engine,
-                            telemetry,
-                            &mut precomputed,
-                        ) {
-                            dispatch_error = Some(err);
-                            break;
                         }
-                        (task_hash, execution_env)
                     }
                 }
             };
@@ -943,7 +590,7 @@ impl<'a> Visitor<'a> {
                 true => {
                     let dry_run_exec_context =
                         factory.dry_run_exec_context(info.clone(), task_cache);
-                    let task_hash_tracker = self.task_hasher.task_hash_tracker();
+                    let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
                     let tracker_task_id = info.clone();
                     let tracker = self.run_tracker.track_task(info.into_owned());
                     tasks.push(tokio::spawn(async move {
@@ -1020,7 +667,7 @@ impl<'a> Visitor<'a> {
                         })
                         .collect::<Vec<_>>();
                     let manager = self.manager.clone();
-                    let task_hash_tracker = self.task_hasher.task_hash_tracker();
+                    let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
                     let tracker_task_id = info.clone();
 
                     if self.is_watch && task_definition.persistent {
@@ -1167,7 +814,7 @@ impl<'a> Visitor<'a> {
             repo,
             summary,
             global_env_mode,
-            task_hasher,
+            hash_plan,
             is_watch,
             ..
         } = self;
@@ -1207,11 +854,11 @@ impl<'a> Visitor<'a> {
                 global_hash_summary,
                 global_env_mode,
                 engine,
-                &task_hasher.task_hash_tracker(),
+                &hash_plan.hasher().task_hash_tracker(),
                 env_at_execution_start,
                 &repo.scm,
                 is_watch,
-                Some(task_hasher.external_deps_hash_cache()),
+                Some(hash_plan.hasher().external_deps_hash_cache()),
             )
             .await?)
     }

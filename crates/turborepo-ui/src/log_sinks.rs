@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use turborepo_log::{Logger, StructuredLogSink, sinks::collector::CollectorSink};
+use turborepo_style::ColorConfig;
 
-use crate::{ColorConfig, TerminalSink, TuiSink};
+use crate::{TerminalSink, TuiSink};
 
 /// Owns the shared sink handles and coordinates their lifecycle.
 ///

@@ -575,17 +575,14 @@ mod tests {
                     vec![
                         DiscoveredPackage::package(
                             Some("custom-package".to_string()),
-                            PackageJson::default(),
                             self.root.join_components(&["custom", "package.json"]),
                         ),
                         DiscoveredPackage::package(
                             Some("native-package".to_string()),
-                            PackageJson::default(),
                             self.root.join_components(&["native", "Cargo.toml"]),
                         ),
                         DiscoveredPackage::aggregate(
                             "custom-aggregate".to_string(),
-                            PackageJson::default(),
                             self.root.join_components(&["aggregate", "package.json"]),
                         ),
                     ],

@@ -9,8 +9,8 @@ use turborepo_json_rewrite::RewriteError;
 use turborepo_repository::package_graph::{self, PackageName, ROOT_PKG_NAME};
 use turborepo_run::{self as run, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
+use turborepo_style::{BOLD, GREY, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_ui::{BOLD, GREY, color};
 use turborepo_watch as watch;
 
 use crate::commands::{CommandBase, bin, docs, generate, get_mfe_port, link, login, ls, prune};
@@ -165,7 +165,7 @@ pub async fn potential_tasks(
 
 pub fn print_potential_tasks(
     potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
-    color_config: turborepo_ui::ColorConfig,
+    color_config: turborepo_style::ColorConfig,
 ) {
     turborepo_stdio::stdoutln!("No tasks provided, here are some potential ones\n",);
 

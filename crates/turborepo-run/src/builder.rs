@@ -36,6 +36,7 @@ use turborepo_scope::{
 use turborepo_secret::Credential;
 use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
+use turborepo_style::ColorConfig;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors,
@@ -44,7 +45,6 @@ use turborepo_telemetry::events::{
     repo::{RepoEventBuilder, RepoType},
 };
 use turborepo_types::{FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode};
-use turborepo_ui::ColorConfig;
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 

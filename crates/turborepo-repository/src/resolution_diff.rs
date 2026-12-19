@@ -92,7 +92,6 @@ mod test {
         package_graph::{
             ChangedPackagesError, PackageGraph, PackageGraphBuilder, PackageName, PackageNode,
         },
-        package_json::PackageJson,
         relationships::{DependencyKind, Relationship},
         resolution_diff::{ResolutionDiff, ResolutionDiffContext},
         toolchain::{
@@ -118,7 +117,6 @@ mod test {
             Box::pin(async move {
                 let app = DiscoveredPackage::package(
                     Some("gleam-app".to_string()),
-                    PackageJson::default(),
                     self.root.join_components(&["apps", "app", "gleam.toml"]),
                 )
                 .with_native_relationships(vec![Relationship::internal(
@@ -127,14 +125,12 @@ mod test {
                 )]);
                 let lib = DiscoveredPackage::package(
                     Some("gleam-lib".to_string()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "lib", "gleam.toml"]),
                 )
                 .with_native_relationships(Vec::new());
                 let workspace = DiscoveredPackage::aggregate(
                     "gleam-workspace".to_string(),
-                    PackageJson::default(),
                     self.root.join_component("gleam.toml"),
                 )
                 .with_native_relationships(vec![

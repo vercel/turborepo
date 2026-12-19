@@ -349,7 +349,7 @@ enum Payload {
 
 /// Redirects, retries, and automatic decoding are always overridden.
 fn build(builder: ClientBuilder) -> Result<Client, Error> {
-    turborepo_tls::ensure_crypto_provider();
+    turborepo_http::ensure_crypto_provider();
     builder
         .redirect(Policy::none())
         .retry(reqwest::retry::never())

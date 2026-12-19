@@ -4,8 +4,8 @@ use chrono::{DateTime, Local};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
+use turborepo_style::{BOLD, BOLD_GREEN, BOLD_RED, ColorConfig, color};
 use turborepo_task_id::TaskId;
-use turborepo_ui::{BOLD, BOLD_GREEN, BOLD_RED, ColorConfig, color};
 
 use crate::{TurboDuration, task::TaskExecutionSummary};
 

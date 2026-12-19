@@ -12,7 +12,7 @@ use rustls::{
 #[test]
 fn rejects_compromised_emudhra_intermediates_with_trusted_roots()
 -> Result<(), Box<dyn std::error::Error>> {
-    turborepo_tls::ensure_crypto_provider();
+    turborepo_http::ensure_crypto_provider();
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(include_bytes!("fixtures/emudhra-roots.pem")) {
         roots.add(cert?)?;

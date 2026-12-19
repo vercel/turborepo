@@ -7,7 +7,7 @@ use itertools::Itertools;
 use miette::{Diagnostic, SourceSpan};
 use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 // all arguments that result in a stdout that much be directly parsable and
 // should not be paired with additional output (from the update notifier for

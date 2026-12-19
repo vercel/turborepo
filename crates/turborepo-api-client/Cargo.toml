@@ -7,11 +7,7 @@ license = "MIT"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [features]
 native-tls = ["reqwest/native-tls"]
-rustls-tls = [
-  "reqwest/rustls-tls-native-roots",
-  "reqwest/rustls-tls-webpki-roots",
-  "dep:turborepo-tls",
-]
+rustls-tls = ["turborepo-http/rustls-tls"]
 
 [dev-dependencies]
 anyhow = { workspace = true }
@@ -29,7 +25,6 @@ bytes.workspace = true
 chrono.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }
 rustc_version_runtime = "0.2.1"
-rustls-pemfile = "2.1.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -39,7 +34,7 @@ tokio-stream = "0.1.15"
 tracing = { workspace = true }
 turborepo-ai-agents = { workspace = true }
 turborepo-ci = { workspace = true }
+turborepo-http = { workspace = true }
 turborepo-secret = { workspace = true }
-turborepo-tls = { workspace = true, optional = true }
 turborepo-vercel-api = { workspace = true }
 url = { workspace = true }

@@ -41,7 +41,6 @@ impl RepositoryContributor for NativeContributor {
             Ok(DiscoveredPackages::new(
                 vec![DiscoveredPackage::package(
                     Some(self.package.into()),
-                    PackageJson::default(),
                     manifest,
                 )],
                 vec![WorkspaceRoot::new(

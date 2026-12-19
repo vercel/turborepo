@@ -5,8 +5,9 @@ use std::{
 };
 
 use turborepo_log::{Level, LogEvent, LogSink, OutputChannel, Source};
+use turborepo_style::{BOLD, BOLD_RED, BOLD_YELLOW_REVERSE, ColorConfig, GREY, YELLOW};
 
-use crate::{ColorConfig, ColorSelector};
+use crate::ColorSelector;
 
 /// Normalize lone `\n` to `\r\n`.
 ///
@@ -533,16 +534,16 @@ impl LogSink for TerminalSink {
 impl TerminalSink {
     fn format_stderr(&self, event: &LogEvent) -> Option<String> {
         let badge = match event.level() {
-            Level::Error => self.color_config.apply(crate::BOLD_RED.apply_to(" ERROR ")),
+            Level::Error => self.color_config.apply(BOLD_RED.apply_to(" ERROR ")),
             Level::Warn => self
                 .color_config
-                .apply(crate::BOLD_YELLOW_REVERSE.apply_to(" WARNING ")),
+                .apply(BOLD_YELLOW_REVERSE.apply_to(" WARNING ")),
             _ => return None,
         };
 
         let message_style = match event.level() {
-            Level::Error => &*crate::BOLD_RED,
-            Level::Warn => &*crate::YELLOW,
+            Level::Error => &*BOLD_RED,
+            Level::Warn => &*YELLOW,
             _ => return None,
         };
 
@@ -562,7 +563,7 @@ impl TerminalSink {
             line.push_str(
                 &self
                     .color_config
-                    .apply(crate::BOLD.apply_to(format!("{id}: ")))
+                    .apply(BOLD.apply_to(format!("{id}: ")))
                     .to_string(),
             );
         }
@@ -577,7 +578,7 @@ impl TerminalSink {
             line.push_str(&format!(
                 " {}",
                 self.color_config
-                    .apply(crate::GREY.apply_to(format!("{key}={value}")))
+                    .apply(GREY.apply_to(format!("{key}={value}")))
             ));
         }
 
