@@ -42,7 +42,6 @@ pub struct RunBuilderInput {
     pub color_config: ColorConfig,
     pub opts: Opts,
     pub version: &'static str,
-    pub api_auth: Option<APIAuth>,
     /// Run-only opt-in. Other graph consumers leave this absent.
     pub managed_environment: Option<Arc<ManagedRun>>,
 }
