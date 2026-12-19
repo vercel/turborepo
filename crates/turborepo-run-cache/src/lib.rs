@@ -27,14 +27,13 @@ use turborepo_cache::{
 use turborepo_hash::{FileHashes, TurboHash};
 use turborepo_repository::package_graph::PackageTaskContext;
 use turborepo_scm::{LazyGitState, SCM};
+use turborepo_style::{ColorConfig, ColorStripWriter, GREY, color};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{
     OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs, TaskOutputsExt,
 };
-use turborepo_ui::{
-    ColorConfig, ColorStripWriter, GREY, LogWriter, color, tui::event::CacheResult,
-};
+use turborepo_ui::{LogWriter, tui::event::CacheResult};
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, thiserror::Error)]
@@ -1076,12 +1075,12 @@ mod test {
         package_json::PackageJson,
     };
     use turborepo_scm::{GitState, LazyGitState};
+    use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
     use turborepo_telemetry::events::task::PackageTaskEventBuilder;
     use turborepo_types::{
         OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs,
     };
-    use turborepo_ui::ColorConfig;
 
     use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
 

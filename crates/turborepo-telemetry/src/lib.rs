@@ -24,7 +24,7 @@ use tokio::{
 };
 use tracing::{debug, trace};
 use turborepo_api_client::telemetry;
-use turborepo_ui::{BOLD, ColorConfig, GREY, color};
+use turborepo_style::{BOLD, ColorConfig, GREY, color};
 use uuid::Uuid;
 
 const BUFFER_THRESHOLD: usize = 10;
@@ -318,7 +318,7 @@ mod tests {
     };
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_api_client::telemetry::TelemetryClient;
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
     use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryGenericEvent};
 
     use crate::{config::TelemetryConfig, init};

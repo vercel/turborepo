@@ -7,7 +7,7 @@ use std::{
 use tracing::warn;
 use turborepo_api_client::{Client, TokenClient};
 use turborepo_secret::Credential;
-use turborepo_ui::{ColorConfig, start_spinner};
+use turborepo_style::{ColorConfig, start_spinner};
 use url::Url;
 
 use super::login::{is_inactive_token_error, login_vercel_device_flow, valid_token_callback};
@@ -314,6 +314,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         login_url_source,
         api_url_source,
         sso_team,
+        color_config,
         port,
     )
     .await?;
@@ -348,6 +349,7 @@ async fn sso_redirect<T: Client>(
     login_url_source: Option<turborepo_types::ConfigurationSource>,
     api_url_source: Option<turborepo_types::ConfigurationSource>,
     sso_team: &str,
+    color_config: &ColorConfig,
     port: u16,
 ) -> Result<String, Error> {
     let mut login_url =
@@ -381,7 +383,7 @@ async fn sso_redirect<T: Client>(
         .append_pair("state", &state);
 
     turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
-    let spinner = start_spinner("Waiting for your authorization...");
+    let spinner = start_spinner(color_config, "Waiting for your authorization...");
     let url = login_url.as_str();
 
     if !cfg!(test) && webbrowser::open(url).is_err() {
@@ -657,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sso_login_missing_team() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -680,7 +682,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sso_login_with_existing_token() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -704,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_vercel_sso_rejects_untrusted_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::with_base_url("https://attacker.test/api");
 
         let options = LoginOptions {
@@ -732,7 +734,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_sso_rejects_repo_controlled_login_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {

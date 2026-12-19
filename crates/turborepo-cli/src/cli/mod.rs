@@ -9,13 +9,13 @@ use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::{Handoff, TurboState};
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
+use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
     init_telemetry,
 };
 use turborepo_tracing::{TurboSubscriber, inject_trace_metadata};
-use turborepo_ui::{ColorConfig, GREY};
 use turborepo_watch::WatchClient;
 
 use crate::{

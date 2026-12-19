@@ -15,7 +15,6 @@ turbopath = { workspace = true }
 turborepo-dirs = { path = "../turborepo-dirs" }
 turborepo-platform = { workspace = true }
 turborepo-repository = { workspace = true }
-turborepo-ui = { workspace = true }
 
 # Error handling
 miette = { workspace = true }
@@ -42,6 +41,7 @@ itertools = { workspace = true }
 
 # Display
 const_format = "0.2.32"
+turborepo-style = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

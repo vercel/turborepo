@@ -13,8 +13,8 @@ use turborepo_shim::{
     ChildSpawner, ConfigProvider, Handoff, ShimArgs, ShimConfigurationOptions, ShimResult,
     ShimRuntime, TurboRunner, VersionProvider,
 };
+use turborepo_style::ColorConfig;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::ColorConfig;
 
 use crate::{cli, env::Env, get_version, invocation::Invocation};
 

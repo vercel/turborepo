@@ -16,8 +16,8 @@ use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
 use turborepo_secret::Credential;
 #[cfg(not(test))]
-use turborepo_ui::CYAN;
-use turborepo_ui::{BOLD, DialoguerTheme, GREY};
+use turborepo_style::CYAN;
+use turborepo_style::{BOLD, DialoguerTheme, GREY};
 use turborepo_vercel_api::{CachingStatus, Team};
 
 use crate::{commands::CommandBase, config};
@@ -397,7 +397,7 @@ mod test {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_run_opts::Opts;
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{

@@ -43,14 +43,13 @@ use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
 use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
-use turborepo_ui::{ColorSelector, sender::UISender};
+use turborepo_ui::sender::UISender;
 use wax::Program;
 
 use crate::{Engine, ExecConfig};
 
 // This holds the whole world
 pub struct Visitor<'a> {
-    color_cache: ColorSelector,
     dry: bool,
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
@@ -269,7 +268,7 @@ impl<'a> Visitor<'a> {
         micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
         external_deps_hashes: Option<HashMap<String, String>>,
     ) -> Result<Self, Error> {
-        let (task_hasher, color_cache, grouping_layer) = {
+        let (task_hasher, grouping_layer) = {
             let _span = tracing::info_span!("visitor_new").entered();
             let mut task_hasher = TaskHasher::new(
                 package_inputs_hashes,
@@ -291,8 +290,6 @@ impl<'a> Visitor<'a> {
                 })?,
             }
 
-            let color_cache = ColorSelector::default();
-
             let grouping_mode = match exec.log_order {
                 ResolvedLogOrder::Stream => GroupingMode::Passthrough,
                 ResolvedLogOrder::Grouped => GroupingMode::Grouped,
@@ -301,7 +298,7 @@ impl<'a> Visitor<'a> {
                 .unwrap_or_else(|| Arc::new(turborepo_log::Logger::new(vec![])));
             let grouping_layer = GroupingLayer::new(logger, grouping_mode);
 
-            (task_hasher, color_cache, grouping_layer)
+            (task_hasher, grouping_layer)
         };
 
         // Set up correct size for underlying pty (requires .await, so outside span)
@@ -315,7 +312,6 @@ impl<'a> Visitor<'a> {
         }
 
         Ok(Self {
-            color_cache,
             dry: false,
             global_env_mode: exec.env_mode,
             grouping_layer,
@@ -723,10 +719,6 @@ impl<'a> Visitor<'a> {
         engine: Arc<Engine>,
         telemetry: &GenericEventBuilder,
     ) -> Result<Vec<TaskError>, Error> {
-        for task in engine.tasks().sorted() {
-            self.color_cache.color_for_key(&task.to_string());
-        }
-
         // Pre-compute all task hashes and execution envs in parallel using
         // rayon. Tasks are grouped into topological waves so that each
         // task's dependency hashes are available before it is hashed.

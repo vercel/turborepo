@@ -7,7 +7,7 @@ use console::{Key, Style, Term, measure_text_width, truncate_str};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_run_opts::Opts;
 use turborepo_signals::SignalHandler;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 use crate::env::Env;
 
