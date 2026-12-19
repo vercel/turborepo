@@ -10,7 +10,6 @@
 //! abstractions rather than concrete implementations:
 //!
 //! - [`EngineInfo`]: Provides access to task definitions and dependencies
-//! - [`RunOptsInfo`]: Provides access to run options
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
 pub mod task_input_matching;
@@ -1464,28 +1463,6 @@ pub trait EngineInfo {
     fn dependencies(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>>;
     /// Returns an iterator over the task's dependents (tasks that depend on it)
     fn dependents(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>>;
-}
-
-/// Trait for accessing run options.
-///
-/// This trait abstracts run configuration to allow summary generation
-/// without depending on the full opts implementation.
-///
-/// # Implementors
-/// - `RunOpts` from `turborepo-run-opts`
-pub trait RunOptsInfo {
-    /// Returns the dry run mode if running in dry mode, None otherwise
-    fn dry_run(&self) -> Option<DryRunMode>;
-    /// Returns true if this is a single-package (non-monorepo) run
-    fn single_package(&self) -> bool;
-    /// Returns Some("true") if run summary should be saved to disk
-    fn summarize(&self) -> Option<&str>;
-    /// Returns true if framework detection is enabled
-    fn framework_inference(&self) -> bool;
-    /// Returns arguments to pass through to task execution
-    fn pass_through_args(&self) -> &[String];
-    /// Returns the list of task names being run
-    fn tasks(&self) -> &[String];
 }
 
 /// Trait for accessing task hash tracking information.

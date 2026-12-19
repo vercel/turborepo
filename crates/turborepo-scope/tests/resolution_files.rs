@@ -13,6 +13,7 @@ use turborepo_repository::{
     bootstrap::{ContributorOptions, Registry, RepositoryBootstrap},
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
+    repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
 use turborepo_scope::{GitChangeDetector, ScopeChangeDetector};
@@ -152,8 +153,15 @@ async fn changed_packages(
     let graph = builder.build().await.unwrap();
 
     let scm = turborepo_scm::SCM::new(root);
-    let detector =
-        ScopeChangeDetector::new(root, &scm, &graph, std::iter::empty(), Vec::new()).unwrap();
+    let detector = ScopeChangeDetector::new(
+        root,
+        &scm,
+        &graph,
+        RepoFiles::new(),
+        std::iter::empty(),
+        Vec::new(),
+    )
+    .unwrap();
     detector
         .changed_packages(Some("HEAD~1"), None, false, false, false)
         .unwrap()

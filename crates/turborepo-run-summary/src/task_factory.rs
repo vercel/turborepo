@@ -3,21 +3,19 @@ use std::collections::HashMap;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
 use turborepo_task_id::TaskId;
-use turborepo_types::{
-    EngineInfo, EnvMode, HashTrackerInfo, RunOptsInfo, TaskDefinition, TaskDefinitionExt,
-};
+use turborepo_types::{EngineInfo, EnvMode, HashTrackerInfo, TaskDefinition, TaskDefinitionExt};
 
 use crate::{
-    TaskExecutionSummary,
+    SummaryConfig, TaskExecutionSummary,
     task::{SharedTaskSummary, TaskCacheSummary, TaskEnvVarSummary, TaskSummary},
 };
 
-pub struct TaskSummaryFactory<'a, E, H, R> {
+pub struct TaskSummaryFactory<'a, E, H> {
     package_graph: &'a PackageGraph,
     engine: &'a E,
     hash_tracker: &'a H,
     env_at_start: &'a EnvironmentVariableMap,
-    run_opts: &'a R,
+    summary: &'a SummaryConfig,
     global_env_mode: EnvMode,
     /// Per-package external resolution fingerprints computed for task hashing.
     /// Summaries reuse this exact cache so serialized and OpenTelemetry values
@@ -45,18 +43,17 @@ pub enum Error {
     Path(#[from] turbopath::PathError),
 }
 
-impl<'a, E, H, R> TaskSummaryFactory<'a, E, H, R>
+impl<'a, E, H> TaskSummaryFactory<'a, E, H>
 where
     E: EngineInfo,
     H: HashTrackerInfo,
-    R: RunOptsInfo,
 {
     pub fn new(
         package_graph: &'a PackageGraph,
         engine: &'a E,
         hash_tracker: &'a H,
         env_at_start: &'a EnvironmentVariableMap,
-        run_opts: &'a R,
+        summary: &'a SummaryConfig,
         global_env_mode: EnvMode,
         external_deps_hashes: Option<&'a HashMap<String, String>>,
     ) -> Self {
@@ -65,7 +62,7 @@ where
             engine,
             hash_tracker,
             env_at_start,
-            run_opts,
+            summary,
             global_env_mode,
             external_deps_hashes,
         }
@@ -178,7 +175,7 @@ where
             hash_of_external_dependencies,
             cache: cache_summary,
             command,
-            cli_arguments: self.run_opts.pass_through_args().to_vec(),
+            cli_arguments: self.summary.pass_through_args.clone(),
             outputs: match task_definition.outputs.inclusions.is_empty() {
                 false => Some(task_definition.outputs.inclusions.clone()),
                 true => None,
@@ -295,10 +292,7 @@ mod tests {
     use turborepo_repository::{
         package_graph::PackageName, package_json::PackageJson, toolchain::ToolchainId,
     };
-    use turborepo_types::{
-        DryRunMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo,
-        RunOptsInfo,
-    };
+    use turborepo_types::{HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo};
 
     use super::*;
 
@@ -354,33 +348,14 @@ mod tests {
         }
     }
 
-    struct TestRunOpts;
-
-    impl RunOptsInfo for TestRunOpts {
-        fn dry_run(&self) -> Option<DryRunMode> {
-            Some(DryRunMode::Json)
-        }
-
-        fn single_package(&self) -> bool {
-            false
-        }
-
-        fn summarize(&self) -> Option<&str> {
-            None
-        }
-
-        fn framework_inference(&self) -> bool {
-            false
-        }
-
-        fn pass_through_args(&self) -> &[String] {
-            &[]
-        }
-
-        fn tasks(&self) -> &[String] {
-            &[]
-        }
-    }
+    /// The summary config a run builds from options that carry no arguments.
+    static NO_ARGS: SummaryConfig = SummaryConfig {
+        dry_run: None,
+        should_save: false,
+        single_package: false,
+        framework_inference: false,
+        pass_through_args: Vec::new(),
+    };
 
     async fn summary_graph() -> (tempfile::TempDir, PackageGraph) {
         let tempdir = tempdir().unwrap();
@@ -405,36 +380,6 @@ mod tests {
             .await
             .unwrap();
         (tempdir, graph)
-    }
-
-    struct PlanRunOpts {
-        args: Vec<String>,
-    }
-
-    impl RunOptsInfo for PlanRunOpts {
-        fn dry_run(&self) -> Option<DryRunMode> {
-            Some(DryRunMode::Json)
-        }
-
-        fn single_package(&self) -> bool {
-            false
-        }
-
-        fn summarize(&self) -> Option<&str> {
-            None
-        }
-
-        fn framework_inference(&self) -> bool {
-            false
-        }
-
-        fn pass_through_args(&self) -> &[String] {
-            &self.args
-        }
-
-        fn tasks(&self) -> &[String] {
-            &[]
-        }
     }
 
     /// The same package-graph boundary used by run planning, with discovery and
@@ -617,8 +562,9 @@ mod tests {
             "SECRET_TOKEN".to_string(),
             "unprintable-secret".to_string(),
         )]));
-        let opts = PlanRunOpts {
-            args: vec!["--verbose".to_string()],
+        let opts = SummaryConfig {
+            pass_through_args: vec!["--verbose".to_string()],
+            ..SummaryConfig::default()
         };
         let external = HashMap::from([
             ("app".to_string(), "app-closure".to_string()),
@@ -736,7 +682,7 @@ mod tests {
                 &engine,
                 &hashes,
                 &environment,
-                &TestRunOpts,
+                &NO_ARGS,
                 EnvMode::Strict,
                 Some(&external),
             );
@@ -800,7 +746,7 @@ mod tests {
                 &engine,
                 hashes,
                 &environment,
-                &TestRunOpts,
+                &NO_ARGS,
                 EnvMode::Strict,
                 Some(&external),
             )
@@ -1001,7 +947,7 @@ mod tests {
             &engine,
             &hashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external),
         );
@@ -1263,8 +1209,9 @@ mod tests {
             .map(|(pkg, ..)| (pkg.to_string(), format!("{pkg}-closure")))
             .collect();
         let environment = EnvironmentVariableMap::default();
-        let opts = PlanRunOpts {
-            args: vec!["--verbose".into()],
+        let opts = SummaryConfig {
+            pass_through_args: vec!["--verbose".to_string()],
+            ..SummaryConfig::default()
         };
         let factory = TaskSummaryFactory::new(
             &graph,
@@ -1509,7 +1456,7 @@ mod tests {
             &engine,
             &hashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external),
         );
@@ -1609,7 +1556,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external_hashes),
         );
@@ -1647,7 +1594,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             None,
         );
@@ -1678,7 +1625,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             None,
         );
@@ -1706,7 +1653,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external_hashes),
         );
@@ -1732,7 +1679,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external_hashes),
         );
