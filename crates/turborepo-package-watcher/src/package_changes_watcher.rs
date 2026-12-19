@@ -601,7 +601,7 @@ impl Subscriber {
         };
         let (graph_features, future_flags) = match &selected_config {
             Some(config) => (
-                RepositoryGraphFeatures::new(&config.future_flags),
+                self.graph_features.with_future_flags(&config.future_flags),
                 config.future_flags,
             ),
             // API callers and no-turbo fixtures can inject a registry without

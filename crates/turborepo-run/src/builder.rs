@@ -155,6 +155,7 @@ struct ExecutionContextInput<'a> {
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
     async_cache: AsyncCache,
     scm_state: LazyGitState,
+    probe_env: &'a turborepo_repository::toolchain::ProbeEnv,
 }
 
 struct BuiltExecutionContext {
@@ -1055,7 +1056,11 @@ impl RunBuilder {
             .collect()
     }
 
-    async fn discover_repo(&self, telemetry: &CommandEventBuilder) -> Result<RepoDiscovery, Error> {
+    async fn discover_repo(
+        &self,
+        telemetry: &CommandEventBuilder,
+        probe_env: &turborepo_repository::toolchain::ProbeEnv,
+    ) -> Result<RepoDiscovery, Error> {
         // SCM detection, the tracked repo index, and untracked-file discovery
         // all run on one background task, overlapping package graph and
         // engine construction. The SCM handle is sent back as soon as it
@@ -1176,7 +1181,8 @@ impl RunBuilder {
         // package.json) has no JavaScript root manifest. A *missing* file is only
         // tolerated in those modes; a malformed one always fails, and a missing
         // one without native support keeps the original hard error.
-        let graph_features = RepositoryGraphFeatures::new(&self.opts.future_flags);
+        let graph_features =
+            RepositoryGraphFeatures::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
         // Revalidate at the CLI/config boundary; shim inference is a separate
         // process-scoped observation. Reuse this decision for graph construction.
         let (root_package_json, contributor_plan) = graph_features
@@ -1371,6 +1377,7 @@ impl RunBuilder {
             untracked_scan_scope_tx,
             async_cache,
             scm_state,
+            probe_env,
         } = input;
         // Graph-dependent queries (dependency/dependent expansion, git
         // ranges), affectedness, watch reruns, whole-graph engines, and the
@@ -1416,6 +1423,7 @@ impl RunBuilder {
         if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
             apply_config_dirs_to_env(&mut env_at_execution_start, config_dirs);
         }
+        apply_probe_env_to_env(&mut env_at_execution_start, probe_env);
 
         // When filterUsingTasks is active, --affected is handled by the
         // same task-level filter rather than a separate codepath.
@@ -1536,6 +1544,7 @@ impl RunBuilder {
                     cache_dir: &cache_dir,
                     scm_base: self.opts.scm_base(),
                     scm_head: self.opts.scm_head(),
+                    probe_env,
                 },
                 &mut engine,
             );
@@ -2381,10 +2390,13 @@ impl RunBuilder {
             TurboState::platform_name(),
         );
         let start_at = Local::now();
-        // Reject stale managed state before graph/probe work or HTTP activation.
-        if let Some(tools) = &self.managed_environment {
-            tools.revalidate().map_err(Error::ManagedTools)?;
-        }
+        // Reject stale managed state before graph/probe work or HTTP activation,
+        // and carry the freshly validated overrides onto each toolchain probe
+        // without mutating the process environment.
+        let probe_env = match &self.managed_environment {
+            Some(tools) => tools.probe_env().map_err(Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
 
         let RepoDiscovery {
             run_telemetry,
@@ -2397,7 +2409,7 @@ impl RunBuilder {
             micro_frontend_configs,
             repo_index,
             untracked_scan_scope_tx,
-        } = self.discover_repo(&telemetry).await?;
+        } = self.discover_repo(&telemetry, &probe_env).await?;
 
         // Graph construction may override stale inference or --single-package
         // when contributors supply additional execution scopes. Keep loader,
@@ -2501,6 +2513,7 @@ impl RunBuilder {
                 untracked_scan_scope_tx,
                 async_cache: async_cache.clone(),
                 scm_state: scm_state.clone(),
+                probe_env: &probe_env,
             })
             .await?;
 
@@ -3006,6 +3019,17 @@ fn apply_config_dirs_to_env(
     config_dirs: &turborepo_dirs::ConfigDirs,
 ) {
     for (key, value) in config_dirs.env_pairs() {
+        #[cfg(windows)]
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        env.insert(key.to_owned(), value.to_owned());
+    }
+}
+
+fn apply_probe_env_to_env(
+    env: &mut EnvironmentVariableMap,
+    probe_env: &turborepo_repository::toolchain::ProbeEnv,
+) {
+    for (key, value) in probe_env.vars() {
         #[cfg(windows)]
         env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
         env.insert(key.to_owned(), value.to_owned());

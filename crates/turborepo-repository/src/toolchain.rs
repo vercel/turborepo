@@ -36,7 +36,15 @@
 //!   the immutable prune-knowledge path.
 
 use std::{
-    borrow::Cow, collections::HashMap, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    fmt,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Command,
+    sync::Arc,
 };
 
 use turbopath::{
@@ -138,6 +146,130 @@ impl RootDependencyInputs {
             Some(id) if *id == ToolchainId::JAVASCRIPT => Self::Inherited,
             Some(_) => Self::NotInherited,
         }
+    }
+}
+
+/// Managed-tool environment overrides passed explicitly to Turborepo's own
+/// toolchain probes (`cargo`, `rustc`, `uv`, `python`, `go`) on each
+/// [`Command`], avoiding process-wide `std::env::set_var` mutations.
+///
+/// The default value carries no overrides, so probes inherit the process
+/// environment unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct ProbeEnv {
+    inner: Option<Arc<ProbeEnvInner>>,
+}
+
+#[derive(Debug, Default)]
+struct ProbeEnvInner {
+    vars: BTreeMap<String, String>,
+    trusted_bin: Option<PathBuf>,
+}
+
+impl ProbeEnv {
+    /// Builds a probe environment from revalidated managed-tool overrides.
+    /// The first entry of `PATH` (when present) is the authorized managed bin
+    /// directory that [`crate::uv`] trusts even when it lives inside the
+    /// repository.
+    pub fn from_managed_overrides(overrides: impl IntoIterator<Item = (String, String)>) -> Self {
+        let vars: BTreeMap<String, String> = overrides.into_iter().collect();
+        if vars.is_empty() {
+            return Self::default();
+        }
+        let trusted_bin = vars
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, path)| std::env::split_paths(path).next());
+        Self {
+            inner: Some(Arc::new(ProbeEnvInner { vars, trusted_bin })),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_none()
+    }
+
+    pub fn vars(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.inner
+            .iter()
+            .flat_map(|inner| inner.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let inner = self.inner.as_deref()?;
+        if cfg!(windows) {
+            inner
+                .vars
+                .iter()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
+        } else {
+            inner.vars.get(key).map(String::as_str)
+        }
+    }
+
+    /// Reads `key` from the managed overrides when present, otherwise from the
+    /// process environment.
+    pub fn var_os(&self, key: &str) -> Option<OsString> {
+        self.get(key)
+            .map(OsString::from)
+            .or_else(|| std::env::var_os(key))
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.get("PATH")
+    }
+
+    /// The authorized managed bin directory, if `PATH` was provided by managed
+    /// activation.
+    pub fn trusted_bin(&self) -> Option<&Path> {
+        self.inner
+            .as_deref()
+            .and_then(|inner| inner.trusted_bin.as_deref())
+    }
+
+    /// Resolves `program` against the managed `PATH` override when present, or
+    /// the process `PATH` otherwise.
+    pub fn which(&self, program: &str, cwd: &Path) -> Result<PathBuf, which::Error> {
+        if let Some(path) = self.path() {
+            which::which_in(program, Some(path), cwd)
+        } else {
+            which::which(program)
+        }
+    }
+
+    /// Applies the managed-tool overrides onto `command`.
+    pub fn apply_to(&self, command: &mut Command) {
+        if let Some(inner) = &self.inner {
+            command.envs(inner.vars.iter());
+        }
+    }
+
+    /// Constructs a [`Command`] for `program` resolved against the managed
+    /// `PATH` (when overridden) with all managed-tool variables applied.
+    pub fn command(&self, program: &str, cwd: &Path) -> Command {
+        let mut command = if let Some(path) = self.path() {
+            match which::which_in(program, Some(path), cwd) {
+                Ok(executable) => Command::new(executable),
+                Err(_) => {
+                    #[cfg(windows)]
+                    {
+                        // On Windows, `CreateProcessW` ignores the child's PATH
+                        // when resolving a bare program name and would fall back
+                        // to the parent process's PATH.
+                        Command::new(Path::new(r"\\?\turborepo-missing-probe").join(program))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Command::new(program)
+                    }
+                }
+            }
+        } else {
+            Command::new(program)
+        };
+        self.apply_to(&mut command);
+        command
     }
 }
 
@@ -1793,5 +1925,83 @@ mod tests {
 
         assert_eq!(program, pnpm_cmd.into_os_string());
         assert!(args.is_empty());
+    }
+
+    #[test]
+    fn probe_env_var_os_prefers_managed_overrides() {
+        let empty = ProbeEnv::default();
+        assert!(empty.is_empty());
+        assert!(empty.path().is_none());
+        assert!(empty.trusted_bin().is_none());
+
+        let env = ProbeEnv::from_managed_overrides([
+            ("CARGO_HOME".to_string(), "/managed/cargo".to_string()),
+            ("RUSTUP_TOOLCHAIN".to_string(), "1.99.0-host".to_string()),
+        ]);
+        assert!(!env.is_empty());
+        assert_eq!(
+            env.var_os("CARGO_HOME").as_deref(),
+            Some(std::ffi::OsStr::new("/managed/cargo"))
+        );
+        assert_eq!(
+            env.var_os("RUSTUP_TOOLCHAIN").as_deref(),
+            Some(std::ffi::OsStr::new("1.99.0-host"))
+        );
+        assert_ne!(
+            std::env::var_os("CARGO_HOME").as_deref(),
+            Some(std::ffi::OsStr::new("/managed/cargo"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_env_resolves_managed_path_and_passes_vars_without_mutating_process_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let managed_bin = tempdir.path().join("managed-bin");
+        std::fs::create_dir(&managed_bin).unwrap();
+        let probe = managed_bin.join("probe-tool");
+        std::fs::write(
+            &probe,
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$0\" \"$MANAGED_PROBE_SENTINEL\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = std::env::join_paths([
+            managed_bin.as_path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap()
+        .into_string()
+        .unwrap();
+        let env = ProbeEnv::from_managed_overrides([
+            ("PATH".to_string(), path),
+            ("MANAGED_PROBE_SENTINEL".to_string(), "ok-42".to_string()),
+        ]);
+
+        assert_eq!(env.trusted_bin(), Some(managed_bin.as_path()));
+        assert_eq!(env.which("probe-tool", tempdir.path()).unwrap(), probe);
+        assert!(std::env::var_os("MANAGED_PROBE_SENTINEL").is_none());
+
+        let output = env.command("probe-tool", tempdir.path()).output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.trim(), format!("{}|ok-42", probe.display()));
+        assert!(std::env::var_os("MANAGED_PROBE_SENTINEL").is_none());
+
+        let empty_dir = tempdir.path().join("empty-bin");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let restricted = ProbeEnv::from_managed_overrides([(
+            "PATH".to_string(),
+            empty_dir.to_string_lossy().into_owned(),
+        )]);
+        let err = restricted
+            .command("sh", tempdir.path())
+            .output()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }

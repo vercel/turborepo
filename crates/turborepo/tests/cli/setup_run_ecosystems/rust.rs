@@ -150,6 +150,27 @@ fn rust_setup_then_plain_run_uses_the_locked_toolchain_without_host_rust() {
     for probe in ["cargo metadata --format-version 1", "rustc -vV"] {
         assert!(calls.contains(probe), "{probe}: {calls}");
     }
+    // Host RUSTUP_TOOLCHAIN and a host CARGO_HOME with an external config must
+    // not leak into managed Cargo task hashes or disable Cargo task caching.
+    let host_cargo_home = journey.owned.home().join("host-cargo-home");
+    fs::create_dir(&host_cargo_home).unwrap();
+    fs::write(host_cargo_home.join("config.toml"), "[net]\nretry = 2\n").unwrap();
+    let dry_hash = |env: &[(&str, &str)]| -> serde_json::Value {
+        let (code, text) = journey.turbo_with("", &["run", "build", "--dry=json"], env);
+        assert_eq!(code, 0, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let clean = dry_hash(&[]);
+    let poisoned = dry_hash(&[
+        ("RUSTUP_TOOLCHAIN", "nightly-poisoned"),
+        ("CARGO_HOME", host_cargo_home.to_str().unwrap()),
+    ]);
+    assert_eq!(clean["tasks"][0]["hash"], poisoned["tasks"][0]["hash"]);
+    assert_eq!(
+        clean["tasks"][0]["environmentVariables"]["specified"]["env"],
+        poisoned["tasks"][0]["environmentVariables"]["specified"]["env"]
+    );
+    journey.calls();
     // Commands that discover the repository without tasks activate them too.
     journey.discovers_managed("cargo metadata");
     journey.pinned_cli_needs_upgrade();

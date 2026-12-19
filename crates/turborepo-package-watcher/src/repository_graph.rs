@@ -14,7 +14,7 @@ use turborepo_repository::{
     },
     package_graph::{self, PackageGraphBuilder},
     package_json::PackageJson,
-    toolchain::ToolchainId,
+    toolchain::{ProbeEnv, ToolchainId},
 };
 
 #[derive(Clone, Default)]
@@ -23,6 +23,7 @@ pub struct RepositoryGraphFeatures {
     // Compatibility for load_root_package_json -> configure callers. Explicit
     // run/watch paths move the observation directly instead. Each load revalidates.
     loaded_plans: Arc<Mutex<HashMap<AbsoluteSystemPathBuf, ContributorPlan>>>,
+    probe_env: ProbeEnv,
 }
 
 impl std::fmt::Debug for RepositoryGraphFeatures {
@@ -44,7 +45,23 @@ impl RepositoryGraphFeatures {
         Self {
             registry: Registry::from_flags(&flags),
             loaded_plans: Default::default(),
+            probe_env: ProbeEnv::default(),
         }
+    }
+
+    pub fn with_probe_env(mut self, probe_env: ProbeEnv) -> Self {
+        self.probe_env = probe_env;
+        self
+    }
+
+    pub fn probe_env(&self) -> &ProbeEnv {
+        &self.probe_env
+    }
+
+    /// Rebuilds the feature set for `future_flags` while preserving the
+    /// managed-tool probe environment across watch reloads.
+    pub fn with_future_flags(&self, future_flags: &turborepo_turbo_json::FutureFlags) -> Self {
+        Self::new(future_flags).with_probe_env(self.probe_env.clone())
     }
 
     pub fn cargo_enabled(&self) -> bool {
@@ -112,13 +129,16 @@ impl RepositoryGraphFeatures {
         builder: PackageGraphBuilder<'a, T>,
         plan: &ContributorPlan,
     ) -> PackageGraphBuilder<'a, T> {
-        builder.with_bootstrap_plan(plan)
+        builder
+            .with_probe_env(self.probe_env.clone())
+            .with_bootstrap_plan(plan)
     }
 
     pub fn configure<'a, T>(
         &self,
         builder: PackageGraphBuilder<'a, T>,
     ) -> PackageGraphBuilder<'a, T> {
+        let builder = builder.with_probe_env(self.probe_env.clone());
         let plans = self
             .loaded_plans
             .lock()
@@ -367,5 +387,34 @@ mod tests {
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
+    }
+
+    #[test]
+    fn with_future_flags_preserves_probe_env() {
+        let probe_env = ProbeEnv::from_managed_overrides([
+            ("PATH".to_string(), "/managed/bin:/usr/bin".to_string()),
+            ("CARGO_HOME".to_string(), "/managed/cargo".to_string()),
+        ]);
+        let initial = RepositoryGraphFeatures::new(&FutureFlags {
+            experimental_cargo_workspaces: true,
+            ..FutureFlags::default()
+        })
+        .with_probe_env(probe_env);
+
+        let reloaded = initial.with_future_flags(&FutureFlags {
+            experimental_go_workspaces: true,
+            ..FutureFlags::default()
+        });
+
+        assert!(!reloaded.cargo_enabled());
+        assert!(reloaded.go_enabled());
+        assert_eq!(
+            reloaded.probe_env().get("CARGO_HOME"),
+            Some("/managed/cargo")
+        );
+        assert_eq!(
+            reloaded.probe_env().trusted_bin(),
+            Some(std::path::Path::new("/managed/bin"))
+        );
     }
 }

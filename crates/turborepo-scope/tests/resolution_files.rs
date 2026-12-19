@@ -147,6 +147,7 @@ async fn changed_packages(
     let mut builder = PackageGraph::builder_optional(root, root_package_json);
     for contributor in plan.contributors(ContributorOptions {
         resolve_external_dependencies: false,
+        ..ContributorOptions::default()
     }) {
         builder = builder.with_contributor(contributor);
     }

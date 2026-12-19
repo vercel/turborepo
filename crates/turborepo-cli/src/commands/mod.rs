@@ -122,14 +122,14 @@ impl CommandBase {
     }
 
     pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
-        let managed = managed::activate(self)?;
+        let managed = managed::select(self)?;
         let mut input = self.run_builder_input()?;
         input.managed_environment = managed;
         Ok(input)
     }
 
     pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
-        let managed = managed::activate_for_discovery(self)?;
+        let managed = managed::select_for_discovery(self)?;
         let mut input = self.run_builder_input()?;
         input.managed_environment = managed;
         Ok(input)

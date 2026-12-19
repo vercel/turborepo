@@ -445,8 +445,9 @@ impl WatchTaskSelection<'_> {
 }
 
 impl WatchClient {
-    /// `base.managed_environment` is the startup selection, already activated
-    /// for turbo's own probes; `select_managed` reselects for each rerun.
+    /// `base.managed_environment` is the startup selection; `select_managed`
+    /// reselects for each rerun. Managed-tool variables are passed onto each
+    /// probe's `Command` rather than written to the process environment.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
@@ -520,11 +521,17 @@ impl WatchClient {
             source,
             scm,
         ));
-        // The watcher builds its own graph and must enable the same ecosystems.
+        // The watcher builds its own graph and must enable the same ecosystems
+        // and managed-tool probe overrides.
+        let probe_env = match &base.managed_environment {
+            Some(tools) => tools.probe_env().map_err(run::Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
         let graph_features =
             turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
                 &base.opts.future_flags,
-            );
+            )
+            .with_probe_env(probe_env);
         let package_changes_watcher = PackageChangesWatcher::new(
             base.repo_root.clone(),
             watcher.source(),
