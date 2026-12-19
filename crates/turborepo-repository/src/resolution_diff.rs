@@ -114,12 +114,6 @@ mod test {
             ToolchainId::new("gleam")
         }
 
-        fn resolution_diff(&self) -> Option<Arc<dyn ResolutionDiff>> {
-            Some(Arc::new(GleamResolutionDiff {
-                domain: self.domain.clone(),
-            }))
-        }
-
         fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
             Box::pin(async move {
                 let app = DiscoveredPackage::package(
@@ -175,7 +169,10 @@ mod test {
                             ),
                         ],
                     },
-                )))
+                ))
+                .with_resolution_diff(Arc::new(GleamResolutionDiff {
+                    domain: self.domain.clone(),
+                })))
             })
         }
 

@@ -3356,10 +3356,6 @@ impl ResolutionDiff for UvResolutionDiff {
 }
 
 impl RepositoryContributor for UvContributor {
-    fn resolution_diff(&self) -> Option<Arc<dyn ResolutionDiff>> {
-        Some(Arc::new(UvResolutionDiff))
-    }
-
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
             turborepo_rayon_compat::block_in_place(|| static_package_dependencies(&self.repo_root))
@@ -3701,7 +3697,8 @@ fn assemble_uv_contribution(
     Ok(DiscoveredPackages::new(discovered, workspace_roots)
         .with_external_resolution(resolution)
         .with_change_observation(change_observation)
-        .with_prune_domain(Arc::new(prune_domain)))
+        .with_prune_domain(Arc::new(prune_domain))
+        .with_resolution_diff(Arc::new(UvResolutionDiff)))
 }
 
 #[cfg(test)]
@@ -3778,15 +3775,11 @@ mod test {
             ToolchainId::PYTHON
         }
 
-        fn resolution_diff(&self) -> Option<Arc<dyn ResolutionDiff>> {
-            Some(Arc::new(UvResolutionDiff))
-        }
-
         fn discover_packages(&self) -> toolchain::DiscoverPackagesFuture<'_> {
             Box::pin(async move {
                 let workspace = discover_workspace_from_manifests(&self.root, false)
                     .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-                assemble_uv_contribution(
+                Ok(assemble_uv_contribution(
                     &self.root,
                     workspace,
                     Some(self.metadata.clone()),
@@ -3794,7 +3787,8 @@ mod test {
                     None,
                     vec![WorkspaceRoot::new("uv", self.root.clone())],
                     || Err("fixture has no native toolchain identity".to_string()),
-                )
+                )?
+                .with_resolution_diff(Arc::new(UvResolutionDiff)))
             })
         }
 
@@ -3977,7 +3971,7 @@ mod test {
             || Err("no uv identity".to_string()),
         )
         .unwrap();
-        let (_, _, domains, _, _) = fallback.into_parts();
+        let (_, _, domains, _, _, _) = fallback.into_parts();
         let domain = &domains[0];
         assert!(matches!(
             domain.data(),
@@ -4020,15 +4014,11 @@ mod test {
                 ToolchainId::PYTHON
             }
 
-            fn resolution_diff(&self) -> Option<Arc<dyn ResolutionDiff>> {
-                Some(Arc::new(UvResolutionDiff))
-            }
-
             fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
                 Box::pin(async move {
                     let workspace = discover_workspace_from_manifests(&self.root, false)
                         .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-                    assemble_uv_contribution(
+                    Ok(assemble_uv_contribution(
                         &self.root,
                         workspace,
                         None,
@@ -4039,7 +4029,8 @@ mod test {
                         )),
                         vec![WorkspaceRoot::new("uv", self.root.clone())],
                         || Err("fixture has no native toolchain identity".to_string()),
-                    )
+                    )?
+                    .with_resolution_diff(Arc::new(UvResolutionDiff)))
                 })
             }
 

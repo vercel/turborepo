@@ -1920,10 +1920,6 @@ impl ResolutionDiff for CargoResolutionDiff {
 }
 
 impl RepositoryContributor for CargoContributor {
-    fn resolution_diff(&self) -> Option<Arc<dyn ResolutionDiff>> {
-        Some(Arc::new(CargoResolutionDiff))
-    }
-
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
             turborepo_rayon_compat::block_in_place(|| static_package_dependencies(&self.repo_root))
@@ -2212,7 +2208,8 @@ impl RepositoryContributor for CargoContributor {
             Ok(DiscoveredPackages::new(packages, workspace_roots)
                 .with_external_resolution(resolution)
                 .with_change_observation(change_observation)
-                .with_prune_domain(Arc::new(prune_domain)))
+                .with_prune_domain(Arc::new(prune_domain))
+                .with_resolution_diff(Arc::new(CargoResolutionDiff)))
         })
     }
 
@@ -5228,7 +5225,7 @@ release: 1.96.0-nightly\n",
         let (_tmp, root) = tempdir_root();
         write_fixture_workspace(&root);
         std::fs::remove_file(root.join_component(CARGO_LOCK).as_std_path()).unwrap();
-        let (packages, _, resolutions, _, prune_domains) = CargoContributor::new(root)
+        let (packages, _, resolutions, _, prune_domains, _) = CargoContributor::new(root)
             .discover_packages()
             .await
             .unwrap()
@@ -5253,7 +5250,7 @@ release: 1.96.0-nightly\n",
     }
 
     async fn assert_cargo_lockfile_fallback(root: &AbsoluteSystemPathBuf, original_lock: &str) {
-        let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
+        let (packages, _, resolutions, _, _, _) = CargoContributor::new(root.clone())
             .discover_packages()
             .await
             .unwrap()
@@ -5340,7 +5337,7 @@ release: 1.96.0-nightly\n",
         let toolchain = CargoContributor::new(root.clone());
         assert_eq!(toolchain.id(), ToolchainId::RUST);
 
-        let (packages, roots, resolutions, changes, prune_domains) =
+        let (packages, roots, resolutions, changes, prune_domains, _) =
             toolchain.discover_packages().await.unwrap().into_parts();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].kind(), "cargo");
@@ -5484,7 +5481,7 @@ version = "0.1.0"
 "#,
         );
 
-        let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
+        let (packages, _, resolutions, _, _, _) = CargoContributor::new(root.clone())
             .discover_packages()
             .await
             .unwrap()
@@ -5513,7 +5510,7 @@ version = "0.1.0"
     async fn test_cargo_toolchain_empty_without_manifest() {
         let (_tmp, root) = tempdir_root();
         let toolchain = CargoContributor::new(root);
-        let (packages, roots, resolutions, changes, prune_domains) =
+        let (packages, roots, resolutions, changes, prune_domains, _) =
             toolchain.discover_packages().await.unwrap().into_parts();
         assert!(packages.is_empty());
         assert!(roots.is_empty());
@@ -5528,7 +5525,7 @@ version = "0.1.0"
         write(&root, &["Cargo.toml"], "[workspace]\nmembers = []\n");
 
         let toolchain = CargoContributor::new(root);
-        let (packages, roots, resolutions, changes, prune_domains) =
+        let (packages, roots, resolutions, changes, prune_domains, _) =
             toolchain.discover_packages().await.unwrap().into_parts();
         assert!(packages.is_empty());
         assert_eq!(roots.len(), 1);

@@ -221,6 +221,7 @@ pub struct DiscoveredPackages {
     external_resolutions: Vec<ExternalResolutionDomain>,
     change_observations: Vec<ChangeObservation>,
     prune_domains: Vec<Arc<dyn PruneDomain>>,
+    resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
 }
 
 pub type DiscoveredPackagesParts = (
@@ -229,6 +230,7 @@ pub type DiscoveredPackagesParts = (
     Vec<ExternalResolutionDomain>,
     Vec<ChangeObservation>,
     Vec<Arc<dyn PruneDomain>>,
+    Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
 );
 
 impl DiscoveredPackages {
@@ -261,6 +263,7 @@ impl DiscoveredPackages {
             external_resolutions: Vec::new(),
             change_observations: Vec::new(),
             prune_domains: Vec::new(),
+            resolution_diffs: Vec::new(),
         }
     }
 
@@ -279,6 +282,15 @@ impl DiscoveredPackages {
         self
     }
 
+    /// Supply this producer's comparison of its own changed resolution file.
+    pub fn with_resolution_diff(
+        mut self,
+        diff: Arc<dyn crate::resolution_diff::ResolutionDiff>,
+    ) -> Self {
+        self.resolution_diffs.push(diff);
+        self
+    }
+
     pub fn packages(&self) -> &[DiscoveredPackage] {
         &self.packages
     }
@@ -294,6 +306,7 @@ impl DiscoveredPackages {
             self.external_resolutions,
             self.change_observations,
             self.prune_domains,
+            self.resolution_diffs,
         )
     }
 }
@@ -658,11 +671,6 @@ pub trait RepositoryContributor: Send + Sync {
     /// dependency knowledge.
     fn discover_static_dependencies(&self) -> DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async { Ok(None) })
-    }
-
-    /// This contributor's comparison of its own changed resolution file.
-    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
-        None
     }
 }
 

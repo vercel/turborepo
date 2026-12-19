@@ -926,6 +926,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             native_task_observations: Vec::new(),
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
+            native_resolution_diffs: Vec::new(),
             root_package_json: self.root_package_json.clone(),
             lockfile: self.lockfile.clone(),
             load_lockfile: self.load_lockfile,
@@ -955,6 +956,7 @@ struct BuildState<'a, S, T> {
     native_task_observations: Vec<crate::native_tasks::NativeTaskObservation>,
     native_change_observations: Vec<crate::change_knowledge::ChangeObservation>,
     native_prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>>,
+    native_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// The root `package.json`, absent for a pure Cargo workspace. See
     /// [`PackageGraphBuilder::root_package_json`].
     root_package_json: Option<PackageJson>,
@@ -1254,6 +1256,7 @@ where
             native_task_observations: Vec::new(),
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
+            native_resolution_diffs: Vec::new(),
             lockfile: lockfile.map(Arc::from),
             load_lockfile,
             package_manager: None,
@@ -1440,8 +1443,14 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         for (id, observation) in contributor_outputs {
             match observation {
                 ContributorObservation::Full(output) => {
-                    let (packages, roots, external_resolutions, changes, prune_domains) =
-                        output.into_parts();
+                    let (
+                        packages,
+                        roots,
+                        external_resolutions,
+                        changes,
+                        prune_domains,
+                        resolution_diffs,
+                    ) = output.into_parts();
                     // Mark every contributor-supplied resolution domain at
                     // collection: core's own lockfile pipeline (which appends
                     // the JavaScript domain during assembly) is the only other
@@ -1454,6 +1463,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                     }
                     self.native_change_observations.extend(changes);
                     self.native_prune_domains.extend(prune_domains);
+                    self.native_resolution_diffs.extend(resolution_diffs);
                     workspace_roots.extend(
                         roots
                             .into_iter()
@@ -1548,6 +1558,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -1570,6 +1581,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -1592,10 +1604,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             native_relationships: _,
             native_external_resolutions: _,
             native_task_observations,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             javascript,
-            extra_contributors,
             repo_root,
             ..
         } = self;
@@ -1734,10 +1746,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             task_contract_knowledge,
             change_knowledge,
             prune_knowledge,
-            resolution_diffs: extra_contributors
-                .iter()
-                .filter_map(|contributor| contributor.resolution_diff())
-                .collect(),
+            resolution_diffs: native_resolution_diffs,
             // Single-package construction is always eager: every contributor
             // was fully discovered, so no scope is inventory-only.
             unloaded_scopes: BTreeMap::new(),
@@ -1971,6 +1980,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             load_lockfile,
             javascript,
@@ -1992,6 +2002,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -2108,8 +2119,8 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
-            extra_contributors,
             unloaded_scopes,
             ..
         } = self;
@@ -2212,10 +2223,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             task_contract_knowledge,
             change_knowledge,
             prune_knowledge,
-            resolution_diffs: extra_contributors
-                .iter()
-                .filter_map(|contributor| contributor.resolution_diff())
-                .collect(),
+            resolution_diffs: native_resolution_diffs,
             unloaded_scopes,
         })
     }
