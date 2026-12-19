@@ -694,6 +694,7 @@ mod test {
             repo_root,
             "1.0.0",
             ColorConfig::new(false),
+            crate::Env::default(),
         );
 
         let err = link::link(&mut base, None, false, true).await.unwrap_err();

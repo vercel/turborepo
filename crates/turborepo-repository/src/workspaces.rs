@@ -38,11 +38,27 @@ pub struct WorkspaceGlobs {
     validated_exclusions: Vec<ValidatedGlob>,
 }
 
-// Inference and discovery often compile the same pattern lists independently.
-// Retain at most one successful result, keyed by exact constructor inputs, not
-// repository paths or mtimes. Configuration is still read on every call and no
-// discovered paths, symlink resolutions, or containment decisions are cached.
-static LAST_WORKSPACE_GLOBS: Mutex<Option<Arc<WorkspaceGlobs>>> = Mutex::new(None);
+/// Compiled workspace globs, keyed by the exact pattern lists they came from.
+///
+/// Inference and discovery often compile the same pattern lists independently.
+/// Retains at most one successful result, keyed by exact constructor inputs,
+/// not repository paths or mtimes. Configuration is still read on every call
+/// and no discovered paths, symlink resolutions, or containment decisions are
+/// cached.
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceGlobsCache {
+    last: Mutex<Option<Arc<WorkspaceGlobs>>>,
+}
+
+impl WorkspaceGlobsCache {
+    pub(crate) fn workspace_globs(
+        &self,
+        inclusions: Vec<String>,
+        exclusions: Vec<String>,
+    ) -> Result<WorkspaceGlobs, Error> {
+        WorkspaceGlobs::compile_cached(inclusions, exclusions, &self.last)
+    }
+}
 
 impl Error {
     pub fn invalid_glob(fixed: String, err: wax::BuildError) -> Self {
@@ -109,13 +125,14 @@ fn compile_directory_globs(raw: &[String]) -> Result<Any<'static>, Error> {
 
 impl WorkspaceGlobs {
     pub fn new<S: Into<String>>(inclusions: Vec<S>, exclusions: Vec<S>) -> Result<Self, Error> {
-        Self::compile_cached(
+        Self::compile(
             inclusions.into_iter().map(Into::into).collect(),
             exclusions.into_iter().map(Into::into).collect(),
-            &LAST_WORKSPACE_GLOBS,
         )
     }
 
+    /// The same compilation as [`WorkspaceGlobs::new`], reusing `cache`'s last
+    /// result when the two pattern lists match it exactly.
     fn compile_cached(
         raw_inclusions: Vec<String>,
         raw_exclusions: Vec<String>,
@@ -422,24 +439,37 @@ mod test {
 
     #[test]
     fn matcher_reuse_does_not_cache_workspace_configuration() {
-        use crate::package_manager::PackageManager;
+        use crate::{package_manager::PackageManager, repo_files::RepoFiles};
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let manifest = root.join_component("package.json");
         manifest
             .create_with_contents(r#"{"workspaces":["packages/*"]}"#)
             .unwrap();
-        let first = PackageManager::Npm.get_workspace_globs(&root).unwrap();
+        let repo_files = RepoFiles::new();
+        let first = PackageManager::Npm
+            .get_workspace_globs(&root, &repo_files)
+            .unwrap();
         assert_eq!(first.raw_inclusions, vec!["packages/*"]);
         manifest
             .create_with_contents(r#"{"workspaces":["apps/*"]}"#)
             .unwrap();
-        let second = PackageManager::Npm.get_workspace_globs(&root).unwrap();
+        let second = PackageManager::Npm
+            .get_workspace_globs(&root, &repo_files)
+            .unwrap();
         assert_eq!(second.raw_inclusions, vec!["apps/*"]);
         manifest.create_with_contents("{").unwrap();
-        assert!(PackageManager::Npm.get_workspace_globs(&root).is_err());
+        assert!(
+            PackageManager::Npm
+                .get_workspace_globs(&root, &repo_files)
+                .is_err()
+        );
         manifest.remove_file().unwrap();
-        assert!(PackageManager::Npm.get_workspace_globs(&root).is_err());
+        assert!(
+            PackageManager::Npm
+                .get_workspace_globs(&root, &repo_files)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]

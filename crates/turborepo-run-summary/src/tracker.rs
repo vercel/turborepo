@@ -21,11 +21,11 @@ use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::SCM;
 use turborepo_task_id::TaskId;
-use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo, RunOptsInfo};
+use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo};
 use turborepo_ui::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
 
 use crate::{
-    GlobalHashSummary, SCMState, TaskTracker,
+    GlobalHashSummary, SCMState, SummaryConfig, TaskTracker,
     execution::{ExecutionSummary, ExecutionTracker, TaskState},
     observability::Handle as ObservabilityHandle,
     task::{SinglePackageTaskSummary, TaskSummary},
@@ -62,16 +62,13 @@ enum RunType {
     DryJson,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct RunSummary<'a> {
     id: Ksuid,
     version: String,
     turbo_version: &'static str,
     monorepo: bool,
-    #[serde(rename = "globalCacheInputs")]
     global_hash_summary: GlobalHashSummary<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     execution: Option<ExecutionSummary<'a>>,
     packages: Vec<&'a PackageName>,
     env_mode: EnvMode,
@@ -79,14 +76,68 @@ pub struct RunSummary<'a> {
     tasks: Vec<TaskSummary>,
     user: String,
     scm: SCMState,
-    #[serde(skip)]
     repo_root: &'a AbsoluteSystemPath,
-    #[serde(skip)]
     should_save: bool,
-    #[serde(skip)]
     run_type: RunType,
-    #[serde(skip)]
     observability_handle: Option<ObservabilityHandle>,
+}
+
+/// How a run summary appears in JSON.
+///
+/// One declaration serves both repository shapes. A monorepo lists its
+/// packages; a single package lists none, and names each task without a
+/// package prefix, so [`SinglePackageRunSummary`] differs only in the task list
+/// it renders.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunSummaryJson<'a, T> {
+    id: &'a Ksuid,
+    version: &'a str,
+    turbo_version: &'a str,
+    monorepo: bool,
+    #[serde(rename = "globalCacheInputs")]
+    global_hash_summary: &'a GlobalHashSummary<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<&'a ExecutionSummary<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packages: Option<Vec<&'a PackageName>>,
+    env_mode: EnvMode,
+    framework_inference: bool,
+    tasks: Vec<T>,
+    user: &'a str,
+    scm: &'a SCMState,
+}
+
+impl<'a> RunSummary<'a> {
+    /// This summary in the JSON shape, with the task list and package list the
+    /// caller renders.
+    fn json<'b, T>(
+        &'b self,
+        tasks: Vec<T>,
+        packages: Option<Vec<&'b PackageName>>,
+    ) -> RunSummaryJson<'b, T> {
+        RunSummaryJson {
+            id: &self.id,
+            version: &self.version,
+            turbo_version: self.turbo_version,
+            monorepo: self.monorepo,
+            global_hash_summary: &self.global_hash_summary,
+            execution: self.execution.as_ref(),
+            packages,
+            env_mode: self.env_mode,
+            framework_inference: self.framework_inference,
+            tasks,
+            user: &self.user,
+            scm: &self.scm,
+        }
+    }
+}
+
+impl<'a> Serialize for RunSummary<'a> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.json(self.tasks.iter().collect(), Some(self.packages.clone()))
+            .serialize(serializer)
+    }
 }
 
 /// We use this to track the run, so it's constructed before the run.
@@ -151,34 +202,33 @@ impl RunTracker {
     #[tracing::instrument(skip(
         repo_root,
         package_inference_root,
-        run_opts,
+        summary,
         packages,
         global_hash_summary,
         task_factory,
     ))]
-    pub async fn to_summary<'a, E, H, R>(
+    pub async fn to_summary<'a, E, H>(
         self,
         repo_root: &'a AbsoluteSystemPath,
         package_inference_root: Option<&'a AnchoredSystemPath>,
         exit_code: i32,
         end_time: DateTime<Local>,
-        run_opts: &'a R,
+        summary: &SummaryConfig,
         packages: &'a HashSet<PackageName>,
         global_hash_summary: GlobalHashSummary<'a>,
         global_env_mode: EnvMode,
-        task_factory: TaskSummaryFactory<'a, E, H, R>,
+        task_factory: TaskSummaryFactory<'a, E, H>,
         env_at_execution_start: &EnvironmentVariableMap,
         scm: &SCM,
     ) -> Result<RunSummary<'a>, Error>
     where
         E: EngineInfo + Sync,
         H: HashTrackerInfo + Sync,
-        R: RunOptsInfo + Sync,
     {
-        let single_package = run_opts.single_package();
-        let should_save = run_opts.summarize().is_some();
+        let single_package = summary.single_package;
+        let should_save = summary.should_save;
 
-        let run_type = match run_opts.dry_run() {
+        let run_type = match summary.dry_run {
             None => RunType::Real,
             Some(DryRunMode::Json) => RunType::DryJson,
             Some(DryRunMode::Text) => RunType::DryText,
@@ -228,7 +278,7 @@ impl RunTracker {
             packages: packages.iter().sorted().collect(),
             execution: Some(execution_summary),
             env_mode: global_env_mode,
-            framework_inference: run_opts.framework_inference(),
+            framework_inference: summary.framework_inference,
             tasks,
             global_hash_summary,
             scm: scm_state,
@@ -244,7 +294,7 @@ impl RunTracker {
     #[tracing::instrument(skip(
         pkg_dep_graph,
         ui,
-        run_opts,
+        summary,
         packages,
         global_hash_summary,
         engine,
@@ -253,14 +303,14 @@ impl RunTracker {
         scm,
     ))]
     #[expect(clippy::too_many_arguments)]
-    pub async fn finish<'a, E, H, R>(
+    pub async fn finish<'a, E, H>(
         self,
         exit_code: i32,
         pkg_dep_graph: &PackageGraph,
         ui: ColorConfig,
         repo_root: &'a AbsoluteSystemPath,
         package_inference_root: Option<&AnchoredSystemPath>,
-        run_opts: &'a R,
+        summary: &SummaryConfig,
         packages: &'a HashSet<PackageName>,
         global_hash_summary: GlobalHashSummary<'a>,
         global_env_mode: EnvMode,
@@ -274,7 +324,6 @@ impl RunTracker {
     where
         E: EngineInfo + Sync,
         H: HashTrackerInfo + Sync,
-        R: RunOptsInfo + Sync,
     {
         let end_time = Local::now();
 
@@ -282,9 +331,7 @@ impl RunTracker {
         // skip the expensive TaskSummary construction, SCMState::get (a git
         // subprocess), and full RunSummary assembly. We only need execution
         // stats and failed task identification for terminal output.
-        if run_opts.dry_run().is_none()
-            && run_opts.summarize().is_none()
-            && self.observability_handle.is_none()
+        if summary.dry_run.is_none() && !summary.should_save && self.observability_handle.is_none()
         {
             let summary_state = self.execution_tracker.finish().await?;
 
@@ -320,7 +367,7 @@ impl RunTracker {
             engine,
             hash_tracker,
             env_at_execution_start,
-            run_opts,
+            summary,
             global_env_mode,
             external_deps_hashes,
         );
@@ -331,7 +378,7 @@ impl RunTracker {
                 package_inference_root,
                 exit_code,
                 end_time,
-                run_opts,
+                summary,
                 packages,
                 global_hash_summary,
                 global_env_mode,
@@ -351,51 +398,38 @@ impl RunTracker {
     }
 }
 
-// This is an exact copy of RunSummary, but the JSON tags are structured
-// for rendering a single-package run of turbo. Notably, we want to always omit
-// packages since there is no concept of packages in a single-workspace repo.
-// This struct exists solely for the purpose of serializing to JSON and should
-// not be used anywhere else.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+/// A single package's run summary, rendered as a view of [`RunSummary`].
+///
+/// It exists solely for serializing to JSON: a single-workspace repo has no
+/// concept of packages, and a task is named without its package, so this view
+/// leaves the package list out and shortens each task id. Every other value
+/// comes from the run summary itself.
 pub struct SinglePackageRunSummary<'a> {
-    id: Ksuid,
-    version: &'a str,
-    turbo_version: &'a str,
-    monorepo: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    execution: Option<&'a ExecutionSummary<'a>>,
-    #[serde(rename = "globalCacheInputs")]
-    global_hash_summary: &'a GlobalHashSummary<'a>,
-    env_mode: EnvMode,
-    framework_inference: bool,
+    summary: &'a RunSummary<'a>,
     tasks: Vec<SinglePackageTaskSummary>,
-    user: &'a str,
-    pub scm: &'a SCMState,
 }
 
-impl<'a> From<&'a RunSummary<'a>> for SinglePackageRunSummary<'a> {
-    fn from(run_summary: &'a RunSummary<'a>) -> Self {
-        let mut tasks = run_summary
+impl<'a> SinglePackageRunSummary<'a> {
+    /// The single-package view of a run summary.
+    ///
+    /// The caller renders a summary after [`RunSummary::normalize`], which
+    /// sorts the tasks, so the view keeps the order it is given.
+    pub fn new(summary: &'a RunSummary<'a>) -> Self {
+        let tasks = summary
             .tasks
             .iter()
             .cloned()
             .map(SinglePackageTaskSummary::from)
-            .collect::<Vec<_>>();
-        tasks.sort_by(|t1, t2| t1.task_id.cmp(&t2.task_id));
-        SinglePackageRunSummary {
-            id: run_summary.id,
-            version: &run_summary.version,
-            turbo_version: run_summary.turbo_version,
-            monorepo: run_summary.monorepo,
-            execution: run_summary.execution.as_ref(),
-            global_hash_summary: &run_summary.global_hash_summary,
-            env_mode: run_summary.env_mode,
-            framework_inference: run_summary.framework_inference,
-            tasks,
-            user: &run_summary.user,
-            scm: &run_summary.scm,
-        }
+            .collect();
+        Self { summary, tasks }
+    }
+}
+
+impl Serialize for SinglePackageRunSummary<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.summary
+            .json(self.tasks.iter().collect(), None)
+            .serialize(serializer)
     }
 }
 
@@ -498,7 +532,7 @@ impl<'a> RunSummary<'a> {
             if self.monorepo {
                 write_pretty_json(&mut writer, &*self)?;
             } else {
-                let summary = SinglePackageRunSummary::from(&*self);
+                let summary = SinglePackageRunSummary::new(&*self);
                 write_pretty_json(&mut writer, &summary)?;
             }
             writer.flush()?;
@@ -817,7 +851,7 @@ impl<'a> RunSummary<'a> {
             serde_json::to_string_pretty(&self)
         } else {
             // Deref coercion used to get an immutable reference from the mutable reference.
-            let monorepo_rsm = SinglePackageRunSummary::from(&*self);
+            let monorepo_rsm = SinglePackageRunSummary::new(&*self);
             serde_json::to_string_pretty(&monorepo_rsm)
         }?;
         // Go produces an extra newline at the end of the JSON
@@ -899,7 +933,137 @@ fn write_pretty_json(writer: &mut impl Write, value: &impl Serialize) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use serde_json::json;
+    use turborepo_task_id::TaskId;
+    use turborepo_types::{HashTrackerCacheHitMetadata, TaskDefinition};
+
     use super::*;
+    use crate::{
+        GlobalEnvConfiguration, GlobalEnvVarSummary, TaskCacheSummary, TaskEnvConfiguration,
+        TaskEnvVarSummary, TaskSummaryTaskDefinition,
+        task::{SharedTaskSummary, TaskSummary},
+    };
+
+    fn task_summary() -> TaskSummary {
+        TaskSummary {
+            task_id: TaskId::new("pkg", "build"),
+            task: "build".to_string(),
+            package: "pkg".to_string(),
+            shared: SharedTaskSummary {
+                hash: Some(Arc::from("hash")),
+                hash_reason: None,
+                inputs: BTreeMap::new(),
+                hash_of_external_dependencies: String::new(),
+                cache: TaskCacheSummary::from(None::<HashTrackerCacheHitMetadata>),
+                command: "echo build".to_string(),
+                cli_arguments: Vec::new(),
+                outputs: None,
+                excluded_outputs: None,
+                log_file: None,
+                directory: Some("pkg".to_string()),
+                dependencies: Vec::new(),
+                dependents: Vec::new(),
+                with: Vec::new(),
+                resolved_task_definition: TaskSummaryTaskDefinition::from(TaskDefinition::default()),
+                expanded_outputs: Vec::new(),
+                framework: String::new(),
+                env_mode: EnvMode::Strict,
+                environment_variables: TaskEnvVarSummary {
+                    specified: TaskEnvConfiguration {
+                        env: Vec::new(),
+                        pass_through_env: None,
+                    },
+                    configured: Vec::new(),
+                    inferred: Vec::new(),
+                    pass_through: None,
+                },
+                execution: None,
+            },
+        }
+    }
+
+    fn single_package_summary(package: &PackageName) -> RunSummary<'_> {
+        RunSummary {
+            id: Ksuid::new(None, None),
+            version: RUN_SUMMARY_SCHEMA_VERSION.to_string(),
+            turbo_version: "2.0.0",
+            monorepo: false,
+            global_hash_summary: GlobalHashSummary {
+                root_key: "root-key",
+                files: BTreeMap::new(),
+                hash_of_external_dependencies: "",
+                hash_of_internal_dependencies: "",
+                environment_variables: GlobalEnvVarSummary {
+                    specified: GlobalEnvConfiguration {
+                        env: &[],
+                        pass_through_env: None,
+                    },
+                    configured: None,
+                    inferred: None,
+                    pass_through: None,
+                },
+                engines: None,
+            },
+            execution: None,
+            packages: vec![package],
+            env_mode: EnvMode::Strict,
+            framework_inference: true,
+            tasks: vec![task_summary()],
+            user: "user".to_string(),
+            scm: serde_json::from_value(json!({ "type": "git", "sha": null, "branch": null }))
+                .expect("scm state deserializes"),
+            repo_root: AbsoluteSystemPath::new(if cfg!(windows) { r"C:\repo" } else { "/repo" })
+                .expect("absolute path"),
+            should_save: false,
+            run_type: RunType::Real,
+            observability_handle: None,
+        }
+    }
+
+    #[test]
+    fn single_package_json_is_the_run_summary_viewed_without_packages() {
+        let package = PackageName::from("pkg");
+        let summary = single_package_summary(&package);
+
+        let monorepo = serde_json::to_value(&summary).expect("summary serializes");
+        let single = serde_json::to_value(SinglePackageRunSummary::new(&summary))
+            .expect("single package view serializes");
+        let (monorepo, single) = (
+            monorepo.as_object().expect("summary is an object"),
+            single.as_object().expect("view is an object"),
+        );
+
+        // Both shapes render one declaration, so the view may only differ where
+        // a single package does: it has no package list, and a task is named
+        // without its package. Any other difference means the shapes drifted.
+        assert!(
+            !single.contains_key("packages"),
+            "a single package lists none"
+        );
+        assert!(monorepo.contains_key("packages"));
+        for (key, value) in single {
+            if key == "tasks" {
+                continue;
+            }
+            assert_eq!(
+                monorepo.get(key),
+                Some(value),
+                "`{key}` must come from the run summary"
+            );
+        }
+        let mut keys: Vec<&String> = monorepo.keys().filter(|key| *key != "packages").collect();
+        keys.sort();
+        let mut view_keys: Vec<&String> = single.keys().collect();
+        view_keys.sort();
+        assert_eq!(view_keys, keys);
+
+        assert_eq!(single["tasks"][0]["taskId"], json!("build"));
+        assert_eq!(monorepo["tasks"][0]["taskId"], json!("pkg#build"));
+        assert_eq!(single["tasks"][0]["task"], monorepo["tasks"][0]["task"]);
+        assert_eq!(single["frameworkInference"], json!(true));
+    }
 
     #[test]
     fn pretty_json_preserves_terminator_bytes() {

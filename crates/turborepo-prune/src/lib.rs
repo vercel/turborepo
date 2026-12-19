@@ -35,6 +35,7 @@ use turborepo_repository::{
     package_json::PackageJson,
     package_manager::{PackageManager, npmrc::NpmRc},
     prune_knowledge::{PruneDomainId, PrunePlan},
+    repo_files::RepoFiles,
     task_contracts::PrunePackageMode,
 };
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -522,8 +523,9 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         }
 
         if let Some(package_manager) = prune.package_graph.package_manager() {
+            let repo_files = RepoFiles::new();
             for workspace_config_path in
-                package_manager.workspace_configuration_paths(&prune.root)?
+                package_manager.workspace_configuration_paths(&prune.root, &repo_files)?
             {
                 if rendered_workspace_config_path == Some(workspace_config_path) {
                     continue;

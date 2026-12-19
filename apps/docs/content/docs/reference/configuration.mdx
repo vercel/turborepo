@@ -326,22 +326,6 @@ Enabling this flag changes all task hashes. Existing cache entries are not reuse
 }
 ```
 
-#### `experimentalSetup`
-
-Default: `false`
-
-Enable experimental managed toolchains with [`turbo setup`](/docs/reference/setup), [`turbo exec`](/docs/reference/exec), [`turbo hook`](/docs/reference/hook), and [`turbo.lock`](/docs/core-concepts/managed-toolchains). It must be set in the root `turbo.json` or `turbo.jsonc`.
-
-When disabled, `turbo setup` and `turbo exec` exit with an error, the root [`setup`](#setup) key is rejected, the shell hook activates nothing, and managed commands ignore `turbo.lock`. When enabled, a repository with a root `turbo.lock` (or tools installed by `turbo setup --no-lock`) is managed. The `turbo.lock` schema is still experimental and may change.
-
-```jsonc title="./turbo.json"
-{
-  "futureFlags": {
-    "experimentalSetup": true,
-  },
-}
-```
-
 #### `errorsOnlyShowHash`
 
 Default: `false`
@@ -663,23 +647,6 @@ When enabled, existing top-level keys are moved under `global` with these rename
   contributing to the global hash. This allows individual tasks to exclude
   specific global files via negation globs.
 </Callout>
-
-### `setup`
-
-```jsonc title="./turbo.json"
-{
-  "futureFlags": {
-    "experimentalSetup": true,
-  },
-  "setup": {
-    "dependencies": "skip",
-  },
-}
-```
-
-Repository defaults for [`turbo setup`](/docs/reference/setup), such as tools-only setup, skipping a toolchain, choosing additional-tool registries or dependency install order, downloading from mirrors, or declaring [additional tools](/docs/reference/additional-tools). Requires [`futureFlags.experimentalSetup`](#experimentalsetup), and is only allowed in the root `turbo.json` or `turbo.jsonc`.
-
-[Visit the Setup policy reference to learn more](/docs/reference/setup-policy).
 
 ## Defining tasks
 

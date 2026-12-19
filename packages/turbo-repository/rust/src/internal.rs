@@ -12,6 +12,7 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageGraphBuilder, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
     package_manager,
+    repo_files::RepoFiles,
 };
 use turborepo_turbo_json::{
     RawTurboJson, TurboJson, TurboJsonPath, TurboJsonReader, load_from_path,
@@ -45,6 +46,7 @@ pub(crate) struct DirectLockfile {
     package_manager: package_manager::PackageManager,
     root_package_json: PackageJson,
     lockfile: DirectLockfileRead,
+    repo_files: RepoFiles,
 }
 
 impl DirectLockfile {
@@ -53,7 +55,9 @@ impl DirectLockfile {
         package_manager: &package_manager::PackageManager,
         package_json: &PackageJson,
     ) -> Self {
-        let lockfile = match package_manager.read_lockfile(workspace_root, package_json) {
+        let repo_files = RepoFiles::new();
+        let lockfile = package_manager.read_lockfile(workspace_root, package_json, &repo_files);
+        let lockfile = match lockfile {
             Ok(lockfile) => DirectLockfileRead::Loaded(lockfile),
             Err(package_manager::Error::LockfileMissing(_))
                 if matches!(
@@ -80,6 +84,7 @@ impl DirectLockfile {
             package_manager: package_manager.clone(),
             root_package_json: package_json.clone(),
             lockfile,
+            repo_files,
         }
     }
 
@@ -198,6 +203,7 @@ impl DirectLockfile {
                 &self.package_manager,
                 &self.root_package_json,
                 lockfile,
+                &self.repo_files,
             )
             .map_err(|error| error.to_string())
         } else {
@@ -355,7 +361,10 @@ impl Workspace {
         {
             // Unresolved JavaScript workspace globs can promote the inferred
             // mode, but must not erase an already recognized native workspace.
-            if detected.get_workspace_globs(&workspace_state.root).is_ok() {
+            if detected
+                .get_workspace_globs(&workspace_state.root, &RepoFiles::new())
+                .is_ok()
+            {
                 workspace_state.mode = WorkspaceType::MultiPackage;
             }
             javascript.package_manager = Ok(detected);

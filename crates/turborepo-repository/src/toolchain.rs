@@ -814,6 +814,7 @@ pub struct JavaScriptContributor<P> {
     /// root manifest's dependencies itself, and that rule needs each
     /// workspace's declared version — documented debt, see the module docs.
     workspace_manifests: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, PackageJson>>>,
+    repo_files: crate::repo_files::RepoFiles,
 }
 
 impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
@@ -830,6 +831,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             package_json_loader: Arc::new(FileSystemPackageJsonLoader),
             root_package_json,
             workspace_manifests: std::sync::Mutex::new(Arc::default()),
+            repo_files: crate::repo_files::RepoFiles::new(),
         }
     }
 
@@ -844,6 +846,11 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub(crate) fn with_repo_files(mut self, repo_files: crate::repo_files::RepoFiles) -> Self {
+        self.repo_files = repo_files;
+        self
     }
 
     pub(crate) fn with_package_json_loader(mut self, loader: Arc<dyn PackageJsonLoader>) -> Self {
@@ -882,8 +889,9 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         let package_manager = package_manager
             .clone()
             .with_resolved_nub_lockfile(&self.repo_root);
-        let link_workspace_packages = package_manager.link_workspace_packages(&self.repo_root);
-        let catalogs = package_manager.read_catalogs(&self.repo_root);
+        let link_workspace_packages =
+            package_manager.link_workspace_packages(&self.repo_root, &self.repo_files);
+        let catalogs = package_manager.read_catalogs(&self.repo_root, &self.repo_files);
         let relative_paths: Vec<AnchoredSystemPathBuf> = manifests
             .iter()
             .map(|(manifest_path, _)| {

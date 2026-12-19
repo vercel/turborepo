@@ -15,8 +15,11 @@ use std::sync::{Arc, OnceLock};
 use serde_json::{Map, Value};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
-use crate::toolchain::{
-    self, DiscoveredPackageScopes, DiscoveredScopeKind, RepositoryContributor, ToolchainId,
+use crate::{
+    repo_files::RepoFiles,
+    toolchain::{
+        self, DiscoveredPackageScopes, DiscoveredScopeKind, RepositoryContributor, ToolchainId,
+    },
 };
 
 /// A bootstrap failure, retaining the native diagnostic and its source.
@@ -181,6 +184,7 @@ pub enum RootObservationError {
 pub struct RepositoryBootstrap {
     registry: Registry,
     config_path: Option<AbsoluteSystemPathBuf>,
+    repo_files: RepoFiles,
 }
 
 impl RepositoryBootstrap {
@@ -188,11 +192,18 @@ impl RepositoryBootstrap {
         Self {
             registry,
             config_path: None,
+            repo_files: RepoFiles::new(),
         }
     }
 
     pub fn with_config_path(mut self, path: AbsoluteSystemPathBuf) -> Self {
         self.config_path = Some(path);
+        self
+    }
+
+    /// Share the calling invocation's parsed repository files.
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files;
         self
     }
 
@@ -202,8 +213,8 @@ impl RepositoryBootstrap {
         &self,
         root: &AbsoluteSystemPath,
     ) -> Result<RootObservation, RootObservationError> {
-        let (javascript, missing_javascript) = match javascript::JavaScriptBootstrap::observe(root)
-        {
+        let observed = javascript::JavaScriptBootstrap::observe(root, &self.repo_files);
+        let (javascript, missing_javascript) = match observed {
             Ok(workspace) => (Some(workspace), None),
             Err(crate::package_json::Error::Io(io))
                 if io.kind() == std::io::ErrorKind::NotFound =>

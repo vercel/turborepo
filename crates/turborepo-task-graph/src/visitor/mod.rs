@@ -26,7 +26,9 @@ use turborepo_process::ProcessManager;
 use turborepo_repository::package_graph::{PackageName, PackageTaskContext, ROOT_PKG_NAME};
 use turborepo_run_cache::{RunCache, TaskCacheContext};
 use turborepo_run_context::RepoContext;
-use turborepo_run_summary::{self as summary, GlobalHashSummary, RunTracker, TaskTracker};
+use turborepo_run_summary::{
+    self as summary, GlobalHashSummary, RunTracker, SummaryConfig, TaskTracker,
+};
 use turborepo_scm::{OidHash, RepoGitIndex};
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{
@@ -40,22 +42,22 @@ use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
-use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsInfo};
+use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
 use turborepo_ui::{ColorSelector, sender::UISender};
 use wax::Program;
 
 use crate::{Engine, ExecConfig};
 
 // This holds the whole world
-pub struct Visitor<'a, R> {
+pub struct Visitor<'a> {
     color_cache: ColorSelector,
     dry: bool,
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
     manager: ProcessManager,
     repo: &'a RepoContext,
-    run_opts: &'a R,
     exec: ExecConfig<'a>,
+    summary: SummaryConfig,
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
     task_access: &'a TaskAccess,
@@ -234,7 +236,7 @@ type DependencyOutputHashes = (
     HashSet<TaskId<'static>>,
 );
 
-impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
+impl<'a> Visitor<'a> {
     pub fn with_managed_environment(
         mut self,
         tools: Arc<dyn turborepo_task_executor::ManagedEnvironment>,
@@ -252,8 +254,8 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
         run_cache: Arc<RunCache>,
         run_tracker: RunTracker,
         task_access: &'a TaskAccess,
-        run_opts: &'a R,
         exec: ExecConfig<'a>,
+        summary: SummaryConfig,
         hash_config: HashConfig,
         package_inputs_hashes: PackageInputsHashes,
         env_at_execution_start: &'a EnvironmentVariableMap,
@@ -319,8 +321,8 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
             grouping_layer,
             manager,
             repo,
-            run_opts,
             exec,
+            summary,
             run_cache,
             run_tracker,
             task_access,
@@ -1163,7 +1165,7 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
     ) -> Result<(), Error> {
         let Self {
             repo,
-            run_opts,
+            summary,
             global_env_mode,
             task_hasher,
             is_watch,
@@ -1200,7 +1202,7 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
                 ui,
                 &repo.repo_root,
                 pkg_inference_root,
-                run_opts,
+                &summary,
                 packages,
                 global_hash_summary,
                 global_env_mode,
