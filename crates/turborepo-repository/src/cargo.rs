@@ -54,12 +54,16 @@ use turbopath::{
 use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
-        ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        PackageResolution, ResolutionCompleteness,
+        CARGO_RESOLUTION_DOMAIN, ExternalPackageIdentity, ExternalResolutionChanges,
+        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionDomainId,
+        PackageResolution, PackageResolutionChange, ResolutionCompleteness,
+        compare_resolution_data,
     },
+    package_graph::{ChangedPackagesError, ROOT_PKG_NAME},
     package_json::DependencyKind,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::Relationship,
+    resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
         TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
@@ -1824,6 +1828,95 @@ fn static_package_dependencies(
             })
         })
         .collect()
+}
+
+/// Cargo's comparison of a changed `Cargo.lock` against the resolution this
+/// generation was built from.
+#[derive(Debug)]
+pub struct CargoResolutionDiff;
+
+impl ResolutionDiff for CargoResolutionDiff {
+    fn domain(&self) -> &ExternalResolutionDomainId {
+        &CARGO_RESOLUTION_DOMAIN
+    }
+
+    fn resolution_file(&self) -> &str {
+        CARGO_LOCK
+    }
+
+    /// The compiler identity is left out of both sides: rustc detection
+    /// supplies it rather than `Cargo.lock`, so it cannot differ between two
+    /// lockfiles.
+    fn changed_packages(
+        &self,
+        context: &ResolutionDiffContext<'_>,
+        previous_contents: &[u8],
+    ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+        let previous = std::str::from_utf8(previous_contents)
+            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
+        let current = context
+            .root()
+            .join_component(CARGO_LOCK)
+            .read_to_string()
+            .map_err(crate::package_manager::Error::Io)?;
+        let domain = context
+            .domain()
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        // A domain resolved without the lockfile has no closures to compare
+        // against.
+        if !matches!(
+            domain.data(),
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                ..
+            }
+        ) {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        }
+        let (crates, aggregates): (Vec<String>, Vec<String>) = domain
+            .members()
+            .iter()
+            .cloned()
+            .partition(|member| !context.is_aggregate(member));
+
+        fn to_identities<'a>(
+            packages: impl IntoIterator<Item = &'a turborepo_lockfiles::Package>,
+        ) -> Vec<ExternalPackageIdentity> {
+            packages
+                .into_iter()
+                .map(|package| {
+                    ExternalPackageIdentity::new(package.key.clone(), package.version.clone())
+                })
+                .collect()
+        }
+        let resolve = |contents: &str| -> Result<ExternalResolutionData, ChangedPackagesError> {
+            let closures = turborepo_lockfiles::cargo_external_closures(contents, &crates)?;
+            let workspace_identities = to_identities(closures.values().flatten());
+            let mut packages = closures
+                .iter()
+                .map(|(name, closure)| PackageResolution::new(name.clone(), to_identities(closure)))
+                .chain(aggregates.iter().map(|name| {
+                    PackageResolution::new(name.clone(), workspace_identities.iter().cloned())
+                }))
+                .collect::<Vec<_>>();
+            packages.sort_by(|a, b| a.package().cmp(b.package()));
+            Ok(ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                packages,
+            })
+        };
+        let changes = compare_resolution_data(
+            &resolve(&current)?,
+            &resolve(previous)?,
+            false,
+            ROOT_PKG_NAME,
+        )
+        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+        let ExternalResolutionChanges::Packages(changes) = changes else {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        };
+        Ok(changes)
+    }
 }
 
 impl RepositoryContributor for CargoContributor {

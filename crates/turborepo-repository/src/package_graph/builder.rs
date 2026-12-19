@@ -56,6 +56,7 @@ pub struct PackageGraphBuilder<'a, T> {
     /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
     /// are discovered alongside JavaScript packages.
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
+    extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// Resolve registry contributors at construction, after all builder options
     /// are known. Only adapters recognizing this repository root participate.
     bootstrap_registries: Vec<Registry>,
@@ -284,6 +285,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
             load_lockfile: true,
             package_manager: None,
             extra_contributors: Vec::new(),
+            extra_resolution_diffs: Vec::new(),
             bootstrap_registries: Vec::new(),
             bootstrap_plans: Vec::new(),
             prefetch_contributors: false,
@@ -356,6 +358,15 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
         self
     }
 
+    /// Register a comparator for a non-JavaScript ecosystem's resolution file.
+    pub fn with_resolution_diff(
+        mut self,
+        diff: Arc<dyn crate::resolution_diff::ResolutionDiff>,
+    ) -> Self {
+        self.extra_resolution_diffs.push(diff);
+        self
+    }
+
     /// Register enabled bootstrap adapters for this graph generation.
     ///
     /// Construction probes the native root before creating its contributor,
@@ -407,6 +418,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
         }
         for plan in std::mem::take(&mut self.bootstrap_plans) {
             self.extra_contributors.extend(plan.contributors(options));
+            self.extra_resolution_diffs.extend(plan.resolution_diffs());
         }
         Ok(())
     }
@@ -445,6 +457,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
             package_discovery: discovery,
             package_manager: self.package_manager,
             extra_contributors: self.extra_contributors,
+            extra_resolution_diffs: self.extra_resolution_diffs,
             bootstrap_registries: self.bootstrap_registries,
             bootstrap_plans: self.bootstrap_plans,
             prefetch_contributors: self.prefetch_contributors,
@@ -552,6 +565,7 @@ where
             package_discovery,
             package_manager,
             extra_contributors,
+            extra_resolution_diffs,
             lockfile,
             load_lockfile,
             package_jsons,
@@ -642,6 +656,7 @@ where
             package_manager: known_pm,
             javascript,
             extra_contributors,
+            extra_resolution_diffs,
             observations,
         };
         let graph = Arc::new(plan.reassemble().await?);
@@ -768,6 +783,7 @@ pub struct LazyPlan<P> {
     package_manager: Option<PackageManager>,
     javascript: Option<Arc<JavaScriptContributor<P>>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
+    extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// One observation per contributor, JavaScript first when present.
     /// Inventory-only contributors are replaced — monotonically — by full
     /// discovery when loaded.
@@ -820,6 +836,7 @@ impl<P> LazyPlan<P> {
             package_manager: None,
             javascript: None,
             extra_contributors: Vec::new(),
+            extra_resolution_diffs: Vec::new(),
             observations: Vec::new(),
         }
     }
@@ -922,6 +939,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             native_task_observations: Vec::new(),
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
+            native_resolution_diffs: self.extra_resolution_diffs.clone(),
             root_package_json: self.root_package_json.clone(),
             lockfile: self.lockfile.clone(),
             load_lockfile: self.load_lockfile,
@@ -951,6 +969,7 @@ struct BuildState<'a, S, T> {
     native_task_observations: Vec<crate::native_tasks::NativeTaskObservation>,
     native_change_observations: Vec<crate::change_knowledge::ChangeObservation>,
     native_prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>>,
+    native_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// The root `package.json`, absent for a pure Cargo workspace. See
     /// [`PackageGraphBuilder::root_package_json`].
     root_package_json: Option<PackageJson>,
@@ -1185,6 +1204,7 @@ where
             package_discovery,
             package_manager,
             extra_contributors,
+            extra_resolution_diffs,
             bootstrap_registries: _,
             bootstrap_plans: _,
             prefetch_contributors: _,
@@ -1219,6 +1239,7 @@ where
             native_task_observations: Vec::new(),
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
+            native_resolution_diffs: extra_resolution_diffs,
             lockfile: lockfile.map(Arc::from),
             load_lockfile,
             package_manager: None,
@@ -1521,6 +1542,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -1543,6 +1565,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -1565,6 +1588,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             native_relationships: _,
             native_external_resolutions: _,
             native_task_observations,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             javascript,
@@ -1706,6 +1730,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             task_contract_knowledge,
             change_knowledge,
             prune_knowledge,
+            resolution_diffs: native_resolution_diffs,
             // Single-package construction is always eager: every contributor
             // was fully discovered, so no scope is inventory-only.
             unloaded_scopes: BTreeMap::new(),
@@ -1939,6 +1964,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             load_lockfile,
             javascript,
@@ -1960,6 +1986,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -2076,6 +2103,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             native_task_observations,
             native_change_observations,
             native_prune_domains,
+            native_resolution_diffs,
             root_package_json,
             unloaded_scopes,
             ..
@@ -2179,6 +2207,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             task_contract_knowledge,
             change_knowledge,
             prune_knowledge,
+            resolution_diffs: native_resolution_diffs,
             unloaded_scopes,
         })
     }
