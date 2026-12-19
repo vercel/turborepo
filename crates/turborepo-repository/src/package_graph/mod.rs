@@ -18,8 +18,8 @@ use crate::{
     discovery::LocalPackageDiscoveryBuilder,
     external_resolution::{
         ExternalDeclarations, ExternalPackageIdentity, ExternalResolutionData,
-        ExternalResolutionDomainId, ExternalResolutionGeneration, JAVASCRIPT_RESOLUTION_DOMAIN,
-        PackageExternalDeclarations, PackageResolutionState, ResolutionFingerprint,
+        ExternalResolutionDomainId, ExternalResolutionGeneration, PackageExternalDeclarations,
+        PackageResolutionState, ResolutionFingerprint,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
@@ -30,7 +30,7 @@ use crate::{
 
 pub mod builder;
 pub(crate) mod dep_splitter;
-mod javascript;
+pub(crate) mod javascript;
 pub mod lockfile_closure;
 mod lockfile_snapshot;
 mod projections;
@@ -1980,7 +1980,7 @@ impl PackageGraph {
         let Some(generation) = self.resolution_generation() else {
             return JavascriptExternalResolution::NotAvailable;
         };
-        let Some(domain) = generation.domain(&JAVASCRIPT_RESOLUTION_DOMAIN) else {
+        let Some(domain) = generation.domain(&javascript::RESOLUTION_DOMAIN) else {
             return JavascriptExternalResolution::NotAvailable;
         };
         match domain.data() {
@@ -2016,7 +2016,7 @@ impl PackageGraph {
         let mut seen = HashSet::new();
         let mut identities = Vec::new();
         for domain in generation.domains() {
-            if domain.id() != &JAVASCRIPT_RESOLUTION_DOMAIN {
+            if domain.id() != &javascript::RESOLUTION_DOMAIN {
                 continue;
             }
             let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
@@ -3521,8 +3521,8 @@ snapshots:
                     )],
                 },
             };
-            // An open domain id: core validates builtin ids only, and this
-            // test contributes none of them.
+            // An open domain id: core reserves only the JavaScript domain,
+            // and this test contributes a custom one.
             let domain = ExternalResolutionDomain::new(
                 ExternalResolutionDomainId::new("fallback-native"),
                 crate::toolchain::ToolchainId::new("fallback-native"),
@@ -4424,14 +4424,14 @@ version = "0.1.0"
                 .expect("mixed repository should retain external resolution knowledge");
             assert_eq!(resolution.domains().len(), 2);
             let cargo_domain = resolution
-                .domain(&crate::external_resolution::CARGO_RESOLUTION_DOMAIN)
+                .domain(&crate::cargo::RESOLUTION_DOMAIN)
                 .expect("Cargo should contribute one resolution domain");
             assert_eq!(
                 resolution
-                    .domain(&crate::external_resolution::JAVASCRIPT_RESOLUTION_DOMAIN)
+                    .domain(&javascript::RESOLUTION_DOMAIN)
                     .unwrap()
                     .id(),
-                &crate::external_resolution::JAVASCRIPT_RESOLUTION_DOMAIN
+                &javascript::RESOLUTION_DOMAIN
             );
             assert_eq!(cargo_domain.definition_sources()[0].as_str(), "Cargo.lock");
             let crate::external_resolution::ExternalResolutionData::Resolved {
@@ -4498,7 +4498,7 @@ version = "0.1.0"
         assert_eq!(resolution.domains().len(), 1);
         assert_eq!(
             resolution.domains()[0].id(),
-            &crate::external_resolution::CARGO_RESOLUTION_DOMAIN
+            &crate::cargo::RESOLUTION_DOMAIN
         );
         let states = pkg_graph.package_resolution_states();
         assert_eq!(states["//"], PackageResolutionState::NotApplicable);
@@ -4871,10 +4871,7 @@ checksum = "reg-b-1.0.0"
         );
         assert!(graph.package_resolution_states().contains_key("rust:app"));
         let plan = graph
-            .prune_plan(
-                &crate::prune_knowledge::CARGO_PRUNE_DOMAIN,
-                &["rust:app".into()],
-            )
+            .prune_plan(&crate::cargo::PRUNE_DOMAIN, &["rust:app".into()])
             .unwrap()
             .unwrap();
         assert!(plan.extra_packages.contains(&"rust:lib-a".to_owned()));

@@ -15,14 +15,18 @@ use super::{
 use crate::{
     external_resolution::{
         DeclaredDependency, ExternalFileHashes, ExternalPackageIdentity, ExternalResolutionChanges,
-        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionGeneration,
-        JAVASCRIPT_RESOLUTION_DOMAIN, PackageResolution, PeerDeclarations, ResolutionCompleteness,
+        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionDomainId,
+        ExternalResolutionGeneration, PackageResolution, PeerDeclarations, ResolutionCompleteness,
         ResolutionUnavailableReason, compare_resolution_data, external_declarations,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_manager::PackageManager,
     toolchain::ToolchainId,
 };
+
+/// External resolution domain for JavaScript package-manager lockfile data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("javascript");
 
 pub(super) struct ResolutionSnapshot {
     pub generation: Arc<ExternalResolutionGeneration>,
@@ -95,7 +99,7 @@ pub(super) fn unavailable_resolution(
         .collect::<Vec<_>>();
     domains.push(
         ExternalResolutionDomain::new(
-            JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+            RESOLUTION_DOMAIN.clone(),
             ToolchainId::JAVASCRIPT,
             AnchoredSystemPathBuf::default(),
             members,
@@ -156,7 +160,7 @@ pub(super) fn resolve_dependencies(
         .map(|package| package.package().to_string())
         .collect::<Vec<_>>();
     domains.push(ExternalResolutionDomain::new(
-        JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+        RESOLUTION_DOMAIN.clone(),
         ToolchainId::JAVASCRIPT,
         AnchoredSystemPathBuf::default(),
         members,
@@ -1076,7 +1080,7 @@ fn resolution_data(
     generation: &ExternalResolutionGeneration,
 ) -> Result<&ExternalResolutionData, ChangedPackagesError> {
     generation
-        .domain(&JAVASCRIPT_RESOLUTION_DOMAIN)
+        .domain(&RESOLUTION_DOMAIN)
         .map(ExternalResolutionDomain::data)
         .ok_or(ChangedPackagesError::ResolutionUnavailable)
 }

@@ -1686,17 +1686,16 @@ mod tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_errors::Spanned;
     use turborepo_repository::{
+        cargo,
         discovery::{DiscoveryResponse, PackageDiscovery},
+        go,
         native_tasks::{
             NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
         },
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::PackageManager,
-        prune_knowledge::{
-            CARGO_PRUNE_DOMAIN, GO_PRUNE_DOMAIN, PYTHON_PRUNE_DOMAIN, PruneDomain, PruneDomainId,
-            PrunePlan,
-        },
+        prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
         relationships::{DependencyKind, Relationship},
         task_contracts::{PrunePackageMode, ScopeTaskContract},
         toolchain::{
@@ -1704,6 +1703,7 @@ mod tests {
             DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
             WorkspaceRoot,
         },
+        uv,
     };
 
     use super::{
@@ -1988,7 +1988,7 @@ mod tests {
         let native = || {
             Arc::new(NativePruneObservation {
                 root: root.clone(),
-                domain: CARGO_PRUNE_DOMAIN.clone(),
+                domain: cargo::PRUNE_DOMAIN.clone(),
             })
         };
         if include_javascript {
@@ -2080,13 +2080,16 @@ mod tests {
 
             assert!(selection.javascript_workspaces.is_empty());
             assert!(selection.javascript_paths.is_empty());
-            assert_eq!(selection.native_domains[&CARGO_PRUNE_DOMAIN], ["cargo-app"]);
+            assert_eq!(
+                selection.native_domains[&cargo::PRUNE_DOMAIN],
+                ["cargo-app"]
+            );
             assert_eq!(selection.docker, docker);
 
             let native_plans =
                 plan_native_domains(&prune.package_graph, &selection.native_domains).unwrap();
             assert_eq!(native_plans.len(), 1);
-            assert_eq!(native_plans[0].0, CARGO_PRUNE_DOMAIN.clone());
+            assert_eq!(native_plans[0].0, cargo::PRUNE_DOMAIN.clone());
             assert_eq!(native_plans[0].1.copy_paths, ["cargo.lock"]);
             assert!(
                 !root.join_component("out").exists(),
@@ -2195,9 +2198,9 @@ mod tests {
     async fn prune_selection_plan_separates_js_native_and_docker_intent_in_memory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let domain = CARGO_PRUNE_DOMAIN.clone();
-        let go_domain = GO_PRUNE_DOMAIN.clone();
-        let python_domain = PYTHON_PRUNE_DOMAIN.clone();
+        let domain = cargo::PRUNE_DOMAIN.clone();
+        let go_domain = go::PRUNE_DOMAIN.clone();
+        let python_domain = uv::PRUNE_DOMAIN.clone();
         let graph = PackageGraph::builder(
             &root,
             PackageJson::from_value(json!({
@@ -2376,16 +2379,16 @@ mod tests {
         .with_package_jsons(Some(manifests))
         .with_contributor(Arc::new(NativePruneObservation {
             root: root.clone(),
-            domain: CARGO_PRUNE_DOMAIN.clone(),
+            domain: cargo::PRUNE_DOMAIN.clone(),
         }))
         .with_contributor(Arc::new(OtherNativePruneObservation {
             root: root.clone(),
-            domain: GO_PRUNE_DOMAIN.clone(),
+            domain: go::PRUNE_DOMAIN.clone(),
             toolchain: ToolchainId::GO,
         }))
         .with_contributor(Arc::new(OtherNativePruneObservation {
             root: root.clone(),
-            domain: PYTHON_PRUNE_DOMAIN.clone(),
+            domain: uv::PRUNE_DOMAIN.clone(),
             toolchain: ToolchainId::PYTHON,
         }))
         .without_external_dependencies()
@@ -2463,12 +2466,12 @@ mod tests {
             plan.workspaces
                 .contains(&PackageName::from("cargo-workspace"))
         );
-        assert_eq!(plan.native_domains[&CARGO_PRUNE_DOMAIN], ["cargo-app"]);
-        assert_eq!(plan.native_domains[&GO_PRUNE_DOMAIN], ["go-app"]);
+        assert_eq!(plan.native_domains[&cargo::PRUNE_DOMAIN], ["cargo-app"]);
+        assert_eq!(plan.native_domains[&go::PRUNE_DOMAIN], ["go-app"]);
         let native_plans = plan_native_domains(&prune.package_graph, &plan.native_domains).unwrap();
         let cargo_plan = native_plans
             .iter()
-            .find(|(domain, _)| domain == &CARGO_PRUNE_DOMAIN.clone())
+            .find(|(domain, _)| domain == &cargo::PRUNE_DOMAIN.clone())
             .expect("the kept Cargo member produces a domain plan");
         assert_eq!(cargo_plan.1.copy_paths, ["cargo.lock"]);
 
@@ -2498,7 +2501,7 @@ mod tests {
             pruned_turbo_json["tasks"]["cargo-workspace#check"]["env"][0],
             "AGGREGATE_CHECK"
         );
-        assert_eq!(plan.native_domains[&PYTHON_PRUNE_DOMAIN], ["py-app"]);
+        assert_eq!(plan.native_domains[&uv::PRUNE_DOMAIN], ["py-app"]);
         let paths = plan.javascript_paths.into_iter().collect::<HashSet<_>>();
         assert_eq!(
             paths,

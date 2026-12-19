@@ -54,14 +54,13 @@ use turbopath::{
 use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
-        CARGO_RESOLUTION_DOMAIN, ExternalPackageIdentity, ExternalResolutionChanges,
-        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionDomainId,
-        PackageResolution, PackageResolutionChange, ResolutionCompleteness,
-        compare_resolution_data,
+        ExternalPackageIdentity, ExternalResolutionChanges, ExternalResolutionData,
+        ExternalResolutionDomain, ExternalResolutionDomainId, PackageResolution,
+        PackageResolutionChange, ResolutionCompleteness, compare_resolution_data,
     },
     package_graph::{ChangedPackagesError, ROOT_PKG_NAME},
     package_json::DependencyKind,
-    prune_knowledge::{PruneDomain, PrunePlan},
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::Relationship,
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
@@ -80,6 +79,13 @@ pub const CARGO_TOML: &str = "Cargo.toml";
 
 /// The conventional file name for a Cargo lockfile.
 pub const CARGO_LOCK: &str = "Cargo.lock";
+
+/// External resolution domain for Cargo lockfile and compiler-identity data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("cargo");
+
+/// Native prune domain for Cargo workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("cargo");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -908,9 +914,7 @@ impl CargoTaskContract {
         )
         .with_command_map_key(ToolchainId::RUST.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("cargo"))
-        .with_prune_package_mode(PrunePackageMode::NativeDomain(
-            crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
-        ))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
     }
 }
 
@@ -1446,7 +1450,7 @@ impl CargoPruneKnowledge {
             })
             .collect();
         Ok(Self {
-            domain: crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             lockfile,
             root_manifest,
             package_directories,
@@ -1837,7 +1841,7 @@ pub struct CargoResolutionDiff;
 
 impl ResolutionDiff for CargoResolutionDiff {
     fn domain(&self) -> &ExternalResolutionDomainId {
-        &CARGO_RESOLUTION_DOMAIN
+        &RESOLUTION_DOMAIN
     }
 
     fn resolution_file(&self) -> &str {
@@ -2187,7 +2191,7 @@ impl RepositoryContributor for CargoContributor {
                 .map(|resolution| resolution.package().to_string())
                 .collect::<Vec<_>>();
             let resolution = ExternalResolutionDomain::new(
-                crate::external_resolution::CARGO_RESOLUTION_DOMAIN.clone(),
+                RESOLUTION_DOMAIN.clone(),
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 members,

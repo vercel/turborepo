@@ -635,9 +635,9 @@ mod tests {
             use turborepo_repository::{
                 external_resolution::{
                     ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-                    GO_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
+                    PackageResolution, ResolutionCompleteness,
                 },
-                go::{GoModule, native_tasks_for_module, native_tasks_for_workspace},
+                go::{self, GoModule, native_tasks_for_module, native_tasks_for_workspace},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, ToolchainId, WorkspaceRoot},
             };
@@ -691,7 +691,7 @@ mod tests {
                 let members = ["api", "lib", "go-workspace"];
                 Ok(
                     discovered.with_external_resolution(ExternalResolutionDomain::new(
-                        GO_RESOLUTION_DOMAIN.clone(),
+                        go::RESOLUTION_DOMAIN.clone(),
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.into_iter().map(str::to_string),

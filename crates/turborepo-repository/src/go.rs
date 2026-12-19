@@ -30,12 +30,12 @@ use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        GO_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
+        ExternalResolutionDomainId, PackageResolution, ResolutionCompleteness,
     },
     native_tasks::{
         NativeTaskContract, PassThroughPlacement, TaskEntrypoint, WorkingDirectoryPolicy,
     },
-    prune_knowledge::{PruneDomain, PrunePlan},
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::{DependencyKind, Relationship, RelationshipTarget},
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
@@ -59,6 +59,13 @@ const GO_WORK_SUM: &str = "go.work.sum";
 
 /// Deterministic identity for the workspace-wide Go verification scope.
 pub const GO_WORKSPACE_NAME: &str = "go-workspace";
+
+/// External resolution domain for Go module and toolchain identity data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("go");
+
+/// Native prune domain for Go workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("go");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1441,7 +1448,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
         })
         .collect();
     let prune = GoPruneKnowledge {
-        domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+        domain: PRUNE_DOMAIN.clone(),
         go: work.go,
         toolchain: work.toolchain,
         package_directories,
@@ -1771,9 +1778,7 @@ impl GoTaskContract {
         )
         .with_command_map_key(ToolchainId::GO.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("go"))
-        .with_prune_package_mode(PrunePackageMode::NativeDomain(
-            crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
-        ))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
     }
 }
 
@@ -2159,7 +2164,7 @@ fn contributed_packages(
         }
     }
     let resolution = ExternalResolutionDomain::new(
-        GO_RESOLUTION_DOMAIN.clone(),
+        RESOLUTION_DOMAIN.clone(),
         ToolchainId::GO,
         AnchoredSystemPathBuf::default(),
         members,
@@ -2866,7 +2871,7 @@ mod tests {
     #[test]
     fn prune_plan_expands_dependencies_and_renders_workspace_deterministically() {
         let knowledge = GoPruneKnowledge {
-            domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             go: "1.22".to_string(),
             toolchain: Some("go1.22.0".to_string()),
             package_directories: HashMap::from([
@@ -4982,7 +4987,7 @@ mod tests {
     impl MemoryGoPrune {
         fn knowledge(&self) -> GoPruneKnowledge {
             GoPruneKnowledge {
-                domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+                domain: PRUNE_DOMAIN.clone(),
                 go: self.go.clone(),
                 toolchain: self.toolchain.clone(),
                 package_directories: self.directories.iter().cloned().collect(),
@@ -5020,7 +5025,7 @@ mod tests {
                     prune: Some(self.prune.as_ref().map_or_else(
                         || {
                             GoPruneKnowledge {
-                                domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+                                domain: PRUNE_DOMAIN.clone(),
                                 go: "1.22".to_string(),
                                 toolchain: None,
                                 package_directories: self
@@ -5183,7 +5188,7 @@ mod tests {
         // manifest and sum.
         assert_eq!(resolutions.len(), 1);
         let domain = &resolutions[0];
-        assert_eq!(domain.id(), &GO_RESOLUTION_DOMAIN);
+        assert_eq!(domain.id(), &RESOLUTION_DOMAIN);
         assert_eq!(domain.toolchain(), &ToolchainId::GO);
         assert_eq!(domain.members(), ["api", "lib", GO_WORKSPACE_NAME]);
         let sources = domain
@@ -5623,7 +5628,7 @@ mod tests {
             graph: String::new(),
             listed: Vec::new(),
             prune: Some(GoPruneKnowledge {
-                domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+                domain: PRUNE_DOMAIN.clone(),
                 go: "1.22".to_string(),
                 toolchain: None,
                 package_directories: HashMap::from([("api".to_string(), "apps/api".to_string())]),

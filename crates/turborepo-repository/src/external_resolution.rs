@@ -621,12 +621,18 @@ impl PackageResolutionState {
 
 /// Open, stable identity for one external-resolution behavior domain.
 ///
-/// IDs are unique within a generation. Built-in IDs are reserved to their
-/// canonical producers; custom producers may define other IDs.
+/// IDs are unique within a generation. Each ecosystem module declares its own
+/// domain constant; core reserves only the JavaScript lockfile domain to the
+/// root JavaScript scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExternalResolutionDomainId(Cow<'static, str>);
 
 impl ExternalResolutionDomainId {
+    /// Creates an open domain ID from a static string.
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Cow::Borrowed(value))
+    }
+
     /// Creates an open domain ID from borrowed static or owned text.
     pub fn new(value: impl Into<Cow<'static, str>>) -> Self {
         Self(value.into())
@@ -643,19 +649,6 @@ impl fmt::Display for ExternalResolutionDomainId {
         f.write_str(&self.0)
     }
 }
-
-/// Built-in JavaScript package-manager lockfile domain.
-pub const JAVASCRIPT_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("javascript"));
-/// Built-in Cargo lockfile and compiler-identity domain.
-pub const CARGO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("cargo"));
-/// Built-in uv lockfile domain.
-pub const PYTHON_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("python"));
-/// Built-in Go module and toolchain identity domain.
-pub const GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("go"));
 
 /// One parser-neutral external resolution domain contributed by a producer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -832,20 +825,11 @@ impl ExternalResolutionGeneration {
 
         let mut claimed = HashMap::<String, ExternalResolutionDomainId>::new();
         for domain in &mut domains {
-            let valid_builtin = if domain.id == JAVASCRIPT_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::JAVASCRIPT
-                    && domain.root.as_str().is_empty()
-                    && repository.root_javascript_scope().is_some()
-            } else if domain.id == CARGO_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::RUST && domain.root.as_str().is_empty()
-            } else if domain.id == PYTHON_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::PYTHON && domain.root.as_str().is_empty()
-            } else if domain.id == GO_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::GO && domain.root.as_str().is_empty()
-            } else {
-                true
-            };
-            if !valid_builtin {
+            if domain.id == crate::package_graph::javascript::RESOLUTION_DOMAIN
+                && (domain.toolchain != ToolchainId::JAVASCRIPT
+                    || !domain.root.as_str().is_empty()
+                    || repository.root_javascript_scope().is_none())
+            {
                 return Err(ExternalResolutionError::InvalidBuiltinDomain {
                     id: domain.id.clone(),
                     toolchain: domain.toolchain.clone(),
@@ -1466,7 +1450,7 @@ mod tests {
         let complete_empty = ExternalResolutionGeneration::build(
             &repository(),
             vec![ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
@@ -1478,7 +1462,7 @@ mod tests {
         let unavailable = ExternalResolutionGeneration::build(
             &repository(),
             vec![ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
@@ -1530,7 +1514,26 @@ mod tests {
     fn resolution_domain_id_is_open_and_constants_are_distinct() {
         let custom = ExternalResolutionDomainId::new("custom");
         assert_eq!(custom.as_str(), "custom");
-        assert_ne!(JAVASCRIPT_RESOLUTION_DOMAIN, CARGO_RESOLUTION_DOMAIN);
+        assert_eq!(
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.as_str(),
+            "javascript"
+        );
+        assert_eq!(crate::cargo::RESOLUTION_DOMAIN.as_str(), "cargo");
+        assert_eq!(crate::uv::RESOLUTION_DOMAIN.as_str(), "python");
+        assert_eq!(crate::go::RESOLUTION_DOMAIN.as_str(), "go");
+        assert_ne!(
+            crate::package_graph::javascript::RESOLUTION_DOMAIN,
+            crate::cargo::RESOLUTION_DOMAIN
+        );
+        assert_ne!(
+            crate::cargo::RESOLUTION_DOMAIN,
+            crate::uv::RESOLUTION_DOMAIN
+        );
+        assert_ne!(
+            crate::cargo::RESOLUTION_DOMAIN,
+            crate::go::RESOLUTION_DOMAIN
+        );
+        assert_ne!(crate::uv::RESOLUTION_DOMAIN, crate::go::RESOLUTION_DOMAIN);
     }
 
     #[test]
@@ -1552,7 +1555,7 @@ mod tests {
                 )
             };
             let javascript = ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 vec!["app".to_string()],
@@ -1560,7 +1563,7 @@ mod tests {
                 resolved(vec![PackageResolution::new("app", identities)]),
             );
             let rust = ExternalResolutionDomain::new(
-                CARGO_RESOLUTION_DOMAIN.clone(),
+                crate::cargo::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 vec!["crate".to_string()],
@@ -1578,8 +1581,10 @@ mod tests {
         let ordered = make(false);
         let reversed = make(true);
         assert_eq!(ordered, reversed);
-        assert_eq!(ordered.domains()[0].id(), &CARGO_RESOLUTION_DOMAIN);
-        let javascript = ordered.domain(&JAVASCRIPT_RESOLUTION_DOMAIN).unwrap();
+        assert_eq!(ordered.domains()[0].id(), &crate::cargo::RESOLUTION_DOMAIN);
+        let javascript = ordered
+            .domain(&crate::package_graph::javascript::RESOLUTION_DOMAIN)
+            .unwrap();
         let ExternalResolutionData::Resolved { packages, .. } = javascript.data() else {
             panic!("expected resolved data")
         };
@@ -1641,7 +1646,7 @@ mod tests {
             let generation = ExternalResolutionGeneration::build(
                 &repository(),
                 vec![ExternalResolutionDomain::new(
-                    JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                    crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::JAVASCRIPT,
                     AnchoredSystemPathBuf::default(),
                     vec!["//".to_string(), "app".to_string()],
@@ -1651,7 +1656,7 @@ mod tests {
             )
             .unwrap();
             let data = generation
-                .domain(&JAVASCRIPT_RESOLUTION_DOMAIN)
+                .domain(&crate::package_graph::javascript::RESOLUTION_DOMAIN)
                 .unwrap()
                 .data();
             assert_eq!(
@@ -1673,7 +1678,7 @@ mod tests {
     fn generation_rejects_duplicate_domains_and_unknown_packages() {
         let domain = || {
             ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
@@ -1684,11 +1689,11 @@ mod tests {
         assert!(matches!(
             ExternalResolutionGeneration::build(&repository(), vec![domain(), domain()]),
             Err(ExternalResolutionError::DuplicateDomain { id })
-                if id == JAVASCRIPT_RESOLUTION_DOMAIN
+                if id == crate::package_graph::javascript::RESOLUTION_DOMAIN
         ));
 
         let outside = ExternalResolutionDomain::new(
-            JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
             ToolchainId::JAVASCRIPT,
             AnchoredSystemPathBuf::default(),
             vec!["app".to_string()],
@@ -1724,7 +1729,7 @@ mod tests {
         ));
 
         let spoofed_builtin = ExternalResolutionDomain::new(
-            JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
             ToolchainId::RUST,
             AnchoredSystemPathBuf::default(),
             vec!["crate".to_string()],
@@ -1750,7 +1755,7 @@ mod tests {
         ));
 
         let unknown = ExternalResolutionDomain::new(
-            CARGO_RESOLUTION_DOMAIN.clone(),
+            crate::cargo::RESOLUTION_DOMAIN.clone(),
             ToolchainId::RUST,
             AnchoredSystemPathBuf::default(),
             vec!["missing".to_string()],
@@ -1761,6 +1766,143 @@ mod tests {
             ExternalResolutionGeneration::build(&repository(), vec![unknown]),
             Err(ExternalResolutionError::UnknownPackage { identity, .. })
                 if identity == "missing"
+        ));
+    }
+
+    #[test]
+    fn ecosystem_domains_share_workspace_root_validation() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let gleam = ToolchainId::new("gleam");
+        let repository = RepositoryKnowledge::build(
+            &root,
+            None,
+            &[
+                PackageScopeObservation {
+                    identity: Some("rust-crate".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "rust", "Cargo.toml"]),
+                    toolchain: ToolchainId::RUST,
+                    scope_kind: ScopeKind::Package,
+                },
+                PackageScopeObservation {
+                    identity: Some("py-pkg".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "py", "pyproject.toml"]),
+                    toolchain: ToolchainId::PYTHON,
+                    scope_kind: ScopeKind::Package,
+                },
+                PackageScopeObservation {
+                    identity: Some("go-mod".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "go", "go.mod"]),
+                    toolchain: ToolchainId::GO,
+                    scope_kind: ScopeKind::Package,
+                },
+                PackageScopeObservation {
+                    identity: Some("gleam-pkg".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "gleam", "gleam.toml"]),
+                    toolchain: gleam.clone(),
+                    scope_kind: ScopeKind::Package,
+                },
+            ],
+            &[
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("cargo", root.join_components(&["services", "rust"])),
+                    ToolchainId::RUST,
+                ),
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("uv", root.join_components(&["services", "py"])),
+                    ToolchainId::PYTHON,
+                ),
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("go", root.join_components(&["services", "go"])),
+                    ToolchainId::GO,
+                ),
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("gleam", root.join_components(&["services", "gleam"])),
+                    gleam.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let gleam_domain = ExternalResolutionDomainId::from_static("gleam");
+        let generation = ExternalResolutionGeneration::build(
+            &repository,
+            vec![
+                ExternalResolutionDomain::new(
+                    crate::cargo::RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::RUST,
+                    AnchoredSystemPathBuf::from_raw("services/rust").unwrap(),
+                    vec!["rust-crate".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("rust-crate", Vec::new())]),
+                ),
+                ExternalResolutionDomain::new(
+                    crate::uv::RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::PYTHON,
+                    AnchoredSystemPathBuf::from_raw("services/py").unwrap(),
+                    vec!["py-pkg".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("py-pkg", Vec::new())]),
+                ),
+                ExternalResolutionDomain::new(
+                    crate::go::RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::GO,
+                    AnchoredSystemPathBuf::from_raw("services/go").unwrap(),
+                    vec!["go-mod".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("go-mod", Vec::new())]),
+                ),
+                ExternalResolutionDomain::new(
+                    gleam_domain.clone(),
+                    gleam.clone(),
+                    AnchoredSystemPathBuf::from_raw("services/gleam").unwrap(),
+                    vec!["gleam-pkg".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("gleam-pkg", Vec::new())]),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(generation.domains().len(), 4);
+        assert!(
+            generation
+                .domain(&crate::cargo::RESOLUTION_DOMAIN)
+                .is_some()
+        );
+        assert!(generation.domain(&crate::uv::RESOLUTION_DOMAIN).is_some());
+        assert!(generation.domain(&crate::go::RESOLUTION_DOMAIN).is_some());
+        assert!(generation.domain(&gleam_domain).is_some());
+
+        let unregistered = ExternalResolutionDomain::new(
+            crate::cargo::RESOLUTION_DOMAIN.clone(),
+            ToolchainId::RUST,
+            AnchoredSystemPathBuf::default(),
+            vec!["rust-crate".to_string()],
+            Vec::new(),
+            resolved(vec![PackageResolution::new("rust-crate", Vec::new())]),
+        );
+        assert!(matches!(
+            ExternalResolutionGeneration::build(&repository, vec![unregistered]),
+            Err(ExternalResolutionError::UnknownDomain { id, .. })
+                if id == crate::cargo::RESOLUTION_DOMAIN
+        ));
+
+        let javascript_without_root_scope = ExternalResolutionDomain::new(
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
+            ToolchainId::JAVASCRIPT,
+            AnchoredSystemPathBuf::default(),
+            Vec::new(),
+            Vec::new(),
+            resolved(Vec::new()),
+        );
+        assert!(matches!(
+            ExternalResolutionGeneration::build(&repository, vec![javascript_without_root_scope]),
+            Err(ExternalResolutionError::InvalidBuiltinDomain { id, .. })
+                if id == crate::package_graph::javascript::RESOLUTION_DOMAIN
         ));
     }
 
