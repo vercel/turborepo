@@ -14,6 +14,7 @@ use turborepo_repository::{
         PackageInclusionReason,
     },
     package_graph::{ExternalDependencyChange, PackageGraph, PackageName},
+    repo_files::RepoFiles,
 };
 use turborepo_scm::{Error as ScmError, SCM, git::InvalidRange};
 
@@ -154,6 +155,9 @@ impl ChangedFilesDetector for SCM {
             turbo_root,
             scm: self,
             pkg_graph,
+            // Reached through `&impl ChangedFilesDetector`, which carries no
+            // invocation cache: this comparison parses what it needs once.
+            repo_files: RepoFiles::new(),
         }
         .lockfile_contents(
             range.from_ref.as_deref(),
@@ -193,6 +197,7 @@ pub struct ScopeChangeDetector<'a> {
     change_mapper: ChangeMapper<'a, GlobalDepsPackageChangeMapper<'a>>,
     scm: &'a SCM,
     pkg_graph: &'a PackageGraph,
+    repo_files: RepoFiles,
 }
 
 impl<'a> ScopeChangeDetector<'a> {
@@ -200,6 +205,7 @@ impl<'a> ScopeChangeDetector<'a> {
         turbo_root: &'a AbsoluteSystemPath,
         scm: &'a SCM,
         pkg_graph: &'a PackageGraph,
+        repo_files: RepoFiles,
         global_deps: impl Iterator<Item = &'a str>,
         ignore_patterns: Vec<String>,
     ) -> Result<Self, Error> {
@@ -211,6 +217,7 @@ impl<'a> ScopeChangeDetector<'a> {
             change_mapper,
             scm,
             pkg_graph,
+            repo_files,
         })
     }
 
@@ -233,6 +240,7 @@ impl<'a> ScopeChangeDetector<'a> {
             turbo_root: self.turbo_root,
             scm: self.scm,
             pkg_graph: self.pkg_graph,
+            repo_files: self.repo_files.clone(),
         }
         .lockfile_contents(
             from_ref,
@@ -252,6 +260,7 @@ struct LockfileChangeReader<'a> {
     turbo_root: &'a AbsoluteSystemPath,
     scm: &'a SCM,
     pkg_graph: &'a PackageGraph,
+    repo_files: RepoFiles,
 }
 
 impl LockfileChangeReader<'_> {
@@ -358,9 +367,13 @@ impl LockfileChangeReader<'_> {
             .ok()?;
         let mut changes = self
             .pkg_graph
-            .changed_packages_from_lockfile_snapshots(path, previous, &current, |file| {
-                self.scm.previous_content(Some(to_ref), file).ok()
-            })
+            .changed_packages_from_lockfile_snapshots(
+                path,
+                previous,
+                &current,
+                &self.repo_files,
+                |file| self.scm.previous_content(Some(to_ref), file).ok(),
+            )
             .inspect_err(|error| debug!(%error, "unable to resolve the head lockfile snapshot"))
             .ok()?;
         if include_uncommitted {

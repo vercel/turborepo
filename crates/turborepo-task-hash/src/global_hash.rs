@@ -15,6 +15,7 @@ use turborepo_repository::{
     change_mapper::ROOT_GITATTRIBUTES,
     package_graph::PackageTaskContext,
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
     toolchain::RootDependencyInputs,
 };
 use turborepo_scm::SCM;
@@ -92,6 +93,7 @@ pub fn collect_global_file_hash_inputs<'a>(
     env_at_execution_start: &'a EnvironmentVariableMap,
     global_env: &'a [String],
     hasher: &SCM,
+    repo_files: &RepoFiles,
 ) -> Result<GlobalFileHashInputs<'a>, Error> {
     let engines = root_engines.map(|engines| {
         engines
@@ -108,8 +110,12 @@ pub fn collect_global_file_hash_inputs<'a>(
         global_hashable_env_vars.all.names()
     );
 
-    let mut discovered_global_deps =
-        collect_global_deps(package_manager, root_path, global_file_dependencies)?;
+    let mut discovered_global_deps = collect_global_deps(
+        package_manager,
+        root_path,
+        global_file_dependencies,
+        repo_files,
+    )?;
 
     let gitattributes_path = root_path.join_component(ROOT_GITATTRIBUTES);
     if gitattributes_path.exists() {
@@ -152,6 +158,7 @@ fn collect_global_deps(
     package_manager: Option<&PackageManager>,
     root_path: &AbsoluteSystemPath,
     global_file_dependencies: &[String],
+    repo_files: &RepoFiles,
 ) -> Result<HashSet<AbsoluteSystemPathBuf>, Error> {
     if global_file_dependencies.is_empty() {
         return Ok(HashSet::new());
@@ -161,7 +168,7 @@ fn collect_global_deps(
     // manager to enumerate them, so the user's globalDependencies globs apply
     // as written.
     let workspace_exclusions = match package_manager {
-        Some(package_manager) => match package_manager.get_workspace_globs(root_path) {
+        Some(package_manager) => match package_manager.get_workspace_globs(root_path, repo_files) {
             Ok(globs) => globs.raw_exclusions,
             // If we hit a missing workspaces error, we could be in single package mode
             // so we should just use the default globs
@@ -280,7 +287,7 @@ impl<'a> GlobalHashableInputs<'a> {
 mod tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_env::EnvironmentVariableMap;
-    use turborepo_repository::package_manager::PackageManager;
+    use turborepo_repository::{package_manager::PackageManager, repo_files::RepoFiles};
     use turborepo_scm::SCM;
 
     use super::{collect_global_deps, collect_global_file_hash_inputs};
@@ -315,6 +322,7 @@ mod tests {
             &env_var_map,
             &[],
             &SCM::new(&root),
+            &RepoFiles::new(),
         );
         assert!(result.is_ok());
     }
@@ -355,6 +363,7 @@ mod tests {
             Some(&PackageManager::Berry),
             &root,
             &global_file_dependencies,
+            &RepoFiles::new(),
         )
         .unwrap();
 

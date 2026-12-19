@@ -54,7 +54,10 @@ use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoa
 use turborepo_microfrontends_proxy::ProxyServer;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
-use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode};
+use turborepo_repository::{
+    package_graph::{PackageGraph, PackageName, PackageNode},
+    repo_files::RepoFiles,
+};
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
@@ -182,6 +185,8 @@ pub(crate) struct RunServices {
 #[derive(Clone)]
 pub struct Run {
     repo: Arc<RepoContext>,
+    /// The run's parsed repository files, shared with graph construction.
+    repo_files: RepoFiles,
     execution: ExecutionContext,
     services: RunServices,
     /// Pre-execution hash inputs, computed on first use and shared by clones.
@@ -1368,6 +1373,7 @@ impl Run {
                                 &self.execution.env_at_execution_start,
                                 &self.root_turbo_json().global_env,
                                 self.scm(),
+                                &self.repo_files,
                             ));
                         });
                         if is_monorepo {
@@ -2068,6 +2074,7 @@ impl turborepo_query_api::QueryRun for Run {
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),
+            &self.repo_files,
         )
         .map(|(packages, _, _)| packages)
         .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))
