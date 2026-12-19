@@ -19,6 +19,7 @@ pub use paths::{AuthDirs, AuthPaths};
 use serde::Deserialize;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
+use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_json_rewrite::{set_path, unset_path};
 use turborepo_secret::{Credential, SecretString};
 use turborepo_vercel_api::{User, token::ResponseTokenMetadata};
@@ -77,11 +78,17 @@ fn build_auth_http_client_with_timeout(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, Error> {
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .build()?)
+    Ok(ClientConfig {
+        // A token request reaches the endpoint its credential was checked
+        // against, so a redirect is a different destination, not a hop.
+        redirects: Redirects::Refuse,
+        connect_timeout: Some(connect_timeout),
+        timeout: Some(request_timeout),
+        // The same trust as the remote cache: the platform store, falling back
+        // to the bundled roots.
+        certificates: Certificates::Platform,
+    }
+    .build()?)
 }
 
 fn credential_request_url(credential: &Credential, endpoint: &str) -> Result<url::Url, Error> {
@@ -607,6 +614,7 @@ mod tests {
     use reqwest::{Method, RequestBuilder, Response};
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_http::test_support::{Loopback, P521_CA_PATH, assert_passed, run_child};
     use turborepo_vercel_api::{
         CachingStatus, CachingStatusResponse, Team, TeamsResponse, User, UserResponse,
         VerifiedSsoUser, token::Scope,
@@ -698,6 +706,67 @@ mod tests {
 
         server.abort();
         assert!(err.is_timeout(), "expected timeout error, got {err}");
+    }
+
+    const EXCHANGE_CHILD: &str = "tests::p521_issuer_token_exchange_child";
+
+    /// Child entry point. The ordinary test run performs no work here.
+    #[tokio::test]
+    async fn p521_issuer_token_exchange_child() {
+        let Ok(url) = std::env::var("TURBO_AUTH_TEST_TOKEN_URL") else {
+            return;
+        };
+        let tokens = AuthTokens {
+            token: Some(Credential::generic("synthetic-exchange-sentinel".into())),
+            ..Default::default()
+        };
+        let exchanged = tokens.exchange_token_with_url(&url).await;
+        if std::env::var_os("TURBO_AUTH_TEST_UNTRUSTED").is_some() {
+            let error = exchanged.expect_err("a chain with no trust anchor is rejected");
+            assert!(
+                !format!("{error:?}").contains("UnsupportedSignatureAlgorithm"),
+                "the rejection must come from the missing anchor, not the provider: {error:?}"
+            );
+            return;
+        }
+        let exchanged =
+            exchanged.expect("the token client must trust a chain a P-521 issuer signed");
+        assert_eq!(
+            exchanged.token.as_ref().map(|token| token.expose()),
+            Some("synthetic-factory-sentinel")
+        );
+    }
+
+    /// The client a token exchange builds trusts the platform store, so a
+    /// TLS-inspecting proxy that re-signs with a P-521 issuer no longer fails
+    /// the refresh that the remote cache behind it succeeds. It still rejects a
+    /// chain it has no anchor for.
+    #[test]
+    fn token_exchange_trusts_a_p521_issuer_through_the_shared_factory() {
+        let fixture = Loopback::serve_p521(
+            r#"{"access_token":"synthetic-factory-sentinel","expires_in":3600}"#,
+        )
+        .expect("loopback fixture");
+        let url = fixture.https_url("/oauth/token");
+        let trusted = run_child(
+            EXCHANGE_CHILD,
+            &[
+                ("SSL_CERT_FILE", P521_CA_PATH),
+                ("TURBO_AUTH_TEST_TOKEN_URL", &url),
+            ],
+        )
+        .expect("child test binary");
+        assert_passed(&trusted);
+        assert_eq!(fixture.requests(), 1);
+        let untrusted = run_child(
+            EXCHANGE_CHILD,
+            &[
+                ("TURBO_AUTH_TEST_TOKEN_URL", &url),
+                ("TURBO_AUTH_TEST_UNTRUSTED", "1"),
+            ],
+        )
+        .expect("child test binary");
+        assert_passed(&untrusted);
     }
 
     // Shared mock client that can be reused across tests

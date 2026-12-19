@@ -13,6 +13,9 @@ rustls-tls = [
   "reqwest/rustls-tls-native-roots",
   "reqwest/rustls-tls-webpki-roots",
 ]
+# Loopback TLS fixtures for the tests of crates that build a client here.
+# Consumers enable this from dev-dependencies only.
+test-support = []
 
 [lints]
 workspace = true

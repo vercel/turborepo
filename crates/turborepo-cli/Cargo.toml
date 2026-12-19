@@ -16,6 +16,8 @@ native-tls = [
 ]
 rustls-tls = [
   "turborepo-api-client/rustls-tls",
+  "turborepo-auth/rustls-tls",
+  "turborepo-http/rustls-tls",
   "turbo-updater/rustls-tls",
   "turborepo-run/rustls-tls",
   "turborepo-watch/rustls-tls",
@@ -37,6 +39,8 @@ tar = { version = "0.4.45", default-features = false }
 test-case = { workspace = true }
 tracing.workspace = true
 turborepo-download = { workspace = true, features = ["test-support"] }
+# Loopback TLS fixtures for the docs client, which the factory builds.
+turborepo-http = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
@@ -96,6 +100,7 @@ turborepo-devtools = { path = "../turborepo-devtools" }
 turborepo-dirs = { path = "../turborepo-dirs" }
 turborepo-engine = { workspace = true }
 turborepo-gitignore = { workspace = true }
+turborepo-http = { workspace = true }
 turborepo-json-rewrite = { path = "../turborepo-json-rewrite" }
 turborepo-log = { workspace = true }
 turborepo-microfrontends = { workspace = true }
