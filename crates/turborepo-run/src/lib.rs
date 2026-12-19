@@ -48,7 +48,7 @@ pub struct RunBuilderInput {
 }
 
 use turborepo_ci::Vendor;
-use turborepo_engine::{Built, Engine, TaskNode};
+use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
 use turborepo_microfrontends_proxy::ProxyServer;
@@ -71,13 +71,11 @@ use turborepo_style::{ColorConfig, LIGHT_GREY};
 use turborepo_task_access::TaskAccess;
 use turborepo_task_graph::{ExecConfig, Visitor};
 use turborepo_task_hash::{
-    GlobalHashableInputs, GlobalHashes, PackageInputsHashes, TaskHasher,
+    GlobalHashableInputs, GlobalHashes, HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
     collect_global_file_hash_inputs, compute_external_deps_hashes, deferred_task_hash_message,
     get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
-use turborepo_telemetry::events::{
-    EventBuilder, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
-};
+use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{EnvMode, TaskDefinition, UIMode};
 use turborepo_ui::{TerminalSink, sender::UISender, tui, tui::TuiSender};
@@ -251,12 +249,12 @@ impl RunHashInputs {
     }
 
     fn calculate_task_hashes(&self, run: &Run) -> Result<TaskHashes, Error> {
-        use petgraph::algo::toposort;
-
         let engine = &run.execution.engine;
+        let config = hash_config(&run.execution.opts.run_opts);
+        let global_env_mode = config.env_mode;
         let mut task_hasher = TaskHasher::new(
             self.package_inputs_hashes.clone(),
-            hash_config(&run.execution.opts.run_opts),
+            config,
             &run.execution.env_at_execution_start,
             &self.global_hashes,
             run.repo_root(),
@@ -266,56 +264,33 @@ impl RunHashInputs {
         if let Some(external_deps_hashes) = &self.external_deps_hashes {
             task_hasher.set_external_deps_hash_cache(external_deps_hashes.clone());
         }
+        let plan = HashPlan::new(task_hasher, run.pkg_dep_graph(), run.scm(), global_env_mode);
 
-        let graph = engine.task_graph();
-        // Dependencies before dependents: a task's hash folds in its
-        // dependencies' hashes.
-        let mut order = toposort(graph, None).map_err(|_| Error::TaskGraphCycle)?;
-        order.reverse();
+        // Query reports the hashes a dry-run summary reports: a task whose
+        // hash waits for a dependency is deferred with its reason.
+        let mut computed = turborepo_rayon_compat::block_in_place(|| {
+            let _span = tracing::info_span!("precompute_task_hashes").entered();
+            plan.compute(engine, &run.services.run_telemetry, true)
+        })?;
 
-        let mut hashes = HashMap::with_capacity(order.len());
-        let mut deferred = HashSet::new();
-        for node in order {
-            let TaskNode::Task(task_id) = &graph[node] else {
-                continue;
-            };
-            let definition = engine
-                .task_definition(task_id)
-                .ok_or(Error::MissingTaskGraphEntry)?;
-            let dependency_set = engine
-                .dependencies(task_id)
-                .ok_or(Error::MissingTaskGraphEntry)?;
-            let package_name = PackageName::from(task_id.package());
-            let package_context = run
-                .pkg_dep_graph()
-                .package_task_context(&package_name)
-                .ok_or(Error::MissingTaskGraphEntry)?;
-
-            // A task with inputs that only exist after its dependencies run
-            // is hashed at execution time, as a dry run reports it.
-            let waits_on_dependency = !deferred.is_empty()
-                && dependency_set.iter().any(|dependency| {
-                    matches!(dependency, TaskNode::Task(task_id) if deferred.contains(task_id))
-                });
-            let hash = if definition.inputs.has_deferred_inputs() || waits_on_dependency {
-                deferred.insert(task_id.clone());
-                QueryTaskHash {
-                    hash: None,
-                    hash_reason: Some(deferred_task_hash_message(&definition.inputs).to_string()),
-                }
-            } else {
-                let telemetry = PackageTaskEventBuilder::new(task_id.package(), task_id.task())
-                    .with_parent(&run.services.run_telemetry)
-                    .child();
-                QueryTaskHash {
-                    hash: Some(task_hasher.calculate_task_hash(
-                        task_id,
-                        definition,
-                        &package_context,
-                        &dependency_set,
-                        telemetry,
-                    )?),
+        let mut hashes = HashMap::with_capacity(engine.task_ids().count());
+        for task_id in engine.task_ids() {
+            let precomputed = computed.take(task_id).ok_or(Error::MissingTaskGraphEntry)?;
+            let hash = match precomputed {
+                PrecomputedTask::Ready(hashed) => QueryTaskHash {
+                    hash: Some(hashed.task_hash),
                     hash_reason: None,
+                },
+                PrecomputedTask::Deferred => {
+                    let definition = engine
+                        .task_definition(task_id)
+                        .ok_or(Error::MissingTaskGraphEntry)?;
+                    QueryTaskHash {
+                        hash: None,
+                        hash_reason: Some(
+                            deferred_task_hash_message(&definition.inputs).to_string(),
+                        ),
+                    }
                 }
             };
             hashes.insert(query_task_id(task_id), hash);
