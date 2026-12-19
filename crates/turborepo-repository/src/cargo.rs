@@ -57,7 +57,7 @@ use crate::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
         PackageResolution, ResolutionCompleteness,
     },
-    package_json::{DependencyKind, PackageJson},
+    package_json::DependencyKind,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::Relationship,
     task_contracts::{
@@ -2044,7 +2044,6 @@ impl RepositoryContributor for CargoContributor {
                 packages.push(
                     DiscoveredPackage::package(
                         Some(cargo_crate.name.clone()),
-                        PackageJson::default(),
                         cargo_crate.manifest_path,
                     )
                     .with_native_relationships(relationships)
@@ -2082,7 +2081,6 @@ impl RepositoryContributor for CargoContributor {
                 packages.push(
                     DiscoveredPackage::aggregate(
                         workspace_name,
-                        PackageJson::default(),
                         self.repo_root.join_component(CARGO_TOML),
                     )
                     .with_native_relationships(relationships)
@@ -5236,7 +5234,7 @@ release: 1.96.0-nightly\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_cargo_toolchain_emits_native_relationships_without_dependency_descriptors() {
+    async fn test_cargo_toolchain_emits_native_relationships() {
         let (_tmp, root) = tempdir_root();
         write_fixture_workspace(&root);
 
@@ -5312,8 +5310,6 @@ release: 1.96.0-nightly\n",
         assert_eq!(names, vec!["app", "fixture-ws", "lib-a", "lib-a-test-util"]);
 
         let app = &packages[0];
-        assert!(app.descriptor.dependencies.is_none());
-        assert!(app.descriptor.dev_dependencies.is_none());
         assert_eq!(
             app.native_relationships,
             [Relationship::internal("lib-a", DependencyKind::Production)]
@@ -5327,7 +5323,6 @@ release: 1.96.0-nightly\n",
         // and depends on every crate.
         let workspace = &packages[1];
         assert_eq!(workspace.manifest_path, root.join_component(CARGO_TOML));
-        assert!(workspace.descriptor.dependencies.is_none());
         let workspace_relationships = &workspace.native_relationships;
         assert_eq!(workspace_relationships.len(), 3);
         assert_eq!(

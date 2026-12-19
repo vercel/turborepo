@@ -3598,7 +3598,6 @@ snapshots:
 
             let package = crate::toolchain::DiscoveredPackage::package(
                 Some("native-pkg".to_string()),
-                PackageJson::default(),
                 self.root.join_components(&["native", "manifest"]),
             )
             .with_native_relationships(Vec::new());

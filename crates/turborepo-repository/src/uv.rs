@@ -55,7 +55,6 @@ use crate::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
         PackageResolution, ResolutionCompleteness,
     },
-    package_json::PackageJson,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship},
     task_contracts::{
@@ -3543,14 +3542,10 @@ fn assemble_uv_contribution(
         ));
         package_names.push(package.name.clone());
         discovered.push(
-            DiscoveredPackage::package(
-                Some(package.name),
-                PackageJson::default(),
-                package.manifest_path,
-            )
-            .with_native_relationships(package.relationships)
-            .with_native_tasks(native_tasks)
-            .with_task_contract(task_contract.into_scope_contract()),
+            DiscoveredPackage::package(Some(package.name), package.manifest_path)
+                .with_native_relationships(package.relationships)
+                .with_native_tasks(native_tasks)
+                .with_task_contract(task_contract.into_scope_contract()),
         );
     }
 
@@ -3584,14 +3579,10 @@ fn assemble_uv_contribution(
         &workspace_externals,
     ));
     discovered.push(
-        DiscoveredPackage::aggregate(
-            workspace_name,
-            PackageJson::default(),
-            repo_root.join_component(PYPROJECT_TOML),
-        )
-        .with_native_relationships(workspace_relationships)
-        .with_native_tasks(workspace_native_tasks)
-        .with_task_contract(workspace_task_contract.into_scope_contract()),
+        DiscoveredPackage::aggregate(workspace_name, repo_root.join_component(PYPROJECT_TOML))
+            .with_native_relationships(workspace_relationships)
+            .with_native_tasks(workspace_native_tasks)
+            .with_task_contract(workspace_task_contract.into_scope_contract()),
     );
 
     let members = resolutions

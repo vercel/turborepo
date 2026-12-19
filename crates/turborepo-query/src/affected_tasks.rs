@@ -665,7 +665,6 @@ mod tests {
                     .map(|module| {
                         DiscoveredPackage::package(
                             Some(module.module_path.rsplit('/').next().unwrap().to_string()),
-                            PackageJson::default(),
                             module.manifest_path.clone(),
                         )
                         .with_native_relationships(module.relationships.clone())
@@ -675,7 +674,6 @@ mod tests {
                 packages.push(
                     DiscoveredPackage::aggregate(
                         "go-workspace".to_string(),
-                        PackageJson::default(),
                         root.join_component("go.work"),
                     )
                     .with_native_relationships(vec![
@@ -1981,17 +1979,9 @@ mod tests {
                         .root
                         .join_components(&path.split('/').collect::<Vec<_>>());
                     let package = if kind == CargoPackageKind::Workspace {
-                        DiscoveredPackage::aggregate(
-                            name.to_string(),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::aggregate(name.to_string(), manifest)
                     } else {
-                        DiscoveredPackage::package(
-                            Some(name.to_string()),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::package(Some(name.to_string()), manifest)
                     };
                     package
                         .with_native_relationships(Vec::new())
@@ -2714,7 +2704,6 @@ mod tests {
             Box::pin(async move {
                 let root = DiscoveredPackage::aggregate(
                     "acme".into(),
-                    PackageJson::default(),
                     self.root.join_component("pyproject.toml"),
                 )
                 .with_native_relationships(vec![])
@@ -2741,7 +2730,6 @@ mod tests {
                 ]);
                 let app = DiscoveredPackage::package(
                     Some("py-app".into()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "py-app", "pyproject.toml"]),
                 )
@@ -2772,7 +2760,6 @@ mod tests {
                 ]);
                 let lib = DiscoveredPackage::package(
                     Some("py-lib".into()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "py-lib", "pyproject.toml"]),
                 )

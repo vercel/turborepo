@@ -149,7 +149,6 @@ impl RepositoryContributor for AggregateContributor {
                 vec![
                     DiscoveredPackage::aggregate(
                         "cargo-workspace".to_owned(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Cargo.toml"),
                     )
                     .with_native_tasks(vec![
@@ -159,7 +158,6 @@ impl RepositoryContributor for AggregateContributor {
                     ]),
                     DiscoveredPackage::aggregate(
                         "other-workspace".to_owned(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Other.toml"),
                     )
                     .with_native_tasks(vec![
@@ -221,10 +219,6 @@ impl RepositoryContributor for StubIOContributor {
                 |name: &str, dependencies: &[&str]| {
                     DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson {
-                        name: Some(Spanned::new(name.to_string())),
-                        ..Default::default()
-                    },
                     self.repo_root
                         .join_components(&["packages", name, "stub.json"]),
                 )

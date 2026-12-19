@@ -31,6 +31,9 @@
 //! - [`JavaScriptContributor::package_manager`]: package-manager resolution
 //!   feeds lockfile handling in the package graph builder. Lockfile handling
 //!   gains a trait surface with external dependency hashing.
+//! - `JavaScriptContributor::workspace_manifests`: the builder classifies the
+//!   root manifest's dependencies itself, and that rule resolves a workspace
+//!   specifier against the workspace's declared version.
 //! - The prune command's JavaScript machinery (lockfile subgraphing,
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
@@ -143,31 +146,27 @@ impl RootDependencyInputs {
 
 /// Output from native package discovery.
 ///
-/// Identity and source facts feed [`crate::knowledge::RepositoryKnowledge`].
-/// `descriptor` remains transient construction input for compatibility task
-/// derivation; producers contribute normalized relationships and tasks
-/// directly.
+/// Identity and source facts feed [`crate::knowledge::RepositoryKnowledge`];
+/// producers contribute normalized relationships and tasks directly.
 #[derive(Debug, Clone)]
 pub struct DiscoveredPackage {
     /// Real user-facing identity, extracted by the native producer. `None`
     /// preserves JavaScript's historical unnamed-package suppression.
     name: Option<String>,
-    /// Source provenance for the authored package name when it agrees with the
-    /// authoritative identity.
+    /// Source provenance for the authored package name, when the producer read
+    /// the identity out of a manifest it can point back into.
     name_source: Option<Spanned<()>>,
     /// Whether this is a real package or an execution-only aggregate scope.
     scope_kind: DiscoveredScopeKind,
-    /// Transient task construction data; never identity or path authority.
-    descriptor: PackageJson,
     /// Absolute path to the package's native manifest (`package.json`,
     /// `Cargo.toml`, ...).
     manifest_path: AbsoluteSystemPathBuf,
     /// Native relationship facts, already classified by the producer. An empty
     /// list declares that this package has no relationships.
     native_relationships: Vec<Relationship>,
-    /// Native task facts contributed at discovery time. `None` means the
-    /// graph builder should derive tasks from `descriptor.scripts` when
-    /// present. JavaScript and Cargo fill this with their own task facts.
+    /// Native task facts contributed at discovery time. `None` means this scope
+    /// contributes no tasks. JavaScript, Cargo, uv, and Go fill this with their
+    /// own task facts.
     native_tasks: Option<Vec<crate::native_tasks::NativeTask>>,
     task_contract: Option<crate::task_contracts::ScopeTaskContract>,
 }
@@ -182,7 +181,6 @@ pub(crate) struct DiscoveredPackageParts {
     pub name: Option<String>,
     pub name_source: Option<Spanned<()>>,
     pub scope_kind: DiscoveredScopeKind,
-    pub descriptor: PackageJson,
     pub manifest_path: AbsoluteSystemPathBuf,
     pub native_relationships: Vec<Relationship>,
     pub native_tasks: Option<Vec<crate::native_tasks::NativeTask>>,
@@ -240,7 +238,6 @@ impl DiscoveredPackages {
                 && let Some(identity) = names.get(name)
             {
                 name.clone_from(identity);
-                package.descriptor.name = Some(Spanned::new(identity.clone()));
             }
             for edge in package.native_relationships.iter_mut() {
                 edge.qualify_target(names);
@@ -299,26 +296,13 @@ impl DiscoveredPackages {
 }
 
 impl DiscoveredPackage {
-    /// Construct a real package observation. The compatibility descriptor's
-    /// name is normalized to the authoritative identity, making divergence
-    /// structurally impossible. `None` preserves unnamed JavaScript package
-    /// suppression.
-    pub fn package(
-        name: Option<String>,
-        mut descriptor: PackageJson,
-        manifest_path: AbsoluteSystemPathBuf,
-    ) -> Self {
-        let name_source = descriptor
-            .name
-            .as_ref()
-            .filter(|source| name.as_deref() == Some(source.as_str()))
-            .map(|source| source.to(()));
-        descriptor.name = name.clone().map(Spanned::new);
+    /// Construct a real package observation. `None` preserves unnamed
+    /// JavaScript package suppression.
+    pub fn package(name: Option<String>, manifest_path: AbsoluteSystemPathBuf) -> Self {
         Self {
             name,
-            name_source,
+            name_source: None,
             scope_kind: DiscoveredScopeKind::Package,
-            descriptor,
             manifest_path,
             native_relationships: Vec::new(),
             native_tasks: None,
@@ -326,24 +310,24 @@ impl DiscoveredPackage {
         }
     }
 
-    /// Construct a named aggregate execution scope and normalize its temporary
-    /// compatibility descriptor to the same identity.
-    pub fn aggregate(
-        name: String,
-        mut descriptor: PackageJson,
-        manifest_path: AbsoluteSystemPathBuf,
-    ) -> Self {
-        descriptor.name = Some(Spanned::new(name.clone()));
+    /// Construct a named aggregate execution scope.
+    pub fn aggregate(name: String, manifest_path: AbsoluteSystemPathBuf) -> Self {
         Self {
             name: Some(name),
             name_source: None,
             scope_kind: DiscoveredScopeKind::Aggregate,
-            descriptor,
             manifest_path,
             native_relationships: Vec::new(),
             native_tasks: None,
             task_contract: None,
         }
+    }
+
+    /// Point back into the manifest the identity was read from, so diagnostics
+    /// can render the authored name.
+    pub fn with_name_source(mut self, source: Spanned<()>) -> Self {
+        self.name_source = Some(source);
+        self
     }
 
     /// Supply already-classified native relationship facts. An empty list
@@ -386,7 +370,6 @@ impl DiscoveredPackage {
             name,
             name_source,
             scope_kind,
-            descriptor,
             manifest_path,
             native_relationships,
             native_tasks,
@@ -396,7 +379,6 @@ impl DiscoveredPackage {
             name,
             name_source,
             scope_kind,
-            descriptor,
             manifest_path,
             native_relationships,
             native_tasks,
@@ -827,6 +809,11 @@ pub struct JavaScriptContributor<P> {
     known_package_manager: Option<PackageManager>,
     package_json_loader: Arc<dyn PackageJsonLoader>,
     root_package_json: Option<PackageJson>,
+    /// The workspace manifests from the most recent discovery, keyed by their
+    /// repository-relative path. The package graph builder still classifies the
+    /// root manifest's dependencies itself, and that rule needs each
+    /// workspace's declared version — documented debt, see the module docs.
+    workspace_manifests: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, PackageJson>>>,
     repo_files: crate::repo_files::RepoFiles,
 }
 
@@ -843,8 +830,22 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             known_package_manager,
             package_json_loader: Arc::new(FileSystemPackageJsonLoader),
             root_package_json,
+            workspace_manifests: std::sync::Mutex::new(Arc::default()),
             repo_files: crate::repo_files::RepoFiles::new(),
         }
+    }
+
+    /// The workspace manifests parsed by the most recent discovery, keyed by
+    /// their repository-relative path.
+    ///
+    /// Known debt (see module docs): the package graph builder classifies the
+    /// root manifest's dependencies against the workspace set, which needs each
+    /// workspace's declared version to resolve a workspace specifier.
+    pub(crate) fn workspace_manifests(&self) -> Arc<HashMap<AnchoredSystemPathBuf, PackageJson>> {
+        self.workspace_manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(crate) fn with_repo_files(mut self, repo_files: crate::repo_files::RepoFiles) -> Self {
@@ -902,6 +903,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             .zip(manifests.iter())
             .map(|(path, (_, package_json))| (path.as_ref(), package_json))
             .collect();
+        self.record_workspace_manifests(&inputs);
         let classified = classify_manifests(
             &self.repo_root,
             &inputs,
@@ -914,17 +916,39 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             .zip(classified)
             .map(|((manifest_path, descriptor), relationships)| {
                 let name = descriptor.name.as_ref().map(|name| name.as_inner().clone());
+                let name_source = descriptor
+                    .name
+                    .as_ref()
+                    .filter(|source| name.as_deref() == Some(source.as_str()))
+                    .map(|source| source.to(()));
                 let tasks = crate::native_tasks::observation_from_package_json(
                     name.clone().unwrap_or_default(),
                     &descriptor,
                 )
                 .tasks;
-                DiscoveredPackage::package(name, descriptor, manifest_path)
+                let package = DiscoveredPackage::package(name, manifest_path)
                     .with_native_relationships(relationships)
                     .with_native_tasks(tasks)
-                    .with_task_contract(crate::task_contracts::ScopeTaskContract::javascript())
+                    .with_task_contract(crate::task_contracts::ScopeTaskContract::javascript());
+                match name_source {
+                    Some(name_source) => package.with_name_source(name_source),
+                    None => package,
+                }
             })
             .collect()
+    }
+
+    /// Retains what this discovery read, so graph construction can resolve a
+    /// workspace specifier against the workspace's declared version.
+    fn record_workspace_manifests(&self, inputs: &[(&AnchoredSystemPath, &PackageJson)]) {
+        let parsed = inputs
+            .iter()
+            .map(|(path, package_json)| ((*path).to_owned(), (*package_json).clone()))
+            .collect();
+        *self
+            .workspace_manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(parsed);
     }
 
     /// Converts typed pre-parsed manifests into the same package and workspace
@@ -1222,66 +1246,37 @@ mod tests {
     }
 
     #[test]
-    fn discovered_package_constructor_enforces_one_identity() {
+    fn discovered_package_constructor_keeps_one_identity() {
         let path = AbsoluteSystemPathBuf::new(if cfg!(windows) {
             r"C:\repo\package.json"
         } else {
             "/repo/package.json"
         })
         .unwrap();
-        let mismatched = PackageJson {
-            name: Some(
-                Spanned::new("payload-name".to_string())
-                    .with_range(9..23)
-                    .with_text(r#"{"name": "payload-name"}"#)
-                    .with_path("package.json".into()),
-            ),
-            ..Default::default()
-        };
 
-        let package = DiscoveredPackage::package(
-            Some("authoritative-name".to_string()),
-            mismatched.clone(),
-            path.clone(),
-        )
-        .into_parts();
-        assert_eq!(package.name.as_deref(), Some("authoritative-name"));
+        let package =
+            DiscoveredPackage::package(Some("app".to_string()), path.clone()).into_parts();
+        assert_eq!(package.name.as_deref(), Some("app"));
         assert_eq!(package.name_source, None);
-        assert_eq!(
-            package.descriptor.name.as_ref().map(|name| name.as_str()),
-            Some("authoritative-name")
-        );
 
-        let unnamed = DiscoveredPackage::package(None, mismatched, path.clone()).into_parts();
+        let unnamed = DiscoveredPackage::package(None, path.clone()).into_parts();
         assert_eq!(unnamed.name, None);
         assert_eq!(unnamed.name_source, None);
-        assert_eq!(unnamed.descriptor.name, None);
 
-        let authored_name = Spanned::new("authoritative-name".to_string())
-            .with_range(9..29)
-            .with_text(r#"{"name": "authoritative-name"}"#)
+        let authored_name = Spanned::new("app".to_string())
+            .with_range(9..15)
+            .with_text(r#"{"name": "app"}"#)
             .with_path("package.json".into());
-        let matching = DiscoveredPackage::package(
-            Some("authoritative-name".to_string()),
-            PackageJson {
-                name: Some(authored_name.clone()),
-                ..Default::default()
-            },
-            path.clone(),
-        )
-        .into_parts();
-        assert_eq!(matching.name_source, Some(authored_name.to(())));
+        let sourced = DiscoveredPackage::package(Some("app".to_string()), path.clone())
+            .with_name_source(authored_name.to(()))
+            .into_parts();
+        assert_eq!(sourced.name.as_deref(), Some("app"));
+        assert_eq!(sourced.name_source, Some(authored_name.to(())));
 
-        let aggregate =
-            DiscoveredPackage::aggregate("workspace".to_string(), PackageJson::default(), path)
-                .into_parts();
+        let aggregate = DiscoveredPackage::aggregate("workspace".to_string(), path).into_parts();
         assert_eq!(aggregate.name.as_deref(), Some("workspace"));
         assert_eq!(aggregate.name_source, None);
         assert_eq!(aggregate.scope_kind, DiscoveredScopeKind::Aggregate);
-        assert_eq!(
-            aggregate.descriptor.name.as_ref().map(|name| name.as_str()),
-            Some("workspace")
-        );
     }
 
     #[tokio::test]
