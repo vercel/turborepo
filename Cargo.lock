@@ -7892,7 +7892,6 @@ dependencies = [
  "insta",
  "reqwest",
  "rustc_version_runtime",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.8",
@@ -7902,8 +7901,8 @@ dependencies = [
  "tracing",
  "turborepo-ai-agents",
  "turborepo-ci",
+ "turborepo-http",
  "turborepo-secret",
- "turborepo-tls",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "url",
@@ -8256,7 +8255,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
- "turborepo-tls",
+ "turborepo-http",
  "url",
 ]
 
@@ -8407,6 +8406,19 @@ dependencies = [
  "turbopath",
  "turborepo-types",
  "xxhash-rust",
+]
+
+[[package]]
+name = "turborepo-http"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-webpki",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -9328,14 +9340,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "which",
-]
-
-[[package]]
-name = "turborepo-tls"
-version = "0.1.0"
-dependencies = [
- "rustls",
- "rustls-webpki",
 ]
 
 [[package]]
