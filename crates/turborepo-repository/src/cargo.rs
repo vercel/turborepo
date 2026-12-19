@@ -59,7 +59,7 @@ use crate::{
         PackageResolution, PackageResolutionChange, ResolutionCompleteness,
         compare_resolution_data,
     },
-    package_graph::ChangedPackagesError,
+    package_graph::{ChangedPackagesError, ROOT_PKG_NAME},
     package_json::DependencyKind,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::Relationship,
