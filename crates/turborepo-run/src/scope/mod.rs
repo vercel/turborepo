@@ -9,6 +9,7 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
+    repo_files::RepoFiles,
 };
 use turborepo_scm::SCM;
 use turborepo_scope::{GitChangeDetector, ScopeChangeDetector, filter::ResolutionError};
@@ -21,17 +22,25 @@ pub fn change_detector<'a>(
     pkg_graph: &'a PackageGraph,
     scm: &'a SCM,
     root_turbo_json: &'a TurboJson,
+    repo_files: &RepoFiles,
 ) -> Result<ScopeChangeDetector<'a>, ResolutionError> {
     let global_deps = opts
         .global_deps
         .iter()
         .map(String::as_str)
         .chain(root_turbo_json.global_deps.iter().map(String::as_str));
-    ScopeChangeDetector::new(turbo_root, scm, pkg_graph, global_deps, vec![])
-        .map(|detector| {
-            detector.with_managed_setup(has_committed_setup_lock(turbo_root, scm, root_turbo_json))
-        })
-        .map_err(ResolutionError::GlobalDependenciesGlob)
+    ScopeChangeDetector::new(
+        turbo_root,
+        scm,
+        pkg_graph,
+        repo_files.clone(),
+        global_deps,
+        vec![],
+    )
+    .map(|detector| {
+        detector.with_managed_setup(has_committed_setup_lock(turbo_root, scm, root_turbo_json))
+    })
+    .map_err(ResolutionError::GlobalDependenciesGlob)
 }
 
 /// A local, uncommitted setup lock does not opt change detection into managed

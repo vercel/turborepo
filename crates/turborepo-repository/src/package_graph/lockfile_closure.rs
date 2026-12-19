@@ -18,6 +18,7 @@ use crate::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
     package_json::PackageJson,
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -44,8 +45,9 @@ pub fn external_packages(
     package_manager: &PackageManager,
     root_package_json: &PackageJson,
     lockfile: &dyn Lockfile,
+    repo_files: &RepoFiles,
 ) -> Result<Vec<Package>, Error> {
-    let workspace_paths = match package_manager.get_package_jsons(repo_root) {
+    let workspace_paths = match package_manager.get_package_jsons(repo_root, repo_files) {
         Ok(paths) => paths.collect::<Vec<_>>(),
         // No configured workspaces is not an error: only the root manifest
         // contributes declarations.
@@ -72,7 +74,6 @@ pub fn external_packages(
         AnchoredSystemPathBuf::from_raw("package.json")?,
         root_package_json.clone(),
     ));
-
     let relative_paths: Vec<&AnchoredSystemPath> = manifests
         .iter()
         .map(|(manifest_path, _)| manifest_path.as_ref())
@@ -82,8 +83,8 @@ pub fn external_packages(
         .zip(manifests.iter())
         .map(|(manifest_path, (_, package_json))| (*manifest_path, package_json))
         .collect();
-    let link_workspace_packages = package_manager.link_workspace_packages(repo_root);
-    let catalogs = package_manager.read_catalogs(repo_root);
+    let link_workspace_packages = package_manager.link_workspace_packages(repo_root, repo_files);
+    let catalogs = package_manager.read_catalogs(repo_root, repo_files);
     let classified = classify_manifests(
         repo_root,
         &inputs,
@@ -205,6 +206,7 @@ mod tests {
             &PackageManager::Npm,
             &root_package_json,
             &lockfile,
+            &RepoFiles::new(),
         )
         .unwrap();
         let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();
@@ -276,6 +278,7 @@ mod tests {
             &PackageManager::Vlt,
             &root_package_json,
             &lockfile,
+            &RepoFiles::new(),
         )
         .unwrap();
         let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();

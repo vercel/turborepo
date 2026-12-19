@@ -10,6 +10,7 @@ use super::{
 use crate::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
     package_json::PackageJson,
+    repo_files::RepoFiles,
 };
 
 fn configuration_matches(path: &str, historical: Option<&[u8]>, local: Option<&[u8]>) -> bool {
@@ -95,6 +96,7 @@ impl PackageGraph {
         path: &AnchoredSystemPath,
         previous_contents: &[u8],
         current_contents: &[u8],
+        repo_files: &RepoFiles,
         read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let unavailable = || ChangedPackagesError::ResolutionUnavailable;
@@ -145,8 +147,8 @@ impl PackageGraph {
             .transpose()?;
         let previous = pm.parse_lockfile(root, previous_contents, yarnrc.clone())?;
         let current = pm.parse_lockfile(root, current_contents, yarnrc)?;
-        let link_workspaces = pm.link_workspace_packages(self.repo_root());
-        let catalogs = pm.read_catalogs(self.repo_root());
+        let link_workspaces = pm.link_workspace_packages(self.repo_root(), repo_files);
+        let catalogs = pm.read_catalogs(self.repo_root(), repo_files);
         let paths = WorkspacePathIndex::from_knowledge(&self.knowledge);
         let names = WorkspaceNameIndex::from_workspaces(&manifests);
         let mut dependencies = HashMap::new();
@@ -399,7 +401,13 @@ mod tests {
         let previous = lockfile("1.0.0", false);
         let head = lockfile("1.1.0", false);
         let changes = graph
-            .changed_packages_from_lockfile_snapshots(path, &previous, &head, read)
+            .changed_packages_from_lockfile_snapshots(
+                path,
+                &previous,
+                &head,
+                &RepoFiles::new(),
+                read,
+            )
             .unwrap();
         let names: Vec<_> = changes
             .iter()
@@ -410,7 +418,13 @@ mod tests {
         assert!(changes[0].removed.iter().any(|p| p.version == "1.0.0"));
         assert!(
             graph
-                .changed_packages_from_lockfile_snapshots(path, &previous, &previous, read)
+                .changed_packages_from_lockfile_snapshots(
+                    path,
+                    &previous,
+                    &previous,
+                    &RepoFiles::new(),
+                    read
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -428,13 +442,20 @@ mod tests {
                     path,
                     &previous,
                     b"invalid lockfile",
-                    read
+                    &RepoFiles::new(),
+                    read,
                 )
                 .is_err()
         );
         assert!(
             graph
-                .changed_packages_from_lockfile_snapshots(path, &previous, &head, |_| None)
+                .changed_packages_from_lockfile_snapshots(
+                    path,
+                    &previous,
+                    &head,
+                    &RepoFiles::new(),
+                    |_| None
+                )
                 .is_err()
         );
         let changed_config = |path: &AbsoluteSystemPath| {
@@ -446,7 +467,13 @@ mod tests {
         };
         assert!(
             graph
-                .changed_packages_from_lockfile_snapshots(path, &previous, &head, changed_config)
+                .changed_packages_from_lockfile_snapshots(
+                    path,
+                    &previous,
+                    &head,
+                    &RepoFiles::new(),
+                    changed_config
+                )
                 .is_err()
         );
     }

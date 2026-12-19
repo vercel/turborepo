@@ -35,6 +35,7 @@ use crate::{
     discovery,
     package_json::{self, PackageJson},
     package_manager::{pnpm::PnpmDetector, vlt::VltDetector, yarn::YarnDetector},
+    repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
 
@@ -358,8 +359,10 @@ impl PackageManager {
     pub fn get_workspace_globs(
         &self,
         root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
     ) -> Result<WorkspaceGlobs, Error> {
-        let (inclusions, mut exclusions) = self.get_configured_workspace_globs(root_path)?;
+        let (inclusions, mut exclusions) =
+            self.get_configured_workspace_globs(root_path, repo_files)?;
         exclusions.extend(self.get_default_exclusions());
 
         // Yarn appends node_modules to every other glob specified
@@ -369,7 +372,7 @@ impl PackageManager {
                 .for_each(|inclusion| exclusions.push(format!("{inclusion}/node_modules/**")));
         }
 
-        let globs = WorkspaceGlobs::new(inclusions, exclusions)?;
+        let globs = repo_files.workspace_globs(inclusions, exclusions)?;
         Ok(globs)
     }
 
@@ -392,19 +395,21 @@ impl PackageManager {
     fn get_configured_workspace_globs(
         &self,
         root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
     ) -> Result<(Vec<String>, Vec<String>), Error> {
         let globs = match self {
             PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
                 // Make sure to convert this to a missing workspace error
                 // so we can catch it in the case of single package mode.
-                pnpm::get_configured_workspace_globs(root_path)
+                pnpm::get_configured_workspace_globs(root_path, repo_files)
                     .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?
             }
             PackageManager::Berry
             | PackageManager::Npm
             | PackageManager::Yarn
             | PackageManager::Bun => {
-                let package_json_text = fs::read_to_string(self.workspace_glob_source(root_path))?;
+                let package_json_text =
+                    fs::read_to_string(self.workspace_glob_source(root_path, repo_files))?;
                 let package_json: PackageJsonWorkspaces = serde_json::from_str(&package_json_text)
                     .map_err(|_| Error::Workspace(MissingWorkspaceError::from(self.clone())))?;
 
@@ -414,7 +419,7 @@ impl PackageManager {
                     package_json.workspaces.into()
                 }
             }
-            PackageManager::Vlt => vlt::get_configured_workspaces(root_path)?
+            PackageManager::Vlt => vlt::get_configured_workspaces(root_path, repo_files)?
                 .map(|workspaces| workspaces.globs)
                 .filter(|globs| !globs.is_empty())
                 .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?,
@@ -424,9 +429,9 @@ impl PackageManager {
                         .join_component(pnpm::WORKSPACE_CONFIGURATION_PATH)
                         .exists()
                 {
-                    pnpm::get_configured_workspace_globs(root_path).ok_or_else(|| {
-                        Error::Workspace(MissingWorkspaceError::from(self.clone()))
-                    })?
+                    pnpm::get_configured_workspace_globs(root_path, repo_files).ok_or_else(
+                        || Error::Workspace(MissingWorkspaceError::from(self.clone())),
+                    )?
                 } else {
                     let package_json_text =
                         fs::read_to_string(root_path.join_component("package.json"))?;
@@ -450,6 +455,7 @@ impl PackageManager {
                     pnpm::get_configured_workspace_globs_from_path(
                         root_path,
                         aube::WORKSPACE_CONFIGURATION_PATH,
+                        repo_files,
                     )
                     .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?
                 } else if lockfile.is_pnpm_family()
@@ -457,9 +463,9 @@ impl PackageManager {
                         .join_component(pnpm::WORKSPACE_CONFIGURATION_PATH)
                         .exists()
                 {
-                    pnpm::get_configured_workspace_globs(root_path).ok_or_else(|| {
-                        Error::Workspace(MissingWorkspaceError::from(self.clone()))
-                    })?
+                    pnpm::get_configured_workspace_globs(root_path, repo_files).ok_or_else(
+                        || Error::Workspace(MissingWorkspaceError::from(self.clone())),
+                    )?
                 } else {
                     let package_json_text =
                         fs::read_to_string(root_path.join_component("package.json"))?;
@@ -493,11 +499,15 @@ impl PackageManager {
         Ok((inclusions, exclusions))
     }
 
-    pub fn workspace_glob_source(&self, root_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
+    pub fn workspace_glob_source(
+        &self,
+        root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> AbsoluteSystemPathBuf {
         let source = match self {
             // vlt takes its workspaces from the first of three files that
             // declares them
-            PackageManager::Vlt => vlt::get_configured_workspaces(root_path)
+            PackageManager::Vlt => vlt::get_configured_workspaces(root_path, repo_files)
                 .ok()
                 .flatten()
                 .map(|workspaces| workspaces.source),
@@ -515,10 +525,11 @@ impl PackageManager {
     pub fn workspace_configuration_paths(
         &self,
         root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
     ) -> Result<Vec<&'static str>, Error> {
         let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
         if matches!(self, PackageManager::Vlt)
-            && let Some(workspaces) = vlt::get_configured_workspaces(root_path)?
+            && let Some(workspaces) = vlt::get_configured_workspaces(root_path, repo_files)?
             && workspaces.source == pnpm::WORKSPACE_CONFIGURATION_PATH
         {
             paths.push(workspaces.source);
@@ -1181,8 +1192,9 @@ impl PackageManager {
     pub fn get_package_jsons(
         &self,
         repo_root: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
     ) -> Result<impl Iterator<Item = AbsoluteSystemPathBuf> + use<>, Error> {
-        let globs = self.get_workspace_globs(repo_root)?;
+        let globs = self.get_workspace_globs(repo_root, repo_files)?;
         Ok(globs.get_package_jsons(repo_root)?)
     }
 
@@ -1219,11 +1231,12 @@ impl PackageManager {
         }
     }
 
-    #[tracing::instrument(skip(self, root_package_json))]
+    #[tracing::instrument(skip(self, root_package_json, repo_files))]
     pub fn read_lockfile(
         &self,
         root_path: &AbsoluteSystemPath,
         root_package_json: &PackageJson,
+        repo_files: &RepoFiles,
     ) -> Result<Box<dyn Lockfile>, Error> {
         if let PackageManager::Nub { lockfile } = self {
             if lockfile.is_pnpm_family()
@@ -1232,7 +1245,7 @@ impl PackageManager {
                 let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
                 return lockfile.parse_lockfile(root_package_json, &contents, None);
             }
-            return lockfile.read_lockfile(root_path, root_package_json);
+            return lockfile.read_lockfile(root_path, root_package_json, repo_files);
         }
         if let PackageManager::Aube { lockfile } = self {
             let native_lockfile = root_path.join_component(aube::LOCKFILE);
@@ -1240,7 +1253,7 @@ impl PackageManager {
                 let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
                 return lockfile.parse_lockfile(root_package_json, &contents, None);
             }
-            return lockfile.read_lockfile(root_path, root_package_json);
+            return lockfile.read_lockfile(root_path, root_package_json, repo_files);
         }
 
         // For pnpm, check if per-workspace lockfiles are configured
@@ -1248,7 +1261,7 @@ impl PackageManager {
             self,
             PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
         ) && let Some(lockfile) =
-            self.try_read_pnpm_per_workspace_lockfiles(root_path, root_package_json)?
+            self.try_read_pnpm_per_workspace_lockfiles(root_path, root_package_json, repo_files)?
         {
             return Ok(lockfile);
         }
@@ -1356,6 +1369,7 @@ impl PackageManager {
         &self,
         root_path: &AbsoluteSystemPath,
         _root_package_json: &PackageJson,
+        repo_files: &RepoFiles,
     ) -> Result<Option<Box<dyn Lockfile>>, Error> {
         let npmrc = npmrc::NpmRc::from_file(root_path)
             .inspect_err(|e| tracing::debug!("unable to read npmrc: {e}"))
@@ -1379,7 +1393,7 @@ impl PackageManager {
         let mut lockfile = turborepo_lockfiles::PnpmLockfile::from_bytes(&root_contents)?;
 
         // Discover workspace directories by finding all package.json files
-        let globs = self.get_workspace_globs(root_path)?;
+        let globs = self.get_workspace_globs(root_path, repo_files)?;
         let workspace_package_jsons: Vec<_> = globs.get_package_jsons(root_path)?.collect();
 
         let mut workspace_lockfile_data: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1467,13 +1481,17 @@ impl PackageManager {
         clippy::expect_used,
         reason = "only pnpm variants are converted to PnpmVersion"
     )]
-    pub fn link_workspace_packages(&self, repo_root: &AbsoluteSystemPath) -> bool {
+    pub fn link_workspace_packages(
+        &self,
+        repo_root: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> bool {
         match self {
             PackageManager::Berry => berry::link_workspace_packages(repo_root),
             PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
                 let pnpm_version = pnpm::PnpmVersion::try_from(self)
                     .expect("attempted to extract pnpm version from non-pnpm package manager");
-                pnpm::link_workspace_packages(pnpm_version, repo_root)
+                pnpm::link_workspace_packages(pnpm_version, repo_root, repo_files)
             }
             // vlt links a workspace named by a plain range its version satisfies.
             PackageManager::Yarn
@@ -1499,19 +1517,24 @@ impl PackageManager {
                             pnpm_version,
                             repo_root,
                             aube::WORKSPACE_CONFIGURATION_PATH,
+                            repo_files,
                         )
                     } else {
-                        lockfile.link_workspace_packages(repo_root)
+                        lockfile.link_workspace_packages(repo_root, repo_files)
                     }
                 }
-                _ => lockfile.link_workspace_packages(repo_root),
+                _ => lockfile.link_workspace_packages(repo_root, repo_files),
             },
         }
     }
 
     /// Read catalog definitions from the package manager's configuration:
     /// pnpm-workspace.yaml for pnpm, vlt.json for vlt.
-    pub fn read_catalogs(&self, repo_root: &AbsoluteSystemPath) -> Option<pnpm::PnpmCatalogs> {
+    pub fn read_catalogs(
+        &self,
+        repo_root: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> Option<pnpm::PnpmCatalogs> {
         match self.lockfile_manager() {
             PackageManager::Vlt => vlt::read_catalogs(repo_root),
             PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
@@ -1520,9 +1543,13 @@ impl PackageManager {
                         .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
                         .exists()
                 {
-                    pnpm::read_catalogs_from_path(repo_root, aube::WORKSPACE_CONFIGURATION_PATH)
+                    pnpm::read_catalogs_from_path(
+                        repo_root,
+                        aube::WORKSPACE_CONFIGURATION_PATH,
+                        repo_files,
+                    )
                 } else {
-                    pnpm::read_catalogs(repo_root)
+                    pnpm::read_catalogs(repo_root, repo_files)
                 }
             }
             // Berry catalogs are handled during lockfile parsing, not here.
@@ -1613,7 +1640,9 @@ mod tests {
             PackageManager::Bun,
             PackageManager::Vlt,
         ] {
-            let found = mgr.get_package_jsons(&with_yarn).unwrap();
+            let found = mgr
+                .get_package_jsons(&with_yarn, &RepoFiles::new())
+                .unwrap();
             let found: HashSet<AbsoluteSystemPathBuf> = HashSet::from_iter(found);
             assert_eq!(found, with_yarn_expected);
         }
@@ -1628,7 +1657,7 @@ mod tests {
         ]);
         basic_expected.sort();
         for mgr in &[PackageManager::Pnpm, PackageManager::Pnpm6] {
-            let found = mgr.get_package_jsons(&basic).unwrap();
+            let found = mgr.get_package_jsons(&basic, &RepoFiles::new()).unwrap();
             let mut found = Vec::from_iter(found);
             found.sort();
             assert_eq!(found, basic_expected, "{}", mgr.name());
@@ -1695,7 +1724,7 @@ mod tests {
 
         for package_manager in package_managers {
             let mut manifests = package_manager
-                .get_package_jsons(&repo_root)
+                .get_package_jsons(&repo_root, &RepoFiles::new())
                 .unwrap()
                 .map(|path| repo_root.anchor(path).unwrap().to_unix().to_string())
                 .collect::<Vec<_>>();
@@ -1731,7 +1760,9 @@ mod tests {
             PackageManager::Pnpm6,
             PackageManager::Vlt,
         ] {
-            let globs = mgr.get_workspace_globs(&fixtures).unwrap();
+            let globs = mgr
+                .get_workspace_globs(&fixtures, &RepoFiles::new())
+                .unwrap();
             let ignores: HashSet<String> = HashSet::from_iter(globs.raw_exclusions);
             let expected: &[&str] = match mgr {
                 PackageManager::Npm | PackageManager::Vlt => &["**/node_modules/**"],
@@ -2475,12 +2506,12 @@ mod tests {
         // so the Nub variant must report true regardless of its pnpm9 lockfile.
         // Without this, every internal workspace edge declared without the
         // `workspace:` protocol is dropped from the graph.
-        assert!(!PackageManager::Pnpm9.link_workspace_packages(&repo_root));
+        assert!(!PackageManager::Pnpm9.link_workspace_packages(&repo_root, &RepoFiles::new()));
         assert!(
             PackageManager::Nub {
                 lockfile: Box::new(PackageManager::Pnpm9)
             }
-            .link_workspace_packages(&repo_root)
+            .link_workspace_packages(&repo_root, &RepoFiles::new())
         );
         Ok(())
     }
@@ -2537,7 +2568,7 @@ mod tests {
 
         let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
         let found: HashSet<AbsoluteSystemPathBuf> =
-            HashSet::from_iter(package_manager.get_package_jsons(&repo_root)?);
+            HashSet::from_iter(package_manager.get_package_jsons(&repo_root, &RepoFiles::new())?);
 
         assert_eq!(
             package_manager,
@@ -2553,7 +2584,7 @@ mod tests {
             package_manager.lockfile_path(&repo_root),
             repo_root.join_component(aube::LOCKFILE)
         );
-        package_manager.read_lockfile(&repo_root, &package_json)?;
+        package_manager.read_lockfile(&repo_root, &package_json, &RepoFiles::new())?;
         Ok(())
     }
 
@@ -2604,7 +2635,7 @@ mod tests {
 
         let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
         let found: HashSet<AbsoluteSystemPathBuf> =
-            HashSet::from_iter(package_manager.get_package_jsons(&repo_root)?);
+            HashSet::from_iter(package_manager.get_package_jsons(&repo_root, &RepoFiles::new())?);
 
         assert_eq!(
             package_manager,
@@ -2620,7 +2651,7 @@ mod tests {
             package_manager.lockfile_path(&repo_root),
             repo_root.join_component(nub::LOCKFILE)
         );
-        package_manager.read_lockfile(&repo_root, &package_json)?;
+        package_manager.read_lockfile(&repo_root, &package_json, &RepoFiles::new())?;
         Ok(())
     }
 
@@ -2741,6 +2772,7 @@ mod tests {
     fn test_vlt_workspace_configuration() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
         let vlt = PackageManager::Vlt;
+        let repo_files = RepoFiles::new();
         let write = |file: &str, contents: &str| {
             std::fs::write(repo_root.join_component(file).as_std_path(), contents)
         };
@@ -2752,32 +2784,40 @@ mod tests {
         // a single package: nothing declares workspaces
         write("package.json", "{}")?;
         assert!(matches!(
-            vlt.get_workspace_globs(&repo_root),
+            vlt.get_workspace_globs(&repo_root, &repo_files),
             Err(Error::Workspace(_))
         ));
-        assert_eq!(vlt.workspace_configuration_paths(&repo_root)?, ["vlt.json"]);
+        assert_eq!(
+            vlt.workspace_configuration_paths(&repo_root, &repo_files)?,
+            ["vlt.json"]
+        );
 
         // the fallback of the fallback is carried along while it is in use
         write("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n")?;
         assert_eq!(
-            vlt.workspace_configuration_paths(&repo_root)?,
+            vlt.workspace_configuration_paths(&repo_root, &repo_files)?,
             ["vlt.json", "pnpm-workspace.yaml"]
         );
         assert_eq!(
-            vlt.workspace_glob_source(&repo_root),
+            vlt.workspace_glob_source(&repo_root, &repo_files),
             repo_root.join_component("pnpm-workspace.yaml")
         );
         write("package.json", r#"{"workspaces": ["packages/*"]}"#)?;
-        assert_eq!(vlt.workspace_configuration_paths(&repo_root)?, ["vlt.json"]);
         assert_eq!(
-            vlt.workspace_glob_source(&repo_root),
+            vlt.workspace_configuration_paths(&repo_root, &repo_files)?,
+            ["vlt.json"]
+        );
+        assert_eq!(
+            vlt.workspace_glob_source(&repo_root, &repo_files),
             repo_root.join_component("package.json")
         );
 
         // vlt refuses a vlt.json it cannot read, so there are no packages
         // to fall back to
         write("vlt.json", r#"{"workspaces": ["packages/*"],}"#)?;
-        let err = vlt.get_workspace_globs(&repo_root).unwrap_err();
+        let err = vlt
+            .get_workspace_globs(&repo_root, &repo_files)
+            .unwrap_err();
         assert!(!matches!(err, Error::Workspace(_)), "{err}");
         assert!(err.to_string().starts_with("vlt.json: "), "{err}");
         Ok(())
@@ -2975,7 +3015,7 @@ mod tests {
         )?;
 
         let pm = PackageManager::Npm;
-        let globs = pm.get_workspace_globs(repo_root)?;
+        let globs = pm.get_workspace_globs(repo_root, &RepoFiles::new())?;
 
         // Verify the leading "./" is stripped from inclusions
         assert_eq!(globs.raw_inclusions, vec!["packages/*"]);
@@ -3003,7 +3043,7 @@ mod tests {
     fn test_link_workspace_packages_enabled_by_default(pm: PackageManager) {
         let tmpdir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
-        let actual = pm.link_workspace_packages(repo_root);
+        let actual = pm.link_workspace_packages(repo_root, &RepoFiles::new());
         assert!(
             actual,
             "all package managers without a special implementation should use workspace packages"
@@ -3023,6 +3063,6 @@ mod tests {
             lockfile: Box::new(PackageManager::Pnpm9),
         };
 
-        assert!(package_manager.link_workspace_packages(repo_root));
+        assert!(package_manager.link_workspace_packages(repo_root, &RepoFiles::new()));
     }
 }

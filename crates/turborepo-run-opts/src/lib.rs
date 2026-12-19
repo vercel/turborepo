@@ -9,8 +9,8 @@ use turborepo_config::{CONFIG_FILE, CacheDirResult, ConfigurationOptions};
 use turborepo_turbo_json::FutureFlags;
 use turborepo_types::{
     APIClientOpts, ContinueMode, DryRunMode, EnvMode, GraphOpts, LogOrder, LogPrefix,
-    OutputLogsMode, RepoOpts, ResolvedLogOrder, ResolvedLogPrefix, RunCacheOpts, RunOptsInfo,
-    ScopeOpts, TaskArgs, TuiOpts, UIMode,
+    OutputLogsMode, RepoOpts, ResolvedLogOrder, ResolvedLogPrefix, RunCacheOpts, ScopeOpts,
+    TaskArgs, TuiOpts, UIMode,
 };
 
 pub const DEFAULT_CACHE_WORKERS: u32 = 10;
@@ -734,33 +734,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
         };
         debug!("CacheOpts created with cache_dir={}", cache_opts.cache_dir);
         Ok(cache_opts)
-    }
-}
-
-// Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
-impl RunOptsInfo for RunOpts {
-    fn dry_run(&self) -> Option<DryRunMode> {
-        self.dry_run
-    }
-
-    fn single_package(&self) -> bool {
-        self.single_package
-    }
-
-    fn summarize(&self) -> Option<&str> {
-        self.summarize.then_some("true")
-    }
-
-    fn framework_inference(&self) -> bool {
-        self.framework_inference
-    }
-
-    fn pass_through_args(&self) -> &[String] {
-        &self.pass_through_args
-    }
-
-    fn tasks(&self) -> &[String] {
-        &self.tasks
     }
 }
 

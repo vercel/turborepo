@@ -253,6 +253,7 @@ mod test {
         bootstrap::{BootstrapError, BootstrapWorkspace, Registry, ToolchainBootstrap},
         package_json::PackageJson,
         package_manager::{self, PackageManager},
+        repo_files::RepoFiles,
         toolchain::{
             DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
             DiscoveredPackageScopes, RepositoryContributor, ToolchainId, WorkspaceRoot,
@@ -271,10 +272,14 @@ mod test {
     #[test]
     fn javascript_probe_distinguishes_absent_malformed_and_unreadable_manifests() {
         let (_tmp, root) = tmp_dir();
-        assert!(super::JavaScriptBootstrap::probe(&root).unwrap().is_none());
+        assert!(
+            super::JavaScriptBootstrap::probe(&root, &RepoFiles::new())
+                .unwrap()
+                .is_none()
+        );
 
         write(&root, "package.json", r#"{"name": "#);
-        assert!(super::JavaScriptBootstrap::probe(&root).is_err());
+        assert!(super::JavaScriptBootstrap::probe(&root, &RepoFiles::new()).is_err());
         assert!(matches!(
             RepoState::infer(&root),
             Err(Error::PackageJson(_))
@@ -284,7 +289,7 @@ mod test {
         root.join_component("package.json")
             .create_dir_all()
             .unwrap();
-        assert!(super::JavaScriptBootstrap::probe(&root).is_err());
+        assert!(super::JavaScriptBootstrap::probe(&root, &RepoFiles::new()).is_err());
     }
 
     #[test]
@@ -296,7 +301,9 @@ mod test {
             r#"{"name":"standalone","workspaces":["packages/*"]}"#,
         );
         write(&root, "package-lock.json", "");
-        let observation = super::JavaScriptBootstrap::probe(&root).unwrap().unwrap();
+        let observation = super::JavaScriptBootstrap::probe(&root, &RepoFiles::new())
+            .unwrap()
+            .unwrap();
         assert_eq!(observation.root(), &*root);
         assert!(!observation.is_workspace());
         assert!(!observation.owns(&root.join_components(&["packages", "app"])));
@@ -321,7 +328,9 @@ mod test {
     fn javascript_probe_keeps_standalone_fallback_when_globs_are_unavailable(manifest: &str) {
         let (_tmp, root) = tmp_dir();
         write(&root, "package.json", manifest);
-        let observation = super::JavaScriptBootstrap::probe(&root).unwrap().unwrap();
+        let observation = super::JavaScriptBootstrap::probe(&root, &RepoFiles::new())
+            .unwrap()
+            .unwrap();
         assert!(!observation.is_workspace());
         assert!(!observation.owns(&root.join_components(&["packages", "app"])));
         assert!(observation.into_root().package_manager.is_ok());
@@ -349,7 +358,9 @@ mod test {
                 "packages:\n  - packages/*\n  - '!packages/excluded'\n",
             );
         }
-        let observation = super::JavaScriptBootstrap::probe(&root).unwrap().unwrap();
+        let observation = super::JavaScriptBootstrap::probe(&root, &RepoFiles::new())
+            .unwrap()
+            .unwrap();
         assert!(observation.is_workspace());
         assert!(observation.owns(&root.join_components(&["packages", "app"])));
         assert!(!observation.owns(&root.join_components(&["packages", "excluded"])));

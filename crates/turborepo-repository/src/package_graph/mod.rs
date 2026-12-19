@@ -2309,6 +2309,7 @@ mod test {
             GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
         },
         discovery::PackageDiscovery,
+        repo_files::RepoFiles,
     };
 
     #[test]
@@ -2497,7 +2498,7 @@ mod test {
 
             let previous_contents = fs::read(tempdir.path().join(lockfile)).unwrap();
             let previous = package_manager
-                .read_lockfile(&root, &root_package_json)
+                .read_lockfile(&root, &root_package_json, &RepoFiles::new())
                 .unwrap();
 
             apply_patch(tempdir.path(), lockfile, dep_patch);
@@ -2564,7 +2565,7 @@ mod test {
             );
 
             let previous_dep = package_manager
-                .read_lockfile(&root, &root_package_json)
+                .read_lockfile(&root, &root_package_json, &RepoFiles::new())
                 .unwrap();
             apply_patch(tempdir.path(), lockfile, root_patch);
             let root_graph = build_lockfile_aware_graph(&root, package_manager);
@@ -2683,7 +2684,7 @@ snapshots:
             )
             .unwrap();
             let previous = PackageManager::Pnpm9
-                .read_lockfile(&root, &root_package_json)
+                .read_lockfile(&root, &root_package_json, &RepoFiles::new())
                 .unwrap();
 
             fs::write(
@@ -2903,7 +2904,7 @@ snapshots:
 
         fs::write(tempdir.path().join("pnpm-lock.yaml"), before).unwrap();
         let previous = PackageManager::Pnpm9
-            .read_lockfile(&root, &root_package_json)
+            .read_lockfile(&root, &root_package_json, &RepoFiles::new())
             .unwrap();
 
         fs::write(tempdir.path().join("pnpm-lock.yaml"), after).unwrap();
@@ -2933,6 +2934,7 @@ snapshots:
                     AnchoredSystemPath::new("pnpm-lock.yaml").unwrap(),
                     before.as_bytes(),
                     after.as_bytes(),
+                    &RepoFiles::new(),
                     |path| fs::read(path.as_std_path()).ok(),
                 )
                 .unwrap(),

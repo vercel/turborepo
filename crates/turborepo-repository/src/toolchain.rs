@@ -827,6 +827,7 @@ pub struct JavaScriptContributor<P> {
     known_package_manager: Option<PackageManager>,
     package_json_loader: Arc<dyn PackageJsonLoader>,
     root_package_json: Option<PackageJson>,
+    repo_files: crate::repo_files::RepoFiles,
 }
 
 impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
@@ -842,7 +843,13 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             known_package_manager,
             package_json_loader: Arc::new(FileSystemPackageJsonLoader),
             root_package_json,
+            repo_files: crate::repo_files::RepoFiles::new(),
         }
+    }
+
+    pub(crate) fn with_repo_files(mut self, repo_files: crate::repo_files::RepoFiles) -> Self {
+        self.repo_files = repo_files;
+        self
     }
 
     pub(crate) fn with_package_json_loader(mut self, loader: Arc<dyn PackageJsonLoader>) -> Self {
@@ -881,8 +888,9 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         let package_manager = package_manager
             .clone()
             .with_resolved_nub_lockfile(&self.repo_root);
-        let link_workspace_packages = package_manager.link_workspace_packages(&self.repo_root);
-        let catalogs = package_manager.read_catalogs(&self.repo_root);
+        let link_workspace_packages =
+            package_manager.link_workspace_packages(&self.repo_root, &self.repo_files);
+        let catalogs = package_manager.read_catalogs(&self.repo_root, &self.repo_files);
         let relative_paths: Vec<AnchoredSystemPathBuf> = manifests
             .iter()
             .map(|(manifest_path, _)| {

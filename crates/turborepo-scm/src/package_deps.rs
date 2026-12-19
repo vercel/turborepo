@@ -3,12 +3,18 @@ use tracing::{debug, warn};
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, PathError,
 };
-use turborepo_telemetry::events::task::{FileHashMethod, PackageTaskEventBuilder};
 
 use crate::{
     Error, GitHashes, GitRepo, RepoGitIndex, SCM,
     hash_object::{hash_discovered_objects, hash_objects},
 };
+
+/// The strategy used to hash a package's input files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileHashMethod {
+    Git,
+    Manual,
+}
 
 fn excluded_link(
     root: &AbsoluteSystemPath,
@@ -70,14 +76,14 @@ impl SCM {
         }
     }
 
-    #[tracing::instrument(skip(self, turbo_root, package_path, inputs, repo_index))]
+    #[tracing::instrument(skip(self, turbo_root, package_path, inputs, on_method, repo_index))]
     pub fn get_package_file_hashes<S: AsRef<str>>(
         &self,
         turbo_root: &AbsoluteSystemPath,
         package_path: &AnchoredSystemPath,
         inputs: &[S],
         include_default_files: bool,
-        telemetry: Option<PackageTaskEventBuilder>,
+        on_method: Option<&mut dyn FnMut(FileHashMethod)>,
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         self.get_input_file_hashes(
@@ -87,7 +93,7 @@ impl SCM {
             InputSelection::Package {
                 include_default_files,
             },
-            telemetry,
+            on_method,
             repo_index,
         )
     }
@@ -117,13 +123,13 @@ impl SCM {
         package_path: &AnchoredSystemPath,
         inputs: &[S],
         selection: InputSelection,
-        telemetry: Option<PackageTaskEventBuilder>,
+        on_method: Option<&mut dyn FnMut(FileHashMethod)>,
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let hashes = match self {
             SCM::Manual(_) => {
-                if let Some(telemetry) = telemetry {
-                    telemetry.track_file_hash_method(FileHashMethod::Manual);
+                if let Some(on_method) = on_method {
+                    on_method(FileHashMethod::Manual);
                 }
                 crate::manual::get_input_file_hashes_without_git(
                     turbo_root,
@@ -155,8 +161,8 @@ impl SCM {
                 };
                 match result {
                     Ok(hashes) => {
-                        if let Some(telemetry) = telemetry {
-                            telemetry.track_file_hash_method(FileHashMethod::Git);
+                        if let Some(on_method) = on_method {
+                            on_method(FileHashMethod::Git);
                         }
                         Ok(hashes)
                     }
@@ -180,8 +186,8 @@ impl SCM {
                             "git hashing failed for {:?}: {}. Falling back to manual",
                             package_path, err,
                         );
-                        if let Some(telemetry) = telemetry {
-                            telemetry.track_file_hash_method(FileHashMethod::Manual);
+                        if let Some(on_method) = on_method {
+                            on_method(FileHashMethod::Manual);
                         }
                         crate::manual::get_input_file_hashes_without_git(
                             turbo_root,
@@ -1383,13 +1389,14 @@ mod tests {
         // Remove the .git directory to trigger an error in git hashing
         repo_root.join_component(".git").remove_dir_all().unwrap();
         let pkg_path = repo_root.anchor(&my_pkg_dir).unwrap();
+        let mut reported = Vec::new();
         let hashes = git
             .get_package_file_hashes::<&str>(
                 &repo_root,
                 &pkg_path,
                 &[],
                 false,
-                Some(PackageTaskEventBuilder::new("my-pkg", "test")),
+                Some(&mut |method| reported.push(method)),
                 None,
             )
             .unwrap();
@@ -1399,6 +1406,54 @@ mod tests {
             OidHash::from_hex_str("3a29e62ea9ba15c4a4009d1f605d391cdd262033"),
         );
         assert_eq!(hashes, expected);
+        assert_eq!(reported, vec![FileHashMethod::Manual]);
+    }
+
+    #[test]
+    fn test_file_hash_method_callback_reports_git_and_manual() {
+        let (_repo_root_tmp, repo_root) = tmp_dir();
+        let my_pkg_dir = repo_root.join_component("my-pkg");
+        my_pkg_dir.create_dir_all().unwrap();
+        my_pkg_dir
+            .join_component("file.txt")
+            .create_with_contents("hello")
+            .unwrap();
+
+        let pkg_path = repo_root.anchor(&my_pkg_dir).unwrap();
+
+        let manual = SCM::new(&repo_root);
+        assert_matches!(manual, SCM::Manual(_));
+        let mut manual_reported = Vec::new();
+        let manual_hashes = manual
+            .get_package_file_hashes::<&str>(
+                &repo_root,
+                &pkg_path,
+                &[],
+                false,
+                Some(&mut |method| manual_reported.push(method)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(manual_reported, vec![FileHashMethod::Manual]);
+
+        setup_repository(&repo_root);
+        commit_all(&repo_root);
+
+        let git = SCM::new(&repo_root);
+        assert_matches!(git, SCM::Git(_));
+        let mut git_reported = Vec::new();
+        let git_hashes = git
+            .get_package_file_hashes::<&str>(
+                &repo_root,
+                &pkg_path,
+                &[],
+                false,
+                Some(&mut |method| git_reported.push(method)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(git_reported, vec![FileHashMethod::Git]);
+        assert_eq!(git_hashes, manual_hashes);
     }
 
     #[test]
