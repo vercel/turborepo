@@ -56,6 +56,7 @@ pub struct PackageGraphBuilder<'a, T> {
     /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
     /// are discovered alongside JavaScript packages.
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
+    extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// Resolve registry contributors at construction, after all builder options
     /// are known. Only adapters recognizing this repository root participate.
     bootstrap_registries: Vec<Registry>,
@@ -288,6 +289,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
             load_lockfile: true,
             package_manager: None,
             extra_contributors: Vec::new(),
+            extra_resolution_diffs: Vec::new(),
             bootstrap_registries: Vec::new(),
             bootstrap_plans: Vec::new(),
             prefetch_contributors: false,
@@ -360,6 +362,15 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
         self
     }
 
+    /// Register a comparator for a non-JavaScript ecosystem's resolution file.
+    pub fn with_resolution_diff(
+        mut self,
+        diff: Arc<dyn crate::resolution_diff::ResolutionDiff>,
+    ) -> Self {
+        self.extra_resolution_diffs.push(diff);
+        self
+    }
+
     /// Register enabled bootstrap adapters for this graph generation.
     ///
     /// Construction probes the native root before creating its contributor,
@@ -411,6 +422,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
         }
         for plan in std::mem::take(&mut self.bootstrap_plans) {
             self.extra_contributors.extend(plan.contributors(options));
+            self.extra_resolution_diffs.extend(plan.resolution_diffs());
         }
         Ok(())
     }
@@ -449,6 +461,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
             package_discovery: discovery,
             package_manager: self.package_manager,
             extra_contributors: self.extra_contributors,
+            extra_resolution_diffs: self.extra_resolution_diffs,
             bootstrap_registries: self.bootstrap_registries,
             bootstrap_plans: self.bootstrap_plans,
             prefetch_contributors: self.prefetch_contributors,
@@ -556,6 +569,7 @@ where
             package_discovery,
             package_manager,
             extra_contributors,
+            extra_resolution_diffs,
             lockfile,
             load_lockfile,
             package_jsons,
@@ -646,6 +660,7 @@ where
             package_manager: known_pm,
             javascript,
             extra_contributors,
+            extra_resolution_diffs,
             observations,
         };
         let graph = Arc::new(plan.reassemble().await?);
@@ -772,6 +787,7 @@ pub struct LazyPlan<P> {
     package_manager: Option<PackageManager>,
     javascript: Option<Arc<JavaScriptContributor<P>>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
+    extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// One observation per contributor, JavaScript first when present.
     /// Inventory-only contributors are replaced — monotonically — by full
     /// discovery when loaded.
@@ -824,6 +840,7 @@ impl<P> LazyPlan<P> {
             package_manager: None,
             javascript: None,
             extra_contributors: Vec::new(),
+            extra_resolution_diffs: Vec::new(),
             observations: Vec::new(),
         }
     }
@@ -926,7 +943,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             native_task_observations: Vec::new(),
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
-            native_resolution_diffs: Vec::new(),
+            native_resolution_diffs: self.extra_resolution_diffs.clone(),
             root_package_json: self.root_package_json.clone(),
             lockfile: self.lockfile.clone(),
             load_lockfile: self.load_lockfile,
@@ -1222,6 +1239,7 @@ where
             package_discovery,
             package_manager,
             extra_contributors,
+            extra_resolution_diffs,
             bootstrap_registries: _,
             bootstrap_plans: _,
             prefetch_contributors: _,
@@ -1256,7 +1274,7 @@ where
             native_task_observations: Vec::new(),
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
-            native_resolution_diffs: Vec::new(),
+            native_resolution_diffs: extra_resolution_diffs,
             lockfile: lockfile.map(Arc::from),
             load_lockfile,
             package_manager: None,
@@ -1443,14 +1461,8 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         for (id, observation) in contributor_outputs {
             match observation {
                 ContributorObservation::Full(output) => {
-                    let (
-                        packages,
-                        roots,
-                        external_resolutions,
-                        changes,
-                        prune_domains,
-                        resolution_diffs,
-                    ) = output.into_parts();
+                    let (packages, roots, external_resolutions, changes, prune_domains) =
+                        output.into_parts();
                     // Mark every contributor-supplied resolution domain at
                     // collection: core's own lockfile pipeline (which appends
                     // the JavaScript domain during assembly) is the only other
@@ -1463,7 +1475,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                     }
                     self.native_change_observations.extend(changes);
                     self.native_prune_domains.extend(prune_domains);
-                    self.native_resolution_diffs.extend(resolution_diffs);
                     workspace_roots.extend(
                         roots
                             .into_iter()

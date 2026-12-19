@@ -3697,8 +3697,7 @@ fn assemble_uv_contribution(
     Ok(DiscoveredPackages::new(discovered, workspace_roots)
         .with_external_resolution(resolution)
         .with_change_observation(change_observation)
-        .with_prune_domain(Arc::new(prune_domain))
-        .with_resolution_diff(Arc::new(UvResolutionDiff)))
+        .with_prune_domain(Arc::new(prune_domain)))
 }
 
 #[cfg(test)]
@@ -3779,7 +3778,7 @@ mod test {
             Box::pin(async move {
                 let workspace = discover_workspace_from_manifests(&self.root, false)
                     .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-                Ok(assemble_uv_contribution(
+                assemble_uv_contribution(
                     &self.root,
                     workspace,
                     Some(self.metadata.clone()),
@@ -3787,8 +3786,7 @@ mod test {
                     None,
                     vec![WorkspaceRoot::new("uv", self.root.clone())],
                     || Err("fixture has no native toolchain identity".to_string()),
-                )?
-                .with_resolution_diff(Arc::new(UvResolutionDiff)))
+                )
             })
         }
 
@@ -3867,6 +3865,7 @@ mod test {
                     metadata,
                     lockfile: lockfile.to_string(),
                 }))
+                .with_resolution_diff(Arc::new(UvResolutionDiff))
                 .build()
                 .await
                 .unwrap()
@@ -3971,7 +3970,7 @@ mod test {
             || Err("no uv identity".to_string()),
         )
         .unwrap();
-        let (_, _, domains, _, _, _) = fallback.into_parts();
+        let (_, _, domains, _, _) = fallback.into_parts();
         let domain = &domains[0];
         assert!(matches!(
             domain.data(),
@@ -4018,7 +4017,7 @@ mod test {
                 Box::pin(async move {
                     let workspace = discover_workspace_from_manifests(&self.root, false)
                         .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
-                    Ok(assemble_uv_contribution(
+                    assemble_uv_contribution(
                         &self.root,
                         workspace,
                         None,
@@ -4029,8 +4028,7 @@ mod test {
                         )),
                         vec![WorkspaceRoot::new("uv", self.root.clone())],
                         || Err("fixture has no native toolchain identity".to_string()),
-                    )?
-                    .with_resolution_diff(Arc::new(UvResolutionDiff)))
+                    )
                 })
             }
 
@@ -4074,6 +4072,7 @@ mod test {
                 root: root.clone(),
                 lockfile: current.clone(),
             }))
+            .with_resolution_diff(Arc::new(UvResolutionDiff))
             .build()
             .await
             .unwrap();

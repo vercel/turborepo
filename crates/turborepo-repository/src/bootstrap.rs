@@ -80,6 +80,10 @@ pub trait ToolchainBootstrap: Send + Sync {
     ) -> Option<Arc<dyn RepositoryContributor>> {
         None
     }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        None
+    }
 }
 
 type ScopeInventory = Result<DiscoveredPackageScopes, Arc<toolchain::Error>>;
@@ -351,6 +355,12 @@ impl ContributorPlan {
             })
             .collect()
     }
+    pub fn resolution_diffs(&self) -> Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.native_workspaces
+            .iter()
+            .filter_map(|workspace| self.registry.resolution_diff(&workspace.id()))
+            .collect()
+    }
 }
 
 /// Enabled adapters, in deterministic registration order.
@@ -447,6 +457,17 @@ impl Registry {
             .and_then(|adapter| adapter.contributor(dir, options))
     }
 
+    /// Return the resolution-file comparator for an enabled adapter, if any.
+    pub fn resolution_diff(
+        &self,
+        id: &ToolchainId,
+    ) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.id() == *id)
+            .and_then(|adapter| adapter.resolution_diff())
+    }
+
     /// Synchronous inference convenience: recognize roots, then query
     /// membership.
     pub fn probe_member(
@@ -520,6 +541,10 @@ impl ToolchainBootstrap for RustBootstrap {
             crate::cargo::CargoContributor::new_without_external_dependencies(dir.to_owned())
         })
     }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        Some(Arc::new(crate::cargo::CargoResolutionDiff))
+    }
 }
 
 struct PythonBootstrap;
@@ -552,6 +577,10 @@ impl ToolchainBootstrap for PythonBootstrap {
         _options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
         Some(crate::uv::UvContributor::new(dir.to_owned()))
+    }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        Some(Arc::new(crate::uv::UvResolutionDiff))
     }
 }
 

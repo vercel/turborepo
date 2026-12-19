@@ -169,10 +169,7 @@ mod test {
                             ),
                         ],
                     },
-                ))
-                .with_resolution_diff(Arc::new(GleamResolutionDiff {
-                    domain: self.domain.clone(),
-                })))
+                )))
             })
         }
 
@@ -237,12 +234,14 @@ mod test {
     }
 
     async fn gleam_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
+        let domain = ExternalResolutionDomainId::new("gleam");
         PackageGraphBuilder::new_optional(root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(GleamContributor {
                 root: root.clone(),
-                domain: ExternalResolutionDomainId::new("gleam"),
+                domain: domain.clone(),
             }))
+            .with_resolution_diff(Arc::new(GleamResolutionDiff { domain }))
             .build()
             .await
             .unwrap()

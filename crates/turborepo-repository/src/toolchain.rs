@@ -34,11 +34,6 @@
 //! - The prune command's JavaScript machinery (lockfile subgraphing,
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
-//! - [`DiscoveredPackages`] carries in-process trait objects ([`PruneDomain`]
-//!   and [`crate::resolution_diff::ResolutionDiff`]) so ecosystem-specific
-//!   pruning and lockfile diffing stay in their own modules without hardcoding
-//!   ecosystems in `package_graph`. An out-of-process plugin boundary would
-//!   replace these hooks with serializable request/response messages.
 
 use std::{
     borrow::Cow, collections::HashMap, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc,
@@ -226,7 +221,6 @@ pub struct DiscoveredPackages {
     external_resolutions: Vec<ExternalResolutionDomain>,
     change_observations: Vec<ChangeObservation>,
     prune_domains: Vec<Arc<dyn PruneDomain>>,
-    resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
 }
 
 pub type DiscoveredPackagesParts = (
@@ -235,7 +229,6 @@ pub type DiscoveredPackagesParts = (
     Vec<ExternalResolutionDomain>,
     Vec<ChangeObservation>,
     Vec<Arc<dyn PruneDomain>>,
-    Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
 );
 
 impl DiscoveredPackages {
@@ -268,7 +261,6 @@ impl DiscoveredPackages {
             external_resolutions: Vec::new(),
             change_observations: Vec::new(),
             prune_domains: Vec::new(),
-            resolution_diffs: Vec::new(),
         }
     }
 
@@ -287,15 +279,6 @@ impl DiscoveredPackages {
         self
     }
 
-    /// Supply this producer's comparison of its own changed resolution file.
-    pub fn with_resolution_diff(
-        mut self,
-        diff: Arc<dyn crate::resolution_diff::ResolutionDiff>,
-    ) -> Self {
-        self.resolution_diffs.push(diff);
-        self
-    }
-
     pub fn packages(&self) -> &[DiscoveredPackage] {
         &self.packages
     }
@@ -311,7 +294,6 @@ impl DiscoveredPackages {
             self.external_resolutions,
             self.change_observations,
             self.prune_domains,
-            self.resolution_diffs,
         )
     }
 }

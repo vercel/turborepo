@@ -150,6 +150,9 @@ async fn changed_packages(
     }) {
         builder = builder.with_contributor(contributor);
     }
+    for diff in plan.resolution_diffs() {
+        builder = builder.with_resolution_diff(diff);
+    }
     let graph = builder.build().await.unwrap();
 
     let scm = turborepo_scm::SCM::new(root);

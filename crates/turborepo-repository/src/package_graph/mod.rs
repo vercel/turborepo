@@ -4776,6 +4776,7 @@ checksum = "reg-b-1.0.0"
                             root.clone(),
                         ),
                     )
+                    .with_resolution_diff(Arc::new(crate::cargo::CargoResolutionDiff))
                     .build()
                     .await
                     .unwrap();

@@ -5150,7 +5150,7 @@ mod tests {
         let environment = memory_environment(&root);
         let identity = ExternalPackageIdentity::new("go", "go version go1.24.0 fixture/planning");
 
-        let (packages, workspace_roots, resolutions, observations, prune_domains, _) =
+        let (packages, workspace_roots, resolutions, observations, prune_domains) =
             contributed_packages(&root, workspace, &environment, || Ok(identity))
                 .unwrap()
                 .into_parts();
@@ -5586,7 +5586,7 @@ mod tests {
                 panic!("empty workspace must not invoke go version")
             })
             .unwrap();
-        let (packages, roots, resolutions, observations, prune, _) = discovered.into_parts();
+        let (packages, roots, resolutions, observations, prune) = discovered.into_parts();
         assert!(packages.is_empty());
         assert!(roots.is_empty());
         assert!(resolutions.is_empty());
@@ -5640,7 +5640,7 @@ mod tests {
         let identity = ExternalPackageIdentity::new("go", "go version go1.22.0 fixture");
         let discovered =
             contributed_packages(&root, workspace, &environment, || Ok(identity)).unwrap();
-        let (packages, roots, resolutions, observations, prune, _) = discovered.into_parts();
+        let (packages, roots, resolutions, observations, prune) = discovered.into_parts();
         assert_eq!(
             packages
                 .iter()
