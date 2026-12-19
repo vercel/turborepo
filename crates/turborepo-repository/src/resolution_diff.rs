@@ -273,13 +273,21 @@ mod test {
         let changed = graph
             .changed_packages_from_lockfile_contents(&path, b"alpha 0.9.0\n")
             .unwrap();
-        let changed: Vec<(&str, &str)> = changed
+        let changed: Vec<(&str, String)> = changed
             .iter()
-            .map(|change| (change.package.name.as_str(), change.package.path.as_str()))
+            .map(|change| {
+                (
+                    change.package.name.as_str(),
+                    change.package.path.to_unix().to_string(),
+                )
+            })
             .collect();
         assert_eq!(
             changed,
-            [("gleam-app", "apps/app"), ("gleam-lib", "packages/lib")]
+            [
+                ("gleam-app", "apps/app".to_string()),
+                ("gleam-lib", "packages/lib".to_string()),
+            ]
         );
 
         let unchanged = graph
