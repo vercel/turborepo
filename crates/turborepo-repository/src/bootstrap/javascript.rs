@@ -7,6 +7,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use crate::{
     package_json::{self, PackageJson},
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
 
@@ -83,8 +84,9 @@ impl JavaScriptBootstrap {
     /// manager error kept in metadata.
     pub fn probe(
         dir: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
     ) -> Result<Option<JavaScriptWorkspace>, package_json::Error> {
-        match Self::observe(dir) {
+        match Self::observe(dir, repo_files) {
             Ok(workspace) => Ok(Some(workspace)),
             Err(package_json::Error::Io(io)) if io.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -95,13 +97,14 @@ impl JavaScriptBootstrap {
     /// callers.
     pub(super) fn observe(
         dir: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
     ) -> Result<JavaScriptWorkspace, package_json::Error> {
         let package_json = PackageJson::load(&dir.join_component("package.json"))?;
         let package_manager = PackageManager::read_or_detect_package_manager(&package_json, dir);
         let globs = package_manager
             .as_ref()
             .ok()
-            .and_then(|manager| manager.get_workspace_globs(dir).ok());
+            .and_then(|manager| manager.get_workspace_globs(dir, repo_files).ok());
         Ok(JavaScriptWorkspace {
             root: dir.to_owned(),
             metadata: JavaScriptRoot {

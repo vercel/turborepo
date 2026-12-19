@@ -23,6 +23,7 @@ use turborepo_repository::{
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     package_json,
+    repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
 use turborepo_run_context::RepoContext;
@@ -495,6 +496,9 @@ pub struct RunBuilder {
     // Narrows the inferred test tasks of the run to the tests a change can
     // affect.
     affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
+    /// The run's parsed repository files, shared by graph construction,
+    /// global hashing, and change detection.
+    repo_files: RepoFiles,
 }
 
 impl RunBuilder {
@@ -542,6 +546,7 @@ impl RunBuilder {
             shared_pkg_graph: None,
             managed_environment,
             affected_tests: None,
+            repo_files: RepoFiles::new(),
         })
     }
 
@@ -552,6 +557,12 @@ impl RunBuilder {
         affected_tests: Arc<dyn crate::affected_tests::AffectedTests>,
     ) -> Self {
         self.affected_tests = Some(affected_tests);
+        self
+    }
+
+    /// Share an invocation's parsed repository files with this run.
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files;
         self
     }
 
@@ -859,6 +870,7 @@ impl RunBuilder {
         pkg_dep_graph: &PackageGraph,
         scm: &SCM,
         root_turbo_json: &TurboJson,
+        repo_files: &RepoFiles,
     ) -> Result<FilteredPackages, Error> {
         let change_detector = scope::change_detector(
             &opts.scope_opts,
@@ -866,6 +878,7 @@ impl RunBuilder {
             pkg_dep_graph,
             scm,
             root_turbo_json,
+            repo_files,
         )?;
         Self::calculate_filtered_packages_with_change_detector(
             repo_root,
@@ -1228,6 +1241,7 @@ impl RunBuilder {
             None => {
                 let builder =
                     PackageGraph::builder_optional(&self.repo_root, root_package_json.clone())
+                        .with_repo_files(self.repo_files.clone())
                         .with_single_package_mode(self.opts.run_opts.single_package)
                         .with_allow_no_package_manager(
                             self.opts.repo_opts.allow_no_package_manager,
@@ -1686,6 +1700,7 @@ impl RunBuilder {
                     &pkg_dep_graph,
                     scm,
                     root_turbo_json,
+                    &self.repo_files,
                 )?
             };
             filtered_pkgs = resolution;
@@ -2018,6 +2033,7 @@ impl RunBuilder {
                         &pkg_dep_graph,
                         scm,
                         root_turbo_json,
+                        &self.repo_files,
                     )?;
                     let (packages, _) = scope::resolve_packages_with_change_detector(
                         &opts.scope_opts,
@@ -2054,6 +2070,7 @@ impl RunBuilder {
                             &pkg_dep_graph,
                             scm,
                             root_turbo_json,
+                            &self.repo_files,
                         )?;
                         Some(engine.task_ids_for_packages(&packages.into_keys().collect()))
                     }
@@ -2517,6 +2534,7 @@ impl RunBuilder {
         Ok((
             Run {
                 repo,
+                repo_files: self.repo_files.clone(),
                 execution: ExecutionContext {
                     start_at,
                     opts: Arc::new(self.opts),
@@ -3483,6 +3501,7 @@ mod origins_match_tests {
                 &graph,
                 &scm,
                 &TurboJson::default(),
+                &builder.repo_files,
             )
             .unwrap();
             assert_eq!(

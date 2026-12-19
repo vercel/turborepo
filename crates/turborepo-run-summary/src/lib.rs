@@ -8,6 +8,7 @@ mod execution;
 mod global_hash;
 pub mod observability;
 mod scm;
+mod summary_config;
 mod task;
 mod task_factory;
 mod tracker;
@@ -19,6 +20,7 @@ pub use execution::{
 pub use global_hash::{GlobalEnvConfiguration, GlobalEnvVarSummary, GlobalHashSummary};
 pub use observability::Handle as ObservabilityHandle;
 pub use scm::SCMState;
+pub use summary_config::SummaryConfig;
 pub use task::{
     SharedTaskSummary, SinglePackageTaskSummary, TaskCacheSummary, TaskEnvConfiguration,
     TaskEnvVarSummary, TaskExecutionSummary, TaskSummary, TaskSummaryTaskDefinition,

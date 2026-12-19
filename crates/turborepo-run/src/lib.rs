@@ -54,12 +54,16 @@ use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoa
 use turborepo_microfrontends_proxy::ProxyServer;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
-use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode};
+use turborepo_repository::{
+    package_graph::{PackageGraph, PackageName, PackageNode},
+    repo_files::RepoFiles,
+};
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{
     GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
+    SummaryConfig,
 };
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_signals::{ShutdownReason, SignalHandler};
@@ -183,6 +187,8 @@ pub(crate) struct RunServices {
 #[derive(Clone)]
 pub struct Run {
     repo: Arc<RepoContext>,
+    /// The run's parsed repository files, shared with graph construction.
+    repo_files: RepoFiles,
     execution: ExecutionContext,
     services: RunServices,
     /// Pre-execution hash inputs, computed on first use and shared by clones.
@@ -218,6 +224,16 @@ fn hash_config(run_opts: &turborepo_run_opts::RunOpts) -> turborepo_task_hash::H
         framework_inference: run_opts.framework_inference,
         single_package: run_opts.single_package,
         env_mode: run_opts.env_mode,
+        pass_through_args: run_opts.pass_through_args.clone(),
+    }
+}
+
+fn summary_config(run_opts: &turborepo_run_opts::RunOpts) -> SummaryConfig {
+    SummaryConfig {
+        dry_run: run_opts.dry_run,
+        should_save: run_opts.summarize,
+        single_package: run_opts.single_package,
+        framework_inference: run_opts.framework_inference,
         pass_through_args: run_opts.pass_through_args.clone(),
     }
 }
@@ -1371,6 +1387,7 @@ impl Run {
                                 &self.execution.env_at_execution_start,
                                 &self.root_turbo_json().global_env,
                                 self.scm(),
+                                &self.repo_files,
                             ));
                         });
                         if is_monorepo {
@@ -1564,8 +1581,8 @@ impl Run {
             self.services.run_cache.clone(),
             run_tracker,
             &self.execution.task_access,
-            run_opts,
             exec,
+            summary_config(run_opts),
             hash_config(run_opts),
             hash_inputs.package_inputs_hashes.clone(),
             &self.execution.env_at_execution_start,
@@ -2071,6 +2088,7 @@ impl turborepo_query_api::QueryRun for Run {
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),
+            &self.repo_files,
         )
         .map(|(packages, _, _)| packages)
         .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))

@@ -14,7 +14,6 @@ use turborepo_task_executor::{
     DryRunExecutor, TaskErrorCollector, TaskExecutor, TaskWarningCollector,
 };
 use turborepo_task_id::TaskId;
-use turborepo_types::RunOptsInfo;
 
 use super::{
     Visitor,
@@ -82,8 +81,8 @@ pub type DryRunExecContext = DryRunExecutor;
 ///
 /// This struct wraps the visitor and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub struct ExecContextFactory<'a, R> {
-    visitor: &'a Visitor<'a, R>,
+pub struct ExecContextFactory<'a> {
+    visitor: &'a Visitor<'a>,
     errors: Arc<Mutex<Vec<TaskError>>>,
     manager: ProcessManager,
     #[allow(dead_code)]
@@ -91,9 +90,9 @@ pub struct ExecContextFactory<'a, R> {
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, R: RunOptsInfo + Sync> ExecContextFactory<'a, R> {
+impl<'a> ExecContextFactory<'a> {
     pub fn new(
-        visitor: &'a Visitor<'a, R>,
+        visitor: &'a Visitor<'a>,
         errors: Arc<Mutex<Vec<TaskError>>>,
         manager: ProcessManager,
         engine: &'a Arc<Engine>,

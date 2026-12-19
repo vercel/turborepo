@@ -28,6 +28,7 @@ use turborepo_repository::{
         WorkspaceData, discover_turbo_config_path,
     },
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
 
@@ -700,8 +701,10 @@ async fn discover_packages(
 ) -> PackageState {
     // If we're rediscovering everything, we need to rediscover the package manager.
     // It may have changed if a lockfile changed or package.json changed.
+    let repo_files = RepoFiles::new();
     let mut builder = LocalPackageDiscoveryBuilder::new(repo_root.clone(), None, None);
     builder.with_allow_no_package_manager(allow_no_package_manager);
+    builder.with_repo_files(repo_files.clone());
     let discovery = match builder.build() {
         Ok(discovery) => discovery,
         Err(e) => return PackageState::NoPackageManager(e.to_string()),
@@ -717,7 +720,7 @@ async fn discover_packages(
     tracing::debug!("rediscovered packages: {:?}", initial_discovery);
     let filter = match initial_discovery
         .package_manager
-        .get_workspace_globs(&repo_root)
+        .get_workspace_globs(&repo_root, &repo_files)
     {
         Ok(filter) => filter,
         Err(e) => {

@@ -1,7 +1,9 @@
 use std::env;
 
 use tracing::debug;
-use turborepo_repository::{inference::RepoState, package_manager::PackageManager};
+use turborepo_repository::{
+    inference::RepoState, package_manager::PackageManager, repo_files::RepoFiles,
+};
 
 const TURBO_DOWNLOAD_LOCAL_ENABLED: &str = "TURBO_DOWNLOAD_LOCAL_ENABLED";
 
@@ -44,9 +46,10 @@ impl LocalTurboConfig {
 
     fn turbo_version_from_lockfile(repo_state: &RepoState) -> Option<String> {
         let javascript = repo_state.javascript.as_ref()?;
+        let repo_files = RepoFiles::new();
         if let Ok(package_manager) = &javascript.package_manager {
             let lockfile = package_manager
-                .read_lockfile(&repo_state.root, &javascript.package_json)
+                .read_lockfile(&repo_state.root, &javascript.package_json, &repo_files)
                 .ok()?;
             return lockfile.turbo_version();
         }
@@ -57,7 +60,7 @@ impl LocalTurboConfig {
         // download.
         PackageManager::supported_managers().iter().find_map(|pm| {
             let lockfile = pm
-                .read_lockfile(&repo_state.root, &javascript.package_json)
+                .read_lockfile(&repo_state.root, &javascript.package_json, &repo_files)
                 .ok()?;
             lockfile.turbo_version()
         })
