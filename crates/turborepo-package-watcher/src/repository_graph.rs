@@ -391,8 +391,22 @@ mod tests {
 
     #[test]
     fn with_future_flags_preserves_probe_env() {
+        let managed_bin = std::path::Path::new(if cfg!(windows) {
+            r"C:\managed\bin"
+        } else {
+            "/managed/bin"
+        });
+        let other_bin = std::path::Path::new(if cfg!(windows) {
+            r"C:\Windows\System32"
+        } else {
+            "/usr/bin"
+        });
+        let path = std::env::join_paths([managed_bin, other_bin])
+            .unwrap()
+            .into_string()
+            .unwrap();
         let probe_env = ProbeEnv::from_managed_overrides([
-            ("PATH".to_string(), "/managed/bin:/usr/bin".to_string()),
+            ("PATH".to_string(), path),
             ("CARGO_HOME".to_string(), "/managed/cargo".to_string()),
         ]);
         let initial = RepositoryGraphFeatures::new(&FutureFlags {
@@ -412,9 +426,6 @@ mod tests {
             reloaded.probe_env().get("CARGO_HOME"),
             Some("/managed/cargo")
         );
-        assert_eq!(
-            reloaded.probe_env().trusted_bin(),
-            Some(std::path::Path::new("/managed/bin"))
-        );
+        assert_eq!(reloaded.probe_env().trusted_bin(), Some(managed_bin));
     }
 }
