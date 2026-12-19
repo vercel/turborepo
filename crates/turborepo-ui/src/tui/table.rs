@@ -5,7 +5,10 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Row, StatefulWidget, Table, TableState},
 };
 
-use super::{app::LayoutSections, event::TaskResult, spinner::SpinnerState, task::TasksByStatus};
+use super::{
+    app::LayoutSections, event::TaskResult, keymap::hints, spinner::SpinnerState,
+    task::TasksByStatus,
+};
 
 /// A widget that renders a table of their tasks and their current status
 ///
@@ -22,9 +25,10 @@ pub struct TaskTable<'b> {
     section: &'b LayoutSections,
 }
 
-const TASK_NAVIGATE_INSTRUCTIONS: &str = "↑ ↓ - Select";
-const MORE_BINDS_INSTRUCTIONS: &str = "m - More binds";
-const TASK_HEADER: &str = "Tasks (/ - Search)";
+/// The header the task list shows while no search is active.
+fn task_header() -> String {
+    format!("Tasks ({})", hints::SEARCH.line())
+}
 
 impl<'b> TaskTable<'b> {
     /// Construct a new table with all of the planned tasks
@@ -38,7 +42,7 @@ impl<'b> TaskTable<'b> {
 
     /// Provides a suggested width for the task table
     pub fn width_hint<'a>(tasks: impl Iterator<Item = &'a str>) -> u16 {
-        let min_width = TASK_HEADER.len();
+        let min_width = task_header().len();
         let task_name_width = tasks
             .map(|task| task.len())
             .max()
@@ -156,7 +160,7 @@ impl<'a> StatefulWidget for &'a TaskTable<'a> {
                     | LayoutSections::SearchLocked { results, .. } => {
                         format!("/ {}", results.query())
                     }
-                    _ => TASK_HEADER.to_string(),
+                    _ => task_header(),
                 },
                 Style::default().add_modifier(Modifier::DIM),
             ))])
@@ -164,7 +168,11 @@ impl<'a> StatefulWidget for &'a TaskTable<'a> {
         )
         .footer(
             Row::new(vec![Cell::from(Text::styled(
-                format!("{TASK_NAVIGATE_INSTRUCTIONS}\n{MORE_BINDS_INSTRUCTIONS}"),
+                format!(
+                    "{}\n{}",
+                    hints::SELECT_TASK.line(),
+                    hints::HELP_POPUP.line()
+                ),
                 Style::default().add_modifier(Modifier::DIM),
             ))])
             .height(2),
@@ -176,17 +184,17 @@ impl<'a> StatefulWidget for &'a TaskTable<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tui::input::bound_hint_events;
+    use crate::tui::keymap::bound_hint_events;
 
     #[test]
     fn test_table_hints_name_bound_keys() {
         for hint in [
-            TASK_NAVIGATE_INSTRUCTIONS,
-            MORE_BINDS_INSTRUCTIONS,
-            TASK_HEADER,
+            hints::SELECT_TASK.line(),
+            hints::HELP_POPUP.line(),
+            task_header(),
         ] {
             assert!(
-                !bound_hint_events(hint).is_empty(),
+                !bound_hint_events(&hint).is_empty(),
                 "no key labels in {hint:?}"
             );
         }
