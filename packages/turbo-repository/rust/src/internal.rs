@@ -8,6 +8,7 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPathBuf, PathError};
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
+    bootstrap::Registry,
     inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
     package_graph::{PackageGraph, PackageGraphBuilder, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
@@ -443,7 +444,8 @@ impl Workspace {
             let mut package_graph_builder =
                 PackageGraphBuilder::new(workspace_root, root_package_json)
                     .with_single_package_mode(!is_multi_package)
-                    .with_package_manager(package_manager.clone());
+                    .with_package_manager(package_manager.clone())
+                    .with_bootstrap_registry(&Registry::from_flags(&turbo_json.future_flags));
             // Hand the already-parsed lockfile to the graph so it is not read
             // and parsed a second time. Single-package graphs skip lockfile
             // resolution entirely, so direct ownership is kept there. The
@@ -458,15 +460,6 @@ impl Workspace {
                 && let Some(loaded) = lockfile.take_loaded()
             {
                 package_graph_builder = package_graph_builder.with_lockfile(Some(loaded));
-            }
-            if turbo_json.future_flags.experimental_cargo_workspaces {
-                package_graph_builder = package_graph_builder.with_cargo();
-            }
-            if turbo_json.future_flags.experimental_python_workspaces {
-                package_graph_builder = package_graph_builder.with_uv();
-            }
-            if turbo_json.future_flags.experimental_go_workspaces {
-                package_graph_builder = package_graph_builder.with_go();
             }
             Some(if mode == DiscoveryMode::Static {
                 let (graph, plan) = package_graph_builder.build_lazy().await?.into_parts();

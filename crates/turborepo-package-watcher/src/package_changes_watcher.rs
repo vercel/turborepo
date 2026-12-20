@@ -1225,7 +1225,7 @@ mod test {
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
-        toolchain::WatchSpec,
+        toolchain::{ToolchainId, WatchSpec},
     };
     use turborepo_scm::{GitHashes, SCM};
     use turborepo_turbo_json::FutureFlags;
@@ -2373,9 +2373,9 @@ mod test {
         ));
 
         let future_flags = FutureFlags {
-            experimental_cargo_workspaces: graph_features.cargo_enabled(),
-            experimental_python_workspaces: graph_features.python_enabled(),
-            experimental_go_workspaces: graph_features.go_enabled(),
+            experimental_cargo_workspaces: graph_features.is_enabled(&ToolchainId::RUST),
+            experimental_python_workspaces: graph_features.is_enabled(&ToolchainId::PYTHON),
+            experimental_go_workspaces: graph_features.is_enabled(&ToolchainId::GO),
             ..FutureFlags::default()
         };
         let watcher = PackageChangesWatcher::new(

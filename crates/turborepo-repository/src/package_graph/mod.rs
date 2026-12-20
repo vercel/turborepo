@@ -4704,6 +4704,64 @@ version = "0.1.0"
         assert_eq!(root_context.repository_root(), root.as_ref());
     }
 
+    /// The enabled registry decides native membership, not the presence of a
+    /// root manifest: the ecosystem's flag brings its crates and their path
+    /// dependencies into the graph, no flag leaves them out, and the flagless
+    /// registry a caller without configuration builds recognizes the same root.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_registry_descriptors_decide_native_membership() {
+        let (_tmp, root) = canonical_tempdir();
+        write_cargo_workspace_fixture(&root);
+
+        let enabled = PackageGraph::builder_optional(&root, None)
+            .with_bootstrap_registry(&crate::bootstrap::Registry::from_flags(
+                &json!({ "experimentalCargoWorkspaces": true }),
+            ))
+            .build()
+            .await
+            .unwrap();
+        let disabled = PackageGraph::builder_optional(&root, None)
+            .with_bootstrap_registry(&crate::bootstrap::Registry::from_flags(&json!({})))
+            .build()
+            .await
+            .unwrap();
+        let detected = PackageGraph::builder_optional(&root, None)
+            .with_bootstrap_registry(&crate::bootstrap::Registry::from_root_manifests(&root))
+            .build()
+            .await
+            .unwrap();
+
+        let cargo_packages = |graph: &PackageGraph| {
+            let mut names = graph
+                .package_task_contexts()
+                .filter(|context| context.toolchain() == Some(&crate::toolchain::ToolchainId::RUST))
+                .map(|context| context.package().to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let expected = ["acme", "app", "lib-a", "lib-b"];
+        assert_eq!(cargo_packages(&enabled), expected);
+        assert_eq!(
+            cargo_packages(&detected),
+            expected,
+            "a caller without configuration recognizes the root its manifest defines"
+        );
+        assert!(
+            cargo_packages(&disabled).is_empty(),
+            "a root manifest is not an opt-in"
+        );
+
+        let app_dependencies = enabled
+            .immediate_dependencies(&PackageNode::Workspace(PackageName::from("app")))
+            .unwrap();
+        assert!(
+            app_dependencies.contains(&PackageNode::Workspace(PackageName::from("lib-a"))),
+            "crate path dependencies stay graph edges, got {app_dependencies:?}"
+        );
+        assert!(detected.validate().is_ok() && disabled.validate().is_ok());
+    }
+
     /// A Cargo.lock change is attributed to the crates whose external closure
     /// changed, the same way JavaScript and uv lockfile changes are, instead of
     /// failing detection and marking every package changed.
