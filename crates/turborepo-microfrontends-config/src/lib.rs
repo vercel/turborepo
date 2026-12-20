@@ -589,7 +589,8 @@ mod test {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_microfrontends::MICROFRONTENDS_PACKAGE;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        bootstrap::Registry, package_graph::PackageGraph, package_json::PackageJson,
+        package_manager::PackageManager,
     };
 
     use super::*;
@@ -673,7 +674,7 @@ mod test {
         let graph = PackageGraph::builder(&root, PackageJson::default())
             .with_package_manager(PackageManager::Npm)
             .with_package_jsons(Some(HashMap::from([(path, manifest)])))
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build_lazy()
             .await
             .unwrap()
@@ -710,7 +711,7 @@ mod test {
         write_mfe_config(&root.join_component("member"), "member");
 
         let graph = PackageGraph::builder_optional(&root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();

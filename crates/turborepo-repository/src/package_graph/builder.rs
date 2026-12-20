@@ -436,21 +436,6 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
         Ok(())
     }
 
-    /// Enable Cargo repository contribution for this graph generation.
-    pub fn with_cargo(self) -> Self {
-        self.with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
-    }
-
-    /// Enable uv (Python) repository contribution for this graph generation.
-    pub fn with_uv(self) -> Self {
-        self.with_bootstrap_registry(&Registry::new([ToolchainId::PYTHON]))
-    }
-
-    /// Enable Go repository contribution for this graph generation.
-    pub fn with_go(self) -> Self {
-        self.with_bootstrap_registry(&Registry::new([ToolchainId::GO]))
-    }
-
     /// Set the package discovery strategy to use. Note that whatever strategy
     /// selected here will be wrapped in a `CachingPackageDiscovery` to
     /// prevent unnecessary work during building.
@@ -2749,7 +2734,10 @@ mod test {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let path = root.join_component("Cargo.toml");
         path.create_with_contents("[workspace").unwrap();
-        let builder = || PackageGraphBuilder::new_optional(root, None).with_cargo();
+        let builder = || {
+            PackageGraphBuilder::new_optional(root, None)
+                .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+        };
         for error in [
             builder().build().await.err().unwrap(),
             builder().build_lazy().await.err().unwrap(),

@@ -4258,7 +4258,9 @@ version = "0.1.0"
                 map
             }))
             .with_lockfile(Some(Box::new(MockLockfile {})))
-            .with_cargo()
+            .with_bootstrap_registry(&crate::bootstrap::Registry::new([
+                crate::toolchain::ToolchainId::RUST,
+            ]))
             .build()
             .await
             .unwrap();
@@ -4486,7 +4488,9 @@ version = "0.1.0"
         write_cargo_workspace_fixture(&root);
 
         let mut pkg_graph = PackageGraph::builder_optional(&root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&crate::bootstrap::Registry::new([
+                crate::toolchain::ToolchainId::RUST,
+            ]))
             .build()
             .await
             .unwrap();
@@ -4903,7 +4907,9 @@ checksum = "reg-b-1.0.0"
             map
         }))
         .with_lockfile(Some(Box::new(MockLockfile {})))
-        .with_cargo()
+        .with_bootstrap_registry(&crate::bootstrap::Registry::new([
+            crate::toolchain::ToolchainId::RUST,
+        ]))
         .build()
         .await
         .unwrap();
