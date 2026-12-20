@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     str::FromStr,
 };
 
@@ -39,23 +39,47 @@ pub enum Error {
     Path(#[from] turbopath::PathError),
 }
 
-#[derive(Debug)]
-pub struct GlobalHashableInputs<'a> {
-    pub global_cache_key: &'a str,
-    pub global_file_hash_map: HashMap<RelativeUnixPathBuf, String>,
-    // This is `None` in single package mode
-    pub root_external_dependencies_hash: Option<&'a str>,
-    pub root_internal_dependencies_hash: Option<&'a str>,
-    pub engines: Option<HashMap<&'a str, &'a str>>,
+/// What the run's configuration declares about the global hash.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalConfig<'a> {
+    /// Root `engines`. Hashed, so a changed engine requirement invalidates
+    /// every cache entry.
+    pub root_engines: &'a BTreeMap<String, String>,
+    /// `globalEnv` as declared in the root config.
     pub env: &'a [String],
-    // Only Option to allow #[derive(Default)]
-    pub resolved_env_vars: Option<DetailedMap>,
+    /// `globalPassThroughEnv` as declared in the root config.
     pub pass_through_env: Option<&'a [String]>,
     pub env_mode: EnvMode,
     pub framework_inference: bool,
-    pub env_at_execution_start: &'a EnvironmentVariableMap,
     /// Whether `futureFlags.globalConfiguration` is enabled. Included in the
     /// hash so that toggling the flag deterministically invalidates caches.
+    pub global_configuration: bool,
+}
+
+/// Every input of the global hash.
+///
+/// Collected once per run by [`GlobalInputs::collect`], then hashed for the
+/// run's cache key, used to build the environment tasks inherit, and reported
+/// in the run summary. All three read this one value, so they cannot disagree
+/// about which inputs a run hashed.
+#[derive(Debug)]
+pub struct GlobalInputs {
+    pub global_cache_key: String,
+    pub global_file_hash_map: HashMap<RelativeUnixPathBuf, String>,
+    /// Absent in single package mode.
+    pub root_external_dependencies_hash: Option<String>,
+    pub root_internal_dependencies_hash: Option<String>,
+    /// Absent when the root declares no `engines`.
+    pub engines: Option<BTreeMap<String, String>>,
+    /// `globalEnv` as declared.
+    pub env: Vec<String>,
+    /// The variables `globalEnv` matched in the run's environment.
+    pub resolved_env_vars: DetailedMap,
+    /// `globalPassThroughEnv`, or `None` in loose mode where pass-throughs are
+    /// not part of the hash.
+    pub pass_through_env: Option<Vec<String>>,
+    pub env_mode: EnvMode,
+    pub framework_inference: bool,
     pub global_configuration: bool,
 }
 
@@ -63,10 +87,9 @@ pub struct GlobalHashableInputs<'a> {
 /// expensive-to-compute parts of the global hash that are independent of the
 /// root external/internal dependency hashes. This allows callers to run this
 /// work concurrently with external/internal deps hash computation.
-pub struct GlobalFileHashInputs<'a> {
+pub struct GlobalFileHashInputs {
     pub global_file_hash_map: HashMap<RelativeUnixPathBuf, String>,
     pub global_hashable_env_vars: DetailedMap,
-    pub engines: Option<HashMap<&'a str, &'a str>>,
 }
 
 /// Collects global file hash inputs (globwalk, file hashing, env vars).
@@ -78,9 +101,7 @@ pub struct GlobalFileHashInputs<'a> {
     clippy::result_large_err,
     reason = "retain structured global-hash errors"
 )]
-pub fn collect_global_file_hash_inputs<'a>(
-    // Root `engines` from task-contract knowledge (not a live PackageJson read).
-    root_engines: Option<&'a std::collections::BTreeMap<String, String>>,
+pub fn collect_global_file_hash_inputs(
     root_path: &AbsoluteSystemPath,
     // Absent for a pure Cargo workspace: there is no JavaScript package
     // manager to enumerate workspace exclusions for `globalDependencies`.
@@ -89,19 +110,12 @@ pub fn collect_global_file_hash_inputs<'a>(
     // definition sources (typically the lockfile path) and root package.json
     // instead of folding lockfile contents into the external fingerprint.
     resolution_file_fallback: &[AbsoluteSystemPathBuf],
-    global_file_dependencies: &'a [String],
-    env_at_execution_start: &'a EnvironmentVariableMap,
-    global_env: &'a [String],
+    global_file_dependencies: &[String],
+    env_at_execution_start: &EnvironmentVariableMap,
+    global_env: &[String],
     hasher: &SCM,
     repo_files: &RepoFiles,
-) -> Result<GlobalFileHashInputs<'a>, Error> {
-    let engines = root_engines.map(|engines| {
-        engines
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect()
-    });
-
+) -> Result<GlobalFileHashInputs, Error> {
     let global_hashable_env_vars =
         get_global_hashable_env_vars(env_at_execution_start, global_env)?;
 
@@ -146,7 +160,6 @@ pub fn collect_global_file_hash_inputs<'a>(
     Ok(GlobalFileHashInputs {
         global_file_hash_map,
         global_hashable_env_vars,
-        engines,
     })
 }
 
@@ -244,13 +257,53 @@ pub(crate) static TEST_GLOBAL_HASHES: std::sync::LazyLock<GlobalHashes> =
         not_inherited: "global-hash".to_string(),
     });
 
-impl<'a> GlobalHashableInputs<'a> {
+impl GlobalInputs {
+    /// Collects the global inputs once, from what the run resolved.
+    pub fn collect(
+        file_inputs: GlobalFileHashInputs,
+        root_internal_dependencies_hash: Option<String>,
+        root_external_dependencies_hash: Option<String>,
+        global_cache_key: String,
+        config: GlobalConfig<'_>,
+    ) -> Self {
+        // Loose mode removes the pass-throughs from hash consideration.
+        let pass_through_env = match config.env_mode {
+            EnvMode::Loose => None,
+            EnvMode::Strict => config.pass_through_env.map(|env| env.to_vec()),
+        };
+
+        Self {
+            global_cache_key,
+            global_file_hash_map: file_inputs.global_file_hash_map,
+            root_external_dependencies_hash,
+            root_internal_dependencies_hash,
+            engines: (!config.root_engines.is_empty()).then(|| config.root_engines.clone()),
+            env: config.env.to_vec(),
+            resolved_env_vars: file_inputs.global_hashable_env_vars,
+            pass_through_env,
+            env_mode: config.env_mode,
+            framework_inference: config.framework_inference,
+            global_configuration: config.global_configuration,
+        }
+    }
+
+    /// The environment tasks inherit from the run's global configuration.
+    pub fn task_env(
+        &self,
+        env_at_execution_start: &EnvironmentVariableMap,
+    ) -> Result<EnvironmentVariableMap, turborepo_env::Error> {
+        let mut env = env_at_execution_start
+            .from_wildcards(self.pass_through_env.as_deref().unwrap_or_default())?;
+        env.union(&self.resolved_env_vars.all);
+        Ok(env)
+    }
+
     #[tracing::instrument(skip_all)]
     pub fn calculate_global_hashes(&self) -> GlobalHashes {
         GlobalHashes {
             inherited: self.hash_with_root_dependencies(
-                self.root_internal_dependencies_hash,
-                self.root_external_dependencies_hash,
+                self.root_internal_dependencies_hash.as_deref(),
+                self.root_external_dependencies_hash.as_deref(),
             ),
             not_inherited: self.hash_with_root_dependencies(None, None),
         }
@@ -261,19 +314,22 @@ impl<'a> GlobalHashableInputs<'a> {
         root_internal_dependencies_hash: Option<&str>,
         root_external_dependencies_hash: Option<&str>,
     ) -> String {
+        let engines = self
+            .engines
+            .iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+
         let global_hashable = GlobalHashable {
-            global_cache_key: self.global_cache_key,
+            global_cache_key: &self.global_cache_key,
             global_file_hash_map: &self.global_file_hash_map,
             root_external_dependencies_hash,
             root_internal_dependencies_hash,
-            engines: self.engines.clone().unwrap_or_default(),
-            env: self.env,
-            resolved_env_vars: self
-                .resolved_env_vars
-                .as_ref()
-                .map(|evm| evm.all.to_hashable())
-                .unwrap_or_default(),
-            pass_through_env: self.pass_through_env.unwrap_or_default(),
+            engines,
+            env: &self.env,
+            resolved_env_vars: self.resolved_env_vars.all.to_hashable(),
+            pass_through_env: self.pass_through_env.as_deref().unwrap_or_default(),
             env_mode: self.env_mode,
             framework_inference: self.framework_inference,
             global_configuration: self.global_configuration,
@@ -285,12 +341,18 @@ impl<'a> GlobalHashableInputs<'a> {
 
 #[cfg(test)]
 mod tests {
-    use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_env::EnvironmentVariableMap;
+    use std::collections::{BTreeMap, HashMap};
+
+    use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
+    use turborepo_env::{DetailedMap, EnvironmentVariableMap};
     use turborepo_repository::{package_manager::PackageManager, repo_files::RepoFiles};
     use turborepo_scm::SCM;
+    use turborepo_types::EnvMode;
 
-    use super::{collect_global_deps, collect_global_file_hash_inputs};
+    use super::{
+        GlobalConfig, GlobalFileHashInputs, GlobalInputs, collect_global_deps,
+        collect_global_file_hash_inputs,
+    };
 
     #[test]
     fn test_absolute_path() {
@@ -314,7 +376,6 @@ mod tests {
         #[cfg(not(windows))]
         let file_deps = ["/some/path".to_string()];
         let result = collect_global_file_hash_inputs(
-            None,
             &root,
             Some(&PackageManager::Pnpm),
             &fallback,
@@ -369,5 +430,100 @@ mod tests {
 
         // should not yield the root folder itself, src, or empty-folder
         assert_eq!(results.len(), 3, "{:?}", results);
+    }
+
+    fn file_inputs() -> GlobalFileHashInputs {
+        GlobalFileHashInputs {
+            global_file_hash_map: HashMap::from([(
+                RelativeUnixPathBuf::new("turbo.json").unwrap(),
+                "file-hash".to_string(),
+            )]),
+            global_hashable_env_vars: DetailedMap::default(),
+        }
+    }
+
+    fn root_engines() -> BTreeMap<String, String> {
+        BTreeMap::from([("node".to_string(), ">=18".to_string())])
+    }
+
+    fn global_inputs(
+        env_mode: EnvMode,
+        pass_through_env: Option<&[String]>,
+        root_engines: &BTreeMap<String, String>,
+    ) -> GlobalInputs {
+        GlobalInputs::collect(
+            file_inputs(),
+            None,
+            None,
+            "cache-key".to_string(),
+            GlobalConfig {
+                root_engines,
+                env: &[],
+                pass_through_env,
+                env_mode,
+                framework_inference: false,
+                global_configuration: false,
+            },
+        )
+    }
+
+    /// The hash and the environment tasks inherit read one collected value, so
+    /// a loose run drops the pass-throughs from both.
+    #[test]
+    fn loose_mode_drops_pass_through_env_from_the_hash_and_the_task_env() {
+        let root_engines = root_engines();
+        let pass_through_env = ["SECRET".to_string()];
+        let loose = global_inputs(EnvMode::Loose, Some(&pass_through_env), &root_engines);
+        assert_eq!(loose.pass_through_env, None);
+
+        let env_at_execution_start =
+            EnvironmentVariableMap::from(HashMap::from([("SECRET".to_string(), "1".to_string())]));
+        assert!(
+            !loose
+                .task_env(&env_at_execution_start)
+                .unwrap()
+                .contains_key("SECRET"),
+            "loose mode does not pass SECRET through to tasks"
+        );
+        assert_eq!(
+            loose.calculate_global_hashes(),
+            global_inputs(EnvMode::Loose, None, &root_engines).calculate_global_hashes(),
+            "a loose run hashes the same whether or not globalPassThroughEnv is declared"
+        );
+
+        let strict = global_inputs(EnvMode::Strict, Some(&pass_through_env), &root_engines);
+        assert_eq!(
+            strict.pass_through_env.as_deref(),
+            Some(&pass_through_env[..])
+        );
+        assert_eq!(
+            strict
+                .task_env(&env_at_execution_start)
+                .unwrap()
+                .get("SECRET"),
+            Some(&"1".to_string()),
+            "strict mode passes SECRET through to tasks"
+        );
+        assert_ne!(
+            strict.calculate_global_hashes(),
+            loose.calculate_global_hashes(),
+            "a strict run hashes the declared pass-throughs"
+        );
+    }
+
+    /// Root engines reach the hash from the one collection the run makes, so a
+    /// root that declares none hashes without them.
+    #[test]
+    fn root_engines_change_the_global_hash() {
+        let declared = global_inputs(EnvMode::Strict, None, &root_engines());
+        assert_eq!(declared.engines, Some(root_engines()));
+
+        let unset = global_inputs(EnvMode::Strict, None, &BTreeMap::new());
+        assert_eq!(unset.engines, None);
+        assert_ne!(
+            unset.calculate_global_hashes(),
+            declared.calculate_global_hashes(),
+            "a root that declares engines hashes differently"
+        );
     }
 }
