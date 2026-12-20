@@ -423,19 +423,27 @@ pub fn resolve(options: InputOptions<'_>, key_event: KeyEvent) -> Option<Event> 
 }
 
 /// The keybinds popup's lines: every row that has help text, in keymap order,
-/// with the keys padded into one column.
+/// with single-key labels padded into one column.
 pub fn help_lines() -> Vec<String> {
     let rows = KEYMAP
         .iter()
-        .filter_map(|binding| binding.help.map(|help| (binding.label(), help)))
+        .filter_map(|binding| {
+            binding
+                .help
+                .map(|help| (binding.keys, binding.label(), help))
+        })
         .collect::<Vec<_>>();
+    // Pad to the widest single-key label so a long multi-key alias (such as
+    // `Shift+d or PageDown`) does not push every other row's description right
+    // and clip the popup in narrow terminals.
     let width = rows
         .iter()
-        .map(|(label, _)| label.chars().count())
+        .filter(|(keys, _, _)| keys.len() == 1)
+        .map(|(_, label, _)| label.chars().count())
         .max()
         .unwrap_or_default();
     rows.into_iter()
-        .map(|(label, help)| format!("{label:<width$} - {help}"))
+        .map(|(_, label, help)| format!("{label:<width$} - {help}"))
         .collect()
 }
 

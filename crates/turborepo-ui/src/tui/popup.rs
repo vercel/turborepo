@@ -15,7 +15,7 @@ pub fn popup_area(area: Rect) -> Rect {
 
     let popup_width = lines
         .iter()
-        .map(|line| line.len().saturating_add(4))
+        .map(|line| line.chars().count().saturating_add(4))
         .max()
         .unwrap_or(0) as u16;
     let popup_height = min((lines.len().saturating_add(4)) as u16, screen_height);
@@ -91,5 +91,19 @@ mod test {
         let events = bound_hint_events(&hint);
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], Event::ToggleSidebar));
+    }
+
+    #[test]
+    fn test_help_popup_fits_in_63_column_terminal() {
+        let area = popup_area(Rect::new(0, 0, 63, 30));
+        assert_eq!(area.width, 63);
+        let inner_width = area.width.saturating_sub(4) as usize;
+        for line in keymap::help_lines() {
+            assert!(
+                line.chars().count() <= inner_width,
+                "help line clips in 63-column terminal ({} > {inner_width}): {line:?}",
+                line.chars().count()
+            );
+        }
     }
 }
