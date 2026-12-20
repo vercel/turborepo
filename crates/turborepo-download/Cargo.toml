@@ -15,10 +15,7 @@ test-support = []
 
 [dependencies]
 hex = { workspace = true }
-reqwest = { workspace = true, features = [
-  "rustls-tls-native-roots",
-  "rustls-tls-webpki-roots",
-] }
+reqwest = { workspace = true }
 rustls = { version = "0.23.36", default-features = false, features = [
   "ring",
   "std",
@@ -26,10 +23,14 @@ rustls = { version = "0.23.36", default-features = false, features = [
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
-turborepo-http = { workspace = true }
+# Clients, and therefore TLS, come from the factory; the profile is this
+# crate's, the trust configuration is not.
+turborepo-http = { workspace = true, features = ["rustls-tls"] }
 url = { workspace = true }
 
 [dev-dependencies]
+# Proves a body the server encoded still reaches the digest as it arrived.
+reqwest = { workspace = true, features = ["gzip"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",

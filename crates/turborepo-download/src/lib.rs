@@ -8,16 +8,16 @@
 //! Platform selection belongs to consumers (using `turborepo-platform`), not
 //! this transport library.
 //!
-//! The default client uses reqwest's system proxy discovery (`HTTPS_PROXY`,
-//! `HTTP_PROXY`, `NO_PROXY`, including reqwest's lowercase variants) and rustls
-//! with native + bundled webpki roots, like Remote Cache. The native-root
-//! loader honors `SSL_CERT_FILE` (PEM bundle) and `SSL_CERT_DIR` (certificate
-//! directories). If default construction fails with native roots, it retries
-//! with verified webpki roots only. Environment trust never disables
+//! The default client comes from `turborepo-http` with this crate's profile
+//! (see `PROFILE`): reqwest's system proxy discovery (`HTTPS_PROXY`,
+//! `HTTP_PROXY`, `NO_PROXY`, including reqwest's lowercase variants), the
+//! platform certificate store falling back to the bundled roots, like Remote
+//! Cache, and the stricter redirect, decoding, and retry rules a download
+//! needs. The native-root loader honors `SSL_CERT_FILE` (PEM bundle) and
+//! `SSL_CERT_DIR` (certificate directories). Environment trust never disables
 //! verification. Set environment configuration before constructing the client;
 //! reuse it for subsequent downloads. Trusted callers can inject a builder to
-//! add roots or override proxy discovery without changing the download safety
-//! limits.
+//! add roots or override proxy discovery; the profile's rules still apply.
 //!
 //! A download whose answer a new request can clear, such as a gateway timeout
 //! or a redirect that expired, starts again from its first URL. It does so at
@@ -45,9 +45,9 @@ use std::{error::Error as StdError, sync::OnceLock, time::Duration};
 use reqwest::{
     Client, ClientBuilder, StatusCode,
     header::{ACCEPT_ENCODING, LOCATION},
-    redirect::Policy,
 };
 use sha2::{Digest, Sha256, Sha512};
+use turborepo_http::{Backend, Certificates, ClientConfig, Decoding, Redirects, Retries};
 use url::{Host, Origin, Url};
 
 /// Returned errors deliberately contain no URLs, response bodies, or underlying
@@ -330,11 +330,11 @@ pub struct DownloadClient {
     /// `None` uses the process's default client, built at the first request.
     client: Option<Client>,
     origins: Vec<ApprovedOrigin>,
-    redirects: Redirects,
+    redirect_targets: RedirectTargets,
 }
 
 #[derive(Clone)]
-enum Redirects {
+enum RedirectTargets {
     /// Only to one of these exactly approved origins.
     Approved(Vec<ApprovedOrigin>),
     /// Verified downloads only, to any HTTPS origin.
@@ -347,43 +347,36 @@ enum Payload {
     Artifact,
 }
 
-/// Redirects, retries, and automatic decoding are always overridden.
-fn build(builder: ClientBuilder) -> Result<Client, Error> {
-    turborepo_http::ensure_crypto_provider();
-    builder
-        .redirect(Policy::none())
-        .retry(reqwest::retry::never())
-        .referer(false)
-        .danger_accept_invalid_certs(false)
-        .danger_accept_invalid_hostnames(false)
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .build()
-        .map_err(|_| Error::ClientBuild)
-}
+/// What this transport needs from every client it makes, stated once and built
+/// by `turborepo-http`, which owns how Turborepo builds an outbound client.
+///
+/// - A refused redirect: a download follows hops itself, one approved target at
+///   a time, as a fresh request without credentials, cookies, or a referer.
+/// - A raw body: the digest a caller pins covers the artifact as the server
+///   sent it, so a decoded body could never match one.
+/// - No retry of the client's own: the download counts its attempts, pauses,
+///   and deadline, and a hidden repeat would spend one it did not count.
+/// - The remote cache's trust: the platform store, falling back to the bundled
+///   roots, read by rustls. Asking for rustls keeps that promise in a build
+///   that also compiles native-tls, which reads only the OS store on macOS and
+///   Windows.
+const PROFILE: ClientConfig = ClientConfig {
+    certificates: Certificates::Platform,
+    redirects: Redirects::Refuse,
+    decoding: Decoding::Raw,
+    retries: Retries::Never,
+    backend: Backend::Rustls,
+    connect_timeout: None,
+    timeout: None,
+};
 
-/// Loading native roots reads the OS trust store (~80 ms on macOS), so the
-/// process builds this once and only when something is actually downloaded.
+/// Loading the platform roots reads the OS trust store (~80 ms on macOS), so
+/// the process builds the default client once and only when something is
+/// actually downloaded.
 fn default_client() -> Result<&'static Client, Error> {
     static DEFAULT: OnceLock<Option<Client>> = OnceLock::new();
     DEFAULT
-        .get_or_init(|| {
-            // Match Remote Cache's native -> bundled trust fallback, without an
-            // API-client dependency or overriding reqwest's proxy discovery.
-            let with_native = |native| {
-                build(
-                    Client::builder()
-                        .use_rustls_tls()
-                        .tls_built_in_native_certs(native)
-                        .tls_built_in_webpki_certs(true),
-                )
-            };
-            // reqwest can reject PEM-valid but DER-invalid native roots even
-            // with webpki enabled; keep verified bundled trust instead.
-            with_native(true).or_else(|_| with_native(false)).ok()
-        })
+        .get_or_init(|| PROFILE.build().ok())
         .as_ref()
         .ok_or(Error::ClientBuild)
 }
@@ -408,26 +401,31 @@ impl DownloadClient {
         Ok(Self {
             client: None,
             origins: origins.into_iter().collect(),
-            redirects: Redirects::Approved(Vec::new()),
+            redirect_targets: RedirectTargets::Approved(Vec::new()),
         })
     }
 
     /// Inject trusted HTTP configuration, rather than an already-built client
-    /// whose redirect policy cannot be checked. Redirects, retries, and
-    /// automatic decoding are overridden here. Callers are responsible for
-    /// the security of injected TLS/proxy configuration. For example,
+    /// whose redirect policy cannot be checked. Callers are responsible for the
+    /// security of injected TLS/proxy configuration. For example,
     /// `Client::builder().add_root_certificate(cert)` adds custom trust and
-    /// `.no_proxy()` disables environment proxies. An empty approval list
-    /// denies all requests. Build failures are returned without substituting a
-    /// default client, so explicit injected trust is never silently discarded.
+    /// `.no_proxy()` disables environment proxies. The profile states the rest:
+    /// the process crypto provider, no redirect, decoding, or retry of the
+    /// client's own, and certificate and hostname verification always on. An
+    /// empty approval list denies all requests. Build failures are returned
+    /// without substituting a default client, so explicit injected trust is
+    /// never silently discarded.
     pub fn with_http_builder(
         builder: ClientBuilder,
         origins: impl IntoIterator<Item = ApprovedOrigin>,
     ) -> Result<Self, Error> {
+        let client = PROFILE
+            .build_with(builder)
+            .map_err(|_| Error::ClientBuild)?;
         Ok(Self {
-            client: Some(build(builder)?),
+            client: Some(client),
             origins: origins.into_iter().collect(),
-            redirects: Redirects::Approved(Vec::new()),
+            redirect_targets: RedirectTargets::Approved(Vec::new()),
         })
     }
 
@@ -440,7 +438,7 @@ impl DownloadClient {
         mut self,
         origins: impl IntoIterator<Item = ApprovedOrigin>,
     ) -> Self {
-        self.redirects = Redirects::Approved(origins.into_iter().collect());
+        self.redirect_targets = RedirectTargets::Approved(origins.into_iter().collect());
         self
     }
 
@@ -454,7 +452,7 @@ impl DownloadClient {
     /// metadata reads still follow no redirects.
     #[must_use]
     pub fn with_https_redirects(mut self) -> Self {
-        self.redirects = Redirects::Https;
+        self.redirect_targets = RedirectTargets::Https;
         self
     }
 
@@ -647,11 +645,11 @@ impl DownloadClient {
             .ok_or(Error::RedirectRejected)?;
         // Joined targets obey the same credential and authority rules.
         let next = parse_url(next.as_str()).map_err(|_| Error::RedirectRejected)?;
-        let allowed = match &self.redirects {
-            Redirects::Approved(origins) => origins.iter().any(|o| o.0 == next.origin()),
+        let allowed = match &self.redirect_targets {
+            RedirectTargets::Approved(origins) => origins.iter().any(|o| o.0 == next.origin()),
             // Only a loopback fixture request starts on HTTP, and it may only
             // stay on loopback; everything else must be HTTPS.
-            Redirects::Https => match payload {
+            RedirectTargets::Https => match payload {
                 Payload::Metadata => false,
                 Payload::Artifact => {
                     next.scheme() == "https" || (from.scheme() == "http" && loopback(&next))
