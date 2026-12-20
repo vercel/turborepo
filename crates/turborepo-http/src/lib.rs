@@ -14,3 +14,5 @@ mod crypto;
 
 pub use client::{Certificates, ClientConfig, Redirects};
 pub use crypto::ensure_crypto_provider;
+#[cfg(feature = "test-support")]
+pub mod test_support;

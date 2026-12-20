@@ -1,6 +1,7 @@
 use semver::Version;
 use serde::Deserialize;
 use thiserror::Error;
+use turborepo_http::ClientConfig;
 
 use crate::get_version;
 
@@ -61,6 +62,10 @@ struct SearchResult {
     result_type: String,
 }
 
+fn build_client() -> Result<reqwest::Client, Error> {
+    Ok(ClientConfig::default().build()?)
+}
+
 pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     let version = match docs_version {
         Some(v) => {
@@ -74,17 +79,9 @@ pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
         }
     };
 
-    let client = reqwest::Client::new();
+    let client = build_client()?;
     let base_url = get_docs_base_url(&version);
-    let search_url = format!("{}{}", base_url, DOCS_SEARCH_PATH);
-
-    let results: Vec<SearchResult> = client
-        .get(&search_url)
-        .query(&[("query", query), ("locale", "en")])
-        .send()
-        .await?
-        .json()
-        .await?;
+    let results = search(&client, &base_url, query).await?;
 
     // Filter to only show "page" type results with non-empty content, limit to 10
     let page_results: Vec<_> = results
@@ -124,9 +121,66 @@ pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     Ok(())
 }
 
+async fn search(
+    client: &reqwest::Client,
+    base_url: &str,
+    query: &str,
+) -> Result<Vec<SearchResult>, Error> {
+    let search_url = format!("{}{}", base_url, DOCS_SEARCH_PATH);
+    Ok(client
+        .get(&search_url)
+        .query(&[("query", query), ("locale", "en")])
+        .send()
+        .await?
+        .json()
+        .await?)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    use turborepo_http::test_support::{Loopback, P521_CA_PATH, assert_passed, run_child};
+
     use super::*;
+
+    /// Child entry point. The ordinary test run performs no work here.
+    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    #[tokio::test]
+    async fn p521_issuer_search_child() {
+        let Ok(origin) = std::env::var("TURBO_DOCS_TEST_SEARCH_ORIGIN") else {
+            return;
+        };
+        let client = build_client().expect("docs client");
+        let results = search(&client, &origin, "configuration")
+            .await
+            .expect("the docs client must trust a chain a P-521 issuer signed");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "/reference/configuration");
+        assert_eq!(results[0].result_type, "page");
+        assert_eq!(results[0].content, "Configuration");
+    }
+
+    /// The docs client trusts the platform store, like every client the factory
+    /// builds, so a TLS-inspecting proxy cannot fail `turbo docs` alone.
+    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    #[test]
+    fn docs_client_trusts_a_p521_issuer_through_the_shared_factory() {
+        let fixture = Loopback::serve_p521(
+            r#"[{"content":"Configuration","url":"/reference/configuration","type":"page"}]"#,
+        )
+        .expect("loopback fixture");
+        let origin = fixture.origin();
+        let output = run_child(
+            "commands::docs::tests::p521_issuer_search_child",
+            &[
+                ("SSL_CERT_FILE", P521_CA_PATH),
+                ("TURBO_DOCS_TEST_SEARCH_ORIGIN", &origin),
+            ],
+        )
+        .expect("child test binary");
+        assert_passed(&output);
+        assert_eq!(fixture.requests(), 1);
+    }
 
     #[test]
     fn test_validate_version_valid() {
