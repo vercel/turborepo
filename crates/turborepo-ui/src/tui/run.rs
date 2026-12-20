@@ -652,8 +652,7 @@ fn final_cleanup(
 #[cfg(test)]
 mod test {
     use tempfile::tempdir;
-    use tokio::sync::oneshot;
-    use tokio::time::Instant;
+    use tokio::{sync::oneshot, time::Instant};
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_style::ColorConfig;
 
