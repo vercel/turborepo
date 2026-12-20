@@ -97,6 +97,7 @@ fn consumer_hash_with_outputs(
             },
         )
         .unwrap()
+        .hash
 }
 
 #[tokio::test]

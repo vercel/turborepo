@@ -12,7 +12,6 @@ use std::{
 };
 
 use turborepo_engine::{Built, Engine, TaskDefinitionInfo, TaskNode};
-use turborepo_env::EnvironmentVariableMap;
 use turborepo_hash::FileHashes;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::{OidHash, SCM};
@@ -22,18 +21,12 @@ use turborepo_telemetry::events::{
 };
 use turborepo_types::{EnvMode, TaskDefinitionHashInfo};
 
-use crate::{DeferredHashInputs, Error, TaskHashRequest, TaskHasher};
+use crate::{DeferredHashInputs, Error, TaskFacts, TaskHashRequest, TaskHasher};
 
-/// A task's hash, with the environment its command runs with.
-pub struct HashedTask {
-    pub task_hash: String,
-    pub execution_env: EnvironmentVariableMap,
-}
-
-/// What the plan knows about one task: its hash, or that the hash has to wait
-/// for a dependency to run.
+/// What the plan knows about one task: its computed hash facts, or that the
+/// hash has to wait for a dependency to run.
 pub enum PrecomputedTask {
-    Ready(HashedTask),
+    Ready(TaskFacts),
     Deferred,
 }
 
@@ -247,7 +240,7 @@ impl<'a> HashPlan<'a> {
         task_id: &TaskId<'static>,
         telemetry: &GenericEventBuilder,
         dependency_output_hashes: DependencyOutputHashes,
-    ) -> Result<HashedTask, Error>
+    ) -> Result<TaskFacts, Error>
     where
         T: TaskDefinitionInfo + TaskDefinitionHashInfo + Clone + Sync,
     {
@@ -269,7 +262,7 @@ impl<'a> HashPlan<'a> {
             PackageTaskEventBuilder::new(task_id.package(), task_id.task()).with_parent(telemetry);
         let task_hash_telemetry = package_task_event.child();
 
-        let task_hash = if task_definition.inputs().has_deferred_inputs() {
+        let facts = if task_definition.inputs().has_deferred_inputs() {
             self.hasher.calculate_task_hash_with_deferred_inputs(
                 TaskHashRequest {
                     task_id,
@@ -298,14 +291,9 @@ impl<'a> HashPlan<'a> {
             )?
         };
 
-        let execution_env = self.hasher.env(task_id, task_definition)?;
-
         self.unblock_waiting_tasks(computed, engine, telemetry)?;
 
-        Ok(HashedTask {
-            task_hash,
-            execution_env,
-        })
+        Ok(facts)
     }
 
     fn hash_ready_task<T>(
@@ -338,7 +326,7 @@ impl<'a> HashPlan<'a> {
         package_task_event.track_env_mode(&task_env_mode.to_string());
 
         let task_hash_telemetry = package_task_event.child();
-        let task_hash = self.hasher.calculate_task_hash(
+        let facts = self.hasher.calculate_task_hash(
             task_id,
             task_definition,
             &package_context,
@@ -346,12 +334,7 @@ impl<'a> HashPlan<'a> {
             task_hash_telemetry,
         )?;
 
-        let execution_env = self.hasher.env(task_id, task_definition)?;
-
-        Ok(PrecomputedTask::Ready(HashedTask {
-            task_hash,
-            execution_env,
-        }))
+        Ok(PrecomputedTask::Ready(facts))
     }
 
     fn unblock_waiting_tasks<T>(
