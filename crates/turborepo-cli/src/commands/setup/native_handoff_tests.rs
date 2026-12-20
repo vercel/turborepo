@@ -1,6 +1,8 @@
 //! Actual native CLI startup after fixture setup publication, not RunBuilder
 //! injection. Explicit real local artifacts; no vendor HTTP or host runtime
 //! fallback.
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     os::unix::{
         fs::{PermissionsExt, symlink},

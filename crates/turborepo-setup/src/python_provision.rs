@@ -9,6 +9,7 @@
 //! finds from its own image path, so a hard link in the managed bin could not
 //! start. Windows exports a batch launcher that runs the interpreter in
 //! place instead, from a dot directory that uv's install-directory scan skips.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,

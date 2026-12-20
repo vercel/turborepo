@@ -4,6 +4,7 @@
 //! - Env var containing current branch
 //! - Env var containing current user
 //! - Any vendor specific behavior for producing well formatted logs
+#![allow(clippy::disallowed_methods)]
 
 mod vendor_behavior;
 mod vendors;
@@ -125,6 +126,24 @@ mod tests {
         name: String,
         set_env: Vec<String>,
         want: Option<Vendor>,
+    }
+
+    #[test]
+    fn is_ci_in_counts_only_a_non_empty_variable() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+
+        assert!(!is_ci_in(lookup(&[])));
+        assert!(!is_ci_in(lookup(&[("CI", "")])));
+        assert!(!is_ci_in(lookup(&[("UNRELATED", "1")])));
+        assert!(is_ci_in(lookup(&[("CI", "1")])));
+        assert!(is_ci_in(lookup(&[("BUILD_ID", "123")])));
     }
 
     #[test]

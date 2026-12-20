@@ -2,6 +2,7 @@
 // Narrow annotations would duplicate this API-wide decision; revisit error
 // layout separately before changing its size or introducing allocations.
 #![allow(clippy::result_large_err)]
+#![allow(clippy::disallowed_methods)]
 
 pub mod affected_tests;
 pub mod boundaries;

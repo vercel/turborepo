@@ -1,6 +1,7 @@
 //! Compiles the programs in `windows` with the `rustc` that compiles this
 //! crate. Only Windows has them: the launcher that `src/launcher.rs` embeds
 //! and, with the `test-support` feature, the probe that tests install.
+#![allow(clippy::disallowed_methods)]
 
 use std::{env, error::Error, path::PathBuf, process::Command};
 

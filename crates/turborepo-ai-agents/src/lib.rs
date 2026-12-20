@@ -6,6 +6,7 @@
 //!
 //! Heuristics match [`@vercel/detect-agent`](https://github.com/vercel/vercel)
 //! so that Turborepo and the Vercel CLI report the same agent names.
+#![allow(clippy::disallowed_methods)]
 
 use std::{env, path::Path, sync::OnceLock};
 

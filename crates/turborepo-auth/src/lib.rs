@@ -3,6 +3,7 @@
 #![deny(clippy::all)]
 //! Turborepo's library for authenticating with the Vercel API.
 //! Handles logging into Vercel, verifying SSO, and storing the token.
+#![allow(clippy::disallowed_methods)]
 
 mod auth;
 pub(crate) mod device_flow;

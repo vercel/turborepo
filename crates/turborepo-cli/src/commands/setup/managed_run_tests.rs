@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{path::Path, sync::Arc};
 
 use turborepo_run::{ManagedEnvironment, ManagedRun, builder::RunBuilder};

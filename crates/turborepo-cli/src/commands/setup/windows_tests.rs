@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 //! Native Windows x64 setup through the real CLI path with owned fixtures:
 //! verified zip Node, registry pnpm, PATHEXT exports, reuse and recovery.
+#![allow(clippy::disallowed_methods)]
+
 use std::{fs, io::Write, path::PathBuf, process::Command};
 
 use serde_json::{Value, json};

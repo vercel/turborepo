@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},

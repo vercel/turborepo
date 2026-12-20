@@ -1,5 +1,6 @@
 //! How `turbo` styles its own text: its colors, the print macros, and when
 //! color is off.
+#![allow(clippy::disallowed_methods)]
 
 mod color_strip_writer;
 
@@ -7,6 +8,7 @@ use std::{borrow::Cow, env, f64::consts::PI, sync::LazyLock, time::Duration};
 
 use console::{Style, StyledObject};
 use indicatif::{ProgressBar, ProgressStyle};
+use turborepo_ci::is_ci_in;
 #[doc(hidden)]
 pub use turborepo_stdio as __stdio;
 
@@ -25,7 +27,7 @@ pub fn start_spinner(color_config: &ColorConfig, message: &str) -> ProgressBar {
     pb.set_message(message.to_string());
     // Ticking draws immediately, so it starts only once style and message are
     // set; otherwise the first frame is indicatif's unstyled default.
-    if env::var("CI").is_ok() {
+    if is_ci_in(|name| env::var(name).ok()) {
         pb.enable_steady_tick(Duration::from_secs(30));
     } else {
         pb.enable_steady_tick(Duration::from_millis(125));

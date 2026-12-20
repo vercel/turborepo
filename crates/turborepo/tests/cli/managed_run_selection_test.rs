@@ -1,4 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::{Duration, Instant};

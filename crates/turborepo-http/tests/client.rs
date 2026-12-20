@@ -1,6 +1,7 @@
 //! Loopback fixtures: a client built by the factory is checked against a local
 //! server, and the certificate policy runs in a child process so that no test
 //! reads another test's environment.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     error::Error,

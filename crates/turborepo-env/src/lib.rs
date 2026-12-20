@@ -1,6 +1,7 @@
 //! Environment variable filtering for tasks and hashing for cache keys.
 
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::HashMap,

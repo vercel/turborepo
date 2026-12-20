@@ -6,6 +6,7 @@
 //! binary of its own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     fs,

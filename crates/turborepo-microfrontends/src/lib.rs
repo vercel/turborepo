@@ -21,6 +21,8 @@
 //!    passed through but ignored by Turborepo
 
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_methods)]
+
 mod configv1;
 mod error;
 mod port;

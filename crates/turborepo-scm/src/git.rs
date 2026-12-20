@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     backtrace::Backtrace,
     collections::HashSet,

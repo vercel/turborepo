@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{io, time::Duration};
 
 use portable_pty::{Child as PtyChild, MasterPty as PtyController, native_pty_system};

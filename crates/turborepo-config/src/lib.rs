@@ -20,6 +20,7 @@
 // Structured config errors are returned throughout configuration resolution;
 // Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
 #![allow(clippy::result_large_err)]
+#![allow(clippy::disallowed_methods)]
 
 mod env;
 mod experimental_otel;

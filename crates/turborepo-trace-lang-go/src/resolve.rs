@@ -27,6 +27,7 @@
 //! ([`Resolver::environment_roots`]), and files below the module cache or a
 //! `vendor/` directory have a module identity ([`Resolver::package_identity`],
 //! [`crate::identity`]).
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     path::{Path, PathBuf},

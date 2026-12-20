@@ -2,6 +2,7 @@
 
 //! Turborepo's update notifier. Indicates to the user that there is a new
 //! version of `turbo` available.
+#![allow(clippy::disallowed_methods)]
 
 use std::{fmt, time::Duration};
 

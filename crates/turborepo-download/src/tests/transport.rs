@@ -1,5 +1,7 @@
 //! Loopback-only TLS/proxy fixtures. Environment tests run in child processes:
 //! no process-global env mutation or dependency on the developer's proxy/CA.
+#![allow(clippy::disallowed_methods)]
+
 use std::{io, net::SocketAddr, sync::Mutex};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};

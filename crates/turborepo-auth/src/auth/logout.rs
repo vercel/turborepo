@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use tracing::error;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::TokenClient;

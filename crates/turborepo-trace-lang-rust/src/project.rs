@@ -21,6 +21,7 @@
 //! the target ([`crate::cfg`]); unknown predicates keep them. Simplifications:
 //! features of build and dev dependencies are unified with normal ones (as
 //! cargo's resolver 1), and dev-dependencies of members are always active.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},

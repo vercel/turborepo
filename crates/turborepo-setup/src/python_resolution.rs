@@ -5,6 +5,7 @@
 //! runs the verified uv offline with configuration disabled and covers every
 //! platform and architecture, so the lock never depends on the host. Nothing
 //! is installed and no system Python is consulted.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

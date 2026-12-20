@@ -1,6 +1,7 @@
 //! Platform-specific directory utilities
 //! A small patch on top of `dirs_next` that makes use of turbopath and respects
 //! `VERCEL_CONFIG_DIR_PATH` as an override.
+#![allow(clippy::disallowed_methods)]
 
 use std::{path::PathBuf, sync::OnceLock};
 

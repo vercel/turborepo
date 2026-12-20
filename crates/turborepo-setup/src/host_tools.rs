@@ -10,6 +10,7 @@
 //! Setup prefers compatible host tools and provisions the others. Once setup
 //! records a host tool, managed runs require that exact tool until setup runs
 //! again.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

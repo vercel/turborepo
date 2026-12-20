@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 mod login;
 mod logout;
 mod sso;

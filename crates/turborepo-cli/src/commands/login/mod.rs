@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 mod manual;
 
 use manual::login_manual;

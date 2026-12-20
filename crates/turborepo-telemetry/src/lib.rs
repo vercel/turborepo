@@ -7,6 +7,7 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 pub mod config;
 pub mod errors;

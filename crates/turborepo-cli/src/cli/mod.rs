@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{collections::HashMap, env, ffi::OsString, mem, sync::Arc};
 
 use camino::Utf8Path;
