@@ -55,7 +55,7 @@ impl ShutdownStyle {
     pub(super) async fn process(
         &self,
         child: &mut ChildHandle,
-        command_rx: &mut mpsc::Receiver<ChildCommand>,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
     ) -> ChildExit {
         match self {
             #[allow(unused)]
@@ -93,7 +93,9 @@ impl ShutdownStyle {
                                                     Err(_) => ChildExit::Failed,
                                                 };
                                             }
-                                            Some(ChildCommand::Shutdown(_)) => {}
+                                            Some(
+                                                ChildCommand::Shutdown(_) | ChildCommand::Resize(_),
+                                            ) => {}
                                             None => command_rx_open = false,
                                         }
                                     }
@@ -123,7 +125,9 @@ impl ShutdownStyle {
                                                     Err(_) => ChildExit::Failed,
                                                 };
                                             }
-                                            Some(ChildCommand::Shutdown(_)) => {}
+                                            Some(
+                                                ChildCommand::Shutdown(_) | ChildCommand::Resize(_),
+                                            ) => {}
                                             None => command_rx_open = false,
                                         }
                                     }
@@ -191,7 +195,9 @@ impl ShutdownStyle {
                                                     Err(_) => ChildExit::Failed,
                                                 };
                                             }
-                                            Some(ChildCommand::Shutdown(_)) => {}
+                                            Some(
+                                                ChildCommand::Shutdown(_) | ChildCommand::Resize(_),
+                                            ) => {}
                                             None => command_rx_open = false,
                                         }
                                     }
@@ -221,7 +227,9 @@ impl ShutdownStyle {
                                                     Err(_) => ChildExit::Failed,
                                                 };
                                             }
-                                            Some(ChildCommand::Shutdown(_)) => {}
+                                            Some(
+                                                ChildCommand::Shutdown(_) | ChildCommand::Resize(_),
+                                            ) => {}
                                             None => command_rx_open = false,
                                         }
                                     }

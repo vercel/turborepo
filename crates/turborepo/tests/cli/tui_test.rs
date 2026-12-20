@@ -429,3 +429,44 @@ fn repaints_the_tui_immediately_after_a_terminal_resize() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn resizes_running_task_pty_on_terminal_resize_and_sidebar_toggle() -> Result<()> {
+    let mut context = launch_tui_with("dev", &["--filter=interactive"], 100, 30, |workspace| {
+        fs::write(
+            workspace.join("packages/interactive/dev.mjs"),
+            r#"
+console.log(`PTY_INIT=${process.stdout.rows}x${process.stdout.columns}`);
+process.stdout.on("resize", () => {
+  console.log(`PTY_RESIZE=${process.stdout.rows}x${process.stdout.columns}`);
+});
+setInterval(() => {}, 1000);
+"#,
+        )?;
+        Ok(())
+    })?;
+
+    wait_for_screen(
+        &mut context.session,
+        "task did not print its initial pane PTY dimensions",
+        STARTUP_TIMEOUT,
+        |text, _| text.contains("PTY_INIT=28x"),
+    )?;
+
+    context.session.resize(130, 40, 9, 18)?;
+    wait_for_screen(
+        &mut context.session,
+        "running task PTY did not observe terminal resize",
+        STARTUP_TIMEOUT,
+        |text, _| text.contains("PTY_RESIZE=38x") && !text.contains("PTY_RESIZE=38x129"),
+    )?;
+
+    context.session.send(b"H")?;
+    wait_for_screen(
+        &mut context.session,
+        "running task PTY did not expand to full width when sidebar was hidden",
+        STARTUP_TIMEOUT,
+        |text, _| text.contains("PTY_RESIZE=38x129"),
+    )?;
+    Ok(())
+}
