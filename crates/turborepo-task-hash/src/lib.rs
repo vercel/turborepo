@@ -1186,9 +1186,10 @@ mod test {
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_repository::{
+        cargo,
         external_resolution::{
-            CARGO_RESOLUTION_DOMAIN, ExternalPackageIdentity, ExternalResolutionData,
-            ExternalResolutionDomain, PackageResolution, ResolutionCompleteness,
+            ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
+            PackageResolution, ResolutionCompleteness,
         },
         package_graph::{PackageGraph, PackageTaskContextKind},
         package_json::PackageJson,
@@ -1657,7 +1658,7 @@ mod test {
                     )]),
                 ];
                 let resolution = ExternalResolutionDomain::new(
-                    CARGO_RESOLUTION_DOMAIN.clone(),
+                    cargo::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::RUST,
                     AnchoredSystemPathBuf::default(),
                     [crate_name.clone(), workspace_name.clone()],

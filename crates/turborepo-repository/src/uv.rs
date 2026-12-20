@@ -53,11 +53,11 @@ use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        ExternalResolutionDomainId, PYTHON_RESOLUTION_DOMAIN, PackageResolution,
-        PackageResolutionChange, ResolutionCompleteness,
+        ExternalResolutionDomainId, PackageResolution, PackageResolutionChange,
+        ResolutionCompleteness,
     },
     package_graph::ChangedPackagesError,
-    prune_knowledge::{PruneDomain, PrunePlan},
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::{DependencyKind, Relationship},
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
@@ -76,6 +76,13 @@ pub const PYPROJECT_TOML: &str = "pyproject.toml";
 
 /// The conventional file name for a uv lockfile.
 pub const UV_LOCK: &str = "uv.lock";
+
+/// External resolution domain for uv lockfile data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("python");
+
+/// Native prune domain for Python (uv) workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("python");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -2198,9 +2205,7 @@ impl UvTaskContract {
         )
         .with_command_map_key(ToolchainId::PYTHON.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("uv"))
-        .with_prune_package_mode(PrunePackageMode::NativeDomain(
-            crate::prune_knowledge::PYTHON_PRUNE_DOMAIN.clone(),
-        ))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
     }
 }
 
@@ -2873,7 +2878,7 @@ impl UvPruneKnowledge {
                 source,
             })?;
         Ok(Self {
-            domain: crate::prune_knowledge::PYTHON_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             lockfile,
             root_manifest,
             package_directories,
@@ -3285,7 +3290,7 @@ pub struct UvResolutionDiff;
 
 impl ResolutionDiff for UvResolutionDiff {
     fn domain(&self) -> &ExternalResolutionDomainId {
-        &PYTHON_RESOLUTION_DOMAIN
+        &RESOLUTION_DOMAIN
     }
 
     fn resolution_file(&self) -> &str {
@@ -3669,7 +3674,7 @@ fn assemble_uv_contribution(
         .map(|resolution| resolution.package().to_string())
         .collect::<Vec<_>>();
     let resolution = ExternalResolutionDomain::new(
-        crate::external_resolution::PYTHON_RESOLUTION_DOMAIN.clone(),
+        RESOLUTION_DOMAIN.clone(),
         ToolchainId::PYTHON,
         AnchoredSystemPathBuf::default(),
         members,
