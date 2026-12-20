@@ -3467,9 +3467,11 @@ mod origins_match_tests {
                     ..Default::default()
                 },
             )])))
-            .with_cargo()
-            .with_go()
-            .with_uv()
+            .with_bootstrap_registry(&Registry::new([
+                ToolchainId::RUST,
+                ToolchainId::GO,
+                ToolchainId::PYTHON,
+            ]))
             .build_lazy()
             .await
             .unwrap()

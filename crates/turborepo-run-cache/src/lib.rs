@@ -1071,8 +1071,10 @@ mod test {
     use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_log::{LogSink, Logger, OutputChannel, grouping::GroupingLayer};
     use turborepo_repository::{
+        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
+        toolchain::ToolchainId,
     };
     use turborepo_scm::{GitState, LazyGitState};
     use turborepo_style::ColorConfig;
@@ -1152,7 +1154,7 @@ mod test {
             )
             .unwrap();
         PackageGraph::builder_optional(repo_root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()

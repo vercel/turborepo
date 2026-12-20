@@ -734,10 +734,12 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_repository::{
+        bootstrap::Registry,
         discovery::{DiscoveryResponse, PackageDiscovery},
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::PackageManager,
+        toolchain::ToolchainId,
     };
     use turborepo_scope::{ChangedFilesDetector, TargetSelector};
     use turborepo_task_id::TaskId;
@@ -1133,7 +1135,7 @@ version = "0.1.0""#
                     ..Default::default()
                 },
             )])))
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build_lazy()
             .await
             .unwrap();
