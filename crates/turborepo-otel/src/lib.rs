@@ -294,7 +294,7 @@ pub enum Error {
     )]
     ProtectedGrpcCredential,
     #[error(transparent)]
-    HttpClient(#[from] turborepo_api_client::Error),
+    HttpClient(#[from] reqwest::Error),
 }
 
 struct Instruments {
