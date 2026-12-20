@@ -19,6 +19,7 @@ use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
 use turborepo_process::ProcessManager;
 use turborepo_repository::{
+    bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
@@ -905,33 +906,13 @@ impl RunBuilder {
             change_detector,
         )
         .map_err(|err| match err {
-            // A filter that names a Rust crate or Python package is a likely
-            // mistake when the repository has a native workspace but the
-            // toolchain's package support is not enabled; point at the
-            // opt-in.
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !cargo_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::cargo::CARGO_TOML)
-                        .exists() =>
-            {
-                Error::PackageMayBeCargoCrate { name }
-            }
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !python_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::uv::PYPROJECT_TOML)
-                        .exists() =>
-            {
-                Error::PackageMayBePythonPackage { name }
-            }
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !go_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::go::GO_WORK)
-                        .exists() =>
-            {
-                Error::PackageMayBeGoModule { name }
+            // A filter that names a package an unenabled ecosystem would
+            // provide is a likely mistake when the repository defines that
+            // ecosystem's root; point at the opt-in.
+            ResolutionError::NoPackagesMatchedWithName(name) => {
+                disabled_ecosystem_error(repo_root, &opts.future_flags, &name).unwrap_or(
+                    Error::Scope(ResolutionError::NoPackagesMatchedWithName(name)),
+                )
             }
             err => Error::Scope(err),
         })?;
@@ -2977,26 +2958,26 @@ fn glob_escapes_package(glob: &str) -> bool {
     glob.contains("$TURBO_ROOT$") || glob.split('/').any(|segment| segment == "..")
 }
 
-/// Whether experimental Cargo package support is enabled, via
-/// `futureFlags.experimentalCargoWorkspaces` in the root turbo.json. The
-/// future flag is the only switch: it is repo-level configuration, so every
-/// invoker sees the same package graph.
-pub(crate) fn cargo_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).cargo_enabled()
-}
-
-/// Whether experimental Python (uv) package support is enabled, via
-/// `futureFlags.experimentalPythonWorkspaces` in the root turbo.json. The
-/// future flag is the only switch: it is repo-level configuration, so every
-/// invoker sees the same package graph.
-pub(crate) fn python_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).python_enabled()
-}
-
-/// Whether experimental Go workspace package support is enabled, via
-/// `futureFlags.experimentalGoWorkspaces` in the root turbo.json.
-pub(crate) fn go_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).go_enabled()
+/// Point a filter that matched no package at an ecosystem whose root this
+/// repository defines but this run has not enabled. Which ecosystems exist,
+/// where their root lives, and how their opt-in reads all travel with each
+/// ecosystem's declaration.
+fn disabled_ecosystem_error(
+    repo_root: &AbsoluteSystemPath,
+    future_flags: &turborepo_turbo_json::FutureFlags,
+    name: &str,
+) -> Option<Error> {
+    let enabled = Registry::from_flags(future_flags);
+    ecosystem_descriptors()
+        .iter()
+        .find(|descriptor| {
+            !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
+        })
+        .and_then(EcosystemDescriptor::disabled_package_help)
+        .map(|help| Error::PackageInDisabledEcosystem {
+            name: name.to_owned(),
+            help,
+        })
 }
 
 fn origins_match(url1: &str, url2: &str) -> bool {
@@ -3747,12 +3728,13 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageMayBeGoModule { ref name } if name == "api"
+            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
             .to_string();
         assert!(hint.contains("experimentalGoWorkspaces"), "{hint}");
+        assert!(hint.contains("a go.work file"), "{hint}");
     }
 
     #[test]
@@ -3788,12 +3770,13 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageMayBePythonPackage { ref name } if name == "py-app"
+            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")
             .to_string();
         assert!(hint.contains("experimentalPythonWorkspaces"), "{hint}");
+        assert!(hint.contains("a pyproject.toml"), "{hint}");
     }
 
     #[derive(Clone)]

@@ -39,11 +39,8 @@ impl std::fmt::Debug for RepositoryGraphFeatures {
 
 impl RepositoryGraphFeatures {
     pub fn new(future_flags: &turborepo_turbo_json::FutureFlags) -> Self {
-        let Ok(serde_json::Value::Object(flags)) = serde_json::to_value(future_flags) else {
-            unreachable!("FutureFlags serializes to a JSON object");
-        };
         Self {
-            registry: Registry::from_flags(&flags),
+            registry: Registry::from_flags(future_flags),
             loaded_plans: Default::default(),
             probe_env: ProbeEnv::default(),
         }
@@ -64,20 +61,9 @@ impl RepositoryGraphFeatures {
         Self::new(future_flags).with_probe_env(self.probe_env.clone())
     }
 
-    pub fn cargo_enabled(&self) -> bool {
-        self.registry
-            .enabled_ids()
-            .any(|id| id == ToolchainId::RUST)
-    }
-
-    pub fn python_enabled(&self) -> bool {
-        self.registry
-            .enabled_ids()
-            .any(|id| id == ToolchainId::PYTHON)
-    }
-
-    pub fn go_enabled(&self) -> bool {
-        self.registry.enabled_ids().any(|id| id == ToolchainId::GO)
+    /// Whether the ecosystem with this id is switched on by these flags.
+    pub fn is_enabled(&self, id: &ToolchainId) -> bool {
+        self.registry.is_enabled(id)
     }
 
     /// Load the JavaScript root, validating every enabled native root as well.
@@ -255,9 +241,45 @@ mod tests {
     #[test]
     fn typed_flags_enable_registry_ids() {
         let disabled = RepositoryGraphFeatures::default();
-        assert!(!disabled.cargo_enabled() && !disabled.python_enabled() && !disabled.go_enabled());
+        assert!(
+            !disabled.is_enabled(&ToolchainId::RUST)
+                && !disabled.is_enabled(&ToolchainId::PYTHON)
+                && !disabled.is_enabled(&ToolchainId::GO)
+        );
         let enabled = all_native_features();
-        assert!(enabled.cargo_enabled() && enabled.python_enabled() && enabled.go_enabled());
+        assert!(enabled.is_enabled(&ToolchainId::RUST));
+        assert!(enabled.is_enabled(&ToolchainId::PYTHON));
+        assert!(enabled.is_enabled(&ToolchainId::GO));
+    }
+
+    /// A descriptor's declared flag is the only link between `turbo.json` and
+    /// an ecosystem, and a field renamed in `FutureFlags` turns that ecosystem
+    /// off with no error. Every declaration must name a live flag.
+    #[test]
+    fn every_descriptor_flag_is_a_live_future_flag() {
+        let defaults = serde_json::to_value(FutureFlags::default()).unwrap();
+        let defaults = defaults
+            .as_object()
+            .expect("FutureFlags serializes to an object");
+        for descriptor in turborepo_repository::bootstrap::ecosystem_descriptors() {
+            let flag = descriptor
+                .future_flag()
+                .expect("a built-in descriptor declares a flag");
+            assert!(
+                defaults.contains_key(flag),
+                "{flag} is not a FutureFlags field"
+            );
+            let flags = [(flag.to_owned(), serde_json::Value::Bool(true))]
+                .into_iter()
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(
+                turborepo_repository::bootstrap::Registry::from_flags(&flags)
+                    .enabled_ids()
+                    .collect::<Vec<_>>(),
+                [descriptor.id()],
+                "{flag} must enable exactly its own ecosystem"
+            );
+        }
     }
 
     #[test]
@@ -420,8 +442,8 @@ mod tests {
             ..FutureFlags::default()
         });
 
-        assert!(!reloaded.cargo_enabled());
-        assert!(reloaded.go_enabled());
+        assert!(!reloaded.is_enabled(&ToolchainId::RUST));
+        assert!(reloaded.is_enabled(&ToolchainId::GO));
         assert_eq!(
             reloaded.probe_env().get("CARGO_HOME"),
             Some("/managed/cargo")
