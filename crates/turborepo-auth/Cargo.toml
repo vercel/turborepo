@@ -8,6 +8,7 @@ license = "MIT"
 workspace = true
 
 [features]
+native-tls = ["turborepo-api-client/native-tls"]
 rustls-tls = ["turborepo-http/rustls-tls"]
 
 [dependencies]

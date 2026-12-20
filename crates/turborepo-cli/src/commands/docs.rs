@@ -138,11 +138,13 @@ async fn search(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
     use turborepo_http::test_support::{Loopback, P521_CA_PATH, assert_passed, run_child};
 
     use super::*;
 
     /// Child entry point. The ordinary test run performs no work here.
+    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
     #[tokio::test]
     async fn p521_issuer_search_child() {
         let Ok(origin) = std::env::var("TURBO_DOCS_TEST_SEARCH_ORIGIN") else {
@@ -160,6 +162,7 @@ mod tests {
 
     /// The docs client trusts the platform store, like every client the factory
     /// builds, so a TLS-inspecting proxy cannot fail `turbo docs` alone.
+    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
     #[test]
     fn docs_client_trusts_a_p521_issuer_through_the_shared_factory() {
         let fixture = Loopback::serve_p521(

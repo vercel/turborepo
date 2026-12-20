@@ -10,6 +10,7 @@ license = "MIT"
 default = ["rustls-tls"]
 native-tls = [
   "turborepo-api-client/native-tls",
+  "turborepo-auth/native-tls",
   "turbo-updater/native-tls",
   "turborepo-run/native-tls",
   "turborepo-watch/native-tls",

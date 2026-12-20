@@ -614,6 +614,7 @@ mod tests {
     use reqwest::{Method, RequestBuilder, Response};
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
+    #[cfg(not(feature = "native-tls"))]
     use turborepo_http::test_support::{Loopback, P521_CA_PATH, assert_passed, run_child};
     use turborepo_vercel_api::{
         CachingStatus, CachingStatusResponse, Team, TeamsResponse, User, UserResponse,
@@ -708,9 +709,11 @@ mod tests {
         assert!(err.is_timeout(), "expected timeout error, got {err}");
     }
 
+    #[cfg(not(feature = "native-tls"))]
     const EXCHANGE_CHILD: &str = "tests::p521_issuer_token_exchange_child";
 
     /// Child entry point. The ordinary test run performs no work here.
+    #[cfg(not(feature = "native-tls"))]
     #[tokio::test]
     async fn p521_issuer_token_exchange_child() {
         let Ok(url) = std::env::var("TURBO_AUTH_TEST_TOKEN_URL") else {
@@ -741,6 +744,7 @@ mod tests {
     /// TLS-inspecting proxy that re-signs with a P-521 issuer no longer fails
     /// the refresh that the remote cache behind it succeeds. It still rejects a
     /// chain it has no anchor for.
+    #[cfg(not(feature = "native-tls"))]
     #[test]
     fn token_exchange_trusts_a_p521_issuer_through_the_shared_factory() {
         let fixture = Loopback::serve_p521(
