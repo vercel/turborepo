@@ -504,9 +504,11 @@ mod tests {
             Some(&"1".to_string()),
             "strict mode passes SECRET through to tasks"
         );
+        // Compared against a strict run that declares no pass-throughs, so the
+        // env mode is the same in both and only the declaration differs.
         assert_ne!(
             strict.calculate_global_hashes(),
-            loose.calculate_global_hashes(),
+            global_inputs(EnvMode::Strict, None, &root_engines).calculate_global_hashes(),
             "a strict run hashes the declared pass-throughs"
         );
     }
