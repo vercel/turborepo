@@ -24,6 +24,7 @@ pub const WORKSPACE_CONFIGURATION_PATH: &str = "pnpm-workspace.yaml";
 /// decided by `lockfileVersion` in `pnpm-lock.yaml`. In the future, this would
 /// be better represented by the semver to allow better gating of behavior
 /// based on when it changed in pnpm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnpmVersion {
     Pnpm6,
     Pnpm7And8,
