@@ -276,8 +276,8 @@ impl RunHashInputs {
         for task_id in engine.task_ids() {
             let precomputed = computed.take(task_id).ok_or(Error::MissingTaskGraphEntry)?;
             let hash = match precomputed {
-                PrecomputedTask::Ready(hashed) => QueryTaskHash {
-                    hash: Some(hashed.task_hash),
+                PrecomputedTask::Ready(facts) => QueryTaskHash {
+                    hash: Some(facts.hash),
                     hash_reason: None,
                 },
                 PrecomputedTask::Deferred => {

@@ -465,12 +465,11 @@ impl<'a> Visitor<'a> {
                         .order()
                         .iter()
                         .filter_map(|task_id| {
-                            let PrecomputedTask::Ready(hashed) = task_hashes.get(task_id)? else {
+                            let PrecomputedTask::Ready(facts) = task_hashes.get(task_id)? else {
                                 return None;
                             };
                             let caches = engine.task_definition(task_id)?.cache;
-                            (caches && factory.has_command(task_id))
-                                .then(|| hashed.task_hash.clone())
+                            (caches && factory.has_command(task_id)).then(|| facts.hash.clone())
                         })
                         .collect()
                 },
@@ -527,7 +526,7 @@ impl<'a> Visitor<'a> {
             };
 
             let (task_hash, execution_env) = match precomputed_task {
-                PrecomputedTask::Ready(hashed) => (hashed.task_hash, hashed.execution_env),
+                PrecomputedTask::Ready(facts) => (facts.hash, facts.env),
                 PrecomputedTask::Deferred => {
                     if self.dry {
                         (
@@ -553,7 +552,7 @@ impl<'a> Visitor<'a> {
                             telemetry,
                             dependency_output_hashes,
                         ) {
-                            Ok(hashed) => (hashed.task_hash, hashed.execution_env),
+                            Ok(facts) => (facts.hash, facts.env),
                             Err(err) => {
                                 dispatch_error = Some(Error::TaskHash(err));
                                 break;

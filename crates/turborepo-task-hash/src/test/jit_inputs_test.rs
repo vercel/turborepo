@@ -61,6 +61,7 @@ fn calculate_deferred_task_hash(
             },
         )
         .unwrap()
+        .hash
 }
 
 fn write_file(repo_root: &AbsoluteSystemPathBuf, package: &str, path: &str, contents: &str) {
@@ -165,7 +166,8 @@ fn hash_jit_dependency_and_startup_descendant(
             &[&generate_node],
             PackageTaskEventBuilder::new(build.package(), build.task()),
         )
-        .unwrap();
+        .unwrap()
+        .hash;
     (generate_hash, build_hash)
 }
 

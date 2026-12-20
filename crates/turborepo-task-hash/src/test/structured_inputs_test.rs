@@ -67,6 +67,7 @@ fn eager_task_hash(
             PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
         )
         .unwrap()
+        .hash
 }
 
 fn deferred_task_hash(
@@ -101,6 +102,7 @@ fn deferred_task_hash(
             },
         )
         .unwrap()
+        .hash
 }
 
 fn write_app_file(repo_root: &AbsoluteSystemPathBuf, path: &str, contents: &str) {
