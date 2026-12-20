@@ -1869,14 +1869,12 @@ mod tests {
                     vec![
                         DiscoveredPackage::package(
                             Some("cargo-app".to_string()),
-                            PackageJson::default(),
                             self.root.join_components(&["crates", "app", "Cargo.toml"]),
                         )
                         .with_native_relationships(Vec::new())
                         .with_task_contract(native_contract()),
                         DiscoveredPackage::aggregate(
                             "cargo-workspace".to_string(),
-                            PackageJson::default(),
                             self.root.join_component("Cargo.toml"),
                         )
                         .with_native_relationships(vec![Relationship::internal(
@@ -1942,24 +1940,19 @@ mod tests {
                     .join_components(&manifest.split('/').collect::<Vec<_>>());
                 Ok(DiscoveredPackages::new(
                     vec![
-                        DiscoveredPackage::package(
-                            Some(member.into()),
-                            PackageJson::default(),
-                            member_path,
-                        )
-                        .with_native_relationships(Vec::new())
-                        .with_native_tasks(vec![NativeTask::command_task(
-                            "build",
-                            format!("{} build", self.toolchain),
-                            NativeCommandProgram::Tool(self.toolchain.as_str().into()),
-                            NativeCommandArguments::new(vec!["build".into()]),
-                            None,
-                            WorkingDirectoryPolicy::RepositoryRoot,
-                        )])
-                        .with_task_contract(contract()),
+                        DiscoveredPackage::package(Some(member.into()), member_path)
+                            .with_native_relationships(Vec::new())
+                            .with_native_tasks(vec![NativeTask::command_task(
+                                "build",
+                                format!("{} build", self.toolchain),
+                                NativeCommandProgram::Tool(self.toolchain.as_str().into()),
+                                NativeCommandArguments::new(vec!["build".into()]),
+                                None,
+                                WorkingDirectoryPolicy::RepositoryRoot,
+                            )])
+                            .with_task_contract(contract()),
                         DiscoveredPackage::aggregate(
                             aggregate.into(),
-                            PackageJson::default(),
                             self.root.join_component(root_manifest),
                         )
                         .with_native_relationships(vec![Relationship::internal(

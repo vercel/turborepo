@@ -994,10 +994,17 @@ pub(crate) enum ExternalResolutionChanges {
     Packages(Vec<PackageResolutionChange>),
 }
 
+/// One package whose external resolution differs between two resolution files.
+///
+/// Shared by core's comparison and every ecosystem's
+/// [`crate::resolution_diff::ResolutionDiff`]: core resolves the package name
+/// to a directory, so a comparison needs no other graph knowledge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PackageResolutionChange {
+pub struct PackageResolutionChange {
     pub package: String,
+    /// External identities the current file adds to this package.
     pub added: Vec<ExternalPackageIdentity>,
+    /// External identities the current file drops from this package.
     pub removed: Vec<ExternalPackageIdentity>,
 }
 

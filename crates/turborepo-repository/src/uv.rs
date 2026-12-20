@@ -53,11 +53,13 @@ use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        PackageResolution, ResolutionCompleteness,
+        ExternalResolutionDomainId, PYTHON_RESOLUTION_DOMAIN, PackageResolution,
+        PackageResolutionChange, ResolutionCompleteness,
     },
-    package_json::PackageJson,
+    package_graph::ChangedPackagesError,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship},
+    resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
         TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
@@ -3292,6 +3294,82 @@ fn static_package_dependencies(
     Ok(result)
 }
 
+/// uv's comparison of a changed `uv.lock` against the resolution this
+/// generation was built from.
+#[derive(Debug)]
+pub struct UvResolutionDiff;
+
+impl ResolutionDiff for UvResolutionDiff {
+    fn domain(&self) -> &ExternalResolutionDomainId {
+        &PYTHON_RESOLUTION_DOMAIN
+    }
+
+    fn resolution_file(&self) -> &str {
+        UV_LOCK
+    }
+
+    /// Selects the packages whose closure contains a lockfile entry that
+    /// changed between the two files. uv's closures come from
+    /// `uv workspace metadata` for the current lockfile, so a removed entry
+    /// cannot be attributed to the closure that used to hold it.
+    fn changed_packages(
+        &self,
+        context: &ResolutionDiffContext<'_>,
+        previous_contents: &[u8],
+    ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+        let previous = std::str::from_utf8(previous_contents)
+            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
+        let current = context
+            .root()
+            .join_component(UV_LOCK)
+            .read_to_string()
+            .map_err(crate::package_manager::Error::Io)?;
+        let changed_names = turborepo_lockfiles::uv_changed_packages(previous, &current)?;
+        if changed_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let domain = context
+            .domain()
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        // A conservative domain resolved no closures, so it cannot attribute a
+        // changed entry to any package.
+        if !matches!(
+            domain.data(),
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                ..
+            }
+        ) {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        }
+        let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        };
+
+        let mut changes = Vec::new();
+        for resolution in packages {
+            let added = resolution
+                .identities()
+                .iter()
+                .filter(|identity| {
+                    changed_names.contains(identity.display_name())
+                        || changed_names.contains(identity.key())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if added.is_empty() {
+                continue;
+            }
+            changes.push(PackageResolutionChange {
+                package: resolution.package().to_string(),
+                added,
+                removed: Vec::new(),
+            });
+        }
+        Ok(changes)
+    }
+}
+
 impl RepositoryContributor for UvContributor {
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
@@ -3569,14 +3647,10 @@ fn assemble_uv_contribution(
         ));
         package_names.push(package.name.clone());
         discovered.push(
-            DiscoveredPackage::package(
-                Some(package.name),
-                PackageJson::default(),
-                package.manifest_path,
-            )
-            .with_native_relationships(package.relationships)
-            .with_native_tasks(native_tasks)
-            .with_task_contract(task_contract.into_scope_contract()),
+            DiscoveredPackage::package(Some(package.name), package.manifest_path)
+                .with_native_relationships(package.relationships)
+                .with_native_tasks(native_tasks)
+                .with_task_contract(task_contract.into_scope_contract()),
         );
     }
 
@@ -3610,14 +3684,10 @@ fn assemble_uv_contribution(
         &workspace_externals,
     ));
     discovered.push(
-        DiscoveredPackage::aggregate(
-            workspace_name,
-            PackageJson::default(),
-            repo_root.join_component(PYPROJECT_TOML),
-        )
-        .with_native_relationships(workspace_relationships)
-        .with_native_tasks(workspace_native_tasks)
-        .with_task_contract(workspace_task_contract.into_scope_contract()),
+        DiscoveredPackage::aggregate(workspace_name, repo_root.join_component(PYPROJECT_TOML))
+            .with_native_relationships(workspace_relationships)
+            .with_native_tasks(workspace_native_tasks)
+            .with_task_contract(workspace_task_contract.into_scope_contract()),
     );
 
     let members = resolutions
@@ -3885,6 +3955,7 @@ mod test {
                     metadata,
                     lockfile: lockfile.to_string(),
                 }))
+                .with_resolution_diff(Arc::new(UvResolutionDiff))
                 .build()
                 .await
                 .unwrap()
@@ -4010,6 +4081,138 @@ mod test {
         ] {
             assert!(fallback_inputs.contains(path), "missing {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
+        use crate::{
+            change_mapper::{
+                ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper,
+                LockfileContents, PackageChanges,
+            },
+            external_resolution::ResolutionIncompleteReason,
+            toolchain::{DiscoverPackageScopesFuture, DiscoverPackagesFuture},
+        };
+
+        struct ConservativeUv {
+            root: AbsoluteSystemPathBuf,
+            lockfile: String,
+        }
+
+        impl RepositoryContributor for ConservativeUv {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::PYTHON
+            }
+
+            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+                Box::pin(async move {
+                    let workspace = discover_workspace_from_manifests(&self.root, false)
+                        .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+                    assemble_uv_contribution(
+                        &self.root,
+                        workspace,
+                        None,
+                        Ok(self.lockfile.clone()),
+                        Some(ResolutionIncompleteReason::new(
+                            "uv-lockfile-unavailable",
+                            "uv metadata is unavailable",
+                        )),
+                        vec![WorkspaceRoot::new("uv", self.root.clone())],
+                        &ProbeEnv::default(),
+                        || Err("fixture has no native toolchain identity".to_string()),
+                    )
+                })
+            }
+
+            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+                Box::pin(async move {
+                    Ok(DiscoveredPackageScopes::from_full_observation(
+                        &[],
+                        &[WorkspaceRoot::new("uv", self.root.clone())],
+                    ))
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(PYPROJECT_TOML)
+            .create_with_contents(
+                "[tool.turbo]\nname = 'acme'\n[tool.uv.workspace]\nmembers = ['packages/*']\n",
+            )
+            .unwrap();
+        for name in ["py-app", "py-lib"] {
+            let manifest = root.join_components(&["packages", name, PYPROJECT_TOML]);
+            manifest.parent().unwrap().create_dir_all().unwrap();
+            manifest
+                .create_with_contents(format!("[project]\nname = '{name}'\nversion = '0.1.0'\n"))
+                .unwrap();
+        }
+        let previous = concat!(
+            "version = 1\n",
+            "[[package]]\nname = 'py-app'\nversion = '0.1.0'\n",
+            "[[package]]\nname = 'ruff'\nversion = '0.11.0'\n",
+        );
+        let current = previous.replace("0.11.0", "0.12.0");
+        root.join_component(UV_LOCK)
+            .create_with_contents(&current)
+            .unwrap();
+
+        let graph = crate::package_graph::PackageGraph::builder_optional(&root, None)
+            .with_package_jsons(Some(HashMap::new()))
+            .with_contributor(Arc::new(ConservativeUv {
+                root: root.clone(),
+                lockfile: current.clone(),
+            }))
+            .with_resolution_diff(Arc::new(UvResolutionDiff))
+            .build()
+            .await
+            .unwrap();
+        let detector =
+            GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
+        let mapper = ChangeMapper::new(&graph, Vec::new(), detector);
+        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let changes = mapper
+            .changed_packages(
+                HashSet::from([lock_path.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: lock_path,
+                    previous_contents: previous.as_bytes().to_vec(),
+                }]),
+            )
+            .unwrap();
+
+        assert!(
+            matches!(
+                changes,
+                PackageChanges::All(
+                    crate::change_mapper::AllPackageChangeReason::LockfileChangeDetectionFailed
+                )
+            ),
+            "a lockfile change no closure can explain must be undetermined, not empty: {changes:?}"
+        );
+
+        let comment_only_previous = format!("# leading comment\n{current}");
+        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let PackageChanges::Some(comment_only_changes) = mapper
+            .changed_packages(
+                HashSet::from([lock_path.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: lock_path,
+                    previous_contents: comment_only_previous.into_bytes(),
+                }]),
+            )
+            .unwrap()
+        else {
+            panic!("a comment-only lockfile diff must not cause global invalidation");
+        };
+        assert!(
+            comment_only_changes
+                .keys()
+                .all(|package| package.name == PackageName::Root),
+            "a comment-only lockfile diff needs no closures and must not affect members: \
+             {comment_only_changes:?}"
+        );
     }
 
     #[test]

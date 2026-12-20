@@ -105,7 +105,7 @@ pub async fn run(
 
     let mut run_builder = {
         let _span = tracing::info_span!("run_builder_new").entered();
-        let mut input = base.run_builder_input()?;
+        let mut input = base.run_builder_input();
         input.managed_environment = managed;
         RunBuilder::new(input, Some(http_client))?
     };

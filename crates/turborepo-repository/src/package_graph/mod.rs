@@ -17,11 +17,9 @@ use turborepo_lockfiles::Lockfile;
 use crate::{
     discovery::LocalPackageDiscoveryBuilder,
     external_resolution::{
-        CARGO_RESOLUTION_DOMAIN, ExternalDeclarations, ExternalPackageIdentity,
-        ExternalResolutionChanges, ExternalResolutionData, ExternalResolutionDomainId,
-        ExternalResolutionGeneration, JAVASCRIPT_RESOLUTION_DOMAIN, PYTHON_RESOLUTION_DOMAIN,
-        PackageExternalDeclarations, PackageResolution, PackageResolutionState,
-        ResolutionCompleteness, ResolutionFingerprint, compare_resolution_data,
+        ExternalDeclarations, ExternalPackageIdentity, ExternalResolutionData,
+        ExternalResolutionDomainId, ExternalResolutionGeneration, JAVASCRIPT_RESOLUTION_DOMAIN,
+        PackageExternalDeclarations, PackageResolutionState, ResolutionFingerprint,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
@@ -141,6 +139,7 @@ pub struct PackageGraph {
     change_knowledge: Arc<crate::change_knowledge::ChangeKnowledge>,
     /// Immutable native prune domains from the same discovery generation.
     prune_knowledge: Arc<crate::prune_knowledge::PruneKnowledge>,
+    resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// Scopes this graph carries as inventory-only metadata, keyed by scope
     /// identity and mapped to the owning, not-yet-loaded toolchain. The set
     /// is fixed at construction: loading a toolchain produces a new graph.
@@ -1233,155 +1232,48 @@ impl PackageGraph {
         self.lockfile.as_deref()
     }
 
+    /// The changes a changed resolution file makes to the packages whose
+    /// external resolution it defines.
     pub fn changed_packages_from_lockfile_contents(
         &self,
         path: &AnchoredSystemPath,
         previous_contents: &[u8],
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        if path.as_str() == crate::cargo::CARGO_LOCK {
-            return self.changed_cargo_packages_from_lockfile_contents(previous_contents);
-        }
-        if path.as_str() != "uv.lock" {
+        let Some(diff) = self
+            .resolution_diffs
+            .iter()
+            .find(|diff| diff.resolution_file() == path.as_str())
+        else {
             return self.changed_javascript_packages_from_lockfile_contents(previous_contents);
-        }
-
-        let previous = std::str::from_utf8(previous_contents)
-            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
-        let current = self
-            .repo_root()
-            .join_component("uv.lock")
-            .read_to_string()
-            .map_err(crate::package_manager::Error::Io)?;
-        let changed_names = turborepo_lockfiles::uv_changed_packages(previous, &current)?;
-        if changed_names.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let resolution = self
-            .external_resolution
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let domain = resolution
-            .generation
-            .as_deref()
-            .and_then(|generation| generation.domain(&PYTHON_RESOLUTION_DOMAIN))
-            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-        let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
-            return Err(ChangedPackagesError::ResolutionUnavailable);
         };
 
-        let mut changes = Vec::new();
-        for resolution in packages {
-            let added = resolution
-                .identities()
-                .iter()
-                .filter(|identity| {
-                    changed_names.contains(identity.display_name())
-                        || changed_names.contains(identity.key())
+        let changes = {
+            let resolution = self
+                .external_resolution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let domain = resolution
+                .generation
+                .as_deref()
+                .and_then(|generation| generation.domain(diff.domain()));
+            let aggregates = domain
+                .map(|domain| {
+                    domain
+                        .members()
+                        .iter()
+                        .filter(|member| {
+                            self.is_aggregate_scope(&PackageName::from(member.as_str()))
+                        })
+                        .cloned()
+                        .collect::<Vec<String>>()
                 })
-                .map(|identity| turborepo_lockfiles::Package {
-                    key: identity.key().to_string(),
-                    version: identity.version().to_string(),
-                })
-                .collect::<Vec<_>>();
-            if added.is_empty() {
-                continue;
-            }
-            let name = PackageName::from(resolution.package());
-            let context = self
-                .package_task_context(&name)
-                .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-            changes.push(ExternalDependencyChange {
-                package: WorkspacePackage {
-                    name,
-                    path: context.directory().to_owned(),
-                },
-                added,
-                removed: Vec::new(),
-            });
-        }
-        Ok(changes)
-    }
-
-    /// Resolves the previous and current Cargo.lock into per-crate external
-    /// closures and compares them, so only crates whose closure changed (and
-    /// the workspace aggregate, which carries every crate's externals) are
-    /// affected. The compiler identity is left out of both sides: it does not
-    /// come from the lockfile, so it cannot differ between them.
-    fn changed_cargo_packages_from_lockfile_contents(
-        &self,
-        previous_contents: &[u8],
-    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let previous = std::str::from_utf8(previous_contents)
-            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
-        let current = self
-            .repo_root()
-            .join_component(crate::cargo::CARGO_LOCK)
-            .read_to_string()
-            .map_err(crate::package_manager::Error::Io)?;
-
-        let (crates, aggregates): (Vec<String>, Vec<String>) =
-            {
-                let resolution = self
-                    .external_resolution
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let domain = resolution
-                    .generation
-                    .as_deref()
-                    .and_then(|generation| generation.domain(&CARGO_RESOLUTION_DOMAIN))
-                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-                // A domain resolved without the lockfile has no closures to
-                // compare against.
-                if !matches!(
-                    domain.data(),
-                    ExternalResolutionData::Resolved {
-                        completeness: ResolutionCompleteness::Complete,
-                        ..
-                    }
-                ) {
-                    return Err(ChangedPackagesError::ResolutionUnavailable);
-                }
-                domain.members().iter().cloned().partition(|member| {
-                    !self.is_aggregate_scope(&PackageName::from(member.as_str()))
-                })
-            };
-
-        fn to_identities<'a>(
-            packages: impl IntoIterator<Item = &'a turborepo_lockfiles::Package>,
-        ) -> Vec<ExternalPackageIdentity> {
-            packages
-                .into_iter()
-                .map(|package| {
-                    ExternalPackageIdentity::new(package.key.clone(), package.version.clone())
-                })
-                .collect()
-        }
-        let resolve = |contents: &str| -> Result<ExternalResolutionData, ChangedPackagesError> {
-            let closures = turborepo_lockfiles::cargo_external_closures(contents, &crates)?;
-            let workspace_identities = to_identities(closures.values().flatten());
-            let mut packages = closures
-                .iter()
-                .map(|(name, closure)| PackageResolution::new(name.clone(), to_identities(closure)))
-                .chain(aggregates.iter().map(|name| {
-                    PackageResolution::new(name.clone(), workspace_identities.iter().cloned())
-                }))
-                .collect::<Vec<_>>();
-            packages.sort_by(|a, b| a.package().cmp(b.package()));
-            Ok(ExternalResolutionData::Resolved {
-                completeness: ResolutionCompleteness::Complete,
-                packages,
-            })
-        };
-        let changes = compare_resolution_data(
-            &resolve(&current)?,
-            &resolve(previous)?,
-            false,
-            ROOT_PKG_NAME,
-        )
-        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
-        let ExternalResolutionChanges::Packages(changes) = changes else {
-            return Err(ChangedPackagesError::ResolutionUnavailable);
+                .unwrap_or_default();
+            let context = crate::resolution_diff::ResolutionDiffContext::new(
+                self.repo_root(),
+                domain,
+                &aggregates,
+            );
+            diff.changed_packages(&context, previous_contents)?
         };
 
         let to_lockfile_package = |identity: ExternalPackageIdentity| {
@@ -1390,7 +1282,7 @@ impl PackageGraph {
         changes
             .into_iter()
             .map(|change| {
-                let name = PackageName::from(change.package);
+                let name = PackageName::from(change.package.as_str());
                 let context = self
                     .package_task_context(&name)
                     .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
@@ -3598,7 +3490,6 @@ snapshots:
 
             let package = crate::toolchain::DiscoveredPackage::package(
                 Some("native-pkg".to_string()),
-                PackageJson::default(),
                 self.root.join_components(&["native", "manifest"]),
             )
             .with_native_relationships(Vec::new());
@@ -4884,6 +4775,7 @@ checksum = "reg-b-1.0.0"
                             root.clone(),
                         ),
                     )
+                    .with_resolution_diff(Arc::new(crate::cargo::CargoResolutionDiff))
                     .build()
                     .await
                     .unwrap();

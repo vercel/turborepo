@@ -831,7 +831,6 @@ mod tests {
                         };
                         DiscoveredPackage::package(
                             Some(name.to_string()),
-                            PackageJson::default(),
                             module.manifest_path.clone(),
                         )
                         .with_native_relationships(relationships)
@@ -1051,17 +1050,9 @@ mod tests {
                         .0
                         .join_components(&manifest.split('/').collect::<Vec<_>>());
                     let package = if kind == CargoPackageKind::Workspace {
-                        DiscoveredPackage::aggregate(
-                            name.to_string(),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::aggregate(name.to_string(), manifest)
                     } else {
-                        DiscoveredPackage::package(
-                            Some(name.to_string()),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::package(Some(name.to_string()), manifest)
                     };
                     let edges = match name {
                         "app" => vec![Relationship::internal("lib-a", DependencyKind::Production)],
@@ -1325,7 +1316,6 @@ mod tests {
             vec![
                 DiscoveredPackage::package(
                     Some("py-root".to_string()),
-                    PackageJson::default(),
                     root.join_component("pyproject.toml"),
                 )
                 .with_native_tasks(vec![native(
@@ -1334,7 +1324,6 @@ mod tests {
                 )]),
                 DiscoveredPackage::package(
                     Some("py-app".to_string()),
-                    PackageJson::default(),
                     root.join_components(&["packages", "py-app", "pyproject.toml"]),
                 )
                 .with_native_tasks(vec![

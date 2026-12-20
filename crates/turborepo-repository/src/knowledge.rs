@@ -1,8 +1,7 @@
 //! Immutable, parser-neutral facts observed about a repository.
 //!
 //! This module deliberately contains no package manifests or native metadata.
-//! Parsers contribute normalized facts here; descriptors remain transient
-//! inputs to repository construction.
+//! Parsers contribute normalized facts here.
 
 use std::{
     collections::{HashMap, HashSet},

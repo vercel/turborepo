@@ -719,7 +719,7 @@ mod tests {
                 ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
             },
             package_graph::{PackageGraphBuilder, PackageName, PackageNode},
-            package_json::{DependencyKind, PackageJson},
+            package_json::DependencyKind,
             relationships::Relationship,
             toolchain::{
                 DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -766,7 +766,6 @@ mod tests {
 
                     let app = DiscoveredPackage::package(
                         Some("gleam-app".to_string()),
-                        PackageJson::default(),
                         self.root.join_components(&["apps", "app", "gleam.toml"]),
                     )
                     .with_native_relationships(vec![Relationship::internal(
@@ -776,7 +775,6 @@ mod tests {
                     .with_task_contract(app_contract);
                     let lib = DiscoveredPackage::package(
                         Some("gleam-lib".to_string()),
-                        PackageJson::default(),
                         self.root
                             .join_components(&["packages", "lib", "gleam.toml"]),
                     )

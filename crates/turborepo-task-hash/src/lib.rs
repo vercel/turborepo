@@ -1643,14 +1643,12 @@ mod test {
                 let packages = vec![
                     DiscoveredPackage::package(
                         Some(crate_name.clone()),
-                        PackageJson::default(),
                         self.repo_root
                             .join_components(&["crates", "app", "Cargo.toml"]),
                     )
                     .with_native_relationships(Vec::new()),
                     DiscoveredPackage::aggregate(
                         workspace_name.clone(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Cargo.toml"),
                     )
                     .with_native_relationships(vec![Relationship::internal(
@@ -1721,7 +1719,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some("py-app".to_string()),
-                            PackageJson::default(),
                             self.repo_root.join_components(&[
                                 "packages",
                                 "py-app",

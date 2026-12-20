@@ -83,6 +83,10 @@ pub trait ToolchainBootstrap: Send + Sync {
     ) -> Option<Arc<dyn RepositoryContributor>> {
         None
     }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        None
+    }
 }
 
 type ScopeInventory = Result<DiscoveredPackageScopes, Arc<toolchain::Error>>;
@@ -354,6 +358,12 @@ impl ContributorPlan {
             })
             .collect()
     }
+    pub fn resolution_diffs(&self) -> Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.native_workspaces
+            .iter()
+            .filter_map(|workspace| self.registry.resolution_diff(&workspace.id()))
+            .collect()
+    }
 }
 
 /// Enabled adapters, in deterministic registration order.
@@ -450,6 +460,17 @@ impl Registry {
             .and_then(|adapter| adapter.contributor(dir, options))
     }
 
+    /// Return the resolution-file comparator for an enabled adapter, if any.
+    pub fn resolution_diff(
+        &self,
+        id: &ToolchainId,
+    ) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.id() == *id)
+            .and_then(|adapter| adapter.resolution_diff())
+    }
+
     /// Synchronous inference convenience: recognize roots, then query
     /// membership.
     pub fn probe_member(
@@ -523,6 +544,10 @@ impl ToolchainBootstrap for RustBootstrap {
             options.probe_env,
         ))
     }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        Some(Arc::new(crate::cargo::CargoResolutionDiff))
+    }
 }
 
 struct PythonBootstrap;
@@ -558,6 +583,10 @@ impl ToolchainBootstrap for PythonBootstrap {
             dir.to_owned(),
             options.probe_env,
         ))
+    }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        Some(Arc::new(crate::uv::UvResolutionDiff))
     }
 }
 
@@ -1066,23 +1095,18 @@ mod tests {
         fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                use crate::{
-                    package_json::PackageJson,
-                    toolchain::{DiscoveredPackage, DiscoveredPackages},
-                };
+                use crate::toolchain::{DiscoveredPackage, DiscoveredPackages};
                 let root = &self.inventory.root;
                 Ok(DiscoveredPackages::new(
                     vec![
                         DiscoveredPackage::package(
                             Some("member".into()),
-                            PackageJson::default(),
                             AbsoluteSystemPathBuf::from_unknown(root, "member/fourth.manifest"),
                         )
                         .with_native_relationships(Vec::new())
                         .with_native_tasks(Vec::new()),
                         DiscoveredPackage::aggregate(
                             "aggregate".into(),
-                            PackageJson::default(),
                             root.join_component("fourth.workspace"),
                         )
                         .with_native_relationships(Vec::new())

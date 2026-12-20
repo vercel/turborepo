@@ -522,9 +522,10 @@ impl RunBuilder {
             color_config: ui,
             opts,
             version,
-            api_auth,
             managed_environment,
         } = input;
+
+        let api_auth = opts.api_auth.clone();
 
         Ok(Self {
             processes,
@@ -3618,7 +3619,6 @@ mod origins_match_tests {
                 color_config: ColorConfig::new(true),
                 opts: affected_opts(repo_root, filters),
                 version: "test",
-                api_auth: None,
                 managed_environment: None,
             },
             None,
@@ -3907,7 +3907,6 @@ mod origins_match_tests {
                 color_config: ColorConfig::new(true),
                 opts,
                 version: "test",
-                api_auth: None,
                 managed_environment: None,
             },
             None,

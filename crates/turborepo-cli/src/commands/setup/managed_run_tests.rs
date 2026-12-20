@@ -86,10 +86,9 @@ fn input(f: &Fixture, mode: &str) -> turborepo_run::RunBuilderInput {
         &crate::Env::capture(),
     )
     .unwrap()
-    .run_builder_input()
-    .unwrap();
+    .run_builder_input();
     // CI exports Remote Cache credentials; these fixtures must stay offline.
-    input.api_auth = None;
+    input.opts.api_auth = None;
     input
 }
 
