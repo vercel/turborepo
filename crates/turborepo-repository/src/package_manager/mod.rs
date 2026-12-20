@@ -1,6 +1,7 @@
 pub mod aube;
 pub mod berry;
 pub mod bun;
+pub mod javascript;
 pub mod npm;
 pub mod npmrc;
 pub mod nub;
