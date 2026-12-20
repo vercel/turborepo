@@ -2,6 +2,7 @@
 //! no process-global env mutation or dependency on the developer's proxy/CA.
 use std::{io, net::SocketAddr, sync::Mutex};
 
+use reqwest::redirect::Policy;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
@@ -43,7 +44,7 @@ impl Local {
     async fn listen(
         certificate: Option<&[u8]>,
         tunnel: Option<SocketAddr>,
-        response: &str,
+        response: impl AsRef<[u8]>,
     ) -> Result<Self, Box<dyn StdError>> {
         let acceptor = if let Some(certificate) = certificate {
             let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -63,7 +64,7 @@ impl Local {
         let addr = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
-        let response = response.to_owned();
+        let response = response.as_ref().to_owned();
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await?;
@@ -95,7 +96,7 @@ impl Local {
                         .await?;
                     let _ = copy_bidirectional(&mut stream, &mut upstream).await;
                 } else {
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&response).await;
                 }
                 let _ = stream.shutdown().await;
             }
@@ -290,6 +291,80 @@ async fn loopback_fixture_ignores_proxy_and_native_root_environment() -> TestRes
     .await?;
     assert_eq!(http.hits(), 1);
     assert!(proxy.requests()?.is_empty());
+    Ok(())
+}
+
+/// The default client, built by `turborepo-http` with this crate's profile,
+/// refuses a redirect on its own. Only the download follows a hop, to a target
+/// it approved, so a client that followed this one would reach a destination
+/// nobody approved.
+#[tokio::test]
+async fn default_client_refuses_a_redirect_the_transport_would_follow() -> TestResult {
+    let target = Local::listen(None, None, OK).await?;
+    let response = format!(
+        "HTTP/1.1 302 Redirect\r\nLocation: {}/artifact\r\nContent-Length: 0\r\nConnection: \
+         close\r\n\r\n",
+        target.http_origin()
+    );
+    let source = Local::listen(None, None, &response).await?;
+    environment(
+        &format!("{}/artifact", source.http_origin()),
+        &[],
+        "RedirectRejected",
+    )
+    .await?;
+    assert_eq!(source.requests()?.len(), 1);
+    assert!(target.requests()?.is_empty());
+    Ok(())
+}
+
+/// gzip of `abc`, so a body the server encoded is real gzip.
+const ABC_GZIP: [u8; 23] = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0xc2,
+    0x41, 0x24, 0x35, 0x03, 0x00, 0x00, 0x00,
+];
+
+/// A body the server encoded reaches the caller as it arrived, so the digest a
+/// caller pins covers the bytes on the wire. The control client below does
+/// decode the same body, which is what the profile turns off.
+#[tokio::test]
+async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: \
+         close\r\n\r\n",
+        ABC_GZIP.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&ABC_GZIP);
+    let origin = Local::listen(None, None, &response).await?;
+    let url = format!("{}/artifact", origin.http_origin());
+    let client = DownloadClient::with_http_builder(
+        http_fixture_builder(),
+        [ApprovedOrigin::loopback_http_for_tests(
+            &origin.http_origin(),
+        )?],
+    )?;
+    assert_eq!(
+        client.read_metadata(&url, limits(ABC_GZIP.len())?).await?,
+        ABC_GZIP
+    );
+    // The download asks for the bytes it will digest, and asks once.
+    let requests = origin.requests()?;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("accept-encoding: identity"),
+        "the download asks for an undecoded body"
+    );
+    // Control: the decoding feature is compiled into this test build, so a
+    // client left to decode gives back the artifact, not the wire bytes.
+    let decoding = Client::builder().no_proxy().gzip(true).build()?;
+    assert_eq!(
+        decoding.get(&url).send().await?.bytes().await?.as_ref(),
+        b"abc"
+    );
+    assert_eq!(origin.requests()?.len(), 2);
     Ok(())
 }
 

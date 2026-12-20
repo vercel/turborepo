@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use reqwest::redirect::Policy;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,

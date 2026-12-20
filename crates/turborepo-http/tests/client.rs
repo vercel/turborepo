@@ -27,6 +27,12 @@ use turborepo_http::{ClientConfig, Redirects};
 const P521_SERVER: &[u8] = include_bytes!("fixtures/p521-server.pem");
 #[cfg(feature = "rustls-tls")]
 const P521_CA_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/p521-ca.pem");
+/// A PEM block whose DER is one truncated byte.
+#[cfg(feature = "rustls-tls")]
+const INVALID_DER_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/invalid-der.pem"
+);
 const KEY: &[u8] = include_bytes!("fixtures/server-key.pem");
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -246,5 +252,53 @@ async fn bundled_certificates_trust_the_roots_in_ssl_cert_file() -> TestResult {
             .into());
         }
     }
+    Ok(())
+}
+
+/// A root named by the environment that cannot be used is left out instead of
+/// failing the whole client, and it is not a trust anchor either. One
+/// malformed file in `SSL_CERT_FILE` must not stop every download and cache
+/// request from starting.
+#[cfg(feature = "rustls-tls")]
+#[tokio::test]
+async fn a_malformed_root_in_the_environment_is_left_out() -> TestResult {
+    let Ok(url) = std::env::var("TURBO_HTTP_TEST_URL") else {
+        let origin = Local::listen(Some(P521_SERVER), |_| {
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_owned()
+        })
+        .await?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "a_malformed_root_in_the_environment_is_left_out",
+                "--nocapture",
+            ])
+            .env("TURBO_HTTP_TEST_URL", origin.https_url())
+            .env("SSL_CERT_FILE", INVALID_DER_PATH)
+            .env("NO_PROXY", "localhost")
+            .env_remove("SSL_CERT_DIR")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy");
+        assert!(
+            command.status().await?.success(),
+            "the client must build, and still refuse the unknown issuer"
+        );
+        assert!(origin.requests()?.is_empty());
+        return Ok(());
+    };
+
+    let client = ClientConfig {
+        certificates: Certificates::Bundled,
+        ..ClientConfig::default()
+    }
+    .build()?;
+    let error = client
+        .get(&url)
+        .send()
+        .await
+        .err()
+        .ok_or("a malformed root is not a trust anchor")?;
+    assert!(error.is_connect() || error.is_request(), "{error}");
     Ok(())
 }

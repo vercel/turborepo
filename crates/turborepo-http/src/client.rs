@@ -2,7 +2,9 @@ use std::time::Duration;
 #[cfg(feature = "rustls-tls")]
 use std::{env, io::Cursor, path::Path};
 
-use reqwest::redirect::Policy;
+use reqwest::{ClientBuilder, redirect::Policy};
+#[cfg(feature = "rustls-tls")]
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 #[cfg(feature = "rustls-tls")]
 use rustls_pemfile::{self, Item};
 
@@ -30,6 +32,26 @@ pub enum Redirects {
     Refuse,
 }
 
+/// Whether a client decompresses a response body for the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decoding {
+    /// Decode a compressed body, as HTTP clients do.
+    Automatic,
+    /// Hand the caller the bytes as they arrived. A digest over an artifact
+    /// covers the bytes on the wire, so a decoded body could never match one.
+    Raw,
+}
+
+/// Whether a client repeats a request on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retries {
+    /// Repeat the protocol failures reqwest knows are safe to repeat.
+    Protocol,
+    /// Never repeat a request. A caller that counts its own attempts, pauses
+    /// and deadline must not have one spent behind its back.
+    Never,
+}
+
 /// Everything a caller chooses about the client it asks for. Requests and
 /// their own timeouts stay with the caller.
 #[derive(Debug, Clone)]
@@ -38,6 +60,10 @@ pub struct ClientConfig {
     pub certificates: Certificates,
     /// Whether to follow redirects.
     pub redirects: Redirects,
+    /// Whether to decompress a response body.
+    pub decoding: Decoding,
+    /// Whether to repeat a request.
+    pub retries: Retries,
     /// A bound on establishing a connection.
     pub connect_timeout: Option<Duration>,
     /// A bound on a whole request, which most callers set per request instead.
@@ -49,6 +75,8 @@ impl Default for ClientConfig {
         Self {
             certificates: Certificates::Platform,
             redirects: Redirects::Follow,
+            decoding: Decoding::Automatic,
+            retries: Retries::Protocol,
             connect_timeout: None,
             timeout: None,
         }
@@ -85,10 +113,7 @@ fn build(config: &ClientConfig) -> Result<reqwest::Client, reqwest::Error> {
     #[cfg(feature = "rustls-tls")]
     crate::ensure_crypto_provider();
 
-    let mut builder = reqwest::Client::builder();
-    if config.redirects == Redirects::Refuse {
-        builder = builder.redirect(Policy::none());
-    }
+    let mut builder = config.apply(reqwest::Client::builder());
     #[cfg(feature = "rustls-tls")]
     {
         let platform = config.certificates == Certificates::Platform;
@@ -109,6 +134,39 @@ fn build(config: &ClientConfig) -> Result<reqwest::Client, reqwest::Error> {
         builder = builder.timeout(timeout);
     }
     builder.build()
+}
+
+impl ClientConfig {
+    /// Applies what this config states about redirects, decoding, retries and
+    /// certificate verification to a builder the caller owns.
+    ///
+    /// A trusted caller injects a builder to bring roots or its own proxy
+    /// settings; these rules stay the factory's.
+    pub fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
+        // Nothing built here skips certificate or hostname verification, and
+        // an injected builder cannot turn them off.
+        #[cfg(feature = "rustls-tls")]
+        let builder = builder
+            .danger_accept_invalid_certs(false)
+            .danger_accept_invalid_hostnames(false);
+        let builder = match self.redirects {
+            Redirects::Follow => builder,
+            // A refused hop is the response itself: no second request follows
+            // it, and no referer is added.
+            Redirects::Refuse => builder.redirect(Policy::none()),
+        };
+        let builder = match self.decoding {
+            Decoding::Automatic => builder,
+            // These methods exist even when the compression features are off,
+            // so a crate elsewhere in the graph enabling one cannot start
+            // decoding bytes a caller digests as they arrive.
+            Decoding::Raw => builder.no_gzip().no_brotli().no_deflate().no_zstd(),
+        };
+        match self.retries {
+            Retries::Protocol => builder,
+            Retries::Never => builder.retry(reqwest::retry::never()),
+        }
+    }
 }
 
 /// Loads root certificates from `SSL_CERT_FILE` and `SSL_CERT_DIR` into
@@ -157,18 +215,9 @@ fn append_certificates_from_bytes(
         saw_item = true;
         match item {
             Ok(Item::X509Certificate(cert_der)) => {
-                match reqwest::Certificate::from_der(&cert_der) {
-                    Ok(cert) => {
-                        builder = builder.add_root_certificate(cert);
-                        added_any = true;
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            "Failed to parse DER certificate from {}: {e}",
-                            source.display()
-                        );
-                    }
-                }
+                let (with_root, added) = add_root_certificate(builder, cert_der.as_ref(), source);
+                builder = with_root;
+                added_any |= added;
             }
             Ok(_) => {}
             Err(e) => {
@@ -184,12 +233,15 @@ fn append_certificates_from_bytes(
         return builder;
     }
 
-    if let Ok(cert) = reqwest::Certificate::from_pem(bytes) {
-        return builder.add_root_certificate(cert);
+    // A file that is one certificate with no other PEM section in it: a bare
+    // DER file, or a PEM block the reader above could not itemize.
+    if let Ok(cert_der) = CertificateDer::from_pem_slice(bytes) {
+        let (with_root, _) = add_root_certificate(builder, cert_der.as_ref(), source);
+        return with_root;
     }
-
-    if let Ok(cert) = reqwest::Certificate::from_der(bytes) {
-        return builder.add_root_certificate(cert);
+    let (with_der, added) = add_root_certificate(builder, bytes, source);
+    if added {
+        return with_der;
     }
 
     if saw_item {
@@ -197,5 +249,33 @@ fn append_certificates_from_bytes(
     } else {
         tracing::debug!("No certificates found in {}", source.display());
     }
-    builder
+    with_der
+}
+
+/// Adds one root certificate, and reports whether it was added.
+///
+/// The certificate is offered to a trust store first, because that is the
+/// parser a client reaches at build time: a root the store rejects, such as a
+/// PEM block whose DER is truncated, would otherwise fail the whole client
+/// instead of being left out.
+#[cfg(feature = "rustls-tls")]
+fn add_root_certificate(
+    builder: reqwest::ClientBuilder,
+    cert_der: &[u8],
+    source: &Path,
+) -> (reqwest::ClientBuilder, bool) {
+    if let Err(e) = rustls::RootCertStore::empty().add(cert_der.to_vec().into()) {
+        tracing::debug!("Skipping a root certificate in {}: {e}", source.display());
+        return (builder, false);
+    }
+    match reqwest::Certificate::from_der(cert_der) {
+        Ok(cert) => (builder.add_root_certificate(cert), true),
+        Err(e) => {
+            tracing::debug!(
+                "Failed to parse DER certificate from {}: {e}",
+                source.display()
+            );
+            (builder, false)
+        }
+    }
 }

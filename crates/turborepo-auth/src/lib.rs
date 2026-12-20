@@ -87,6 +87,7 @@ fn build_auth_http_client_with_timeout(
         // The same trust as the remote cache: the platform store, falling back
         // to the bundled roots.
         certificates: Certificates::Platform,
+        ..ClientConfig::default()
     }
     .build()?)
 }
