@@ -835,34 +835,6 @@ fn read_path(x: &X) -> (&X, Vec<Step>) {
     }
 }
 
-/// `x` as reads of a hole: the function, the parameter and the path.
-#[allow(dead_code)]
-fn hole_path(x: &X) -> Option<(u32, u32, Vec<Step>)> {
-    let mut steps = Vec::new();
-    let mut x = x;
-    loop {
-        match x {
-            X::Param { func, index } => {
-                steps.reverse();
-                return Some((*func, *index, steps));
-            }
-            X::Field(b, n) => {
-                steps.push(Step::Field(n.clone()));
-                x = b;
-            }
-            X::AnyField(b) => {
-                steps.push(Step::Any);
-                x = b;
-            }
-            X::Elem(b) => {
-                steps.push(Step::Elem);
-                x = b;
-            }
-            _ => return None,
-        }
-    }
-}
-
 impl Binder<'_> {
     fn facts(&mut self, file: u32) -> Option<Arc<FileFacts>> {
         if let Some(f) = self.facts.get(&file) {
