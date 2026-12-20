@@ -1,6 +1,4 @@
 #![allow(clippy::unwrap_used)]
-#![allow(clippy::disallowed_methods)]
-
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -335,6 +333,7 @@ fn state(root: &Path) -> Vec<(PathBuf, Vec<u8>, u32, std::time::SystemTime)> {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn complete_plan_is_read_only_and_preserves_caller_path() {
     let repo = installed();
     let before = state(repo.path());

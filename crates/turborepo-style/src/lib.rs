@@ -1,7 +1,5 @@
 //! How `turbo` styles its own text: its colors, the print macros, and when
 //! color is off.
-#![allow(clippy::disallowed_methods)]
-
 mod color_strip_writer;
 
 use std::{borrow::Cow, env, f64::consts::PI, sync::LazyLock, time::Duration};
@@ -14,6 +12,7 @@ pub use turborepo_stdio as __stdio;
 
 pub use crate::color_strip_writer::ColorStripWriter;
 
+#[allow(clippy::disallowed_methods)]
 pub fn start_spinner(color_config: &ColorConfig, message: &str) -> ProgressBar {
     let pb = ProgressBar::new_spinner();
     let ticks = spinner_ticks(color_config);
@@ -170,6 +169,7 @@ impl ColorConfig {
 
     /// Infer the color choice from environment variables and whether stdout is
     /// a terminal that supports ANSI codes.
+    #[allow(clippy::disallowed_methods)]
     pub fn infer(supports_ansi: bool) -> Self {
         Self::infer_from(
             std::env::var("FORCE_COLOR").ok().as_deref(),
@@ -215,6 +215,7 @@ impl ColorConfig {
         (r as u8, g as u8, b as u8)
     }
 
+    #[allow(clippy::disallowed_methods)]
     pub fn rainbow<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.should_strip_ansi() {
             return Cow::Borrowed(text);

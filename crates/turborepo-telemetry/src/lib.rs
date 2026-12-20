@@ -7,8 +7,6 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-#![allow(clippy::disallowed_methods)]
-
 pub mod config;
 pub mod errors;
 pub mod events;
@@ -388,6 +386,7 @@ mod tests {
     // Each scenario gets its own process so environment variables and the global
     // OnceLock cannot race with other tests.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn test_telemetry_state() {
         use std::{fmt, process::Command};
 

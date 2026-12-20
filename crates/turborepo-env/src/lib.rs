@@ -1,8 +1,6 @@
 //! Environment variable filtering for tasks and hashing for cache keys.
 
 #![deny(clippy::all)]
-#![allow(clippy::disallowed_methods)]
-
 use std::{
     collections::HashMap,
     env,
@@ -332,6 +330,7 @@ impl DerefMut for EnvironmentVariableMap {
 }
 
 impl EnvironmentVariableMap {
+    #[allow(clippy::disallowed_methods)]
     pub fn infer() -> Self {
         EnvironmentVariableMap(env::vars().collect())
     }

@@ -1,7 +1,5 @@
 //! Loopback-only TLS/proxy fixtures. Environment tests run in child processes:
 //! no process-global env mutation or dependency on the developer's proxy/CA.
-#![allow(clippy::disallowed_methods)]
-
 use std::{io, net::SocketAddr, sync::Mutex};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -170,6 +168,7 @@ fn assert_private(error: &Error) {
 
 // Child-only entry point. The ordinary test run performs no work here.
 #[tokio::test]
+#[allow(clippy::disallowed_methods)]
 async fn environment_child() -> TestResult {
     let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_URL") else {
         return Ok(());

@@ -1,6 +1,4 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-#![allow(clippy::disallowed_methods)]
-
 pub mod process;
 pub mod process_launcher;
 pub mod setup;
@@ -15,6 +13,7 @@ use std::{
 /// A Windows arm64 host, read from the system environment, which x64
 /// emulation does not rewrite (unlike this process's PROCESSOR_ARCHITECTURE).
 /// Independent of turbo's own host probe.
+#[allow(clippy::disallowed_methods)]
 pub fn windows_arm64_host() -> bool {
     let Some(root) = std::env::var_os("SystemRoot") else {
         return false;
@@ -32,6 +31,7 @@ pub fn windows_arm64_host() -> bool {
 
 /// Prefer the runtime env var, which cargo sets when it runs the tests. Fall
 /// back to the compile-time value for a test binary that is started directly.
+#[allow(clippy::disallowed_methods)]
 pub fn manifest_dir() -> PathBuf {
     match std::env::var("CARGO_MANIFEST_DIR") {
         Ok(dir) => PathBuf::from(dir),

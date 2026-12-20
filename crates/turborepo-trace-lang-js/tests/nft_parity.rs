@@ -29,8 +29,6 @@
 
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-#![allow(clippy::disallowed_methods)]
-
 mod nft_parity {
     pub mod cases;
     pub mod lang;
@@ -57,6 +55,7 @@ use turborepo_trace_lang_js::JsLanguage;
 /// Stands for "some platform prebuild was emitted" in the node-gyp cases.
 const PREBUILD_SENTINEL: &str = "<any prebuilds/**/*.node>";
 
+#[allow(clippy::disallowed_methods)]
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
 }
@@ -239,6 +238,7 @@ fn missing_packages(case: &Case, root: &Path) -> Vec<String> {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn nft_parity() {
     let fixtures =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../turborepo-trace-testkit/fixtures/js/nft");

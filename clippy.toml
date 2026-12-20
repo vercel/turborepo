@@ -17,8 +17,10 @@ disallowed-methods = [
   { path = "std::io::stdout", reason = "use turborepo_stdio::stdout, which drops the write when the reader has gone away" },
   { path = "std::io::stderr", reason = "use turborepo_stdio::stderr, which drops the write when the reader has gone away" },
   # The process environment is captured once at start-up (turborepo_cli::Env)
-  # and passed down as a value. A file that still reads or writes it directly
-  # carries #![allow(clippy::disallowed_methods)]; that is the allow-list.
+  # and passed down as a value. Code that still reads or writes it directly
+  # carries `#[allow(clippy::disallowed_methods)]` on the item (or
+  # `#![allow(clippy::disallowed_methods)]` in leaf files with no child
+  # modules); that is the allow-list.
   { path = "std::env::var", reason = "read the environment from the captured Env value" },
   { path = "std::env::var_os", reason = "read the environment from the captured Env value" },
   { path = "std::env::vars", reason = "read the environment from the captured Env value" },

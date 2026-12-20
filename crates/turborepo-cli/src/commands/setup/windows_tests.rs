@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used)]
 //! Native Windows x64 setup through the real CLI path with owned fixtures:
 //! verified zip Node, registry pnpm, PATHEXT exports, reuse and recovery.
-#![allow(clippy::disallowed_methods)]
-
 use std::{fs, io::Write, path::PathBuf, process::Command};
 
 use serde_json::{Value, json};
@@ -18,6 +16,7 @@ const FROZEN: &[&str] = &["--frozen", "--tools-only"];
 const LOCAL: &[&str] = &["--tools-only", "--no-frozen"];
 const CHECK: &[&str] = &["--check", "--tools-only", "--offline"];
 
+#[allow(clippy::disallowed_methods)]
 fn system32() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
 }

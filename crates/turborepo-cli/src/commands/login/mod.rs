@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods)]
-
 mod manual;
 
 use manual::login_manual;
@@ -285,6 +283,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn write_token_uses_the_shared_token_paths() {
         let _lock = ENV_LOCK.lock().expect("env lock poisoned");
         let config_root = tempdir().expect("failed to create config tempdir");
