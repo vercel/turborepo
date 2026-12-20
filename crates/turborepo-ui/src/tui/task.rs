@@ -1,314 +1,426 @@
-use std::{collections::HashSet, mem, time::Instant};
+use std::collections::BTreeMap;
 
-use super::{Error, event::TaskResult};
+use super::{
+    Error, TerminalOutput,
+    event::{OutputLogs, TaskResult},
+};
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub struct Planned;
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub struct Running {
-    start: Instant,
+/// Where a task is in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Planned,
+    Running,
+    Finished { result: TaskResult },
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub struct Finished {
-    start: Instant,
-    end: Instant,
-    result: TaskResult,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
-pub struct Task<S> {
-    name: String,
-    state: S,
-}
-
-impl<S> Task<S> {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-}
-
-impl Task<Planned> {
-    pub fn new(name: String) -> Task<Planned> {
-        Task {
-            name,
-            state: Planned,
-        }
-    }
-
-    pub fn start(self) -> Task<Running> {
-        Task {
-            name: self.name,
-            state: Running {
-                start: Instant::now(),
-            },
+impl TaskState {
+    pub fn result(self) -> Option<TaskResult> {
+        match self {
+            TaskState::Planned | TaskState::Running => None,
+            TaskState::Finished { result } => Some(result),
         }
     }
 }
 
-impl Task<Running> {
-    pub fn finish(self, result: TaskResult) -> Task<Finished> {
-        let Task {
-            name,
-            state: Running { start },
-        } = self;
-        Task {
-            name,
-            state: Finished {
-                start,
-                result,
-                end: Instant::now(),
-            },
-        }
-    }
-
-    pub fn start(&self) -> Instant {
-        self.state.start
-    }
-
-    pub fn restart(self) -> Task<Planned> {
-        Task {
-            name: self.name,
-            state: Planned,
-        }
+/// How the task list groups finished tasks: failures first, then successes,
+/// then cache hits.
+fn finished_rank(result: TaskResult) -> u8 {
+    match result {
+        TaskResult::Failure => 0,
+        TaskResult::Success => 1,
+        TaskResult::CacheHit => 2,
     }
 }
 
-impl Task<Finished> {
-    pub fn start(&self) -> Instant {
-        self.state.start
+/// One task's lifecycle, its terminal output, and how much of that output the
+/// stream sink has already received.
+pub struct TaskEntry<W> {
+    state: TaskState,
+    /// Stamped when the task starts or finishes. Running tasks are listed in
+    /// the order they started and finished ones in the order they finished.
+    order: u64,
+    output: TerminalOutput<W>,
+    replayed: usize,
+}
+
+impl<W> TaskEntry<W> {
+    fn new(rows: u16, cols: u16, scrollback_len: u64) -> Result<Self, Error> {
+        Ok(Self {
+            state: TaskState::Planned,
+            order: 0,
+            output: TerminalOutput::new(rows, cols, None, scrollback_len)?,
+            replayed: 0,
+        })
     }
 
-    pub fn end(&self) -> Instant {
-        self.state.end
+    pub fn state(&self) -> TaskState {
+        self.state
     }
 
-    pub fn result(&self) -> TaskResult {
-        self.state.result
+    pub fn result(&self) -> Option<TaskResult> {
+        self.state.result()
     }
 
-    pub fn restart(self) -> Task<Planned> {
-        Task {
-            name: self.name,
-            state: Planned,
+    pub fn output(&self) -> &TerminalOutput<W> {
+        &self.output
+    }
+
+    pub fn output_mut(&mut self) -> &mut TerminalOutput<W> {
+        &mut self.output
+    }
+
+    /// Bytes of `output` a previous TUI to stream excursion already emitted to
+    /// the sink, so a repeat excursion backfills only what is new.
+    pub fn replayed(&self) -> usize {
+        self.replayed
+    }
+
+    pub fn set_replayed(&mut self, replayed: usize) {
+        self.replayed = replayed;
+    }
+}
+
+/// Every task the run has, one entry per task.
+pub struct Tasks<W> {
+    entries: BTreeMap<String, TaskEntry<W>>,
+    next_order: u64,
+    scrollback_len: u64,
+}
+
+impl<W> Tasks<W> {
+    pub fn new(
+        rows: u16,
+        cols: u16,
+        names: Vec<String>,
+        scrollback_len: u64,
+    ) -> Result<Self, Error> {
+        let mut tasks = Self {
+            entries: BTreeMap::new(),
+            next_order: 0,
+            scrollback_len,
+        };
+        tasks.replace(names, rows, cols)?;
+        Ok(tasks)
+    }
+
+    /// Replace the task list, keeping the terminal output of tasks that are
+    /// still in it. Every task starts as planned: this is the list a watch run
+    /// hands over before it spawns its tasks.
+    pub fn replace(&mut self, mut names: Vec<String>, rows: u16, cols: u16) -> Result<(), Error> {
+        let scrollback_len = self.scrollback_len;
+        names.sort_unstable();
+        names.dedup();
+        self.entries
+            .retain(|name, _| names.binary_search(name).is_ok());
+        for name in names {
+            if !self.entries.contains_key(&name) {
+                self.entries
+                    .insert(name, TaskEntry::new(rows, cols, scrollback_len)?);
+            }
         }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct TasksByStatus {
-    pub running: Vec<Task<Running>>,
-    pub planned: Vec<Task<Planned>>,
-    pub finished: Vec<Task<Finished>>,
-}
-
-impl TasksByStatus {
-    pub fn new() -> Self {
-        Self::default()
+        for entry in self.entries.values_mut() {
+            entry.state = TaskState::Planned;
+        }
+        Ok(())
     }
 
-    pub fn all_empty(&self) -> bool {
-        self.planned.is_empty() && self.finished.is_empty() && self.running.is_empty()
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    pub fn count_all(&self) -> usize {
-        self.task_names_in_displayed_order().count()
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
-    pub fn task_names_in_displayed_order(&self) -> impl DoubleEndedIterator<Item = &str> + '_ {
-        let running_names = self.running.iter().map(|task| task.name());
-        let planned_names = self.planned.iter().map(|task| task.name());
-        let finished_names = self.finished.iter().map(|task| task.name());
-
-        running_names.chain(planned_names).chain(finished_names)
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
     }
 
-    pub fn active_index(&self, task_name: &str) -> Option<usize> {
-        self.task_names_in_displayed_order()
-            .position(|task| task == task_name)
+    pub fn get(&self, name: &str) -> Option<&TaskEntry<W>> {
+        self.entries.get(name)
     }
 
-    pub fn task_name(&self, index: usize) -> Result<&str, Error> {
-        self.task_names_in_displayed_order()
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut TaskEntry<W>> {
+        self.entries.get_mut(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &TaskEntry<W>)> {
+        self.entries
+            .iter()
+            .map(|(name, entry)| (name.as_str(), entry))
+    }
+
+    /// The list in the order the terminal UI shows it: running tasks in the
+    /// order they started, then planned tasks by name, then finished tasks by
+    /// result and finish order.
+    pub fn displayed(&self) -> impl DoubleEndedIterator<Item = (&str, TaskState)> + '_ {
+        let mut running: Vec<(u64, &str)> = Vec::new();
+        let mut planned: Vec<&str> = Vec::new();
+        let mut finished: Vec<(u8, u64, TaskResult, &str)> = Vec::new();
+        for (name, entry) in &self.entries {
+            match entry.state {
+                TaskState::Planned => planned.push(name.as_str()),
+                TaskState::Running => running.push((entry.order, name.as_str())),
+                TaskState::Finished { result } => {
+                    finished.push((finished_rank(result), entry.order, result, name.as_str()));
+                }
+            }
+        }
+        running.sort_unstable();
+        finished.sort_unstable_by_key(|(rank, order, ..)| (*rank, *order));
+
+        let mut rows = Vec::with_capacity(self.entries.len());
+        rows.extend(
+            running
+                .into_iter()
+                .map(|(_, name)| (name, TaskState::Running)),
+        );
+        rows.extend(planned.into_iter().map(|name| (name, TaskState::Planned)));
+        rows.extend(
+            finished
+                .into_iter()
+                .map(|(_, _, result, name)| (name, TaskState::Finished { result })),
+        );
+        rows.into_iter()
+    }
+
+    pub fn names_in_displayed_order(&self) -> impl DoubleEndedIterator<Item = &str> + '_ {
+        self.displayed().map(|(name, _)| name)
+    }
+
+    pub fn name_at(&self, index: usize) -> Result<&str, Error> {
+        self.names_in_displayed_order()
             .nth(index)
             .ok_or_else(|| Error::TaskNotFoundIndex {
                 index,
-                len: self.count_all(),
+                len: self.len(),
             })
     }
 
-    pub fn tasks_started(&self) -> Vec<String> {
-        let (errors, success): (Vec<_>, Vec<_>) = self
-            .finished
-            .iter()
-            .partition(|task| matches!(task.result(), TaskResult::Failure));
-
-        // We return errors last as they most likely have information users want to see
-        success
-            .into_iter()
-            .map(|task| task.name())
-            .chain(self.running.iter().map(|task| task.name()))
-            .chain(errors.into_iter().map(|task| task.name()))
-            .map(|task| task.to_string())
-            .collect()
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.names_in_displayed_order()
+            .position(|task| task == name)
     }
 
-    pub fn restart_tasks<'a>(&mut self, tasks: impl Iterator<Item = &'a str>) {
-        let mut tasks_to_restart = tasks.collect::<HashSet<_>>();
-
-        let (restarted_running, keep_running): (Vec<_>, Vec<_>) = mem::take(&mut self.running)
-            .into_iter()
-            .partition(|task| tasks_to_restart.contains(task.name()));
-        self.running = keep_running;
-
-        let (restarted_finished, keep_finished): (Vec<_>, Vec<_>) = mem::take(&mut self.finished)
-            .into_iter()
-            .partition(|task| tasks_to_restart.contains(task.name()));
-        self.finished = keep_finished;
-        self.planned.extend(
-            restarted_running
-                .into_iter()
-                .map(|task| task.restart())
-                .chain(restarted_finished.into_iter().map(|task| task.restart())),
-        );
-        // There is a chance that watch might attempt to restart a task that did not
-        // exist before.
-        for task in &self.planned {
-            tasks_to_restart.remove(task.name());
+    /// Mark the task as running. A finished task runs again, as it does when a
+    /// watch run starts a task that completed in an earlier run, and a task
+    /// that is already running keeps its place: a watch run can send `StartTask`
+    /// for a task that has not stopped yet.
+    pub fn start(&mut self, name: &str, output_logs: OutputLogs) -> Result<(), Error> {
+        let order = self.stamp();
+        let entry = self.entry_mut(name)?;
+        if entry.state != TaskState::Running {
+            entry.state = TaskState::Running;
+            entry.order = order;
         }
-        self.planned.extend(
-            tasks_to_restart
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .map(Task::new),
-        );
-        self.planned.sort_unstable();
+        entry.output.output_logs = Some(output_logs);
+        Ok(())
     }
 
-    /// Insert a finished task into the correct place in the finished section.
-    /// The order of `finished` is expected to be: failure, success, cached
-    /// with each subsection being sorted by finish time.
-    /// Returns the index task was inserted at
-    pub fn insert_finished_task(&mut self, task: Task<Finished>) -> usize {
-        let index = match task.result() {
-            TaskResult::Failure => self
-                .finished
-                .iter()
-                .enumerate()
-                .skip_while(|(_, task)| task.result() == TaskResult::Failure)
-                .map(|(idx, _)| idx)
-                .next(),
-            TaskResult::Success => self
-                .finished
-                .iter()
-                .enumerate()
-                .skip_while(|(_, task)| {
-                    task.result() == TaskResult::Failure || task.result() == TaskResult::Success
-                })
-                .map(|(idx, _)| idx)
-                .next(),
-            TaskResult::CacheHit => None,
+    /// Mark the task as finished. A cache hit finishes without ever running.
+    pub fn finish(&mut self, name: &str, result: TaskResult) -> Result<(), Error> {
+        let order = self.stamp();
+        let entry = self.entry_mut(name)?;
+        entry.state = TaskState::Finished { result };
+        entry.order = order;
+        entry.output.task_result = Some(result);
+        Ok(())
+    }
+
+    /// Move the named tasks back to planned, adding the ones the list does not
+    /// have: watch mode can restart a task that did not exist before.
+    pub fn restart<'a>(
+        &mut self,
+        names: impl Iterator<Item = &'a str>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(), Error> {
+        let scrollback_len = self.scrollback_len;
+        for name in names {
+            match self.entries.get_mut(name) {
+                Some(entry) => entry.state = TaskState::Planned,
+                None => {
+                    self.entries
+                        .insert(name.to_owned(), TaskEntry::new(rows, cols, scrollback_len)?);
+                }
+            }
         }
-        .unwrap_or(self.finished.len());
-        self.finished.insert(index, task);
-        index
+        Ok(())
+    }
+
+    /// Tasks whose output the terminal prints on exit, in the order it prints
+    /// them: what finished first, then what is still running, then the
+    /// failures, which most likely carry what the user wants to read.
+    pub fn started_names(&self) -> Vec<String> {
+        let mut passed = Vec::new();
+        let mut running = Vec::new();
+        let mut failed = Vec::new();
+        for (name, state) in self.displayed() {
+            match state {
+                TaskState::Planned => {}
+                TaskState::Running => running.push(name.to_owned()),
+                TaskState::Finished {
+                    result: TaskResult::Failure,
+                } => failed.push(name.to_owned()),
+                TaskState::Finished { .. } => passed.push(name.to_owned()),
+            }
+        }
+        passed.into_iter().chain(running).chain(failed).collect()
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.entries
+            .values_mut()
+            .for_each(|entry| entry.output.resize(rows, cols));
+    }
+
+    fn entry_mut(&mut self, name: &str) -> Result<&mut TaskEntry<W>, Error> {
+        self.entries
+            .get_mut(name)
+            .ok_or_else(|| Error::TaskNotFound {
+                name: name.to_owned(),
+            })
+    }
+
+    fn stamp(&mut self) -> u64 {
+        let order = self.next_order;
+        self.next_order += 1;
+        order
     }
 }
 
 #[cfg(test)]
 mod test {
-    use test_case::test_case;
-
     use super::*;
 
-    struct TestCase {
-        failed: &'static [&'static str],
-        passed: &'static [&'static str],
-        cached: &'static [&'static str],
-        result: TaskResult,
-        expected_index: usize,
+    fn tasks(names: &[&str]) -> Tasks<()> {
+        Tasks::new(
+            10,
+            80,
+            names.iter().map(|name| (*name).to_owned()).collect(),
+            2048,
+        )
+        .expect("failed to create tasks")
     }
 
-    impl TestCase {
-        pub const fn new(result: TaskResult, expected_index: usize) -> Self {
-            Self {
-                failed: &[],
-                passed: &[],
-                cached: &[],
-                result,
-                expected_index,
-            }
-        }
-
-        pub const fn failed<const N: usize>(mut self, failed: &'static [&'static str; N]) -> Self {
-            self.failed = failed.as_slice();
-            self
-        }
-
-        pub const fn passed<const N: usize>(mut self, passed: &'static [&'static str; N]) -> Self {
-            self.passed = passed.as_slice();
-            self
-        }
-
-        pub const fn cached<const N: usize>(mut self, cached: &'static [&'static str; N]) -> Self {
-            self.cached = cached.as_slice();
-            self
-        }
-
-        pub fn tasks(&self) -> TasksByStatus {
-            let failed = self.failed.iter().map(|name| {
-                Task::new(name.to_string())
-                    .start()
-                    .finish(TaskResult::Failure)
-            });
-            let passed = self.passed.iter().map(|name| {
-                Task::new(name.to_string())
-                    .start()
-                    .finish(TaskResult::Success)
-            });
-            let cached = self.passed.iter().map(|name| {
-                Task::new(name.to_string())
-                    .start()
-                    .finish(TaskResult::CacheHit)
-            });
-            TasksByStatus {
-                running: Vec::new(),
-                planned: Vec::new(),
-                finished: failed.chain(passed).chain(cached).collect(),
-            }
-        }
+    fn displayed(tasks: &Tasks<()>) -> Vec<&str> {
+        tasks.names_in_displayed_order().collect()
     }
 
-    const EMPTY_FAIL: TestCase = TestCase::new(TaskResult::Failure, 0);
-    const EMPTY_PASS: TestCase = TestCase::new(TaskResult::Success, 0);
-    const EMPTY_CACHE: TestCase = TestCase::new(TaskResult::CacheHit, 0);
-    const BASIC_FAIL: TestCase = TestCase::new(TaskResult::Failure, 1)
-        .failed(&["fail"])
-        .passed(&["passed"])
-        .cached(&["cached"]);
-    const BASIC_PASS: TestCase = TestCase::new(TaskResult::Success, 2)
-        .failed(&["fail"])
-        .passed(&["passed"])
-        .cached(&["cached"]);
-    const BASIC_CACHE: TestCase = TestCase::new(TaskResult::CacheHit, 3)
-        .failed(&["fail"])
-        .passed(&["passed"])
-        .cached(&["cached"]);
+    #[test]
+    fn planned_tasks_are_listed_by_name() {
+        let tasks = tasks(&["c", "a", "b"]);
 
-    #[test_case(EMPTY_FAIL)]
-    #[test_case(EMPTY_PASS)]
-    #[test_case(EMPTY_CACHE)]
-    #[test_case(BASIC_FAIL)]
-    #[test_case(BASIC_PASS)]
-    #[test_case(BASIC_CACHE)]
-    fn test_finished_task(test_case: TestCase) {
-        let mut tasks = test_case.tasks();
-        let actual = tasks.insert_finished_task(
-            Task::new("inserted".into())
-                .start()
-                .finish(test_case.result),
-        );
-        assert_eq!(actual, test_case.expected_index);
+        assert_eq!(displayed(&tasks), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn running_tasks_precede_planned_tasks_in_start_order() {
+        let mut tasks = tasks(&["a", "b", "c"]);
+        tasks.start("c", OutputLogs::Full).unwrap();
+        tasks.start("a", OutputLogs::Full).unwrap();
+
+        assert_eq!(displayed(&tasks), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn finished_tasks_follow_planned_tasks_by_result_and_finish_order() {
+        let mut tasks = tasks(&["a", "b", "c", "d", "e", "f"]);
+        tasks.finish("a", TaskResult::Success).unwrap();
+        tasks.finish("b", TaskResult::Failure).unwrap();
+        tasks.finish("c", TaskResult::CacheHit).unwrap();
+        tasks.finish("d", TaskResult::Failure).unwrap();
+        tasks.finish("e", TaskResult::Success).unwrap();
+        tasks.finish("f", TaskResult::CacheHit).unwrap();
+
+        assert_eq!(displayed(&tasks), ["b", "d", "a", "e", "c", "f"]);
+    }
+
+    #[test]
+    fn a_running_task_that_starts_again_keeps_its_place() {
+        let mut tasks = tasks(&["a", "b", "c"]);
+        tasks.start("a", OutputLogs::Full).unwrap();
+        tasks.start("c", OutputLogs::Full).unwrap();
+
+        tasks.start("a", OutputLogs::Full).unwrap();
+
+        assert_eq!(displayed(&tasks), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_finished_task_that_starts_again_returns_to_the_top() {
+        let mut tasks = tasks(&["a", "b"]);
+        tasks.start("a", OutputLogs::Full).unwrap();
+        tasks.finish("a", TaskResult::Success).unwrap();
+        assert_eq!(displayed(&tasks), ["b", "a"]);
+
+        tasks.start("a", OutputLogs::Full).unwrap();
+
+        assert_eq!(displayed(&tasks), ["a", "b"]);
+        assert_eq!(tasks.get("a").unwrap().state(), TaskState::Running);
+    }
+
+    #[test]
+    fn restarting_returns_tasks_to_planned_and_adds_unknown_ones() {
+        let mut tasks = tasks(&["a", "b"]);
+        tasks.start("a", OutputLogs::Full).unwrap();
+        tasks.finish("b", TaskResult::Success).unwrap();
+
+        tasks.restart(["a", "b", "c"].into_iter(), 10, 80).unwrap();
+
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(displayed(&tasks), ["a", "b", "c"]);
+        assert_eq!(tasks.get("c").unwrap().state(), TaskState::Planned);
+    }
+
+    #[test]
+    fn replacing_the_task_list_keeps_only_its_tasks_and_restarts_them() {
+        let mut tasks = tasks(&["a", "b"]);
+        tasks.start("a", OutputLogs::Full).unwrap();
+        tasks.finish("b", TaskResult::Success).unwrap();
+
+        tasks.replace(vec!["b".into(), "c".into()], 10, 80).unwrap();
+
+        assert_eq!(displayed(&tasks), ["b", "c"]);
+        assert_eq!(tasks.get("b").unwrap().state(), TaskState::Planned);
+    }
+
+    #[test]
+    fn started_names_print_successes_then_running_then_failures() {
+        let mut tasks = tasks(&["a", "b", "c", "d"]);
+        tasks.start("a", OutputLogs::Full).unwrap();
+        tasks.finish("a", TaskResult::Success).unwrap();
+        tasks.start("b", OutputLogs::Full).unwrap();
+        tasks.finish("b", TaskResult::Failure).unwrap();
+        tasks.start("c", OutputLogs::Full).unwrap();
+        tasks.finish("c", TaskResult::CacheHit).unwrap();
+        tasks.start("d", OutputLogs::Full).unwrap();
+
+        assert_eq!(tasks.started_names(), ["a", "c", "d", "b"]);
+    }
+
+    #[test]
+    fn unknown_tasks_are_reported_not_created() {
+        let mut tasks = tasks(&["a"]);
+
+        assert!(matches!(
+            tasks.start("missing", OutputLogs::Full),
+            Err(Error::TaskNotFound { .. })
+        ));
+        assert!(matches!(
+            tasks.finish("missing", TaskResult::Success),
+            Err(Error::TaskNotFound { .. })
+        ));
+        assert!(!tasks.contains("missing"));
+    }
+
+    #[test]
+    fn name_at_errors_past_the_end_of_the_list() {
+        let tasks = tasks(&["a", "b"]);
+
+        assert_eq!(tasks.name_at(1).unwrap(), "b");
+        assert!(tasks.name_at(2).is_err());
+        assert_eq!(tasks.index_of("b"), Some(1));
+        assert_eq!(tasks.index_of("missing"), None);
     }
 }

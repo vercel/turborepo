@@ -353,13 +353,13 @@ mod test {
     use test_case::test_case;
 
     use super::*;
-    use crate::tui::{event::StreamScope, search::SearchResults, task::TasksByStatus};
+    use crate::tui::{event::StreamScope, search::SearchResults};
 
     fn search() -> &'static LayoutSections {
         static SEARCH: OnceLock<LayoutSections> = OnceLock::new();
         SEARCH.get_or_init(|| LayoutSections::Search {
             previous_selection: "".into(),
-            results: SearchResults::new(&TasksByStatus::new()),
+            results: SearchResults::new(std::iter::empty()),
         })
     }
 
