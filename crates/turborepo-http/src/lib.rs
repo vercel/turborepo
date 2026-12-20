@@ -13,7 +13,7 @@
 mod client;
 mod crypto;
 
-pub use client::{Certificates, ClientConfig, Decoding, Redirects, Retries};
+pub use client::{Backend, Certificates, ClientConfig, Decoding, Redirects, Retries};
 pub use crypto::ensure_crypto_provider;
 #[cfg(feature = "test-support")]
 pub mod test_support;

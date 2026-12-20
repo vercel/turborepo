@@ -52,6 +52,20 @@ pub enum Retries {
     Never,
 }
 
+/// Which TLS backend a client uses when the build has more than one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Whatever the build selects, which is native-tls when reqwest's default
+    /// backend is compiled in and rustls otherwise.
+    Default,
+    /// rustls, the backend whose root configuration this factory sets: the
+    /// platform store, the bundled roots, and the roots named by
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR`. A caller that promises to read those
+    /// roots has to ask for it, because native-tls reads only the OS store on
+    /// macOS and Windows.
+    Rustls,
+}
+
 /// Everything a caller chooses about the client it asks for. Requests and
 /// their own timeouts stay with the caller.
 #[derive(Debug, Clone)]
@@ -64,6 +78,8 @@ pub struct ClientConfig {
     pub decoding: Decoding,
     /// Whether to repeat a request.
     pub retries: Retries,
+    /// Which TLS backend to use.
+    pub backend: Backend,
     /// A bound on establishing a connection.
     pub connect_timeout: Option<Duration>,
     /// A bound on a whole request, which most callers set per request instead.
@@ -77,6 +93,7 @@ impl Default for ClientConfig {
             redirects: Redirects::Follow,
             decoding: Decoding::Automatic,
             retries: Retries::Protocol,
+            backend: Backend::Default,
             connect_timeout: None,
             timeout: None,
         }
@@ -107,15 +124,12 @@ impl ClientConfig {
 }
 
 fn build(config: &ClientConfig) -> Result<reqwest::Client, reqwest::Error> {
-    // Make sure rustls can verify P-521 certificate chains before building
-    // anything: ring on its own cannot, which breaks servers behind a P-521
-    // issuer. See `ensure_crypto_provider`.
-    #[cfg(feature = "rustls-tls")]
-    crate::ensure_crypto_provider();
-
-    let mut builder = config.apply(reqwest::Client::builder());
+    let mut builder = reqwest::Client::builder();
     #[cfg(feature = "rustls-tls")]
     {
+        if config.backend == Backend::Rustls {
+            builder = builder.use_rustls_tls();
+        }
         let platform = config.certificates == Certificates::Platform;
         builder = builder
             .tls_built_in_webpki_certs(true)
@@ -133,16 +147,31 @@ fn build(config: &ClientConfig) -> Result<reqwest::Client, reqwest::Error> {
     if let Some(timeout) = config.timeout {
         builder = builder.timeout(timeout);
     }
-    builder.build()
+    config.build_with(builder)
 }
 
 impl ClientConfig {
+    /// Builds the client from a builder the caller owns, for a caller that
+    /// brings its own roots or proxy settings.
+    ///
+    /// The policy this config states still applies, including the process
+    /// crypto provider: a client that verifies a chain signed by a P-521
+    /// issuer needs it, and a caller cannot know whether another client in the
+    /// process built first. The caller's TLS and proxy configuration is its
+    /// own.
+    pub fn build_with(&self, builder: ClientBuilder) -> Result<reqwest::Client, reqwest::Error> {
+        // Make sure rustls can verify P-521 certificate chains before building
+        // anything: ring on its own cannot, which breaks servers behind a P-521
+        // issuer. See `ensure_crypto_provider`.
+        #[cfg(feature = "rustls-tls")]
+        crate::ensure_crypto_provider();
+
+        self.apply(builder).build()
+    }
+
     /// Applies what this config states about redirects, decoding, retries and
     /// certificate verification to a builder the caller owns.
-    ///
-    /// A trusted caller injects a builder to bring roots or its own proxy
-    /// settings; these rules stay the factory's.
-    pub fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
+    fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
         // Nothing built here skips certificate or hostname verification, and
         // an injected builder cannot turn them off.
         #[cfg(feature = "rustls-tls")]

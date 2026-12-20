@@ -230,13 +230,12 @@ async fn environment_child() -> TestResult {
     Ok(())
 }
 
-async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestResult {
+/// Runs one test of this binary in a child process, with the proxy and
+/// certificate environment the download reads cleared, so a fixture can own
+/// that environment without touching other tests.
+async fn child(test: &str, vars: &[(&str, &str)]) -> TestResult {
     let mut command = Command::new(std::env::current_exe()?);
-    command.args([
-        "--exact",
-        "tests::transport::environment_child",
-        "--nocapture",
-    ]);
+    command.args(["--exact", test, "--nocapture"]);
     for name in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -249,14 +248,12 @@ async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestRe
         "REQUEST_METHOD",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS",
+        "TURBO_DOWNLOAD_TEST_P521",
+        "TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT",
     ] {
         command.env_remove(name);
     }
-    command.env_remove("TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS");
-    command.env_remove("TURBO_DOWNLOAD_TEST_P521");
-    command.env_remove("TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT");
-    command.env("TURBO_DOWNLOAD_TEST_URL", url);
-    command.env("TURBO_DOWNLOAD_TEST_EXPECTED", expected);
     command.envs(vars.iter().copied());
     let output = command.output().await?;
     assert!(
@@ -266,6 +263,20 @@ async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestRe
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
+}
+
+async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestResult {
+    child(
+        "tests::transport::environment_child",
+        &[
+            ("TURBO_DOWNLOAD_TEST_URL", url),
+            ("TURBO_DOWNLOAD_TEST_EXPECTED", expected),
+        ]
+        .into_iter()
+        .chain(vars.iter().copied())
+        .collect::<Vec<_>>(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -446,6 +457,55 @@ async fn p521_issuer_default_bootstrap_trust_and_proxy() -> TestResult {
     )
     .await?;
     assert_eq!(proxy.requests()?.len(), 1);
+    assert_eq!(origin.requests()?.len(), 1);
+    Ok(())
+}
+
+/// Child entry point. The ordinary test run performs no work here.
+#[tokio::test]
+async fn injected_root_child() -> TestResult {
+    let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL") else {
+        return Ok(());
+    };
+    // No other client has been built in this process, so an injected builder
+    // has to leave behind a provider that can verify the roots it brought.
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    let builder = Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .tls_built_in_native_certs(false)
+        .tls_built_in_webpki_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+            P521_CA_PATH,
+        )?)?);
+    let parsed = Url::parse(&url)?;
+    let client = DownloadClient::with_http_builder(
+        builder,
+        [ApprovedOrigin::https(
+            &parsed.origin().ascii_serialization(),
+        )?],
+    )?;
+    assert_eq!(
+        client.read_metadata(&url, limits(3)?).await?,
+        b"abc".to_vec()
+    );
+    Ok(())
+}
+
+/// An injected builder brings its own roots, and the transport still installs
+/// the process provider that verifies the chains those roots anchor. A chain
+/// signed by a P-521 issuer is the case ring alone cannot verify.
+#[tokio::test]
+async fn injected_roots_get_the_provider_that_verifies_them() -> TestResult {
+    let origin = Local::listen(Some(P521_SERVER), None, OK).await?;
+    child(
+        "tests::transport::injected_root_child",
+        &[(
+            "TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL",
+            &format!("{}/artifact", origin.https_origin()),
+        )],
+    )
+    .await?;
     assert_eq!(origin.requests()?.len(), 1);
     Ok(())
 }

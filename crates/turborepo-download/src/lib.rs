@@ -47,7 +47,7 @@ use reqwest::{
     header::{ACCEPT_ENCODING, LOCATION},
 };
 use sha2::{Digest, Sha256, Sha512};
-use turborepo_http::{Certificates, ClientConfig, Decoding, Redirects, Retries};
+use turborepo_http::{Backend, Certificates, ClientConfig, Decoding, Redirects, Retries};
 use url::{Host, Origin, Url};
 
 /// Returned errors deliberately contain no URLs, response bodies, or underlying
@@ -357,12 +357,15 @@ enum Payload {
 /// - No retry of the client's own: the download counts its attempts, pauses,
 ///   and deadline, and a hidden repeat would spend one it did not count.
 /// - The remote cache's trust: the platform store, falling back to the bundled
-///   roots.
+///   roots, read by rustls. Asking for rustls keeps that promise in a build
+///   that also compiles native-tls, which reads only the OS store on macOS and
+///   Windows.
 const PROFILE: ClientConfig = ClientConfig {
     certificates: Certificates::Platform,
     redirects: Redirects::Refuse,
     decoding: Decoding::Raw,
     retries: Retries::Never,
+    backend: Backend::Rustls,
     connect_timeout: None,
     timeout: None,
 };
@@ -407,17 +410,17 @@ impl DownloadClient {
     /// security of injected TLS/proxy configuration. For example,
     /// `Client::builder().add_root_certificate(cert)` adds custom trust and
     /// `.no_proxy()` disables environment proxies. The profile states the rest:
-    /// no redirect, decoding, or retry of the client's own, and certificate and
-    /// hostname verification always on. An empty approval list denies all
-    /// requests. Build failures are returned without substituting a default
-    /// client, so explicit injected trust is never silently discarded.
+    /// the process crypto provider, no redirect, decoding, or retry of the
+    /// client's own, and certificate and hostname verification always on. An
+    /// empty approval list denies all requests. Build failures are returned
+    /// without substituting a default client, so explicit injected trust is
+    /// never silently discarded.
     pub fn with_http_builder(
         builder: ClientBuilder,
         origins: impl IntoIterator<Item = ApprovedOrigin>,
     ) -> Result<Self, Error> {
         let client = PROFILE
-            .apply(builder)
-            .build()
+            .build_with(builder)
             .map_err(|_| Error::ClientBuild)?;
         Ok(Self {
             client: Some(client),
