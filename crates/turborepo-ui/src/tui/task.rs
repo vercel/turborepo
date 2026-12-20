@@ -113,9 +113,8 @@ impl<W> Tasks<W> {
         self.entries
             .retain(|name, _| names.binary_search(name).is_ok());
         for name in names {
-            if !self.entries.contains_key(&name) {
-                self.entries
-                    .insert(name, TaskEntry::new(rows, cols, scrollback_len)?);
+            if let std::collections::btree_map::Entry::Vacant(e) = self.entries.entry(name) {
+                e.insert(TaskEntry::new(rows, cols, scrollback_len)?);
             }
         }
         for entry in self.entries.values_mut() {
@@ -204,8 +203,8 @@ impl<W> Tasks<W> {
 
     /// Mark the task as running. A finished task runs again, as it does when a
     /// watch run starts a task that completed in an earlier run, and a task
-    /// that is already running keeps its place: a watch run can send `StartTask`
-    /// for a task that has not stopped yet.
+    /// that is already running keeps its place: a watch run can send
+    /// `StartTask` for a task that has not stopped yet.
     pub fn start(&mut self, name: &str, output_logs: OutputLogs) -> Result<(), Error> {
         let order = self.stamp();
         let entry = self.entry_mut(name)?;
