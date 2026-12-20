@@ -121,6 +121,10 @@ pub enum Error {
 pub struct Opts {
     pub repo_opts: RepoOpts,
     pub api_client_opts: APIClientOpts,
+    /// The API credential resolved from configuration, built once so consumers
+    /// read it instead of rebuilding an [`APIAuth`] from `api_client_opts`.
+    #[serde(skip)]
+    pub api_auth: Option<APIAuth>,
     pub cache_opts: CacheOpts,
     pub run_opts: RunOpts,
     pub runcache_opts: RunCacheOpts,
@@ -211,14 +215,8 @@ impl Opts {
         execution_selector: &ExecutionSelector,
         config: ConfigurationOptions,
     ) -> Result<Self, Error> {
-        let team_id = config.team_id();
-        let team_slug = config.team_slug();
-
-        let api_auth = config.credential().map(|token| APIAuth {
-            team_id: team_id.map(|s| s.to_string()),
-            token: token.clone(),
-            team_slug: team_slug.map(|s| s.to_string()),
-        });
+        let api_client_opts = api_client_opts_from_config(&config);
+        let api_auth = api_auth_from(&api_client_opts);
 
         // Resolve cache directory once to avoid duplicate git process spawning.
         // This is used by both RunOpts and CacheOpts.
@@ -242,7 +240,6 @@ impl Opts {
         let cache_opts = CacheOpts::try_from(inputs)?;
         let scope_opts = scope_opts_from_inputs(inputs, scm_base.as_deref(), scm_head.as_deref())?;
         let runcache_opts = RunCacheOpts::from(inputs);
-        let api_client_opts = APIClientOpts::from(inputs);
         let repo_opts = RepoOpts::from(inputs);
         let tui_opts = TuiOpts::from(inputs);
         let future_flags = config.future_flags();
@@ -251,12 +248,13 @@ impl Opts {
         let remote_cache_disabled_reason = if !cache_opts.cache.remote.should_use() {
             let is_linked = turborepo_api_client::is_linked(&api_auth);
             if !is_linked {
-                let has_token_env = config.credential().is_some()
+                let has_token_env = api_auth.is_some()
                     && std::env::var("TURBO_TOKEN")
                         .ok()
                         .filter(|s| !s.is_empty())
                         .is_some();
-                let has_team = team_id.is_some() || team_slug.is_some();
+                let has_team =
+                    api_client_opts.team_id.is_some() || api_client_opts.team_slug.is_some();
                 let user_requested_remote = config
                     .cache()
                     .map(|c| c.remote.should_use())
@@ -303,6 +301,7 @@ impl Opts {
             scm_head,
             runcache_opts,
             api_client_opts,
+            api_auth,
             tui_opts,
             future_flags,
             git_root: cache_dir_result.git_root,
@@ -619,34 +618,45 @@ fn scope_opts_from_inputs(
     })
 }
 
-impl<'a> From<OptsInputs<'a>> for APIClientOpts {
-    fn from(inputs: OptsInputs<'a>) -> Self {
-        let api_url = inputs.config.api_url().to_string();
-        let timeout = inputs.config.timeout();
-        let upload_timeout = inputs.config.upload_timeout();
-        let preflight = inputs.config.preflight();
-        let token = inputs.config.credential().cloned();
-        let team_id = inputs.config.team_id().map(|s| s.to_string());
-        let team_slug = inputs.config.team_slug().map(|s| s.to_string());
-        let login_url = inputs.config.login_url().to_string();
-        let sso_login_callback_port = inputs.config.sso_login_callback_port();
-        let vercel_dpop_login_detected = inputs.config.vercel_dpop_login_detected();
+fn api_client_opts_from_config(config: &ConfigurationOptions) -> APIClientOpts {
+    let api_url = config.api_url().to_string();
+    let timeout = config.timeout();
+    let upload_timeout = config.upload_timeout();
+    let preflight = config.preflight();
+    let token = config.credential().cloned();
+    let team_id = config.team_id().map(|s| s.to_string());
+    let team_slug = config.team_slug().map(|s| s.to_string());
+    let login_url = config.login_url().to_string();
+    let sso_login_callback_port = config.sso_login_callback_port();
+    let vercel_dpop_login_detected = config.vercel_dpop_login_detected();
 
-        APIClientOpts {
-            api_url,
-            api_url_source: inputs.config.api_url_source(),
-            timeout,
-            upload_timeout,
-            token,
-            team_id,
-            team_slug,
-            login_url,
-            login_url_source: inputs.config.login_url_source(),
-            preflight,
-            sso_login_callback_port,
-            vercel_dpop_login_detected,
-        }
+    APIClientOpts {
+        api_url,
+        api_url_source: config.api_url_source(),
+        timeout,
+        upload_timeout,
+        token,
+        team_id,
+        team_slug,
+        login_url,
+        login_url_source: config.login_url_source(),
+        preflight,
+        sso_login_callback_port,
+        vercel_dpop_login_detected,
     }
+}
+
+/// The credential described by resolved API client options.
+///
+/// A team without a token is not a credential: `APIAuth` always carries a
+/// token, and a team alone leaves the remote cache unlinked.
+fn api_auth_from(api_client_opts: &APIClientOpts) -> Option<APIAuth> {
+    let token = api_client_opts.token.as_ref()?;
+    Some(APIAuth {
+        team_id: api_client_opts.team_id.clone(),
+        token: token.clone(),
+        team_slug: api_client_opts.team_slug.clone(),
+    })
 }
 
 impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
@@ -759,8 +769,8 @@ mod test {
     };
 
     use super::{
-        APIClientOpts, ExecutionSelector, Opts, RepoOpts, RunCacheOpts, RunOpts, RunSelector,
-        ScopeOpts, TuiOpts,
+        APIClientOpts, ExecutionSelector, Opts, RemoteCacheDisabledReason, RepoOpts, RunCacheOpts,
+        RunOpts, RunSelector, ScopeOpts, TuiOpts,
     };
 
     #[derive(Default)]
@@ -798,6 +808,81 @@ mod test {
             .unwrap();
             assert_eq!(opts.api_client_opts.token.as_ref(), Some(&credential));
         }
+    }
+
+    #[test]
+    fn resolved_credential_matches_resolved_api_options() {
+        use turborepo_secret::Credential;
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+
+        for credential in [
+            Credential::generic("sentinel".into()),
+            Credential::saved_vercel("sentinel".into()),
+        ] {
+            let config = ConfigurationOptions {
+                token: Some(credential.clone()),
+                team_id: Some("team-id".into()),
+                team_slug: Some("team-slug".into()),
+                ..Default::default()
+            };
+            let opts = Opts::new(
+                &repo_root,
+                &RunSelector::default(),
+                &ExecutionSelector::default(),
+                config,
+            )
+            .unwrap();
+
+            let auth = opts.api_auth.as_ref().expect("credential built");
+            assert_eq!(auth.token, credential);
+            assert_eq!(auth.team_id, opts.api_client_opts.team_id);
+            assert_eq!(auth.team_slug, opts.api_client_opts.team_slug);
+            assert!(auth.is_linked());
+        }
+
+        // A team without a token stays on the API client options but is not a
+        // credential: `APIAuth` always carries a token.
+        let config = ConfigurationOptions {
+            team_id: Some("team-id".into()),
+            ..Default::default()
+        };
+        let opts = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            config,
+        )
+        .unwrap();
+        assert!(opts.api_auth.is_none());
+        assert_eq!(opts.api_client_opts.team_id.as_deref(), Some("team-id"));
+        assert_eq!(
+            opts.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::NotLinked)
+        );
+    }
+
+    #[test]
+    fn serialized_options_omit_the_resolved_credential() {
+        use turborepo_secret::Credential;
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let config = ConfigurationOptions {
+            token: Some(Credential::generic("sentinel".into())),
+            team_id: Some("team-id".into()),
+            ..Default::default()
+        };
+        let opts = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            config,
+        )
+        .unwrap();
+
+        let serialized = serde_json::to_string(&opts).unwrap();
+        assert!(!serialized.contains("sentinel"));
+        assert!(!serialized.contains("api_auth"));
     }
 
     #[test]
@@ -956,6 +1041,7 @@ mod test {
         };
 
         let opts = Opts {
+            api_auth: None,
             repo_opts: RepoOpts {
                 root_turbo_json_path,
                 allow_no_package_manager: false,

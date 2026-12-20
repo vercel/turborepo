@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_api_client::{APIAuth, APIClient};
+use turborepo_api_client::APIClient;
 use turborepo_run_opts::Opts;
 use turborepo_style::ColorConfig;
 use turborepo_turbo_json::RootConfig;
@@ -110,27 +110,26 @@ impl CommandBase {
         &self.opts
     }
 
-    pub fn run_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, ConfigError> {
-        Ok(turborepo_run::RunBuilderInput {
+    pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
+        turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
             color_config: self.color_config,
             opts: self.opts.clone(),
             version: self.version,
-            api_auth: self.api_auth()?,
             managed_environment: None,
-        })
+        }
     }
 
     pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::activate(self)?;
-        let mut input = self.run_builder_input()?;
+        let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
 
     pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::activate_for_discovery(self)?;
-        let mut input = self.run_builder_input()?;
+        let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
@@ -140,21 +139,6 @@ impl CommandBase {
     }
     fn root_turbo_json_path(&self) -> Result<AbsoluteSystemPathBuf, ConfigError> {
         resolve_turbo_config_path(&self.repo_root)
-    }
-
-    pub fn api_auth(&self) -> Result<Option<APIAuth>, ConfigError> {
-        let team_id = self.opts.api_client_opts.team_id.as_ref();
-        let team_slug = self.opts.api_client_opts.team_slug.as_ref();
-
-        let Some(token) = &self.opts.api_client_opts.token else {
-            return Ok(None);
-        };
-
-        Ok(Some(APIAuth {
-            team_id: team_id.map(|s| s.to_string()),
-            token: token.clone(),
-            team_slug: team_slug.map(|s| s.to_string()),
-        }))
     }
 
     pub fn api_client(&self) -> Result<APIClient, ConfigError> {

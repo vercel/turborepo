@@ -990,7 +990,6 @@ impl WatchClient {
                     repo_root: self.base.repo_root.clone(),
                     version: self.base.version,
                     color_config: self.base.color_config,
-                    api_auth: self.base.api_auth.clone(),
                     managed_environment: self.reselect_managed()?,
                 };
 
@@ -1075,7 +1074,6 @@ impl WatchClient {
                     repo_root: self.base.repo_root.clone(),
                     version: self.base.version,
                     color_config: self.base.color_config,
-                    api_auth: self.base.api_auth.clone(),
                     managed_environment: self.reselect_managed()?,
                 };
 
