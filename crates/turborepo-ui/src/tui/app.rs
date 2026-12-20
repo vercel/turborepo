@@ -152,11 +152,12 @@ impl<W> App<W> {
             .is_some_and(|active_task| self.tasks.contains(active_task))
     }
 
-    /// Stay on the selected task when the list reorders under it.
+    /// Stay on the selected task when the list reorders under it, without
+    /// snapping an independently scrolled task-list viewport back.
     pub fn pin_selection(&mut self) {
         if let Ok(active_task) = self.active_task() {
             self.selected_task = Some(active_task.to_owned());
-            self.sync_selection();
+            self.task_list_scroll.select(Some(self.selected_index()));
         }
     }
 
@@ -277,9 +278,11 @@ impl<W> App<W> {
             })
             .map(str::to_owned);
 
-        if let Some(task) = next_task {
+        if let Some(task) = next_task
+            && let Some(index) = self.tasks.index_of(&task)
+        {
             // Safe to ignore error as we're in a navigation flow
-            let _ = self.select_task(&task);
+            let _ = self.select_task_at(index);
         }
     }
 
@@ -300,9 +303,11 @@ impl<W> App<W> {
             })
             .map(str::to_owned);
 
-        if let Some(task) = prev_task {
+        if let Some(task) = prev_task
+            && let Some(index) = self.tasks.index_of(&task)
+        {
             // Safe to ignore error as we're in a navigation flow
-            let _ = self.select_task(&task);
+            let _ = self.select_task_at(index);
         }
     }
 
@@ -3052,6 +3057,77 @@ mod test {
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(running(&app), 1, "finished task should move to running");
         assert_eq!(finished(&app), 0, "task should no longer be in finished");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pin_selection_preserves_detached_task_list_viewport() -> Result<(), Error> {
+        let repo_root_tmp = tempdir()?;
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+
+        let tasks: Vec<String> = (0..20).map(|i| format!("task-{i:02}")).collect();
+        let mut app: App<bool> =
+            App::new_for_test(10, 100, tasks, PreferenceLoader::new(&repo_root), 2048);
+
+        app.scroll_task_list(Direction::Down)?;
+        let offset = app.task_list_scroll.offset();
+        assert!(app.task_list_scroll_detached);
+        assert!(offset > 0);
+
+        app.pin_selection();
+        assert!(app.is_task_selection_pinned());
+        assert!(
+            app.task_list_scroll_detached,
+            "pinning selection for log scrolling must not reset detached task-list viewport"
+        );
+        assert_eq!(app.task_list_scroll.offset(), offset);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_locked_search_navigation_recovers_after_selected_task_disappears() -> Result<(), Error>
+    {
+        let repo_root_tmp = tempdir()?;
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+
+        let mut app: App<bool> = App::new_for_test(
+            20,
+            100,
+            vec![
+                "app-a".to_string(),
+                "app-b".to_string(),
+                "app-c".to_string(),
+                "other".to_string(),
+            ],
+            PreferenceLoader::new(&repo_root),
+            2048,
+        );
+
+        app.enter_search()?;
+        for ch in "app".chars() {
+            app.search_enter_char(ch)?;
+        }
+        app.lock_search();
+        assert_eq!(app.active_task()?, "app-a");
+
+        // Watch update removes the currently selected task while keeping other matches.
+        app.update_tasks(vec![
+            "app-b".to_string(),
+            "app-c".to_string(),
+            "other".to_string(),
+        ])?;
+        assert!(!app.is_task_selection_pinned());
+
+        app.next();
+        assert!(app.is_task_selection_pinned());
+        assert_eq!(app.active_task()?, "app-c");
+
+        app.previous();
+        assert_eq!(app.active_task()?, "app-b");
 
         Ok(())
     }
