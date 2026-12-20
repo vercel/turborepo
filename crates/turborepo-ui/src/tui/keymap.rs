@@ -634,8 +634,8 @@ fn pane() -> &'static LayoutSections {
 
 #[cfg(test)]
 fn search_results() -> crate::tui::search::SearchResults {
-    use crate::tui::{search::SearchResults, task::TasksByStatus};
-    SearchResults::new(&TasksByStatus::new())
+    use crate::tui::search::SearchResults;
+    SearchResults::new(std::iter::empty())
 }
 
 #[cfg(test)]

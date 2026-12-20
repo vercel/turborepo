@@ -1,5 +1,4 @@
-use super::PANE_LEFT_PADDING_WITH_SIDEBAR;
-use crate::TaskTable;
+use super::{PANE_LEFT_PADDING_WITH_SIDEBAR, table::width_hint};
 
 const PANE_SIZE_RATIO: f32 = 3.0 / 4.0;
 
@@ -12,7 +11,7 @@ pub struct SizeInfo {
 
 impl SizeInfo {
     pub fn new<'a>(rows: u16, cols: u16, tasks: impl Iterator<Item = &'a str>) -> Self {
-        let task_width_hint = TaskTable::width_hint(tasks);
+        let task_width_hint = width_hint(tasks);
         Self {
             rows,
             cols,
@@ -42,10 +41,6 @@ impl SizeInfo {
     /// header row and the two key-bind footer rows rendered by the table.
     pub fn task_list_visible_task_rows(&self) -> u16 {
         self.rows.saturating_sub(3)
-    }
-
-    pub fn pane_cols(&self) -> u16 {
-        self.pane_cols_with_sidebar(true)
     }
 
     pub fn pane_cols_with_sidebar(&self, has_sidebar: bool) -> u16 {
@@ -93,7 +88,10 @@ mod test {
     fn test_rendered_pane_includes_left_padding_when_sidebar_visible() {
         let size = SizeInfo::new(20, 100, ["app-a#dev"].into_iter());
 
-        assert_eq!(size.rendered_pane_cols(), size.pane_cols() + 1);
+        assert_eq!(
+            size.rendered_pane_cols(),
+            size.pane_cols_with_sidebar(true) + 1
+        );
         assert_eq!(size.task_list_width() + size.rendered_pane_cols(), 100);
     }
 
