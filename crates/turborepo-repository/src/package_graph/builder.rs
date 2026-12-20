@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use miette::{Diagnostic, Report};
+use miette::Diagnostic;
 use petgraph::graph::{Graph, NodeIndex};
 use tracing::warn;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
@@ -48,7 +48,7 @@ pub struct PackageGraphBuilder<'a, T> {
     is_single_package: bool,
     package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
     package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
-    lockfile: Option<Box<dyn Lockfile>>,
+    lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
     package_discovery: T,
     package_manager: Option<PackageManager>,
@@ -233,26 +233,6 @@ impl From<crate::knowledge::Error> for Error {
     }
 }
 
-/// Attempts to extract the file path that caused the error from the error chain
-/// Falls back to the lockfile path if no specific file can be determined
-fn extract_file_path_from_error(
-    error: &Error,
-    package_manager: &crate::package_manager::PackageManager,
-    repo_root: &AbsoluteSystemPath,
-) -> AbsoluteSystemPathBuf {
-    match error {
-        Error::PackageJsonMissingName(path)
-        | Error::PackageManager(crate::package_manager::Error::LockfileMissing(path))
-        | Error::PackageManager(crate::package_manager::Error::UnrecognizedYarnLockfile(path)) => {
-            path.clone()
-        }
-        Error::PackageManager(crate::package_manager::Error::Yarnrc(_)) => {
-            repo_root.join_component(crate::package_manager::yarnrc::YARNRC_FILENAME)
-        }
-        _ => package_manager.lockfile_path(repo_root),
-    }
-}
-
 impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
     pub fn new(repo_root: &'a AbsoluteSystemPath, root_package_json: PackageJson) -> Self {
         Self::new_optional(repo_root, Some(root_package_json))
@@ -340,7 +320,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
     }
 
     pub fn with_lockfile(mut self, lockfile: Option<Box<dyn Lockfile>>) -> Self {
-        self.lockfile = lockfile;
+        self.lockfile = lockfile.map(Arc::from);
         self
     }
 
@@ -479,10 +459,9 @@ where
         self.is_single_package &= self.extra_contributors.is_empty();
         let is_single_package = self.is_single_package;
 
-        // If no pre-supplied lockfile, start reading it on a blocking thread
-        // concurrently with package discovery + JSON parsing. A pure Cargo
-        // workspace has no root package.json and therefore no JavaScript
-        // package manager or lockfile to read.
+        // Resolve the package manager once so the JavaScript contributor does
+        // not re-run discovery for it. A pure Cargo workspace has no root
+        // package.json and therefore no JavaScript package manager.
         let known_pm = self
             .package_manager
             .take()
@@ -495,25 +474,6 @@ where
             })
             .map(|pm| pm.with_resolved_nub_lockfile(self.repo_root));
         self.package_manager.clone_from(&known_pm);
-        let lockfile_future = if self.load_lockfile && !is_single_package && self.lockfile.is_none()
-        {
-            if let (Some(pm), Some(root_package_json)) =
-                (known_pm.clone(), self.root_package_json.clone())
-            {
-                let repo_root = self.repo_root.to_owned();
-                let repo_files = self.repo_files.clone();
-                Some(tokio::task::spawn_blocking(
-                    move || -> Option<Box<dyn Lockfile>> {
-                        pm.read_lockfile(&repo_root, &root_package_json, &repo_files)
-                            .ok()
-                    },
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         let state = BuildState::new(self)?;
 
@@ -521,7 +481,7 @@ where
             true => Ok(state.build_single_package_graph().await?),
             false => {
                 let state = state.parse_package_jsons().await?;
-                let state = state.resolve_lockfile(lockfile_future).await?;
+                let state = state.resolve_lockfile().await?;
                 Ok(state.build_inner().await?)
             }
         }
@@ -573,9 +533,6 @@ where
             ..
         } = self;
 
-        // Preserve a caller-supplied lockfile across every recomputation.
-        let lockfile: Option<Arc<dyn Lockfile>> = lockfile.map(Arc::from);
-
         // Resolve the package manager up front exactly as `build` does, so the
         // typed JavaScript contributor never re-runs discovery for it.
         let known_pm = package_manager
@@ -594,6 +551,8 @@ where
             package_json_loader,
             extra_contributors,
             repo_files.clone(),
+            load_lockfile,
+            lockfile,
         )?;
 
         // JavaScript is authoritative from the start; every other contributor
@@ -646,11 +605,10 @@ where
             observations.push((id, ContributorObservation::Inventory(inventory?)));
         }
 
-        let mut plan = LazyPlan {
+        let plan = LazyPlan {
             repo_root: repo_root.to_owned(),
             repo_files,
             root_package_json,
-            lockfile,
             load_lockfile,
             package_manager: known_pm,
             javascript,
@@ -659,9 +617,6 @@ where
             observations,
         };
         let graph = Arc::new(plan.reassemble().await?);
-        // Retain the initial graph's parsed lockfile so loading an inventory-only
-        // contributor does not read and parse the same lockfile again.
-        plan.lockfile = graph.shared_lockfile().cloned();
         Ok(LazyPackageGraph { graph, plan })
     }
 }
@@ -775,9 +730,6 @@ pub struct LazyPlan<P> {
     repo_root: AbsoluteSystemPathBuf,
     repo_files: RepoFiles,
     root_package_json: Option<PackageJson>,
-    /// Reused across every recomputation so `with_lockfile` inputs are not
-    /// lost or re-read. Refreshed from each produced graph.
-    lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
     package_manager: Option<PackageManager>,
     javascript: Option<Arc<JavaScriptContributor<P>>>,
@@ -830,7 +782,6 @@ impl<P> LazyPlan<P> {
             repo_root,
             repo_files: RepoFiles::new(),
             root_package_json: None,
-            lockfile: None,
             load_lockfile: false,
             package_manager: None,
             javascript: None,
@@ -891,9 +842,6 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             }
         }
         let graph = self.reassemble().await?;
-        // Retain the lockfile the graph consumed so the next recomputation
-        // reuses it instead of re-reading it mid-run.
-        self.lockfile = graph.shared_lockfile().cloned();
         Ok(graph)
     }
 
@@ -904,27 +852,6 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
     async fn reassemble(&self) -> Result<PackageGraph, Error> {
         let contributions: Vec<(ToolchainId, ContributorObservation)> = self.observations.clone();
         let repo_root: &AbsoluteSystemPath = &self.repo_root;
-
-        // If no retained lockfile, start reading it on a blocking thread
-        // concurrently with assembly. A pure Cargo workspace has no root
-        // package.json and therefore no lockfile to read.
-        let lockfile_future = if self.load_lockfile && self.lockfile.is_none() {
-            match (self.package_manager.clone(), self.root_package_json.clone()) {
-                (Some(pm), Some(root_package_json)) => {
-                    let repo_root = self.repo_root.clone();
-                    let repo_files = self.repo_files.clone();
-                    Some(tokio::task::spawn_blocking(
-                        move || -> Option<Box<dyn Lockfile>> {
-                            pm.read_lockfile(&repo_root, &root_package_json, &repo_files)
-                                .ok()
-                        },
-                    ))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
 
         let state = BuildState {
             repo_root,
@@ -940,7 +867,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             native_prune_domains: Vec::new(),
             native_resolution_diffs: self.extra_resolution_diffs.clone(),
             root_package_json: self.root_package_json.clone(),
-            lockfile: self.lockfile.clone(),
+            lockfile: None,
             load_lockfile: self.load_lockfile,
             package_manager: self.package_manager.clone(),
             package_jsons: None,
@@ -951,7 +878,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             unloaded_scopes: BTreeMap::new(),
         };
         let state = state.parse_package_jsons().await?;
-        let state = state.resolve_lockfile(lockfile_future).await?;
+        let state = state.resolve_lockfile().await?;
         Ok(state.build_inner().await?)
     }
 }
@@ -977,11 +904,11 @@ struct BuildState<'a, S, T> {
     package_manager: Option<PackageManager>,
     package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
     state: std::marker::PhantomData<S>,
-    /// The JavaScript contributor, kept typed. Package-manager resolution for
-    /// dependency splitting and lockfile handling reaches through this —
-    /// documented debt, see `crate::toolchain` module docs. Absent for a
-    /// pure Cargo workspace, where there is no JavaScript project to resolve
-    /// a package manager or lockfile from.
+    /// The JavaScript contributor, kept typed: it reads the lockfile and
+    /// computes the JavaScript external versions, and its package manager and
+    /// lockfile serve dependency splitting and the changed-lockfile comparison
+    /// — documented debt, see `crate::toolchain` module docs. Absent for a
+    /// pure Cargo workspace, where there is no JavaScript project.
     javascript: Option<Arc<JavaScriptContributor<T>>>,
     /// Additional package contributors. JavaScript is kept typed above so
     /// pre-parsed manifest input cannot be routed through an open ID.
@@ -1224,6 +1151,8 @@ where
             package_json_loader,
             extra_contributors,
             repo_files.clone(),
+            load_lockfile,
+            lockfile.clone(),
         )?;
 
         Ok(BuildState {
@@ -1240,7 +1169,7 @@ where
             native_change_observations: Vec::new(),
             native_prune_domains: Vec::new(),
             native_resolution_diffs: extra_resolution_diffs,
-            lockfile: lockfile.map(Arc::from),
+            lockfile,
             load_lockfile,
             package_manager: None,
             package_jsons,
@@ -1265,6 +1194,7 @@ type ContributorPair<D> = (
 /// Construct the typed JavaScript contributor (when a root `package.json`
 /// exists) plus the additional contributors, rejecting duplicate toolchain
 /// ids. Shared by eager construction and lazy (re)computation.
+#[expect(clippy::too_many_arguments)]
 fn build_contributors<T>(
     repo_root: &AbsoluteSystemPath,
     root_package_json: &Option<PackageJson>,
@@ -1273,6 +1203,8 @@ fn build_contributors<T>(
     package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     repo_files: RepoFiles,
+    load_lockfile: bool,
+    lockfile: Option<Arc<dyn Lockfile>>,
 ) -> Result<ContributorPair<T::Output>, Error>
 where
     T: PackageDiscoveryBuilder,
@@ -1292,7 +1224,9 @@ where
             package_manager,
             root_package_json.clone(),
         )
-        .with_repo_files(repo_files);
+        .with_repo_files(repo_files)
+        .with_external_dependencies(load_lockfile)
+        .with_lockfile(lockfile);
         if let Some(loader) = package_json_loader {
             contributor = contributor.with_package_json_loader(loader);
         }
@@ -1441,9 +1375,9 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                     let (packages, roots, external_resolutions, changes, prune_domains) =
                         output.into_parts();
                     // Mark every contributor-supplied resolution domain at
-                    // collection: core's own lockfile pipeline (which appends
-                    // the JavaScript domain during assembly) is the only other
-                    // producer, so marking here is exact provenance —
+                    // collection: the core lockfile pipeline (the root
+                    // JavaScript domain, appended during assembly) is the only
+                    // other producer, so marking here is exact provenance —
                     // capability-owned versus core-owned — without naming any
                     // toolchain.
                     for mut domain in external_resolutions {
@@ -1875,37 +1809,8 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
         Ok(())
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "JavaScript package managers require the root package.json"
-    )]
-    #[tracing::instrument(skip(self, package_manager))]
-    async fn populate_lockfile(
-        &mut self,
-        package_manager: &PackageManager,
-    ) -> Result<Arc<dyn Lockfile>, Error> {
-        match self.lockfile.take() {
-            Some(lockfile) => Ok(lockfile),
-            None => {
-                let root_package_json = self
-                    .root_package_json
-                    .as_ref()
-                    .expect("JavaScript package manager requires a root package.json");
-                let lockfile = package_manager.read_lockfile(
-                    self.repo_root,
-                    root_package_json,
-                    &self.repo_files,
-                )?;
-                Ok(Arc::from(lockfile))
-            }
-        }
-    }
-
-    #[tracing::instrument(skip(self, lockfile_future))]
-    async fn resolve_lockfile(
-        mut self,
-        lockfile_future: Option<tokio::task::JoinHandle<Option<Box<dyn Lockfile>>>>,
-    ) -> Result<BuildState<'a, ResolvedLockfile, T>, Error> {
+    #[tracing::instrument(skip(self))]
+    async fn resolve_lockfile(mut self) -> Result<BuildState<'a, ResolvedLockfile, T>, Error> {
         // Since we've already performed package discovery, this should just be
         // a cache hit. A pure Cargo workspace has no JavaScript toolchain and
         // therefore no package manager or lockfile.
@@ -1918,34 +1823,14 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             ),
             None => None,
         };
-        if self.load_lockfile
-            && let Some(handle) = lockfile_future
-            && let Ok(Some(lockfile)) = handle.await
-        {
-            self.lockfile = Some(Arc::from(lockfile));
-        }
-
+        // The JavaScript contributor read the lockfile during discovery; the
+        // graph keeps the handle for workspace links. A pure Cargo workspace
+        // has no JavaScript lockfile: Cargo's own lockfile is handled by the
+        // Cargo toolchain.
         let lockfile = if self.load_lockfile {
-            match package_manager.as_ref() {
-                // No JavaScript package manager (pure Cargo): no JS lockfile to
-                // parse. Cargo's own lockfile is handled by the Cargo toolchain.
-                None => None,
-                Some(package_manager) => match self.populate_lockfile(package_manager).await {
-                    Ok(lockfile) => Some(lockfile),
-                    Err(e) => {
-                        let problematic_file_path =
-                            extract_file_path_from_error(&e, package_manager, self.repo_root);
-
-                        warn!(
-                            "An issue occurred while attempting to parse {}. Turborepo will still \
-                             function, but some features may not be available:\n {:?}",
-                            problematic_file_path,
-                            Report::new(e)
-                        );
-                        None
-                    }
-                },
-            }
+            self.javascript
+                .as_ref()
+                .and_then(|javascript| javascript.lockfile())
         } else {
             None
         };
@@ -2006,96 +1891,14 @@ fn build_failure(error: Error) -> discovery::Error {
 }
 
 impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
-    fn all_external_dependencies(
-        &self,
-    ) -> Result<HashMap<String, BTreeMap<String, String>>, Error> {
-        let knowledge = self
-            .knowledge
-            .as_deref()
-            .ok_or(Error::MissingRepositoryKnowledge)?;
-        let relationships = self
-            .relationship_knowledge
-            .as_deref()
-            .ok_or(Error::MissingRelationshipKnowledge)?;
-        Ok(javascript::external_dependencies(knowledge, relationships))
-    }
-
     #[tracing::instrument(skip(self))]
     async fn build_inner(mut self) -> Result<PackageGraph, discovery::Error> {
         // External resolution is produced during repository construction and
         // retained as an immutable generation. Readiness belongs to build().
-        let knowledge = self
-            .knowledge
-            .clone()
-            .ok_or_else(|| build_failure(Error::MissingRepositoryKnowledge))?;
         let package_manager = self.package_manager.clone();
-        let definition_source = package_manager
-            .as_ref()
-            .map(|package_manager| AnchoredSystemPathBuf::from_raw(package_manager.lockfile_name()))
-            .transpose()
-            .map_err(Error::from)
-            .map_err(build_failure)?;
         let arc_lockfile: Option<Arc<dyn Lockfile>> = self.lockfile.take();
-        let mut external_resolution = ExternalResolutionKnowledge::absent();
-        let mut native_external_resolutions = std::mem::take(&mut self.native_external_resolutions);
-
-        if self.load_lockfile
-            && let Some(definition_source) = definition_source
-        {
-            if let Some(lockfile) = arc_lockfile.clone() {
-                match self.all_external_dependencies() {
-                    Ok(external_dependencies) => {
-                        let mut snapshot = turborepo_rayon_compat::block_in_place(|| {
-                            javascript::resolve_dependencies(
-                                self.repo_root,
-                                &knowledge,
-                                std::mem::take(&mut native_external_resolutions),
-                                lockfile.as_ref(),
-                                external_dependencies,
-                                false,
-                                definition_source,
-                            )
-                        })
-                        .map_err(|message| build_failure(Error::ExternalResolution(message)))?;
-                        if let Some(warning) = snapshot.warning.take() {
-                            warn!("Unable to calculate transitive closures: {}", warning);
-                        }
-                        external_resolution =
-                            ExternalResolutionKnowledge::complete(snapshot.generation);
-                    }
-                    Err(error) => {
-                        warn!("Unable to calculate transitive closures: {}", error);
-                        let snapshot = javascript::unavailable_resolution(
-                            &knowledge,
-                            std::mem::take(&mut native_external_resolutions),
-                            definition_source,
-                            "declarations-unavailable",
-                            error.to_string(),
-                            None,
-                        )
-                        .map_err(|message| build_failure(Error::ExternalResolution(message)))?;
-                        external_resolution =
-                            ExternalResolutionKnowledge::complete(snapshot.generation);
-                    }
-                }
-            } else {
-                let snapshot = javascript::unavailable_resolution(
-                    &knowledge,
-                    std::mem::take(&mut native_external_resolutions),
-                    definition_source,
-                    "lockfile-unavailable",
-                    "JavaScript lockfile could not be read or parsed".to_string(),
-                    None,
-                )
-                .map_err(|message| build_failure(Error::ExternalResolution(message)))?;
-                external_resolution = ExternalResolutionKnowledge::complete(snapshot.generation);
-            }
-        } else if self.load_lockfile && !native_external_resolutions.is_empty() {
-            let generation =
-                ExternalResolutionGeneration::build(&knowledge, native_external_resolutions)
-                    .map_err(|error| build_failure(Error::ExternalResolution(error.to_string())))?;
-            external_resolution = ExternalResolutionKnowledge::complete(Arc::new(generation));
-        }
+        let load_lockfile = self.load_lockfile;
+        let native_external_resolutions = std::mem::take(&mut self.native_external_resolutions);
         let Self {
             assembler,
             knowledge,
@@ -2105,6 +1908,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             native_prune_domains,
             native_resolution_diffs,
             root_package_json,
+            javascript,
             unloaded_scopes,
             ..
         } = self;
@@ -2114,6 +1918,41 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
         let relationship_knowledge = relationship_knowledge.ok_or(discovery::Error::Failed(
             Box::new(Error::MissingRelationshipKnowledge),
         ))?;
+        // External resolution is produced during repository construction and
+        // retained as an immutable generation. The root JavaScript lockfile
+        // domain's external versions are computed by its contributor; every
+        // other ecosystem supplies its own domain through discovery.
+        let mut external_resolution = ExternalResolutionKnowledge::absent();
+        let mut native_external_resolutions = native_external_resolutions;
+        if load_lockfile
+            && let (Some(javascript), Some(package_manager)) =
+                (javascript.as_ref(), package_manager.as_ref())
+        {
+            let domain = javascript
+                .external_resolution_domain(&knowledge, &relationship_knowledge, package_manager)
+                .map_err(|error| build_failure(Error::ExternalResolution(error.to_string())))?;
+            native_external_resolutions.push(domain);
+        }
+        if load_lockfile && !native_external_resolutions.is_empty() {
+            let generation =
+                ExternalResolutionGeneration::build(&knowledge, native_external_resolutions)
+                    .map_err(|error| build_failure(Error::ExternalResolution(error.to_string())))?;
+            external_resolution = ExternalResolutionKnowledge::complete(Arc::new(generation));
+        }
+        // A changed JavaScript lockfile is compared against the same
+        // declarations and resolution this graph was built from.
+        let mut native_resolution_diffs = native_resolution_diffs;
+        if let (Some(package_manager), Some(root_package_json)) =
+            (package_manager.as_ref(), root_package_json.as_ref())
+        {
+            native_resolution_diffs.push(Arc::new(javascript::resolution_differ(
+                package_manager.clone(),
+                root_package_json.clone(),
+                &knowledge,
+                &relationship_knowledge,
+                arc_lockfile.clone(),
+            )));
+        }
         let PackageGraphAssembly {
             workspace_graph,
             root_node_index,
@@ -4692,55 +4531,5 @@ mod test {
                 ..
             }) if kind == "future-build" && path == &unresolved_root
         ));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_missing_name_field_warning_message() {
-        let package_json_path =
-            AbsoluteSystemPathBuf::new("/my-project/packages/app/package.json").unwrap();
-        let missing_name_error = Error::PackageJsonMissingName(package_json_path.clone());
-
-        let fake_repo_root = AbsoluteSystemPathBuf::new("/my-project").unwrap();
-        let fake_package_manager = crate::package_manager::PackageManager::Npm;
-        let extracted_path = extract_file_path_from_error(
-            &missing_name_error,
-            &fake_package_manager,
-            &fake_repo_root,
-        );
-        assert_eq!(extracted_path, package_json_path);
-
-        let warning_message = format!(
-            "An issue occurred while attempting to parse {}. Turborepo will still function, but \
-             some features may not be available:\n {:?}",
-            package_json_path,
-            miette::Report::new(missing_name_error)
-        );
-
-        insta::assert_snapshot!("missing_name_field_warning_message", warning_message);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_package_manager_errors_report_their_source_file() {
-        let repo_root = AbsoluteSystemPathBuf::new("/my-project").unwrap();
-        let berry = crate::package_manager::PackageManager::Berry;
-        let yarnrc_error = Error::PackageManager(crate::package_manager::Error::Yarnrc(
-            crate::package_manager::yarnrc::Error::Io(std::io::Error::other("invalid yarnrc")),
-        ));
-        assert_eq!(
-            extract_file_path_from_error(&yarnrc_error, &berry, &repo_root),
-            repo_root.join_component(crate::package_manager::yarnrc::YARNRC_FILENAME)
-        );
-
-        let pnpm = crate::package_manager::PackageManager::Pnpm9;
-        let workspace_lockfile = repo_root.join_components(&["packages", "app", "pnpm-lock.yaml"]);
-        let missing_lockfile_error = Error::PackageManager(
-            crate::package_manager::Error::LockfileMissing(workspace_lockfile.clone()),
-        );
-        assert_eq!(
-            extract_file_path_from_error(&missing_lockfile_error, &pnpm, &repo_root),
-            workspace_lockfile
-        );
     }
 }

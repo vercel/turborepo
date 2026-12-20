@@ -1208,13 +1208,6 @@ impl PackageGraph {
         !self.unloaded_scopes.is_empty()
     }
 
-    /// The lockfile as the shared handle construction retained. Graph
-    /// recomputation reuses this handle instead of re-reading the lockfile
-    /// from disk mid-run.
-    pub(crate) fn shared_lockfile(&self) -> Option<&Arc<dyn Lockfile>> {
-        self.lockfile.as_ref()
-    }
-
     /// Whether this identity represents a real package rather than an
     /// execution-only scope.
     pub fn is_real_package(&self, package: &PackageName) -> bool {
@@ -1276,30 +1269,7 @@ impl PackageGraph {
             diff.changed_packages(&context, previous_contents)?
         };
 
-        let to_lockfile_package = |identity: ExternalPackageIdentity| {
-            turborepo_lockfiles::Package::new(identity.key(), identity.version())
-        };
-        changes
-            .into_iter()
-            .map(|change| {
-                let name = PackageName::from(change.package.as_str());
-                let context = self
-                    .package_task_context(&name)
-                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-                Ok(ExternalDependencyChange {
-                    package: WorkspacePackage {
-                        name,
-                        path: context.directory().to_owned(),
-                    },
-                    added: change.added.into_iter().map(to_lockfile_package).collect(),
-                    removed: change
-                        .removed
-                        .into_iter()
-                        .map(to_lockfile_package)
-                        .collect(),
-                })
-            })
-            .collect()
+        self.external_dependency_changes(changes)
     }
 
     pub fn package_resolution_states(&self) -> HashMap<String, PackageResolutionState> {
@@ -2478,6 +2448,166 @@ mod test {
                  {root_changed_names:?}"
             );
         }
+    }
+
+    /// A pnpm lockfile declares each workspace's external versions. The
+    /// JavaScript resolution comparator compares a changed lockfile against the
+    /// graph's own resolution: membership and internal edges come from the
+    /// manifests, a bumped external version selects only the workspace whose
+    /// closure moved, and an unchanged lockfile selects nothing.
+    #[tokio::test]
+    async fn javascript_lockfile_change_is_scoped_to_its_affected_workspaces() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let manifest = |name: &str, dependencies: serde_json::Value| {
+            PackageJson::from_value(serde_json::json!({
+                "name": name,
+                "version": "0.0.0",
+                "dependencies": dependencies,
+            }))
+            .unwrap()
+        };
+        fs::write(
+            tempdir.path().join("package.json"),
+            r#"{"name":"root","private":true,"packageManager":"pnpm@9.15.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            tempdir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        )
+        .unwrap();
+        let lockfile = |picocolors: &str| {
+            format!(
+                r#"lockfileVersion: '9.0'
+
+importers:
+
+  .: {{}}
+
+  packages/app:
+    dependencies:
+      is-number:
+        specifier: ^7.0.0
+        version: 7.0.0
+      shared:
+        specifier: workspace:*
+        version: link:../shared
+
+  packages/shared:
+    dependencies:
+      picocolors:
+        specifier: ^1.0.0
+        version: {picocolors}
+
+packages:
+
+  is-number@7.0.0:
+    resolution: {{integrity: sha512-is-number}}
+
+  picocolors@{picocolors}:
+    resolution: {{integrity: sha512-picocolors}}
+
+snapshots:
+
+  is-number@7.0.0: {{}}
+
+  picocolors@{picocolors}: {{}}
+"#
+            )
+        };
+        let lockfile_path = root.join_component("pnpm-lock.yaml");
+        lockfile_path
+            .create_with_contents(lockfile("1.0.0"))
+            .unwrap();
+        let previous_contents = fs::read(lockfile_path.as_std_path()).unwrap();
+        lockfile_path
+            .create_with_contents(lockfile("1.0.1"))
+            .unwrap();
+
+        let graph = PackageGraph::builder(
+            &root,
+            PackageJson::load(&root.join_component("package.json")).unwrap(),
+        )
+        .with_package_manager(PackageManager::Pnpm9)
+        .with_package_discovery(MockDiscovery)
+        .with_package_jsons(Some(HashMap::from([
+            (
+                root.join_components(&["packages", "app", "package.json"]),
+                manifest(
+                    "app",
+                    serde_json::json!({ "shared": "workspace:*", "is-number": "^7.0.0" }),
+                ),
+            ),
+            (
+                root.join_components(&["packages", "shared", "package.json"]),
+                manifest("shared", serde_json::json!({ "picocolors": "^1.0.0" })),
+            ),
+        ])))
+        .build()
+        .await
+        .unwrap();
+
+        let mut members = graph
+            .package_task_contexts()
+            .map(|context| context.package().as_str().to_string())
+            .collect::<Vec<_>>();
+        members.sort();
+        assert_eq!(members, ["//", "app", "shared"]);
+        assert!(
+            graph
+                .immediate_dependencies(&PackageNode::Workspace(PackageName::from("app")))
+                .unwrap()
+                .contains(&PackageNode::Workspace(PackageName::from("shared"))),
+            "app's workspace dependency on shared stays an internal edge"
+        );
+        assert!(
+            graph
+                .resolution_diffs
+                .iter()
+                .any(|diff| diff.resolution_file() == "pnpm-lock.yaml"),
+            "the JavaScript lockfile is compared by JavaScript's own comparator"
+        );
+
+        let path = AnchoredSystemPathBuf::from_raw("pnpm-lock.yaml").unwrap();
+        let unchanged = graph
+            .changed_packages_from_lockfile_contents(
+                &path,
+                &fs::read(lockfile_path.as_std_path()).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            unchanged.is_empty(),
+            "an unchanged lockfile selects nothing: {unchanged:?}"
+        );
+
+        let changed = graph
+            .changed_packages_from_lockfile_contents(&path, &previous_contents)
+            .unwrap();
+        assert_eq!(
+            changed
+                .iter()
+                .map(|change| change.package.name.clone())
+                .collect::<Vec<_>>(),
+            [PackageName::from("shared")],
+            "only the workspace whose external version moved is selected"
+        );
+        assert_eq!(
+            changed[0]
+                .added
+                .iter()
+                .map(|package| package.version.as_str())
+                .collect::<Vec<_>>(),
+            ["1.0.1"]
+        );
+        assert_eq!(
+            changed[0]
+                .removed
+                .iter()
+                .map(|package| package.version.as_str())
+                .collect::<Vec<_>>(),
+            ["1.0.0"]
+        );
     }
 
     fn pnpm_v9_lockfile(patch: Option<(&str, &str)>) -> String {
