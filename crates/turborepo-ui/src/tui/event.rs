@@ -82,14 +82,14 @@ pub enum Event {
     SearchBackspace,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Direction {
     Up,
     Down,
 }
 
 /// Which task output to stream when leaving the TUI for streamed logs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamScope {
     /// Stream every task's output, interleaved with per-task prefixes.
     All,

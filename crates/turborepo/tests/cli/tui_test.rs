@@ -301,7 +301,7 @@ fn forwards_input_to_an_interactive_task_and_returns_to_navigation() -> Result<(
         &mut context.session,
         "interactive mode did not start",
         STARTUP_TIMEOUT,
-        |text, _| text.contains("Ctrl-z - Stop interacting"),
+        |text, _| text.contains("Ctrl+z - Stop interacting"),
     )?;
 
     context.session.send(b"hello-from-test")?;
@@ -319,7 +319,7 @@ fn forwards_input_to_an_interactive_task_and_returns_to_navigation() -> Result<(
         "interactive mode did not return to navigation",
         STARTUP_TIMEOUT,
         |text, _| {
-            text.contains("Tasks (/ - Search)") && !text.contains("Ctrl-z - Stop interacting")
+            text.contains("Tasks (/ - Search)") && !text.contains("Ctrl+z - Stop interacting")
         },
     )?;
     Ok(())
