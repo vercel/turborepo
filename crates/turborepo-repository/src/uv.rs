@@ -66,8 +66,8 @@ use crate::{
     },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
-        ToolchainId, WorkspaceRoot,
+        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
+        RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 
@@ -2462,15 +2462,6 @@ fn identity_stdout(mut command: Command, probe: &str) -> Result<String, String> 
         .ok_or_else(|| format!("{probe} returned no output"))
 }
 
-static MANAGED_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// The managed bin directory that managed `turbo run` authorized from the
-/// trusted setup record. Its uv is the only in-repository uv whose identity is
-/// accepted; repository content can never select it. Set once per process.
-pub fn trust_managed_bin(bin: std::path::PathBuf) {
-    let _ = MANAGED_BIN.set(bin);
-}
-
 /// A uv inside the repository could be repository content, so its identity is
 /// never trusted, unless it is exactly the managed uv.
 fn trusted_uv(
@@ -2487,10 +2478,16 @@ fn trusted_uv(
 /// Resolve the exact uv frontend and Python interpreter selected for this
 /// workspace. Discovery remains available without either binary, but native
 /// command tasks stay uncached until both identities can be proven.
-fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIdentity, String> {
-    let uv = which::which("uv").map_err(|error| format!("unable to find uv: {error}"))?;
-    trusted_uv(&uv, repo_root, MANAGED_BIN.get().map(|bin| bin.as_path()))?;
+fn toolchain_identities(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<UvToolchainIdentity, String> {
+    let uv = probe_env
+        .which("uv", repo_root.as_std_path())
+        .map_err(|error| format!("unable to find uv: {error}"))?;
+    trusted_uv(&uv, repo_root, probe_env.trusted_bin())?;
     let mut uv_version = Command::new(&uv);
+    probe_env.apply_to(&mut uv_version);
     uv_version
         .arg("--version")
         .current_dir(repo_root.as_std_path());
@@ -2504,6 +2501,7 @@ fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIde
     let uv_identity = uv_version_output;
 
     let mut python = Command::new(&uv);
+    probe_env.apply_to(&mut python);
     python
         .args(["python", "find", "--resolve-links", "--no-python-downloads"])
         .current_dir(repo_root.as_std_path());
@@ -2512,6 +2510,7 @@ fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIde
         .ok_or_else(|| "unable to identify host compatibility".to_string())?;
 
     let mut python_version = Command::new(&python_path);
+    probe_env.apply_to(&mut python_version);
     python_version
         .args(["--version"])
         .current_dir(repo_root.as_std_path());
@@ -2575,8 +2574,12 @@ struct UvMetadataArtifact {
     hashes: BTreeMap<String, String>,
 }
 
-fn workspace_metadata(repo_root: &AbsoluteSystemPath) -> Result<UvWorkspaceMetadata, Error> {
-    let output = Command::new("uv")
+fn workspace_metadata(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<UvWorkspaceMetadata, Error> {
+    let output = probe_env
+        .command("uv", repo_root.as_std_path())
         .args([
             "workspace",
             "metadata",
@@ -2605,7 +2608,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
     if !root_manifest.has_workspace() {
         return Ok(empty_workspace(name));
     }
-    let metadata = workspace_metadata(repo_root)?;
+    let metadata = workspace_metadata(repo_root, &ProbeEnv::default())?;
     discover_workspace_from_metadata(repo_root, &metadata)
 }
 
@@ -3018,6 +3021,7 @@ const PRUNE_COPY_PATHS: [&str; 14] = [
 fn uv_change_observation(
     repo_root: &AbsoluteSystemPath,
     package_directories: &[String],
+    probe_env: &ProbeEnv,
 ) -> ChangeObservation {
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(PYPROJECT_TOML)
@@ -3027,7 +3031,8 @@ fn uv_change_observation(
         .with_ignore_prefix(".venv")
         .with_ignore_prefix("dist");
     for name in ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"] {
-        if let Some(path) = std::env::var_os(name)
+        if let Some(path) = probe_env
+            .var_os(name)
             .map(|path| {
                 AbsoluteSystemPathBuf::from_unknown(repo_root, path.to_string_lossy().as_ref())
             })
@@ -3060,11 +3065,22 @@ fn uv_change_observation(
 /// `futureFlags.experimentalPythonWorkspaces` is enabled.
 pub(crate) struct UvContributor {
     repo_root: AbsoluteSystemPathBuf,
+    probe_env: ProbeEnv,
 }
 
 impl UvContributor {
     pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Arc::new(Self { repo_root })
+        Self::new_with_probe_env(repo_root, ProbeEnv::default())
+    }
+
+    pub(crate) fn new_with_probe_env(
+        repo_root: AbsoluteSystemPathBuf,
+        probe_env: ProbeEnv,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            repo_root,
+            probe_env,
+        })
     }
 
     fn workspace_roots(&self) -> Vec<WorkspaceRoot> {
@@ -3410,7 +3426,7 @@ impl RepositoryContributor for UvContributor {
             // semantics and our conservative parser must not reject a workspace
             // whose metadata resolved successfully.
             let exact = turborepo_rayon_compat::block_in_place(|| {
-                let metadata = workspace_metadata(&self.repo_root)?;
+                let metadata = workspace_metadata(&self.repo_root, &self.probe_env)?;
                 let workspace = discover_workspace_from_metadata(&self.repo_root, &metadata)?;
                 let lockfile = read_lockfile(&self.repo_root)?;
                 Ok::<_, Error>((metadata, workspace, lockfile))
@@ -3461,7 +3477,12 @@ impl RepositoryContributor for UvContributor {
                 lockfile,
                 resolution_incomplete,
                 self.workspace_roots(),
-                || turborepo_rayon_compat::block_in_place(|| toolchain_identities(&self.repo_root)),
+                &self.probe_env,
+                || {
+                    turborepo_rayon_compat::block_in_place(|| {
+                        toolchain_identities(&self.repo_root, &self.probe_env)
+                    })
+                },
             )
         })
     }
@@ -3474,6 +3495,10 @@ impl RepositoryContributor for UvContributor {
     clippy::expect_used,
     reason = "PYPROJECT_TOML is a validated static path"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal assembly helper takes the observed workspace parts and probe environment"
+)]
 fn assemble_uv_contribution(
     repo_root: &AbsoluteSystemPath,
     workspace: DiscoveredWorkspace,
@@ -3481,6 +3506,7 @@ fn assemble_uv_contribution(
     lockfile: Result<String, String>,
     resolution_incomplete: Option<crate::external_resolution::ResolutionIncompleteReason>,
     workspace_roots: Vec<WorkspaceRoot>,
+    probe_env: &ProbeEnv,
     toolchain_identity: impl FnOnce() -> Result<UvToolchainIdentity, String>,
 ) -> Result<DiscoveredPackages, toolchain::Error> {
     let packages = workspace.packages;
@@ -3517,7 +3543,7 @@ fn assemble_uv_contribution(
         .collect();
     workspace_directories.sort();
     workspace_directories.dedup();
-    let change_observation = uv_change_observation(repo_root, &workspace_directories);
+    let change_observation = uv_change_observation(repo_root, &workspace_directories, probe_env);
     let prune_domain = UvPruneKnowledge::discover(
         repo_root,
         package_directories.clone(),
@@ -3726,6 +3752,78 @@ mod test {
         assert!(trusted_uv(&bin.join("uv"), &root, None).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_identities_use_probe_env_without_global_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let managed_bin = temp.path().join(".turbo/tools/gen-1/bin");
+        let untrusted_bin = temp.path().join(".turbo/tools/gen-2/bin");
+        std::fs::create_dir_all(&managed_bin).unwrap();
+        std::fs::create_dir_all(&untrusted_bin).unwrap();
+
+        let python_path = managed_bin.join("python3");
+        std::fs::write(&python_path, "#!/bin/sh\necho \"Python 3.12.12\"\n").unwrap();
+        std::fs::set_permissions(&python_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uv_script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo \"uv 0.13.0 ($UV_PYTHON)\" ;;\npython) \
+             echo '{}' ;;\n*) exit 1 ;;\nesac\n",
+            python_path.display()
+        );
+        for bin in [&managed_bin, &untrusted_bin] {
+            let uv_path = bin.join("uv");
+            std::fs::write(&uv_path, &uv_script).unwrap();
+            std::fs::set_permissions(&uv_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let managed_path = std::env::join_paths([
+            managed_bin.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap()
+        .into_string()
+        .unwrap();
+        let managed_env = ProbeEnv::from_managed_overrides([
+            ("PATH".to_string(), managed_path),
+            ("UV_PYTHON".to_string(), "cpython-3.12.12-test".to_string()),
+        ]);
+        let identity = toolchain_identities(&root, &managed_env).unwrap();
+        assert_eq!(
+            identity.packages[0].version,
+            "uv 0.13.0 (cpython-3.12.12-test)"
+        );
+        assert!(
+            identity.packages[1]
+                .version
+                .starts_with("Python 3.12.12\nhost:")
+        );
+        assert!(std::env::var_os("UV_PYTHON").is_none());
+
+        // When PATH puts a non-managed in-repo bin second behind an empty
+        // managed bin, trusted_bin does not match and the in-repo uv is rejected.
+        let empty_managed = temp.path().join(".turbo/tools/gen-empty/bin");
+        std::fs::create_dir_all(&empty_managed).unwrap();
+        let untrusted_path = std::env::join_paths([
+            empty_managed.as_path(),
+            untrusted_bin.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap()
+        .into_string()
+        .unwrap();
+        let untrusted_env =
+            ProbeEnv::from_managed_overrides([("PATH".to_string(), untrusted_path)]);
+        let Err(err) = toolchain_identities(&root, &untrusted_env) else {
+            panic!("untrusted in-repo uv should be rejected");
+        };
+        assert!(err.contains("inside the repository"), "{err}");
+    }
+
     #[test]
     fn test_workspace_metadata_external_closures() {
         let metadata: UvWorkspaceMetadata = serde_json::from_value(serde_json::json!({
@@ -3781,6 +3879,7 @@ mod test {
                     Ok(self.lockfile.clone()),
                     None,
                     vec![WorkspaceRoot::new("uv", self.root.clone())],
+                    &ProbeEnv::default(),
                     || Err("fixture has no native toolchain identity".to_string()),
                 )
             })
@@ -3963,6 +4062,7 @@ mod test {
                 "no lockfile",
             )),
             vec![WorkspaceRoot::new("uv", root.clone())],
+            &ProbeEnv::default(),
             || Err("no uv identity".to_string()),
         )
         .unwrap();
@@ -4023,6 +4123,7 @@ mod test {
                             "uv metadata is unavailable",
                         )),
                         vec![WorkspaceRoot::new("uv", self.root.clone())],
+                        &ProbeEnv::default(),
                         || Err("fixture has no native toolchain identity".to_string()),
                     )
                 })
@@ -4691,6 +4792,7 @@ version = "0.1.0"
                         "no lockfile",
                     )),
                     vec![WorkspaceRoot::new("uv", self.root.clone())],
+                    &ProbeEnv::default(),
                     || Err("fixture omits native toolchain identity".to_string()),
                 )
             })
@@ -6397,7 +6499,8 @@ version = "0.1.0"
     #[test]
     fn test_python_watch_ignores_root_and_member_caches() {
         let root = AbsoluteSystemPathBuf::cwd().unwrap();
-        let observation = uv_change_observation(&root, &["packages/app".to_string()]);
+        let observation =
+            uv_change_observation(&root, &["packages/app".to_string()], &ProbeEnv::default());
         let expected = ChangeObservation::new()
             .with_rediscovery_file_name(PYPROJECT_TOML)
             .with_resolution_path(UV_LOCK)

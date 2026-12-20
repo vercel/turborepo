@@ -111,7 +111,14 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
         root_turbo_json: &turbo_json,
         cache_dir: &cache,
     };
-    affected_cargo_packages(&repo, &members(root), Some("HEAD".to_owned()), None).unwrap()
+    affected_cargo_packages(
+        &repo,
+        &members(root),
+        Some("HEAD".to_owned()),
+        None,
+        &turborepo_repository::toolchain::ProbeEnv::default(),
+    )
+    .unwrap()
 }
 
 /// The committed workspace: `app` depends on `lib-a`, whose manifest is

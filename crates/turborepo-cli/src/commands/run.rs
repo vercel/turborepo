@@ -57,7 +57,7 @@ pub async fn run(
     verbosity: u8,
     global_warning: Option<String>,
 ) -> Result<i32, run::Error> {
-    let managed = managed::activate(&base)?;
+    let managed = managed::select(&base)?;
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 

@@ -18,7 +18,8 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES
 use crate::{
     repo_files::RepoFiles,
     toolchain::{
-        self, DiscoveredPackageScopes, DiscoveredScopeKind, RepositoryContributor, ToolchainId,
+        self, DiscoveredPackageScopes, DiscoveredScopeKind, ProbeEnv, RepositoryContributor,
+        ToolchainId,
     },
 };
 
@@ -47,15 +48,17 @@ impl BootstrapError {
 }
 
 /// Graph-construction options understood by contributor factories.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ContributorOptions {
     pub resolve_external_dependencies: bool,
+    pub probe_env: ProbeEnv,
 }
 
 impl Default for ContributorOptions {
     fn default() -> Self {
         Self {
             resolve_external_dependencies: true,
+            probe_env: ProbeEnv::default(),
         }
     }
 }
@@ -351,7 +354,7 @@ impl ContributorPlan {
             .iter()
             .filter_map(|workspace| {
                 self.registry
-                    .contributor(&workspace.id(), &self.root, options)
+                    .contributor(&workspace.id(), &self.root, options.clone())
             })
             .collect()
     }
@@ -535,11 +538,11 @@ impl ToolchainBootstrap for RustBootstrap {
         dir: &AbsoluteSystemPath,
         options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(if options.resolve_external_dependencies {
-            crate::cargo::CargoContributor::new(dir.to_owned())
-        } else {
-            crate::cargo::CargoContributor::new_without_external_dependencies(dir.to_owned())
-        })
+        Some(crate::cargo::CargoContributor::new_with_options(
+            dir.to_owned(),
+            options.resolve_external_dependencies,
+            options.probe_env,
+        ))
     }
 
     fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
@@ -574,9 +577,12 @@ impl ToolchainBootstrap for PythonBootstrap {
     fn contributor(
         &self,
         dir: &AbsoluteSystemPath,
-        _options: ContributorOptions,
+        options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::uv::UvContributor::new(dir.to_owned()))
+        Some(crate::uv::UvContributor::new_with_probe_env(
+            dir.to_owned(),
+            options.probe_env,
+        ))
     }
 
     fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
@@ -625,9 +631,12 @@ impl ToolchainBootstrap for GoBootstrap {
     fn contributor(
         &self,
         dir: &AbsoluteSystemPath,
-        _options: ContributorOptions,
+        options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::go::GoContributor::new(dir.to_owned()))
+        Some(crate::go::GoContributor::new_with_probe_env(
+            dir.to_owned(),
+            options.probe_env,
+        ))
     }
 }
 

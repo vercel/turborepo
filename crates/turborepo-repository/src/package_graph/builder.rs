@@ -31,7 +31,7 @@ use crate::{
     repo_files::RepoFiles,
     toolchain::{
         DiscoveredPackage, DiscoveredPackageParts, DiscoveredPackageScopes, DiscoveredPackages,
-        DiscoveredScopeKind, JavaScriptContributor, RepositoryContributor, ToolchainId,
+        DiscoveredScopeKind, JavaScriptContributor, ProbeEnv, RepositoryContributor, ToolchainId,
     },
 };
 
@@ -64,6 +64,8 @@ pub struct PackageGraphBuilder<'a, T> {
     /// The caller will load every contributor, so lazy construction may start
     /// their toolchain subprocesses up front.
     prefetch_contributors: bool,
+    /// Managed-tool overrides passed to each contributor's toolchain probes.
+    probe_env: ProbeEnv,
 }
 
 #[derive(Debug, Diagnostic, thiserror::Error)]
@@ -289,6 +291,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
             bootstrap_registries: Vec::new(),
             bootstrap_plans: Vec::new(),
             prefetch_contributors: false,
+            probe_env: ProbeEnv::default(),
         }
     }
 
@@ -406,9 +409,18 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
         self
     }
 
+    /// Pass managed-tool environment overrides to every native contributor's
+    /// toolchain probes on their `Command`s instead of reading mutated process
+    /// state.
+    pub fn with_probe_env(mut self, probe_env: ProbeEnv) -> Self {
+        self.probe_env = probe_env;
+        self
+    }
+
     fn register_bootstrap_contributors(&mut self) -> Result<(), Error> {
         let options = ContributorOptions {
             resolve_external_dependencies: self.load_lockfile,
+            probe_env: self.probe_env.clone(),
         };
         // Legacy convenience registration observes once at construction. Root
         // loaders instead supply a retained plan, so no second probe occurs.
@@ -417,7 +429,8 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
                 .push(registry.contributor_plan(self.repo_root)?);
         }
         for plan in std::mem::take(&mut self.bootstrap_plans) {
-            self.extra_contributors.extend(plan.contributors(options));
+            self.extra_contributors
+                .extend(plan.contributors(options.clone()));
             self.extra_resolution_diffs.extend(plan.resolution_diffs());
         }
         Ok(())
@@ -461,6 +474,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
             bootstrap_registries: self.bootstrap_registries,
             bootstrap_plans: self.bootstrap_plans,
             prefetch_contributors: self.prefetch_contributors,
+            probe_env: self.probe_env,
         }
     }
 }
@@ -1208,6 +1222,7 @@ where
             bootstrap_registries: _,
             bootstrap_plans: _,
             prefetch_contributors: _,
+            probe_env: _,
         } = builder;
         let assembler = PackageGraphAssembler::new(root_package_json.clone());
 
