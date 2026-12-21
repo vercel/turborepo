@@ -265,7 +265,7 @@ pub(crate) struct PnpmWorkspace {
     #[serde(default, deserialize_with = "deserialize_catalog")]
     pub catalog: HashMap<String, String>,
     /// Named catalogs (`catalog:<name>` protocol resolves to these)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_catalogs")]
     pub catalogs: HashMap<String, HashMap<String, String>>,
 }
 
@@ -274,15 +274,20 @@ pub(crate) struct PnpmWorkspace {
 /// pnpm 12 lets the default catalog carry its settings beside its entries, as
 /// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. Without `entries`
 /// every key is a package, `unused` included, which is how pnpm reads it.
+/// pnpm treats a null `catalog` as if the field is absent.
 fn deserialize_catalog<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-    let serde_yaml_ng::Value::Mapping(mapping) = value else {
-        return Err(serde::de::Error::custom(
-            "catalog must be a map of package versions",
-        ));
+    let mapping = match value {
+        serde_yaml_ng::Value::Mapping(mapping) => mapping,
+        serde_yaml_ng::Value::Null => return Ok(HashMap::new()),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "catalog must be a map of package versions",
+            ));
+        }
     };
 
     let entries = match mapping.get("entries") {
@@ -298,6 +303,17 @@ where
         );
     }
     Ok(catalog)
+}
+
+/// Read the `catalogs` field of `pnpm-workspace.yaml`. pnpm treats a null value
+/// as if the field is absent.
+fn deserialize_catalogs<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// A YAML scalar as its text, so an unquoted `123:` package name or `zod: 19`
@@ -687,6 +703,36 @@ catalogs:
         let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
         assert!(config.catalog.is_empty());
         assert!(config.catalogs.is_empty());
+    }
+
+    #[test_case("catalog:" ; "bare catalog")]
+    #[test_case("catalog: null" ; "null catalog")]
+    #[test_case("catalog: ~" ; "tilde catalog")]
+    #[test_case("catalogs:" ; "bare catalogs")]
+    #[test_case("catalogs: null" ; "null catalogs")]
+    #[test_case("catalogs: ~" ; "tilde catalogs")]
+    fn test_workspace_globs_with_empty_catalogs(field: &str) {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(format!("packages:\n  - \"packages/*\"\n{field}\n"))
+            .unwrap();
+        let repo_files = RepoFiles::new();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root, &repo_files),
+            Some(vec!["packages/*".to_string()])
+        );
+        assert!(read_catalogs(repo_root, &repo_files).is_none());
+    }
+
+    #[test_case("catalog: react" ; "scalar catalog")]
+    #[test_case("catalog:\n  - react" ; "list catalog")]
+    #[test_case("catalog:\n  react:" ; "catalog entry without a version")]
+    #[test_case("catalogs:\n  - react" ; "list catalogs")]
+    fn test_workspace_rejects_malformed_catalogs(field: &str) {
+        let yaml = format!("packages:\n  - \"packages/*\"\n{field}\n");
+        assert!(serde_yaml_ng::from_str::<PnpmWorkspace>(&yaml).is_err());
     }
 
     #[test]
