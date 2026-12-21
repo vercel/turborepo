@@ -271,6 +271,7 @@ pub(crate) struct PnpmWorkspace {
 
 /// Read the `catalog` field of `pnpm-workspace.yaml`.
 ///
+/// A bare `catalog:` key has no value, which pnpm accepts as an empty catalog.
 /// pnpm 12 lets the default catalog carry its settings beside its entries, as
 /// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. Without `entries`
 /// every key is a package, `unused` included, which is how pnpm reads it.
@@ -279,10 +280,14 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-    let serde_yaml_ng::Value::Mapping(mapping) = value else {
-        return Err(serde::de::Error::custom(
-            "catalog must be a map of package versions",
-        ));
+    let mapping = match value {
+        serde_yaml_ng::Value::Null => return Ok(HashMap::new()),
+        serde_yaml_ng::Value::Mapping(mapping) => mapping,
+        _ => {
+            return Err(serde::de::Error::custom(
+                "catalog must be a map of package versions",
+            ));
+        }
     };
 
     let entries = match mapping.get("entries") {
@@ -687,6 +692,44 @@ catalogs:
         let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
         assert!(config.catalog.is_empty());
         assert!(config.catalogs.is_empty());
+    }
+
+    #[test]
+    fn test_workspace_parses_empty_catalog() {
+        for yaml in [
+            "packages:\n  - \"packages/*\"\ncatalog:\n",
+            "packages:\n  - \"packages/*\"\ncatalog: null\n",
+        ] {
+            let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
+            assert!(config.catalog.is_empty());
+            assert_eq!(config.packages, vec!["packages/*".to_string()]);
+        }
+    }
+
+    #[test]
+    fn test_workspace_rejects_non_map_catalog() {
+        let yaml = "packages:\n  - \"packages/*\"\ncatalog:\n  - react\n";
+        let err = serde_yaml_ng::from_str::<PnpmWorkspace>(yaml).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("catalog must be a map of package versions"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_workspace_globs_with_empty_catalog() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents("packages:\n  - \"apps/*\"\n  - \"packages/*\"\ncatalog:\n")
+            .unwrap();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root, &RepoFiles::new()),
+            Some(vec!["apps/*".to_string(), "packages/*".to_string()])
+        );
+        assert!(read_catalogs(repo_root, &RepoFiles::new()).is_none());
     }
 
     #[test]
