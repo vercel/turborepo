@@ -148,6 +148,14 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     {
       code: "for (let x of ['ONE', 'TWO', 'THREE']) { console.log(import.meta.env[x]); }",
       ...options()
+    },
+    {
+      code: `
+          import.meta.env.TZ = "UTC";
+          import.meta.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+          delete import.meta.env.CI;
+        `,
+      ...options()
     }
   ],
 
