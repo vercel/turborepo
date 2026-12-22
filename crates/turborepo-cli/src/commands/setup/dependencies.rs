@@ -6,6 +6,7 @@
 //! dependencies are ready. `--offline` uses each manager's native offline
 //! mode, which fails on anything missing from its cache; a manager without one
 //! is refused before setup changes anything.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

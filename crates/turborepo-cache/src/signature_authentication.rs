@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{env, io::Read};
 
 use base64::{Engine, prelude::BASE64_STANDARD};

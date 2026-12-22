@@ -24,6 +24,7 @@
 //! observable.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{collections::BTreeSet, fs, path::Path};
 

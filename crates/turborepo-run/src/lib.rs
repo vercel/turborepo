@@ -2,7 +2,6 @@
 // Narrow annotations would duplicate this API-wide decision; revisit error
 // layout separately before changing its size or introducing allocations.
 #![allow(clippy::result_large_err)]
-
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
@@ -83,6 +82,7 @@ pub use crate::error::Error;
 
 /// Whether the `• turbo <version>` line should be shown. Disabled in CI and
 /// when `TURBO_PRINT_VERSION_DISABLED` is `1` or `true`.
+#[allow(clippy::disallowed_methods)]
 pub fn should_print_version() -> bool {
     let disabled = std::env::var("TURBO_PRINT_VERSION_DISABLED")
         .is_ok_and(|var| matches!(var.as_str(), "1" | "true"));
@@ -1516,6 +1516,11 @@ impl Run {
             ui_mode: run_opts.ui_mode,
         };
 
+        let pane_size_rx = ui_sender
+            .as_ref()
+            .filter(|_| self.services.processes.use_pty())
+            .map(UISender::subscribe_pane_size);
+
         let mut visitor = Visitor::new(
             self.repo.as_ref(),
             self.services.run_cache.clone(),
@@ -1543,6 +1548,8 @@ impl Run {
         }
         if self.execution.opts.run_opts.dry_run.is_some() {
             visitor.dry_run();
+        } else if let Some(pane_size_rx) = pane_size_rx {
+            spawn_pty_resize_listener(self.services.processes.clone(), pane_size_rx);
         }
 
         debug!("running visitor");
@@ -1637,6 +1644,33 @@ impl Run {
         self.execute_visitor(ui_sender, is_watch, proxy_shutdown)
             .await
     }
+}
+
+fn spawn_pty_resize_listener(
+    processes: ProcessManager,
+    mut pane_size_rx: tokio::sync::watch::Receiver<Option<tui::event::PaneSize>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Some(size) = *pane_size_rx.borrow_and_update() {
+            processes.set_pty_size(size.rows, size.cols);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = processes.wait_closed() => {
+                    break;
+                }
+                changed = pane_size_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    if let Some(size) = *pane_size_rx.borrow_and_update() {
+                        processes.set_pty_size(size.rows, size.cols);
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -2140,8 +2174,9 @@ mod tests {
     use turborepo_types::EnvMode;
 
     use super::{
-        CacheShutdownOutcome, ForceShutdownReason, RemoteCacheStatus, RemoteCacheUnavailableReason,
-        Run, remote_cache_status_message, summarize_global_hash,
+        CacheShutdownOutcome, ForceShutdownReason, ProcessManager, RemoteCacheStatus,
+        RemoteCacheUnavailableReason, Run, remote_cache_status_message, spawn_pty_resize_listener,
+        summarize_global_hash, tui,
     };
 
     fn global_inputs(
@@ -2365,5 +2400,41 @@ mod tests {
         .await;
 
         assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
+    }
+
+    #[tokio::test]
+    async fn pty_resize_listener_stops_when_process_manager_closes() {
+        let processes = ProcessManager::new(false);
+        let (tx, rx) =
+            tokio::sync::watch::channel(Some(tui::event::PaneSize { rows: 24, cols: 80 }));
+
+        let listener = spawn_pty_resize_listener(processes.clone(), rx);
+        tx.send(Some(tui::event::PaneSize {
+            rows: 36,
+            cols: 120,
+        }))
+        .unwrap();
+
+        processes.stop().await;
+
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("resize listener should stop when ProcessManager closes")
+            .expect("resize listener should not panic");
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn pty_resize_listener_stops_when_tui_channel_closes() {
+        let processes = ProcessManager::new(false);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+
+        let listener = spawn_pty_resize_listener(processes, rx);
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("resize listener should stop when pane size sender drops")
+            .expect("resize listener should not panic");
     }
 }

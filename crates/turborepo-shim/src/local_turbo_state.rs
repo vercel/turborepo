@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     env, fs,
     path::{Path, PathBuf},

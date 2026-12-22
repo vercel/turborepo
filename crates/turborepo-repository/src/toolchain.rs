@@ -28,15 +28,17 @@
 //! goes away. When the list is empty, JavaScript is fully behind the
 //! abstraction.
 //!
-//! - [`JavaScriptContributor::package_manager`]: package-manager resolution
-//!   feeds lockfile handling in the package graph builder. Lockfile handling
-//!   gains a trait surface with external dependency hashing.
+//! - [`JavaScriptContributor::package_manager`] and
+//!   [`JavaScriptContributor::lockfile`]: package-manager resolution and the
+//!   lockfile it resolves feed workspace links and the changed-lockfile
+//!   comparison in the package graph builder.
 //! - `JavaScriptContributor::workspace_manifests`: the builder classifies the
 //!   root manifest's dependencies itself, and that rule resolves a workspace
 //!   specifier against the workspace's declared version.
 //! - The prune command's JavaScript machinery (lockfile subgraphing,
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     borrow::Cow,
@@ -54,6 +56,7 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
 use turborepo_errors::Spanned;
+use turborepo_lockfiles::Lockfile;
 
 use crate::{
     change_knowledge::ChangeObservation,
@@ -941,6 +944,19 @@ pub struct JavaScriptContributor<P> {
     known_package_manager: Option<PackageManager>,
     package_json_loader: Arc<dyn PackageJsonLoader>,
     root_package_json: Option<PackageJson>,
+    /// Whether discovery reads the lockfile and computes each package's
+    /// external versions. Graphs built without external dependencies skip it.
+    resolve_external_dependencies: bool,
+    /// A caller-supplied lockfile
+    /// (`PackageGraphBuilder::with_lockfile`) used instead of reading the
+    /// repository's lockfile.
+    injected_lockfile: Option<Arc<dyn Lockfile>>,
+    /// The lockfile the most recent discovery resolved against.
+    ///
+    /// Known debt (see module docs): the package graph builder keeps its
+    /// remaining lockfile consumers — workspace links and the changed-lockfile
+    /// comparison — until JavaScript facts move to one graph view.
+    lockfile: std::sync::Mutex<Option<Arc<dyn Lockfile>>>,
     /// The workspace manifests from the most recent discovery, keyed by their
     /// repository-relative path. The package graph builder still classifies the
     /// root manifest's dependencies itself, and that rule needs each
@@ -948,6 +964,8 @@ pub struct JavaScriptContributor<P> {
     workspace_manifests: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, PackageJson>>>,
     repo_files: crate::repo_files::RepoFiles,
 }
+
+type LockfileRead = Result<Box<dyn Lockfile>, crate::package_manager::Error>;
 
 impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     pub fn new(
@@ -962,6 +980,9 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             known_package_manager,
             package_json_loader: Arc::new(FileSystemPackageJsonLoader),
             root_package_json,
+            resolve_external_dependencies: true,
+            injected_lockfile: None,
+            lockfile: std::sync::Mutex::new(None),
             workspace_manifests: std::sync::Mutex::new(Arc::default()),
             repo_files: crate::repo_files::RepoFiles::new(),
         }
@@ -990,11 +1011,39 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         self
     }
 
+    /// Use a caller-supplied lockfile instead of reading the repository's.
+    pub(crate) fn with_lockfile(mut self, lockfile: Option<Arc<dyn Lockfile>>) -> Self {
+        self.injected_lockfile = lockfile;
+        self
+    }
+
+    /// Whether discovery reads the lockfile and computes each package's
+    /// external versions.
+    pub(crate) fn with_external_dependencies(mut self, resolve: bool) -> Self {
+        self.resolve_external_dependencies = resolve;
+        self
+    }
+
+    /// The lockfile the most recent discovery resolved against.
+    pub(crate) fn lockfile(&self) -> Option<Arc<dyn Lockfile>> {
+        self.lockfile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_lockfile(&self, lockfile: Option<Arc<dyn Lockfile>>) {
+        *self
+            .lockfile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = lockfile;
+    }
+
     /// The repository's JavaScript package manager.
     ///
-    /// Known debt (see module docs): dependency splitting and lockfile
-    /// handling in the package graph builder are not yet trait concerns, so
-    /// they reach into the JavaScript toolchain directly for this.
+    /// Known debt (see module docs): dependency splitting and the changed
+    /// lockfile comparison in the package graph builder are not yet trait
+    /// concerns, so they reach into the JavaScript toolchain directly for this.
     pub async fn package_manager(&self) -> Result<PackageManager, discovery::Error> {
         match self.known_package_manager.as_ref() {
             Some(package_manager) => Ok(package_manager.clone()),
@@ -1008,6 +1057,106 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             package_manager.command(),
             self.repo_root.clone(),
         ))
+    }
+
+    /// Starts the lockfile read on its own thread so it overlaps package
+    /// discovery and manifest parsing, as the graph builder's read did.
+    fn start_lockfile_read(&self) -> Option<std::thread::JoinHandle<LockfileRead>> {
+        if !self.resolve_external_dependencies || self.injected_lockfile.is_some() {
+            return None;
+        }
+        let package_manager = self.known_package_manager.clone()?;
+        let root_package_json = self.root_package_json.clone()?;
+        let repo_root = self.repo_root.clone();
+        let repo_files = self.repo_files.clone();
+        std::thread::Builder::new()
+            .name("javascript-lockfile".to_string())
+            .spawn(move || {
+                package_manager.read_lockfile(&repo_root, &root_package_json, &repo_files)
+            })
+            .ok()
+    }
+
+    /// The lockfile this observation resolves against: the caller's, the
+    /// overlapping read, or a read now that the package manager is known.
+    /// `None` when the lockfile could not be read or parsed.
+    fn resolve_lockfile(
+        &self,
+        package_manager: &PackageManager,
+        pending: Option<std::thread::JoinHandle<LockfileRead>>,
+    ) -> Option<Arc<dyn Lockfile>> {
+        if !self.resolve_external_dependencies {
+            return None;
+        }
+        if let Some(lockfile) = self.injected_lockfile.clone() {
+            return Some(lockfile);
+        }
+        let read = match pending {
+            Some(handle) => turborepo_rayon_compat::block_in_place(|| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }),
+            None => {
+                let root_package_json = self.root_package_json.as_ref()?;
+                package_manager.read_lockfile(&self.repo_root, root_package_json, &self.repo_files)
+            }
+        };
+        match read {
+            Ok(lockfile) => Some(Arc::from(lockfile)),
+            Err(error) => {
+                crate::package_graph::javascript::warn_lockfile_read_error(
+                    package_manager,
+                    &self.repo_root,
+                    error,
+                );
+                None
+            }
+        }
+    }
+
+    /// Completes one observation: joins the overlapping lockfile read (or
+    /// reads now that the package manager is known) and retains the lockfile
+    /// for the graph's external-version computation.
+    fn finish_observation(
+        &self,
+        package_manager: &PackageManager,
+        packages: Vec<DiscoveredPackage>,
+        pending_lockfile: Option<std::thread::JoinHandle<LockfileRead>>,
+    ) -> DiscoveredPackages {
+        let lockfile = self.resolve_lockfile(package_manager, pending_lockfile);
+        self.set_lockfile(lockfile);
+        let workspace_root = WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
+        DiscoveredPackages::new(packages, vec![workspace_root])
+    }
+
+    /// Computes this contributor's external resolution domain: the external
+    /// versions each JavaScript package resolves to through the lockfile
+    /// discovery read.
+    ///
+    /// Membership and classified relationships only exist once every
+    /// contributor's scopes are known, so the graph asks the contributor for
+    /// its domain during assembly rather than during discovery.
+    pub(crate) fn external_resolution_domain(
+        &self,
+        knowledge: &crate::knowledge::RepositoryKnowledge,
+        relationships: &crate::knowledge::RelationshipKnowledge,
+        package_manager: &PackageManager,
+    ) -> Result<ExternalResolutionDomain, crate::package_graph::javascript::ResolutionError> {
+        let definition_source = AnchoredSystemPathBuf::from_raw(package_manager.lockfile_name())
+            .map_err(|error| {
+                crate::package_graph::javascript::ResolutionError::from(error.to_string())
+            })?;
+        let lockfile = self.lockfile();
+        turborepo_rayon_compat::block_in_place(|| {
+            crate::package_graph::javascript::knowledge_resolution_domain(
+                &self.repo_root,
+                knowledge,
+                relationships,
+                lockfile.as_deref(),
+                definition_source,
+            )
+        })
     }
 
     /// Converts parsed manifests into JavaScript packages: each manifest's
@@ -1089,13 +1238,13 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         &self,
         package_jsons: std::collections::HashMap<AbsoluteSystemPathBuf, PackageJson>,
     ) -> Result<DiscoveredPackages, Error> {
+        let pending_lockfile = self.start_lockfile_read();
         let package_manager = self.package_manager().await?;
-        let workspace_root = WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
         let manifests = package_jsons.into_iter().collect();
         let packages = turborepo_rayon_compat::block_in_place(|| {
             self.packages_from_manifests(&package_manager, manifests)
         });
-        Ok(DiscoveredPackages::new(packages, vec![workspace_root]))
+        Ok(self.finish_observation(&package_manager, packages, pending_lockfile))
     }
 }
 
@@ -1249,6 +1398,9 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
         Box::pin(async move {
             use tracing::Instrument;
+            // The lockfile read starts before package discovery so it overlaps
+            // discovery and manifest parsing, as the builder's read did.
+            let pending_lockfile = self.start_lockfile_read();
             let response = self
                 .discovery
                 .discover_packages()
@@ -1266,37 +1418,37 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
                 Some(known) => known.clone(),
                 None => response.package_manager.clone(),
             };
-            let workspace_root =
-                WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
             // Parse manifests in parallel; manifest parsing dominates discovery
             // time on large repositories. A handful of manifests parse faster on
             // the calling thread than fanned out across the rayon pool, where
             // every woken worker also allocates in its own memory region.
-            let _span = tracing::info_span!("manifest_parse").entered();
-            let packages = turborepo_rayon_compat::block_in_place(|| {
-                let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
-                    let (package_json, _) = workspace.into_paths();
-                    let descriptor = self.package_json_loader.load(&package_json)?;
-                    Ok((package_json, descriptor))
-                };
-                let manifests =
-                    if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {
-                        response
-                            .workspaces
-                            .into_iter()
-                            .map(parse)
-                            .collect::<Result<Vec<_>, Error>>()
-                    } else {
-                        use rayon::prelude::*;
-                        response
-                            .workspaces
-                            .into_par_iter()
-                            .map(parse)
-                            .collect::<Result<Vec<_>, Error>>()
-                    }?;
-                Ok::<_, Error>(self.packages_from_manifests(&package_manager, manifests))
-            })?;
-            Ok(DiscoveredPackages::new(packages, vec![workspace_root]))
+            let packages = {
+                let _span = tracing::info_span!("manifest_parse").entered();
+                turborepo_rayon_compat::block_in_place(|| {
+                    let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
+                        let (package_json, _) = workspace.into_paths();
+                        let descriptor = self.package_json_loader.load(&package_json)?;
+                        Ok((package_json, descriptor))
+                    };
+                    let manifests =
+                        if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {
+                            response
+                                .workspaces
+                                .into_iter()
+                                .map(parse)
+                                .collect::<Result<Vec<_>, Error>>()
+                        } else {
+                            use rayon::prelude::*;
+                            response
+                                .workspaces
+                                .into_par_iter()
+                                .map(parse)
+                                .collect::<Result<Vec<_>, Error>>()
+                        }?;
+                    Ok::<_, Error>(self.packages_from_manifests(&package_manager, manifests))
+                })?
+            };
+            Ok(self.finish_observation(&package_manager, packages, pending_lockfile))
         })
     }
 

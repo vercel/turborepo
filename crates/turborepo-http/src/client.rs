@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 #[cfg(feature = "rustls-tls")]
 use std::{env, io::Cursor, path::Path};

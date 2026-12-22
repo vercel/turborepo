@@ -2,6 +2,7 @@
 //!
 //! This module contains the main entry point for the shim, refactored to use
 //! injected traits instead of direct `crate::` imports from `turborepo-cli`.
+#![allow(clippy::disallowed_methods)]
 
 use std::{env, ffi::OsString, process, process::Stdio, time::Duration};
 

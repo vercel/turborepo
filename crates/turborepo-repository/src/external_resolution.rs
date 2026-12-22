@@ -663,13 +663,13 @@ pub struct ExternalResolutionDomain {
     fallback_inputs: Vec<AnchoredSystemPathBuf>,
     data: ExternalResolutionData,
     /// Whether a repository contributor supplied this domain, as opposed to
-    /// core's own lockfile pipeline. Provenance, not identity — no toolchain
-    /// is named — and it does not move with selection the way preparation
-    /// state does. Contributor-supplied unavailable domains route their
-    /// conservative fallback per-consumer (member fallback fingerprints) so
-    /// that co-selection cannot change unrelated task hashes regardless of
-    /// the domain's availability; the core lockfile domain keeps its
-    /// historical global fallback.
+    /// the root JavaScript lockfile domain graph assembly appends. Provenance,
+    /// not identity — no toolchain is named — and it does not move with
+    /// selection the way preparation state does. Contributor-supplied
+    /// unavailable domains route their conservative fallback per-consumer
+    /// (member fallback fingerprints) so that co-selection cannot change
+    /// unrelated task hashes regardless of the domain's availability; the core
+    /// lockfile domain keeps its historical global fallback.
     contributor_supplied: bool,
 }
 
@@ -713,8 +713,9 @@ impl ExternalResolutionDomain {
     }
 
     /// Marks this domain as supplied by a repository contributor (as opposed
-    /// to core's own lockfile pipeline). Set by the package graph builder when
-    /// collecting contributor observations; not part of the producer API.
+    /// to the root JavaScript lockfile domain). Set by the package graph
+    /// builder when collecting contributor observations; not part of the
+    /// producer API.
     pub(crate) fn mark_contributor_supplied(&mut self) {
         self.contributor_supplied = true;
     }

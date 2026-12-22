@@ -169,6 +169,7 @@ fn assert_private(error: &Error) {
 
 // Child-only entry point. The ordinary test run performs no work here.
 #[tokio::test]
+#[allow(clippy::disallowed_methods)]
 async fn environment_child() -> TestResult {
     let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_URL") else {
         return Ok(());

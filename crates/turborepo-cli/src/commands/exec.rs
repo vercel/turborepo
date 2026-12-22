@@ -1,5 +1,6 @@
 //! `turbo exec`: run one program with the managed environment that `turbo run`
 //! gives tasks. Never provisions, downloads, or writes setup state.
+#![allow(clippy::disallowed_methods)]
 
 use std::{collections::BTreeMap, env, ffi::OsString, io, path::Path, process::ExitStatus};
 

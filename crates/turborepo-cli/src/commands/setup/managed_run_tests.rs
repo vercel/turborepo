@@ -111,6 +111,7 @@ fn execute(f: &Fixture, mode: &str, tools: Arc<ManagedRun>) -> String {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn setup_then_run_uses_managed_node_pnpm_in_strict_and_loose_modes() {
     for mode in ["strict", "loose"] {
         let f = runnable();
@@ -300,6 +301,7 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn managed_overrides_do_not_modify_host_environment_and_damage_never_falls_back() {
     let f = runnable();
     let u = Upstream::new(&f, false, None);

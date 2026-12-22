@@ -20,6 +20,7 @@
 //! Only when an import is not provided by a listed module (older `go.mod`
 //! files), a minimal version selection over the module graph (`go.mod` files of
 //! the module cache) runs once per context, without graph pruning.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},

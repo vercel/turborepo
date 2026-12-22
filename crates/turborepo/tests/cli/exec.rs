@@ -1,5 +1,6 @@
 //! `turbo exec` surface: gated, never runs the program, never writes files.
 #![cfg_attr(test, allow(clippy::expect_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     fs,

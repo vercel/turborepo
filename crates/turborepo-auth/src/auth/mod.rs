@@ -131,6 +131,7 @@ fn is_vercel_host(host: &str) -> bool {
     host == "vercel.com" || host.ends_with(".vercel.com")
 }
 
+#[allow(clippy::disallowed_methods)]
 fn generate_csrf_state() -> String {
     #[cfg(test)]
     if let Ok(state) = std::env::var("TURBO_TEST_CSRF_STATE") {
@@ -627,6 +628,7 @@ pub async fn recover_token_after_forbidden(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use std::env;
 

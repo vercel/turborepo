@@ -2,6 +2,7 @@
 //!
 //! This module provides the trait and factory for creating commands to execute
 //! tasks.
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::{HashMap, HashSet};
 

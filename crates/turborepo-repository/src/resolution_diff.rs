@@ -57,10 +57,10 @@ impl<'a> ResolutionDiffContext<'a> {
 
 /// One ecosystem's comparison of a changed resolution file.
 ///
-/// Implementations live in the ecosystem's own module, hold no state, and
-/// compare the file contents they are given: the previous contents from the
-/// start of the run and the current contents read from
-/// [`ResolutionDiffContext::root`].
+/// Implementations live in the ecosystem's own module and compare the file
+/// contents they are given: the previous contents from the start of the run
+/// against the resolution the graph was built from. A comparator holds only
+/// the construction inputs that comparison needs, and no per-run state.
 pub trait ResolutionDiff: Debug + Send + Sync + 'static {
     /// The resolution domain whose data the comparison reads.
     fn domain(&self) -> &ExternalResolutionDomainId;

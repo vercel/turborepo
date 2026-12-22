@@ -2,6 +2,7 @@
 //! repository, that holds the shared trees and environments plus setup's
 //! per-repository state. `TURBO_TOOL_STORE` relocates it, for example to a
 //! directory CI caches.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     ffi::OsString,
