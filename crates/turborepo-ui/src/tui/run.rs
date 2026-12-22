@@ -187,6 +187,8 @@ async fn run_app_inner(
     interrupt: Option<&(dyn Fn() + Send + Sync)>,
     screen: &mut ScreenGuard,
 ) -> Result<Option<oneshot::Sender<()>>, Error> {
+    receiver.publish_pane_size(app.pane_size());
+
     let mut last_render = Instant::now();
     let mut resize_debouncer = Debouncer::new(RESIZE_DEBOUNCE_DELAY);
     let mut callback = None;
@@ -256,9 +258,11 @@ async fn run_app_inner(
                     term.autoresize()?;
                 }
                 update(app, resize, interrupt)?;
+                receiver.publish_pane_size(app.pane_size());
             }
             if let Some(event) = event {
                 callback = update(app, event, interrupt)?;
+                receiver.publish_pane_size(app.pane_size());
                 if callback.is_some() {
                     drain_after_stop(terminal, *display, app, &mut receiver, &mut last_render)
                         .await?;
@@ -275,6 +279,7 @@ async fn run_app_inner(
                 term.autoresize()?;
             }
             update(app, resize, interrupt)?;
+            receiver.publish_pane_size(app.pane_size());
             needs_rerender = true;
         }
 
@@ -942,5 +947,155 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pane_size_publishes_initial_debounced_resize_and_sidebar_toggle() -> Result<(), Error>
+    {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::{
+            sender::UISender,
+            tui::{SizeInfo, event::PaneSize},
+        };
+
+        let repo_root_tmp = tempdir()?;
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+
+        let tasks = vec!["app-a#dev".to_string()];
+        let mut app: App<Box<dyn io::Write + Send>> = App::new_for_test(
+            24,
+            100,
+            tasks.clone(),
+            PreferenceLoader::new(&repo_root),
+            2048,
+        );
+
+        let initial_size_info = SizeInfo::new(24, 100, tasks.iter().map(String::as_str));
+        let expected_initial = PaneSize {
+            rows: 22,
+            cols: initial_size_info.pane_cols_with_sidebar(true),
+        };
+        let resized_size_info = SizeInfo::new(40, 140, tasks.iter().map(String::as_str));
+        let expected_resized = PaneSize {
+            rows: 38,
+            cols: resized_size_info.pane_cols_with_sidebar(true),
+        };
+        let expected_without_sidebar = PaneSize {
+            rows: 38,
+            cols: 139,
+        };
+
+        let (sender, receiver) = TuiSender::new();
+        let mut pane_size_rx = sender.subscribe_pane_size();
+        let mut ui_sender_rx = UISender::Tui(sender.clone()).subscribe_pane_size();
+        assert_eq!(*pane_size_rx.borrow(), None);
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let sink = Arc::new(TerminalSink::with_writers(
+                    ColorConfig::new(true),
+                    false,
+                    false,
+                    std::io::sink(),
+                    std::io::sink(),
+                ));
+                let mut screen = sink.try_acquire_screen().expect("screen is free");
+                let (crossterm_tx, crossterm_rx) = mpsc::channel(16);
+
+                // `App` owns `!Send` terminal parser state, so drive it on `LocalSet`.
+                let handle = tokio::task::spawn_local(async move {
+                    let mut terminal = None;
+                    let mut display = DisplayState::Inactive;
+                    let mut raw_mode_enabled = false;
+                    let callback = run_app_inner(
+                        &mut terminal,
+                        &mut display,
+                        &mut raw_mode_enabled,
+                        &mut app,
+                        receiver,
+                        crossterm_rx,
+                        ColorConfig::new(true),
+                        None,
+                        &mut screen,
+                    )
+                    .await?;
+                    // Drop the stop callback here so `sender.stop().await` unblocks
+                    // without waiting for `handle.await`.
+                    drop(callback);
+                    Ok::<(), Error>(())
+                });
+
+                tokio::time::timeout(Duration::from_secs(2), pane_size_rx.changed())
+                    .await
+                    .expect("initial pane size notification timed out")
+                    .expect("pane size watch should stay open");
+                assert_eq!(*pane_size_rx.borrow_and_update(), Some(expected_initial));
+
+                crossterm_tx
+                    .send(crossterm::event::Event::Resize(120, 30))
+                    .await
+                    .expect("send first resize");
+                crossterm_tx
+                    .send(crossterm::event::Event::Resize(140, 40))
+                    .await
+                    .expect("send second resize");
+
+                tokio::time::timeout(Duration::from_secs(2), pane_size_rx.changed())
+                    .await
+                    .expect("debounced resize notification timed out")
+                    .expect("pane size watch should stay open");
+                assert_eq!(*pane_size_rx.borrow_and_update(), Some(expected_resized));
+
+                crossterm_tx
+                    .send(crossterm::event::Event::Key(KeyEvent::new(
+                        KeyCode::Char('H'),
+                        KeyModifiers::SHIFT,
+                    )))
+                    .await
+                    .expect("send sidebar toggle");
+
+                tokio::time::timeout(Duration::from_secs(2), pane_size_rx.changed())
+                    .await
+                    .expect("sidebar toggle notification timed out")
+                    .expect("pane size watch should stay open");
+                assert_eq!(
+                    *pane_size_rx.borrow_and_update(),
+                    Some(expected_without_sidebar)
+                );
+                assert_eq!(
+                    *ui_sender_rx.borrow_and_update(),
+                    Some(expected_without_sidebar)
+                );
+
+                sender.start_task("app-a#dev".to_string(), OutputLogs::Full);
+                sender
+                    .output("app-a#dev".to_string(), b"hello\n".to_vec())
+                    .expect("task output should enqueue");
+                assert_eq!(sender.pane_size().await, Some(expected_without_sidebar));
+                assert!(
+                    !pane_size_rx
+                        .has_changed()
+                        .expect("pane size watch should stay open"),
+                    "non-resize events must not trigger a pane size change notification"
+                );
+
+                sender.stop().await;
+                handle.await.expect("run_app_inner task did not panic")?;
+
+                assert!(
+                    pane_size_rx.changed().await.is_err(),
+                    "watch channel should close once AppReceiver is dropped"
+                );
+                assert!(
+                    ui_sender_rx.changed().await.is_err(),
+                    "UISender subscriber should also observe channel closure"
+                );
+
+                Ok::<(), Error>(())
+            })
+            .await
     }
 }

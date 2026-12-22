@@ -540,12 +540,7 @@ impl ChildHandle {
 
         let command = portable_pty::CommandBuilder::from(command);
         let pty_system = native_pty_system();
-        let size = portable_pty::PtySize {
-            rows: size.rows,
-            cols: size.cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
+        let size = portable_pty::PtySize::from(size);
         let pair = pty_system
             .openpty(size)
             .map_err(|err| match err.downcast() {
@@ -866,7 +861,7 @@ impl ChildHandle {
         &mut self,
         pid: libc::pid_t,
         deadline: Option<tokio::time::Instant>,
-        command_rx: &mut mpsc::Receiver<ChildCommand>,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
         command_rx_open: &mut bool,
     ) -> ChildExit {
         if !self.should_wait_for_process_group_after_child_exit() {
@@ -884,7 +879,7 @@ impl ChildHandle {
                                     self.kill_process_group(pid);
                                     return ChildExit::Killed;
                                 }
-                                Some(ChildCommand::Shutdown(_)) => {}
+                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
                                 None => *command_rx_open = false,
                             }
                         }
@@ -905,7 +900,7 @@ impl ChildHandle {
                                     self.kill_process_group(pid);
                                     return ChildExit::Killed;
                                 }
-                                Some(ChildCommand::Shutdown(_)) => {}
+                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
                                 None => *command_rx_open = false,
                             }
                         }
@@ -922,7 +917,7 @@ impl ChildHandle {
     pub(super) async fn wait_for_remaining_descendants_exit(
         &mut self,
         deadline: Option<tokio::time::Instant>,
-        command_rx: &mut mpsc::Receiver<ChildCommand>,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
         command_rx_open: &mut bool,
     ) -> ChildExit {
         while self.has_running_descendants() {
@@ -936,7 +931,7 @@ impl ChildHandle {
                                     self.kill_remaining_descendants();
                                     return ChildExit::Killed;
                                 }
-                                Some(ChildCommand::Shutdown(_)) => {}
+                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
                                 None => *command_rx_open = false,
                             }
                         }
@@ -957,7 +952,7 @@ impl ChildHandle {
                                     self.kill_remaining_descendants();
                                     return ChildExit::Killed;
                                 }
-                                Some(ChildCommand::Shutdown(_)) => {}
+                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
                                 None => *command_rx_open = false,
                             }
                         }
@@ -1057,7 +1052,7 @@ impl ChildHandle {
     pub(super) async fn wait_for_job_exit(
         &mut self,
         deadline: Option<tokio::time::Instant>,
-        command_rx: &mut mpsc::Receiver<ChildCommand>,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
         command_rx_open: &mut bool,
     ) -> ChildExit {
         // PID snapshots are only a fallback for runners where Job Object
@@ -1084,7 +1079,7 @@ impl ChildHandle {
                             self.terminate_windows_process_tree();
                             return ChildExit::Killed;
                         }
-                        Some(ChildCommand::Shutdown(_)) => {}
+                        Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
                         None => *command_rx_open = false,
                     }
                 }

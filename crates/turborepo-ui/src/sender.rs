@@ -75,6 +75,12 @@ impl UISender {
             UISender::Tui(sender) => sender.pane_size().await,
         }
     }
+
+    pub fn subscribe_pane_size(&self) -> tokio::sync::watch::Receiver<Option<PaneSize>> {
+        match self {
+            UISender::Tui(sender) => sender.subscribe_pane_size(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

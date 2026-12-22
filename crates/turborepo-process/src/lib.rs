@@ -30,7 +30,7 @@ pub use command::Command;
 /// Kill-on-close process tree containment, shared with setup's installers.
 #[cfg(windows)]
 pub use job_object::JobObject;
-use tokio::task::JoinSet;
+use tokio::{sync::watch, task::JoinSet};
 use tracing::{debug, trace};
 use turborepo_task_id::TaskId;
 
@@ -158,6 +158,7 @@ impl ContainedChild {
 #[derive(Debug, Clone)]
 pub struct ProcessManager {
     state: Arc<Mutex<ProcessManagerInner>>,
+    closed: watch::Sender<bool>,
     use_pty: bool,
     // Captured before the TUI may put stdout in raw mode. Reapply it to child
     // PTYs so task processes do not inherit TUI-specific terminal settings.
@@ -180,7 +181,7 @@ enum CloseMode {
     Wait,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtySize {
     rows: u16,
     cols: u16,
@@ -195,12 +196,14 @@ impl ProcessManager {
 
     pub fn new(use_pty: bool) -> Self {
         debug!("spawning children with pty: {use_pty}");
+        let (closed, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessManagerInner {
                 is_closing: false,
                 children: HashMap::new(),
                 size: None,
             })),
+            closed,
             use_pty,
             #[cfg(unix)]
             pty_termios: use_pty.then(capture_stdout_termios).flatten(),
@@ -379,6 +382,7 @@ impl ProcessManager {
         {
             let mut lock = self.lock_state();
             lock.is_closing = true;
+            self.closed.send_replace(true);
 
             for child in lock.children.values().flatten() {
                 // Mark each child as closing so it knows this is a shutdown, not a restart.
@@ -413,8 +417,27 @@ impl ProcessManager {
         }
     }
 
+    /// Wait until the process manager starts closing.
+    pub async fn wait_closed(&self) {
+        let mut rx = self.closed.subscribe();
+        let _ = rx.wait_for(|closed| *closed).await;
+    }
+
     pub fn set_pty_size(&self, rows: u16, cols: u16) {
-        self.lock_state().size = Some(PtySize { rows, cols });
+        let size = PtySize::new(rows, cols);
+        let mut lock = self.lock_state();
+        if lock.size == Some(size) {
+            return;
+        }
+        lock.size = Some(size);
+
+        if self.use_pty && !lock.is_closing {
+            for child in lock.children.values().flatten() {
+                if !child.has_exited() {
+                    child.resize(size.rows, size.cols);
+                }
+            }
+        }
     }
 
     pub fn is_closing(&self) -> bool {
@@ -439,10 +462,28 @@ impl ProcessManagerInner {
 }
 
 impl PtySize {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            rows: rows.max(1),
+            cols: cols.max(1),
+        }
+    }
+
     fn from_tty() -> Option<Self> {
         console::Term::stdout()
             .size_checked()
-            .map(|(rows, cols)| Self { rows, cols })
+            .map(|(rows, cols)| Self::new(rows, cols))
+    }
+}
+
+impl From<PtySize> for portable_pty::PtySize {
+    fn from(size: PtySize) -> Self {
+        Self {
+            rows: size.rows,
+            cols: size.cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
     }
 }
 
@@ -912,5 +953,218 @@ mod test {
 
         assert_eq!(exit, Some(ChildExit::Finished(Some(0))));
         wait_for_process_to_exit(worker_pid).await;
+    }
+
+    #[cfg(unix)]
+    struct OutputBuffer {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        updates: watch::Sender<usize>,
+    }
+
+    #[cfg(unix)]
+    impl OutputBuffer {
+        fn new() -> (Self, OutputReader) {
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let (updates_tx, updates_rx) = watch::channel(0);
+            (
+                Self {
+                    bytes: bytes.clone(),
+                    updates: updates_tx,
+                },
+                OutputReader {
+                    bytes,
+                    updates: updates_rx,
+                },
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    impl io::Write for OutputBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            self.updates.send_modify(|count| *count += 1);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    struct OutputReader {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        updates: watch::Receiver<usize>,
+    }
+
+    #[cfg(unix)]
+    impl OutputReader {
+        fn snapshot(&self) -> String {
+            String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+        }
+
+        async fn wait_for(&self, needle: &str, timeout: Duration) -> String {
+            let mut rx = self.updates.clone();
+            let output = tokio::time::timeout(timeout, async {
+                loop {
+                    rx.borrow_and_update();
+                    let output = self.snapshot();
+                    if output.contains(needle) {
+                        return output;
+                    }
+                    if rx.changed().await.is_err() {
+                        return self.snapshot();
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for {needle:?}; output so far:\n{}",
+                    self.snapshot()
+                )
+            });
+            assert!(
+                output.contains(needle),
+                "output ended before {needle:?}; output:\n{output}"
+            );
+            output
+        }
+    }
+
+    #[test]
+    fn test_pty_size_clamps_zero_dimensions() {
+        assert_eq!(PtySize::new(0, 0), PtySize::new(1, 1));
+        assert_eq!(PtySize::new(0, 80), PtySize::new(1, 80));
+        assert_eq!(PtySize::new(24, 0), PtySize::new(24, 1));
+        let converted = portable_pty::PtySize::from(PtySize::new(0, 0));
+        assert_eq!(
+            (
+                converted.rows,
+                converted.cols,
+                converted.pixel_width,
+                converted.pixel_height
+            ),
+            (1, 1, 0, 0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_process_manager_set_pty_size_resizes_running_and_future_children() {
+        let manager = ProcessManager::new(true);
+        manager.set_pty_size(24, 80);
+
+        let first_task_id = TaskId::new("test-pkg", "first").into_owned();
+        let mut first_child = manager
+            .spawn(
+                get_script_command("pty_resize.js"),
+                Duration::from_secs(2),
+                first_task_id.clone(),
+            )
+            .unwrap()
+            .unwrap();
+        let (mut first_writer, first_reader) = OutputBuffer::new();
+        let first_output_task = tokio::spawn(async move {
+            first_child
+                .wait_with_piped_outputs(&mut first_writer)
+                .await
+                .unwrap()
+        });
+
+        first_reader
+            .wait_for("ready", Duration::from_secs(10))
+            .await;
+        assert!(
+            first_reader.snapshot().contains("init:24x80"),
+            "missing initial size:\n{}",
+            first_reader.snapshot()
+        );
+
+        manager.set_pty_size(24, 80);
+        manager.set_pty_size(35, 110);
+        first_reader
+            .wait_for("resize:35x110", Duration::from_secs(5))
+            .await;
+
+        // Release the first PTY child and its PtyTestGuard before spawning a
+        // second PTY child under the test lock.
+        manager.stop_tasks(&[first_task_id]).await;
+        let first_exit = tokio::time::timeout(Duration::from_secs(5), first_output_task)
+            .await
+            .expect("timed out waiting for first PTY child")
+            .unwrap();
+        assert_eq!(first_exit, STOPPED_EXIT);
+
+        let first_output = first_reader.snapshot();
+        assert_eq!(
+            first_output.matches("resize:").count(),
+            1,
+            "duplicate size update should not emit extra resize:\n{first_output}"
+        );
+
+        let second_task_id = TaskId::new("test-pkg", "second").into_owned();
+        let mut second_child = manager
+            .spawn(
+                get_script_command("pty_resize.js"),
+                Duration::from_secs(2),
+                second_task_id,
+            )
+            .unwrap()
+            .unwrap();
+        let (mut second_writer, second_reader) = OutputBuffer::new();
+        let second_output_task = tokio::spawn(async move {
+            second_child
+                .wait_with_piped_outputs(&mut second_writer)
+                .await
+                .unwrap()
+        });
+
+        second_reader
+            .wait_for("ready", Duration::from_secs(10))
+            .await;
+        let second_output = second_reader.snapshot();
+        assert!(
+            second_output.contains("init:35x110"),
+            "future child should start with updated size:\n{second_output}"
+        );
+        assert!(
+            !second_output.contains("resize:"),
+            "future child should not observe resize before another update:\n{second_output}"
+        );
+
+        manager.stop().await;
+        let second_exit = tokio::time::timeout(Duration::from_secs(5), second_output_task)
+            .await
+            .expect("timed out waiting for second PTY child")
+            .unwrap();
+        assert_eq!(second_exit, STOPPED_EXIT);
+    }
+
+    #[tokio::test]
+    async fn test_process_manager_wait_closed_wakes_on_stop() {
+        let manager = ProcessManager::new(false);
+
+        let wait_before = manager.wait_closed();
+        tokio::pin!(wait_before);
+        assert!(
+            futures::poll!(wait_before.as_mut()).is_pending(),
+            "wait_closed should remain pending before stop"
+        );
+
+        let stop_manager = manager.clone();
+        let stop_task = tokio::spawn(async move {
+            stop_manager.stop().await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), wait_before)
+            .await
+            .expect("wait_closed should wake when stop starts");
+        stop_task.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), manager.wait_closed())
+            .await
+            .expect("wait_closed should return immediately after stop");
     }
 }
