@@ -20,9 +20,10 @@
 //! Only when an import is not provided by a listed module (older `go.mod`
 //! files), a minimal version selection over the module graph (`go.mod` files of
 //! the module cache) runs once per context, without graph pruning.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -176,6 +177,20 @@ pub struct Vendor {
     pub packages: HashMap<String, (String, String)>,
 }
 
+/// Where a `replace` directive was written. `go.work` rules override module
+/// rules. Within one scope an exact version matches before a wildcard.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReplaceScope {
+    /// A `replace` in `go.work`.
+    Work,
+    /// A `replace` in a module `go.mod`.
+    Module,
+}
+
+/// Modules and replacement directives aggregated from one workspace.
+const MAX_WORKSPACE_MODULES: usize = 4_096;
+const MAX_WORKSPACE_REPLACES: usize = 16_384;
+
 /// A resolution context: a main module or a workspace.
 #[derive(Debug)]
 pub struct Ctx {
@@ -185,9 +200,9 @@ pub struct Ctx {
     pub main: Vec<ModuleDir>,
     /// Required versions (highest across main modules).
     pub requires: HashMap<String, String>,
-    /// Replacements with the directory local targets are relative to; `go.work`
-    /// ones first.
-    pub replaces: Vec<(GoReplace, PathBuf)>,
+    /// Replacements with the directory local targets are relative to, and
+    /// whether the directive came from `go.work` or a module `go.mod`.
+    pub replaces: Vec<(GoReplace, PathBuf, ReplaceScope)>,
     /// Excluded versions.
     pub excludes: Vec<(String, String)>,
     /// Vendoring, if active.
@@ -217,16 +232,19 @@ impl Ctx {
 
     /// Directories of local `replace` targets.
     pub fn local_replace_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.replaces.iter().filter_map(|(r, base)| match &r.new {
-            ReplaceTarget::Local(d) => Some(normalize(&base.join(d))),
-            ReplaceTarget::Module { .. } => None,
-        })
+        self.replaces
+            .iter()
+            .filter_map(|(r, base, _)| match &r.new {
+                ReplaceTarget::Local(d) => Some(normalize(&base.join(d))),
+                ReplaceTarget::Module { .. } => None,
+            })
     }
 
     fn replacement(&self, path: &str, version: &str) -> Option<(&ReplaceTarget, &Path)> {
-        let find = |exact: bool| {
-            self.replaces.iter().find(|(r, _)| {
-                r.old == path
+        let find = |scope: ReplaceScope, exact: bool| {
+            self.replaces.iter().find(|(r, _, s)| {
+                *s == scope
+                    && r.old == path
                     && if exact {
                         r.old_version.as_deref() == Some(version)
                     } else {
@@ -234,9 +252,13 @@ impl Ctx {
                     }
             })
         };
-        find(true)
-            .or_else(|| find(false))
-            .map(|(r, b)| (&r.new, b.as_path()))
+        // Workspace rules first, exact then wildcard, then module rules the same way.
+        // A `go.work` wildcard therefore overrides a module exact-version rule.
+        find(ReplaceScope::Work, true)
+            .or_else(|| find(ReplaceScope::Work, false))
+            .or_else(|| find(ReplaceScope::Module, true))
+            .or_else(|| find(ReplaceScope::Module, false))
+            .map(|(r, b, _)| (&r.new, b.as_path()))
     }
 
     /// The directory of `module@version` after replacement, with its `go.mod`
@@ -594,7 +616,8 @@ pub fn module_ctx(fs: &DirCache, root: &Path, vendor: VendorMode, modcache: &Pat
     let replaces = gm
         .replaces
         .iter()
-        .map(|r| (r.clone(), root.to_path_buf()))
+        .take(MAX_WORKSPACE_REPLACES)
+        .map(|r| (r.clone(), root.to_path_buf(), ReplaceScope::Module))
         .collect();
     let mut manifests = Vec::new();
     let go_sum = root.join("go.sum");
@@ -636,21 +659,36 @@ pub fn work_ctx(fs: &DirCache, go_work: &Path, vendor: VendorMode, modcache: &Pa
     let w = read_go_work(fs, go_work).unwrap_or_default();
     let mut main = Vec::new();
     let mut requires: HashMap<String, String> = HashMap::new();
-    let mut replaces: Vec<(GoReplace, PathBuf)> = w
-        .replaces
-        .iter()
-        .map(|r| (r.clone(), root.clone()))
-        .collect();
+    let mut replaces: Vec<(GoReplace, PathBuf, ReplaceScope)> = Vec::new();
+    for r in &w.replaces {
+        if replaces.len() >= MAX_WORKSPACE_REPLACES {
+            break;
+        }
+        replaces.push((r.clone(), root.clone(), ReplaceScope::Work));
+    }
     let mut excludes = Vec::new();
     let mut sum_files = Vec::new();
     // The `go.mod` of every workspace module: the build list is the union of their
     // requirements, so each is an input of every file of the workspace.
     let mut mod_files = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut parsed: HashMap<PathBuf, GoMod> = HashMap::new();
     for u in &w.uses {
+        if main.len() >= MAX_WORKSPACE_MODULES || replaces.len() >= MAX_WORKSPACE_REPLACES {
+            break;
+        }
         let dir = normalize(&root.join(u));
-        let gm = read_go_mod(fs, &dir.join("go.mod")).unwrap_or_default();
-        if fs.is_file(&dir.join("go.mod")) {
-            mod_files.push(dir.join("go.mod"));
+        // The same directory written twice must not clone its replacements again.
+        if !seen_dirs.insert(dir.clone()) {
+            continue;
+        }
+        let mod_path = dir.join("go.mod");
+        let gm = parsed
+            .entry(mod_path.clone())
+            .or_insert_with(|| read_go_mod(fs, &mod_path).unwrap_or_default())
+            .clone();
+        if fs.is_file(&mod_path) {
+            mod_files.push(mod_path);
         }
         local_replace_manifests(fs, &gm.replaces, &dir, &mut mod_files);
         for r in &gm.requires {
@@ -659,7 +697,12 @@ pub fn work_ctx(fs: &DirCache, go_work: &Path, vendor: VendorMode, modcache: &Pa
                 *e = r.version.clone();
             }
         }
-        replaces.extend(gm.replaces.iter().map(|r| (r.clone(), dir.clone())));
+        for r in &gm.replaces {
+            if replaces.len() >= MAX_WORKSPACE_REPLACES {
+                break;
+            }
+            replaces.push((r.clone(), dir.clone(), ReplaceScope::Module));
+        }
         excludes.extend(gm.excludes.iter().cloned());
         let s = dir.join("go.sum");
         if fs.is_file(&s) {

@@ -53,7 +53,8 @@
 //! to hand to those consumers alone.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     io,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -483,6 +484,13 @@ pub fn exists(p: &Path) -> bool {
     }
 }
 
+/// One identity for a directory a walk may enter. Symlink aliases of the same
+/// directory share it, so a fan-out of links is not a fan-out of visits. A
+/// missing path keeps its normalized spelling.
+pub fn dir_identity(p: &Path) -> PathBuf {
+    realpath(p).unwrap_or_else(|| normalize(p))
+}
+
 /// The real path of `p` (every symlinked component resolved, as
 /// `fs.realpathSync` does), or `None` if `p` does not exist. With a recording
 /// cache the existence check is recorded, so creating the path later is seen;
@@ -580,11 +588,12 @@ fn entries(dir: &Path) -> Option<Vec<Entry>> {
             .filter_map(Result::ok)
             .map(|e| {
                 let t = e.file_type().ok();
-                Entry {
-                    path: e.path(),
-                    dir: t.is_some_and(|t| t.is_dir()),
-                    link: t.is_some_and(|t| t.is_symlink()),
-                }
+                let link = t.is_some_and(|t| t.is_symlink());
+                // `file_type` does not follow a link. A link to a directory is a
+                // directory for the walk, as it is when the listing comes from the cache.
+                let path = e.path();
+                let dir = t.is_some_and(|t| t.is_dir()) || (link && path.is_dir());
+                Entry { path, dir, link }
             })
             .collect(),
     };
@@ -595,6 +604,13 @@ fn entries(dir: &Path) -> Option<Vec<Entry>> {
 /// The entries of directory `dir` as `(path, is_dir)`, sorted by path; `None`
 /// if it cannot be listed.
 pub fn read_dir(dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
+    read_dir_links(dir).map(|es| es.into_iter().map(|(p, d, _)| (p, d)).collect())
+}
+
+/// [`read_dir`] plus whether each entry is itself a symbolic link. A walk that
+/// must not expand directory-symlink aliases uses the flag. It does not follow
+/// the link.
+pub fn read_dir_links(dir: &Path) -> Option<Vec<(PathBuf, bool, bool)>> {
     if active_for(dir).is_err() {
         return None;
     }
@@ -604,7 +620,7 @@ pub fn read_dir(dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
     for e in es.iter().filter(|e| e.link) {
         asked(&e.path);
     }
-    Some(es.into_iter().map(|e| (e.path, e.dir)).collect())
+    Some(es.into_iter().map(|e| (e.path, e.dir, e.link)).collect())
 }
 
 /// `is_file`, `is_dir` and `exists` through this module, as methods.
@@ -629,8 +645,93 @@ impl PathFsx for Path {
     }
 }
 
-/// Maximum walk depth.
+/// Maximum walk depth. Depth does not bound a wide tree or a diamond of
+/// directory aliases, so walks also keep a directory budget and the canonical
+/// directories already entered.
 const MAX_DEPTH: usize = 64;
+
+/// Distinct directories one walk may enter. Past this the walk stops and
+/// [`walk_truncated`] is set. A real repository is far under this. An alias
+/// diamond is not.
+const MAX_WALK_DIRS: usize = 100_000;
+
+thread_local! {
+    static WALK_TRUNC: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a walk on this thread stopped because [`MAX_WALK_DIRS`] was spent.
+/// Clears the flag.
+pub fn walk_truncated() -> bool {
+    WALK_TRUNC.with(|t| t.replace(false))
+}
+
+/// The physical directory `p` names: every symlink resolved, or `p` normalized
+/// when it cannot be resolved. Walks use this to reject a cycle on the active
+/// path and to enter a repeated target once.
+pub fn canonical_dir(p: &Path) -> PathBuf {
+    match active() {
+        Some(fs) => {
+            let real = fs.canonicalize(p);
+            if real.path.as_os_str().is_empty() {
+                normalize(p)
+            } else {
+                real.path
+            }
+        }
+        None => std::fs::canonicalize(p).unwrap_or_else(|_| normalize(p)),
+    }
+}
+
+/// Canonical directories of one walk.
+struct WalkCx {
+    /// Active path, root first. A link back onto this path is a cycle.
+    stack: Vec<PathBuf>,
+    /// Physical directories already entered. Used when each physical tree
+    /// should be visited once ([`walk_files`], [`walk_dirs`]).
+    seen: HashSet<PathBuf>,
+    dirs: usize,
+    truncated: bool,
+    dedupe: bool,
+}
+
+impl WalkCx {
+    fn new(dedupe: bool) -> Self {
+        Self {
+            stack: Vec::new(),
+            seen: HashSet::new(),
+            dirs: 0,
+            truncated: false,
+            dedupe,
+        }
+    }
+
+    /// Enters `dir` unless it is a cycle, a repeated physical target, or past
+    /// the directory budget. The caller pops the stack when it leaves `dir`.
+    fn enter(&mut self, dir: &Path) -> bool {
+        if self.truncated {
+            return false;
+        }
+        let id = canonical_dir(dir);
+        if self.stack.iter().any(|p| p == &id) {
+            return false;
+        }
+        if self.dedupe && !self.seen.insert(id.clone()) {
+            return false;
+        }
+        if self.dirs >= MAX_WALK_DIRS {
+            self.truncated = true;
+            WALK_TRUNC.with(|t| t.set(true));
+            return false;
+        }
+        self.dirs += 1;
+        self.stack.push(id);
+        true
+    }
+
+    fn leave(&mut self) {
+        self.stack.pop();
+    }
+}
 
 /// Directory names never walked.
 pub fn skip_dir(name: &str) -> bool {
@@ -730,67 +831,647 @@ fn name_of(p: &Path) -> std::borrow::Cow<'_, str> {
 /// directory is followed, as before; a listing does not go through one, so the
 /// link is asked about and every directory behind it is logged by its own
 /// entries ([`listed_behind`]).
-pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) {
+/// Calls `f` for every file under `root`, skipping [`skip_dir`]s. Returns
+/// whether the walk was complete (`false` when the replay budget or depth
+/// stopped it early).
+pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
     if active_for(root).is_err() {
-        return;
+        return true;
     }
     listed(root, "**");
-    walk(root, 0, false, f);
+    !walk(root, 0, false, &mut Entered::new(), &mut Vec::new(), f)
 }
 
-fn walk(dir: &Path, depth: usize, linked: bool, f: &mut dyn FnMut(&Path)) {
+fn walk(
+    dir: &Path,
+    depth: usize,
+    linked: bool,
+    entered: &mut Entered,
+    stack: &mut Vec<PathBuf>,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     if depth > MAX_DEPTH {
-        return;
+        return true;
     }
+    // A link back to a directory already on this route is a cycle. Sibling
+    // aliases are not: they are skipped by [`enters`] and spelled by [`replay`].
+    let id = canonical_dir(dir);
+    if stack.iter().any(|p| p == &id) {
+        return true;
+    }
+    stack.push(id);
+    let truncated = walk_at(dir, depth, linked, entered, stack, f);
+    stack.pop();
+    truncated
+}
+
+fn walk_at(
+    dir: &Path,
+    depth: usize,
+    linked: bool,
+    entered: &mut Entered,
+    stack: &mut Vec<PathBuf>,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     if linked {
         listed_behind(dir);
     }
     let Some(entries) = entries(dir) else {
-        return;
+        return false;
     };
+    let mut truncated = false;
     for e in entries {
         if e.link {
             asked(&e.path);
         }
         if e.dir {
-            if !skip_dir(&name_of(&e.path)) {
-                walk(&e.path, depth + 1, linked || e.link, f);
+            if skip_dir(&name_of(&e.path)) {
+                continue;
+            }
+            match enters(&e, depth + 1, entered) {
+                Enter::Walk(key) => {
+                    if walk(&e.path, depth + 1, linked || e.link, entered, stack, f) {
+                        entered.mark_truncated(&key);
+                        truncated = true;
+                    }
+                }
+                Enter::Skip {
+                    truncated: short,
+                    alias,
+                } => {
+                    if alias {
+                        truncated |= replay(&e.path, depth + 1, false, stack, f);
+                    }
+                    truncated |= short;
+                }
             }
         } else {
             f(&e.path);
         }
     }
+    truncated
+}
+
+/// How a walk last entered a directory: the depth it was walked at, and whether
+/// the depth limit cut that walk short.
+#[derive(Clone, Copy)]
+struct Walked {
+    depth: usize,
+    truncated: bool,
+}
+
+/// The directories a walk has entered ([`enters`]): plain names by their path,
+/// and link targets by the real directory behind the link.
+#[derive(Default)]
+struct Entered {
+    plain: HashMap<PathBuf, Walked>,
+    links: HashMap<PathBuf, Walked>,
+}
+
+impl Entered {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark_truncated(&mut self, key: &WalkKey) {
+        match key {
+            WalkKey::Plain(path) => {
+                if let Some(w) = self.plain.get_mut(path) {
+                    w.truncated = true;
+                }
+            }
+            WalkKey::Link(path) => {
+                if let Some(w) = self.links.get_mut(path) {
+                    w.truncated = true;
+                }
+            }
+        }
+    }
+}
+
+enum WalkKey {
+    Plain(PathBuf),
+    Link(PathBuf),
+}
+
+enum Enter {
+    Walk(WalkKey),
+    Skip { truncated: bool, alias: bool },
+}
+
+/// Whether a walk enters the directory of `e`, `depth` being the depth that
+/// directory has in the walk (one below the depth of `e`'s directory).
+///
+/// A plain name is a directory of the tree the walk is of, and one route
+/// reaches it: it is always entered. A directory a link route reached first is
+/// still the tree's own, and dropping it would lose what only its own path
+/// names (`packages/foo` is the package a workspace is discovered by, however
+/// many aliases lead to it).
+///
+/// A symbolic link is another name for a directory the walk may reach by more
+/// than one route: an acyclic graph of aliases is compact, and walking every
+/// route to it costs exponential time and retains every route's path. The walk
+/// follows one alias route to each real directory at each depth: a link is
+/// skipped once the walk has followed another link to the same target from the
+/// same depth or a deeper one, so it costs one traversal per real directory per
+/// depth rather than one per route to it. Each depth keeps its own route,
+/// because a consumer of the walk filters the paths it is handed by their
+/// spelling: a project that leaves `**\/fixtures\/**` out of its tests still
+/// finds the spec a link below `fixtures` reaches when the same directory is
+/// linked from `src/lib`. A matching alias path is still reported when its
+/// target's own path was walked first, since a workspace glob can match only
+/// the alias and not the real path (`packages/ui` -> `packages/_shared/ui`).
+/// Entries are sorted, so the same route is the one kept on every machine.
+///
+/// A skipped route still spells the ordinary entries of the directory it names
+/// ([`replay`]): two links at one depth are two spellings of one file, and a
+/// consumer's filter can tell them apart.
+///
+/// A route [`MAX_DEPTH`] stops before it walks anything claims no directory.
+/// When a directory was walked with little remaining depth, a shallower route
+/// walks it again: the deep walk could not reach its deeper descendants. Depths
+/// only ever go down for a target, so a target is walked at most [`MAX_DEPTH`]
+/// times.
+fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
+    if depth > MAX_DEPTH {
+        return Enter::Skip {
+            truncated: true,
+            alias: false,
+        };
+    }
+    if !e.link {
+        if let Some(prev) = entered.plain.get(&e.path)
+            && depth >= prev.depth
+        {
+            return Enter::Skip {
+                truncated: prev.truncated,
+                alias: false,
+            };
+        }
+        entered.plain.insert(
+            e.path.clone(),
+            Walked {
+                depth,
+                truncated: false,
+            },
+        );
+        return Enter::Walk(WalkKey::Plain(e.path.clone()));
+    }
+    let Some(fs) = active() else {
+        let real = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
+        if let Some(prev) = entered.links.get(&real)
+            && depth >= prev.depth
+        {
+            return Enter::Skip {
+                truncated: prev.truncated,
+                alias: true,
+            };
+        }
+        entered.links.insert(
+            real.clone(),
+            Walked {
+                depth,
+                truncated: false,
+            },
+        );
+        return Enter::Walk(WalkKey::Link(real));
+    };
+    let real = fs.canonicalize(&e.path);
+    if let Some(prev) = entered.links.get(&real.path)
+        && depth >= prev.depth
+    {
+        // Where this link leads decides that this is a second route to a target
+        // already walked from this depth or a deeper one.
+        crossed(&real.links);
+        return Enter::Skip {
+            truncated: prev.truncated,
+            alias: true,
+        };
+    }
+    entered.links.insert(
+        real.path.clone(),
+        Walked {
+            depth,
+            truncated: false,
+        },
+    );
+    Enter::Walk(WalkKey::Link(real.path))
+}
+
+/// How many routes through one canonical directory may credit its entries to
+/// a replay's budget. Sibling fanout up to this many routes stays complete;
+/// repeated fanout beyond it spends the budget instead of growing unboundedly.
+const MAX_REPLAY_VISITS: u16 = 5;
+
+struct ReplayBudget {
+    /// Canonical directories whose entries were credited to this replay, and
+    /// how many times (up to two routes may credit a shared directory).
+    counted: std::collections::HashMap<PathBuf, u16>,
+    budget: usize,
+}
+
+/// The real directory behind `path`, for the replay budget.
+fn real_dir(path: &Path) -> PathBuf {
+    match active_for(path) {
+        Ok(Some(fs)) => turborepo_trace_core::record::pause(|| fs.canonicalize(path).path),
+        _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Reports the entries a route the walk skipped ([`Enter::Skip`]) leads to,
+/// spelled the way that route spells them: the files of the directory it names
+/// and of the directories below them, and, with `dirs` (a walk of directories),
+/// those directories themselves. They are what an include or exclude filter of
+/// a consumer can tell from the route the walk kept (`src/a/shared` and
+/// `src/b/shared` are one directory and two spellings).
+///
+/// A link below the directory is reported as a directory of the walk, so a
+/// consumer that matches its path (a workspace glob, a project's `testDir`)
+/// still sees it. Replay also follows nested links to spell their descendants:
+/// a lexical exclusion can reject the route the walk kept while still matching
+/// the skipped alias path. The replay has one work budget keyed by canonical
+/// directories (ordinary children included): each distinct real directory
+/// contributes its entries, and every followed link spends one. Sibling fanout
+/// at one directory therefore costs no more than its input entries, while
+/// repeated fanout through links or ordinary children cannot multiply routes
+/// exponentially. A link the budget cannot follow marks the replay truncated.
+fn replay(
+    dir: &Path,
+    depth: usize,
+    dirs: bool,
+    stack: &[PathBuf],
+    f: &mut dyn FnMut(&Path),
+) -> bool {
+    // The walk's active path is already a cycle for this replay. A skipped alias
+    // that leads back there must not spell the tree again.
+    let mut ancestors: HashSet<PathBuf> = stack.iter().cloned().collect();
+    let mut budget = ReplayBudget {
+        counted: std::collections::HashMap::new(),
+        budget: 0,
+    };
+    let key = real_dir(dir);
+    replay_inner(dir, depth, dirs, &key, &mut budget, &mut ancestors, f)
+}
+
+fn replay_inner(
+    dir: &Path,
+    depth: usize,
+    dirs: bool,
+    key: &Path,
+    budget: &mut ReplayBudget,
+    ancestors: &mut HashSet<PathBuf>,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    if !ancestors.insert(canonical_dir(dir)) {
+        return true;
+    }
+    listed_behind(dir);
+    let Some(entries) = entries(dir) else {
+        return false;
+    };
+    let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
+    // Every canonical directory may credit its entries on a bounded number of
+    // routes: a sibling fanout at one directory stays complete, while repeated
+    // fanout across many levels still drains the budget instead of multiplying
+    // routes without bound.
+    if *visits < MAX_REPLAY_VISITS {
+        *visits += 1;
+        budget.budget = budget.budget.saturating_add(entries.len());
+    }
+    let mut truncated = false;
+    for e in entries {
+        if e.link {
+            asked(&e.path);
+        }
+        if e.dir {
+            if skip_dir(&name_of(&e.path)) {
+                continue;
+            }
+            if dirs {
+                f(&e.path);
+            }
+            if e.link {
+                if budget.budget == 0 {
+                    truncated = true;
+                    continue;
+                }
+                let real = real_dir(&e.path);
+                if ancestors.contains(&canonical_dir(&e.path)) {
+                    truncated = true;
+                    continue;
+                }
+                let mut branch = ancestors.clone();
+                budget.budget -= 1;
+                truncated |= replay_inner(&e.path, depth + 1, dirs, &real, budget, &mut branch, f);
+                continue;
+            }
+            let child_key = key.join(name_of(&e.path).as_ref());
+            truncated |= replay_inner(&e.path, depth + 1, dirs, &child_key, budget, ancestors, f);
+        } else if !dirs {
+            f(&e.path);
+        }
+    }
+    truncated
 }
 
 /// Calls `f` for every directory under `root` (including `root`), skipping
-/// [`skip_dir`]s. Logged like [`walk_files`].
-pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
+/// [`skip_dir`]s. Logged like [`walk_files`]. Returns whether the walk was
+/// complete (`false` when the replay budget or depth stopped it early).
+pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
     if !is_dir(root) {
-        return;
+        return true;
     }
     listed(root, "**");
-    walk_dirs_inner(root, 0, false, f);
+    !walk_dirs_inner(root, 0, false, &mut Entered::new(), &mut Vec::new(), f)
 }
 
-fn walk_dirs_inner(dir: &Path, depth: usize, linked: bool, f: &mut dyn FnMut(&Path)) {
+fn walk_dirs_inner(
+    dir: &Path,
+    depth: usize,
+    linked: bool,
+    entered: &mut Entered,
+    stack: &mut Vec<PathBuf>,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     if depth > MAX_DEPTH {
-        return;
+        return true;
     }
+    let id = canonical_dir(dir);
+    if stack.iter().any(|p| p == &id) {
+        return true;
+    }
+    stack.push(id);
+    let truncated = walk_dirs_at(dir, depth, linked, entered, stack, f);
+    stack.pop();
+    truncated
+}
+
+fn walk_dirs_at(
+    dir: &Path,
+    depth: usize,
+    linked: bool,
+    entered: &mut Entered,
+    stack: &mut Vec<PathBuf>,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     f(dir);
     if linked {
         listed_behind(dir);
     }
     let Some(entries) = entries(dir) else {
-        return;
+        return false;
     };
+    let mut truncated = false;
     for e in entries {
         if e.link {
             asked(&e.path);
         }
-        if e.dir && !skip_dir(&name_of(&e.path)) {
-            walk_dirs_inner(&e.path, depth + 1, linked || e.link, f);
+        if e.dir {
+            if skip_dir(&name_of(&e.path)) {
+                continue;
+            }
+            match enters(&e, depth + 1, entered) {
+                Enter::Walk(key) => {
+                    if walk_dirs_inner(&e.path, depth + 1, linked || e.link, entered, stack, f) {
+                        entered.mark_truncated(&key);
+                        truncated = true;
+                    }
+                }
+                Enter::Skip {
+                    truncated: short,
+                    alias,
+                } => {
+                    // An alias directory the walk already reached under another
+                    // name still gets its own directory callback, and the ordinary
+                    // directories below it: workspace and framework discovery
+                    // match paths, and a glob may match only this alias
+                    // (`packages/ui` -> `packages/_shared/ui`).
+                    if alias {
+                        f(&e.path);
+                        truncated |= replay(&e.path, depth + 1, true, stack, f);
+                    }
+                    truncated |= short;
+                }
+            }
         }
     }
+    truncated
+}
+
+/// Calls `f` for every real directory under `root` without following symbolic
+/// links, skipping [`skip_dir`]s. Bounded by the real tree; a conservative
+/// fallback when a bounded walk is incomplete.
+pub fn walk_real_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
+    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        f(dir);
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir && !e.link && !skip_dir(&name_of(&e.path)) {
+                go(&e.path, depth + 1, f);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    go(root, 0, f);
+}
+
+/// How a deduplicated recovery walk's filters see a directory path: its
+/// traversal priority `rank` and an exact `state` key for the route's filter
+/// state.
+///
+/// Two routes to one canonical directory are deduplicated only when their
+/// filter states agree. A scalar rank alone is not enough: an excluded route
+/// and an accepted route can have the same rank while an include or exclude
+/// pattern treats their descendant paths differently (a filename-specific
+/// regex exclusion, for example). Intersecting their state keys preserves
+/// both routes while still collapsing routes the filters cannot tell apart.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RouteFilter {
+    /// A route revisits a canonical directory and filter state only when its
+    /// rank is higher than the rank already walked.
+    pub rank: usize,
+    /// The exact filter state of the route's path.
+    pub state: Vec<u64>,
+}
+
+impl RouteFilter {
+    /// A route with an explicit rank and filter state.
+    pub fn new(rank: usize, state: Vec<u64>) -> Self {
+        Self { rank, state }
+    }
+
+    /// A route whose filters do not depend on the path beyond the rank.
+    pub fn rank_only(rank: usize) -> Self {
+        Self {
+            rank,
+            state: Vec::new(),
+        }
+    }
+}
+
+type RouteKey = (PathBuf, Vec<u64>);
+type RoutePoint = (usize, usize);
+
+/// Routes a deduplicated recovery walk has already walked, per canonical
+/// directory and filter state. Each key keeps its non-dominated `(rank, depth)`
+/// pairs: a route is skipped only when an earlier route had at least as good a
+/// rank and no more depth (leaving at least as much remaining depth). A deeper
+/// visit therefore cannot suppress a later shallower route that can still
+/// reach descendants past [`MAX_DEPTH`].
+#[derive(Default)]
+struct SeenRoutes {
+    routes: std::collections::HashMap<RouteKey, Vec<RoutePoint>>,
+}
+
+impl SeenRoutes {
+    fn admit(&mut self, key: RouteKey, rank: usize, depth: usize) -> bool {
+        let routes = self.routes.entry(key).or_default();
+        if routes
+            .iter()
+            .any(|&(prev_rank, prev_depth)| prev_rank >= rank && prev_depth <= depth)
+        {
+            return false;
+        }
+        routes.retain(|&(prev_rank, prev_depth)| !(rank >= prev_rank && depth <= prev_depth));
+        routes.push((rank, depth));
+        true
+    }
+}
+
+/// Calls `f` for every file under `root`, following directory links once per
+/// canonical directory and filter state, skipping [`skip_dir`]s and
+/// directories `prune` rejects. Bounded by the real tree; used as a
+/// conservative fallback when a bounded walk exhausts its replay budget.
+pub fn walk_files_dedup(
+    root: &Path,
+    prune: &mut dyn FnMut(&Path) -> bool,
+    filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
+    f: &mut dyn FnMut(&Path),
+) {
+    fn go(
+        dir: &Path,
+        depth: usize,
+        seen: &mut SeenRoutes,
+        prune: &mut dyn FnMut(&Path) -> bool,
+        filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
+        f: &mut dyn FnMut(&Path),
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(RouteFilter { rank: rk, state }) = filter(dir) else {
+            return;
+        };
+        let key = (real_dir(dir), state);
+        if !seen.admit(key, rk, depth) {
+            return;
+        }
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir {
+                if skip_dir(&name_of(&e.path)) || prune(&e.path) {
+                    continue;
+                }
+                go(&e.path, depth + 1, seen, prune, filter, f);
+            } else {
+                f(&e.path);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    let mut seen = SeenRoutes::default();
+    go(root, 0, &mut seen, prune, filter, f);
+}
+
+/// Calls `f` for every directory under `root` (including `root`), following
+/// directory links once per canonical directory and filter state, skipping
+/// [`skip_dir`]s and directories `prune` rejects. Bounded by the real tree;
+/// used as a conservative fallback when a bounded walk exhausts its replay
+/// budget.
+pub fn walk_dirs_dedup(
+    root: &Path,
+    prune: &mut dyn FnMut(&Path) -> bool,
+    filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
+    f: &mut dyn FnMut(&Path),
+) {
+    fn go(
+        dir: &Path,
+        depth: usize,
+        seen: &mut SeenRoutes,
+        prune: &mut dyn FnMut(&Path) -> bool,
+        filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
+        f: &mut dyn FnMut(&Path),
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(RouteFilter { rank: rk, state }) = filter(dir) else {
+            return;
+        };
+        let key = (real_dir(dir), state);
+        if !seen.admit(key, rk, depth) {
+            return;
+        }
+        f(dir);
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir && !skip_dir(&name_of(&e.path)) && !prune(&e.path) {
+                go(&e.path, depth + 1, seen, prune, filter, f);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    let mut seen = SeenRoutes::default();
+    go(root, 0, &mut seen, prune, filter, f);
+}
+
+/// Calls `f` for every real file under `root` without following symbolic links
+/// to directories, skipping [`skip_dir`]s. Bounded by the real tree; a
+/// conservative fallback when a bounded walk is incomplete.
+pub fn walk_real_files(root: &Path, f: &mut dyn FnMut(&Path)) {
+    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir {
+                if !e.link && !skip_dir(&name_of(&e.path)) {
+                    go(&e.path, depth + 1, f);
+                }
+            } else {
+                f(&e.path);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    go(root, 0, f);
 }
 
 /// How the glob library of a runner treats a symbolic link to a directory on
@@ -835,15 +1516,21 @@ struct At<'a> {
 /// symbolic link to a directory is entered as the runner's glob library does
 /// ([`Links`]); a listing does not go through one, so the link is asked about
 /// and every directory behind it is logged by its own entries.
-fn matching(at: At<'_>, want: &Wanted<'_>, f: &mut dyn FnMut(&Entry)) {
+fn matching(at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut dyn FnMut(&Entry)) {
     let (levels, glob) = (want.levels, &want.glob);
-    if at.depth > MAX_DEPTH {
+    // A narrowed walk still needs each spelling, so it does not dedupe. It does
+    // reject a canonical directory already on the active path, and it stops at
+    // the same directory budget: a diamond of aliases is not a cycle, and depth
+    // alone does not bound it.
+    if at.depth > MAX_DEPTH || !cx.enter(at.dir) {
         return;
     }
     if at.links > 0 {
         listed_behind(at.dir);
     }
-    let Some(entries) = entries(at.dir) else {
+    let entries = entries(at.dir);
+    let Some(entries) = entries else {
+        cx.leave();
         return;
     };
     for e in entries {
@@ -889,7 +1576,7 @@ fn matching(at: At<'_>, want: &Wanted<'_>, f: &mut dyn FnMut(&Entry)) {
         };
         if !e.link {
             if e.dir {
-                matching(below, want, f);
+                matching(below, want, cx, f);
             }
             continue;
         }
@@ -904,10 +1591,11 @@ fn matching(at: At<'_>, want: &Wanted<'_>, f: &mut dyn FnMut(&Entry)) {
         if enters && at.links < MAX_LINKS {
             asked(below.dir);
             if e.dir {
-                matching(below, want, f);
+                matching(below, want, cx, f);
             }
         }
     }
+    cx.leave();
 }
 
 /// One segment of the pattern of a narrowed walk.
@@ -1027,10 +1715,12 @@ pub fn walk_files_matching(root: &Path, pattern: &str, f: &mut dyn FnMut(&Path))
     }
     let Some(want) = Wanted::new(pattern, Links::Skip) else {
         // No pattern of a listing: every file, logged as such.
-        return walk_files(root, f);
+        walk_files(root, f);
+        return;
     };
     listed(root, pattern);
-    matching(want.at(root), &want, &mut |e| {
+    let mut cx = WalkCx::new(false);
+    matching(want.at(root), &want, &mut cx, &mut |e| {
         if !e.dir {
             f(&e.path);
         }
@@ -1104,7 +1794,8 @@ pub fn expand_glob(pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
     if dirs && re.is_match(&base.to_string_lossy()) && is_dir(base) {
         out.push(base.to_path_buf());
     }
-    matching(want.at(base), &want, &mut |e| {
+    let mut cx = WalkCx::new(false);
+    matching(want.at(base), &want, &mut cx, &mut |e| {
         if e.dir == dirs && re.is_match(&e.path.to_string_lossy()) {
             out.push(e.path.clone());
         }
@@ -1425,6 +2116,435 @@ mod tests {
         assert_eq!(log.asked, [t.join("packages/link")]);
     }
 
+    /// Two aliases per level make a compact acyclic graph whose route count
+    /// doubles per level. A real directory is walked once per depth it appears
+    /// at, and the depths a target is walked at only go down, so the CSS file
+    /// at the end is reached once per depth rather than once per route to it,
+    /// and the tree's own path to it is one of them.
+    #[test]
+    fn a_walk_costs_one_route_per_real_directory_per_depth() {
+        const DEPTH: usize = 12;
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let level = |i: usize| t.join(format!("src/l{i}"));
+        for i in 0..=DEPTH {
+            std::fs::create_dir_all(level(i)).unwrap();
+        }
+        touch(&t, &format!("src/l{DEPTH}/a.css"));
+        for i in 0..DEPTH {
+            for alias in ["x", "y"] {
+                turborepo_trace_core::os::symlink(format!("../l{}", i + 1), level(i).join(alias))
+                    .unwrap();
+            }
+        }
+        // (Through a cache, as in a graph build.)
+        let fs = Arc::new(DirCache::new());
+        let mut css = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| {
+                if p.extension().is_some_and(|e| e == "css") {
+                    css.push(p.to_path_buf());
+                }
+            })
+        });
+        assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
+        let max_css = (MAX_DEPTH + 1) * (DEPTH + 1);
+        assert!(css.len() <= max_css, "{}", css.len());
+        // Every real directory is a directory of the walk, and none is walked
+        // more than once per depth of the walk.
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        for i in 0..=DEPTH {
+            assert!(dirs.contains(&level(i)), "{dirs:?}");
+        }
+        assert!(
+            dirs.len() <= 3 * (MAX_DEPTH + 1) * (DEPTH + 1) + 1,
+            "{}",
+            dirs.len()
+        );
+    }
+
+    /// Two ordinary child directories per real level, each with one link to the
+    /// next level, must not multiply replay work through ordinary children.
+    #[test]
+    fn a_walk_bounds_ordinary_child_fanout() {
+        const DEPTH: usize = 18;
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let level = |i: usize| t.join(format!("src/l{i}"));
+        for i in 0..=DEPTH {
+            std::fs::create_dir_all(level(i)).unwrap();
+        }
+        touch(&t, &format!("src/l{DEPTH}/a.css"));
+        for i in 0..DEPTH {
+            for branch in ["x", "y"] {
+                let d = level(i).join(branch);
+                std::fs::create_dir_all(&d).unwrap();
+                turborepo_trace_core::os::symlink(format!("../../l{}", i + 1), d.join("next"))
+                    .unwrap();
+            }
+        }
+        let fs = Arc::new(DirCache::new());
+        let mut css = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| {
+                if p.extension().is_some_and(|e| e == "css") {
+                    css.push(p.to_path_buf());
+                }
+            });
+        });
+        assert!(
+            css.contains(&level(DEPTH).join("a.css")),
+            "{} files",
+            css.len()
+        );
+        let bound = 4 * (MAX_DEPTH + 1) * (DEPTH + 1);
+        assert!(css.len() <= bound, "{} > {bound}", css.len());
+    }
+
+    /// A consumer of a walk filters the paths it is handed by their spelling,
+    /// so a target reached at two depths keeps a route at each: a project
+    /// that leaves `**/fixtures/**` out of its tests still finds the spec
+    /// the link below `src/lib` reaches.
+    #[test]
+    fn a_walk_keeps_a_route_per_depth_to_a_shared_target() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "shared/foo.test.ts");
+        std::fs::create_dir_all(t.join("src/fixtures")).unwrap();
+        turborepo_trace_core::os::symlink("../../shared", t.join("src/fixtures/shared")).unwrap();
+        turborepo_trace_core::os::symlink("../shared", t.join("src/lib")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
+        });
+        assert!(
+            files.contains(&t.join("src/fixtures/shared/foo.test.ts")),
+            "{files:?}"
+        );
+        assert!(files.contains(&t.join("src/lib/foo.test.ts")), "{files:?}");
+    }
+
+    /// A nested link below a replayed alias names a directory a consumer
+    /// matches by its own path: `packages/y/ui/nested` is a package even
+    /// when the walk kept the route through an excluded alias.
+    #[test]
+    fn a_replayed_alias_reports_a_nested_link_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "actual/nested/package.json");
+        touch(&t, "packages/_shared/ui/index.ts");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        turborepo_trace_core::os::symlink(
+            "../../../actual/nested",
+            t.join("packages/_shared/ui/nested"),
+        )
+        .unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert!(dirs.contains(&t.join("packages/y/ui/nested")), "{dirs:?}");
+    }
+
+    /// A file walk through a replayed alias also spells the files behind a
+    /// nested link, so a lexical exclusion of the route the walk kept cannot
+    /// drop them.
+    #[test]
+    fn a_replayed_alias_reports_files_behind_a_nested_link() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "actual/nested/foo.test.ts");
+        touch(&t, "packages/_shared/ui/index.ts");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        turborepo_trace_core::os::symlink(
+            "../../../actual/nested",
+            t.join("packages/_shared/ui/nested"),
+        )
+        .unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
+        });
+        assert!(
+            files.contains(&t.join("packages/y/ui/nested/foo.test.ts")),
+            "{files:?}"
+        );
+    }
+
+    /// Replay follows more than one nested link below a skipped alias, so a
+    /// lexical exclusion of the kept route does not drop files behind the
+    /// deeper link.
+    #[test]
+    fn a_replayed_alias_reports_files_behind_deep_nested_links() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "actual/deep/foo.test.ts");
+        std::fs::create_dir_all(t.join("actual/nested")).unwrap();
+        turborepo_trace_core::os::symlink("../deep", t.join("actual/nested/link")).unwrap();
+        touch(&t, "packages/_shared/ui/index.ts");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        turborepo_trace_core::os::symlink(
+            "../../../actual/nested",
+            t.join("packages/_shared/ui/nested"),
+        )
+        .unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
+        });
+        assert!(
+            files.contains(&t.join("packages/y/ui/nested/link/foo.test.ts")),
+            "{files:?}"
+        );
+    }
+
+    /// A walk of directories reports directories, so the files a replayed alias
+    /// also reaches are no part of what its consumer asked for.
+    #[test]
+    fn a_replayed_alias_reports_no_files_to_a_directory_walk() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "shared/file.ts");
+        std::fs::create_dir_all(t.join("src")).unwrap();
+        turborepo_trace_core::os::symlink("../shared", t.join("src/a")).unwrap();
+        turborepo_trace_core::os::symlink("../shared", t.join("src/b")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert!(!dirs.contains(&t.join("src/b/file.ts")), "{dirs:?}");
+    }
+
+    /// A workspace is discovered by the paths of the tree, so a directory an
+    /// alias route reached first is still a directory of the walk: `packages/a`
+    /// is one whatever else leads to it.
+    #[test]
+    fn a_walk_keeps_a_real_directory_a_link_reached_first() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/a/package.json");
+        // (Sorts before `packages`, so the alias route gets there first.)
+        std::fs::create_dir_all(t.join("attic")).unwrap();
+        turborepo_trace_core::os::symlink("../packages/a", t.join("attic/a")).unwrap();
+        // An alias inside the workspace glob's own directory, entered before the
+        // package it leads to: `packages/app` sorts before `packages/shared`.
+        touch(&t, "packages/app/package.json");
+        touch(&t, "packages/shared/package.json");
+        turborepo_trace_core::os::symlink("../shared", t.join("packages/app/shared")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || walk_dirs(&t, &mut |d| dirs.push(d.to_path_buf())));
+        assert!(dirs.contains(&t.join("attic/a")), "{dirs:?}");
+        assert!(dirs.contains(&t.join("packages/a")), "{dirs:?}");
+        assert!(dirs.contains(&t.join("packages/app/shared")), "{dirs:?}");
+        assert!(dirs.contains(&t.join("packages/shared")), "{dirs:?}");
+    }
+
+    /// A route the depth limit stops before it walks anything claims no
+    /// directory, so the same target met again by a shorter route is walked.
+    #[test]
+    fn a_route_the_depth_limit_stops_does_not_claim_its_target() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let root = t.join("src");
+        touch(&t, "target/a.css");
+        let to_target = |dir: &Path| {
+            let mut rel = PathBuf::new();
+            for _ in dir.strip_prefix(&root).unwrap().components() {
+                rel.push("..");
+            }
+            rel.push("..");
+            rel.push("target");
+            rel
+        };
+        // A link at the last depth the walk still lists: what is below it is
+        // never walked.
+        let mut deep = root.join("a");
+        for i in 1..MAX_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        turborepo_trace_core::os::symlink(to_target(&deep), deep.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("z")).unwrap();
+        turborepo_trace_core::os::symlink(to_target(&root.join("z")), root.join("z/y")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut css = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&root, &mut |p| {
+                if p.extension().is_some_and(|e| e == "css") {
+                    css.push(p.to_path_buf());
+                }
+            })
+        });
+        assert_eq!(css, [root.join("z/y/a.css")], "{css:?}");
+    }
+
+    /// A workspace glob can match only the alias path, not the deeper real
+    /// path: the walk follows one alias route even when the real directory was
+    /// walked first.
+    #[test]
+    fn a_walk_keeps_a_matching_workspace_alias() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/_shared/ui/package.json");
+        turborepo_trace_core::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
+        });
+        assert!(dirs.contains(&t.join("packages/ui")), "dirs = {dirs:?}");
+        assert!(
+            dirs.contains(&t.join("packages/_shared/ui")),
+            "dirs = {dirs:?}"
+        );
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()));
+        });
+        assert!(
+            files.contains(&t.join("packages/ui/package.json")),
+            "files = {files:?}"
+        );
+    }
+
+    /// A nonmatching alias can reach a target before the workspace-matching
+    /// alias: the matching alias still gets its directory callback.
+    #[test]
+    fn a_walk_keeps_a_matching_alias_a_nonmatching_alias_reached_first() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/_shared/ui/package.json");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        turborepo_trace_core::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
+        });
+        assert!(dirs.contains(&t.join("packages/ui")), "dirs = {dirs:?}");
+        assert!(
+            dirs.contains(&t.join("packages/_shared/ui")),
+            "dirs = {dirs:?}"
+        );
+    }
+
+    /// A target first reached by a deep route is walked again by a shallower
+    /// route, which has enough remaining depth to find the deeper descendants.
+    #[test]
+    fn a_shallow_route_walks_a_target_a_deep_route_truncated() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let target = t.join("target");
+        for i in 0..=5 {
+            let dir = if i == 0 {
+                target.clone()
+            } else {
+                target.join(format!("d{i}"))
+            };
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        touch(&t, "target/d1/d2/d3/d4/d5/leaf.ts");
+        let root = t.join("repo");
+        let mut deep = root.join("a");
+        std::fs::create_dir_all(&deep).unwrap();
+        for i in 2..=60 {
+            deep = deep.join(format!("d{i}"));
+            std::fs::create_dir_all(&deep).unwrap();
+        }
+        turborepo_trace_core::os::symlink(&target, deep.join("to-target")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        turborepo_trace_core::os::symlink(&target, root.join("shallow")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut found = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&root, &mut |p| {
+                if p.file_name().is_some_and(|n| n == "leaf.ts") {
+                    found.push(p.to_path_buf());
+                }
+            });
+        });
+        assert_eq!(
+            found,
+            [root.join("shallow/d1/d2/d3/d4/d5/leaf.ts")],
+            "found = {found:?}"
+        );
+    }
+
+    /// A consumer of a walk filters the paths it is handed by their spelling,
+    /// and two links at one depth are two spellings of one file: a project that
+    /// leaves `**/a/**` out of its tests still finds the spec the link below
+    /// `src/b` reaches.
+    #[test]
+    fn a_walk_keeps_each_alias_at_a_depth() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "shared/foo.test.ts");
+        for alias in ["a", "b"] {
+            std::fs::create_dir_all(t.join(format!("src/{alias}"))).unwrap();
+            turborepo_trace_core::os::symlink(
+                "../../shared",
+                t.join(format!("src/{alias}/shared")),
+            )
+            .unwrap();
+        }
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
+        });
+        let kept: Vec<&PathBuf> = files
+            .iter()
+            .filter(|p| !p.starts_with(t.join("src/a")))
+            .collect();
+        assert!(
+            files.contains(&t.join("src/a/shared/foo.test.ts")),
+            "{files:?}"
+        );
+        assert!(
+            kept.contains(&&t.join("src/b/shared/foo.test.ts")),
+            "kept = {kept:?}"
+        );
+    }
+
+    /// A workspace glob can match only the alias path, and a nested glob the
+    /// directories below it: an alias whose target another alias at the same
+    /// depth reached first still names what it leads to.
+    #[test]
+    fn a_walk_keeps_the_directories_below_a_skipped_alias() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/_shared/ui/nested/package.json");
+        std::fs::create_dir_all(t.join("packages/x")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/x/alt")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert!(dirs.contains(&t.join("packages/y/ui")), "dirs = {dirs:?}");
+        assert!(
+            dirs.contains(&t.join("packages/y/ui/nested")),
+            "dirs = {dirs:?}"
+        );
+    }
+
     #[test]
     fn a_runner_glob_as_a_listing() {
         assert_eq!(widen("*"), "*");
@@ -1440,6 +2560,44 @@ mod tests {
         assert_eq!(widen("!(a)/x"), "**");
         assert_eq!(widen("{a/b,c}/x"), "**");
         assert_eq!(widen("a/{1..3}/x"), "a/**");
+    }
+
+    #[test]
+    fn walk_enters_a_physical_directory_once() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let leaf = root.join("leaf");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("f.txt"), b"x").unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        turborepo_trace_core::os::symlink(&leaf, sub.join("a")).unwrap();
+        turborepo_trace_core::os::symlink(&leaf, sub.join("b")).unwrap();
+        turborepo_trace_core::os::symlink(root, sub.join("up")).unwrap();
+        let mut files = Vec::new();
+        let complete = walk_files(&sub, &mut |p| {
+            if p.ends_with("f.txt") {
+                files.push(p.to_path_buf());
+            }
+        });
+        files.sort();
+        // `a` and `b` are two spellings of one directory at one depth. `up` leads
+        // to the parent, and from there `leaf` is a deeper spelling. The link
+        // back into `sub` is a cycle and must not spell `a` and `b` again.
+        // Recovery needs to know that a cyclic spelling was pruned.
+        assert!(!complete);
+        assert_eq!(
+            files,
+            vec![
+                sub.join("a/f.txt"),
+                sub.join("b/f.txt"),
+                sub.join("up/leaf/f.txt"),
+            ]
+        );
+        let mut dirs = 0;
+        let complete_dirs = walk_dirs(root, &mut |_| dirs += 1);
+        assert!(!complete_dirs);
+        assert!(dirs < 64, "{dirs}");
     }
 
     #[test]

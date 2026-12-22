@@ -23,7 +23,7 @@
 //! `node_modules/<name>` directory.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -297,10 +297,27 @@ pub fn bin_map(m: &serde_json::Value) -> Vec<(String, String)> {
     }
 }
 
+/// Dependency names collected before an installed-bin lookup. Past this, the
+/// rest are not consulted: a miss falls through to the unknown-command
+/// fallback.
+const MAX_DEP_NAMES: usize = 400;
+
+/// Inserts `name` in first-seen order. `false` once [`MAX_DEP_NAMES`] is full.
+fn push_dep(out: &mut Vec<String>, seen: &mut BTreeSet<String>, name: &str) -> bool {
+    if out.len() >= MAX_DEP_NAMES {
+        return false;
+    }
+    if seen.insert(name.to_owned()) {
+        out.push(name.to_owned());
+    }
+    true
+}
+
 /// Dependency names of the task package and the root (all dependency fields),
-/// in order.
+/// first-seen order, capped at [`MAX_DEP_NAMES`] while collecting.
 fn manifest_deps(cx: &RecognizeCx<'_>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut dirs = vec![cx.package_root];
     if cx.repo_root != cx.package_root {
         dirs.push(cx.repo_root);
@@ -317,8 +334,8 @@ fn manifest_deps(cx: &RecognizeCx<'_>) -> Vec<String> {
         ] {
             if let Some(o) = m.get(field).and_then(|v| v.as_object()) {
                 for k in o.keys() {
-                    if !out.contains(k) {
-                        out.push(k.clone());
+                    if !push_dep(&mut out, &mut seen, k) {
+                        return out;
                     }
                 }
             }
@@ -329,7 +346,7 @@ fn manifest_deps(cx: &RecognizeCx<'_>) -> Vec<String> {
 
 /// Step 3: an installed dependency whose manifest `bin` has `name`.
 fn dependency_bin(name: &str, dirs: &[PathBuf], cx: &RecognizeCx<'_>) -> Option<Found> {
-    for dep in manifest_deps(cx).into_iter().take(400) {
+    for dep in manifest_deps(cx) {
         for d in dirs {
             let pj = d.join("node_modules").join(&dep).join("package.json");
             let Some(m) = read_json(&pj) else {
@@ -449,6 +466,23 @@ mod tests {
         );
         assert_eq!(parse_shim("#!/usr/bin/env node\nrequire('x')"), None);
         assert_eq!(parse_shim("console.log(1)"), None);
+    }
+
+    #[test]
+    fn dependency_names_keep_first_seen_order_and_stop_at_the_budget() {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        assert!(push_dep(&mut out, &mut seen, "left-pad"));
+        assert!(push_dep(&mut out, &mut seen, "react"));
+        assert!(push_dep(&mut out, &mut seen, "left-pad"));
+        assert_eq!(out, ["left-pad", "react"]);
+        out.clear();
+        seen.clear();
+        for i in 0..MAX_DEP_NAMES {
+            assert!(push_dep(&mut out, &mut seen, &format!("p{i}")));
+        }
+        assert!(!push_dep(&mut out, &mut seen, "one-more"));
+        assert_eq!(out.len(), MAX_DEP_NAMES);
     }
 
     #[test]

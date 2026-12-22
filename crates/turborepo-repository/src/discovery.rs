@@ -17,6 +17,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use crate::{
     package_json::PackageJson,
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -180,6 +181,7 @@ pub struct LocalPackageDiscovery {
     repo_root: AbsoluteSystemPathBuf,
     package_manager: PackageManager,
     discover_turbo_json: bool,
+    repo_files: RepoFiles,
 }
 
 impl LocalPackageDiscovery {
@@ -188,6 +190,7 @@ impl LocalPackageDiscovery {
             repo_root,
             package_manager,
             discover_turbo_json: true,
+            repo_files: RepoFiles::new(),
         }
     }
 }
@@ -198,6 +201,7 @@ pub struct LocalPackageDiscoveryBuilder {
     package_json: Option<PackageJson>,
     allow_missing_package_manager: bool,
     discover_turbo_json: bool,
+    repo_files: RepoFiles,
 }
 
 impl LocalPackageDiscoveryBuilder {
@@ -212,6 +216,7 @@ impl LocalPackageDiscoveryBuilder {
             package_json,
             allow_missing_package_manager: false,
             discover_turbo_json: true,
+            repo_files: RepoFiles::new(),
         }
     }
 
@@ -226,6 +231,12 @@ impl LocalPackageDiscoveryBuilder {
 
     pub(crate) fn with_turbo_json_discovery(&mut self, discover_turbo_json: bool) -> &mut Self {
         self.discover_turbo_json = discover_turbo_json;
+        self
+    }
+
+    /// Share the calling invocation's parsed repository files.
+    pub fn with_repo_files(&mut self, repo_files: RepoFiles) -> &mut Self {
+        self.repo_files = repo_files;
         self
     }
 }
@@ -254,6 +265,7 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
             repo_root: self.repo_root,
             package_manager,
             discover_turbo_json: self.discover_turbo_json,
+            repo_files: self.repo_files,
         })
     }
 }
@@ -267,7 +279,10 @@ impl PackageDiscovery for LocalPackageDiscovery {
         tracing::debug!("discovering packages using local strategy");
 
         let glob_span = tracing::info_span!("workspace_glob_walk").entered();
-        let package_paths = match self.package_manager.get_package_jsons(&self.repo_root) {
+        let package_paths = match self
+            .package_manager
+            .get_package_jsons(&self.repo_root, &self.repo_files)
+        {
             Ok(packages) => packages,
             // if there is not a list of workspaces, it is not necessarily an error. just report no
             // workspaces

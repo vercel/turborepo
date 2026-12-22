@@ -1,5 +1,7 @@
 //! Offline repeat is strict external provenance, not a repo-readiness shortcut.
 //! Anything it cannot repeat installs from intact trees in the tool store.
+#![allow(clippy::disallowed_methods)]
+
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use turborepo_setup::activation::ActivationPlan;

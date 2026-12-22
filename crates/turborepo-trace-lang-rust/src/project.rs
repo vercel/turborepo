@@ -21,9 +21,10 @@
 //! the target ([`crate::cfg`]); unknown predicates keep them. Simplifications:
 //! features of build and dev dependencies are unified with normal ones (as
 //! cargo's resolver 1), and dev-dependencies of members are always active.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -124,6 +125,8 @@ pub struct Workspace {
     pub lock: Option<CargoLock>,
     /// Source replacement.
     pub config: CargoConfig,
+    /// Why a member glob was not fully expanded. `members` is then incomplete.
+    pub member_expansion: Option<&'static str>,
     graph: OnceLock<Graph>,
 }
 
@@ -163,6 +166,11 @@ pub struct FeatureSelection {
     /// Do not enable members' `default` features.
     pub no_default_features: bool,
 }
+
+/// Candidate directories kept while expanding one `members` glob.
+const MAX_MEMBER_CANDIDATES: usize = 4096;
+/// Directory listings and entries visited while expanding one `members` glob.
+const MAX_MEMBER_WORK: usize = 8192;
 
 /// The cargo project model. Cheap to share; all lookups are memoized.
 #[derive(Debug)]
@@ -404,13 +412,21 @@ impl CargoProject {
 
     fn load_workspace(&self, root: &Path) -> Workspace {
         let mut members = Vec::new();
+        let mut member_expansion = None;
         if let Some(m) = self.raw_manifest(root) {
             if m.is_package() {
                 members.push(root.to_path_buf());
             }
             if let Some(w) = &m.workspace {
                 for pat in &w.members {
-                    for dir in self.glob_dirs(root, pat) {
+                    let dirs = match self.glob_dirs(root, pat) {
+                        Ok(dirs) => dirs,
+                        Err(why) => {
+                            member_expansion.get_or_insert(why);
+                            continue;
+                        }
+                    };
+                    for dir in dirs {
                         let rel = dir
                             .strip_prefix(root)
                             .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
@@ -438,36 +454,60 @@ impl CargoProject {
             lock_path,
             lock,
             config: self.load_config(root),
+            member_expansion,
             graph: OnceLock::new(),
         }
     }
 
     /// Directories matching a `members` glob (segment-wise `*`/`?`).
-    fn glob_dirs(&self, root: &Path, pat: &str) -> Vec<PathBuf> {
-        let mut cur = vec![root.to_path_buf()];
+    ///
+    /// `..` is not expanded. After each segment, candidates are normalized and
+    /// deduplicated, and expansion stops at a fixed candidate and work budget.
+    fn glob_dirs(&self, root: &Path, pat: &str) -> Result<Vec<PathBuf>, &'static str> {
+        if pat.split('/').any(|s| s == "..") {
+            return Err("member glob parent traversal is not expanded");
+        }
+        let mut cur = vec![normalize(root)];
+        let mut work = 0usize;
         for seg in pat.split('/').filter(|s| !s.is_empty() && *s != ".") {
             let mut next = Vec::new();
+            let mut seen = HashSet::new();
             for d in &cur {
+                work += 1;
+                if work > MAX_MEMBER_WORK || next.len() >= MAX_MEMBER_CANDIDATES {
+                    return Err("member glob expansion exceeded budget");
+                }
                 if seg.contains(['*', '?', '[']) {
-                    if let Some(l) = self.fs.list(d) {
-                        for e in l.iter() {
-                            let name = String::from_utf8_lossy(e.name_bytes());
-                            let p = d.join(e.name());
-                            if member_glob_matches(seg, &name) && self.fs.is_dir(&p) {
-                                next.push(p);
-                            }
+                    let Some(l) = self.fs.list(d) else {
+                        continue;
+                    };
+                    for e in l.iter() {
+                        work += 1;
+                        if work > MAX_MEMBER_WORK || next.len() >= MAX_MEMBER_CANDIDATES {
+                            return Err("member glob expansion exceeded budget");
+                        }
+                        let name = String::from_utf8_lossy(e.name_bytes());
+                        if name == "." || name == ".." {
+                            continue;
+                        }
+                        let p = normalize(&d.join(e.name()));
+                        if seen.insert(p.clone())
+                            && member_glob_matches(seg, &name)
+                            && self.fs.is_dir(&p)
+                        {
+                            next.push(p);
                         }
                     }
                 } else {
                     let p = normalize(&d.join(seg));
-                    if self.fs.is_dir(&p) {
+                    if seen.insert(p.clone()) && self.fs.is_dir(&p) {
                         next.push(p);
                     }
                 }
             }
             cur = next;
         }
-        cur
+        Ok(cur)
     }
 
     fn load_config(&self, root: &Path) -> CargoConfig {
@@ -634,7 +674,10 @@ impl CargoProject {
         }
         if let Some(w) = m.as_ref().and_then(|m| m.workspace.as_ref()) {
             for pat in &w.members {
-                for d in self.glob_dirs(root, pat) {
+                let Ok(dirs) = self.glob_dirs(root, pat) else {
+                    continue;
+                };
+                for d in dirs {
                     if self
                         .raw_manifest(&d)
                         .and_then(|m| m.name.clone())
@@ -1202,5 +1245,41 @@ fn resolve_features(g: &mut Graph, sel: &FeatureSelection) {
         if work.is_empty() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn project_at(dir: &Path) -> CargoProject {
+        CargoProject::new(
+            Arc::new(DirCache::new()),
+            Platform::host(),
+            dir.join("cargo-home"),
+        )
+    }
+
+    #[test]
+    fn member_globs_dedup_and_reject_parent_traversal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("a/x")).unwrap();
+        fs::create_dir_all(root.join("a/y")).unwrap();
+        let model = project_at(root);
+        let dirs = model.glob_dirs(root, "a/*").expect("glob");
+        let mut names: Vec<_> = dirs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["x", "y"]);
+        assert_eq!(dirs.len(), 2);
+        let err = model.glob_dirs(root, "a/../a/*").unwrap_err();
+        assert_eq!(err, "member glob parent traversal is not expanded");
+        let ws = model.workspace(root);
+        assert!(ws.member_expansion.is_none());
     }
 }

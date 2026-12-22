@@ -3,10 +3,10 @@
 #![deny(clippy::all)]
 //! Turborepo's library for authenticating with the Vercel API.
 //! Handles logging into Vercel, verifying SSO, and storing the token.
-
 mod auth;
 pub(crate) mod device_flow;
 mod error;
+mod paths;
 mod ui;
 
 use std::time::Duration;
@@ -14,11 +14,13 @@ use std::time::Duration;
 pub use auth::*;
 pub use device_flow::TokenSet;
 pub use error::Error;
+pub use paths::{AuthDirs, AuthPaths};
 use serde::Deserialize;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
+use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_json_rewrite::{set_path, unset_path};
-use turborepo_types::{Credential, SecretString};
+use turborepo_secret::{Credential, SecretString};
 use turborepo_vercel_api::{User, token::ResponseTokenMetadata};
 
 pub struct TeamInfo<'a> {
@@ -26,11 +28,8 @@ pub struct TeamInfo<'a> {
     pub slug: &'a str,
 }
 
-pub const VERCEL_TOKEN_DIR: &str = "com.vercel.cli";
-pub const VERCEL_TOKEN_FILE: &str = "auth.json";
-pub const TURBO_TOKEN_DIR: &str = "turborepo";
-pub const TURBO_AUTH_FILE: &str = "auth.json";
-pub const TURBO_TOKEN_FILE: &str = "config.json";
+pub const VERCEL_CONFIG_FILE: &str = "config.json";
+pub const VERCEL_DPOP_CREDENTIALS_FILE: &str = "credentials.json";
 
 const VERCEL_OAUTH_TOKEN_URL: &str = "https://api.vercel.com/login/oauth/token";
 const VERCEL_OAUTH_INTROSPECT_URL: &str = "https://api.vercel.com/login/oauth/token/introspect";
@@ -78,11 +77,18 @@ fn build_auth_http_client_with_timeout(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, Error> {
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .build()?)
+    Ok(ClientConfig {
+        // A token request reaches the endpoint its credential was checked
+        // against, so a redirect is a different destination, not a hop.
+        redirects: Redirects::Refuse,
+        connect_timeout: Some(connect_timeout),
+        timeout: Some(request_timeout),
+        // The same trust as the remote cache: the platform store, falling back
+        // to the bundled roots.
+        certificates: Certificates::Platform,
+        ..ClientConfig::default()
+    }
+    .build()?)
 }
 
 fn credential_request_url(credential: &Credential, endpoint: &str) -> Result<url::Url, Error> {
@@ -151,6 +157,20 @@ impl Token {
 
     /// Reads token, refresh token, and expiration metadata from a JSON file.
     pub fn from_auth_file(path: &AbsoluteSystemPath) -> Result<AuthTokens, Error> {
+        match path.read_existing_to_string()? {
+            Some(content) => Self::parse_auth_file_contents(path, &content),
+            None => Ok(AuthTokens {
+                token: None,
+                refresh_token: None,
+                expires_at: None,
+            }),
+        }
+    }
+
+    pub(crate) fn parse_auth_file_contents(
+        path: &AbsoluteSystemPath,
+        content: &str,
+    ) -> Result<AuthTokens, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AuthWrapper {
@@ -159,29 +179,20 @@ impl Token {
             expires_at: Option<u64>,
         }
 
-        match path.read_existing_to_string()? {
-            Some(content) => {
-                let wrapper = serde_json::from_str::<AuthWrapper>(&content).map_err(|err| {
-                    Error::InvalidTokenFileFormat {
-                        path: path.to_string(),
-                        source: err,
-                    }
-                })?;
-                Ok(AuthTokens {
-                    token: wrapper
-                        .token
-                        .filter(|token| !token.is_empty())
-                        .map(|token| Credential::saved_vercel(token.into())),
-                    refresh_token: wrapper.refresh_token.map(SecretString::new),
-                    expires_at: wrapper.expires_at,
-                })
+        let wrapper = serde_json::from_str::<AuthWrapper>(content).map_err(|err| {
+            Error::InvalidTokenFileFormat {
+                path: path.to_string(),
+                source: err,
             }
-            None => Ok(AuthTokens {
-                token: None,
-                refresh_token: None,
-                expires_at: None,
-            }),
-        }
+        })?;
+        Ok(AuthTokens {
+            token: wrapper
+                .token
+                .filter(|token| !token.is_empty())
+                .map(|token| Credential::saved_vercel(token.into())),
+            refresh_token: wrapper.refresh_token.map(SecretString::new),
+            expires_at: wrapper.expires_at,
+        })
     }
 
     /// Checks if the token is still valid. The checks ran are:
@@ -603,6 +614,8 @@ mod tests {
     use reqwest::{Method, RequestBuilder, Response};
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
+    #[cfg(not(feature = "native-tls"))]
+    use turborepo_http::test_support::{Loopback, P521_CA_PATH, assert_passed, run_child};
     use turborepo_vercel_api::{
         CachingStatus, CachingStatusResponse, Team, TeamsResponse, User, UserResponse,
         VerifiedSsoUser, token::Scope,
@@ -694,6 +707,71 @@ mod tests {
 
         server.abort();
         assert!(err.is_timeout(), "expected timeout error, got {err}");
+    }
+
+    #[cfg(not(feature = "native-tls"))]
+    const EXCHANGE_CHILD: &str = "tests::p521_issuer_token_exchange_child";
+
+    /// Child entry point. The ordinary test run performs no work here.
+    #[cfg(not(feature = "native-tls"))]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn p521_issuer_token_exchange_child() {
+        let Ok(url) = std::env::var("TURBO_AUTH_TEST_TOKEN_URL") else {
+            return;
+        };
+        let tokens = AuthTokens {
+            token: Some(Credential::generic("synthetic-exchange-sentinel".into())),
+            ..Default::default()
+        };
+        let exchanged = tokens.exchange_token_with_url(&url).await;
+        if std::env::var_os("TURBO_AUTH_TEST_UNTRUSTED").is_some() {
+            let error = exchanged.expect_err("a chain with no trust anchor is rejected");
+            assert!(
+                !format!("{error:?}").contains("UnsupportedSignatureAlgorithm"),
+                "the rejection must come from the missing anchor, not the provider: {error:?}"
+            );
+            return;
+        }
+        let exchanged =
+            exchanged.expect("the token client must trust a chain a P-521 issuer signed");
+        assert_eq!(
+            exchanged.token.as_ref().map(|token| token.expose()),
+            Some("synthetic-factory-sentinel")
+        );
+    }
+
+    /// The client a token exchange builds trusts the platform store, so a
+    /// TLS-inspecting proxy that re-signs with a P-521 issuer no longer fails
+    /// the refresh that the remote cache behind it succeeds. It still rejects a
+    /// chain it has no anchor for.
+    #[cfg(not(feature = "native-tls"))]
+    #[test]
+    fn token_exchange_trusts_a_p521_issuer_through_the_shared_factory() {
+        let fixture = Loopback::serve_p521(
+            r#"{"access_token":"synthetic-factory-sentinel","expires_in":3600}"#,
+        )
+        .expect("loopback fixture");
+        let url = fixture.https_url("/oauth/token");
+        let trusted = run_child(
+            EXCHANGE_CHILD,
+            &[
+                ("SSL_CERT_FILE", P521_CA_PATH),
+                ("TURBO_AUTH_TEST_TOKEN_URL", &url),
+            ],
+        )
+        .expect("child test binary");
+        assert_passed(&trusted);
+        assert_eq!(fixture.requests(), 1);
+        let untrusted = run_child(
+            EXCHANGE_CHILD,
+            &[
+                ("TURBO_AUTH_TEST_TOKEN_URL", &url),
+                ("TURBO_AUTH_TEST_UNTRUSTED", "1"),
+            ],
+        )
+        .expect("child test binary");
+        assert_passed(&untrusted);
     }
 
     // Shared mock client that can be reused across tests

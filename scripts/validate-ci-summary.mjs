@@ -4,14 +4,12 @@ export const JOBS = [
   "release-pr",
   "js_tests",
   "rust_test",
-  "check-examples",
   "js_native_packages"
 ];
 
 const RELEASE_TEST_JOBS = new Set([
   "js_tests",
   "rust_test",
-  "check-examples",
   "js_native_packages"
 ]);
 const PR_ONLY_JOBS = new Set(["js_tests"]);
@@ -58,8 +56,7 @@ export function validateSummary(needs, eventName) {
         runJsTests === "false") ||
       (eventName === "pull_request" &&
         job === "js_native_packages" &&
-        runJsNative === "false") ||
-      (eventName !== "push" && job === "check-examples");
+        runJsNative === "false");
     if (result !== "success" && !(result === "skipped" && allowedSkip)) {
       failures.push(`${job}: ${result ?? "missing"}`);
     }

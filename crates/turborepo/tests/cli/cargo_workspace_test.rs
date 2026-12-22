@@ -7,6 +7,7 @@
 //! Rust toolchain — which is guaranteed, since the tests themselves are
 //! built with one.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{fs, path::Path};
 
@@ -151,16 +152,12 @@ fn run_turbo_with_env(
         .expect("failed to execute turbo")
 }
 
-fn shared_cargo_build_dir() -> std::path::PathBuf {
-    let build_dir = crate::common::integration_toolchain_cache_dir("cargo").join("build");
-    fs::create_dir_all(&build_dir).unwrap();
-    build_dir
-}
-
 /// Cargo's build directory holds compiler artifacts separately from each
 /// fixture's target directory, preserving Cargo's native output paths.
 fn run_turbo_with_shared_cargo_build_dir(dir: &Path, args: &[&str]) -> std::process::Output {
-    let build_dir = shared_cargo_build_dir().to_string_lossy().into_owned();
+    let build_dir = crate::common::cargo_toolchain_build_dir()
+        .to_string_lossy()
+        .into_owned();
     run_turbo_with_env(dir, args, &[("CARGO_BUILD_BUILD_DIR", &build_dir)])
 }
 
@@ -241,27 +238,85 @@ name = "rust-workspace"
     setup::setup_git(dir).unwrap();
 }
 
+/// A Cargo workspace whose `app` entrypoint depends on the registry version of
+/// `lib-a`, which the workspace root redirects to a local member with
+/// `[patch.crates-io]`. The committed lockfile resolves the patch without a
+/// registry.
+fn setup_patched_cargo_workspace(dir: &Path) {
+    for (path, contents) in [
+        (
+            "Cargo.toml",
+            r#"[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.metadata]
+name = "acme"
+
+[patch.crates-io]
+lib-a = { path = "crates/lib-a" }
+"#,
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dependencies]\nlib-a = \"0.1.0\"\n",
+        ),
+        (
+            "crates/app/src/main.rs",
+            "fn main() {\n    println!(\"{}\", lib_a::greeting());\n}\n",
+        ),
+        (
+            "crates/lib-a/Cargo.toml",
+            "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "crates/lib-a/src/lib.rs",
+            "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \
+             \"lib-a\",\n]\n\n[[package]]\nname = \"lib-a\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "turbo.json",
+            r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": { "experimentalCargoWorkspaces": true },
+  "tasks": { "build": { "dependsOn": ["^build"] } }
+}"#,
+        ),
+        (".gitignore", "target/\n.test-home/\n"),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    setup::setup_git(dir).unwrap();
+}
+
 #[test]
 fn shared_cargo_build_dir_is_concurrency_safe_and_keeps_target_outputs_local() {
     let first = cargo_tempdir();
     let second = cargo_tempdir();
     setup_cargo_monorepo(first.path());
     setup_cargo_monorepo(second.path());
-    let build_dir = shared_cargo_build_dir();
+    let build_dir = crate::common::cargo_toolchain_build_dir();
     let first_path = first.path();
     let second_path = second.path();
 
     let (first_output, second_output) = std::thread::scope(|scope| {
         let first_build = scope.spawn(|| {
             cargo_command(first_path)
-                .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+                .env("CARGO_BUILD_BUILD_DIR", build_dir)
                 .args(["build", "--package=app"])
                 .output()
                 .unwrap()
         });
         let second_build = scope.spawn(|| {
             cargo_command(second_path)
-                .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+                .env("CARGO_BUILD_BUILD_DIR", build_dir)
                 .args(["build", "--package=app"])
                 .output()
                 .unwrap()
@@ -288,7 +343,7 @@ fn shared_cargo_build_dir_is_concurrency_safe_and_keeps_target_outputs_local() {
     );
 
     let output = cargo_command(first.path())
-        .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+        .env("CARGO_BUILD_BUILD_DIR", build_dir)
         .env("CARGO_TERM_COLOR", "never")
         .args(["build", "--package=app", "--verbose"])
         .output()
@@ -1155,6 +1210,61 @@ fn test_dependency_crate_change_invalidates_entrypoint() {
     assert!(
         stdout.contains("cache miss"),
         "dependency source change must invalidate the entrypoint: {stdout}"
+    );
+}
+
+/// A registry dependency redirected to a workspace member by a local
+/// `[patch]` is not declared with a `path`. Its sources must still be consumer
+/// cache inputs, so editing them cannot reuse a cached consumer success.
+#[test]
+fn test_patched_dependency_crate_change_invalidates_entrypoint() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_patched_cargo_workspace(dir);
+
+    let output = run_turbo(dir, &["run", "build", "--filter=app", "--dry=json"]);
+    assert_command_success(&output, "patched workspace dry run");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let app_build = |json: &serde_json::Value| {
+        json["tasks"]
+            .as_array()
+            .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#build"))
+            .cloned()
+            .expect("app#build task")
+    };
+    let baseline = app_build(&json);
+    assert_eq!(
+        baseline["resolvedTaskDefinition"]["cache"], true,
+        "a resolved workspace keeps automatic caching: {json}"
+    );
+    assert!(
+        json["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|task| task["taskId"] == "lib-a#build")),
+        "the patched library must be a dependency of app#build: {json}"
+    );
+
+    let output = run_turbo(
+        dir,
+        &["run", "build", "--filter=app", "--log-order", "grouped"],
+    );
+    assert_command_success(&output, "cold patched build");
+
+    // Editing the patched member's source leaves every manifest and
+    // Cargo.lock unchanged; the consumer must miss the cache.
+    fs::write(
+        dir.join("crates/lib-a/src/lib.rs"),
+        "pub fn greeting() -> &'static str {\n    \"changed\"\n}\n",
+    )
+    .unwrap();
+    let output = run_turbo(
+        dir,
+        &["run", "build", "--filter=app", "--log-order", "grouped"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("cache miss"),
+        "editing the patched dependency must invalidate the consumer: {stdout}"
     );
 }
 

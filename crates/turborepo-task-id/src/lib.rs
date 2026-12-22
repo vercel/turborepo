@@ -11,6 +11,8 @@
 //! along with the `schema` package's `gen` task.
 //!
 //! All `TaskId`s are valid `TaskName`s, but not vice versa.
+//!
+//! `PackageName` is the package in a task id. The root package is `//`.
 
 use std::{
     borrow::{Borrow, Cow},
@@ -20,7 +22,10 @@ use std::{
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-use turborepo_repository::package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME};
+
+mod package_name;
+
+pub use package_name::{PackageName, ROOT_PKG_NAME};
 
 pub const TASK_DELIMITER: &str = "#";
 
@@ -288,11 +293,11 @@ impl<'a> TaskName<'a> {
     /// Expand an authored selector once, before graph traversal. Unscoped tasks
     /// stay relative to their workspace. Preserve unknown packages so callers
     /// can report the original spelling and source location.
-    pub fn resolve_packages(self, graph: &PackageGraph) -> impl Iterator<Item = Self> + use<'a> {
-        let packages = self
-            .package()
-            .map(|name| graph.resolve_package_selector(name))
-            .unwrap_or_default();
+    pub fn resolve_packages(
+        self,
+        resolve_selector: &dyn Fn(&str) -> Vec<PackageName>,
+    ) -> impl Iterator<Item = Self> + use<'a> {
+        let packages = self.package().map(resolve_selector).unwrap_or_default();
         let Self { package, task } = self;
         let fallback = packages.is_empty().then_some(package);
         fallback

@@ -240,12 +240,20 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         });
 
         if let Some(affected_sel) = affected_selector {
+            let affected_pkgs = self.filter_graph(vec![affected_sel])?;
+
             if selectors.is_empty() {
-                let packages = self.get_filtered_packages(vec![affected_sel])?;
+                if self.inference.is_none() {
+                    return Ok((affected_pkgs, mode));
+                }
+
+                let inferred_pkgs = self.get_filtered_packages(vec![])?;
+                let packages = affected_pkgs
+                    .into_iter()
+                    .filter(|(name, _)| inferred_pkgs.contains_key(name))
+                    .collect();
                 return Ok((packages, mode));
             }
-
-            let affected_pkgs = self.get_filtered_packages(vec![affected_sel])?;
 
             // Explicit include/exclude ordering that mirrors task_filter.rs:
             //   (filter_includes ∩ affected) - filter_excludes
@@ -967,7 +975,6 @@ mod test {
                 Ok(DiscoveredPackages::new(
                     vec![DiscoveredPackage::aggregate(
                         "cargo-workspace".to_string(),
-                        PackageJson::default(),
                         self.definition_path.clone(),
                     )],
                     vec![WorkspaceRoot::new("cargo", root)],
@@ -1975,7 +1982,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some("consumer".to_string()),
-                            PackageJson::default(),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
                         .with_native_relationships(consumer_relationships),
@@ -1990,7 +1996,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some(name.to_string()),
-                            PackageJson::default(),
                             root.join_components(&["apps", "shared", manifest]),
                         )
                         .with_native_relationships(vec![
@@ -2254,10 +2259,7 @@ mod test {
         );
 
         let (selected, _) = resolver
-            .resolve(
-                &Some((Some("main".to_string()), None)),
-                &["!@repo/js".to_string()],
-            )
+            .resolve(&None, &["...[main]".to_string(), "!@repo/js".to_string()])
             .unwrap();
         assert_eq!(
             selected.into_keys().collect::<HashSet<_>>(),
@@ -2881,6 +2883,128 @@ mod test {
                 PackageName::from("project-5"),
                 PackageName::from("project-0"),
             ])
+        );
+    }
+
+    fn resolve_affected_with_inference(
+        inference_path: &str,
+        patterns: &[&str],
+        changed: &[(&str, Option<&str>, &[&str])],
+    ) -> HashMap<PackageName, PackageInclusionReason> {
+        let (_tempdir, base_resolver) = make_project(
+            &[
+                ("packages/project-0", "packages/project-1"),
+                ("packages/project-0", "project-5"),
+            ],
+            &["project-3"],
+            None,
+            TestChangeDetector::new(changed),
+        );
+        let inference = PackageInference::calculate(
+            base_resolver.turbo_root,
+            &AnchoredSystemPathBuf::from_raw(inference_path).unwrap(),
+            base_resolver.pkg_graph,
+        );
+        let resolver = FilterResolver::new_with_change_detector(
+            base_resolver.pkg_graph,
+            base_resolver.turbo_root,
+            Some(inference),
+            TestChangeDetector::new(changed),
+        );
+        let affected = Some((Some("main".to_string()), None));
+        let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
+        let (pkgs, _) = resolver.resolve(&affected, &patterns).unwrap();
+        pkgs
+    }
+
+    #[test]
+    fn affected_from_dependent_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &[],
+            &[("main", None, &["project-5"])],
+        );
+        assert_eq!(
+            pkgs.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-0")])
+        );
+        assert_eq!(
+            pkgs.get(&PackageName::from("project-0")),
+            Some(&PackageInclusionReason::DependencyChanged {
+                dependency: PackageName::from("project-5"),
+            })
+        );
+    }
+
+    #[test]
+    fn affected_from_non_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages",
+            &[],
+            &[("main", None, &["project-5", "project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-0")])
+        );
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &["project-3"],
+            &[("main", None, &["project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-3")])
+        );
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_non_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages",
+            &["project-3"],
+            &[("main", None, &["project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-3")])
+        );
+    }
+
+    #[test]
+    fn affected_with_exclude_filter_from_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &["!project-0"],
+            &[("main", None, &["project-5"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-5")])
+        );
+    }
+
+    #[test]
+    fn affected_from_unaffected_package_subdirectory_is_empty() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &[],
+            &[("main", None, &["project-3"])],
+        );
+        assert!(pkgs.is_empty(), "expected empty, got {pkgs:?}");
+    }
+
+    #[test]
+    fn affected_from_changed_dependency_package_subdirectory_stays_scoped() {
+        let pkgs =
+            resolve_affected_with_inference("project-5", &[], &[("main", None, &["project-5"])]);
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-5")])
         );
     }
 }

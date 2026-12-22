@@ -258,6 +258,10 @@ impl Authorization {
         })
     }
 
+    pub(super) fn host_tools(&self) -> &HostTools {
+        &self.host_tools
+    }
+
     /// Invoke only at the actual use boundary, not to cache PATH for later use.
     /// Revalidate original root/source bytes, the planned selection and the
     /// repository's record before invoking the callback with the plan and the
@@ -297,7 +301,7 @@ impl Authorization {
     }
 }
 
-fn check_host_request_matches_recorded(
+pub(super) fn check_host_request_matches_recorded(
     requested: &HostToolSet,
     recorded: &HostTools,
     lock: &Lock,
@@ -306,7 +310,9 @@ fn check_host_request_matches_recorded(
         .iter()
         .filter(|tool| lock.tools().contains_key(tool.id()))
         .collect();
-    if recorded.ids() != expected {
+    // Setup may have provisioned some of the requested tools. Never switch
+    // to a newly available host binary during run or exec.
+    if !recorded.ids().is_subset(&expected) {
         return Err(Error::HostToolsMismatch);
     }
     Ok(())

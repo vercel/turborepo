@@ -66,7 +66,10 @@
 //!
 //! A package with a `package.json` is a JavaScript package, never a native one.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use turborepo_trace_frameworks::fsx;
 
@@ -482,30 +485,46 @@ fn default_groups(m: &toml::Table) -> HashSet<String> {
     }
 }
 
-/// The dependencies of one group, following `{ include-group = "…" }` entries.
-fn group_dependencies(
-    value: &toml::Value,
-    groups: &toml::Table,
-    out: &mut Vec<String>,
-    visiting: &mut HashSet<String>,
-) {
-    let Some(entries) = value.as_array() else {
-        return;
-    };
-    for entry in entries {
-        if let Some(dependency) = entry.as_str() {
-            if let Some(name) = dependency_name(dependency) {
-                out.push(name);
+/// The groups that name pytest, directly or through `{ include-group = "…" }`
+/// entries. Each group is resolved once against the whole table, so a
+/// contributor-controlled include graph that reaches one subgroup by many paths
+/// costs its edges rather than one walk per path through it.
+fn pytest_groups(groups: &toml::Table) -> HashSet<&str> {
+    let mut declares: HashMap<&str, bool> = HashMap::with_capacity(groups.len());
+    let mut includers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in groups {
+        let mut pytest = false;
+        for entry in value.as_array().into_iter().flatten() {
+            if let Some(dependency) = entry.as_str() {
+                pytest |= dependency_name(dependency).is_some_and(|name| name == "pytest");
+            } else if let Some(included) = entry.get("include-group").and_then(toml::Value::as_str)
+            {
+                includers.entry(included).or_default().push(name.as_str());
             }
-        } else if let Some(name) = entry.get("include-group").and_then(toml::Value::as_str)
-            && visiting.insert(name.to_string())
-        {
-            if let Some(included) = groups.get(name) {
-                group_dependencies(included, groups, out, visiting);
+        }
+        declares.insert(name.as_str(), pytest);
+    }
+
+    // A group either declares pytest or it does not, so handing each group that
+    // does to the groups including it settles every group, cycles included, in
+    // work bounded by the edges.
+    let mut pending: Vec<&str> = groups.keys().map(String::as_str).collect();
+    while let Some(name) = pending.pop() {
+        if !declares.get(name).copied().unwrap_or(false) {
+            continue;
+        }
+        for &includer in includers.get(name).into_iter().flatten() {
+            if !declares.insert(includer, true).unwrap_or(false) {
+                pending.push(includer);
             }
-            visiting.remove(name);
         }
     }
+
+    declares
+        .into_iter()
+        .filter(|(_, pytest)| *pytest)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// The non-default dependency group that declares pytest, if that is where
@@ -525,16 +544,16 @@ fn pytest_group(m: &toml::Table) -> Option<String> {
         return (!default.contains("dev")).then(|| "dev".to_string());
     }
     let groups = m.get("dependency-groups").and_then(|g| g.as_table())?;
+    let declaring = pytest_groups(groups);
     let mut best: Option<(u8, String)> = None;
-    for (name, value) in groups {
-        let mut names = Vec::new();
-        group_dependencies(value, groups, &mut names, &mut HashSet::new());
-        if names.iter().any(|d| d == "pytest") {
-            let rank = if default.contains(name) { 1 } else { 2 };
-            let candidate = (rank, name.clone());
-            if best.as_ref().is_none_or(|current| candidate < *current) {
-                best = Some(candidate);
-            }
+    for name in groups
+        .keys()
+        .filter(|name| declaring.contains(name.as_str()))
+    {
+        let rank = if default.contains(name) { 1 } else { 2 };
+        let candidate = (rank, name.clone());
+        if best.as_ref().is_none_or(|current| candidate < *current) {
+            best = Some(candidate);
         }
     }
     best.and_then(|(rank, name)| (rank == 2).then_some(name))
@@ -727,6 +746,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pytest_group(&m), Some("base".to_string()));
+    }
+
+    /// Each group includes the next one twice, so the cheapest manifest that
+    /// reaches the pytest declaration has 2^40 paths to it. Resolved per group,
+    /// this test returns; resolved per path, it never does.
+    #[test]
+    fn an_include_graph_resolves_each_group_once() {
+        let depth = 40;
+        let mut text = String::from("[dependency-groups]\n");
+        for level in 0..depth {
+            let included = level + 1;
+            text.push_str(&format!(
+                "g{level} = [{{ include-group = \"g{included}\" }}, {{ include-group = \
+                 \"g{included}\" }}]\n"
+            ));
+        }
+        text.push_str(&format!("g{depth} = [\"pytest\"]\n"));
+
+        let m: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(pytest_group(&m), Some("g0".to_string()));
     }
 
     #[test]

@@ -5,7 +5,6 @@ use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
     package_graph::{PackageGraph, PackageName, PackageNode},
-    task_contracts::CommandMapTarget,
     toolchain::ToolchainId,
 };
 use turborepo_task_id::{TaskId, TaskName};
@@ -35,7 +34,7 @@ pub(super) struct TaskDefMemoKey {
     path_to_root: turbopath::RelativeUnixPathBuf,
     native_execution: NativeTaskExecution,
     native_contract: Option<NativeTaskContract>,
-    command_map_target: Option<CommandMapTarget>,
+    command_map_key: Option<String>,
     authored_task: bool,
     registered_task: bool,
 }
@@ -352,9 +351,10 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 path_to_root: path_to_root.clone(),
                 native_execution: native_execution.clone(),
                 native_contract: native_contract.clone(),
-                command_map_target: package_context
+                command_map_key: package_context
                     .as_ref()
-                    .and_then(|context| context.task_contract().command_map_target()),
+                    .and_then(|context| context.task_contract().command_map_key())
+                    .map(str::to_owned),
                 authored_task,
                 registered_task,
             })
@@ -1078,7 +1078,7 @@ fn resolve_command_override(
 #[cfg(test)]
 mod command_override_tests {
     use turborepo_errors::Spanned;
-    use turborepo_repository::task_contracts::{CommandMapTarget, ScopeTaskContract};
+    use turborepo_repository::{task_contracts::ScopeTaskContract, toolchain::ToolchainId};
     use turborepo_types::TaskCommandOverride;
 
     use super::{ProcessedCommand, resolve_command_override};
@@ -1103,8 +1103,8 @@ mod command_override_tests {
 
     #[test]
     fn test_precedence_levels() {
-        let rust_contract =
-            ScopeTaskContract::empty().with_command_map_target(CommandMapTarget::Rust);
+        let rust_contract = ScopeTaskContract::empty()
+            .with_command_map_key(ToolchainId::RUST.into_command_map_key());
         let javascript_contract = ScopeTaskContract::javascript();
         let rust = (&rust_contract, false);
         let js_with_script = (&javascript_contract, true);

@@ -195,3 +195,55 @@ fn from_must_name_a_declared_registry(registries: Value, from: &str, expected: &
         "{undeclared:?}"
     );
 }
+
+#[test]
+fn registries_enforce_the_declaration_limit() {
+    let entries = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|i| json!({"name": format!("r{i}"), "path": "tools/registry.yaml"}))
+            .collect()
+    };
+
+    let at_limit = parse(json!({"registries": entries(MAX_REGISTRIES)})).unwrap();
+    assert_eq!(at_limit.registries().len(), MAX_REGISTRIES);
+    assert_eq!(at_limit.registries()[0].name(), "r0");
+    assert_eq!(
+        at_limit.registries()[MAX_REGISTRIES - 1].name(),
+        format!("r{}", MAX_REGISTRIES - 1)
+    );
+
+    let mut duplicate_at_limit = entries(MAX_REGISTRIES - 1);
+    duplicate_at_limit.push(json!({"name": "r0", "path": "tools/registry.yaml"}));
+    let duplicate = parse(json!({"registries": duplicate_at_limit})).unwrap_err();
+    assert!(
+        matches!(&duplicate, Error::SetupInvalidRegistry { reason, span: Some(_), .. }
+            if reason.contains("\"r0\"")),
+        "{duplicate:?}"
+    );
+
+    let assert_limit_error = |error: Error| {
+        let Error::SetupInvalidRegistry {
+            reason,
+            span: Some(span),
+            text,
+        } = error
+        else {
+            panic!("expected a registry limit diagnostic: {error:?}");
+        };
+        assert_eq!(
+            reason,
+            format!("`setup.registries` declares at most {MAX_REGISTRIES} registries")
+        );
+        let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
+        assert!(
+            labeled.contains(&format!("\"r{MAX_REGISTRIES}\"")),
+            "{labeled}"
+        );
+    };
+
+    assert_limit_error(parse(json!({"registries": entries(MAX_REGISTRIES + 1)})).unwrap_err());
+
+    let mut invalid_before_limit = entries(MAX_REGISTRIES + 1);
+    invalid_before_limit[0] = json!({"name": "INVALID", "path": "tools/registry.yaml"});
+    assert_limit_error(parse(json!({"registries": invalid_before_limit})).unwrap_err());
+}

@@ -128,6 +128,92 @@ fn probes_pin_toolchain_selection_and_forbid_downloads() {
     assert_eq!(fs::read_to_string(cargo_env).unwrap().trim(), "0");
 }
 
+#[test]
+fn rust_commit_dates_do_not_identify_dated_toolchains() {
+    let version = Version::parse("1.98.0-nightly+2026-07-03").unwrap();
+    assert!(matches_rust_prerelease(&version, "nightly", None));
+    assert!(!matches_rust_prerelease(
+        &version,
+        "nightly",
+        Some("2026-07-03")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn dated_rust_channels_follow_the_probed_compiler_not_its_commit_date() {
+    use crate::{lock, rust_metadata::tests::fixture, rust_resolution};
+
+    for (name, pre) in [("nightly", "nightly"), ("beta", "beta.2")] {
+        let repo = tempfile::tempdir().unwrap();
+        let channel = format!("{name}-2026-07-03");
+        fs::write(repo.path().join("rust-toolchain"), &channel).unwrap();
+        let sources = Snapshot::capture_with(
+            repo.path(),
+            lock::Ecosystems {
+                rust: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let manifest = fixture(&format!("1.98.0-{pre}"), "2026-07-03");
+        let tool = rust_resolution::resolve(
+            &sources.rust_toolchain().unwrap().unwrap(),
+            manifest.as_bytes(),
+        )
+        .unwrap();
+        let lock = Lock::new(lock::Document {
+            schema_version: lock::SCHEMA_VERSION,
+            tools: BTreeMap::from([("rust".into(), tool)]),
+        })
+        .unwrap();
+        let bin = repo.path();
+        write_stub(bin, "cargo", "echo 'cargo 1.98.0'");
+        write_stub(
+            bin,
+            "rustup",
+            &format!("echo '{channel}-x86_64-unknown-linux-gnu'"),
+        );
+        let probe = |selected: &str, release: &str| {
+            write_stub(
+                bin,
+                "rustc",
+                &format!(
+                    r#"
+                test "$RUSTUP_AUTO_INSTALL" = 0 || exit 1
+                case "$*" in
+                    --version*) echo 'rustc 1.98.0-{release} (c397dae80 2026-07-02)'
+                                echo 'host: x86_64-unknown-linux-gnu' ;;
+                    '--print sysroot') echo '/rustup/toolchains/{selected}-x86_64-unknown-linux-gnu' ;;
+                    *) exit 1 ;;
+                esac"#
+                ),
+            );
+            probe_rust(Some(bin.as_os_str()), &[]).unwrap()
+        };
+        let record = probe(&channel, pre);
+        validate_rust(&record, &sources, &lock).unwrap();
+        verify_recorded(HostTool::Rust, &record).unwrap();
+        let wrong_date = probe(&format!("{name}-2026-07-04"), pre);
+        assert!(matches!(
+            verify_recorded(HostTool::Rust, &record),
+            Err(Error::RecordedDrifted { .. })
+        ));
+        for wrong in [
+            wrong_date,
+            probe(name, pre),
+            probe(&channel, "dev"),
+            probe(&format!("{channel}-other-host"), pre),
+            probe("custom", &format!("{pre}+{channel}")),
+        ] {
+            assert!(matches!(
+                validate_rust(&wrong, &sources, &lock),
+                Err(Error::Incompatible { .. })
+            ));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
@@ -303,17 +389,11 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     // Re-verification succeeds while binaries match.
     probed.verify_all().unwrap();
 
-    // A host Node carrying a different npm than the locked bundled npm fails
-    // fast instead of running an npm other than the pinned one.
+    // A bundled npm mismatch only disqualifies Node, not the other host tools.
     write_stub(bin.path(), "npm", "echo 10.9.3");
-    assert!(matches!(
-        probe_active_for_lock(&sources, &lock, &config, &[]),
-        Err(Error::BundledNpmMismatch {
-            ref actual,
-            ref expected,
-            ..
-        }) if actual == "10.9.3" && expected == "10.9.2"
-    ));
+    let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    assert!(!mixed.contains("node"));
+    assert!(mixed.contains("go") && mixed.contains("python") && mixed.contains("rust"));
     // Re-verification notices npm upgraded in place, too.
     assert!(matches!(
         probed.verify_all(),
@@ -349,7 +429,7 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
 
 #[cfg(unix)]
 #[test]
-fn incompatible_host_versions_and_missing_binaries_fail_fast() {
+fn incompatible_missing_and_unusable_hosts_leave_tools_managed() {
     let bin = tempfile::tempdir().unwrap();
     write_stub(bin.path(), "node", "echo v20.18.0");
     write_stub(bin.path(), "python3", "echo 'Python 3.12.6'");
@@ -449,34 +529,20 @@ fn incompatible_host_versions_and_missing_binaries_fail_fast() {
     )
     .unwrap();
 
-    for (id, expected_tool) in [
-        ("node", HostTool::Node),
-        ("python", HostTool::Python),
-        ("go", HostTool::Go),
-        ("rust", HostTool::Rust),
-    ] {
-        let config = HostToolConfig::with_path(
-            HostToolSet::parse(id).unwrap(),
-            Some(bin.path().as_os_str().to_owned()),
-        );
-        let err = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap_err();
-        assert!(
-            matches!(err, Error::Incompatible { tool, .. } if tool == expected_tool),
-            "{id}: {err:?}"
-        );
-    }
-
-    // Missing binary on empty PATH fails fast with Error::Missing.
-    let empty_dir = tempfile::tempdir().unwrap();
     let config = HostToolConfig::with_path(
-        HostToolSet::parse("node").unwrap(),
-        Some(empty_dir.path().as_os_str().to_owned()),
+        HostToolSet::parse("node,python,go,rust").unwrap(),
+        Some(bin.path().as_os_str().to_owned()),
     );
-    assert!(matches!(
-        probe_active_for_lock(&sources, &lock, &config, &[]),
-        Err(Error::Missing {
-            tool: HostTool::Node,
-            binary: "node"
-        })
-    ));
+    assert!(
+        probe_active_for_lock(&sources, &lock, &config, &[])
+            .unwrap()
+            .is_empty()
+    );
+
+    // A rustup proxy can be present without the requested nightly installed.
+    write_stub(bin.path(), "rustc", "exit 1");
+    fs::remove_file(bin.path().join("python3")).unwrap();
+    write_stub(bin.path(), "node", "echo v22.12.0");
+    let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    assert_eq!(mixed.ids(), [HostTool::Node].into());
 }

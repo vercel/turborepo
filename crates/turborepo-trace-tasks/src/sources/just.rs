@@ -19,8 +19,10 @@
 //! dependencies.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use turborepo_trace_core::UncertaintyKind;
@@ -433,20 +435,156 @@ fn split_ws_top(s: &str) -> Vec<String> {
 /// known.
 pub type Vars = BTreeMap<String, Option<String>>;
 
+/// Per-value cap for one materialized expansion (concatenation, join, replace,
+/// clone).
+const EVAL_VALUE_CAP: usize = 64 * 1024;
+/// Aggregate bytes charged for expansions in one discovery.
+const EVAL_TOTAL_CAP: usize = 8 * 1024 * 1024;
+/// Nesting cap for every recursive parser entry, including unary path atoms.
+const EVAL_DEPTH_CAP: usize = 32;
+/// Parser and expression steps in one discovery.
+const EVAL_WORK_CAP: u32 = 100_000;
+/// Import and module steps in one discovery.
+const DISCOVER_WORK_CAP: u32 = 100_000;
+/// Bytes of justfile source retained in one discovery.
+const PARSED_BYTE_CAP: usize = 8 * 1024 * 1024;
+/// Recipes, aliases, and modules retained in one discovery.
+const DISCOVER_TASK_CAP: usize = 2_048;
+
+/// Shared expansion and discovery budget. Over-budget values stay unknown.
+struct ExpandBound {
+    bytes: Cell<usize>,
+    eval_work: Cell<u32>,
+    discover_work: Cell<u32>,
+    parsed: Cell<usize>,
+    exhausted: Cell<bool>,
+    value_cap: usize,
+    total_cap: usize,
+    depth_cap: usize,
+    parsed_cap: usize,
+    task_cap: usize,
+}
+
+impl ExpandBound {
+    fn new() -> Self {
+        Self::with_caps(
+            EVAL_VALUE_CAP,
+            EVAL_TOTAL_CAP,
+            EVAL_DEPTH_CAP,
+            PARSED_BYTE_CAP,
+            DISCOVER_TASK_CAP,
+        )
+    }
+
+    fn with_caps(
+        value_cap: usize,
+        total_cap: usize,
+        depth_cap: usize,
+        parsed_cap: usize,
+        task_cap: usize,
+    ) -> Self {
+        Self {
+            bytes: Cell::new(0),
+            eval_work: Cell::new(EVAL_WORK_CAP),
+            discover_work: Cell::new(DISCOVER_WORK_CAP),
+            parsed: Cell::new(0),
+            exhausted: Cell::new(false),
+            value_cap,
+            total_cap,
+            depth_cap,
+            parsed_cap,
+            task_cap,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted.get()
+    }
+
+    fn note(&self) {
+        self.exhausted.set(true);
+    }
+
+    /// Charges `n` bytes if it fits the per-value and aggregate caps.
+    fn admit(&self, n: usize) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        if n > self.value_cap {
+            self.note();
+            return false;
+        }
+        match self.bytes.get().checked_add(n) {
+            Some(next) if next <= self.total_cap => {
+                self.bytes.set(next);
+                true
+            }
+            _ => {
+                self.note();
+                false
+            }
+        }
+    }
+
+    fn tick_eval(&self) -> bool {
+        self.tick(&self.eval_work)
+    }
+
+    fn tick_discover(&self) -> bool {
+        self.tick(&self.discover_work)
+    }
+
+    fn tick(&self, slot: &Cell<u32>) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        let left = slot.get();
+        if left == 0 {
+            self.note();
+            return false;
+        }
+        slot.set(left - 1);
+        true
+    }
+
+    fn charge_parsed(&self, n: usize) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        match self.parsed.get().checked_add(n) {
+            Some(next) if next <= self.parsed_cap => {
+                self.parsed.set(next);
+                true
+            }
+            _ => {
+                self.note();
+                false
+            }
+        }
+    }
+}
+
 /// What expressions can see besides variables.
 struct EvalCx<'a> {
     vars: &'a Vars,
     justfile_dir: &'a Path,
     source_file: &'a Path,
+    bound: &'a ExpandBound,
 }
 
 /// Evaluates a just expression (static subset); `None` when not statically
-/// known.
+/// known. An over-budget value is unknown and marks [`ExpandBound`].
 fn eval(expr: &str, cx: &EvalCx<'_>) -> Option<String> {
+    if cx.bound.exhausted() {
+        return None;
+    }
     let toks = tokenize(expr)?;
     let mut p = ExprParser { t: &toks, i: 0, cx };
     let v = p.expr(0)?;
-    (p.i == toks.len()).then_some(v)
+    if p.i != toks.len() || cx.bound.exhausted() {
+        return None;
+    }
+    Some(v)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -543,8 +681,21 @@ struct ExprParser<'a> {
 }
 
 impl ExprParser<'_> {
+    fn enter(&self, depth: usize) -> bool {
+        if depth > self.cx.bound.depth_cap || !self.cx.bound.tick_eval() {
+            self.cx.bound.note();
+            return false;
+        }
+        true
+    }
+
+    /// Materializes `f()` only when `n` bytes fit the shared budget.
+    fn owned(&self, n: usize, f: impl FnOnce() -> String) -> Option<String> {
+        self.cx.bound.admit(n).then(f)
+    }
+
     fn expr(&mut self, depth: usize) -> Option<String> {
-        if depth > 32 {
+        if !self.enter(depth) {
             return None;
         }
         if self.t.get(self.i) == Some(&Tok::Ident("if".into())) {
@@ -556,8 +707,16 @@ impl ExprParser<'_> {
             self.i += 1;
             let r = self.atom(depth)?;
             if op == '+' {
+                let n = v.len().saturating_add(r.len());
+                if !self.cx.bound.admit(n) {
+                    return None;
+                }
                 v.push_str(&r);
             } else {
+                let n = v.len().saturating_add(r.len()).saturating_add(1);
+                if !self.cx.bound.admit(n) {
+                    return None;
+                }
                 v = format!("{}/{}", v.trim_end_matches('/'), r);
             }
         }
@@ -565,10 +724,37 @@ impl ExprParser<'_> {
     }
 
     fn atom(&mut self, depth: usize) -> Option<String> {
+        if !self.enter(depth) {
+            return None;
+        }
+        // Unary `/` is iterative. A recursive atom-to-atom call bypasses the
+        // nesting cap and overflows the tracer stack (`/ / / …`).
+        let mut slashes = 0usize;
+        while self.t.get(self.i) == Some(&Tok::Op('/')) {
+            if !self.enter(depth.saturating_add(slashes)) {
+                return None;
+            }
+            self.i += 1;
+            slashes += 1;
+        }
+        let inner = self.atom_body(depth.saturating_add(slashes))?;
+        if slashes == 0 {
+            return Some(inner);
+        }
+        let n = inner.len().saturating_add(slashes);
+        self.owned(n, || {
+            let mut out = String::with_capacity(n);
+            out.extend(std::iter::repeat_n('/', slashes));
+            out.push_str(&inner);
+            out
+        })
+    }
+
+    fn atom_body(&mut self, depth: usize) -> Option<String> {
         let t = self.t.get(self.i)?.clone();
         self.i += 1;
         match t {
-            Tok::Str(s) => Some(s),
+            Tok::Str(s) => self.owned(s.len(), || s),
             Tok::Backtick => None,
             Tok::Op('(') => {
                 let v = self.expr(depth + 1)?;
@@ -576,11 +762,6 @@ impl ExprParser<'_> {
                     self.i += 1;
                     v
                 })
-            }
-            Tok::Op('/') => {
-                // `/ "x"`: an absolute path.
-                let r = self.atom(depth)?;
-                Some(format!("/{r}"))
             }
             Tok::Ident(name) => {
                 if self.t.get(self.i) == Some(&Tok::Op('(')) {
@@ -615,12 +796,16 @@ impl ExprParser<'_> {
                         }
                     }
                     self.i += 1;
-                    if !all_known {
+                    if !all_known || self.cx.bound.exhausted() {
                         return None;
                     }
                     self.call(&name, &args)
                 } else {
-                    self.cx.vars.get(&name).cloned().flatten()
+                    match self.cx.vars.get(&name) {
+                        Some(Some(v)) if self.cx.bound.admit(v.len()) => Some(v.clone()),
+                        Some(Some(_)) => None,
+                        _ => None,
+                    }
                 }
             }
             Tok::Op(_) => None,
@@ -631,39 +816,96 @@ impl ExprParser<'_> {
         let dir_of = |p: &Path| p.parent().unwrap_or(p).to_string_lossy().into_owned();
         match (name, args) {
             ("justfile_directory" | "justfile_dir", []) => {
-                Some(self.cx.justfile_dir.to_string_lossy().into_owned())
+                let s = self.cx.justfile_dir.to_string_lossy();
+                self.owned(s.len(), || s.into_owned())
             }
             ("justfile", []) => self
                 .cx
                 .justfile_dir
                 .join("justfile")
                 .to_str()
-                .map(str::to_string),
-            ("source_directory" | "source_dir", []) => Some(dir_of(self.cx.source_file)),
-            ("source_file", []) => Some(self.cx.source_file.to_string_lossy().into_owned()),
+                .and_then(|s| self.owned(s.len(), || s.to_string())),
+            ("source_directory" | "source_dir", []) => {
+                let s = dir_of(self.cx.source_file);
+                self.owned(s.len(), || s)
+            }
+            ("source_file", []) => {
+                let s = self.cx.source_file.to_string_lossy();
+                self.owned(s.len(), || s.into_owned())
+            }
             ("join", [a, rest @ ..]) => {
+                let mut n = a.len();
+                for r in rest {
+                    n = n.saturating_add(r.len()).saturating_add(1);
+                }
+                if !self.cx.bound.admit(n.saturating_add(8)) {
+                    return None;
+                }
                 let mut p = PathBuf::from(a);
                 for r in rest {
                     p.push(r);
                 }
-                Some(p.to_string_lossy().into_owned())
+                let s = p.to_string_lossy().into_owned();
+                if s.len() > self.cx.bound.value_cap {
+                    self.cx.bound.note();
+                    return None;
+                }
+                Some(s)
             }
-            ("parent_directory", [a]) => Some(dir_of(Path::new(a))),
-            ("clean", [a]) => Some(fsx::normalize(Path::new(a)).to_string_lossy().into_owned()),
-            ("quote", [a]) => Some(format!("'{}'", a.replace('\'', "'\\''"))),
-            ("uppercase", [a]) => Some(a.to_uppercase()),
-            ("lowercase", [a]) => Some(a.to_lowercase()),
-            ("trim", [a]) => Some(a.trim().to_string()),
-            ("replace", [a, f, t]) => Some(a.replace(f.as_str(), t)),
-            ("file_name", [a]) => Path::new(a)
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned()),
-            ("without_extension", [a]) => Some(
-                Path::new(a)
+            ("parent_directory", [a]) => {
+                let s = dir_of(Path::new(a));
+                self.owned(s.len(), || s)
+            }
+            ("clean", [a]) => {
+                if !self.cx.bound.admit(a.len().saturating_add(8)) {
+                    return None;
+                }
+                let s = fsx::normalize(Path::new(a)).to_string_lossy().into_owned();
+                if s.len() > self.cx.bound.value_cap {
+                    self.cx.bound.note();
+                    return None;
+                }
+                Some(s)
+            }
+            ("quote", [a]) => {
+                let quotes = a.bytes().filter(|b| *b == b'\'').count();
+                let n = a
+                    .len()
+                    .saturating_add(quotes.saturating_mul(3))
+                    .saturating_add(2);
+                self.owned(n, || format!("'{}'", a.replace('\'', "'\\''")))
+            }
+            ("uppercase", [a]) => {
+                let n = a.len().saturating_mul(4).saturating_add(8);
+                self.owned(n, || a.to_uppercase())
+            }
+            ("lowercase", [a]) => {
+                let n = a.len().saturating_mul(4).saturating_add(8);
+                self.owned(n, || a.to_lowercase())
+            }
+            ("trim", [a]) => self.owned(a.len(), || a.trim().to_string()),
+            ("replace", [a, f, t]) => {
+                let count = if f.is_empty() {
+                    a.chars().count().saturating_add(1)
+                } else {
+                    a.matches(f.as_str()).count()
+                };
+                let removed = count.saturating_mul(f.len());
+                let added = count.saturating_mul(t.len());
+                let n = a.len().saturating_sub(removed).saturating_add(added);
+                self.owned(n, || a.replace(f.as_str(), t))
+            }
+            ("file_name", [a]) => Path::new(a).file_name().and_then(|f| {
+                let s = f.to_string_lossy();
+                self.owned(s.len(), || s.into_owned())
+            }),
+            ("without_extension", [a]) => {
+                let s = Path::new(a)
                     .with_extension("")
                     .to_string_lossy()
-                    .into_owned(),
-            ),
+                    .into_owned();
+                self.owned(s.len(), || s)
+            }
             _ => None,
         }
     }
@@ -673,33 +915,58 @@ impl ExprParser<'_> {
 /// shell variable (named after the parameter when the expression is one), so
 /// the word is computed. `{{{{` is a literal `{{`.
 fn interpolate(line: &str, cx: &EvalCx<'_>, params: &[String]) -> String {
-    let mut out = String::with_capacity(line.len());
+    if line.len() > cx.bound.value_cap || cx.bound.exhausted() {
+        cx.bound.note();
+        return "${__JUST_UNKNOWN}".to_string();
+    }
+    let mut out = String::new();
     let mut rest = line;
     while let Some(i) = rest.find("{{") {
+        if !cx.bound.admit(i) {
+            return "${__JUST_UNKNOWN}".to_string();
+        }
         out.push_str(&rest[..i]);
         if rest[i..].starts_with("{{{{") {
+            if !cx.bound.admit(2) {
+                return "${__JUST_UNKNOWN}".to_string();
+            }
             out.push_str("{{");
             rest = &rest[i + 4..];
             continue;
         }
         let after = &rest[i + 2..];
         let Some(j) = after.find("}}") else {
+            let tail = rest.len() - i;
+            if !cx.bound.admit(tail) {
+                return "${__JUST_UNKNOWN}".to_string();
+            }
             out.push_str(&rest[i..]);
             return out;
         };
         let e = after[..j].trim();
         match eval(e, cx) {
-            Some(v) => out.push_str(&v),
+            Some(v) => {
+                if !cx.bound.admit(v.len()) {
+                    return "${__JUST_UNKNOWN}".to_string();
+                }
+                out.push_str(&v);
+            }
             None => {
                 let var = if params.iter().any(|p| p == e) {
                     format!("${{just_param_{}}}", e.replace('-', "_"))
                 } else {
                     "${__JUST_UNKNOWN}".to_string()
                 };
+                if !cx.bound.admit(var.len()) {
+                    return "${__JUST_UNKNOWN}".to_string();
+                }
                 out.push_str(&var);
             }
         }
         rest = &after[j + 2..];
+    }
+    if !cx.bound.admit(rest.len()) {
+        return "${__JUST_UNKNOWN}".to_string();
     }
     out.push_str(rest);
     out
@@ -725,8 +992,11 @@ impl TaskSource for Justfile {
         let mut l = Loader {
             rel: repo_rel(&cx.workspace.root, &dir),
             out: Vec::new(),
+            bound: ExpandBound::new(),
+            parsed: BTreeMap::new(),
         };
         l.module(&file, &dir, "", &[], 0);
+        l.seal(&dir);
         crate::sources::gha::script::sanitize_lines(&mut l.out);
         l.out
     }
@@ -735,6 +1005,8 @@ impl TaskSource for Justfile {
 struct Loader {
     rel: String,
     out: Vec<DiscoveredTask>,
+    bound: ExpandBound,
+    parsed: BTreeMap<PathBuf, Arc<Vec<Item>>>,
 }
 
 /// Settings that apply to a module's recipes.
@@ -752,36 +1024,85 @@ impl Loader {
         TaskId::other("just", format!("{}:{name}", self.rel))
     }
 
+    fn seal(&mut self, cwd: &Path) {
+        if !self.bound.exhausted() {
+            return;
+        }
+        let detail = "just discovery exceeded the static expansion budget";
+        for t in &mut self.out {
+            t.spec.uncertain(UncertaintyKind::UnsupportedSyntax, detail);
+        }
+        if self.out.is_empty() {
+            let mut t = DiscoveredTask::new(self.id("*"), "*", cwd.to_path_buf());
+            t.spec.uncertain(UncertaintyKind::UnsupportedSyntax, detail);
+            self.out.push(t);
+        }
+    }
+
+    fn stop_expanding(&self) -> bool {
+        if self.bound.exhausted() || self.out.len() >= self.bound.task_cap {
+            self.bound.note();
+            return true;
+        }
+        false
+    }
+
     /// Collects the items of `file` and its imports (recursively) in order.
+    /// Parsed files are cached. Namespace expansion still counts against the
+    /// shared task and work budget.
     fn collect(
+        &mut self,
         file: &Path,
         chain: &mut Vec<PathBuf>,
         items: &mut Vec<(PathBuf, Item)>,
         depth: usize,
     ) {
+        if self.bound.exhausted() {
+            return;
+        }
         if depth > 8 || chain.iter().any(|c| c == file) {
             return;
         }
+        if !self.bound.tick_discover() {
+            return;
+        }
         chain.push(file.to_path_buf());
-        let src = fsx::read_to_string(file).unwrap_or_default();
+        let parsed = if let Some(cached) = self.parsed.get(file) {
+            Arc::clone(cached)
+        } else {
+            let src = fsx::read_to_string(file).unwrap_or_default();
+            if !self.bound.charge_parsed(src.len()) {
+                return;
+            }
+            let arc = Arc::new(parse(&src));
+            self.parsed.insert(file.to_path_buf(), Arc::clone(&arc));
+            arc
+        };
         let dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
-        for it in parse(&src) {
-            if let Item::Import { path, .. } = &it {
+        for it in parsed.iter() {
+            if self.bound.exhausted() {
+                return;
+            }
+            if let Item::Import { path, .. } = it {
                 let vars = Vars::new();
-                let ecx = EvalCx {
-                    vars: &vars,
-                    justfile_dir: &dir,
-                    source_file: file,
+                let resolved = {
+                    let ecx = EvalCx {
+                        vars: &vars,
+                        justfile_dir: &dir,
+                        source_file: file,
+                        bound: &self.bound,
+                    };
+                    eval(path, &ecx)
                 };
-                if let Some(p) = eval(path, &ecx) {
+                if let Some(p) = resolved {
                     let p = fsx::join(&dir, &p);
-                    if fsx::is_file(&p) {
-                        Self::collect(&p, chain, items, depth + 1);
+                    if fsx::is_file(&p) && !self.stop_expanding() {
+                        self.collect(&p, chain, items, depth + 1);
                     }
                 }
                 continue;
             }
-            items.push((file.to_path_buf(), it));
+            items.push((file.to_path_buf(), it.clone()));
         }
     }
 
@@ -793,9 +1114,12 @@ impl Loader {
         parent_files: &[PathBuf],
         depth: usize,
     ) {
+        if self.stop_expanding() || !self.bound.tick_discover() {
+            return;
+        }
         let mut chain = Vec::new();
         let mut items = Vec::new();
-        Self::collect(file, &mut chain, &mut items, 0);
+        self.collect(file, &mut chain, &mut items, 0);
         let mut files: Vec<PathBuf> = parent_files.to_vec();
         files.extend(chain);
         let mut vars = Vars::new();
@@ -811,6 +1135,7 @@ impl Loader {
                 vars: &vars,
                 justfile_dir: jdir,
                 source_file: src_file,
+                bound: &self.bound,
             };
             match it {
                 Item::Assign { name, expr, export } => {
@@ -853,12 +1178,16 @@ impl Loader {
         for (k, v) in &vars {
             if (st.export || exported.contains(k))
                 && let Some(v) = v
+                && self.bound.admit(v.len())
             {
                 env.insert(k.clone(), v.clone());
             }
         }
         // Pass 2: recipes, aliases, modules.
         for (src_file, it) in &items {
+            if self.stop_expanding() {
+                break;
+            }
             match it {
                 Item::Alias { name, target } => {
                     let full = format!("{prefix}{name}");
@@ -876,15 +1205,22 @@ impl Loader {
                     if depth >= 4 {
                         continue;
                     }
+                    if self.stop_expanding() {
+                        break;
+                    }
                     let base = src_file.parent().unwrap_or(jdir).to_path_buf();
                     let found = match path {
                         Some(p) => {
-                            let ecx = EvalCx {
-                                vars: &vars,
-                                justfile_dir: jdir,
-                                source_file: src_file,
+                            let resolved = {
+                                let ecx = EvalCx {
+                                    vars: &vars,
+                                    justfile_dir: jdir,
+                                    source_file: src_file,
+                                    bound: &self.bound,
+                                };
+                                eval(p, &ecx)
                             };
-                            eval(p, &ecx)
+                            resolved
                                 .map(|p| fsx::join(&base, &p))
                                 .filter(|p| fsx::is_file(p))
                         }
@@ -900,6 +1236,9 @@ impl Loader {
                         .find(|p| fsx::is_file(p)),
                     };
                     if let Some(mf) = found {
+                        if self.stop_expanding() {
+                            break;
+                        }
                         let mdir = mf.parent().unwrap_or(&base).to_path_buf();
                         self.module(&mf, &mdir, &format!("{prefix}{name}::"), &files, depth + 1);
                     }
@@ -926,7 +1265,7 @@ impl Loader {
         files: &[PathBuf],
     ) -> DiscoveredTask {
         let full = format!("{prefix}{}", r.name);
-        let mut vars = vars.clone();
+        let mut vars = clone_vars(vars, &self.bound);
         for p in &r.params {
             vars.insert(p.clone(), None);
         }
@@ -934,6 +1273,7 @@ impl Loader {
             vars: &vars,
             justfile_dir: jdir,
             source_file: src_file,
+            bound: &self.bound,
         };
         let mut spec = TaskSpec::default();
         let mut cwd = match &st.working_dir {
@@ -1049,11 +1389,42 @@ impl Loader {
                 format!("recipe `{full}` run by `{other}`"),
             ),
         }
-        t.env = env.clone();
+        if self.bound.exhausted() {
+            spec.uncertain(
+                UncertaintyKind::UnsupportedSyntax,
+                format!("recipe `{full}` exceeded the static expansion budget"),
+            );
+        }
+        t.env = clone_env(env, &self.bound);
         t.spec = spec;
         t.files = files.to_vec();
         t
     }
+}
+
+/// Clones variable values that still fit the budget. An over-budget value is
+/// unknown instead of a second copy.
+fn clone_vars(vars: &Vars, bound: &ExpandBound) -> Vars {
+    let mut out = Vars::new();
+    for (k, v) in vars {
+        let cloned = match v {
+            Some(s) if bound.admit(s.len()) => Some(s.clone()),
+            Some(_) => None,
+            None => None,
+        };
+        out.insert(k.clone(), cloned);
+    }
+    out
+}
+
+fn clone_env(env: &BTreeMap<String, String>, bound: &ExpandBound) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in env {
+        if bound.admit(v.len()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
 }
 
 /// An inline node/python recipe body: relative string-literal paths that exist
@@ -1285,10 +1656,12 @@ mod tests {
         let mut vars = Vars::new();
         vars.insert("a".into(), Some("x".into()));
         vars.insert("p".into(), None);
+        let bound = ExpandBound::new();
         let cx = EvalCx {
             vars: &vars,
             justfile_dir: Path::new("/r"),
             source_file: Path::new("/r/justfile"),
+            bound: &bound,
         };
         assert_eq!(eval("a + 'y'", &cx).as_deref(), Some("xy"));
         assert_eq!(
@@ -1296,6 +1669,9 @@ mod tests {
             Some("/r/src")
         );
         assert_eq!(eval("join(a, 'b', \"c\")", &cx).as_deref(), Some("x/b/c"));
+        assert_eq!(eval("replace('ab', 'a', 'c')", &cx).as_deref(), Some("cb"));
+        assert_eq!(eval("/ 'x'", &cx).as_deref(), Some("/x"));
+        assert_eq!(eval("/ / 'x'", &cx).as_deref(), Some("//x"));
         assert_eq!(eval("p", &cx), None);
         assert_eq!(eval("`git rev-parse HEAD`", &cx), None);
         assert_eq!(eval("env('X', 'd')", &cx), None);
@@ -1304,6 +1680,104 @@ mod tests {
             interpolate("echo {{a}} {{p}} {{{{x}}", &cx, &["p".into()]),
             "echo x ${just_param_p} {{x}}"
         );
+        assert!(!bound.exhausted());
+    }
+
+    #[test]
+    fn over_budget_concat_is_unknown() {
+        let mut vars = Vars::new();
+        vars.insert("a".into(), Some("x".repeat(EVAL_VALUE_CAP)));
+        let bound = ExpandBound::new();
+        let cx = EvalCx {
+            vars: &vars,
+            justfile_dir: Path::new("/r"),
+            source_file: Path::new("/r/justfile"),
+            bound: &bound,
+        };
+        assert_eq!(eval("a + 'y'", &cx), None);
+        let line = interpolate("echo {{a + 'y'}}", &cx, &[]);
+        assert!(line.contains("__JUST_UNKNOWN"));
+        assert!(line.len() < 64);
+        assert!(bound.exhausted());
+    }
+
+    #[test]
+    fn unary_path_respects_nesting() {
+        let vars = Vars::new();
+        let bound = ExpandBound::new();
+        let cx = EvalCx {
+            vars: &vars,
+            justfile_dir: Path::new("/r"),
+            source_file: Path::new("/r/justfile"),
+            bound: &bound,
+        };
+        assert_eq!(eval("/ / / 'x'", &cx).as_deref(), Some("///x"));
+        let deep = format!("{}'x'", "/ ".repeat(EVAL_DEPTH_CAP + 2));
+        assert_eq!(eval(&deep, &cx), None);
+        assert!(bound.exhausted());
+    }
+
+    fn write_mod_tree(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("justfile"), "mod a 'm.just'\nmod b 'm.just'\n").unwrap();
+        std::fs::write(dir.join("m.just"), "build:\n    echo hi\n").unwrap();
+    }
+
+    fn load_mods(dir: &Path, task_cap: usize) -> Vec<DiscoveredTask> {
+        let mut l = Loader {
+            rel: ".".into(),
+            out: Vec::new(),
+            bound: ExpandBound::with_caps(
+                EVAL_VALUE_CAP,
+                EVAL_TOTAL_CAP,
+                EVAL_DEPTH_CAP,
+                PARSED_BYTE_CAP,
+                task_cap,
+            ),
+            parsed: BTreeMap::new(),
+        };
+        l.module(&dir.join("justfile"), dir, "", &[], 0);
+        l.seal(dir);
+        l.out
+    }
+
+    #[test]
+    fn normal_module_expansion() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-just-mod-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_mod_tree(&dir);
+        let out = load_mods(&dir, DISCOVER_TASK_CAP);
+        let names: Vec<_> = out.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"a::build"));
+        assert!(names.contains(&"b::build"));
+        assert!(out.iter().all(|t| t.spec.uncertainties.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_fanout_stops_with_uncertainty() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-just-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_mod_tree(&dir);
+        let out = load_mods(&dir, 1);
+        let names: Vec<_> = out.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"a::build"));
+        assert!(!names.contains(&"b::build"));
+        assert!(out.iter().any(|t| !t.spec.uncertainties.is_empty()));
+        assert!(out.len() < 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1311,10 +1785,12 @@ mod tests {
         let alphabet = b"ab:=+/'\"`()[]{}@*$#!\\\n \t&,set mod import alias export";
         let mut x: u64 = 0x853c49e6748fea9b;
         let vars = Vars::new();
+        let bound = ExpandBound::new();
         let cx = EvalCx {
             vars: &vars,
             justfile_dir: Path::new("/r"),
             source_file: Path::new("/r/justfile"),
+            bound: &bound,
         };
         for _ in 0..3000 {
             let mut s = String::new();

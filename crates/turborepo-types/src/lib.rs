@@ -10,20 +10,14 @@
 //! abstractions rather than concrete implementations:
 //!
 //! - [`EngineInfo`]: Provides access to task definitions and dependencies
-//! - [`RunOptsInfo`]: Provides access to run options
 //! - [`HashTrackerInfo`]: Provides access to task hash information
-//! - [`GlobalHashInputs`]: Provides access to global hash inputs
 
-mod credential;
-pub use credential::Credential;
-pub mod secret;
 pub mod task_input_matching;
-use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
+use std::{fmt, str::FromStr, sync::Arc};
 
 use biome_deserialize_macros::Deserializable;
 use globwalk::{GlobError, ValidatedGlob};
 use schemars::JsonSchema;
-pub use secret::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
@@ -31,6 +25,7 @@ use turbopath::{
     AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
 };
 use turborepo_errors::Spanned;
+use turborepo_secret::Credential;
 use turborepo_task_id::{TaskId, TaskName};
 
 /// Configuration file names.
@@ -381,6 +376,10 @@ pub struct APIClientOpts {
     pub preflight: bool,
     /// Port for SSO login callback (non-Vercel flows only)
     pub sso_login_callback_port: Option<u16>,
+    /// Whether no Turborepo/legacy token was found and Vercel CLI has a
+    /// device-bound DPoP login.
+    #[serde(skip)]
+    pub vercel_dpop_login_detected: bool,
 }
 
 /// Repository options.
@@ -1466,28 +1465,6 @@ pub trait EngineInfo {
     fn dependents(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>>;
 }
 
-/// Trait for accessing run options.
-///
-/// This trait abstracts run configuration to allow summary generation
-/// without depending on the full opts implementation.
-///
-/// # Implementors
-/// - `RunOpts` from `turborepo-run-opts`
-pub trait RunOptsInfo {
-    /// Returns the dry run mode if running in dry mode, None otherwise
-    fn dry_run(&self) -> Option<DryRunMode>;
-    /// Returns true if this is a single-package (non-monorepo) run
-    fn single_package(&self) -> bool;
-    /// Returns Some("true") if run summary should be saved to disk
-    fn summarize(&self) -> Option<&str>;
-    /// Returns true if framework detection is enabled
-    fn framework_inference(&self) -> bool;
-    /// Returns arguments to pass through to task execution
-    fn pass_through_args(&self) -> &[String];
-    /// Returns the list of task names being run
-    fn tasks(&self) -> &[String];
-}
-
 /// Trait for accessing task hash tracking information.
 ///
 /// Provides access to computed hashes, environment variables, cache status,
@@ -1551,6 +1528,10 @@ pub struct HashTrackerCacheHitMetadata {
 /// # Implementors
 /// - `TaskDefinition` (implemented below)
 pub trait TaskDefinitionHashInfo {
+    /// Returns the task-level environment mode override, if any.
+    fn env_mode(&self) -> Option<EnvMode> {
+        None
+    }
     /// Returns the list of environment variable patterns for this task
     fn env(&self) -> &[String];
     /// Returns the task's resolved `command` override, if any. Participates
@@ -1575,6 +1556,10 @@ pub trait TaskDefinitionHashInfo {
 }
 
 impl TaskDefinitionHashInfo for TaskDefinition {
+    fn env_mode(&self) -> Option<EnvMode> {
+        self.env_mode
+    }
+
     fn env(&self) -> &[String] {
         &self.env
     }
@@ -1607,50 +1592,4 @@ impl TaskDefinitionHashInfo for TaskDefinition {
         // Delegate to the canonical implementation in TaskDefinition
         TaskDefinition::hashable_outputs(self, task_id.task(), namespace)
     }
-}
-
-/// Trait for run options needed by the task hasher.
-///
-/// This allows task_hash to be decoupled from the full RunOpts type.
-///
-/// # Implementors
-/// - `RunOpts` from `turborepo-run-opts`
-pub trait RunOptsHashInfo {
-    /// Whether to infer the framework for each workspace
-    fn framework_inference(&self) -> bool;
-    /// Whether this is a single-package repo (not a monorepo)
-    fn single_package(&self) -> bool;
-    /// Arguments to pass through to tasks
-    fn pass_through_args(&self) -> &[String];
-}
-
-/// Trait for global hash inputs.
-///
-/// Provides access to global configuration that affects all task hashes.
-/// This includes environment variables, file dependencies, and dependency
-/// hashes.
-///
-/// # Implementors
-/// - `GlobalHashableInputs` from `turborepo-task-hash`
-pub trait GlobalHashInputs {
-    /// Returns the root cache key (currently always a constant magic string)
-    fn root_key(&self) -> &str;
-    /// Returns the global cache key (alias for root_key)
-    fn global_cache_key(&self) -> &str;
-    /// Returns the map of global file paths to their hashes
-    fn global_file_hash_map(&self) -> &HashMap<RelativeUnixPathBuf, String>;
-    /// Returns the hash of root external dependencies
-    fn root_external_deps_hash(&self) -> &str;
-    /// Returns the list of environment variable patterns
-    fn env(&self) -> &[String];
-    /// Returns the resolved environment variable map
-    fn resolved_env_vars(&self) -> Option<&HashMap<String, String>>;
-    /// Returns the list of pass-through environment variable patterns
-    fn pass_through_env(&self) -> Option<&[String]>;
-    /// Returns the environment mode (strict or loose)
-    fn env_mode(&self) -> EnvMode;
-    /// Returns whether framework inference is enabled
-    fn framework_inference(&self) -> bool;
-    /// Returns the list of dot-env files
-    fn dot_env(&self) -> Option<&[RelativeUnixPathBuf]>;
 }

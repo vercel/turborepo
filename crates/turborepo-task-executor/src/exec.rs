@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use console::StyledObject;
 use tokio::sync::oneshot;
 use tracing::{Instrument, error};
 use turbopath::AnchoredSystemPathBuf;
@@ -26,8 +25,7 @@ use turborepo_run_cache::TaskCache;
 use turborepo_run_summary::TaskTracker;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
-use turborepo_types::{ContinueMode, StopExecution, UIMode};
-use turborepo_ui::ColorConfig;
+use turborepo_types::{ContinueMode, StopExecution};
 
 use crate::{TaskAccessProvider, TaskOutput};
 
@@ -176,24 +174,21 @@ pub enum InternalError {
     Cache(#[from] turborepo_run_cache::Error),
 }
 
+/// The cache facts a finished task reports to its caller.
+///
+/// The executor does not write to the run's hash tracker itself, so the caller
+/// records these where the run summary reads them.
+#[derive(Debug, Default)]
+pub struct CacheRecord {
+    /// The cache entry the task's outputs were restored from, if any.
+    pub hit: Option<CacheHitMetadata>,
+    /// The outputs the task expanded for caching, when this run saved them.
+    pub expanded_outputs: Option<Vec<AnchoredSystemPathBuf>>,
+}
+
 // =============================================================================
 // Provider Traits
 // =============================================================================
-
-/// Provider trait for hash tracking operations.
-///
-/// This abstracts the `TaskHashTracker` from `turborepo-task-hash`.
-pub trait HashTrackerProvider: Clone + Send {
-    /// Record the cache status for a task.
-    fn insert_cache_status(&self, task_id: TaskId<'static>, status: CacheHitMetadata);
-
-    /// Record the expanded outputs for a task.
-    fn insert_expanded_outputs(
-        &self,
-        task_id: TaskId<'static>,
-        outputs: Vec<AnchoredSystemPathBuf>,
-    );
-}
 
 /// Provider trait for collecting task errors.
 pub trait TaskErrorCollector: Clone + Send {
@@ -221,9 +216,9 @@ pub trait TaskWarningCollector: Clone + Send {
 /// - Reporting errors and warnings
 ///
 /// It uses the concrete `TaskCache` from turborepo-run-cache but is generic
-/// over the hash tracker, error collector, and warning collector to allow
-/// different implementations (e.g., for testing).
-pub struct TaskExecutor<H, E, W, A> {
+/// over the error and warning collectors and the task-access hook to allow
+/// different implementations.
+pub struct TaskExecutor<E, W, A> {
     // Task identification
     pub task_id: TaskId<'static>,
     pub task_id_for_display: String,
@@ -238,16 +233,11 @@ pub struct TaskExecutor<H, E, W, A> {
 
     // Configuration
     pub continue_on_error: ContinueMode,
-    pub ui_mode: UIMode,
-    pub color_config: ColorConfig,
-    pub is_github_actions: bool,
-    pub pretty_prefix: StyledObject<String>,
 
     // Cache
     pub task_cache: TaskCache,
 
     // Providers
-    pub hash_tracker: H,
     pub errors: E,
     pub warnings: W,
     pub task_access: A,
@@ -256,9 +246,8 @@ pub struct TaskExecutor<H, E, W, A> {
     pub platform_env: PlatformEnv,
 }
 
-impl<H, E, W, A> TaskExecutor<H, E, W, A>
+impl<E, W, A> TaskExecutor<E, W, A>
 where
-    H: HashTrackerProvider,
     E: TaskErrorCollector,
     W: TaskWarningCollector,
     A: TaskAccessProvider,
@@ -270,7 +259,7 @@ where
     /// 2. Executes the task (checking cache, running process)
     /// 3. Reports the outcome via the callback
     /// 4. Saves outputs to cache (off the critical path)
-    /// 5. Updates the tracker
+    /// 5. Reports the cache facts its caller records
     pub async fn execute(
         &mut self,
         parent_span_id: Option<tracing::Id>,
@@ -279,14 +268,15 @@ where
         mut task_handle: turborepo_log::grouping::TaskHandle,
         callback: oneshot::Sender<Result<(), StopExecution>>,
         telemetry: &PackageTaskEventBuilder,
-    ) -> Result<(), InternalError> {
+    ) -> Result<CacheRecord, InternalError> {
         let tracker: TaskTracker<chrono::DateTime<chrono::Local>> = tracker.start().await;
         let task_start = Instant::now();
         let span = tracing::debug_span!("execute_task", task = %self.task_id.task());
         span.follows_from(parent_span_id);
 
+        let mut record = CacheRecord::default();
         let result = self
-            .execute_inner(&task_output, &mut task_handle, telemetry)
+            .execute_inner(&task_output, &mut task_handle, telemetry, &mut record)
             .instrument(span)
             .await;
         let task_duration = task_start.elapsed();
@@ -318,31 +308,12 @@ where
             }
         }
 
-        // Cache save runs after the callback so dependent tasks can start
-        // while we walk the filesystem and write to cache.
-        if should_save_outputs_after_execute(&result)
-            && self
-                .task_access
-                .can_cache(&self.task_hash, &self.task_id_for_display)
-                .unwrap_or(true)
-        {
-            if let Err(e) = self
-                .task_cache
-                .save_outputs(task_duration, telemetry)
-                .instrument(tracing::info_span!("cache_save", task = %self.task_id))
-                .await
-            {
-                error!("error caching output: {e}");
-            } else {
-                self.hash_tracker.insert_expanded_outputs(
-                    self.task_id.clone(),
-                    self.task_cache.expanded_outputs().to_vec(),
-                );
-            }
-        }
+        let should_save = should_save_outputs_after_execute(&result);
 
-        // Tracker bookkeeping happens after the callback so dependents
-        // can start while we update summaries.
+        // Tracker bookkeeping happens after the callback so dependents can
+        // start while we update summaries, and before cache saving so the
+        // task's recorded end_time does not include waiting for Git state
+        // capture or cache writes.
         match result {
             Ok(ExecOutcome::Success(outcome)) => {
                 match outcome {
@@ -373,7 +344,28 @@ where
             }
         }
 
-        Ok(())
+        // Cache save runs after the callback and summary timestamp so
+        // dependent tasks can start and recorded durations reflect task
+        // execution while we walk the filesystem and write to cache.
+        if should_save
+            && self
+                .task_access
+                .can_cache(&self.task_hash, &self.task_id_for_display)
+                .unwrap_or(true)
+        {
+            if let Err(e) = self
+                .task_cache
+                .save_outputs(task_duration, telemetry)
+                .instrument(tracing::info_span!("cache_save", task = %self.task_id))
+                .await
+            {
+                error!("error caching output: {e}");
+            } else {
+                record.expanded_outputs = Some(self.task_cache.expanded_outputs().to_vec());
+            }
+        }
+
+        Ok(record)
     }
 
     async fn execute_inner(
@@ -381,6 +373,7 @@ where
         task_output: &TaskOutput,
         task_handle: &mut turborepo_log::grouping::TaskHandle,
         telemetry: &PackageTaskEventBuilder,
+        record: &mut CacheRecord,
     ) -> Result<ExecOutcome, InternalError> {
         if let Some(tools) = &self.managed_environment {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
@@ -403,12 +396,8 @@ where
         .await?;
         match cache_result {
             Ok(Some(status)) => {
-                self.hash_tracker.insert_expanded_outputs(
-                    self.task_id.clone(),
-                    self.task_cache.expanded_outputs().to_vec(),
-                );
-                self.hash_tracker
-                    .insert_cache_status(self.task_id.clone(), status);
+                record.expanded_outputs = Some(self.task_cache.expanded_outputs().to_vec());
+                record.hit = Some(status);
                 return Ok(ExecOutcome::Success(SuccessOutcome::CacheHit));
             }
             Ok(None) => (),
@@ -687,21 +676,23 @@ fn should_save_outputs_after_execute(result: &Result<ExecOutcome, InternalError>
 /// Execution context for dry runs.
 ///
 /// A simplified executor for dry run mode that only checks cache status.
-pub struct DryRunExecutor<H> {
+pub struct DryRunExecutor {
     pub task_id: TaskId<'static>,
     pub task_cache: TaskCache,
-    pub hash_tracker: H,
 }
 
-impl<H: HashTrackerProvider> DryRunExecutor<H> {
+impl DryRunExecutor {
     #[tracing::instrument(skip_all, fields(task = %self.task_id))]
-    pub async fn execute_dry_run(&self, tracker: TaskTracker<()>) -> Result<(), InternalError> {
+    pub async fn execute_dry_run(
+        &self,
+        tracker: TaskTracker<()>,
+    ) -> Result<CacheRecord, InternalError> {
+        let mut record = CacheRecord::default();
         if let Ok(Some(status)) = self.task_cache.exists().await {
-            self.hash_tracker
-                .insert_cache_status(self.task_id.clone(), status);
+            record.hit = Some(status);
         }
         tracker.dry_run().await;
-        Ok(())
+        Ok(record)
     }
 }
 

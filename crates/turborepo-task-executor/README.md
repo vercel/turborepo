@@ -17,9 +17,11 @@ turborepo-task-executor
 ```
 
 Uses trait abstractions for decoupling:
-- `MfeConfigProvider` - Microfrontends configuration
 - `HashTrackerProvider` - Hash tracking
 - `TaskErrorCollector` / `TaskWarningCollector` - Error/warning collection
+
+Microfrontends configuration is not abstracted: the command providers take
+`Option<&MicrofrontendsConfigs>` from `turborepo-microfrontends-config`.
 
 ## Notes
 

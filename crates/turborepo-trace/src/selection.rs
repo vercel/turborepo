@@ -719,6 +719,19 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             // The tests of the launch: those at or below its directory; for the
             // Node.js test runner those its glob names.
             let node_test = fw_static == turborepo_trace_frameworks::nodetest::ID;
+            // A Node test launch whose files are not under the package that declares
+            // the task (a parent-directory `cd`, a `../` pattern) is not associated
+            // with those files. The task runs whole so enforced selection cannot
+            // skip the checks it actually starts.
+            if node_test && launch_leaves_package(d, dir) {
+                foreign.get_or_insert_with(|| {
+                    format!(
+                        "runs the Node.js test runner on {d}, outside the package that declares \
+                         the task"
+                    )
+                });
+                continue;
+            }
             let of_launch: Vec<&(&str, NodeId)> = if node_test {
                 let glob = crate::workflows::LaunchGlob::new(d);
                 all.iter().filter(|(path, _)| glob.matches(path)).collect()
@@ -972,6 +985,30 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     }
 }
 
+/// Whether a Node.js test-runner launch glob names files outside the package
+/// directory `package_dir` (empty or `.` is the repository root, which covers
+/// every package).
+fn launch_leaves_package(glob: &str, package_dir: &str) -> bool {
+    let pkg = package_dir.trim_matches('/');
+    if pkg.is_empty() || pkg == "." {
+        return false;
+    }
+    let glob = glob.strip_prefix("./").unwrap_or(glob);
+    if glob.split('/').any(|seg| seg == "..") {
+        return true;
+    }
+    let (prefix, _) = turborepo_trace_tasks::glob::split_static_prefix(glob);
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    let inside = prefix == pkg
+        || prefix
+            .strip_prefix(pkg)
+            .is_some_and(|rest| rest.starts_with('/'));
+    !inside
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,6 +1019,23 @@ mod tests {
             let (mode, source, note) = resolve_mode_from(flag, env);
             (mode, source, note.is_some())
         };
+        assert!(!launch_leaves_package(
+            "packages/app/**/{test,test/**/*,test-*,*[._-]test}.js",
+            "packages/app"
+        ));
+        assert!(!launch_leaves_package(
+            "packages/app/a.test.js",
+            "packages/app"
+        ));
+        assert!(launch_leaves_package(
+            "packages/**/{test,test/**/*,test-*,*[._-]test}.js",
+            "packages/app"
+        ));
+        assert!(launch_leaves_package(
+            "packages/app/../lib/**/*.test.js",
+            "packages/app"
+        ));
+        assert!(!launch_leaves_package("**/*.test.js", "."));
         assert_eq!(m(None, None), (Mode::Shadow, ModeSource::Default, false));
         assert_eq!(
             m(None, Some("")),
@@ -1084,6 +1138,19 @@ mod tests {
         assert!(test_like("a/b_test.go", false, false, true));
         assert!(test_like("t/test_api.py", false, true, false));
         assert!(!test_like("t/test_api.py", true, false, false));
+    }
+
+    #[test]
+    fn utf8_asset_outside_testdata_stays_a_change_path() {
+        // Enforced selection matches the decoded path as written. A UTF-8 name
+        // outside testdata is not a test file and is under its package.
+        let asset = "pkg/assets/é.txt";
+        assert!(!test_like(asset, false, false, true));
+        assert!(under("pkg", asset));
+        assert!(!under("pkg/testdata", asset));
+        let fork = "forks/x/x.go";
+        assert!(under("forks/x", fork));
+        assert!(!under("other", fork));
     }
 
     #[test]

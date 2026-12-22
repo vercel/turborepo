@@ -23,7 +23,7 @@
 //! `const`s/`static`s. Unknown parts become wildcards.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::Path,
 };
@@ -71,6 +71,14 @@ pub const LOADERS: &[ApiEntry] =
 /// Maximum tokens an argument list or expression is scanned for; longer ones
 /// are unknown.
 const MAX_ARG_TOKENS: usize = 512;
+/// Bytes of expanded text one file may build while evaluating paths.
+const MAX_EVAL_BYTES: usize = 256 * 1024;
+/// Bytes of string bindings one file may retain for later expansion.
+const MAX_RETAINED_BYTES: usize = 64 * 1024;
+/// Nested attribute depth. Deeper attributes are unknown, not a stack overflow.
+const MAX_ATTR_DEPTH: usize = 32;
+/// Tokens of attribute text one file may rescan.
+const MAX_ATTR_WORK: usize = 250_000;
 
 /// Words without which a file cannot produce a reference; files without any
 /// skip lexing.
@@ -96,6 +104,26 @@ const TRIGGERS: &[&[u8]] = &[
 
 thread_local! {
     static SCRATCH: RefCell<(Vec<Tok>, Vec<LexIssue>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static EVAL_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn note_eval(bytes: usize) -> bool {
+    EVAL_BYTES.with(|used| {
+        let next = used.get().saturating_add(bytes);
+        if next > MAX_EVAL_BYTES {
+            return false;
+        }
+        used.set(next);
+        true
+    })
+}
+
+fn budgeted_clone(ev: &Ev) -> Ev {
+    if note_eval(ev.val.known_bytes()) {
+        ev.clone()
+    } else {
+        Ev::unknown("string expansion exceeds budget")
+    }
 }
 
 /// Extracts references from `src`, and its path names
@@ -134,6 +162,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 .file_name()
                 .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
                 .unwrap_or_default();
+            EVAL_BYTES.with(|used| used.set(0));
             let mut rec = Rec {
                 src,
                 toks,
@@ -156,6 +185,8 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 attr_refs: Vec::new(),
                 last_closed: None,
                 transparent_open: None,
+                attr_work: 0,
+                retained_bytes: 0,
             };
             rec.run(out);
         }
@@ -197,6 +228,9 @@ struct Scope {
     only_test: bool,
     /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
+    /// An ancestor inline module had an undecodable `#[path]`. Child modules
+    /// are not looked up as if that attribute were absent.
+    path_unknown: bool,
     /// Index in `Rec::scopes` of the nearest enclosing inline module
     /// (`mod_seg.is_some()`), maintained in O(1) on push.
     current_mod: Option<usize>,
@@ -219,6 +253,9 @@ struct Pending {
     /// `#[path]` values, with the condition of a `cfg_attr` (true for plain
     /// `#[path]`).
     paths: Vec<(String, Tri)>,
+    /// A `#[path]` string that could not be decoded. The module name is not a
+    /// substitute: rustc still compiles the file the attribute names.
+    path_undecodable: bool,
     /// Set when the attributes follow `if` (a `cfg_if!` branch): the negation
     /// of the earlier branches of the chain.
     if_chain: Option<Tri>,
@@ -234,6 +271,8 @@ struct AttrInfo {
     /// `#[cfg(not(test))]` mentions `test` and is the opposite.
     only_test: bool,
     paths: Vec<(String, Tri)>,
+    /// A `#[path]` string that could not be decoded.
+    path_undecodable: bool,
     /// `#[doc = include_str!("…")]` embeds, with the condition of a `cfg_attr`.
     embeds: Vec<(Ev, Span, Tri)>,
 }
@@ -373,6 +412,10 @@ impl Ev {
         if self.anchor == Anchor::Temporary || b.anchor == Anchor::Temporary {
             return Self::unknown("formatted temporary path");
         }
+        let bytes = self.val.known_bytes().saturating_add(b.val.known_bytes());
+        if !note_eval(bytes) {
+            return Self::unknown("string expansion exceeds budget");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.concat(b), ea.or(eb))
@@ -449,6 +492,10 @@ struct Rec<'a> {
     /// Opening delimiter token index of a `cfg_if!` macro invocation whose
     /// token group does not introduce a lexical scope.
     transparent_open: Option<usize>,
+    /// Attribute text rescanned while interpreting nested attributes.
+    attr_work: usize,
+    /// Bytes stored in [`Rec::consts`] for this file.
+    retained_bytes: usize,
 }
 
 impl<'a> Rec<'a> {
@@ -680,7 +727,7 @@ impl<'a> Rec<'a> {
                 }
                 TokKind::Punct(c @ (b'{' | b'(' | b'[')) => {
                     let transparent = self.transparent_open.take_if(|o| *o == i).is_some();
-                    self.open(c, None, transparent);
+                    self.open(c, None, transparent, false);
                 }
                 TokKind::Punct(c @ (b'}' | b')' | b']')) => {
                     // Pop to the matching opener within a few levels; a stray closer is
@@ -764,7 +811,13 @@ impl<'a> Rec<'a> {
         }
     }
 
-    fn open(&mut self, c: u8, mod_seg: Option<String>, transparent_macro: bool) {
+    fn open(
+        &mut self,
+        c: u8,
+        mod_seg: Option<String>,
+        transparent_macro: bool,
+        path_unknown: bool,
+    ) {
         let close = match c {
             b'{' => b'}',
             b'(' => b')',
@@ -800,6 +853,7 @@ impl<'a> Rec<'a> {
             Some(self.scopes.len())
         };
         let min_const_gen = self.current_const_floor();
+        let path_unknown = path_unknown || self.scopes.last().is_some_and(|s| s.path_unknown);
         let (prev_mod, prev_parent_mod) = self
             .scopes
             .last()
@@ -819,6 +873,7 @@ impl<'a> Rec<'a> {
             test,
             only_test,
             mod_seg,
+            path_unknown,
             current_mod,
             parent_mod,
             chain,
@@ -838,7 +893,7 @@ impl<'a> Rec<'a> {
                 {
                     let parent_cfg = self.scopes.last().map_or(Tri::True, |s| s.cfg);
                     let else_cfg = parent_cfg.and(c);
-                    self.open(b'{', None, else_cfg == Tri::True);
+                    self.open(b'{', None, else_cfg == Tri::True, false);
                     if let Some(s) = self.scopes.last_mut() {
                         s.cfg = else_cfg;
                         s.invalidates_outer = else_cfg == Tri::Unknown;
@@ -911,6 +966,7 @@ impl<'a> Rec<'a> {
         p.test |= info.test;
         p.only_test |= info.only_test;
         p.paths.extend(info.paths);
+        p.path_undecodable |= info.path_undecodable;
         close + 1
     }
 
@@ -959,6 +1015,19 @@ impl<'a> Rec<'a> {
     /// Interprets the attribute contents `toks[start..end]`, and records embeds
     /// from attribute APIs (`#[folder]`, `#[template]`).
     fn attr_info(&mut self, start: usize, end: usize) -> AttrInfo {
+        self.attr_info_depth(start, end, 0)
+    }
+
+    fn attr_info_depth(&mut self, start: usize, end: usize, depth: usize) -> AttrInfo {
+        self.attr_work = self
+            .attr_work
+            .saturating_add(end.saturating_sub(start).max(1));
+        if depth > MAX_ATTR_DEPTH || self.attr_work > MAX_ATTR_WORK {
+            return AttrInfo {
+                cfg: Some(Tri::Unknown),
+                ..AttrInfo::default()
+            };
+        }
         let mut info = AttrInfo::default();
         // Path: a::b::c
         let mut j = start;
@@ -1002,7 +1071,7 @@ impl<'a> Rec<'a> {
                 }
                 // The remaining comma-separated attributes.
                 for (a, b) in self.args(j, close).into_iter().skip(1) {
-                    let inner = self.attr_info(a, b);
+                    let inner = self.attr_info_depth(a, b, depth + 1);
                     info.test |= inner.test;
                     info.embeds.extend(
                         inner
@@ -1012,6 +1081,7 @@ impl<'a> Rec<'a> {
                     );
                     info.paths
                         .extend(inner.paths.into_iter().map(|(p, c)| (p, c.and(cond))));
+                    info.path_undecodable |= inner.path_undecodable;
                     if let Some(c) = inner.cfg {
                         // `cfg_attr(p, cfg(x))` is `cfg(any(not(p), x))`.
                         info.cfg = Some((!cond).or(c));
@@ -1019,8 +1089,14 @@ impl<'a> Rec<'a> {
                 }
             }
             "path" if self.punct(j, b'=') => {
-                if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
-                    info.paths.push((s.into_owned(), Tri::True));
+                if let Some(t) = self
+                    .tok(j + 1)
+                    .filter(|t| matches!(t.kind, TokKind::Str(_)))
+                {
+                    match t.text(self.src) {
+                        Some(s) => info.paths.push((s.into_owned(), Tri::True)),
+                        None => info.path_undecodable = true,
+                    }
                 }
             }
             "test" | "bench" => {
@@ -1124,12 +1200,23 @@ impl<'a> Rec<'a> {
             return Some(j + 1);
         }
         if self.punct(j, b'{') {
-            let seg = self
-                .pending_active()
-                .and_then(|p| p.paths.iter().find(|(_, c)| *c == Tri::True))
-                .map(|(p, _)| p.clone())
-                .unwrap_or(name);
-            self.open(b'{', Some(seg), false);
+            let undecodable = self.pending_active().is_some_and(|p| p.path_undecodable);
+            let seg = if undecodable {
+                None
+            } else {
+                self.pending_active()
+                    .and_then(|p| p.paths.iter().find(|(_, c)| *c == Tri::True))
+                    .map(|(p, _)| p.clone())
+                    .or(Some(name))
+            };
+            if undecodable && self.flags().is_some() {
+                out.diagnostic(Uncertainty::new(
+                    UncertaintyKind::ParseIncomplete,
+                    self.span(i, j),
+                    "undecodable #[path] attribute; module directory is not known",
+                ));
+            }
+            self.open(b'{', seg, false, undecodable);
             return Some(j + 1);
         }
         None
@@ -1147,10 +1234,23 @@ impl<'a> Rec<'a> {
                 format!("{inline}::{s}")
             }
         };
-        let paths = self
+        let (paths, undecodable) = self
             .pending_active()
-            .map(|p| p.paths.clone())
+            .map(|p| (p.paths.clone(), p.path_undecodable))
             .unwrap_or_default();
+        if undecodable || self.scopes.iter().any(|s| s.path_unknown) {
+            out.push(
+                RawRef::new(RefKind::Mod, Specifier::Unknown, span)
+                    .with_base(Base::Language(MOD))
+                    .with_flags(flags)
+                    .with_uncertainty(Uncertainty::new(
+                        UncertaintyKind::ParseIncomplete,
+                        span,
+                        "undecodable #[path] attribute; module file is not known",
+                    )),
+            );
+            return;
+        }
         if let Some((p, _)) = paths.iter().find(|(_, c)| *c == Tri::True) {
             out.push(mod_ref(MOD_PATH, spec(p), span, flags));
             return;
@@ -1361,9 +1461,13 @@ impl<'a> Rec<'a> {
             }
         }
         if ev.val.as_str().is_some() || ev.anchor != Anchor::Rel {
-            let owner = self.scopes.last().and_then(|s| s.owner_scope);
-            self.const_gen += 1;
-            self.consts.insert(name, (self.const_gen, owner, ev));
+            let bytes = ev.val.known_bytes();
+            if self.retained_bytes.saturating_add(bytes) <= MAX_RETAINED_BYTES {
+                self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+                let owner = self.scopes.last().and_then(|s| s.owner_scope);
+                self.const_gen += 1;
+                self.consts.insert(name, (self.const_gen, owner, ev));
+            }
         }
     }
 
@@ -2048,7 +2152,7 @@ impl<'a> Rec<'a> {
                 if segs.len() == 1
                     && let Some(c) = self.lookup_const(last)
                 {
-                    return c.clone();
+                    return budgeted_clone(c);
                 }
                 Ev::unknown(self.text(start, *i))
             }
@@ -2144,16 +2248,16 @@ impl<'a> Rec<'a> {
                     let inner = &fmt[k + 1..ce];
                     let key = inner.split(':').next().unwrap_or("").trim();
                     let v = if key.is_empty() {
-                        let v = positional.get(next_pos).cloned();
+                        let v = positional.get(next_pos).map(budgeted_clone);
                         next_pos += 1;
                         v
                     } else if let Ok(n) = key.parse::<usize>() {
-                        positional.get(n).cloned()
+                        positional.get(n).map(budgeted_clone)
                     } else {
                         named
                             .get(key)
-                            .cloned()
-                            .or_else(|| self.lookup_const(key).cloned())
+                            .map(budgeted_clone)
+                            .or_else(|| self.lookup_const(key).map(budgeted_clone))
                     };
                     acc = acc.concat(Ev::str(std::mem::take(&mut lit)));
                     acc = acc.concat(v.unwrap_or_else(|| Ev::unknown(format!("{{{inner}}}"))));

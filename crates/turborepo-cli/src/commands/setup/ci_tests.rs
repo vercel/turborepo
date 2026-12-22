@@ -1,5 +1,7 @@
 //! Fresh processes exercise real cached CI detection, parser, discovery,
 //! loopback resolution/provisioning and publication. Never mutate host env.
+#![allow(clippy::disallowed_methods)]
+
 use std::{path::Path, process::Command, time::SystemTime};
 
 use super::*;

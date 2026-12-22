@@ -69,7 +69,7 @@ fn validate_linkname(
     linkname: &std::path::Path,
 ) -> Result<AbsoluteSystemPathBuf, Error> {
     let linkname_str = linkname.to_str().ok_or_else(|| {
-        Error::PathError(
+        Error::Path(
             PathError::InvalidUnicode(linkname.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
@@ -141,7 +141,7 @@ fn actually_restore_symlink<'a>(
         .link_name()?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let symlink_to = link_name.to_str().ok_or_else(|| {
-        Error::PathError(
+        Error::Path(
             PathError::InvalidUnicode(link_name.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
@@ -184,7 +184,7 @@ pub fn canonicalize_linkname(
     linkname: &std::path::Path,
 ) -> Result<AbsoluteSystemPathBuf, Error> {
     let linkname = linkname.try_into().map_err(|_| {
-        Error::PathError(
+        Error::Path(
             PathError::InvalidUnicode(linkname.to_string_lossy().to_string()),
             Backtrace::capture(),
         )

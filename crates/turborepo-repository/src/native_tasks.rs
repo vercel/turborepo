@@ -342,7 +342,12 @@ impl ScopeNativeTasks {
     /// command family. This also applies to override-only task names that have
     /// no catalog entry.
     pub fn override_serial_group(&self, override_command: &[String]) -> Option<String> {
-        let program = override_command.first()?;
+        let mut words = override_command.iter();
+        let program = words.next()?;
+        let hands_off_to_a_command = words.next().map(String::as_str) == Some("run");
+        if hands_off_to_a_command {
+            return None;
+        }
         self.tasks().iter().find_map(|task| {
             let command = task.command()?;
             match &command.program {
@@ -864,6 +869,32 @@ mod tests {
             ScopeNativeTasks::Available(vec![task].into_boxed_slice())
                 .script_names()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn override_joins_the_serial_group_except_when_it_runs_a_command() {
+        let task = NativeTask::command_task(
+            "check",
+            "uv check --frozen".into(),
+            NativeCommandProgram::Tool("uv".into()),
+            NativeCommandArguments::new(vec!["check".into(), "--frozen".into()]),
+            Some("uv".into()),
+            WorkingDirectoryPolicy::RepositoryRoot,
+        );
+        let scope = ScopeNativeTasks::Available(vec![task].into_boxed_slice());
+        assert_eq!(
+            scope.override_serial_group(&["uv".to_string(), "check".to_string()]),
+            Some("uv".to_string())
+        );
+        assert_eq!(
+            scope.override_serial_group(&[
+                "uv".to_string(),
+                "run".to_string(),
+                "sleep".to_string(),
+                "2".to_string(),
+            ]),
+            None
         );
     }
 

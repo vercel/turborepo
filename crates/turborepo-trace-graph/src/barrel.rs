@@ -1065,14 +1065,440 @@ fn package_of(request: &str) -> &str {
     cut.map_or(request, |(i, _)| &request[..i])
 }
 
-/// ts-jest without type checking: `isolatedModules: true` or `diagnostics:
-/// false`.
-fn diagnostics_off(text: &str) -> bool {
-    let squashed: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-        .collect();
-    squashed.contains("isolatedModules:true") || squashed.contains("diagnostics:false")
+/// A config value this reader could parse. [`Cfg::Other`] is a value it could
+/// not (a call, a binding, a spread).
+enum Cfg {
+    Bool(bool),
+    Str(String),
+    Arr(Vec<Cfg>),
+    Obj(Vec<(String, Cfg)>),
+    Other,
+}
+
+struct CfgCur<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl<'a> CfgCur<'a> {
+    fn skip(&mut self) {
+        loop {
+            let rest = &self.s[self.i..];
+            if rest.is_empty() {
+                return;
+            }
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_whitespace() {
+                self.i += 1;
+                continue;
+            }
+            if rest.starts_with("//") {
+                self.i += 2;
+                self.i += self.s[self.i..]
+                    .find('\n')
+                    .map_or(self.s.len() - self.i, |n| n + 1);
+                continue;
+            }
+            if rest.starts_with("/*") {
+                self.i += 2;
+                self.i += self.s[self.i..]
+                    .find("*/")
+                    .map_or(self.s.len() - self.i, |n| n + 2);
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn eat(&mut self, p: &str) -> bool {
+        self.skip();
+        if self.s[self.i..].starts_with(p) {
+            let end = self.i + p.len();
+            let next = self.s.as_bytes().get(end).copied().unwrap_or(0);
+            if p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && (next.is_ascii_alphanumeric() || next == b'_' || next == b'$')
+            {
+                return false;
+            }
+            self.i += p.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bump(&mut self) {
+        self.skip();
+        if self.i >= self.s.len() {
+            return;
+        }
+        let b = self.s.as_bytes()[self.i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let _ = self.string();
+            return;
+        }
+        if b == b'{' || b == b'[' || b == b'(' {
+            self.skip_group(b);
+            return;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+            while self.i < self.s.len() {
+                let c = self.s.as_bytes()[self.i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                    self.i += 1;
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
+        self.i += 1;
+    }
+
+    fn skip_group(&mut self, open: u8) {
+        let close = match open {
+            b'{' => b'}',
+            b'[' => b']',
+            _ => b')',
+        };
+        self.i += 1;
+        let mut n = 1u32;
+        while self.i < self.s.len() && n > 0 {
+            self.skip();
+            if self.i >= self.s.len() {
+                return;
+            }
+            let b = self.s.as_bytes()[self.i];
+            if b == b'\'' || b == b'"' || b == b'`' {
+                if self.string().is_none() {
+                    self.i = self.s.len();
+                    return;
+                }
+                continue;
+            }
+            self.i += 1;
+            if b == open {
+                n += 1;
+            } else if b == close {
+                n -= 1;
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.skip();
+        let q = self.s.as_bytes().get(self.i).copied()?;
+        if q != b'\'' && q != b'"' && q != b'`' {
+            return None;
+        }
+        self.i += 1;
+        let mut out = String::new();
+        while self.i < self.s.len() {
+            let b = self.s.as_bytes()[self.i];
+            self.i += 1;
+            if b == b'\\' {
+                let n = self.s.as_bytes().get(self.i).copied()?;
+                self.i += 1;
+                out.push(n as char);
+                continue;
+            }
+            if b == q {
+                return Some(out);
+            }
+            if q == b'`' && b == b'$' && self.s.as_bytes().get(self.i) == Some(&b'{') {
+                return None;
+            }
+            out.push(b as char);
+        }
+        None
+    }
+
+    fn value(&mut self) -> Option<Cfg> {
+        self.skip();
+        if self.s[self.i..].starts_with('{') {
+            return self.object();
+        }
+        if self.s[self.i..].starts_with('[') {
+            return self.array();
+        }
+        if self.eat("true") {
+            return Some(Cfg::Bool(true));
+        }
+        if self.eat("false") {
+            return Some(Cfg::Bool(false));
+        }
+        if self.eat("null") || self.eat("undefined") {
+            return Some(Cfg::Other);
+        }
+        if self
+            .s
+            .as_bytes()
+            .get(self.i)
+            .is_some_and(|b| *b == b'\'' || *b == b'"' || *b == b'`')
+        {
+            return self.string().map(Cfg::Str);
+        }
+        // `defineConfig({...})` is the object. The wrapper is not an option.
+        let mark = self.i;
+        let name = self.ident_span().map(str::to_owned);
+        if let Some(name) = name {
+            if matches!(
+                name.as_str(),
+                "defineConfig" | "defineProject" | "defineWorkspace"
+            ) && self.eat("(")
+            {
+                return self.value();
+            }
+            self.i = mark;
+        }
+        // A number, a binding, a call: not an option this reader can trust.
+        self.bump();
+        Some(Cfg::Other)
+    }
+
+    /// The identifier at the cursor, if any. Consumes it.
+    fn ident_span(&mut self) -> Option<&str> {
+        self.skip();
+        let start = self.i;
+        let b = *self.s.as_bytes().get(start)?;
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
+            return None;
+        }
+        self.i += 1;
+        while self.i < self.s.len() {
+            let c = self.s.as_bytes()[self.i];
+            if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        Some(&self.s[start..self.i])
+    }
+
+    fn object(&mut self) -> Option<Cfg> {
+        if !self.eat("{") {
+            return None;
+        }
+        let mut entries = Vec::new();
+        loop {
+            self.skip();
+            if self.eat("}") {
+                return Some(Cfg::Obj(entries));
+            }
+            if self.eat("...") {
+                return Some(Cfg::Other);
+            }
+            let key = if self
+                .s
+                .as_bytes()
+                .get(self.i)
+                .is_some_and(|b| *b == b'\'' || *b == b'"')
+            {
+                self.string()?
+            } else {
+                self.skip();
+                let start = self.i;
+                while self.i < self.s.len() {
+                    let c = self.s.as_bytes()[self.i];
+                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                        self.i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if start == self.i {
+                    return None;
+                }
+                self.s[start..self.i].to_owned()
+            };
+            if !self.eat(":") {
+                return None;
+            }
+            entries.push((key, self.value()?));
+            self.skip();
+            if self.eat(",") {
+                continue;
+            }
+            if self.eat("}") {
+                return Some(Cfg::Obj(entries));
+            }
+            return None;
+        }
+    }
+
+    fn array(&mut self) -> Option<Cfg> {
+        if !self.eat("[") {
+            return None;
+        }
+        let mut xs = Vec::new();
+        loop {
+            self.skip();
+            if self.eat("]") {
+                return Some(Cfg::Arr(xs));
+            }
+            xs.push(self.value()?);
+            self.skip();
+            if self.eat(",") {
+                continue;
+            }
+            if self.eat("]") {
+                return Some(Cfg::Arr(xs));
+            }
+            return None;
+        }
+    }
+}
+
+/// The exported config object, ignoring comments. `None` when the text is not a
+/// config this reader can parse.
+fn config_object(text: &str) -> Option<Cfg> {
+    let mut c = CfgCur { s: text, i: 0 };
+    c.skip();
+    if text[c.i..].starts_with('{') {
+        return c.value();
+    }
+    let mut found = None;
+    while c.i < c.s.len() {
+        c.skip();
+        if c.i >= c.s.len() {
+            break;
+        }
+        let mark = c.i;
+        if c.eat("module") && c.eat(".") && c.eat("exports") && c.eat("=") {
+            found = c.value();
+            continue;
+        }
+        c.i = mark;
+        if c.eat("export") && c.eat("default") {
+            found = c.value();
+            continue;
+        }
+        c.i = mark;
+        c.bump();
+    }
+    found
+}
+
+fn cfg_get<'a>(entries: &'a [(String, Cfg)], key: &str) -> Option<&'a Cfg> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn is_ts_jest_name(s: &str) -> bool {
+    s == "ts-jest"
+        || s.starts_with("ts-jest/")
+        || s.contains("/node_modules/ts-jest/")
+        || s.contains("/node_modules/ts-jest")
+}
+
+/// `isolatedModules` and `diagnostics: false` in a ts-jest options object.
+/// `Err` when an option that would decide is present but not a boolean.
+fn read_ts_opts(v: &Cfg, isolated: &mut bool, diag_off: &mut bool) -> Result<(), ()> {
+    let Cfg::Obj(o) = v else {
+        return if matches!(v, Cfg::Other) {
+            Err(())
+        } else {
+            Ok(())
+        };
+    };
+    if let Some(x) = cfg_get(o, "isolatedModules") {
+        match x {
+            Cfg::Bool(b) => *isolated |= *b,
+            Cfg::Other => return Err(()),
+            _ => {}
+        }
+    }
+    if let Some(x) = cfg_get(o, "diagnostics") {
+        match x {
+            Cfg::Bool(false) => *diag_off = true,
+            Cfg::Bool(true) => {}
+            Cfg::Other => return Err(()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn read_transform_entry(v: &Cfg, isolated: &mut bool, diag_off: &mut bool) -> Result<(), ()> {
+    match v {
+        Cfg::Str(s) if is_ts_jest_name(s) => Ok(()),
+        Cfg::Arr(xs) => {
+            let name = match xs.first() {
+                Some(Cfg::Str(s)) => s.as_str(),
+                Some(Cfg::Other) => return Err(()),
+                _ => return Ok(()),
+            };
+            if !is_ts_jest_name(name) {
+                return Ok(());
+            }
+            if let Some(opts) = xs.get(1) {
+                read_ts_opts(opts, isolated, diag_off)?;
+            }
+            Ok(())
+        }
+        Cfg::Other => Err(()),
+        _ => Ok(()),
+    }
+}
+
+/// Effective ts-jest options in a parsed config. `None` when isolation cannot
+/// be established from the text (comments and unrelated settings do not count).
+fn ts_jest_options(text: &str) -> Option<(bool, bool)> {
+    let root = config_object(text)?;
+    let Cfg::Obj(entries) = root else {
+        return None;
+    };
+    let mut isolated = false;
+    let mut diag_off = false;
+    if let Some(g) = cfg_get(&entries, "globals") {
+        match g {
+            Cfg::Obj(o) => {
+                if let Some(ts) = cfg_get(o, "ts-jest") {
+                    read_ts_opts(ts, &mut isolated, &mut diag_off).ok()?;
+                }
+            }
+            Cfg::Other => return None,
+            _ => {}
+        }
+    }
+    if let Some(tr) = cfg_get(&entries, "transform") {
+        match tr {
+            Cfg::Obj(o) => {
+                for (_, val) in o {
+                    read_transform_entry(val, &mut isolated, &mut diag_off).ok()?;
+                }
+            }
+            Cfg::Other => return None,
+            _ => {}
+        }
+    }
+    Some((isolated, diag_off))
+}
+
+/// Whether vitest type-checks this config. `None` when that cannot be read.
+/// A comment and an unrelated setting are not `test.typecheck`.
+fn vitest_typechecks(text: &str) -> Option<bool> {
+    let root = config_object(text)?;
+    let Cfg::Obj(root) = root else {
+        return None;
+    };
+    let Some(test) = cfg_get(&root, "test") else {
+        return Some(false);
+    };
+    let Cfg::Obj(test) = test else {
+        return None;
+    };
+    let Some(tc) = cfg_get(test, "typecheck") else {
+        return Some(false);
+    };
+    Some(match tc {
+        Cfg::Bool(b) => *b,
+        Cfg::Obj(o) => match cfg_get(o, "enabled") {
+            Some(Cfg::Bool(b)) => *b,
+            _ => true,
+        },
+        _ => true,
+    })
 }
 
 /// vitest type tests (`*.test-d.ts`), which `vitest --typecheck` runs through
@@ -1080,16 +1506,6 @@ fn diagnostics_off(text: &str) -> bool {
 fn is_type_test(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.contains(".test-d.") || name.contains(".spec-d.")
-}
-
-/// ts-jest transpiling each file on its own (`ts.transpileModule`):
-/// `isolatedModules: true`.
-fn isolated_modules(text: &str) -> bool {
-    let squashed: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-        .collect();
-    squashed.contains("isolatedModules:true")
 }
 
 /// How the runner of `entry` treats TypeScript (see [`Runner`]). Skipping a
@@ -1138,26 +1554,36 @@ pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeI
     let text = |n: NodeId| source.text(g.path(n));
     let [jest, vitest] = configs;
     let jest = jest.map(|configs| {
-        if !ts_jest
-            || configs
-                .iter()
-                .any(|&c| text(c).is_some_and(|t| isolated_modules(&t)))
-        {
+        if !ts_jest {
+            return Runner::Isolated;
+        }
+        let mut isolated = false;
+        let mut transpiles = false;
+        for &c in &configs {
+            let Some(t) = text(c) else {
+                return Runner::Checks;
+            };
+            let Some((iso, diag_off)) = ts_jest_options(&t) else {
+                return Runner::Checks;
+            };
+            isolated |= iso;
+            transpiles |= diag_off;
+        }
+        if isolated {
             Runner::Isolated
-        } else if configs
-            .iter()
-            .any(|&c| text(c).is_some_and(|t| diagnostics_off(&t)))
-        {
+        } else if transpiles {
             Runner::Transpiles
         } else {
             Runner::Checks
         }
     });
     let vitest = vitest.map(|configs| {
-        if !is_type_test(g.path(entry))
-            && configs
-                .iter()
-                .all(|&c| text(c).is_some_and(|t| !t.contains("typecheck")))
+        if is_type_test(g.path(entry)) {
+            return Runner::Checks;
+        }
+        if configs
+            .iter()
+            .all(|&c| text(c).is_some_and(|t| vitest_typechecks(&t) == Some(false)))
         {
             Runner::Isolated
         } else {

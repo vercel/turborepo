@@ -46,14 +46,31 @@ pub(super) fn run(
         let _ = ActivationPlan::captured(&sources, context)?;
         unreachable!("captured requires a lock");
     };
-    let host_tools = if !host_config.requested.is_empty() {
+    let existing = super::trust::existing_user_store(tool_store, root)?;
+    let recorded = match &existing {
+        Some(store) => super::trust::TrustStore::new(store, root)?.current_host_tools()?,
+        None => None,
+    };
+    let host_tools = if let Some(recorded) = recorded {
+        if !host_config.requested.is_empty() {
+            super::authorization::check_host_request_matches_recorded(
+                &host_config.requested,
+                &recorded,
+                lock,
+            )
+            .map_err(|_| {
+                Error::Unsupported(
+                    "TURBO_SETUP_HOST_TOOLS does not match the tools recorded by turbo setup; run \
+                     turbo setup",
+                )
+            })?;
+        }
+        recorded.verify_all()?;
+        recorded
+    } else if !host_config.requested.is_empty() {
         let mut exclude_dirs = vec![root.join(".turbo/bin")];
-        if let Ok(Some(existing)) = super::trust::existing_user_store(tool_store, root) {
-            let recorded = super::trust::TrustStore::new(&existing, root)?.recorded_host_tools()?;
-            if !recorded.is_empty() {
-                recorded.verify_all()?;
-            }
-            exclude_dirs.push(existing.root().to_owned());
+        if let Some(store) = existing {
+            exclude_dirs.push(store.root().to_owned());
         } else if let Some(store) = tool_store {
             exclude_dirs.push(store.to_owned());
         } else if let Ok(default_store) = turborepo_tool_install::UserStore::default_root() {
@@ -65,12 +82,6 @@ pub(super) fn run(
             host_config,
             &exclude_dirs,
         )?
-    } else if let Ok(Some(existing)) = super::trust::existing_user_store(tool_store, root) {
-        let recorded = super::trust::TrustStore::new(&existing, root)?.recorded_host_tools()?;
-        if !recorded.is_empty() {
-            recorded.verify_all()?;
-        }
-        recorded
     } else {
         HostTools::empty()
     };

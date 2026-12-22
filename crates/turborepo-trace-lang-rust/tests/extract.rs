@@ -149,6 +149,83 @@ mod after;
 }
 
 #[test]
+fn escaped_path_attributes_decode_and_undecodable_ones_stay_unknown() {
+    assert_eq!(
+        refs(r#"#[path = "te\u{7_3}ts.rs"] mod hidden;"#),
+        ["mod rust_mod_path tests.rs [] build"]
+    );
+    assert_eq!(
+        refs(r#"#[path = "hid\u{6_4}en.rs"] mod decoy;"#),
+        ["mod rust_mod_path hidden.rs [] build"]
+    );
+    assert_eq!(
+        refs(r#"#[path = "\u{110000}"] mod decoy;"#),
+        ["mod rust_mod <unknown> [] build !parse_incomplete"]
+    );
+    assert_eq!(
+        refs(r#"#[path = "\u{_41}"] mod decoy;"#),
+        ["mod rust_mod <unknown> [] build !parse_incomplete"]
+    );
+}
+
+#[test]
+fn deep_true_cfg_keeps_the_module() {
+    let cfg = format!("{}unix{}", "all(".repeat(20), ")".repeat(20));
+    let src = format!("#[cfg({cfg})]\nmod kept;\n");
+    let got = refs(&src);
+    assert!(
+        got.iter().any(|r| r.contains("mod rust_mod kept")),
+        "{got:?}"
+    );
+    let leaked = format!(
+        "{}all(unix, not(all(feature) windows)){}",
+        "all(".repeat(31),
+        ")".repeat(31)
+    );
+    let src = format!("#[cfg({leaked})]\nmod kept;\n");
+    let got = refs(&src);
+    assert!(
+        got.iter()
+            .any(|r| r.contains("kept") && r.contains("conditional")),
+        "module disappeared: {got:?}"
+    );
+}
+
+#[test]
+fn bom_before_module_is_still_a_module() {
+    let src = "\u{feff}mod kept;\n";
+    let got = refs(src);
+    assert!(
+        got.iter().any(|r| r.contains("mod rust_mod kept")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn string_binding_under_the_budget_is_kept() {
+    let src = r#"
+const DIR: &str = "data";
+const FILE: &str = concat!(DIR, "/a.json");
+fn f() { let _ = include_str!(FILE); }
+"#;
+    let got = refs(src);
+    assert!(got.iter().any(|r| r.contains("data/a.json")), "{got:?}");
+}
+
+#[test]
+fn nested_cfg_attr_keeps_the_module() {
+    let mut attr = "cfg(unix)".to_string();
+    for _ in 0..40 {
+        attr = format!("cfg_attr(unix, {attr})");
+    }
+    let src = format!("#[{attr}]\nmod kept;\n");
+    assert!(
+        refs(&src).iter().any(|r| r.contains("mod rust_mod kept")),
+        "{src}"
+    );
+}
+
+#[test]
 fn cfg_attr_paths() {
     let src = r#"
 #[cfg_attr(unix, path = "unix.rs")] mod sys;

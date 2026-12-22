@@ -14,8 +14,16 @@ use turbopath::AbsoluteSystemPath;
 pub struct PruneDomainId(Cow<'static, str>);
 
 impl PruneDomainId {
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Cow::Borrowed(value))
+    }
+
     pub fn new(value: impl Into<Cow<'static, str>>) -> Self {
         Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -24,12 +32,6 @@ impl std::fmt::Display for PruneDomainId {
         formatter.write_str(&self.0)
     }
 }
-
-pub const CARGO_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("cargo"));
-
-pub const GO_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("go"));
-
-pub const PYTHON_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("python"));
 
 /// A toolchain's contribution to a pruned repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -208,5 +210,15 @@ mod tests {
         assert!(
             matches!(missing, Err(Error::MissingDomain(id)) if id == PruneDomainId::new("missing"))
         );
+    }
+
+    #[test]
+    fn ecosystem_prune_domain_constants_are_stable_and_distinct() {
+        assert_eq!(crate::cargo::PRUNE_DOMAIN.as_str(), "cargo");
+        assert_eq!(crate::go::PRUNE_DOMAIN.as_str(), "go");
+        assert_eq!(crate::uv::PRUNE_DOMAIN.as_str(), "python");
+        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::go::PRUNE_DOMAIN);
+        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
+        assert_ne!(crate::go::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
     }
 }

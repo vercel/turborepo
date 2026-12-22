@@ -16,23 +16,23 @@ pub(crate) mod artifact_body;
 /// A wrapper for the cache that uses a worker pool to perform cache operations
 mod async_cache;
 /// The core cache creation and restoration logic.
-pub mod cache_archive;
+mod cache_archive;
 pub mod config;
 /// Human-readable duration parsing (e.g. "7d", "24h")
 pub mod duration;
 /// On-disk file names for local cache entries.
 mod format;
 /// File system cache
-pub mod fs;
+mod fs;
 /// Remote cache
-pub mod http;
+mod http;
 /// A wrapper that allows reads and writes from the file system and remote
 /// cache.
 mod multiplexer;
 mod outage_breaker;
 /// Cache signature authentication lets users provide a private key to sign
 /// their cache payloads.
-pub mod signature_authentication;
+mod signature_authentication;
 /// Human-readable byte size parsing (e.g. "10GB", "500MB")
 pub mod size;
 mod store;
@@ -40,14 +40,12 @@ mod store;
 mod test_cases;
 mod upload_progress;
 
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
 pub use format::{EntryFile, EntryFileKind, EntryPaths, parse_entry_file_name};
+pub use http::UploadMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -69,92 +67,6 @@ pub enum CacheError {
     CacheShuttingDown,
     #[error("blocking cache archive task failed to complete: {0}")]
     BlockingTask(#[from] tokio::task::JoinError),
-}
-
-/// Git state captured once at the beginning of a `turbo run`.
-/// Stored in each task's `-meta.json` sidecar so that cache entries
-/// can be traced back to the commit (and working-tree state) that
-/// produced them.
-///
-/// Sent to the remote cache as `x-artifact-sha` and
-/// `x-artifact-dirty-hash` headers, and also written to the local
-/// filesystem cache's `-meta.json` sidecar.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CacheScmState {
-    /// The HEAD commit SHA, if available.
-    pub sha: Option<String>,
-    /// A hash summarizing all uncommitted changes (staged, unstaged,
-    /// and untracked files). `None` when the working tree is clean or
-    /// when git is unavailable.
-    pub dirty_hash: Option<String>,
-}
-
-/// SCM state that is computed in the background and resolved lazily.
-///
-/// Git operations (rev-parse, status, diff) are spawned at run start but
-/// the cache does not block on them synchronously. Consumers that need
-/// the SCM state should call [`get_resolved()`](Self::get_resolved) to
-/// await the background computation. This keeps git subprocesses off the
-/// critical startup path while guaranteeing that cache artifacts carry
-/// provenance metadata once the computation finishes.
-#[derive(Debug, Clone)]
-pub struct LazyScmState {
-    state: Arc<OnceLock<Option<CacheScmState>>>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl LazyScmState {
-    pub fn new() -> Self {
-        Self {
-            state: Arc::new(OnceLock::new()),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
-    /// Create an already-resolved instance (useful in tests).
-    pub fn resolved(state: Option<CacheScmState>) -> Self {
-        let lock = OnceLock::new();
-        let _ = lock.set(state);
-        Self {
-            state: Arc::new(lock),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
-    /// Set the resolved value. No-op if already set.
-    pub fn resolve(&self, state: Option<CacheScmState>) {
-        let _ = self.state.set(state);
-        self.notify.notify_waiters();
-    }
-
-    /// Returns the SCM state without waiting. Returns `None` if the
-    /// background computation hasn't finished or git was unavailable.
-    pub fn get(&self) -> Option<&CacheScmState> {
-        self.state.get().and_then(|s| s.as_ref())
-    }
-
-    /// Waits for the background computation to finish, then returns the
-    /// SCM state (if git was available). Returns immediately if already
-    /// resolved.
-    pub async fn get_resolved(&self) -> Option<&CacheScmState> {
-        if let Some(state) = self.state.get() {
-            return state.as_ref();
-        }
-        // Register the waiter before re-checking to avoid a race where
-        // resolve() fires between our check and the registration.
-        let notified = self.notify.notified();
-        if let Some(state) = self.state.get() {
-            return state.as_ref();
-        }
-        notified.await;
-        self.state.get().and_then(|s| s.as_ref())
-    }
-}
-
-impl Default for LazyScmState {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Copy)]

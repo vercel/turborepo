@@ -31,7 +31,8 @@
 //! entry).
 
 use std::{
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -77,15 +78,52 @@ pub struct Directive {
     pub command: String,
 }
 
+/// Directives found in one file, and whether expansion stopped early.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectiveScan {
+    /// Directives materialized within the budget.
+    pub directives: Vec<Directive>,
+    /// An alias copy or another directive was not allocated.
+    pub truncated: bool,
+}
+
+/// Directives materialized from one file.
+pub(crate) const MAX_DIRECTIVES: usize = 512;
+/// Expanded command bytes materialized from one file.
+pub(crate) const MAX_DIRECTIVE_BYTES: usize = 256 * 1024;
+/// Directive tasks one package discovery records before stopping.
+pub(crate) const MAX_GENERATE_TASKS: usize = 1024;
+/// Expanded command bytes one package discovery records before stopping.
+pub(crate) const MAX_GENERATE_BYTES: usize = 1024 * 1024;
+/// Nested `go generate` recognitions, including the outermost.
+const MAX_GENERATE_DEPTH: usize = 8;
+/// Commands one `go generate` recognition tree dispatches.
+const MAX_GENERATE_CALLS: usize = 1024;
+/// Directories one Go package walk lists.
+const MAX_GO_WALK_DIRS: usize = 4096;
+
 /// The directives of a Go source file (a cheap byte scan: files without
 /// `//go:generate` cost one `memmem`).
 pub fn directives(src: &[u8]) -> Vec<Directive> {
+    scan_directives(src).directives
+}
+
+/// [`directives`], plus whether alias expansion stopped before every directive
+/// was copied. The alias table keeps one copy of each definition; a use is
+/// copied only while the file is still inside [`MAX_DIRECTIVES`] and
+/// [`MAX_DIRECTIVE_BYTES`].
+pub fn scan_directives(src: &[u8]) -> DirectiveScan {
     const MARK: &[u8] = b"//go:generate";
-    let mut out = Vec::new();
+    let mut directives = Vec::new();
     if memchr::memmem::find(src, MARK).is_none() {
-        return out;
+        return DirectiveScan {
+            directives,
+            truncated: false,
+        };
     }
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
     for (i, line) in src.split(|&b| b == b'\n').enumerate() {
         let Some(rest) = line.strip_prefix(MARK) else {
             continue;
@@ -100,21 +138,39 @@ pub fn directives(src: &[u8]) -> Vec<Directive> {
         if let Some(def) = text.strip_prefix("-command") {
             let def = def.trim_start();
             if let Some((name, cmd)) = def.split_once(char::is_whitespace) {
-                aliases.insert(name.to_string(), cmd.trim().to_string());
+                let cmd = cmd.trim();
+                if cmd.len() > MAX_DIRECTIVE_BYTES {
+                    truncated = true;
+                    continue;
+                }
+                aliases.insert(name.to_string(), cmd.to_string());
             }
             continue;
         }
         let first = text.split_whitespace().next().unwrap_or("");
+        let suffix = &text[first.len()..];
+        let cost = aliases
+            .get(first)
+            .map(|exp| exp.len() + suffix.len())
+            .unwrap_or(text.len());
+        if directives.len() >= MAX_DIRECTIVES || bytes.saturating_add(cost) > MAX_DIRECTIVE_BYTES {
+            truncated = true;
+            break;
+        }
         let command = match aliases.get(first) {
-            Some(exp) => format!("{exp}{}", &text[first.len()..]),
+            Some(exp) => format!("{exp}{suffix}"),
             None => text,
         };
-        out.push(Directive {
+        bytes += command.len();
+        directives.push(Directive {
             line: i as u32 + 1,
             command,
         });
     }
-    out
+    DirectiveScan {
+        directives,
+        truncated,
+    }
 }
 
 /// The package clause name of a Go file (`package foo` → `foo`).
@@ -193,6 +249,15 @@ impl Recognizer for GoGenerate {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
+        let Some(_nest) = NestGuard::enter() else {
+            unknown(
+                out,
+                &cmd.cwd,
+                UncertaintyKind::PatternTooBroad,
+                "go generate nested too deeply",
+            );
+            return finish(out, before);
+        };
         out.tool("system", "go");
         go_module_configs(&cmd.cwd, cx.repo_root, out);
         let args = Args::new(
@@ -210,45 +275,114 @@ impl Recognizer for GoGenerate {
             pos.push(".");
         }
         let mut files: Vec<PathBuf> = Vec::new();
+        let mut holds = Vec::new();
         for p in pos {
             if p.ends_with(".go") {
                 files.push(fsx::join(&base, p));
-            } else if let Some(d) = p.strip_suffix("/...").or((p == "...").then_some(".")) {
-                let d = fsx::join(&base, d);
-                out.membership(d.clone(), "**/*.go", "go generate packages");
-                walk_go_files(&d, true, &mut files);
+                continue;
+            }
+            let (dir, recursive, pattern) = if let Some(d) =
+                p.strip_suffix("/...").or((p == "...").then_some("."))
+            {
+                (fsx::join(&base, d), true, "**/*.go")
             } else if p == "." || p.starts_with("./") || p.starts_with("../") || p.starts_with('/')
             {
-                let d = fsx::join(&base, p);
-                out.membership(d.clone(), "*.go", "go generate package");
-                walk_go_files(&d, false, &mut files);
+                (fsx::join(&base, p), false, "*.go")
             } else {
                 match local_package_dir(&base, cx.repo_root, p) {
-                    Some(d) => {
-                        out.membership(d.clone(), "*.go", "go generate package");
-                        walk_go_files(&d, false, &mut files);
+                    Some(d) => (d, false, "*.go"),
+                    None => {
+                        unknown(
+                            out,
+                            &base,
+                            UncertaintyKind::UnresolvedSpecifier,
+                            format!("go generate package `{p}`"),
+                        );
+                        continue;
                     }
-                    None => unknown(
-                        out,
-                        &base,
-                        UncertaintyKind::UnresolvedSpecifier,
-                        format!("go generate package `{p}`"),
-                    ),
                 }
+            };
+            let Some(hold) = PackageHold::enter(&dir) else {
+                unknown(
+                    out,
+                    &dir,
+                    UncertaintyKind::PatternTooBroad,
+                    "go generate revisited a package already being recognized",
+                );
+                continue;
+            };
+            holds.push(hold);
+            let reason = if recursive {
+                "go generate packages"
+            } else {
+                "go generate package"
+            };
+            out.membership(dir.clone(), pattern, reason);
+            if walk_go_files(&dir, recursive, &mut files) {
+                unknown(
+                    out,
+                    &dir,
+                    UncertaintyKind::PatternTooBroad,
+                    "go generate package walk stopped early",
+                );
             }
         }
+        let mut expanded = 0usize;
         for f in files {
             let Ok(src) = fsx::read(&f) else { continue };
-            let ds = directives(&src);
-            if ds.is_empty() {
+            let scan = scan_directives(&src);
+            if scan.truncated {
+                unknown(
+                    out,
+                    &config::dir_of(&f),
+                    UncertaintyKind::PatternTooBroad,
+                    "go generate directives exceed the expansion budget",
+                );
+            }
+            if scan.directives.is_empty() {
                 continue;
             }
             out.input(f.clone());
             let dir = config::dir_of(&f);
-            for d in ds {
+            for d in scan.directives {
+                if expanded.saturating_add(d.command.len()) > MAX_GENERATE_BYTES {
+                    unknown(
+                        out,
+                        &dir,
+                        UncertaintyKind::PatternTooBroad,
+                        "go generate directives exceed the expansion budget",
+                    );
+                    break;
+                }
+                expanded += d.command.len();
+                let Some(_directive) = DirectiveHold::enter(&f, d.line) else {
+                    unknown(
+                        out,
+                        &dir,
+                        UncertaintyKind::PatternTooBroad,
+                        "go generate revisited a directive already being recognized",
+                    );
+                    continue;
+                };
+                if !take_generate_call() {
+                    unknown(
+                        out,
+                        &dir,
+                        UncertaintyKind::PatternTooBroad,
+                        "go generate over the recognition budget",
+                    );
+                    break;
+                }
                 let mut env = cx.env.clone();
                 env.extend(directive_env(&f, d.line, &src));
                 let parsed = crate::shell::parse(&d.command, &dir, &env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties.extend(parsed.uncertainties);
                 let rcx = RecognizeCx { env: &env, ..*cx };
                 for c in &parsed.commands {
@@ -256,14 +390,142 @@ impl Recognizer for GoGenerate {
                 }
             }
         }
+        drop(holds);
+        let _ = _nest;
         finish(out, before)
     }
 }
 
+struct GenerateActive {
+    depth: usize,
+    calls: usize,
+    packages: HashSet<PathBuf>,
+    directives: HashSet<(PathBuf, u32)>,
+}
+
+impl GenerateActive {
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            calls: 0,
+            packages: HashSet::new(),
+            directives: HashSet::new(),
+        }
+    }
+}
+
+thread_local! {
+    static GENERATE_ACTIVE: RefCell<GenerateActive> = RefCell::new(GenerateActive::new());
+}
+
+fn path_key(p: &Path) -> PathBuf {
+    fsx::realpath(p).unwrap_or_else(|| fsx::normalize(p))
+}
+
+struct NestGuard;
+
+impl NestGuard {
+    fn enter() -> Option<Self> {
+        let ok = GENERATE_ACTIVE.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.depth == 0 {
+                g.calls = 0;
+            }
+            if g.depth >= MAX_GENERATE_DEPTH {
+                return false;
+            }
+            g.depth += 1;
+            true
+        });
+        ok.then_some(Self)
+    }
+}
+
+impl Drop for NestGuard {
+    fn drop(&mut self) {
+        GENERATE_ACTIVE.with(|g| {
+            let mut g = g.borrow_mut();
+            g.depth = g.depth.saturating_sub(1);
+            if g.depth == 0 {
+                g.calls = 0;
+                g.packages.clear();
+                g.directives.clear();
+            }
+        });
+    }
+}
+
+struct PackageHold(PathBuf);
+
+impl PackageHold {
+    fn enter(dir: &Path) -> Option<Self> {
+        let id = path_key(dir);
+        let inserted = GENERATE_ACTIVE.with(|g| g.borrow_mut().packages.insert(id.clone()));
+        inserted.then_some(Self(id))
+    }
+}
+
+impl Drop for PackageHold {
+    fn drop(&mut self) {
+        GENERATE_ACTIVE.with(|g| {
+            g.borrow_mut().packages.remove(&self.0);
+        });
+    }
+}
+
+struct DirectiveHold((PathBuf, u32));
+
+impl DirectiveHold {
+    fn enter(file: &Path, line: u32) -> Option<Self> {
+        let id = (path_key(file), line);
+        let inserted = GENERATE_ACTIVE.with(|g| g.borrow_mut().directives.insert(id.clone()));
+        inserted.then_some(Self(id))
+    }
+}
+
+impl Drop for DirectiveHold {
+    fn drop(&mut self) {
+        GENERATE_ACTIVE.with(|g| {
+            g.borrow_mut().directives.remove(&self.0);
+        });
+    }
+}
+
+fn take_generate_call() -> bool {
+    GENERATE_ACTIVE.with(|g| {
+        let mut g = g.borrow_mut();
+        if g.calls >= MAX_GENERATE_CALLS {
+            return false;
+        }
+        g.calls += 1;
+        true
+    })
+}
+
+/// Whether a directory entry is part of a Go package walk. Directory symlinks
+/// are not entered: `go` does not follow them.
+pub(crate) fn descend_go_dir(path: &Path, name: &str) -> bool {
+    !skip_go_dir(name) && !fsx::is_link(path)
+}
+
 /// `.go` files in `dir` (and below with `recursive`, Go's `./...` rules).
-pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
+/// Directory symlinks are not entered. `true` when the walk stopped early; the
+/// caller keeps the package membership.
+pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> bool {
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = HashSet::new();
+    let mut listed = 0usize;
+    let mut truncated = false;
     while let Some((d, depth)) = stack.pop() {
+        let id = path_key(&d);
+        if !seen.insert(id) {
+            continue;
+        }
+        listed += 1;
+        if listed > MAX_GO_WALK_DIRS {
+            truncated = true;
+            break;
+        }
         let Some(entries) = fsx::read_dir(&d) else {
             continue;
         };
@@ -271,9 +533,14 @@ pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
         for (p, is_dir) in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_dir {
-                if recursive && depth < 32 && !skip_go_dir(name) {
-                    subdirs.push(p);
+                if !recursive || !descend_go_dir(&p, name) {
+                    continue;
                 }
+                if depth >= 32 {
+                    truncated = true;
+                    continue;
+                }
+                subdirs.push(p);
             } else if name.ends_with(".go") && !name.starts_with('.') && !name.starts_with('_') {
                 out.push(p);
             }
@@ -286,6 +553,7 @@ pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
         }
     }
     out.sort();
+    truncated
 }
 
 /// The module directory of an import path inside the current module (`go.mod`
@@ -898,7 +1166,10 @@ impl Recognizer for OapiCodegen {
                                             out,
                                             &dir,
                                             UncertaintyKind::EnvDependent,
-                                            format!("oapi-codegen remote template `{s}`"),
+                                            format!(
+                                                "oapi-codegen remote template `{}`",
+                                                crate::spec::redact_location(&s)
+                                            ),
                                         );
                                     } else {
                                         out.input(cmd.path(&s));
@@ -1296,7 +1567,15 @@ impl Recognizer for Gqlgen {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use turborepo_trace_frameworks::fsx;
+
     use super::*;
+    use crate::{
+        registry::{Recognition, RecognizeCx},
+        spec::TaskSpec,
+    };
 
     #[test]
     fn scans_directives() {
@@ -1340,5 +1619,156 @@ mod tests {
             Some("oapi-codegen")
         );
         assert_eq!(go_tool_program("github.com/x/y"), None);
+    }
+
+    #[test]
+    fn alias_expansion_stops_before_copying_every_use() {
+        let mut src = String::from("//go:generate -command a ");
+        src.push_str(&"x".repeat(1024));
+        src.push('\n');
+        for _ in 0..400 {
+            src.push_str("//go:generate a\n");
+        }
+        let scan = scan_directives(src.as_bytes());
+        assert!(scan.truncated);
+        let bytes: usize = scan.directives.iter().map(|d| d.command.len()).sum();
+        assert!(bytes <= MAX_DIRECTIVE_BYTES, "{bytes}");
+        assert!(!scan.directives.is_empty());
+        let small = scan_directives(b"//go:generate -command a echo hi\n//go:generate a\n");
+        assert!(!small.truncated);
+        assert_eq!(small.directives[0].command, "echo hi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_does_not_enter_a_directory_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "tt-go-walk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("a.go"), "package p\n").unwrap();
+        std::fs::write(sub.join("b.go"), "package sub\n").unwrap();
+        std::os::unix::fs::symlink(&sub, root.join("alias")).unwrap();
+        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let mut files = Vec::new();
+        let truncated = fsx::with_fs(&fs, || walk_go_files(&root, true, &mut files));
+        assert!(!truncated);
+        let rels: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(rels.iter().any(|r| r == "a.go"), "{rels:?}");
+        assert!(rels.iter().any(|r| r == "sub/b.go"), "{rels:?}");
+        assert!(rels.iter().all(|r| !r.starts_with("alias/")), "{rels:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn self_generate_stops_on_the_package() {
+        let dir = std::env::temp_dir().join(format!(
+            "tt-gogen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("go.mod"), "module example.com/p\n").unwrap();
+        std::fs::write(
+            dir.join("g.go"),
+            "package p\n\n//go:generate -command g go generate\n//go:generate g .\n",
+        )
+        .unwrap();
+        let env = BTreeMap::new();
+        let cmd = crate::shell::parse("go generate .", &dir, &env)
+            .commands
+            .remove(0);
+        let budget = crate::registry::Budget::new();
+        let cx = RecognizeCx {
+            repo_root: &dir,
+            package_root: &dir,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &budget,
+        };
+        let mut out = TaskSpec::default();
+        let rec = GoGenerate.recognize(&cmd, &cx, &mut out);
+        assert_eq!(rec, Recognition::Partial);
+        assert!(
+            out.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("revisited a package")),
+            "{:?}",
+            out.uncertainties
+        );
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == dir && (m.pattern == "*.go" || m.pattern == "**")),
+            "{:?}",
+            out.memberships
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oapi_template_url_omits_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "tt-oapi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("spec.yaml"), "openapi: 3.0.0\n").unwrap();
+        std::fs::write(
+            dir.join("c.yaml"),
+            "output-options:\n  user-templates:\n    name: \"https://user:s3cret@example.test/tmpl/a.tmpl?token=s3cret#frag\"\n",
+        )
+        .unwrap();
+        let env = BTreeMap::new();
+        let cmd = crate::shell::parse("oapi-codegen -config c.yaml spec.yaml", &dir, &env)
+            .commands
+            .remove(0);
+        let budget = crate::registry::Budget::new();
+        let cx = RecognizeCx {
+            repo_root: &dir,
+            package_root: &dir,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &budget,
+        };
+        let mut out = TaskSpec::default();
+        OapiCodegen.recognize(&cmd, &cx, &mut out);
+        let blob = out
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!blob.contains("s3cret"), "{blob}");
+        assert!(blob.contains("https://example.test/tmpl/a.tmpl"), "{blob}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

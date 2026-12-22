@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::{
     view::{NodeId, PackageId},
-    vocab::{Effect, Origin, UncertaintyKind},
+    vocab::{EdgeAttr, Effect, Origin, RefFlags, RefKind, UncertaintyKind},
 };
 
 /// How a path changed.
@@ -814,9 +814,33 @@ impl AffectedReport {
     }
 }
 
+/// Whether `attr` consumes its target as tool configuration: a manifest
+/// consultation, or an edge marked as the configuration of the tool that runs
+/// the source. Those consumers do not lend the file's strings to a process.
+pub fn config_consumption(attr: EdgeAttr) -> bool {
+    attr.is_config() || attr.kind() == RefKind::Manifest
+}
+
+/// Whether `attr` imports or reads its target's contents as ordinary runtime
+/// data. A type-only edge and a configuration edge do not.
+pub fn runtime_data_consumption(attr: EdgeAttr) -> bool {
+    !attr.flags().contains(RefFlags::TYPE_ONLY)
+        && !config_consumption(attr)
+        && matches!(
+            attr.kind(),
+            RefKind::Import
+                | RefKind::Require
+                | RefKind::DynamicImport
+                | RefKind::ReExport
+                | RefKind::Embed
+                | RefKind::FsRead
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vocab::{Phase, RefFlags};
 
     #[test]
     fn name_status() {
@@ -841,5 +865,26 @@ mod tests {
             ]
         );
         assert!(ChangeSet::from_name_status("R100\tonly-one").is_err());
+    }
+
+    #[test]
+    fn runtime_data_is_not_a_manifest_or_config_edge() {
+        let data = EdgeAttr::new(RefKind::FsRead, Phase::Runtime, RefFlags::NONE);
+        let imported = EdgeAttr::new(RefKind::Import, Phase::Runtime, RefFlags::NONE);
+        let manifest = EdgeAttr::new(RefKind::Manifest, Phase::Runtime, RefFlags::NONE);
+        let configured = data.config();
+        let type_only = EdgeAttr::new(RefKind::Import, Phase::Runtime, RefFlags::TYPE_ONLY);
+        assert!(runtime_data_consumption(data));
+        assert!(runtime_data_consumption(imported));
+        assert!(config_consumption(manifest));
+        assert!(config_consumption(configured));
+        assert!(!runtime_data_consumption(manifest));
+        assert!(!runtime_data_consumption(configured));
+        assert!(!runtime_data_consumption(type_only));
+        assert!(!runtime_data_consumption(EdgeAttr::new(
+            RefKind::Mod,
+            Phase::Build,
+            RefFlags::NONE
+        )));
     }
 }

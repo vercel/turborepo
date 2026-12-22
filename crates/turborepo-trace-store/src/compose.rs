@@ -81,7 +81,7 @@ mod gogen;
 pub mod hints;
 mod keyobs;
 mod listed;
-mod mocks;
+pub(crate) mod mocks;
 mod reuse;
 mod tables;
 mod tracked;
@@ -1305,6 +1305,7 @@ impl Graph {
         }
         let a = self.shards[node.shard as usize].get();
         let root = a.package.root.as_str();
+        let walkups_ok = crate::normalize::walkups_ok(root, a.probes.as_slice());
         let mut scratch = Vec::new();
         let mut any = false;
         for r in a.files[node.file as usize].refs.iter() {
@@ -1317,6 +1318,9 @@ impl Graph {
                 }
                 None => r.probes.iter().any(|pi| {
                     scratch.clear();
+                    if !walkups_ok {
+                        return false;
+                    }
                     expand_probe(&a.probes[pi.to_native() as usize], &mut scratch);
                     scratch
                         .iter()
@@ -1727,6 +1731,7 @@ impl Graph {
             .map(|s| {
                 let a = s.get();
                 let root = a.package.root.as_str();
+                let walkups_ok = crate::normalize::walkups_ok(root, a.probes.as_slice());
                 // Also in parallel inside a shard: a repository with a few very large
                 // packages has most of its records in a handful of shards.
                 let probes = a
@@ -1736,7 +1741,9 @@ impl Graph {
                     .with_min_len(PAR_RECORDS)
                     .map_init(Vec::new, |scratch, p| {
                         scratch.clear();
-                        expand_probe(p, scratch);
+                        if walkups_ok {
+                            expand_probe(p, scratch);
+                        }
                         scratch
                             .iter()
                             .filter_map(|rel| join_repo(root, rel))

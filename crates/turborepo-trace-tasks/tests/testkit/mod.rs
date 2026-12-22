@@ -26,6 +26,7 @@
 //! Every failure message includes the offending argv (escaped) so it can become
 //! a unit test.
 #![allow(dead_code)]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,
@@ -968,6 +969,9 @@ impl<'a> Gen<'a> {
                 cwd_computed: false,
                 next: Default::default(),
                 text,
+                shell_env: None,
+                shell_exports: None,
+                shell_unknown: Box::default(),
             },
             package_root,
             mode,

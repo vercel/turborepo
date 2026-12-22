@@ -275,6 +275,7 @@ impl<'a> CacheWriter<'a> {
         Ok(spool)
     }
 
+    #[cfg(test)]
     pub fn from_writer(writer: impl Write + 'a, use_compression: bool) -> Result<Self, Error> {
         if use_compression {
             let zw = archive_encoder(writer)?.auto_finish();

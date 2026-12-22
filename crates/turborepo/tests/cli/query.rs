@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
 use crate::check_json_output;
 
 #[test]
@@ -156,5 +160,83 @@ fn test_task_hashes() -> Result<(), anyhow::Error> {
         "get each task's hash" => ["query { packages { items { tasks { items { fullName hash hashReason } } } } }"],
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_task_hashes_match_dry_run() -> Result<(), anyhow::Error> {
+    let repo = turborepo_testkit::TestRepo::builder()
+        .fixture("task_hash")
+        .package_manager("npm@10.5.0")
+        .build()?;
+
+    let query_output = repo
+        .turbo()?
+        .args([
+            "query",
+            "query { packages { items { tasks { items { fullName hash hashReason } } } } }",
+        ])
+        .output()?;
+    assert!(
+        query_output.status.success(),
+        "query failed:\n{}",
+        String::from_utf8_lossy(&query_output.stderr)
+    );
+    let query_json: Value = serde_json::from_slice(&query_output.stdout)?;
+    assert!(query_json.get("errors").is_none(), "{query_json}");
+    let query_hashes = query_json["data"]["packages"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|package| package["tasks"]["items"].as_array().unwrap())
+        .map(|task| {
+            (
+                task["fullName"].as_str().unwrap().to_owned(),
+                (
+                    task["hash"].as_str().map(str::to_owned),
+                    task["hashReason"].as_str().map(str::to_owned),
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let dry_output = repo
+        .turbo()?
+        .args(["run", "build", "bundle", "lint", "test", "--dry=json"])
+        .output()?;
+    assert!(
+        dry_output.status.success(),
+        "dry run failed:\n{}",
+        String::from_utf8_lossy(&dry_output.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_output.stdout)?;
+    let dry_hashes = dry_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            (
+                task["taskId"].as_str().unwrap().to_owned(),
+                (
+                    task["hash"].as_str().map(str::to_owned),
+                    task["hashReason"].as_str().map(str::to_owned),
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    assert!(
+        query_hashes
+            .values()
+            .any(|(hash, reason)| hash.is_some() && reason.is_none()),
+        "expected an eager task hash: {query_hashes:?}"
+    );
+    assert!(
+        query_hashes
+            .values()
+            .any(|(hash, reason)| hash.is_none() && reason.is_some()),
+        "expected a deferred task hash: {query_hashes:?}"
+    );
+    assert_eq!(query_hashes, dry_hashes);
     Ok(())
 }

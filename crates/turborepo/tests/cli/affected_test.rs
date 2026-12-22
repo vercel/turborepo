@@ -384,6 +384,50 @@ fn test_affected_scm_head_override() {
 }
 
 #[test]
+fn test_affected_query_reads_resolved_scm_refs() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_affected(tempdir.path());
+
+    fs::write(tempdir.path().join("apps/my-app/new.js"), "foo").unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(tempdir.path(), &["commit", "-m", "add foo", "--quiet"]);
+
+    let output = run_turbo(tempdir.path(), &["query", "affected", "--packages"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["data"]["affectedPackages"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{json}");
+
+    // `scmBase` in the local configuration is the same source `turbo run
+    // --affected` reads, so a base of HEAD sees no change.
+    fs::create_dir_all(tempdir.path().join(".turbo")).unwrap();
+    fs::write(
+        tempdir.path().join(".turbo/config.json"),
+        r#"{"scmBase":"HEAD"}"#,
+    )
+    .unwrap();
+
+    let output = run_turbo(tempdir.path(), &["query", "affected", "--packages"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["data"]["affectedPackages"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 0, "{json}");
+
+    // `--base` overrides the resolved ref.
+    let output = run_turbo(
+        tempdir.path(),
+        &["query", "affected", "--packages", "--base", "main"],
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["data"]["affectedPackages"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{json}");
+}
+
+#[test]
 fn test_affected_merge_base_diverged() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected(tempdir.path());

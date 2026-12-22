@@ -2,7 +2,7 @@
 //! the client (`turborepo-api-client`) and for the
 //! mock server (`turborepo-vercel-api-mock`)
 use serde::{Deserialize, Serialize};
-use turborepo_types::SecretString;
+use turborepo_secret::SecretString;
 use url::Url;
 pub mod telemetry;
 pub mod token;
@@ -173,7 +173,7 @@ impl AnalyticsEvent {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
-    use turborepo_types::SecretString;
+    use turborepo_secret::SecretString;
 
     use crate::{
         AnalyticsEvent, ArtifactHeaders, CacheEvent, CacheSource, CachingStatus,

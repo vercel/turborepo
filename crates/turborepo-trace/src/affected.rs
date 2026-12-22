@@ -1062,7 +1062,13 @@ fn affected(
     let mut patch = crate::graph::derived_patch(&g, cmd.stats)?;
     let cargo_entries = host
         .and_then(|h| h.cargo)
-        .map(|plan| plan.apply(&g, &mut patch))
+        .map(|plan| {
+            let inventory = turborepo_trace_graph::NodeSet::from_iter_in(
+                g.node_count(),
+                g.tests(Some("cargo-test")),
+            );
+            plan.apply(&g, &inventory, &mut patch)
+        })
         .transpose()?;
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
@@ -1804,8 +1810,9 @@ fn affected(
             {
                 writeln!(
                     out,
-                    "affected {rel}: an unknown test, which always runs: it looks like a test \
-                     file, and no configuration of the test frameworks asked for lists it"
+                    "affected {}: an unknown test, which always runs: it looks like a test file, \
+                     and no configuration of the test frameworks asked for lists it",
+                    turborepo_trace_graph::output::show(&rel)
                 )?;
                 // Not a test here, and one in a checkout elsewhere: the place decides.
                 if let Some(note) = crate::lint::above_root_note(&root, &rel) {
@@ -1849,13 +1856,18 @@ fn affected(
                     write_cwd_assumed(&g, e.entry, out)?;
                     // A test only by a pattern's reading above the repository root.
                     if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                        writeln!(out, "  assumed: {note}")?;
+                        writeln!(
+                            out,
+                            "  assumed: {}",
+                            turborepo_trace_graph::output::show(&note)
+                        )?;
                     }
                     write_test_frameworks(&g, e.entry, out)?;
                 }
                 None if entries.missing.contains(&rel) => writeln!(
                     out,
-                    "affected {rel}: not in the graph (not a traced source file)"
+                    "affected {}: not in the graph (not a traced source file)",
+                    turborepo_trace_graph::output::show(&rel)
                 )?,
                 // Only an entry has a verdict: a file the entry specs did not select is not
                 // "unaffected" (nothing was evaluated for it).
@@ -1863,7 +1875,11 @@ fn affected(
                     .node_by_path(&rel)
                     .is_some_and(|n| entries.set.contains(n)) =>
                 {
-                    writeln!(out, "unaffected {rel}")?;
+                    writeln!(
+                        out,
+                        "unaffected {}",
+                        turborepo_trace_graph::output::show(&rel)
+                    )?;
                     if let Some(n) = g.node_by_path(&rel) {
                         pruned.write_reasons(&engine, n, out)?;
                         export_notes.write_assumption(&engine, &pruned, n, out)?;
@@ -1879,16 +1895,28 @@ fn affected(
                         turborepo_trace_graph::output::write_mount_assumption(&notes, out)?;
                         write_cwd_assumed(&g, n, out)?;
                         if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                            writeln!(out, "  assumed: {note}")?;
+                            writeln!(
+                                out,
+                                "  assumed: {}",
+                                turborepo_trace_graph::output::show(&note)
+                            )?;
                         }
                         write_test_frameworks(&g, n, out)?;
                     }
                 }
                 None => {
-                    writeln!(out, "{rel}: not an entry in the graph")?;
+                    writeln!(
+                        out,
+                        "{}: not an entry in the graph",
+                        turborepo_trace_graph::output::show(&rel)
+                    )?;
                     // No test here, and one in a checkout elsewhere: the place decides.
                     if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                        writeln!(out, "  assumed: {note}")?;
+                        writeln!(
+                            out,
+                            "  assumed: {}",
+                            turborepo_trace_graph::output::show(&note)
+                        )?;
                     }
                 }
             }

@@ -1,7 +1,9 @@
 use std::{
     fs::File,
-    io::{self, Read},
-    path::Path,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 /// The most a configuration, manifest or preference file may hold.
@@ -68,6 +70,84 @@ pub fn read_regular_file_bounded_bytes(path: impl AsRef<Path>, limit: u64) -> io
         ));
     }
     Ok(bytes)
+}
+
+/// Writes `contents` to the entry `path` names, without writing through a
+/// symbolic link a checkout commits there.
+///
+/// The bytes go to an exclusively created temporary name beside `path`, and the
+/// finished file is renamed over it. A rename replaces the directory entry
+/// itself, so a link at `path` becomes a regular file holding `contents` and
+/// the host file it names is never opened for writing. The temporary file lives
+/// in the directory the caller already resolved, so a link cannot capture it
+/// either.
+pub fn write_regular_file_replacing(
+    path: impl AsRef<Path>,
+    contents: impl AsRef<[u8]>,
+) -> io::Result<()> {
+    let path = path.as_ref();
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let (temporary, mut file) = create_temporary(directory)?;
+    let written = file.write_all(contents.as_ref());
+    drop(file);
+
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    std::fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
+}
+
+const TEMPORARY_ATTEMPTS: u32 = 32;
+
+static TEMPORARY_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn create_temporary(directory: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..TEMPORARY_ATTEMPTS {
+        // Independent of the destination name, so a destination the filesystem
+        // accepts leaves room for it.
+        let temporary = directory.join(format!(
+            ".turbo-write.{}.{}.tmp",
+            process::id(),
+            TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        match create_exclusively(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(refused(directory, "has no unused temporary file name"))
+}
+
+// `create_new` is `O_CREAT | O_EXCL`, which fails on a link at the name instead
+// of opening what it names; `O_NOFOLLOW` says the same at the open itself.
+#[cfg(unix)]
+fn create_exclusively(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_exclusively(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 fn refused(path: &Path, reason: impl std::fmt::Display) -> io::Error {
@@ -180,6 +260,63 @@ mod test {
         let started = Instant::now();
         assert!(read_regular_file_bounded(&path, 1024).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_a_new_regular_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let path = dir.path().join("summary.txt");
+
+        write_regular_file_replacing(&path, "summary\n")?;
+
+        assert_eq!(fs::read_to_string(&path)?, "summary\n");
+        Ok(())
+    }
+
+    // A name the filesystem accepts is long enough to leave no room for the
+    // same name plus a temporary suffix.
+    #[test]
+    fn writes_a_file_near_the_name_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let name = format!("{}.summary.json", "a".repeat(240));
+        assert_eq!(name.len(), 253);
+        let path = dir.path().join(&name);
+
+        write_regular_file_replacing(&path, "summary\n")?;
+
+        assert_eq!(fs::read_to_string(&path)?, "summary\n");
+        Ok(())
+    }
+
+    #[test]
+    fn replaces_an_existing_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let path = dir.path().join("summary.txt");
+        fs::write(&path, "first run\n")?;
+
+        write_regular_file_replacing(&path, "second run\n")?;
+
+        assert_eq!(fs::read_to_string(&path)?, "second run\n");
+        Ok(())
+    }
+
+    // The reported shape: a checkout commits the companion name as a link to a
+    // host file. The entry is replaced and the host file keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_link_instead_of_writing_through_it() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let host_file = dir.path().join("host.txt");
+        fs::write(&host_file, "do not overwrite\n")?;
+        let path = dir.path().join("summary.txt");
+        std::os::unix::fs::symlink(&host_file, &path)?;
+
+        write_regular_file_replacing(&path, "summary\n")?;
+
+        assert_eq!(fs::read_to_string(&host_file)?, "do not overwrite\n");
+        assert!(!path.symlink_metadata()?.is_symlink());
+        assert_eq!(fs::read_to_string(&path)?, "summary\n");
         Ok(())
     }
 

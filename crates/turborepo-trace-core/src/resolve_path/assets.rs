@@ -185,6 +185,16 @@ impl AssetRules {
 
     /// Every file below `dir` matching `keep`, as `<dir>/**`.
     pub fn tree_glob(&self, dir: &Path, cx: &ResolveCx<'_>, keep: fn(&Path) -> bool) -> GlobOut {
+        // A directory whose name is not Unicode cannot be written as a pattern
+        // without inventing a different path. Truncation makes the caller cover
+        // the directory with uncertainty instead.
+        if dir.to_str().is_none() {
+            return GlobOut {
+                pattern: String::new(),
+                matches: Vec::new(),
+                truncated: true,
+            };
+        }
         let mut prefix = dir.as_os_str().to_string_lossy().into_owned();
         if !prefix.ends_with('/') {
             prefix.push('/');
@@ -279,7 +289,13 @@ impl AssetRules {
         located: bool,
         cx: &ResolveCx<'_>,
     ) -> Resolution {
+        if crate::fs::spec_exceeds_lookup_budget(spec) {
+            return lookup_refused(r, spec);
+        }
         let path = normalize(&base.join(spec));
+        if crate::fs::exceeds_lookup_budget(&path) {
+            return lookup_refused(r, spec);
+        }
         // Outside the repository, or inside it at this place only (an absolute path, a
         // climb above the base that comes back in through the checkout's own name): not
         // looked up where it lands, and read as the repository seen from another place.
@@ -1310,7 +1326,12 @@ fn merge_scopes(a: &UncertaintyScope, b: &UncertaintyScope) -> UncertaintyScope 
     }
     let below = |s: &UncertaintyScope| -> String {
         let rel = s.dir.strip_prefix(&dir).unwrap_or(&s.dir);
-        let rel = rel.to_string_lossy();
+        // Not representable as a literal prefix: cover the ancestor rather than
+        // a lossy stand-in that would miss the real path.
+        let Some(rel) = rel.to_str() else {
+            return "**".to_owned();
+        };
+        let rel = rel.to_owned();
         // A directory name with glob syntax can't be written as a literal prefix: cover
         // everything below the common ancestor instead.
         if rel.contains(['*', '?', '[', ']', '{', '}', ',']) {
@@ -1379,6 +1400,20 @@ pub fn unsupported_base(r: &RawRef<'_>) -> Resolution {
 /// Kinds for which a missing path is normal (fs probes such as `existsSync`).
 pub fn is_probe_kind(kind: RefKind) -> bool {
     matches!(kind, RefKind::FsRead | RefKind::FsReadDir | RefKind::Asset)
+}
+
+/// A path that [`crate::fs::exceeds_lookup_budget`] refuses. A probe of a
+/// missing path stays quiet. Anything else is unresolved, including the
+/// case-mismatch retry, which would walk the same ancestors.
+fn lookup_refused(r: &RawRef<'_>, spec: &str) -> Resolution {
+    if is_probe_kind(r.kind) {
+        return Resolution::target(Target::Unresolved);
+    }
+    Resolution::unresolved(Uncertainty::new(
+        UncertaintyKind::UnresolvedSpecifier,
+        r.span,
+        format!("cannot resolve {spec}: path is too long to look up"),
+    ))
 }
 
 /// Whether `r` observes names only ([`RefFlags::NAMES`]): which paths exist,
@@ -1813,6 +1848,23 @@ mod tests {
         // `trace` is not confined: nothing is a host path.
         with_cx(false, "/work/repo/src/a.js", |cx| {
             assert!(!cx.is_host_path(Path::new("/tmp/x")));
+        });
+    }
+
+    #[test]
+    fn a_long_nonexistent_relative_literal_is_not_probed() {
+        let spec = format!("./{}", vec!["a"; 10_000].join("/"));
+        let rules = AssetRules::new(PackageBoundary::NODE_MODULES);
+        with_cx(true, "/work/repo/src/a.js", |cx| {
+            let probe = RawRef::new(RefKind::FsRead, Specifier::literal(&spec), Span::new(1, 2));
+            let res = rules.resolve_path(&probe, &spec, cx);
+            assert_eq!(res.targets.as_slice(), [Target::Unresolved]);
+            assert!(res.uncertainty.is_none());
+            let embed = RawRef::new(RefKind::Embed, Specifier::literal(&spec), Span::new(1, 2));
+            let res = rules.resolve_path(&embed, &spec, cx);
+            let u = res.uncertainty.expect("a refused lookup is unresolved");
+            assert_eq!(u.kind, UncertaintyKind::UnresolvedSpecifier);
+            assert!(u.detail.contains("too long"));
         });
     }
 

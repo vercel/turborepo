@@ -10,7 +10,7 @@ use std::backtrace::Backtrace;
 
 pub use create::CacheWriter;
 pub use restore::CacheReader;
-pub use restore_manifest::{ManifestTooLarge, RestoreManifest};
+pub use restore_manifest::RestoreManifest;
 use thiserror::Error;
 
 /// Everything that can go wrong while reading or writing a cache archive: the
@@ -44,5 +44,5 @@ pub enum Error {
     #[error("Invalid restore manifest: {0}")]
     InvalidManifest(String),
     #[error("Invalid file path: {0}")]
-    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
 }

@@ -224,6 +224,36 @@ fn jest_affected_by_a_working_tree_edit() {
 
 #[cfg(unix)]
 #[test]
+fn jest_affected_reads_resolved_scm_base() {
+    let dir = fixture("trace_jest");
+    git(dir.path(), &["checkout", "-b", "feature"]);
+    fs::write(
+        dir.path().join("packages/math/src/mul.js"),
+        "function mul(a, b) {\n  return b * a;\n}\n\nmodule.exports = { mul };\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "change mul", "--quiet"]);
+
+    let from_main = affected(dir.path(), &[]);
+    assert_selects(&from_main, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+
+    // `scmBase` in the local configuration is the same source `turbo run
+    // --affected` reads, so a base of HEAD sees no change.
+    fs::create_dir_all(dir.path().join(".turbo")).unwrap();
+    fs::write(
+        dir.path().join(".turbo/config.json"),
+        r#"{"scmBase":"HEAD"}"#,
+    )
+    .unwrap();
+    assert_eq!(affected(dir.path(), &[]), BTreeSet::new());
+
+    // `--base` overrides the resolved ref.
+    assert_eq!(affected(dir.path(), &["--base", "main"]), from_main);
+}
+
+#[cfg(unix)]
+#[test]
 fn jest_affected_relative_to_the_invocation_directory() {
     let dir = fixture("trace_jest");
     let app = dir.path().join("packages/app");

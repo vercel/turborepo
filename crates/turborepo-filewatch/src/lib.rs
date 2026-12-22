@@ -63,11 +63,13 @@ mod fsevent;
 pub mod globwatcher;
 pub mod hash_watcher;
 mod optional_watch;
+mod package_changes;
 pub mod package_watcher;
 mod repository_ignore;
 mod scm_resource;
 
 pub use optional_watch::OptionalWatch;
+pub use package_changes::{PackageChangeEvent, PackageChangesWatcher, RepositoryDiscoveryError};
 pub use repository_ignore::RepositoryIgnore;
 
 #[cfg(not(target_os = "macos"))]

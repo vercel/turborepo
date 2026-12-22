@@ -314,6 +314,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_errors::Spanned;
     use turborepo_repository::{
+        change_mapper::ChangedResolutionFile,
         discovery::{DiscoveryResponse, WorkspaceData},
         package_graph::PackageGraph,
         package_json::PackageJson,
@@ -653,9 +654,11 @@ mod tests {
         // history, and a reader that missed the change all fall back to
         // selecting every task.
         let cases: [fn() -> LockfileContents; 3] = [
-            || LockfileContents::Changed {
-                path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
-                previous_contents: b"not a lockfile".to_vec(),
+            || {
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                    previous_contents: b"not a lockfile".to_vec(),
+                }])
             },
             || LockfileContents::UnknownChange,
             || LockfileContents::Unchanged,

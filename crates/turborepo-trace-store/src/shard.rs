@@ -888,6 +888,13 @@ fn check_refs(s: &ArchivedShard) -> Result<(), String> {
     for p in states.probes.iter() {
         one("states.probes[].probe", p.probe.to_native(), probes)?;
     }
+    // A walk-up with a non-canonical directory, more levels than the package has
+    // ancestors in the repository, or an expansion past the budget is a cache
+    // miss: the package is traced again instead of the refresh allocating the
+    // expansion.
+    if !crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice()) {
+        return Err("walk-up record is not a canonical path inside the repository".into());
+    }
     Ok(())
 }
 
@@ -991,17 +998,24 @@ pub const LOG_FILE: &str = "pack.log";
 /// Maps a pack file or log read-only (a heap copy where mapping fails, or for
 /// empty files).
 fn map_file(path: &Path) -> Option<Buf> {
-    let f = std::fs::File::open(path).ok()?;
+    map_open_file(&std::fs::File::open(path).ok()?)
+}
+
+fn map_open_file(f: &std::fs::File) -> Option<Buf> {
     let len = f.metadata().ok()?.len() as usize;
     if len > 0 {
         // SAFETY: store files are written by rename (pack) or appended to (log); the
         // only truncation cuts a log's torn tail, beyond every record a reader
         // indexed.
-        if let Ok(m) = unsafe { memmap2::Mmap::map(&f) } {
+        if let Ok(m) = unsafe { memmap2::Mmap::map(f) } {
             return Some(Buf::Map(m));
         }
     }
-    read_aligned(path).map(Buf::Heap)
+    use turborepo_trace_core::os::FileExt;
+    let mut buf = AlignedVec::with_capacity(len);
+    buf.resize(len, 0);
+    f.read_exact_at(&mut buf, 0).ok()?;
+    Some(Buf::Heap(buf))
 }
 
 fn read_aligned(path: &Path) -> Option<AlignedVec> {
@@ -1269,12 +1283,8 @@ impl Pack {
     /// many were found.
     // Invariant: a fixed-width range of the slice converts to an array of that width.
     #[allow(clippy::expect_used)]
-    pub fn forget(path: &Path, keys: &[String]) -> std::io::Result<usize> {
+    pub(crate) fn forget(f: &std::fs::File, keys: &[String]) -> std::io::Result<usize> {
         use turborepo_trace_core::os::FileExt;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
         let mut head = [0u8; 16];
         f.read_exact_at(&mut head, 0)?;
         if &head[..8] != PACK_MAGIC {
@@ -1303,7 +1313,11 @@ impl Pack {
 
     /// Reads a pack file alone (`None` if missing or malformed).
     pub fn read(path: &Path) -> Option<Pack> {
-        let b = map_file(path)?;
+        Self::from_file(&std::fs::File::open(path).ok()?)
+    }
+
+    pub(crate) fn from_file(f: &std::fs::File) -> Option<Pack> {
+        let b = map_open_file(f)?;
         let ix = pack_index(&b)?;
         let sizes = [b.len() as u64, 0];
         Some(Pack {

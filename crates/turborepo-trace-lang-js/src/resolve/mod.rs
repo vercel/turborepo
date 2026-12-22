@@ -711,7 +711,9 @@ impl JsResolver {
         }
         match spec {
             Specifier::Literal(s) => match module_system(r) {
-                Some(system) => self.resolve_module(r, s, system, cx),
+                // The edge keeps the specifier as written, query included. The
+                // lookup uses the path: a `?raw` import still resolves the file.
+                Some(system) => self.resolve_module(r, module_lookup(s), system, cx),
                 None => JS_ASSET_RULES.resolve_path(r, s, cx),
             },
             Specifier::Pattern(parts) if cx.fs.records() && record::is_recording() => {
@@ -1077,6 +1079,12 @@ impl JsResolver {
         if self.all_conditions && is_package_spec(spec) {
             self.other_conditions(spec, system, cx, &mut res);
         }
+        // The JSX automatic runtime picks `development` or `production` from the
+        // transform, which this resolution does not know. A package that publishes
+        // those conditions as different files is linked to both.
+        if is_package_spec(spec) && is_jsx_runtime_subpath(spec) {
+            self.jsx_runtime_variants(spec, system, cx, &mut res);
+        }
         if (is_package_spec(spec) || spec.starts_with('#'))
             && res.targets.iter().any(|t| matches!(t, Target::File(_)))
             && self.mentions_module_sync(spec, &res, cx)
@@ -1219,6 +1227,41 @@ impl JsResolver {
             return;
         };
         self.add_file_target(&normalize(found.path()), cx, res);
+    }
+
+    /// Resolves a JSX runtime specifier once more with `development` and once
+    /// with `production`, keeping every file. The transform mode is not known
+    /// at trace time, and the two conditions name independent files.
+    fn jsx_runtime_variants(
+        &self,
+        spec: &str,
+        system: System,
+        cx: &ResolveCx<'_>,
+        res: &mut Resolution,
+    ) {
+        for cond in ["development", "production"] {
+            let mut o = self.oxc(system, cx.from_path).options().clone();
+            if o.condition_names.iter().any(|c| c == cond) {
+                continue;
+            }
+            o.condition_names.push(cond.into());
+            let key = (
+                o.condition_names.clone(),
+                system == System::Cjs,
+                is_ts_file(cx.from_path),
+            );
+            if !self.cond_variants.contains_key(&key) {
+                let v = self.oxc[0][0].clone_with_options(o);
+                self.cond_variants.entry(key.clone()).or_insert(v);
+            }
+            let Some(oxc) = self.cond_variants.get(&key) else {
+                continue;
+            };
+            let Ok(found) = oxc_resolve(&oxc, At::Dir(cx.from_dir), spec, cx) else {
+                continue;
+            };
+            self.add_file_target(&normalize(found.path()), cx, res);
+        }
     }
 
     /// Adds `path` (and its package scope) to `res` unless present or a
@@ -1576,6 +1619,16 @@ enum At<'a> {
 
 /// Runs oxc. While recording, uses `resolve_with_context` and records its
 /// missing paths (see the module docs); otherwise the plain, equivalent API.
+/// The path a module resolver looks up. A loader prefix (`raw-loader!./x`) and
+/// a query or fragment (`./x.ts?raw`) stay on the edge specifier. They are not
+/// part of the file name.
+fn module_lookup(spec: &str) -> &str {
+    let path = spec.rsplit_once('!').map(|(_, rest)| rest).unwrap_or(spec);
+    let path = path.split_once('?').map(|(path, _)| path).unwrap_or(path);
+    let path = path.split_once('#').map(|(path, _)| path).unwrap_or(path);
+    if path.is_empty() { spec } else { path }
+}
+
 fn oxc_resolve(
     oxc: &Oxc,
     at: At<'_>,
@@ -2129,6 +2182,13 @@ fn is_dts(path: &Path) -> bool {
         || (n.ends_with(b".ts") && memchr::memmem::find(n, b".d.").is_some())
 }
 
+/// Whether `spec` is the automatic JSX runtime subpath (`pkg/jsx-runtime` or
+/// `pkg/jsx-dev-runtime`, including a scoped package).
+fn is_jsx_runtime_subpath(spec: &str) -> bool {
+    let sub = spec[package_name(spec).len()..].trim_start_matches('/');
+    matches!(sub, "jsx-runtime" | "jsx-dev-runtime")
+}
+
 /// Whether a specifier names a package (bare, not relative, absolute, `#import`
 /// or URL).
 fn is_package_spec(spec: &str) -> bool {
@@ -2225,6 +2285,15 @@ fn package_root_dir(path: &Path, pkg: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_is_not_part_of_the_lookup_path() {
+        assert_eq!(module_lookup("./file.ts?raw"), "./file.ts");
+        assert_eq!(module_lookup("./file.ts?raw&inline"), "./file.ts");
+        assert_eq!(module_lookup("!!raw-loader!./file.ts?raw"), "./file.ts");
+        assert_eq!(module_lookup("./file.ts"), "./file.ts");
+        assert_eq!(module_lookup("pkg/sub?url"), "pkg/sub");
+    }
 
     #[test]
     fn package_names() {

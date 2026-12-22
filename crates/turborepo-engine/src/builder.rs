@@ -11,7 +11,7 @@
 //! — only task graph cycles (e.g. from topological `^` dependencies through a
 //! package cycle) prevent execution.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
@@ -330,7 +330,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
             tasks_set
                 .into_iter()
-                .flat_map(|task| task.resolve_packages(package_graph))
+                .flat_map(|task| {
+                    task.resolve_packages(&|name| package_graph.resolve_package_selector(name))
+                })
                 .unique()
                 .map(Spanned::new)
                 .collect()
@@ -779,7 +781,7 @@ fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskNam
         .into_iter()
         .flat_map(|task| {
             let (name, span) = task.split();
-            name.resolve_packages(graph)
+            name.resolve_packages(&|selector| graph.resolve_package_selector(selector))
                 .map(move |resolved| span.to(resolved))
         })
         .unique_by(|task| task.as_inner().clone())
@@ -800,22 +802,29 @@ fn resolve_dependency_outputs_inputs(
         };
 
         let selected = if let Some(from) = dependency_outputs.from.as_ref() {
-            let mut selected = Vec::new();
+            let dependencies = engine.transitive_task_dependencies(task_id);
+            let mut selected = BTreeSet::new();
             let mut resolved = Vec::new();
-            for selector in from {
+            for selector in from.iter().unique() {
                 // One authored selector needs one match across all toolchains,
                 // not a dependency on every package sharing the name.
-                let before = selected.len();
-                for candidate in TaskName::from(selector.as_str()).resolve_packages(graph) {
+                let mut matched = false;
+                for candidate in TaskName::from(selector.as_str())
+                    .resolve_packages(&|name| graph.resolve_package_selector(name))
+                {
                     let candidate = candidate.to_string();
-                    let matches =
-                        engine.dependency_output_producers_for_selector(task_id, &candidate);
+                    let matches = engine.matching_dependency_output_producers(
+                        task_id,
+                        [candidate.as_str()],
+                        &dependencies,
+                    );
+                    matched |= !matches.is_empty();
                     if !matches.is_empty() || !selector.contains('#') {
                         resolved.push(candidate);
                     }
                     selected.extend(matches);
                 }
-                if selected.len() == before
+                if !matched
                     && !selector_allows_empty_match(engine, task_id, task_definition, selector)
                 {
                     return Err(structured_input_error(format!(
@@ -828,9 +837,7 @@ fn resolve_dependency_outputs_inputs(
             if &resolved != from {
                 updates.push((task_id.clone(), resolved));
             }
-            selected.sort();
-            selected.dedup();
-            selected
+            selected.into_iter().collect()
         } else {
             let selected = engine.dependency_output_producers(task_id, None);
             if selected.is_empty() && !has_configured_dependencies(task_definition) {

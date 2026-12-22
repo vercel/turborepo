@@ -8,6 +8,7 @@
 //! relays it over its fd 3 pipe instead.
 #![cfg(all(windows, target_arch = "x86_64"))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,

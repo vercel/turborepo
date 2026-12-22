@@ -17,13 +17,14 @@
 //! string keys and string arrays, `version = N`, `[metadata]`); other tables
 //! (`[[patch.unused]]`) are skipped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     Error, Result,
     model::{
         DepEdge, DepKind, Importer, LockedPackage, Lockfile, LockfileFormat, LockfileMeta, Target,
     },
+    util,
 };
 
 /// One raw `[[package]]` entry.
@@ -249,7 +250,12 @@ pub fn parse_raw(contents: &str) -> Result<CargoLock> {
 
 /// Parses a `Cargo.lock` into the neutral model (see the module docs).
 pub fn parse(contents: &str) -> Result<Lockfile> {
-    Ok(to_lockfile(&parse_raw(contents)?))
+    let raw = parse_raw(contents)?;
+    let edges = raw.packages.iter().map(|p| p.dependencies.len()).sum();
+    if !util::within_parse_budget(raw.packages.len(), edges) {
+        return Err(syntax(1, "lockfile exceeds work budget"));
+    }
+    Ok(to_lockfile(&raw))
 }
 
 /// The model id of each package: `Package(id)` or `Importer(path)`.
@@ -284,26 +290,60 @@ fn ids(lock: &CargoLock) -> Vec<Target> {
         .collect()
 }
 
-/// Finds the package a `dependencies` entry (`name`, `name version`,
-/// `name version (source)`) refers to.
-fn find_dep(lock: &CargoLock, entry: &str) -> Option<usize> {
-    let (head, source) = match entry.split_once(" (") {
-        Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
-        None => (entry, None),
-    };
-    let mut it = head.split_whitespace();
-    let name = it.next()?;
-    let version = it.next();
-    lock.packages.iter().position(|p| {
-        p.name == name
-            && version.is_none_or(|v| p.version == v)
-            && source.is_none_or(|s| p.source.as_deref() == Some(s))
-    })
+/// First-match index for `name`, `name version`, and `name version (source)`.
+struct DepIndex<'a> {
+    by_name: HashMap<&'a str, usize>,
+    by_name_ver: HashMap<(&'a str, &'a str), usize>,
+    by_name_src: HashMap<(&'a str, &'a str), usize>,
+    by_all: HashMap<(&'a str, &'a str, &'a str), usize>,
+}
+
+impl<'a> DepIndex<'a> {
+    fn build(lock: &'a CargoLock) -> Self {
+        let mut idx = Self {
+            by_name: HashMap::new(),
+            by_name_ver: HashMap::new(),
+            by_name_src: HashMap::new(),
+            by_all: HashMap::new(),
+        };
+        for (i, p) in lock.packages.iter().enumerate() {
+            idx.by_name.entry(p.name.as_str()).or_insert(i);
+            idx.by_name_ver
+                .entry((p.name.as_str(), p.version.as_str()))
+                .or_insert(i);
+            if let Some(src) = p.source.as_deref() {
+                idx.by_name_src.entry((p.name.as_str(), src)).or_insert(i);
+                idx.by_all
+                    .entry((p.name.as_str(), p.version.as_str(), src))
+                    .or_insert(i);
+            }
+        }
+        idx
+    }
+
+    /// The package a `dependencies` entry (`name`, `name version`,
+    /// `name version (source)`) refers to. First match, as a linear scan would.
+    fn find(&self, entry: &str) -> Option<usize> {
+        let (head, source) = match entry.split_once(" (") {
+            Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
+            None => (entry, None),
+        };
+        let mut it = head.split_whitespace();
+        let name = it.next()?;
+        let version = it.next();
+        match (version, source) {
+            (Some(v), Some(s)) => self.by_all.get(&(name, v, s)).copied(),
+            (Some(v), None) => self.by_name_ver.get(&(name, v)).copied(),
+            (None, Some(s)) => self.by_name_src.get(&(name, s)).copied(),
+            (None, None) => self.by_name.get(name).copied(),
+        }
+    }
 }
 
 /// Maps a raw lockfile into the model.
 pub fn to_lockfile(lock: &CargoLock) -> Lockfile {
     let ids = ids(lock);
+    let index = DepIndex::build(lock);
     let mut packages = Vec::new();
     let mut importers = Vec::new();
     for (i, p) in lock.packages.iter().enumerate() {
@@ -311,7 +351,7 @@ pub fn to_lockfile(lock: &CargoLock) -> Lockfile {
             .dependencies
             .iter()
             .map(|e| {
-                let target = match find_dep(lock, e) {
+                let target = match index.find(e) {
                     Some(j) => ids[j].clone(),
                     None => Target::Unresolved(e.clone()),
                 };

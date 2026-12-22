@@ -1,7 +1,7 @@
 //! Offline setup: a trusted lockless repeat when this repository's recorded
 //! installation is current, otherwise locked provisioning from trees already
 //! in the tool store. Repository inventory alone never authorizes reuse. No
-//! resolver, download, or executable probe.
+//! resolver or download. Only explicitly requested host tools need discovery.
 use turborepo_setup::{host_tools::HostToolConfig, source_policy::ToolDownloadPolicy};
 
 use super::{
@@ -70,6 +70,19 @@ fn inspect(
         }
     };
     let store = super::trust::user_store(fixture.as_deref(), root)?;
+    // Unlike run, exec, and --check, setup should adopt a newly available host
+    // runtime even when the previously installed managed fallback still works.
+    if !host_config.is_empty() {
+        let selected = turborepo_setup::host_tools::probe_active_for_lock(
+            sources,
+            lock,
+            host_config,
+            &[root.join(".turbo/bin"), store.root().to_owned()],
+        )?;
+        if &selected != authorization.host_tools() {
+            return Ok(None);
+        }
+    }
     // Keep the original discovery/source/lock expectations even though the
     // authorization consumer captures its own snapshot. Recheck them BEFORE the
     // final fresh external-evidence check, not after it or inside its callback.

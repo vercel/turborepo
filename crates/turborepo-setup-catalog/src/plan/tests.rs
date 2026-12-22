@@ -419,3 +419,66 @@ fn an_unknown_name_lists_the_registry_entries_it_could_mean() {
         "{error:?}"
     );
 }
+
+#[test]
+fn a_long_registry_diagnostic_is_cut_before_every_planned_cell_keeps_it() {
+    let wordy = "x".repeat(200 * 1024);
+    let prefixes: String = (0..32)
+        .map(|prefix| {
+            format!("      - version_constraint: \"false\"\n        version_prefix: p{prefix}-\n")
+        })
+        .collect();
+    let registry = format!(
+        "packages:\n  - type: http\n    repo_owner: example\n    repo_name: wordy\n    url: \
+         https://e.test/wordy\n    format: raw\n    version_constraint: \"false\"\n    \
+         version_overrides:\n      - version_constraint: \"true\"\n        error_message: |\n          \
+         {wordy}\n{prefixes}"
+    );
+    let catalog = Catalog::new(vec![Registry::aqua_for_tests(
+        "wordy\texample/wordy\n",
+        &registry,
+    )]);
+    let planned = catalog.plan(&request("wordy", "1.0.0", None)).unwrap();
+    assert_eq!(planned.releases.len(), 32 * 2 + 2);
+    let mut kept = 0;
+    for release in &planned.releases {
+        for (platform, cell) in &release.platforms {
+            let Err(Unavailable::Message(message)) = cell else {
+                panic!(
+                    "{platform:?} of {} planned something: {cell:?}",
+                    release.name
+                );
+            };
+            assert!(message.ends_with('…'), "{}", message.len());
+            kept += message.len();
+        }
+    }
+    assert!(
+        kept < 1024 * 1024,
+        "a plan kept {kept} bytes of a 200 KiB diagnostic"
+    );
+}
+
+#[test]
+fn a_recipe_that_names_more_than_turbo_setup_keeps_is_left_out() {
+    let entries: String = (0..32)
+        .map(|file| {
+            let path = format!("f{file}-{}", "x".repeat(190));
+            format!("      - name: {path}\n        src: {path}\n")
+        })
+        .collect();
+    let registry = format!(
+        "packages:\n  - type: http\n    repo_owner: example\n    repo_name: heavy\n    url: \
+         https://e.test/heavy\n    format: tar.gz\n    files:\n{entries}"
+    );
+    let catalog = Catalog::new(vec![Registry::aqua_for_tests(
+        "heavy\texample/heavy\n",
+        &registry,
+    )]);
+    let planned = catalog.plan(&request("heavy", "1.0.0", None)).unwrap();
+    for release in &planned.releases {
+        for (platform, cell) in &release.platforms {
+            assert_eq!(cell, &Err(Unavailable::ArtifactTooLarge), "{platform:?}");
+        }
+    }
+}

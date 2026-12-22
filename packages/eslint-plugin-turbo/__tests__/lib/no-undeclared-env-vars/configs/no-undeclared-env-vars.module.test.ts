@@ -151,6 +151,14 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     },
     {
       code: `
+          import.meta.env.TZ = "UTC";
+          import.meta.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+          delete import.meta.env.CI;
+        `,
+      ...options()
+    },
+    {
+      code: `
         if (import.meta.env.DEV) console.log(import.meta.env.MODE);
         const { BASE_URL, PROD } = import.meta.env;
         const isServer = import.meta.env["SSR"];

@@ -87,6 +87,73 @@ fn append_manifest(dir: &Path, relative: &str, contents: &str) {
     file.write_all(contents.as_bytes()).unwrap();
 }
 
+const CONCURRENCY_BARRIER: &str = r#"import os
+import sys
+import time
+
+starts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "starts")
+with open(starts, "a") as handle:
+    handle.write("started\n")
+deadline = time.time() + 30
+while time.time() < deadline:
+    with open(starts) as handle:
+        if len(handle.readlines()) >= 2:
+            sys.exit(0)
+    time.sleep(0.05)
+sys.exit("the peer task never started: turbo ran the tasks one at a time")
+"#;
+
+fn setup_uv_concurrency_workspace(dir: &Path) {
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[tool.turbo]\nname = \"pyacme\"\n\n[tool.uv.workspace]\nmembers = [\"python/*\"]\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), ".venv/\nstarts\n").unwrap();
+    for member in ["a", "b"] {
+        let directory = dir.join("python").join(member);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("pyproject.toml"),
+            format!(
+                "[project]\nname = \"{member}\"\nversion = \"0.1.0\"\nrequires-python = \
+                 \">=3.9\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("barrier.py"), CONCURRENCY_BARRIER).unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": {
+    "experimentalPythonWorkspaces": true,
+    "experimentalTaskCommand": true
+  },
+  "tasks": {
+    "barrier": {
+      "cache": false,
+      "command": ["uv", "run", "python", "../../barrier.py"]
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    for args in [["lock"], ["sync"]] {
+        let output = std::process::Command::new("uv")
+            .args(args)
+            .env("UV_NO_CONFIG", "1")
+            .current_dir(dir)
+            .output()
+            .expect("uv runs");
+        assert_command_success(&output, "uv setup");
+    }
+    setup::setup_git(dir).unwrap();
+}
+
 #[test]
 fn test_uv_packages_in_task_graph() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -982,4 +1049,20 @@ fn test_uv_prune_mixed_repo() {
     assert!(manifest.contains("python/py-lib"));
     assert!(!manifest.contains("python/py-app"));
     assert!(out.join("package.json").exists());
+}
+
+#[test]
+fn test_uv_run_overrides_execute_concurrently() {
+    if !uv_available() {
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_uv_concurrency_workspace(tempdir.path());
+
+    let output = crate::common::run_turbo_with_env(
+        tempdir.path(),
+        &["run", "barrier", "--filter=a", "--filter=b"],
+        &[("UV_NO_CONFIG", "1")],
+    );
+    assert_command_success(&output, "concurrent `uv run` tasks");
 }

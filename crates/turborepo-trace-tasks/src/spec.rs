@@ -12,7 +12,7 @@
 //! deterministic.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
 };
@@ -796,12 +796,135 @@ pub struct TaskUncertainty {
 }
 
 impl TaskUncertainty {
-    /// Creates a record.
+    /// Creates a record. Remote locations in `detail` keep scheme, host, and
+    /// path only: userinfo, query, and fragment are omitted before the text
+    /// is stored.
     pub fn new(kind: UncertaintyKind, detail: impl Into<String>) -> TaskUncertainty {
-        TaskUncertainty {
-            kind,
-            detail: detail.into(),
+        let detail = detail.into();
+        let detail = if needs_secret_redact(&detail) {
+            redact_diagnostics(&detail)
+        } else {
+            detail
+        };
+        TaskUncertainty { kind, detail }
+    }
+}
+
+fn is_url_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+/// Scheme, host, and path of a remote location. Userinfo, query, and fragment
+/// are omitted. Text that is not a remote location becomes `remote location`.
+pub(crate) fn redact_location(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("git@") {
+        let host = rest.split(['?', '#']).next().unwrap_or("");
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            return "remote location".into();
         }
+        return format!("git@{host}");
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return "remote location".into();
+    };
+    if !is_url_scheme(scheme) {
+        return "remote location".into();
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return "remote location".into();
+    }
+    format!("{scheme}://{host}{path}")
+}
+
+fn needs_secret_redact(detail: &str) -> bool {
+    (detail.contains("://") || detail.contains("git@")) && detail.contains(['@', '?', '#'])
+}
+
+/// Rewrites remote locations in `detail` with [`redact_location`].
+pub(crate) fn redact_diagnostics(detail: &str) -> String {
+    if !needs_secret_redact(detail) {
+        return detail.to_string();
+    }
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    while !rest.is_empty() {
+        let scheme = rest.find("://").and_then(|i| scheme_at(rest, i));
+        let git = rest.find("git@").filter(|&i| token_boundary(rest, i));
+        let start = match (scheme, git) {
+            (Some(scheme), Some(git)) => Some(scheme.min(git)),
+            (Some(scheme), None) => Some(scheme),
+            (None, Some(git)) => Some(git),
+            (None, None) => None,
+        };
+        let Some(start) = start else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let token = &rest[start..];
+        let len = token
+            .find(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | ')' | ',' | ';'))
+            .unwrap_or(token.len());
+        out.push_str(&redact_location(&token[..len]));
+        rest = &token[len..];
+    }
+    out
+}
+
+fn scheme_at(s: &str, sep: usize) -> Option<usize> {
+    let start = s[..sep]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    is_url_scheme(&s[start..sep]).then_some(start)
+}
+
+fn token_boundary(s: &str, i: usize) -> bool {
+    i == 0
+        || s[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | '='))
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use turborepo_trace_core::UncertaintyKind;
+
+    use super::*;
+
+    #[test]
+    fn stored_uncertainty_omits_url_userinfo_and_query() {
+        let u = TaskUncertainty::new(
+            UncertaintyKind::EnvDependent,
+            "remote schema `https://user:s3cret@example.test/schema.graphql?token=s3cret#frag`",
+        );
+        assert!(!u.detail.contains("s3cret"));
+        assert!(u.detail.contains("https://example.test/schema.graphql"));
+        assert!(u.detail.contains("remote schema"));
+        let clean = TaskUncertainty::new(
+            UncertaintyKind::EnvDependent,
+            "remote schema `https://example.test/schema.graphql`",
+        );
+        assert_eq!(
+            clean.detail,
+            "remote schema `https://example.test/schema.graphql`"
+        );
     }
 }
 
@@ -1209,7 +1332,7 @@ impl Redirect {
 }
 
 /// One shell word after quote removal and known-variable expansion.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Word {
     /// The text.
     pub text: String,
@@ -1227,6 +1350,87 @@ pub struct Word {
     /// ([`Word::written_path`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit: bool,
+    /// Byte offsets in `text` of `$` characters the source escaped (`\$`). The
+    /// outer shell leaves those for a child shell rather than expanding them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escaped_dollars: Vec<usize>,
+    /// Shell variables at the time an array element was assigned, when the
+    /// element is dynamic: recovery resolves rejected expansions against the
+    /// assignment environment, not a later invocation environment.
+    #[serde(skip)]
+    pub assignment_env: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+    /// Shell variables whose value was unknown when the array element was
+    /// assigned, alongside [`Word::assignment_env`].
+    #[serde(skip)]
+    pub assignment_unknown: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+}
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Self) -> bool {
+        if self.text != other.text
+            || self.glob != other.glob
+            || self.dynamic != other.dynamic
+            || self.explicit != other.explicit
+            || self.escaped_dollars != other.escaped_dollars
+        {
+            return false;
+        }
+        // An array element's recovery reads the assignment environment only for
+        // variables its dynamic source still references. Bindings it never
+        // reads (a loop counter, an unrelated command) do not make otherwise
+        // identical literals distinct.
+        let ea = self.assignment_env.as_deref();
+        let eb = other.assignment_env.as_deref();
+        let ua = self.assignment_unknown.as_deref();
+        let ub = other.assignment_unknown.as_deref();
+        for name in env_refs(&self.text, &self.escaped_dollars) {
+            let va = ea.and_then(|e| e.get(name));
+            let vb = eb.and_then(|e| e.get(name));
+            let ka = va.is_none() && ua.is_some_and(|u| u.contains(name));
+            let kb = vb.is_none() && ub.is_some_and(|u| u.contains(name));
+            if va != vb || ka != kb {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Eq for Word {}
+
+fn env_refs<'a>(text: &'a str, escaped_dollars: &[usize]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' || escaped_dollars.contains(&i) {
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'{') {
+            i += 2;
+            let start = i;
+            if i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphabetic()) {
+                i += 1;
+                while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                    i += 1;
+                }
+                out.push(&text[start..i]);
+            }
+            continue;
+        }
+        let start = i + 1;
+        if start < b.len() && (b[start] == b'_' || b[start].is_ascii_alphabetic()) {
+            i = start + 1;
+            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            out.push(&text[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 impl Word {
@@ -1237,6 +1441,9 @@ impl Word {
             glob: false,
             dynamic: false,
             explicit: true,
+            escaped_dollars: Vec::new(),
+            assignment_env: None,
+            assignment_unknown: None,
         }
     }
 
@@ -1306,6 +1513,19 @@ pub struct Command {
     pub next: Connector,
     /// The source text of this command (for reports).
     pub text: String,
+    /// Shell variables visible when a dynamic word was expanded. Lets a
+    /// recognizer parse an inline shell command from its source or a known
+    /// variable value without copying a huge expansion into the word.
+    #[serde(skip)]
+    pub shell_env: Option<BTreeMap<String, String>>,
+    /// Outer shell variables exported to a child shell process, with `None`
+    /// for exported names whose current value is unknown.
+    #[serde(skip)]
+    pub shell_exports: Option<BTreeMap<String, Option<String>>>,
+    /// Names assigned a dynamic value (and not since reassigned a known one),
+    /// so recovery does not treat their absence from `shell_env` as unset.
+    #[serde(skip)]
+    pub shell_unknown: Box<BTreeSet<String>>,
 }
 
 impl Command {

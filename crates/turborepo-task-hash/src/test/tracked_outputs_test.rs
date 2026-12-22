@@ -328,13 +328,10 @@ fn deferred_hash(
     definition: &TaskDefinition,
 ) -> String {
     let definitions = HashMap::from([(task.clone(), definition.clone())]);
-    let run_opts = TestRunOpts {
-        single_package: true,
-    };
     let env = EnvironmentVariableMap::default();
     let hasher = TaskHasher::new(
         inputs(root, graph, &definitions, true, false),
-        &run_opts,
+        test_hash_config(true),
         &env,
         &crate::global_hash::TEST_GLOBAL_HASHES,
         root,
@@ -346,7 +343,6 @@ fn deferred_hash(
             TaskHashRequest {
                 task_id: task,
                 task_definition: definition,
-                task_env_mode: EnvMode::Strict,
                 package_context: &graph
                     .package_task_context(&PackageName::from("app"))
                     .unwrap(),
@@ -362,6 +358,7 @@ fn deferred_hash(
             },
         )
         .unwrap()
+        .hash
 }
 
 #[tokio::test]

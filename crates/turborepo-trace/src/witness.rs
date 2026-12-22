@@ -120,8 +120,18 @@ impl std::fmt::Display for Code {
     /// `src/a.js:3: <text>`; without the line when there is none.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.line {
-            0 => write!(f, "{}: {}", self.file, self.text),
-            line => write!(f, "{}:{line}: {}", self.file, self.text),
+            0 => write!(
+                f,
+                "{}: {}",
+                output::show(&self.file),
+                output::show(&self.text)
+            ),
+            line => write!(
+                f,
+                "{}:{line}: {}",
+                output::show(&self.file),
+                output::show(&self.text)
+            ),
         }
     }
 }
@@ -440,7 +450,11 @@ impl Input<'_> {
     fn change_text(&self) -> String {
         match self.changes {
             [] => "no change".to_owned(),
-            [c] => format!("the change to {} ({})", c.path, c.kind.as_str()),
+            [c] => format!(
+                "the change to {} ({})",
+                output::show(&c.path),
+                c.kind.as_str()
+            ),
             cs => format!("{} changed paths", cs.len()),
         }
     }
@@ -499,12 +513,13 @@ fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<
         writeln!(out)?;
         return Ok(code);
     }
+    let rel = output::show(rel);
     match &x.reason {
         Some(r) => writeln!(
             out,
             "{rel}: selected by {} ({}){}",
             i.change_text(),
-            reason_text(r),
+            output::show(&reason_text(r)),
             if x.no_change {
                 "; it is selected with no change at all too"
             } else {
@@ -518,7 +533,7 @@ fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<
         )?,
     }
     if !note.is_empty() {
-        writeln!(out, "  {note}")?;
+        writeln!(out, "  {}", output::show(&note))?;
     }
     let n = x.witnesses.len();
     if n > 1 {
@@ -545,7 +560,7 @@ fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<
             } else {
                 ""
             },
-            w.description
+            output::show(&w.description)
         )?;
         if let Some(c) = w.class {
             writeln!(out, "     class: {c}")?;
@@ -554,6 +569,7 @@ fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<
             writeln!(out, "     {c}")?;
         }
         if let Some(file) = &w.next {
+            let file = output::show(file);
             writeln!(
                 out,
                 "     next: turbo trace why {file}  (why that file depends on the change)"
@@ -563,10 +579,10 @@ fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<
             let via = h
                 .via
                 .as_ref()
-                .map(|v| format!("  ({v})"))
+                .map(|v| format!("  ({})", output::show(v)))
                 .unwrap_or_default();
             let arrow = if j == 0 { "   " } else { "-> " };
-            writeln!(out, "     {arrow}{}{via}", h.file)?;
+            writeln!(out, "     {arrow}{}{via}", output::show(&h.file))?;
         }
     }
     if n == 1 {

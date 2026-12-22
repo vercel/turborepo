@@ -1,5 +1,5 @@
-//! The test harness: a command line over the library (`affected`, `why`,
-//! `lint` with their full option sets, and `graph build`), so the command tests
+//! The test harness: a command line over the library (`affected` and `lint`
+//! with their full option sets, and `graph build`), so the command tests
 //! run it as a process with their arguments, working directory and
 //! environment. This test binary is not part of the distributed CLI.
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
@@ -8,139 +8,6 @@ use std::path::PathBuf;
 
 pub use graph::GraphLoc;
 use usage::{Args, Cli as Parser, Subcommands as Subcommand, ValueEnum};
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ExternalsArg {
-    Follow,
-    Stop,
-    List,
-}
-
-impl From<ExternalsArg> for turborepo_trace::commands::ExternalsArg {
-    fn from(c: ExternalsArg) -> Self {
-        match c {
-            ExternalsArg::Follow => Self::Follow,
-            ExternalsArg::Stop => Self::Stop,
-            ExternalsArg::List => Self::List,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum PhaseArg {
-    Runtime,
-    Build,
-    All,
-}
-
-impl From<PhaseArg> for turborepo_trace::commands::PhaseArg {
-    fn from(c: PhaseArg) -> Self {
-        match c {
-            PhaseArg::Runtime => Self::Runtime,
-            PhaseArg::Build => Self::Build,
-            PhaseArg::All => Self::All,
-        }
-    }
-}
-
-/// Options shared by `trace` and `why`.
-#[derive(Debug, Args)]
-pub struct TraceOpts {
-    /// Output paths are relative to this directory [default: current
-    /// directory].
-    #[usage(long, value_name = "DIR")]
-    pub base: Option<PathBuf>,
-    /// Working directory assumed for cwd-relative reads [default: current
-    /// directory].
-    #[usage(long, value_name = "DIR")]
-    pub cwd: Option<PathBuf>,
-    /// What to do with third-party dependencies.
-    #[usage(long, value_enum, default = "follow")]
-    pub externals: ExternalsArg,
-    /// Resolution conditions, comma separated (JS `exports`).
-    #[usage(long, delimiter = ',', value_name = "COND")]
-    pub conditions: Vec<String>,
-    /// Also resolve every other condition a package's `exports` defines and
-    /// include all results (over-approximation for safety).
-    #[usage(long)]
-    pub all_conditions: bool,
-    /// Which phases to include.
-    #[usage(long, value_enum, default = "all")]
-    pub phase: PhaseArg,
-    /// Build target, shared by all languages: <os>/<arch>[/musl] in Node or Go
-    /// names (linux/x64, linux/amd64, linux/arm64/musl, darwin/arm64) or a
-    /// Rust target triple (x86_64-unknown-linux-gnu). JS uses it for native
-    /// binaries and package special cases [default: host].
-    #[usage(long, value_name = "OS/ARCH")]
-    pub target: Option<String>,
-    /// Ignore files matching this glob (relative to the base). Repeatable.
-    #[usage(long, value_name = "GLOB")]
-    pub ignore: Vec<String>,
-    /// Maximum files a glob or directory expands to.
-    #[usage(long, value_name = "N", default_value_t = turborepo_trace_core::DEFAULT_MAX_GLOB, default = "1000")]
-    pub max_glob: usize,
-    /// Include type-only references.
-    #[usage(long)]
-    pub include_types: bool,
-    /// Emit file hashes (nft `fileHashes`).
-    #[usage(long)]
-    pub hashes: bool,
-    /// Worker threads (0 = one per core).
-    #[usage(long, value_name = "N", default_value_t = 0, default = "0")]
-    pub threads: usize,
-    /// Use the on-disk extraction cache (.turbotrace/cache).
-    #[usage(long)]
-    pub cache: bool,
-    /// Include files for every target, not only --target, as conditional edges:
-    /// Go files excluded by build constraints, Rust items and dependencies
-    /// behind target `cfg`.
-    #[usage(long)]
-    pub all_targets: bool,
-    #[usage(flatten)]
-    pub lang: langs::LangArgs,
-}
-
-impl From<TraceOpts> for turborepo_trace::commands::TraceOpts {
-    fn from(c: TraceOpts) -> Self {
-        Self {
-            base: c.base,
-            cwd: c.cwd,
-            externals: c.externals.into(),
-            conditions: c.conditions,
-            all_conditions: c.all_conditions,
-            phase: c.phase.into(),
-            target: c.target,
-            ignore: c.ignore,
-            max_glob: c.max_glob,
-            include_types: c.include_types,
-            hashes: c.hashes,
-            threads: c.threads,
-            cache: c.cache,
-            all_targets: c.all_targets,
-            lang: c.lang.into(),
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-pub struct WhyCmd {
-    /// The entry file.
-    pub entry: PathBuf,
-    /// The file whose inclusion to explain.
-    pub file: PathBuf,
-    #[usage(flatten)]
-    pub opts: TraceOpts,
-}
-
-impl From<WhyCmd> for turborepo_trace::commands::WhyCmd {
-    fn from(c: WhyCmd) -> Self {
-        Self {
-            entry: c.entry,
-            file: c.file,
-            opts: c.opts.into(),
-        }
-    }
-}
 
 pub mod affected {
     #![allow(unused_imports)]
@@ -685,8 +552,6 @@ struct Cli {
 enum Command {
     /// Which entries a change affects.
     Affected(affected::AffectedCmd),
-    /// Why an entry's trace contains a file.
-    Why(WhyCmd),
     /// The lints.
     Lint(lint::LintCmd),
     /// The whole-repo graph.
@@ -916,7 +781,6 @@ fn main() -> std::process::ExitCode {
     let mut out = std::io::BufWriter::new(stdout.lock());
     let r = match cli.command {
         Command::Affected(c) => commands::affected(c.into(), &mut out),
-        Command::Why(c) => commands::why(c.into(), &mut out),
         Command::Lint(c) => commands::lint(c.into(), &mut out),
         Command::Graph {
             command: GraphCmd::Build(c),

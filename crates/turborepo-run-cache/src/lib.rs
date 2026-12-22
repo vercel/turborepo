@@ -22,19 +22,18 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
 use turborepo_cache::{
-    AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, http::UploadMap,
+    AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, UploadMap,
 };
 use turborepo_hash::{FileHashes, TurboHash};
 use turborepo_repository::package_graph::PackageTaskContext;
-use turborepo_scm::SCM;
+use turborepo_scm::{LazyGitState, SCM};
+use turborepo_style::{ColorConfig, ColorStripWriter, GREY, color};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{
     OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs, TaskOutputsExt,
 };
-use turborepo_ui::{
-    ColorConfig, ColorStripWriter, GREY, LogWriter, color, tui::event::CacheResult,
-};
+use turborepo_ui::{LogWriter, tui::event::CacheResult};
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, thiserror::Error)]
@@ -124,6 +123,9 @@ pub struct RunCache {
     repo_root: AbsoluteSystemPathBuf,
     output_watcher: Option<Arc<dyn OutputWatcher>>,
     ui: ColorConfig,
+    /// The Git state each written entry records, captured in the background at
+    /// run start.
+    scm_state: LazyGitState,
     /// When using `outputLogs: "errors-only"`, show task hashes when tasks
     /// complete successfully. Controlled by the `errorsOnlyShowHash` future
     /// flag.
@@ -144,6 +146,7 @@ pub struct TaskCacheContext<'task, 'package> {
 
 /// Trait used to output cache information to user
 impl RunCache {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         cache: AsyncCache,
         repo_root: &AbsoluteSystemPath,
@@ -152,6 +155,7 @@ impl RunCache {
         output_watcher: Option<Arc<dyn OutputWatcher>>,
         ui: ColorConfig,
         is_dry_run: bool,
+        scm_state: LazyGitState,
     ) -> Self {
         let task_output_logs = if is_dry_run {
             Some(OutputLogsMode::None)
@@ -169,6 +173,7 @@ impl RunCache {
             output_watcher,
             ui,
             errors_only_show_hash: run_cache_opts.errors_only_show_hash,
+            scm_state,
         }
     }
 
@@ -871,6 +876,7 @@ impl TaskCache {
             })
             .collect::<Vec<_>>();
         relative_paths.sort();
+        let (sha, dirty_hash) = recorded_git_state(&self.run_cache.scm_state).await;
         self.run_cache
             .cache
             .put(
@@ -878,6 +884,8 @@ impl TaskCache {
                 self.hash.clone(),
                 relative_paths.clone(),
                 duration.as_millis() as u64,
+                sha,
+                dirty_hash,
             )
             .await?;
 
@@ -933,6 +941,7 @@ pub struct ConfigCache {
     config_file: AbsoluteSystemPathBuf,
     anchored_path: AnchoredSystemPathBuf,
     cache: AsyncCache,
+    scm_state: LazyGitState,
 }
 
 impl ConfigCache {
@@ -941,6 +950,7 @@ impl ConfigCache {
         repo_root: AbsoluteSystemPathBuf,
         config_path: &[&str],
         cache: AsyncCache,
+        scm_state: LazyGitState,
     ) -> Self {
         let config_file = repo_root.join_components(config_path);
         ConfigCache {
@@ -949,6 +959,7 @@ impl ConfigCache {
             config_file: config_file.clone(),
             anchored_path: AnchoredSystemPathBuf::relative_path_between(&repo_root, &config_file),
             cache,
+            scm_state,
         }
     }
 
@@ -970,12 +981,15 @@ impl ConfigCache {
         match self.exists() {
             true => {
                 debug!("config file exists, caching");
+                let (sha, dirty_hash) = recorded_git_state(&self.scm_state).await;
                 self.cache
                     .put(
                         self.repo_root.clone(),
                         self.hash.clone(),
                         vec![self.anchored_path.clone()],
                         0,
+                        sha,
+                        dirty_hash,
                     )
                     .await
             }
@@ -1010,6 +1024,18 @@ impl ConfigCache {
     }
 }
 
+/// The Git state a written entry records. Every write that knows the run's Git
+/// state asks here first, so one entry's provenance is decided in one place:
+/// a write that runs while the background capture is still going waits for it
+/// rather than recording nothing.
+async fn recorded_git_state(scm_state: &LazyGitState) -> (Option<String>, Option<String>) {
+    let state = scm_state.get_resolved().await;
+    (
+        state.and_then(|state| state.sha.clone()),
+        state.and_then(|state| state.dirty_hash.clone()),
+    )
+}
+
 /// Build a "cache hit produced by sha: <sha>" or "cache hit produced by sha:
 /// <sha> (dirty)" message for verbose logging. Returns `None` when no SHA is
 /// available.
@@ -1042,18 +1068,21 @@ mod test {
     use serde_json::json;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-    use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts, LazyScmState};
+    use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_log::{LogSink, Logger, OutputChannel, grouping::GroupingLayer};
     use turborepo_repository::{
+        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
+        toolchain::ToolchainId,
     };
+    use turborepo_scm::{GitState, LazyGitState};
+    use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
     use turborepo_telemetry::events::task::PackageTaskEventBuilder;
     use turborepo_types::{
         OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs,
     };
-    use turborepo_ui::ColorConfig;
 
     use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
 
@@ -1125,7 +1154,7 @@ mod test {
             )
             .unwrap();
         PackageGraph::builder_optional(repo_root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()
@@ -1133,15 +1162,7 @@ mod test {
 
     fn run_cache(repo_root: &AbsoluteSystemPathBuf) -> Arc<RunCache> {
         let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(
-            &cache_opts,
-            repo_root,
-            None,
-            None,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
         Arc::new(RunCache::new(
             cache,
             repo_root,
@@ -1150,6 +1171,7 @@ mod test {
             None,
             ColorConfig::new(false),
             false,
+            LazyGitState::resolved(None),
         ))
     }
 
@@ -1413,16 +1435,24 @@ mod test {
         task_output_logs: OutputLogsMode,
         errors_only_show_hash: bool,
     ) -> TaskCache {
-        let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(
-            &cache_opts,
+        task_cache_for_outputs_with_scm_state(
             repo_root,
-            None,
-            None,
-            None,
-            LazyScmState::resolved(None),
+            outputs,
+            task_output_logs,
+            errors_only_show_hash,
+            LazyGitState::resolved(None),
         )
-        .unwrap();
+    }
+
+    fn task_cache_for_outputs_with_scm_state(
+        repo_root: &AbsoluteSystemPathBuf,
+        outputs: Vec<String>,
+        task_output_logs: OutputLogsMode,
+        errors_only_show_hash: bool,
+        scm_state: LazyGitState,
+    ) -> TaskCache {
+        let cache_opts = local_cache_opts(repo_root);
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let ui = ColorConfig::new(true);
         let run_cache = Arc::new(RunCache {
@@ -1436,6 +1466,7 @@ mod test {
             output_watcher: None,
             ui,
             errors_only_show_hash,
+            scm_state,
         });
 
         TaskCache {
@@ -1808,6 +1839,49 @@ mod test {
                 assert!(!output.contains(unexpected), "{mode:?}: {output}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn save_outputs_records_the_git_state_it_waits_for() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let log_file = repo_root.join_components(&["pkg", ".turbo", "turbo-build.log"]);
+        log_file.ensure_dir().unwrap();
+        log_file.create_with_contents("cached-output\n").unwrap();
+
+        let scm_state = LazyGitState::new();
+        let mut task = task_cache_for_outputs_with_scm_state(
+            &repo_root,
+            vec!["pkg/.turbo/turbo-build.log".to_string()],
+            OutputLogsMode::None,
+            false,
+            scm_state.clone(),
+        );
+
+        // The save runs while the Git state is still being captured, so it
+        // waits for the capture rather than storing an entry without
+        // provenance.
+        let resolver = scm_state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            resolver.resolve(Some(GitState {
+                sha: Some("late-sha".to_string()),
+                dirty_hash: Some("late-dirty".to_string()),
+            }));
+        });
+        task.save_outputs(
+            Duration::from_millis(10),
+            &PackageTaskEventBuilder::new("pkg", "build"),
+        )
+        .await
+        .unwrap();
+        task.run_cache.cache.wait().await.unwrap();
+
+        let meta_path = repo_root.join_components(&[".turbo", "cache", "test-hash-meta.json"]);
+        let meta: serde_json::Value =
+            serde_json::from_str(&meta_path.read_to_string().unwrap()).unwrap();
+        assert_eq!(meta["sha"], "late-sha");
+        assert_eq!(meta["dirty_hash"], "late-dirty");
     }
 
     #[tokio::test]

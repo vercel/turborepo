@@ -15,7 +15,11 @@
 //! imports counts), and `dist/` is the output. The build backend is a toolchain
 //! input.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
@@ -269,42 +273,60 @@ fn split_top_plus(s: &str) -> Vec<&str> {
 }
 
 /// Module-level `NAME = <expr>` assignments of a Python file (paren-balanced,
-/// possibly spanning lines).
-fn assignments(src: &str) -> Vec<(String, String)> {
+/// possibly spanning lines). The second value is set when the scan stopped
+/// because its budget was spent. Continuation lines advance bracket and quote
+/// state once each. The accumulated expression is not rescanned.
+fn assignments(src: &str) -> (Vec<(String, String)>, bool) {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
+    let mut file = crate::sources::tox::PyCont::new();
     let mut i = 0;
     while i < lines.len() {
         let l = lines[i];
+        if !file.feed(l) {
+            return (out, true);
+        }
         i += 1;
         if l.starts_with([' ', '\t', '#']) {
             continue;
         }
-        let Some((n, v)) = l.split_once('=') else {
+        let Some((n, v0)) = l.split_once('=') else {
             continue;
         };
         let n = n.trim();
         if n.is_empty()
             || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || v.starts_with('=')
+            || v0.starts_with('=')
         {
             continue;
         }
-        let mut v = v.trim().to_string();
-        while crate::sources::tox::paren_depth(&v) > 0 && i < lines.len() {
+        let mut v = v0.trim().to_string();
+        let mut cont = crate::sources::tox::PyCont::new();
+        if !cont.feed(&v) {
+            return (out, true);
+        }
+        while cont.depth() > 0 && i < lines.len() {
+            let line = lines[i];
+            if !file.feed(line) || !cont.feed("\n") || !cont.feed(line) {
+                return (out, true);
+            }
             v.push('\n');
-            v.push_str(lines[i]);
+            v.push_str(line);
             i += 1;
         }
         out.push((n.to_string(), v));
     }
-    out
+    (out, file.over())
 }
 
 /// The keyword arguments of the `setup(...)` call of a `setup.py`, with
 /// module-level names resolved.
 pub fn setup_kwargs(src: &str) -> Vec<(String, Py)> {
-    let vars = assignments(src);
+    setup_kwargs_inner(src).0
+}
+
+fn setup_kwargs_inner(src: &str) -> (Vec<(String, Py)>, bool) {
+    let (vars, over) = assignments(src);
     let b = src.as_bytes();
     let mut pos = None;
     let mut from = 0;
@@ -315,9 +337,11 @@ pub fn setup_kwargs(src: &str) -> Vec<(String, Py)> {
         }
         from = at + 6;
     }
-    let Some(at) = pos else { return Vec::new() };
+    let Some(at) = pos else {
+        return (Vec::new(), over);
+    };
     let Some(args) = call_args(&src[at + 6..]) else {
-        return Vec::new();
+        return (Vec::new(), over);
     };
     let mut out = Vec::new();
     for a in split_args(args) {
@@ -337,7 +361,7 @@ pub fn setup_kwargs(src: &str) -> Vec<(String, Py)> {
         }
         out.push((k.trim().to_string(), val));
     }
-    out
+    (out, over)
 }
 
 /// Normalized import name of a project (`My-Pkg` → `my_pkg`).
@@ -368,62 +392,123 @@ fn gitignore_globs(p: &str) -> Vec<String> {
     }
 }
 
+/// Directories one package walk may enter. Independent of the depth cap: a
+/// diamond of directory aliases is wide, not deep.
+const MAX_PKG_DIRS: usize = 8_192;
+
+/// Package entries one discovery may record.
+const MAX_PKG_ENTRIES: usize = 8_192;
+
+struct PkgWalk {
+    dirs: usize,
+    truncated: bool,
+    /// Canonical directories on the active path.
+    stack: Vec<PathBuf>,
+    /// Physical directories already entered.
+    seen: HashSet<PathBuf>,
+}
+
 /// Packages found under `where_dir` (directories with `__init__.py`; any
 /// directory when `namespaces`), as (dotted name, dir), filtered by
-/// include/exclude patterns.
+/// include/exclude patterns. The flag is set when a directory or package
+/// budget was spent. Callers then cover the tree instead of treating the
+/// partial list as complete.
 fn find_packages(
     where_dir: &Path,
     include: &[String],
     exclude: &[String],
     namespaces: bool,
-) -> Vec<(String, PathBuf)> {
+) -> (Vec<(String, PathBuf)>, bool) {
     let mut out = Vec::new();
-    fn walk(
+    let mut walk = PkgWalk {
+        dirs: 0,
+        truncated: false,
+        stack: Vec::new(),
+        seen: HashSet::new(),
+    };
+    fn descend(
         dir: &Path,
         prefix: &str,
         depth: usize,
         namespaces: bool,
+        walk: &mut PkgWalk,
         out: &mut Vec<(String, PathBuf)>,
     ) {
-        if depth > 8 {
+        if walk.truncated || depth > 8 {
             return;
         }
-        let Some(entries) = fsx::read_dir(dir) else {
+        let id = fsx::canonical_dir(dir);
+        if walk.stack.iter().any(|p| p == &id) {
             return;
-        };
-        for (p, is_dir) in entries {
-            if !is_dir {
-                continue;
-            }
-            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if n.starts_with('.') || n == "__pycache__" || fsx::skip_dir(n) || n.contains('-') {
-                continue;
-            }
-            let is_pkg = fsx::is_file(&p.join("__init__.py"));
-            if !is_pkg && !namespaces {
-                continue;
-            }
-            let name = if prefix.is_empty() {
-                n.to_string()
-            } else {
-                format!("{prefix}.{n}")
-            };
-            out.push((name.clone(), p.clone()));
-            walk(&p, &name, depth + 1, namespaces, out);
         }
+        if !walk.seen.insert(id.clone()) {
+            return;
+        }
+        if walk.dirs >= MAX_PKG_DIRS {
+            walk.truncated = true;
+            return;
+        }
+        walk.dirs += 1;
+        walk.stack.push(id);
+        let entries = fsx::read_dir(dir);
+        if let Some(entries) = entries {
+            for (p, is_dir) in entries {
+                if walk.truncated {
+                    break;
+                }
+                if !is_dir {
+                    continue;
+                }
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if n.starts_with('.') || n == "__pycache__" || fsx::skip_dir(n) || n.contains('-') {
+                    continue;
+                }
+                let is_pkg = fsx::is_file(&p.join("__init__.py"));
+                if !is_pkg && !namespaces {
+                    continue;
+                }
+                if out.len() >= MAX_PKG_ENTRIES {
+                    walk.truncated = true;
+                    break;
+                }
+                let name = if prefix.is_empty() {
+                    n.to_string()
+                } else {
+                    format!("{prefix}.{n}")
+                };
+                out.push((name.clone(), p.clone()));
+                descend(&p, &name, depth + 1, namespaces, walk, out);
+            }
+        }
+        walk.stack.pop();
     }
-    walk(where_dir, "", 0, namespaces, &mut out);
+    descend(where_dir, "", 0, namespaces, &mut walk, &mut out);
+    let mut pattern_truncated = false;
     out.retain(|(n, _)| {
-        (include.is_empty()
-            || include
-                .iter()
-                .any(|g| crate::glob::matches(&g.replace('.', "/"), &n.replace('.', "/"))))
-            && !exclude
-                .iter()
-                .any(|g| crate::glob::matches(&g.replace('.', "/"), &n.replace('.', "/")))
+        let path = n.replace('.', "/");
+        let included = include.is_empty()
+            || include.iter().any(|g| {
+                match crate::glob::matches_bounded(&g.replace('.', "/"), &path) {
+                    Some(hit) => hit,
+                    None => {
+                        pattern_truncated = true;
+                        true
+                    }
+                }
+            });
+        let excluded = exclude.iter().any(|g| {
+            match crate::glob::matches_bounded(&g.replace('.', "/"), &path) {
+                Some(hit) => hit,
+                None => {
+                    pattern_truncated = true;
+                    false
+                }
+            }
+        });
+        included && !excluded
     });
     out.sort();
-    out
+    (out, walk.truncated || pattern_truncated)
 }
 
 /// `find_packages` arguments: `where`, `include`, `exclude`, namespaces.
@@ -441,6 +526,8 @@ struct Setuptools {
     include_package_data: Option<bool>,
     data_files: Vec<String>,
     dynamic: Vec<String>,
+    /// A `setup.py` scan or package walk stopped early.
+    incomplete: bool,
 }
 
 fn py_strs(v: &Py) -> Option<Vec<String>> {
@@ -575,7 +662,11 @@ impl Setuptools {
     }
 
     fn read_setup_py(&mut self, src: &str) {
-        for (k, v) in setup_kwargs(src) {
+        let (kw, over) = setup_kwargs_inner(src);
+        if over {
+            self.incomplete = true;
+        }
+        for (k, v) in kw {
             match k.as_str() {
                 "packages" => match &v {
                     Py::Call(f, args)
@@ -684,6 +775,7 @@ impl Setuptools {
         pyproject_based: bool,
         spec: &mut TaskSpec,
     ) {
+        let mut incomplete = self.incomplete;
         let mut pkgs: Vec<(String, PathBuf)> = Vec::new();
         if let Some(list) = &self.packages {
             pkgs.extend(list.iter().map(|n| (n.clone(), self.package_path(root, n))));
@@ -694,22 +786,24 @@ impl Setuptools {
                 w.clone()
             };
             for wd in wheres {
-                pkgs.extend(find_packages(&fsx::join(root, &wd), inc, exc, *ns));
+                let (found, over) = find_packages(&fsx::join(root, &wd), inc, exc, *ns);
+                incomplete |= over;
+                pkgs.extend(found);
             }
         } else if self.py_modules.is_empty() {
             // Auto-discovery: src layout, else flat layout.
             let src = root.join("src");
             if fsx::is_dir(&src) {
-                pkgs.extend(find_packages(&src, &[], &[], true));
+                let (found, over) = find_packages(&src, &[], &[], true);
+                incomplete |= over;
+                pkgs.extend(found);
             } else {
-                pkgs.extend(
-                    find_packages(root, &[], &[], false)
-                        .into_iter()
-                        .filter(|(n, _)| {
-                            let top = n.split('.').next().unwrap_or(n);
-                            !FLAT_EXCLUDE.contains(&top)
-                        }),
-                );
+                let (found, over) = find_packages(root, &[], &[], false);
+                incomplete |= over;
+                pkgs.extend(found.into_iter().filter(|(n, _)| {
+                    let top = n.split('.').next().unwrap_or(n);
+                    !FLAT_EXCLUDE.contains(&top)
+                }));
                 // A single-module distribution. A project without a name (at the root of
                 // the checkout, whose directory name is no part of the tree) is not asked
                 // for `<name>.py`: the build backend takes the modules it finds next to the
@@ -765,6 +859,17 @@ impl Setuptools {
             spec.uncertain(
                 UncertaintyKind::ComputedSpecifier,
                 format!("computed `setup()` argument `{d}`"),
+            );
+        }
+        if incomplete {
+            spec.uncertain(
+                UncertaintyKind::PatternTooBroad,
+                "python package discovery or setup.py scan exceeded its budget",
+            );
+            spec.membership(
+                root.to_path_buf(),
+                "**",
+                "python package discovery truncated",
             );
         }
     }
@@ -824,6 +929,50 @@ pub fn manifest_in(src: &str, root: &Path, spec: &mut TaskSpec) {
     }
 }
 
+/// Bytes of expanded include and exclude globs one packaging config may retain.
+///
+/// Each include membership used to clone the whole exclude list. A compact
+/// config of distinct patterns becomes gigabytes of copies. Patterns are
+/// deduplicated first. The exclude list is one shared allocation, copied onto
+/// a membership only while this budget holds. Past it, one membership covers
+/// the project and keeps that list once.
+const MAX_PACKAGING_BYTES: usize = 1 << 20;
+
+fn dedup_patterns(ps: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in ps {
+        if seen.insert(p.as_str()) {
+            out.push(p.as_str());
+        }
+    }
+    out
+}
+
+fn take_bytes(budget: &mut usize, n: usize) -> bool {
+    if *budget < n {
+        *budget = 0;
+        false
+    } else {
+        *budget -= n;
+        true
+    }
+}
+
+/// Expanded exclude globs, shared by every membership that still fits.
+fn expanded_excludes(exclude: &[&str], budget: &mut usize) -> (Arc<Vec<String>>, bool) {
+    let mut ex = Vec::new();
+    for e in exclude {
+        for g in gitignore_globs(e) {
+            if !take_bytes(budget, g.len() + std::mem::size_of::<String>()) {
+                return (Arc::new(ex), true);
+            }
+            ex.push(g);
+        }
+    }
+    (Arc::new(ex), false)
+}
+
 /// Adds hatch-style include/exclude patterns as memberships of `root`.
 fn gitignore_memberships(
     root: &Path,
@@ -832,8 +981,14 @@ fn gitignore_memberships(
     reason: &str,
     spec: &mut TaskSpec,
 ) {
-    let ex: Vec<String> = exclude.iter().flat_map(|e| gitignore_globs(e)).collect();
+    let include = dedup_patterns(include);
+    let exclude = dedup_patterns(exclude);
+    let mut budget = MAX_PACKAGING_BYTES;
+    let (shared, mut over) = expanded_excludes(&exclude, &mut budget);
     for i in include {
+        if over {
+            break;
+        }
         for g in gitignore_globs(i) {
             // `name/**` for a pattern that names an existing file adds nothing.
             if let Some(f) = g.strip_suffix("/**")
@@ -842,22 +997,45 @@ fn gitignore_memberships(
             {
                 continue;
             }
+            let copy = shared
+                .iter()
+                .map(|s| s.len() + std::mem::size_of::<String>())
+                .sum::<usize>()
+                + std::mem::size_of::<crate::spec::Membership>()
+                + g.len();
+            if !take_bytes(&mut budget, copy) {
+                over = true;
+                break;
+            }
             let (prefix, rest) = crate::glob::split_static_prefix(&g);
             let dir = fsx::join(root, prefix);
             if rest.is_empty() {
                 if fsx::is_dir(&dir) {
                     let mut m = crate::spec::Membership::new(dir, "**", reason);
-                    m.exclude = ex.clone();
+                    m.exclude = shared.as_ref().clone();
                     spec.memberships.push(m);
                 } else {
                     spec.input(dir);
                 }
             } else {
                 let mut m = crate::spec::Membership::new(dir, rest, reason);
-                m.exclude = ex.clone();
+                m.exclude = shared.as_ref().clone();
                 spec.memberships.push(m);
             }
         }
+    }
+    if over {
+        spec.uncertain(
+            UncertaintyKind::PatternTooBroad,
+            "python packaging include/exclude expansion exceeded its budget",
+        );
+        let mut m = crate::spec::Membership::new(
+            root.to_path_buf(),
+            "**",
+            format!("{reason} (include/exclude expansion truncated)"),
+        );
+        m.exclude = Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
+        spec.memberships.push(m);
     }
 }
 
@@ -936,7 +1114,16 @@ fn hatch(t: &toml::Table, root: &Path, project: &str, spec: &mut TaskSpec) {
                     "**",
                     "sdist (hatch default: every file)",
                 );
-                m.exclude = exclude.iter().flat_map(|e| gitignore_globs(e)).collect();
+                let exclude = dedup_patterns(&exclude);
+                let mut budget = MAX_PACKAGING_BYTES;
+                let (shared, over) = expanded_excludes(&exclude, &mut budget);
+                if over {
+                    spec.uncertain(
+                        UncertaintyKind::PatternTooBroad,
+                        "python packaging include/exclude expansion exceeded its budget",
+                    );
+                }
+                m.exclude = Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
                 spec.memberships.push(m);
             } else {
                 match default_package(root, project) {
@@ -1290,6 +1477,56 @@ mod tests {
         assert_eq!(gitignore_globs("/src/pkg"), ["src/pkg", "src/pkg/**"]);
         assert_eq!(gitignore_globs("*.json"), ["**/*.json", "**/*.json/**"]);
         assert_eq!(gitignore_globs("data/"), ["**/data/**"]);
+    }
+
+    #[test]
+    fn multiline_assignment_joins_until_the_bracket_closes() {
+        let src = "DATA = [\n    'a',\n    'b',\n]\nsetup(packages=DATA)\n";
+        let kw = setup_kwargs(src);
+        let pkgs = kw.iter().find(|(k, _)| k == "packages").map(|(_, v)| v);
+        assert_eq!(
+            pkgs,
+            Some(&Py::List(vec![Py::Str("a".into()), Py::Str("b".into())]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_walk_does_not_reenter_a_cycle() {
+        let root = std::env::temp_dir().join(format!("py-pkg-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/__init__.py"), b"").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("pkg/up")).unwrap();
+        struct Rm(PathBuf);
+        impl Drop for Rm {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _rm = Rm(root.clone());
+        let (found, over) = find_packages(&root, &[], &[], true);
+        assert!(!over);
+        assert!(found.iter().any(|(n, _)| n == "pkg"));
+        assert!(found.len() < 4, "{found:?}");
+    }
+
+    #[test]
+    fn include_exclude_memberships_keep_deduped_excludes() {
+        let mut spec = TaskSpec::default();
+        gitignore_memberships(
+            Path::new("/r"),
+            &["src".into(), "src".into(), "*.json".into()],
+            &["tests".into(), "tests".into()],
+            "hatch",
+            &mut spec,
+        );
+        assert!(spec.uncertainties.is_empty());
+        assert!(spec.memberships.len() >= 2);
+        assert!(spec.memberships.iter().all(|m| {
+            m.exclude.iter().any(|e| e.contains("tests"))
+                && m.exclude.iter().filter(|e| e.contains("tests")).count() == 2
+        }));
     }
 
     #[test]

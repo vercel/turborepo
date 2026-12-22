@@ -113,7 +113,7 @@ mod tests {
     use crate::http::Error;
 
     fn outage() -> Error {
-        Error::ConnectError
+        Error::Connect
     }
 
     fn trip(breaker: &OutageBreaker) {
@@ -170,7 +170,7 @@ mod tests {
         breaker
             .enter()
             .unwrap()
-            .finish(&Err(&Error::TimeoutError("hash".into())));
+            .finish(&Err(&Error::Timeout("hash".into())));
         breaker
             .enter()
             .unwrap()

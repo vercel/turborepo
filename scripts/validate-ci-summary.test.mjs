@@ -22,19 +22,13 @@ function results({
     "run-js-native": String(runJsNative)
   };
   if (release) {
-    for (const job of [
-      "js_tests",
-      "rust_test",
-      "check-examples",
-      "js_native_packages"
-    ]) {
+    for (const job of ["js_tests", "rust_test", "js_native_packages"]) {
       needs[job].result = "skipped";
     }
   }
   if (eventName === "push") {
     needs.js_tests.result = "skipped";
   } else {
-    needs["check-examples"].result = "skipped";
     if (!runRust) needs.rust_test.result = "skipped";
     if (!runJsTests) {
       needs.js_tests.result = "skipped";
@@ -95,7 +89,7 @@ test("only accepts explicit Rust skips on PRs, never failures or push skips", ()
 });
 
 test("rejects unexpected skips on pull_request", () => {
-  for (const job of JOBS.filter((name) => name !== "check-examples")) {
+  for (const job of JOBS) {
     const needs = results();
     needs[job].result = "skipped";
     assert.throws(
@@ -111,13 +105,8 @@ test("rejects unexpected skips on pull_request", () => {
   );
 });
 
-test("main pushes cannot skip tests or examples", () => {
-  for (const job of [
-    "release-pr",
-    "rust_test",
-    "check-examples",
-    "js_native_packages"
-  ]) {
+test("main pushes cannot skip tests", () => {
+  for (const job of ["release-pr", "rust_test", "js_native_packages"]) {
     const needs = results({ eventName: "push" });
     needs[job].result = "skipped";
     assert.throws(() => validateSummary(needs, "push"), new RegExp(job));

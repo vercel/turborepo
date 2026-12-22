@@ -28,6 +28,7 @@ assert_cmd = { workspace = true }
 flate2 = "1.1.9"
 httpmock = { workspace = true }
 insta = { version = "1.40.0", features = ["json", "filters", "redactions"] }
+libc = "0.2"
 nix = { workspace = true, features = ["signal"] }
 portable-pty = "0.9.0"
 serde_json = { workspace = true }
@@ -42,6 +43,7 @@ turborepo-cli = { workspace = true, default-features = false, features = [
 turborepo-platform = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-shim = { workspace = true }
+turborepo-testkit = { workspace = true }
 turborepo-tool-install = { path = "../turborepo-tool-install" }
 # `trace_task_definitions_test` compares the trace's reading of `turbo.json` with turbo's.
 turborepo-trace-tasks = { workspace = true }

@@ -184,6 +184,7 @@ echo "host-node-ran:$*"
         &root.join("turbo.json"),
         true,
         Some(f.owned.home()),
+        &crate::Env::capture(),
         context,
     )
     .unwrap()
@@ -299,115 +300,100 @@ echo "host-node-ran:$*"
 }
 
 #[test]
-fn host_node_mismatched_major_missing_and_engines_constraint_fail_fast() {
-    let mut f = Fixture::new();
-    let empty_server = LoopbackServer::new(vec![], |_| {}).unwrap();
-
-    // 1. Mismatched major (22.14.0 vs locked 24.0.0) fails fast.
-    let wrong_major_bin = tempfile::tempdir().unwrap();
-    write_stub(wrong_major_bin.path(), "node", "echo v22.14.0");
-    let err = run_host_setup(
-        &f,
-        empty_server.origin(),
-        FROZEN,
-        HostToolConfig::with_path(
+fn unavailable_host_node_provisions_and_authorizes_the_locked_runtime() {
+    for version in [None, Some("v22.14.0"), Some("v24.1.0")] {
+        let mut f = Fixture::new();
+        f.declare(json!({
+            "packageManager": "pnpm@10.0.0",
+            "engines": { "node": "24.0.0" }
+        }));
+        let upstream = Upstream::new(&f, false, None);
+        let bin = tempfile::tempdir().unwrap();
+        if let Some(version) = version {
+            write_stub(bin.path(), "node", &format!("echo {version}"));
+        }
+        let config = HostToolConfig::with_path(
             HostToolSet::parse("node").unwrap(),
-            Some(wrong_major_bin.path().as_os_str().to_owned()),
-        ),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::HostTools(host_tools::Error::Incompatible {
-                tool: host_tools::HostTool::Node,
-                ..
-            })
-        ),
-        "{err:?}"
-    );
-    assert_eq!(empty_server.hits(), 0);
+            Some(bin.path().as_os_str().to_owned()),
+        );
+        let (code, _) = run_host_setup(&f, upstream.origin(), FROZEN, config.clone()).unwrap();
+        assert_eq!(code, 0);
+        let installed = recorded_installation_for_tests(f.owned.root(), f.owned.home())
+            .unwrap()
+            .unwrap();
+        assert!(installed.trees.contains_key("node"));
+        let record: Value = serde_json::from_slice(&installed.record).unwrap();
+        assert!(record.get("host_tools").is_none());
+        run_host_setup(
+            &f,
+            upstream.origin(),
+            &["--check", "--tools-only"],
+            config.clone(),
+        )
+        .unwrap();
+        // A compatible Node appearing later must not change the installed selection.
+        write_stub(bin.path(), "node", "echo v24.0.0");
+        run_host_setup(
+            &f,
+            upstream.origin(),
+            &["--check", "--tools-only"],
+            config.clone(),
+        )
+        .unwrap();
+        Authorization::inspect_with_host_env(
+            f.owned.root(),
+            Some(f.owned.home()),
+            context().unwrap(),
+            Ecosystems::default(),
+            config.requested,
+        )
+        .unwrap();
+    }
+}
 
-    // 2. Missing binary fails fast.
-    let empty_bin = tempfile::tempdir().unwrap();
-    let err = run_host_setup(
-        &f,
-        empty_server.origin(),
-        FROZEN,
-        HostToolConfig::with_path(
-            HostToolSet::parse("node").unwrap(),
-            Some(empty_bin.path().as_os_str().to_owned()),
-        ),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::HostTools(host_tools::Error::Missing {
-                tool: host_tools::HostTool::Node,
-                ..
-            })
-        ),
-        "{err:?}"
-    );
-    assert_eq!(empty_server.hits(), 0);
-
-    // 3. Same major (24.0.0) but violating package.json engines.node (>=24.5.0)
-    //    fails fast.
-    fs::write(f.owned.root().join(".nvmrc"), "24.5.0\n").unwrap();
-    let (platform, spelling) = host_platform();
-    let prefix = format!("node-v24.5.0-{spelling}");
-    f.lock["tools"]["node"]["version"] = json!("24.5.0");
-    f.lock["tools"]["node"]["installation"]["artifacts"][platform]["distribution"]["url"] =
-        json!(format!("https://nodejs.org/dist/v24.5.0/{prefix}.tar.gz"));
-    f.lock["tools"]["node"]["installation"]["artifacts"][platform]["distribution"]["rootPrefix"] =
-        json!(prefix);
-    f.declare(json!({
-        "packageManager": "pnpm@10.0.0",
-        "engines": { "node": ">=24.5.0" }
-    }));
-    let old_patch_bin = tempfile::tempdir().unwrap();
-    write_stub(old_patch_bin.path(), "node", "echo v24.0.0");
-    let err = run_host_setup(
-        &f,
-        empty_server.origin(),
-        FROZEN,
-        HostToolConfig::with_path(
-            HostToolSet::parse("node").unwrap(),
-            Some(old_patch_bin.path().as_os_str().to_owned()),
-        ),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::HostTools(host_tools::Error::Incompatible {
-                tool: host_tools::HostTool::Node,
-                ..
-            })
-        ),
-        "{err:?}"
-    );
-    assert_eq!(empty_server.hits(), 0);
-
-    // 4. Managed setup followed by TURBO_SETUP_HOST_TOOLS=node mismatch fails
-    //    authorization.
-    let f2 = Fixture::new();
-    let u2 = Upstream::new(&f2, false, None);
-    assert_eq!(f2.run(&u2, FROZEN).unwrap(), 0);
-    let auth_err = Authorization::inspect_with_host_env(
-        f2.owned.root(),
-        Some(f2.owned.home()),
-        context().unwrap(),
-        Ecosystems::default(),
+#[test]
+fn offline_setup_adopts_a_newly_requested_host_without_downloading() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(&f, false, None);
+    f.install(&upstream);
+    let hits = upstream.hits();
+    let bin = tempfile::tempdir().unwrap();
+    let node = write_stub(bin.path(), "node", "echo v24.9.1");
+    let config = HostToolConfig::with_path(
         HostToolSet::parse("node").unwrap(),
-    )
-    .err()
-    .unwrap();
-    assert!(
-        matches!(auth_err, AuthorizationError::HostToolsMismatch),
-        "{auth_err:?}"
+        Some(bin.path().as_os_str().to_owned()),
     );
+    let flags = &["--offline", "--tools-only"];
+    run_host_setup(&f, upstream.origin(), flags, config.clone()).unwrap();
+    let installed = recorded_installation_for_tests(f.owned.root(), f.owned.home())
+        .unwrap()
+        .unwrap();
+    let record: Value = serde_json::from_slice(&installed.record).unwrap();
+    assert_eq!(record["host_tools"]["node"]["executable"], json!(node));
+    assert!(!installed.trees.contains_key("node"));
+    assert!(installed.trees.contains_key("pnpm"));
+    let before = checks::snapshot(f.owned.root().parent().unwrap());
+    run_host_setup(&f, upstream.origin(), flags, config).unwrap();
+    assert_eq!(before, checks::snapshot(f.owned.root().parent().unwrap()));
+    assert_eq!(upstream.hits(), hits);
+}
+
+#[test]
+fn missing_host_does_not_bypass_offline_mode() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(&f, false, None);
+    let bin = tempfile::tempdir().unwrap();
+    let result = run_host_setup(
+        &f,
+        upstream.origin(),
+        &["--offline", "--tools-only"],
+        HostToolConfig::with_path(
+            HostToolSet::parse("node").unwrap(),
+            Some(bin.path().as_os_str().to_owned()),
+        ),
+    );
+    assert!(matches!(result, Err(Error::OfflineMissing(_))));
+    assert_eq!(upstream.hits(), 0);
 }
 
 #[test]
@@ -654,33 +640,20 @@ echo "go:$GOTOOLCHAIN|$GOROOT"
     assert!(go_out.status.success());
     assert_eq!(String::from_utf8_lossy(&go_out.stdout).trim(), "go:local|");
 
-    // Host Go below go.mod minimum (1.23.1 < 1.23.2) fails fast.
-    let old_go_bin = tempfile::tempdir().unwrap();
-    write_stub(
-        old_go_bin.path(),
-        "go",
-        "echo 'go version go1.23.1 linux/amd64'",
-    );
-    let err = run_host_setup(
-        &f,
-        server.origin(),
-        FROZEN,
-        HostToolConfig::with_path(
-            HostToolSet::parse("go").unwrap(),
-            Some(old_go_bin.path().as_os_str().to_owned()),
+    // An explicit preference that excludes the recorded host still needs setup.
+    assert!(matches!(
+        Authorization::inspect_with_host_env(
+            f.owned.root(),
+            Some(f.owned.home()),
+            context().unwrap(),
+            Ecosystems {
+                go: true,
+                ..Ecosystems::default()
+            },
+            HostToolSet::parse("node").unwrap(),
         ),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::HostTools(host_tools::Error::Incompatible {
-                tool: host_tools::HostTool::Go,
-                ..
-            })
-        ),
-        "{err:?}"
-    );
+        Err(AuthorizationError::HostToolsMismatch)
+    ));
     let _ = host_go;
 }
 

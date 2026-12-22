@@ -514,8 +514,12 @@ impl<'s> Scanner<'s> {
                 let w = self.text(i);
                 if w == b"exports" {
                     self.shape.exports_open = true;
-                } else if (w == b"jest" || w == b"vi") && self.kind(i + 1) == TokKind::Dot {
-                    self.mock_call(i);
+                } else if w == b"jest" || w == b"vi" || w == b"vitest" {
+                    if self.kind(i + 1) == TokKind::Dot {
+                        self.mock_call(i);
+                    } else if self.kind(i + 1) == TokKind::LBracket {
+                        self.mock_bracket(i);
+                    }
                 }
             }
             i += 1;
@@ -734,6 +738,52 @@ impl<'s> Scanner<'s> {
             k += 1;
         }
         Names::Some(out)
+    }
+
+    /// `jest['requireActual'](` and other literal computed spellings of a mock
+    /// API. A computed key that is not a known method is a hazard: the file's
+    /// references use everything, so a replacement is not assumed to hold.
+    fn mock_bracket(&mut self, i: usize) {
+        let key = i + 2;
+        if self.kind(i + 3) != TokKind::RBracket {
+            self.shape.uses_all = true;
+            return;
+        }
+        let Some(method) = self.literal(key) else {
+            self.shape.uses_all = true;
+            return;
+        };
+        if !MOCK_FNS.contains(&method) {
+            self.shape.uses_all = true;
+            return;
+        }
+        let call = i + 4;
+        if self.kind(call) != TokKind::LParen {
+            self.shape.uses_all = true;
+            return;
+        }
+        self.record_mock_arg(call + 1);
+    }
+
+    /// The first argument of a mock call whose `(` is just before `a`.
+    fn record_mock_arg(&mut self, a: usize) {
+        if self.is_literal_tok(a) && matches!(self.kind(a + 1), TokKind::Comma | TokKind::RParen) {
+            match self.literal(a) {
+                Some(s) => self.shape.mocked.push(s),
+                None => self.shape.uses_all = true,
+            }
+        } else if self.tok(a).kw == Kw::Import
+            && self.kind(a + 1) == TokKind::LParen
+            && self.is_literal_tok(a + 2)
+            && self.kind(a + 3) == TokKind::RParen
+        {
+            match self.literal(a + 2) {
+                Some(s) => self.shape.mocked.push(s),
+                None => self.shape.uses_all = true,
+            }
+        } else {
+            self.shape.uses_all = true;
+        }
     }
 
     /// `jest.x(` / `vi.x(` at `i`.

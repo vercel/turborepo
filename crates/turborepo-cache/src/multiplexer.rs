@@ -7,7 +7,7 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{APIAuth, APIClient};
 
 use crate::{
-    CacheActions, CacheError, CacheHitMetadata, CacheOpts, LazyScmState,
+    CacheActions, CacheError, CacheHitMetadata, CacheOpts,
     artifact_body::Artifact,
     fs::FSCache,
     http::{HTTPCache, UploadMap},
@@ -33,7 +33,6 @@ pub struct CacheMultiplexer {
     stores: Vec<StoreTier>,
     local: Option<(Arc<FSCache>, CacheActions)>,
     remote: Option<(Arc<HTTPCache>, CacheActions)>,
-    scm_state: LazyScmState,
 }
 
 impl CacheMultiplexer {
@@ -44,7 +43,6 @@ impl CacheMultiplexer {
         api_client: Option<APIClient>,
         api_auth: Option<APIAuth>,
         analytics_recorder: Option<AnalyticsSender>,
-        scm_state: LazyScmState,
     ) -> Result<Self, CacheError> {
         let use_fs_cache = opts.cache.local.should_use();
         let use_http_cache = opts.cache.remote.should_use();
@@ -66,13 +64,7 @@ impl CacheMultiplexer {
         );
         let fs_cache = use_fs_cache
             .then(|| {
-                FSCache::new(
-                    &opts.cache_dir,
-                    repo_root,
-                    analytics_recorder.clone(),
-                    scm_state.clone(),
-                )
-                .map(Arc::new)
+                FSCache::new(&opts.cache_dir, repo_root, analytics_recorder.clone()).map(Arc::new)
             })
             .transpose()?;
 
@@ -99,7 +91,6 @@ impl CacheMultiplexer {
                     opts,
                     api_auth,
                     analytics_recorder.clone(),
-                    scm_state.clone(),
                 )?)),
                 _ => None,
             }
@@ -119,7 +110,6 @@ impl CacheMultiplexer {
             stores,
             local: fs_cache.map(|fs| (fs, opts.cache.local)),
             remote: http_cache.map(|http| (http, opts.cache.remote)),
-            scm_state,
         })
     }
 
@@ -129,7 +119,6 @@ impl CacheMultiplexer {
             stores,
             local: None,
             remote: None,
-            scm_state: LazyScmState::resolved(None),
         }
     }
 
@@ -148,6 +137,9 @@ impl CacheMultiplexer {
         self.remote.as_ref().map(|(http, _)| http.requests())
     }
 
+    /// Writes `key` to every store that can write. `sha` and `dirty_hash` are
+    /// recorded with the entry as the caller supplied them; the cache does not
+    /// resolve Git state itself.
     #[tracing::instrument(skip_all)]
     pub async fn put(
         &self,
@@ -155,12 +147,9 @@ impl CacheMultiplexer {
         key: &str,
         files: &[AnchoredSystemPathBuf],
         duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
     ) -> Result<(), CacheError> {
-        // Explicit writes wait for SCM provenance; fetch backfill calls
-        // ArtifactStore::put directly because startup fetches (such as
-        // task-access config restore) can run before SCM resolution starts.
-        self.scm_state.get_resolved().await;
-
         let targets: Vec<&StoreTier> = self
             .stores
             .iter()
@@ -185,7 +174,10 @@ impl CacheMultiplexer {
 
         let results: Vec<(&StoreTier, Result<(), CacheError>)> = match targets.as_slice() {
             [only] => {
-                let result = only.store.put_files(anchor, key, files, duration).await;
+                let result = only
+                    .store
+                    .put_files(anchor, key, files, duration, sha, dirty_hash)
+                    .await;
                 vec![(*only, result)]
             }
             many => {
@@ -199,7 +191,14 @@ impl CacheMultiplexer {
                 };
                 join_all(many.iter().map(|tier| {
                     let artifact = &artifact;
-                    async move { (*tier, tier.store.put(key, artifact, duration).await) }
+                    async move {
+                        (
+                            *tier,
+                            tier.store
+                                .put(key, artifact, duration, sha, dirty_hash)
+                                .await,
+                        )
+                    }
                 }))
                 .await
             }
@@ -267,9 +266,21 @@ impl CacheMultiplexer {
             };
 
             if let Some(artifact) = backfill_artifact {
+                // A backfilled entry records the Git state of the hit that
+                // produced it, not the writing run's: the artifact belongs to
+                // the commit the source store reported.
                 for earlier in &self.stores[..index] {
                     if earlier.availability().can_write() {
-                        let _ = earlier.store.put(key, &artifact, metadata.time_saved).await;
+                        let _ = earlier
+                            .store
+                            .put(
+                                key,
+                                &artifact,
+                                metadata.time_saved,
+                                metadata.sha.as_deref(),
+                                metadata.dirty_hash.as_deref(),
+                            )
+                            .await;
                     }
                 }
             }
@@ -429,7 +440,7 @@ mod tests {
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_api_client::{APIAuth, APIClient};
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
@@ -483,7 +494,6 @@ mod tests {
                 team_slug: None,
             }),
             None,
-            LazyScmState::resolved(None),
         )
         .unwrap()
     }
@@ -538,14 +548,13 @@ mod tests {
                 token: Credential::from("token"),
             }),
             None,
-            LazyScmState::resolved(None),
         )?;
         cache
             .local
             .as_ref()
             .unwrap()
             .0
-            .put(&root, "local", &[file], 17)?;
+            .put(&root, "local", &[file], 17, None, None)?;
         let hits = cache.batch_exists(&["local".into()]).await;
         assert_eq!(
             hits,
@@ -581,7 +590,6 @@ mod tests {
                 token: Credential::from("token"),
             }),
             None,
-            LazyScmState::resolved(None),
         )?)
     }
 
@@ -613,7 +621,14 @@ mod tests {
         let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
         cache.disable_remote_writes();
         cache
-            .put(&root, "status-read-only", std::slice::from_ref(&file), 1)
+            .put(
+                &root,
+                "status-read-only",
+                std::slice::from_ref(&file),
+                1,
+                None,
+                None,
+            )
             .await?;
         put.assert_calls_async(0).await;
         assert_eq!(
@@ -654,6 +669,8 @@ mod tests {
                 "local-only",
                 std::slice::from_ref(&file),
                 42,
+                None,
+                None,
             )
             .await?;
         assert_eq!(
@@ -693,7 +710,14 @@ mod tests {
         let cache = test_multiplexer(&both_write_opts(), &root, 1);
         cache.remote.as_ref().unwrap().0.trip_outage_for_test();
         cache
-            .put(&root, "local-fallback", std::slice::from_ref(&file), 42)
+            .put(
+                &root,
+                "local-fallback",
+                std::slice::from_ref(&file),
+                42,
+                None,
+                None,
+            )
             .await?;
         assert_eq!(
             cache.exists("local-fallback").await?.unwrap().source,
@@ -723,7 +747,9 @@ mod tests {
             .0
             .trip_outage_for_test();
         assert!(matches!(
-            remote_only.put(&root, "remote-only", &[], 42).await,
+            remote_only
+                .put(&root, "remote-only", &[], 42, None, None)
+                .await,
             Err(CacheError::Remote(http::Error::RemoteCacheUnavailable))
         ));
         Ok(())
@@ -754,7 +780,14 @@ mod tests {
         let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
 
         cache
-            .put(&root, "rejected", std::slice::from_ref(&file), 42)
+            .put(
+                &root,
+                "rejected",
+                std::slice::from_ref(&file),
+                42,
+                None,
+                None,
+            )
             .await?;
         assert!(
             cache.remote.as_ref().unwrap().0.uploads_disabled(),
@@ -767,7 +800,14 @@ mod tests {
         put.assert_calls_async(1).await;
 
         cache
-            .put(&root, "after-rejection", std::slice::from_ref(&file), 42)
+            .put(
+                &root,
+                "after-rejection",
+                std::slice::from_ref(&file),
+                42,
+                None,
+                None,
+            )
             .await?;
         put.assert_calls_async(1).await;
         Ok(())
@@ -786,7 +826,14 @@ mod tests {
         let hash = "shared-put-hash";
         let cache = test_multiplexer(&both_write_opts(), &repo_root_path, port);
         cache
-            .put(&repo_root_path, hash, std::slice::from_ref(&file), 42)
+            .put(
+                &repo_root_path,
+                hash,
+                std::slice::from_ref(&file),
+                42,
+                None,
+                None,
+            )
             .await?;
 
         let local_bytes = std::fs::read(repo_root_path.join_components(&[
@@ -821,7 +868,14 @@ mod tests {
         let hash = "shared-fetch-hash";
         let cache = test_multiplexer(&both_write_opts(), &repo_root_path, port);
         cache
-            .put(&repo_root_path, hash, std::slice::from_ref(&file), 42)
+            .put(
+                &repo_root_path,
+                hash,
+                std::slice::from_ref(&file),
+                42,
+                None,
+                None,
+            )
             .await?;
 
         let uploaded = remote_bytes(port, hash).await;
@@ -883,7 +937,7 @@ mod tests {
             std::fs::write(anchor.resolve(&file), "anchored contents")?;
             let cache = test_multiplexer(&opts, &repo_root_path, port);
             cache
-                .put(&anchor, hash, std::slice::from_ref(&file), 42)
+                .put(&anchor, hash, std::slice::from_ref(&file), 42, None, None)
                 .await?;
             // The fetch must be a remote hit that restores the file.
             let _ = std::fs::remove_file(repo_root_path.join_components(&[
@@ -916,11 +970,20 @@ mod tests {
 
     type PutFailure = (WriteFailureDisposition, fn() -> CacheError);
 
+    /// What a fake store holds for one key: the archive bytes, the task
+    /// duration, and the provenance the writer recorded with it.
+    struct Entry {
+        bytes: bytes::Bytes,
+        duration: u64,
+        sha: Option<String>,
+        dirty_hash: Option<String>,
+    }
+
     struct MemoryStore {
         name: &'static str,
         source: CacheSource,
         availability: Mutex<StoreAvailability>,
-        entries: Mutex<std::collections::HashMap<String, (bytes::Bytes, u64)>>,
+        entries: Mutex<std::collections::HashMap<String, Entry>>,
         get_calls: std::sync::atomic::AtomicUsize,
         put_calls: std::sync::atomic::AtomicUsize,
         after_restore_calls: std::sync::atomic::AtomicUsize,
@@ -955,14 +1018,34 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(key)
-                .map(|(bytes, _)| bytes.to_vec())
+                .map(|entry| entry.bytes.to_vec())
         }
 
-        fn insert_bytes(&self, key: &str, bytes: Vec<u8>, duration: u64) {
+        fn stored_provenance(&self, key: &str) -> Option<(Option<String>, Option<String>)> {
             self.entries
                 .lock()
                 .unwrap()
-                .insert(key.to_owned(), (bytes::Bytes::from(bytes), duration));
+                .get(key)
+                .map(|entry| (entry.sha.clone(), entry.dirty_hash.clone()))
+        }
+
+        fn insert_bytes(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+            duration: u64,
+            sha: Option<&str>,
+            dirty_hash: Option<&str>,
+        ) {
+            self.entries.lock().unwrap().insert(
+                key.to_owned(),
+                Entry {
+                    bytes: bytes::Bytes::from(bytes),
+                    duration,
+                    sha: sha.map(str::to_owned),
+                    dirty_hash: dirty_hash.map(str::to_owned),
+                },
+            );
         }
 
         fn get_calls(&self) -> usize {
@@ -997,11 +1080,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(key)
-                .map(|(_, duration)| CacheHitMetadata {
+                .map(|entry| CacheHitMetadata {
                     source: self.source,
-                    time_saved: *duration,
-                    sha: None,
-                    dirty_hash: None,
+                    time_saved: entry.duration,
+                    sha: entry.sha.clone(),
+                    dirty_hash: entry.dirty_hash.clone(),
                 });
             Box::pin(std::future::ready(Ok(hit)))
         }
@@ -1018,14 +1101,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(key)
-                .map(|(bytes, duration)| StoreGet::Archive {
+                .map(|entry| StoreGet::Archive {
                     metadata: CacheHitMetadata {
                         source: self.source,
-                        time_saved: *duration,
-                        sha: None,
-                        dirty_hash: None,
+                        time_saved: entry.duration,
+                        sha: entry.sha.clone(),
+                        dirty_hash: entry.dirty_hash.clone(),
                     },
-                    body: Arc::new(crate::artifact_body::ArtifactBody::InMemory(bytes.clone())),
+                    body: Arc::new(crate::artifact_body::ArtifactBody::InMemory(
+                        entry.bytes.clone(),
+                    )),
                     previous_manifest: None,
                 });
             Box::pin(std::future::ready(Ok(got)))
@@ -1046,6 +1131,8 @@ mod tests {
             key: &'a str,
             artifact: &'a Arc<Artifact>,
             duration: u64,
+            sha: Option<&'a str>,
+            dirty_hash: Option<&'a str>,
         ) -> crate::store::StoreFuture<'a, Result<(), CacheError>> {
             self.put_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1057,10 +1144,15 @@ mod tests {
                 .body()
                 .copy_to(&mut bytes)
                 .map(|()| {
-                    self.entries
-                        .lock()
-                        .unwrap()
-                        .insert(key.to_owned(), (bytes::Bytes::from(bytes), duration));
+                    self.entries.lock().unwrap().insert(
+                        key.to_owned(),
+                        Entry {
+                            bytes: bytes::Bytes::from(bytes),
+                            duration,
+                            sha: sha.map(str::to_owned),
+                            dirty_hash: dirty_hash.map(str::to_owned),
+                        },
+                    );
                 })
                 .map_err(|err| {
                     CacheError::Local(crate::fs::Error::IO(
@@ -1106,7 +1198,14 @@ mod tests {
         ]);
 
         cache
-            .put(&root_path, "shared", std::slice::from_ref(&file), 99)
+            .put(
+                &root_path,
+                "shared",
+                std::slice::from_ref(&file),
+                99,
+                Some("run-sha"),
+                Some("run-dirty"),
+            )
             .await?;
         assert_eq!(tier0.put_calls(), 1);
         assert_eq!(tier1.put_calls(), 0, "read-only tier must not be written");
@@ -1114,8 +1213,23 @@ mod tests {
         let bytes0 = tier0.stored_bytes("shared").expect("tier0 written");
         let bytes2 = tier2.stored_bytes("shared").expect("tier2 written");
         assert_eq!(bytes0, bytes2, "all writable tiers receive identical bytes");
+        assert_eq!(
+            tier0.stored_provenance("shared"),
+            Some((Some("run-sha".to_string()), Some("run-dirty".to_string()))),
+            "one write records the same provenance in every writable tier"
+        );
+        assert_eq!(
+            tier2.stored_provenance("shared"),
+            tier0.stored_provenance("shared")
+        );
 
-        tier2.insert_bytes("tier2-only", bytes2.clone(), 55);
+        tier2.insert_bytes(
+            "tier2-only",
+            bytes2.clone(),
+            55,
+            Some("remote-sha"),
+            Some("remote-dirty"),
+        );
         std::fs::remove_file(root_path.resolve(&file))?;
 
         let (metadata, files) = cache
@@ -1136,6 +1250,14 @@ mod tests {
             tier0.stored_bytes("tier2-only"),
             Some(bytes2),
             "higher-priority writable tier receives exact backfill bytes"
+        );
+        assert_eq!(
+            tier0.stored_provenance("tier2-only"),
+            Some((
+                Some("remote-sha".to_string()),
+                Some("remote-dirty".to_string())
+            )),
+            "a backfilled entry keeps the provenance of the hit it copied"
         );
         assert!(tier1.stored_bytes("tier2-only").is_none());
 
@@ -1169,7 +1291,7 @@ mod tests {
             StoreTier::new(ok_store.clone(), CacheActions::enabled()),
             StoreTier::new(outage_store.clone(), CacheActions::enabled()),
         ]);
-        both.put(&root_path, "k1", std::slice::from_ref(&file), 1)
+        both.put(&root_path, "k1", std::slice::from_ref(&file), 1, None, None)
             .await?;
 
         let outage_only = CacheMultiplexer::from_stores(vec![StoreTier::new(
@@ -1178,7 +1300,7 @@ mod tests {
         )]);
         assert!(matches!(
             outage_only
-                .put(&root_path, "k2", std::slice::from_ref(&file), 1)
+                .put(&root_path, "k2", std::slice::from_ref(&file), 1, None, None)
                 .await,
             Err(CacheError::Remote(http::Error::RemoteCacheUnavailable))
         ));
@@ -1190,7 +1312,7 @@ mod tests {
         let absorbed_only =
             CacheMultiplexer::from_stores(vec![StoreTier::new(absorbed, CacheActions::enabled())]);
         absorbed_only
-            .put(&root_path, "k3", std::slice::from_ref(&file), 1)
+            .put(&root_path, "k3", std::slice::from_ref(&file), 1, None, None)
             .await?;
 
         let hard_fail = MemoryStore::new("hard-fail", CacheSource::Local)
@@ -1203,7 +1325,7 @@ mod tests {
         ]);
         assert!(matches!(
             mixed
-                .put(&root_path, "k4", std::slice::from_ref(&file), 1)
+                .put(&root_path, "k4", std::slice::from_ref(&file), 1, None, None)
                 .await,
             Err(CacheError::CacheShuttingDown)
         ));
@@ -1267,7 +1389,14 @@ mod tests {
             vec![None, None]
         );
         cache
-            .put(&root_path, "local-write", std::slice::from_ref(&file), 12)
+            .put(
+                &root_path,
+                "local-write",
+                std::slice::from_ref(&file),
+                12,
+                None,
+                None,
+            )
             .await?;
 
         get.assert_calls_async(1).await;
@@ -1354,8 +1483,15 @@ mod tests {
         std::fs::write(root_path.resolve(&file), "content")?;
 
         let both = mock_server_multiplexer(&both_write_opts(), &root_path, &server)?;
-        both.put(&root_path, "k-both", std::slice::from_ref(&file), 10)
-            .await?;
+        both.put(
+            &root_path,
+            "k-both",
+            std::slice::from_ref(&file),
+            10,
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(
             both.remote.as_ref().unwrap().0.availability(),
             StoreAvailability::Disabled
@@ -1364,8 +1500,15 @@ mod tests {
             both.exists("k-both").await?.unwrap().source,
             CacheSource::Local
         );
-        both.put(&root_path, "k-both-2", std::slice::from_ref(&file), 10)
-            .await?;
+        both.put(
+            &root_path,
+            "k-both-2",
+            std::slice::from_ref(&file),
+            10,
+            None,
+            None,
+        )
+        .await?;
         assert!(both.exists("missing").await?.is_none());
         put.assert_calls_async(1).await;
         head.assert_calls_async(0).await;
@@ -1374,14 +1517,28 @@ mod tests {
         remote_only_opts.cache.local = CacheActions::disabled();
         let remote_only = mock_server_multiplexer(&remote_only_opts, &root_path, &server)?;
         remote_only
-            .put(&root_path, "k-remote", std::slice::from_ref(&file), 10)
+            .put(
+                &root_path,
+                "k-remote",
+                std::slice::from_ref(&file),
+                10,
+                None,
+                None,
+            )
             .await?;
         assert_eq!(
             remote_only.remote.as_ref().unwrap().0.availability(),
             StoreAvailability::Disabled
         );
         remote_only
-            .put(&root_path, "k-remote-2", std::slice::from_ref(&file), 10)
+            .put(
+                &root_path,
+                "k-remote-2",
+                std::slice::from_ref(&file),
+                10,
+                None,
+                None,
+            )
             .await?;
         put.assert_calls_async(2).await;
         head.assert_calls_async(0).await;
@@ -1401,7 +1558,7 @@ mod tests {
         let hash = "corrupt-fallback";
         let cache = test_multiplexer(&both_write_opts(), &root, port);
         cache
-            .put(&root, hash, std::slice::from_ref(&file), 25)
+            .put(&root, hash, std::slice::from_ref(&file), 25, None, None)
             .await?;
         let good_remote_bytes = remote_bytes(port, hash).await;
 
@@ -1457,13 +1614,19 @@ mod tests {
             Some(api_client),
             Some(api_auth),
             Some(analytics_sender),
-            LazyScmState::resolved(None),
         )?;
 
         assert!(cache.fetch(&root, "missing-key").await?.is_none());
 
         cache
-            .put(&root, "local-slow", std::slice::from_ref(&file), 11)
+            .put(
+                &root,
+                "local-slow",
+                std::slice::from_ref(&file),
+                11,
+                None,
+                None,
+            )
             .await?;
         std::fs::remove_file(root.resolve(&file))?;
         let _ = std::fs::remove_file(root.join_components(&[
@@ -1550,7 +1713,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_fetch_backfill_does_not_wait_for_unresolved_scm_state() -> Result<()> {
+    async fn remote_fetch_backfill_records_the_provenance_of_the_hit_it_copies() -> Result<()> {
         let (port, handle) = start_mock().await;
 
         let repo_root = tempdir()?;
@@ -1559,12 +1722,21 @@ mod tests {
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), r#"{"tasks":{}}"#)?;
 
-        let hash = "unresolved-scm-backfill";
+        let hash = "backfill-provenance";
         let seeder = test_multiplexer(&both_write_opts(), &root, port);
         seeder
-            .put(&root, hash, std::slice::from_ref(&file), 15)
+            .put(
+                &root,
+                hash,
+                std::slice::from_ref(&file),
+                15,
+                Some("artifact-sha"),
+                Some("artifact-dirty"),
+            )
             .await?;
 
+        // Drop the local entry and its output, so the fetch is a remote hit
+        // that the cache backfills into the local store.
         std::fs::remove_file(root.join_components(&[
             ".turbo",
             "cache",
@@ -1572,59 +1744,22 @@ mod tests {
         ]))?;
         std::fs::remove_file(root.resolve(&file))?;
 
-        let unresolved_scm = LazyScmState::new();
-        let startup_cache = CacheMultiplexer::new(
-            &both_write_opts(),
-            &root,
-            Some(APIClient::new(
-                format!("http://localhost:{port}"),
-                Some(Duration::from_secs(200)),
-                None,
-                "2.0.0",
-                true,
-            )?),
-            Some(APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("my-token".to_string()),
-                team_slug: None,
-            }),
-            None,
-            unresolved_scm.clone(),
-        )?;
-
-        let (metadata, files) =
-            tokio::time::timeout(Duration::from_secs(2), startup_cache.fetch(&root, hash))
-                .await
-                .expect("remote fetch backfill must not deadlock waiting on unresolved SCM state")?
-                .expect("remote hit expected");
+        let cache = test_multiplexer(&both_write_opts(), &root, port);
+        let (metadata, files) = cache
+            .fetch(&root, hash)
+            .await?
+            .expect("remote hit expected");
         assert_eq!(metadata.source, CacheSource::Remote);
+        assert_eq!(metadata.sha.as_deref(), Some("artifact-sha"));
         assert_eq!(files, vec![file.clone()]);
         assert_eq!(std::fs::read(root.resolve(&file))?, br#"{"tasks":{}}"#);
-        assert_eq!(
-            startup_cache.exists(hash).await?.unwrap().source,
-            CacheSource::Local
-        );
 
-        let resolver = unresolved_scm.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            resolver.resolve(Some(crate::CacheScmState {
-                sha: Some("abc123".to_string()),
-                dirty_hash: None,
-            }));
-        });
-        startup_cache
-            .put(&root, "put-waits-for-scm", std::slice::from_ref(&file), 5)
-            .await?;
-        assert_eq!(
-            startup_cache
-                .exists("put-waits-for-scm")
-                .await?
-                .unwrap()
-                .sha
-                .as_deref(),
-            Some("abc123")
-        );
+        // The backfilled entry belongs to the commit the remote reported, not
+        // to the run that copied it.
+        let meta_path = root.join_components(&[".turbo", "cache", &format!("{hash}-meta.json")]);
+        let meta: serde_json::Value = serde_json::from_str(&meta_path.read_to_string()?)?;
+        assert_eq!(meta["sha"], "artifact-sha");
+        assert_eq!(meta["dirty_hash"], "artifact-dirty");
 
         handle.abort();
         Ok(())

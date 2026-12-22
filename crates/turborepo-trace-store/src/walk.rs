@@ -164,6 +164,7 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
             .map(|(d, _)| d)
             .take(5)
             .collect();
+        let recent: Vec<String> = recent.iter().map(|d| one_line(d)).collect();
         turborepo_stdio::stderrln!("walk cache: not trusted (recent directories {recent:?})");
     }
     if trusted {
@@ -350,6 +351,20 @@ fn load_cache(bytes: &[u8], root: &Path) -> Option<(Stamp, Vec<String>)> {
     Some((st, files))
 }
 
+/// A repository path for a debug line. Control characters are escaped so the
+/// path stays on that line. The walk's file list keeps the original spelling.
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The cached walk's directories whose mtime changed (or that are gone),
 /// sorted; `None` if an ignore file changed. A missing ignore file in a walked
 /// directory needs no `stat` while that directory keeps its mtime (adding a
@@ -370,7 +385,7 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
             let ok = std::fs::symlink_metadata(abs(d))
                 .is_ok_and(|md| md.is_dir() && mtime_ns(&md) == *m);
             if !ok && debug {
-                turborepo_stdio::stderrln!("walk cache: directory {d:?} changed");
+                turborepo_stdio::stderrln!("walk cache: directory {} changed", one_line(d));
             }
             !ok
         })
@@ -388,7 +403,7 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
             Err(_) => *z == -1,
         };
         if !ok && debug {
-            turborepo_stdio::stderrln!("walk cache: ignore file {f:?} changed");
+            turborepo_stdio::stderrln!("walk cache: ignore file {} changed", one_line(f));
         }
         ok
     });
@@ -633,6 +648,13 @@ fn walk_stamped(root: &Path, out_dir: &Path, threads: usize) -> (Vec<String>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_escapes_controls_and_keeps_the_path() {
+        assert_eq!(one_line("a/b"), "a/b");
+        assert_eq!(one_line("a/\nb"), "a/\\nb");
+        assert_eq!(one_line("a/\u{1b}[31mb"), "a/\\u{1b}[31mb");
+    }
 
     #[test]
     fn respects_gitignore_without_git() {

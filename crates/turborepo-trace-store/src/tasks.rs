@@ -63,7 +63,7 @@ pub const MEMBERS_LANG: &str = "task-members";
 /// builds).
 pub const PART_LANG: &str = "task-part";
 /// Version of the task integration, part of the options digest.
-pub const TASKS_VERSION: &str = "tasks-15";
+pub const TASKS_VERSION: &str = "tasks-27";
 
 /// The task workspace of one build, with name and root indexes for dependency
 /// closures.
@@ -594,12 +594,23 @@ impl<'a> Tasks<'a> {
             turborepo_trace_tasks::analyze_package(self.ws, pkg, &Options::default())
         });
         let shared_obs = frame.finish();
-        for t in &tasks {
-            out.discovery.extend_from(&t.decided_by);
+        // Discovery re-keys the shard. Putting these in each task's `key` would
+        // incorrectly make task discovery a TypeScript project observation.
+        let mut seen = std::collections::HashSet::new();
+        for task in &tasks {
+            out.discovery.extend_from(&task.decided_by);
+            for key in &task.decided_by.key {
+                if seen.insert(std::sync::Arc::as_ptr(key)) {
+                    out.discovery.extend_from(key);
+                }
+            }
+        }
+        out.discovery.key.clear();
+        let share_only = !can_copy_discovery(&shared_obs, tasks.len());
+        if tasks.is_empty() || share_only {
+            out.discovery.extend_from(&shared_obs);
         }
         if tasks.is_empty() {
-            // Nothing to attach the observations to: the shard keeps them key-only.
-            out.discovery = shared_obs;
             return out;
         }
         // Toolchain npm packages, resolved once per package.
@@ -819,8 +830,6 @@ impl<'a> Tasks<'a> {
             out.parts
                 .push((rel_path.clone(), crate::shard::PartRec { file: 0, outputs }));
         }
-        // Per task, in parallel (the root package has hundreds of tasks, each merging
-        // the package-wide observations), in task order.
         use rayon::prelude::*;
         type PerTask = (
             TaskRec,
@@ -832,12 +841,20 @@ impl<'a> Tasks<'a> {
             .par_iter()
             .map(|t| {
                 let mut dep_closures: Vec<String> = Vec::new();
+                let mut extra_uncertainties: Vec<String> = Vec::new();
                 let rel_path = format!("#{}", t.id);
                 let path = root_abs.join(&rel_path);
-                let mut obs = shared_obs.clone();
+                let mut obs = if share_only {
+                    extra_uncertainties.push(format!(
+                        "{}: package discovery observation budget exceeded",
+                        UncertaintyKind::ParseIncomplete
+                    ));
+                    Observations::default()
+                } else {
+                    shared_obs.clone()
+                };
                 obs.extend_from(&t.observations);
                 let mut edges = Vec::new();
-                let mut extra_uncertainties: Vec<String> = Vec::new();
                 let written = &t.spec.written;
                 for e in self.by_place(&t.spec.entries, |e| e.path.as_path()) {
                     let named = self.named(&e.path, written);
@@ -1360,6 +1377,32 @@ fn is_npm_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'))
 }
 
+/// Decide once, before parallel analysis, so the same tasks keep their inputs
+/// regardless of scheduling. Explicit per-task inputs are never discarded.
+fn can_copy_discovery(obs: &Observations, tasks: usize) -> bool {
+    let paths = obs
+        .missing
+        .iter()
+        .chain(&obs.reads)
+        .chain(&obs.path_reads)
+        .chain(&obs.view_reads)
+        .chain(&obs.loader_reads)
+        .chain(&obs.links);
+    let bytes =
+        paths
+            .map(|p| p.as_os_str().len() + size_of::<PathBuf>())
+            .chain(obs.listings.iter().map(|(dir, pat)| {
+                dir.as_os_str().len() + pat.len() + size_of::<(PathBuf, String)>()
+            }))
+            .chain(
+                obs.packages
+                    .iter()
+                    .map(|name| name.len() + size_of::<String>()),
+            )
+            .fold(0usize, usize::saturating_add);
+    bytes.saturating_mul(tasks) <= 16 * 1024 * 1024
+}
+
 fn analysis(path: PathBuf, edges: Vec<AnalyzedEdge>, observations: Observations) -> FileAnalysis {
     let n = edges.len();
     FileAnalysis {
@@ -1396,4 +1439,17 @@ pub fn discover_workspace(root: &Path, out_dir: &Path) -> TaskWorkspace {
     let files = crate::walk::walk(root, out_dir, 0);
     let ws = Workspace::discover(root, &files);
     TaskWorkspace::from_roots(root, ws.packages.iter().map(|p| p.root.clone()))
+}
+
+#[cfg(test)]
+mod obs_budget_tests {
+    use super::{Observations, can_copy_discovery};
+
+    #[test]
+    fn package_observation_budget_stops_further_copies() {
+        let mut observations = Observations::default();
+        observations.reads.push("Makefile".into());
+        assert!(can_copy_discovery(&observations, 100));
+        assert!(!can_copy_discovery(&observations, usize::MAX));
+    }
 }

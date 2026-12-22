@@ -224,6 +224,89 @@ fn wrapper_leaves_the_console_to_exec_commands() {
 }
 
 #[test]
+fn wrapper_leaves_the_console_to_task_picker() {
+    use std::{io::Write, process::Stdio};
+
+    // On Windows, a wrapper that owns Ctrl+C reads stdin in raw mode and would
+    // swallow the task picker's keys. Evaluate the shipped predicate.
+    let source = fs::read_to_string(common::manifest_dir().join("../../packages/turbo/bin/turbo"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let body = source
+        .strip_suffix("runTurbo();\n")
+        .expect("the wrapper starts turbo last");
+    let body = body.strip_prefix("#!/usr/bin/env node\n").unwrap_or(body);
+    let cases = [
+        (json!(["run"]), true),
+        (json!(["--cwd", "apps/web", "run"]), true),
+        (json!(["run", "--dry"]), true),
+        (json!(["run", "--dry", "json"]), true),
+        (json!(["run", "--filter", "web"]), true),
+        (json!(["run", "-F", "web"]), true),
+        (json!(["run", "-Fweb"]), true),
+        (json!(["run", "-vF", "web"]), true),
+        (json!(["run", "--filter=web"]), true),
+        (json!(["--filter", "web"]), true),
+        (json!(["-F", "web"]), true),
+        (json!(["-vF", "web"]), true),
+        (json!(["--dry"]), true),
+        (json!(["run", "--", "--foo"]), true),
+        (json!(["run", "--continue"]), true),
+        (json!(["run", "--force", "true"]), true),
+        (json!(["--token", "run", "run"]), true),
+        (json!(["--single-package", "run"]), true),
+        (json!(["--single-package", "run", "--dry"]), true),
+        (
+            json!(["--single-package", "--cwd", "apps/web", "run"]),
+            true,
+        ),
+        (json!(["--single-package", "--filter", "web"]), true),
+        (json!(["run", "--single-package"]), true),
+        (json!(["--single-package"]), false),
+        (json!(["--single-package", "run", "build"]), false),
+        (json!(["--single-package", "build"]), false),
+        (json!(["--single-package", "watch"]), false),
+        (json!(["--single-package", "exec", "--", "node"]), false),
+        (json!(["run", "build"]), false),
+        (json!(["run", "--continue", "build"]), false),
+        (json!(["run", "--filter", "web", "build"]), false),
+        (json!(["run", "--dry=text", "build"]), false),
+        (json!(["run", "--force", "true", "build"]), false),
+        (json!(["--filter", "web", "build"]), false),
+        (json!(["build"]), false),
+        (json!(["watch"]), false),
+        (json!(["ls"]), false),
+        (json!([]), false),
+        (json!(["--cwd", "apps/web"]), false),
+        (json!(["--token", "run", "build"]), false),
+        (json!(["run", "run"]), false),
+        (json!(["exec", "--", "node"]), false),
+    ];
+    let inputs: Vec<_> = cases.iter().map(|(args, _)| args).collect();
+    let script = format!(
+        "{body}\nprocess.stdout.write(JSON.stringify({}.map(selectsPicker)));",
+        json!(inputs)
+    );
+    let mut node = std::process::Command::new(which::which("node").unwrap())
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    node.stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = node.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let selected: Vec<bool> = serde_json::from_slice(&output.stdout).unwrap();
+    let expected: Vec<bool> = cases.iter().map(|(_, picker)| *picker).collect();
+    assert_eq!(selected, expected);
+}
+
+#[test]
 fn drains_verbose_output_without_deadlocking_or_unbounded_capture() {
     let launcher = ProcessLauncher::new();
     let cwd = tempfile::tempdir().unwrap();

@@ -1,38 +1,26 @@
 //! Small helpers shared by the parsers.
 
-/// A small, fast, non-cryptographic hasher (FxHash-style multiply-rotate) for
-/// internal maps keyed by package ids. Inputs are lockfile contents, so HashDoS
-/// resistance is not needed.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct FxHasher(u64);
+/// Maps keyed by lockfile content. The standard hasher is randomly seeded, so a
+/// crafted lockfile cannot flood a fixed-seed hash table.
+pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V>;
 
-impl std::hash::Hasher for FxHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for c in chunks {
-            let w = u64::from_le_bytes(*c);
-            self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(K);
-        }
-        let mut tail = [0u8; 8];
-        tail[..rest.len()].copy_from_slice(rest);
-        self.0 =
-            (self.0.rotate_left(5) ^ u64::from_le_bytes(tail) ^ rest.len() as u64).wrapping_mul(K);
-    }
-    fn write_u8(&mut self, i: u8) {
-        self.write(&[i]);
-    }
-    fn write_usize(&mut self, i: usize) {
-        self.write(&i.to_le_bytes());
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
+/// Packages in one lockfile. Above this, parsing fails closed.
+pub(crate) const MAX_PACKAGES: usize = 500_000;
+/// Dependency edges in one lockfile.
+pub(crate) const MAX_EDGES: usize = 4_000_000;
+/// Bytes of expanded descriptor or snapshot metadata, counting each copy.
+pub(crate) const MAX_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+/// Install-path / install-key nesting. Real lockfiles stay far below this.
+pub(crate) const MAX_INSTALL_DEPTH: usize = 256;
+/// Ancestor lookups across a whole parse.
+pub(crate) const MAX_RESOLVE_STEPS: usize = 2_000_000;
+/// A single constructed package identifier.
+pub(crate) const MAX_IDENT_LEN: usize = 1024 * 1024;
+
+/// Whether `packages` and `edges` fit the parse budget.
+pub(crate) fn within_parse_budget(packages: usize, edges: usize) -> bool {
+    packages <= MAX_PACKAGES && edges <= MAX_EDGES
 }
-
-/// `HashMap` with [`FxHasher`].
-pub(crate) type FxHashMap<K, V> =
-    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Splits `name@rest` where `name` may be scoped (`@scope/name@rest`). Returns
 /// `None` when there is no separator.

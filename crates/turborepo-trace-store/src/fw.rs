@@ -696,8 +696,8 @@ impl<'a> Fw<'a> {
     /// asks for one test it asks for the load too. A log of these accesses,
     /// kept as a set of the file, was tried and no case needed it (go test,
     /// cargo test and pytest sequences,
-    /// `crates/turborepo-trace-store/tests/cutoff.rs`, `runners`; a file of
-    /// the package that goes keeps no file of it anyway).
+    /// `crates/turborepo-trace-store/tests/store/cutoff.rs`, `runners`; a file
+    /// of the package that goes keeps no file of it anyway).
     fn recorded<R>(&self, f: impl FnOnce() -> R) -> (R, Observations) {
         let frame = record::start();
         let r = fsx::with_fs(self.tracer.fs_arc(), f);
@@ -837,7 +837,8 @@ impl<'a> Fw<'a> {
         Arc::clone(crate::once::init_once(&cell, || {
             LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (fw, lang) = self.adapters[ai];
-            let ((inputs, obs), mut log) = fsx::with_log(|| self.recorded(|| fw.load(config)));
+            let ((mut inputs, obs), mut log) = fsx::with_log(|| self.recorded(|| fw.load(config)));
+            dedupe_project_identities(&mut inputs);
             let mut config_files: Vec<PathBuf> = inputs.config_file.iter().cloned().collect();
             for p in &inputs.projects {
                 config_files.extend(p.config_file.iter().cloned());
@@ -923,7 +924,21 @@ impl<'a> Fw<'a> {
             })
         }))
     }
+}
 
+/// Drops a later project with the same config file and root. Repeated vitest
+/// references otherwise become two project states for one identity.
+fn dedupe_project_identities(inputs: &mut turborepo_trace_frameworks::FrameworkInputs) {
+    let mut seen = std::collections::HashSet::new();
+    inputs.projects.retain(|p| {
+        let Some(config) = p.config_file.clone() else {
+            return true;
+        };
+        seen.insert((config, p.root_dir.clone(), p.name.clone()))
+    });
+}
+
+impl<'a> Fw<'a> {
     /// The symbolic links inside the repository that the logged computation
     /// crossed to a real path, sorted. (A link above the repository is the
     /// machine's.)
@@ -1174,10 +1189,10 @@ impl<'a> Fw<'a> {
         // when its module is requested: `crate::compose::mocks` adds the edge from the
         // module to the mock.
         for l in &ti.lazy_mocks {
-            edges.push(marker(format!(
-                "mock:manual {fw_id} {} for {}",
-                self.display(&l.mock),
-                self.display(&l.module)
+            edges.push(marker(crate::compose::mocks::manual_marker(
+                fw_id,
+                &self.display(&l.mock),
+                &self.display(&l.module),
             )));
         }
     }

@@ -24,6 +24,7 @@ xxhash-rust = { workspace = true }
 [dev-dependencies]
 # The snapshots cover pytest projects: the adapter is on for the tests.
 insta = { workspace = true }
+tempfile = { workspace = true }
 turborepo-trace-frameworks = { workspace = true, features = [
   "go",
   "python",

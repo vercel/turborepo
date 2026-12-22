@@ -7,7 +7,6 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-
 pub mod config;
 pub mod errors;
 pub mod events;
@@ -24,7 +23,7 @@ use tokio::{
 };
 use tracing::{debug, trace};
 use turborepo_api_client::telemetry;
-use turborepo_ui::{BOLD, ColorConfig, GREY, color};
+use turborepo_style::{BOLD, ColorConfig, GREY, color};
 use uuid::Uuid;
 
 const BUFFER_THRESHOLD: usize = 10;
@@ -318,7 +317,7 @@ mod tests {
     };
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_api_client::telemetry::TelemetryClient;
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
     use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryGenericEvent};
 
     use crate::{config::TelemetryConfig, init};
@@ -387,6 +386,7 @@ mod tests {
     // Each scenario gets its own process so environment variables and the global
     // OnceLock cannot race with other tests.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn test_telemetry_state() {
         use std::{fmt, process::Command};
 

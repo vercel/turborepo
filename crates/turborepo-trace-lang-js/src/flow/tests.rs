@@ -90,6 +90,19 @@ fn pipeline_steps() {
 // ---- bindings ----
 
 #[test]
+fn a_long_literal_stays_uncertain() {
+    let body = format!(
+        "const name = '{}';\nreadFileSync(name);\n",
+        "a".repeat(5_000)
+    );
+    let out = show(&body);
+    assert!(
+        out.contains('!'),
+        "a literal over the known-string limit must stay uncertain: {out}"
+    );
+}
+
+#[test]
 fn function_local_const() {
     assert_eq!(
         show(

@@ -406,6 +406,21 @@ impl TrustStore {
         Ok(self.load()?.map(|record| record.env))
     }
 
+    /// An empty host map is a recorded all-managed installation, not a reason
+    /// for readiness checks to select new tools from PATH.
+    pub(super) fn current_host_tools(&self) -> io::Result<Option<HostTools>> {
+        let Some(record) = self.load()? else {
+            return Ok(None);
+        };
+        let lock = read(&self.root.join("turbo.lock"), false)?;
+        if !self.same_directory(&record)? || !record.resolves(lock.as_deref()) {
+            return Ok(None);
+        }
+        HostTools::from_map(record.host_tools)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+
     /// Validated host-provided tools recorded for this repository, or empty
     /// when none were recorded or no valid record exists.
     pub(super) fn recorded_host_tools(&self) -> io::Result<HostTools> {

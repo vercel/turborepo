@@ -8,8 +8,7 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{APIAuth, APIClient};
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheOpts, LazyScmState, http::UploadMap,
-    multiplexer::CacheMultiplexer,
+    CacheError, CacheHitMetadata, CacheOpts, http::UploadMap, multiplexer::CacheMultiplexer,
 };
 
 const WARNING_CUTOFF: u8 = 4;
@@ -27,6 +26,9 @@ enum WorkerRequest {
         key: String,
         duration: u64,
         files: Vec<AnchoredSystemPathBuf>,
+        /// The Git state the entry records, resolved by the caller.
+        sha: Option<String>,
+        dirty_hash: Option<String>,
     },
     Flush(oneshot::Sender<()>),
     /// Shutdown the cache. The first oneshot notifies when shutdown starts and
@@ -42,7 +44,6 @@ impl AsyncCache {
         api_client: Option<APIClient>,
         api_auth: Option<APIAuth>,
         analytics_recorder: Option<AnalyticsSender>,
-        scm_state: LazyScmState,
     ) -> Result<AsyncCache, CacheError> {
         let max_workers = usize::try_from(opts.workers).unwrap_or(usize::MAX);
         let real_cache = Arc::new(CacheMultiplexer::new(
@@ -51,7 +52,6 @@ impl AsyncCache {
             api_client,
             api_auth,
             analytics_recorder,
-            scm_state,
         )?);
         // Buffer up to max_workers requests so that callers don't block
         // waiting for a semaphore permit inside the worker loop. The
@@ -74,6 +74,8 @@ impl AsyncCache {
                         key,
                         duration,
                         files,
+                        sha,
+                        dirty_hash,
                     } => {
                         let Ok(permit) = semaphore.clone().acquire_owned().await else {
                             break;
@@ -83,8 +85,16 @@ impl AsyncCache {
                         let worker_span = tracing::span!(Level::TRACE, "cache worker: cache PUT");
                         workers.push(tokio::spawn(
                             async move {
-                                if let Err(err) =
-                                    real_cache.put(&anchor, &key, &files, duration).await
+                                if let Err(err) = real_cache
+                                    .put(
+                                        &anchor,
+                                        &key,
+                                        &files,
+                                        duration,
+                                        sha.as_deref(),
+                                        dirty_hash.as_deref(),
+                                    )
+                                    .await
                                 {
                                     let num_warnings =
                                         warnings.load(std::sync::atomic::Ordering::Acquire);
@@ -170,6 +180,9 @@ impl AsyncCache {
         })
     }
 
+    /// Queues a write. `sha` and `dirty_hash` are the Git state the entry
+    /// records, which the caller resolves: a caller that wants provenance in
+    /// an early write waits for it before queueing.
     #[tracing::instrument(skip_all)]
     pub async fn put(
         &self,
@@ -177,6 +190,8 @@ impl AsyncCache {
         key: String,
         files: Vec<AnchoredSystemPathBuf>,
         duration: u64,
+        sha: Option<String>,
+        dirty_hash: Option<String>,
     ) -> Result<(), CacheError> {
         if self
             .writer_sender
@@ -185,6 +200,8 @@ impl AsyncCache {
                 key,
                 duration,
                 files,
+                sha,
+                dirty_hash,
             })
             .await
             .is_err()
@@ -297,12 +314,12 @@ mod tests {
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_api_client::{APIAuth, APIClient};
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
         AsyncCache, CacheActions, CacheConfig, CacheHitMetadata, CacheOpts, CacheSource,
-        LazyScmState, RemoteCacheOpts,
+        RemoteCacheOpts,
         test_cases::{TestCase, get_test_cases},
     };
 
@@ -351,7 +368,6 @@ mod tests {
                 token: Credential::from("test-token"),
             }),
             None,
-            LazyScmState::resolved(None),
         )?;
         assert_eq!(
             cache.dry_run_exists("hit").await?,
@@ -420,7 +436,6 @@ mod tests {
                 token: Credential::from("test-token"),
             }),
             None,
-            LazyScmState::resolved(None),
         )?;
 
         let hits = tokio::time::timeout(
@@ -497,7 +512,6 @@ mod tests {
                 token,
             }),
             None,
-            LazyScmState::resolved(None),
         )?;
         let (hit, miss) = tokio::join!(cache.dry_run_exists("hit"), cache.dry_run_exists("miss"));
         assert_eq!(
@@ -577,14 +591,8 @@ mod tests {
             token: Credential::from("my-token".to_string()),
             team_slug: None,
         });
-        let async_cache = AsyncCache::new(
-            &opts,
-            &repo_root_path,
-            Some(api_client),
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let async_cache =
+            AsyncCache::new(&opts, &repo_root_path, Some(api_client), api_auth, None)?;
 
         // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
@@ -602,6 +610,8 @@ mod tests {
                     .map(|f| f.path().to_owned())
                     .collect(),
                 test_case.duration,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -671,14 +681,7 @@ mod tests {
             token: Credential::from("my-token".to_string()),
             team_slug: None,
         });
-        let async_cache = AsyncCache::new(
-            &opts,
-            &repo_root_path,
-            None,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let async_cache = AsyncCache::new(&opts, &repo_root_path, None, api_auth, None)?;
 
         // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
@@ -696,6 +699,8 @@ mod tests {
                     .map(|f| f.path().to_owned())
                     .collect(),
                 test_case.duration,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -774,14 +779,7 @@ mod tests {
             token: Credential::from("my-token".to_string()),
             team_slug: None,
         });
-        let async_cache = AsyncCache::new(
-            &opts,
-            &repo_root_path,
-            None,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let async_cache = AsyncCache::new(&opts, &repo_root_path, None, api_auth, None)?;
 
         assert_matches!(async_cache.exists(&hash).await, Ok(None));
 
@@ -795,6 +793,8 @@ mod tests {
                     .map(|f| f.path().to_owned())
                     .collect(),
                 test_case.duration,
+                None,
+                None,
             )
             .await?;
 
@@ -856,14 +856,8 @@ mod tests {
             token: Credential::from("my-token".to_string()),
             team_slug: None,
         });
-        let async_cache = AsyncCache::new(
-            &opts,
-            &repo_root_path,
-            Some(api_client),
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let async_cache =
+            AsyncCache::new(&opts, &repo_root_path, Some(api_client), api_auth, None)?;
 
         // Ensure that the cache is empty
         let response = async_cache.exists(&hash).await;
@@ -881,6 +875,8 @@ mod tests {
                     .map(|f| f.path().to_owned())
                     .collect(),
                 test_case.duration,
+                None,
+                None,
             )
             .await
             .unwrap();

@@ -4,10 +4,7 @@ use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use futures::StreamExt;
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use super::{
-    app::LayoutSections,
-    event::{Direction, Event, StreamScope},
-};
+use super::{app::LayoutSections, event::Event, keymap};
 
 #[derive(Debug, Clone, Copy)]
 pub struct InputOptions<'a> {
@@ -73,113 +70,12 @@ fn translate_key_event(options: InputOptions, key_event: KeyEvent) -> Option<Eve
     if key_event.kind == KeyEventKind::Release {
         return None;
     }
-    match key_event.code {
-        KeyCode::Char('c') if key_event.modifiers == crossterm::event::KeyModifiers::CONTROL => {
-            ctrl_c()
-        }
-        KeyCode::Char('c') if options.has_selection => Some(Event::CopySelection),
-        // Interactive branches
-        KeyCode::Char('z')
-            if matches!(options.focus, LayoutSections::Pane)
-                && key_event.modifiers == crossterm::event::KeyModifiers::CONTROL =>
-        {
-            Some(Event::ExitInteractive)
-        }
-        // If we're in interactive mode, convert the key event to bytes to send to stdin
-        _ if matches!(options.focus, LayoutSections::Pane) => Some(Event::Input {
-            bytes: encode_key(key_event),
-        }),
-        // If we're on the list and user presses `/` enter search mode
-        KeyCode::Char('/') if matches!(options.focus, LayoutSections::TaskList) => {
-            Some(Event::SearchEnter)
-        }
-        // If we're in locked search and user presses `/` clear the search
-        KeyCode::Char('/') if matches!(options.focus, LayoutSections::SearchLocked { .. }) => {
-            Some(Event::SearchExit {
-                restore_scroll: false,
-            })
-        }
-        KeyCode::Esc if options.is_help_popup_open => Some(Event::ToggleHelpPopup),
-        KeyCode::Esc if options.is_log_panel_open => Some(Event::ToggleLogPanel),
-        KeyCode::Esc if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchExit {
-                restore_scroll: true,
-            })
-        }
-        KeyCode::Esc if matches!(options.focus, LayoutSections::SearchLocked { .. }) => {
-            Some(Event::SearchExit {
-                restore_scroll: false,
-            })
-        }
-        KeyCode::Enter if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchLock)
-        }
-        KeyCode::Up if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchScroll {
-                direction: Direction::Up,
-            })
-        }
-        KeyCode::Down if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchScroll {
-                direction: Direction::Down,
-            })
-        }
-        KeyCode::Backspace if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchBackspace)
-        }
-        KeyCode::Char(c) if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchEnterChar(c))
-        }
-        // Fall through if we aren't in interactive mode
-        KeyCode::Char('l') => Some(Event::ToggleLogPanel),
-        // `h` leaves the alt screen and shows only the selected task's logs,
-        // verbatim (no prefixes); `s` streams all tasks with prefixes.
-        // Pressing the same key again returns to the TUI.
-        KeyCode::Char('h') => Some(Event::ToggleStream {
-            scope: StreamScope::SelectedTask,
-        }),
-        KeyCode::Char('s') => Some(Event::ToggleStream {
-            scope: StreamScope::All,
-        }),
-        // Sidebar toggle moved to Shift+H to free up `h` for streaming.
-        KeyCode::Char('H') => Some(Event::ToggleSidebar),
-        KeyCode::Char('u') => Some(Event::ScrollUp),
-        KeyCode::Char('d') => Some(Event::ScrollDown),
-        KeyCode::PageUp | KeyCode::Char('U') => Some(Event::PageUp),
-        KeyCode::PageDown | KeyCode::Char('D') => Some(Event::PageDown),
-        KeyCode::Char('t') => Some(Event::JumpToLogsTop),
-        KeyCode::Char('b') => Some(Event::JumpToLogsBottom),
-        KeyCode::Char('C') => Some(Event::ClearLogs),
-        KeyCode::Char('m') => Some(Event::ToggleHelpPopup),
-        KeyCode::Char('p') => Some(Event::TogglePinnedTask),
-        KeyCode::Up | KeyCode::Char('k') => Some(Event::Up),
-        KeyCode::Down | KeyCode::Char('j') => Some(Event::Down),
-        KeyCode::Enter | KeyCode::Char('i') => Some(Event::EnterInteractive),
-        _ => None,
-    }
-}
-
-#[cfg(unix)]
-fn ctrl_c() -> Option<Event> {
-    use nix::sys::signal;
-    match signal::raise(signal::SIGINT) {
-        Ok(_) => None,
-        // We're unable to send the signal, stop rendering to force shutdown
-        Err(_) => {
-            tracing::debug!("unable to send sigint, shutting down");
-            Some(Event::InternalStop)
-        }
-    }
-}
-
-#[cfg(windows)]
-fn ctrl_c() -> Option<Event> {
-    Some(Event::Interrupt)
+    keymap::resolve(options, key_event)
 }
 
 // Inspired by mprocs encode_term module
 // https://github.com/pvolok/mprocs/blob/08d17adebd110501106f86124ef1955fb2beb881/src/encode_term.rs
-fn encode_key(key: KeyEvent) -> Vec<u8> {
+pub(super) fn encode_key(key: KeyEvent) -> Vec<u8> {
     use crossterm::event::KeyCode::*;
 
     if key.kind == KeyEventKind::Release {
@@ -457,13 +353,13 @@ mod test {
     use test_case::test_case;
 
     use super::*;
-    use crate::tui::{search::SearchResults, task::TasksByStatus};
+    use crate::tui::{event::StreamScope, search::SearchResults};
 
     fn search() -> &'static LayoutSections {
         static SEARCH: OnceLock<LayoutSections> = OnceLock::new();
         SEARCH.get_or_init(|| LayoutSections::Search {
             previous_selection: "".into(),
-            results: SearchResults::new(&TasksByStatus::new()),
+            results: SearchResults::new(std::iter::empty()),
         })
     }
 
@@ -491,6 +387,13 @@ mod test {
     const H: KeyEvent = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::empty());
     const SHIFT_H: KeyEvent = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
     const S: KeyEvent = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty());
+
+    #[test]
+    fn ignores_key_release_events() {
+        let mut release = H;
+        release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(translate_key_event(in_list(), release).is_none());
+    }
 
     #[test]
     fn forwards_left_mouse_release() {

@@ -3,12 +3,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
@@ -34,6 +34,7 @@ pub fn affected_cargo_packages(
     members: &HashMap<String, String>,
     base: Option<String>,
     head: Option<String>,
+    probe_env: &ProbeEnv,
 ) -> Result<Option<BTreeMap<String, CargoTests>>, Error> {
     if !cfg!(windows) {
         supported()?;
@@ -47,7 +48,7 @@ pub fn affected_cargo_packages(
     if scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()).unwrap_or(0) == 0 {
         return Ok(None);
     }
-    let plan = TestPlan::load(repo.root.as_std_path(), members)?;
+    let plan = TestPlan::load(repo.root.as_std_path(), members, probe_env)?;
     let doc = selection(cmd, Some(&plan))?;
     if doc.run == Run::All {
         return Ok(None);
@@ -119,6 +120,25 @@ struct TestRoot {
     package: String,
     integration: Option<String>,
     requires_features: bool,
+    /// Whether `cargo test` runs tests of this root (a test harness or
+    /// doctests), as opposed to a target it only compiles, such as an example.
+    tested: bool,
+    /// Whether the target root is below its owning package's directory, where
+    /// the `cargo-test` adapter discovers tests. A root outside its package is
+    /// not traced for that package even when another package's discovery
+    /// happens to cover the same file.
+    in_package: bool,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<MetadataPackage>,
+}
+
+#[derive(Deserialize)]
+struct MetadataPackage {
+    id: String,
+    manifest_path: String,
 }
 
 pub(crate) struct TestPlan {
@@ -130,8 +150,13 @@ pub(crate) struct TestPlan {
 }
 
 impl TestPlan {
-    fn load(root: &Path, members: &HashMap<String, String>) -> anyhow::Result<Self> {
-        let output = Command::new("cargo")
+    fn load(
+        root: &Path,
+        members: &HashMap<String, String>,
+        probe_env: &ProbeEnv,
+    ) -> anyhow::Result<Self> {
+        let output = probe_env
+            .command("cargo", root)
             .current_dir(root)
             .args([
                 "test",
@@ -155,11 +180,52 @@ impl TestPlan {
             graph.version == 1 && !graph.roots.is_empty(),
             "unsupported or empty Cargo unit graph"
         );
+        let metadata_output = probe_env
+            .command("cargo", root)
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ])
+            .output()
+            .context("could not ask Cargo for package metadata")?;
+        ensure!(
+            metadata_output.status.success(),
+            "Cargo package metadata unavailable: {}",
+            String::from_utf8_lossy(&metadata_output.stderr).trim()
+        );
+        let metadata: Metadata = serde_json::from_slice(&metadata_output.stdout)
+            .context("invalid Cargo package metadata")?;
+        let package_dirs: HashMap<String, PathBuf> = metadata
+            .packages
+            .into_iter()
+            .filter_map(|package| {
+                let manifest =
+                    turborepo_trace_core::fs::normalize(Path::new(&package.manifest_path));
+                manifest.parent().map(|dir| (package.id, dir.to_path_buf()))
+            })
+            .collect();
         let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
-            let path = Path::new(&unit.target.src_path).strip_prefix(root)?;
+            let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
+            let path = src.strip_prefix(root).with_context(|| {
+                format!(
+                    "Cargo target {} is outside {}",
+                    src.display(),
+                    root.display()
+                )
+            })?;
             Ok(turborepo_trace_core::fs::graph_path(path).into_owned())
+        };
+        let in_package = |unit: &Unit| -> bool {
+            let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
+            package_dirs
+                .get(&unit.pkg_id)
+                .is_some_and(|dir| src.starts_with(dir))
         };
         for i in graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
@@ -172,6 +238,8 @@ impl TestPlan {
                 package: name.clone(),
                 integration: binary,
                 requires_features: !unit.target.required_features.is_empty(),
+                tested: matches!(unit.mode.as_str(), "test" | "doctest"),
+                in_package: in_package(unit),
             });
         }
         for unit in &graph.units {
@@ -195,14 +263,36 @@ impl TestPlan {
 
     /// Replace only workspace package links. In particular an `include_str!`
     /// of a target's source remains an input regardless of the Cargo graph.
-    pub(crate) fn apply(&self, g: &impl GraphView, patch: &mut Patch) -> anyhow::Result<Entries> {
+    ///
+    /// `inventory` is the graph's `cargo-test` test files. A test root the
+    /// inventory does not hold (a target outside its package directory, which
+    /// the adapter does not discover) has no traced inputs: the selection
+    /// cannot tell whether it is affected, so it fails and every test runs.
+    pub(crate) fn apply(
+        &self,
+        g: &impl GraphView,
+        inventory: &NodeSet,
+        patch: &mut Patch,
+    ) -> anyhow::Result<Entries> {
         let node = |path: &str| {
             g.node_by_path(path)
                 .with_context(|| format!("Cargo target missing from trace: {path}"))
         };
         let mut set = NodeSet::new(g.node_count());
-        for path in self.roots.keys() {
-            set.insert(node(path)?);
+        for (path, owners) in &self.roots {
+            let n = node(path)?;
+            // A build root (`cargo test` compiles examples) is no test: Cargo
+            // runs no test of it, so the inventory need not know it. Every
+            // owning package's test root must also be below its package
+            // directory, where the adapter discovers tests.
+            for root in owners.iter().filter(|root| root.tested) {
+                ensure!(
+                    root.in_package && inventory.contains(n),
+                    "Cargo test target {path} is not a test the trace knows; the selection cannot \
+                     decide whether it is affected"
+                );
+            }
+            set.insert(n);
         }
         for (path, deps) in &self.deps {
             let from = node(path)?;

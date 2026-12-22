@@ -44,7 +44,7 @@
 //!
 //! A reused shard is byte-identical to what a fresh trace of the same tree
 //! would produce, as long as the observations are complete; the property test
-//! in `tests/compose.rs` checks this across random edits.
+//! in `tests/store/compose.rs` checks this across random edits.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -393,6 +393,10 @@ const SINK_FLUSH_BYTES: usize = 64 << 20;
 /// analyses held at once in a cold build; a refresh of a few packages is one
 /// batch).
 const ANALYZE_BATCH_FILES: usize = 16_384;
+
+/// Successors of one package edge copied into the shard. A larger expansion is
+/// a covered uncertainty on the package directory, not a silent drop.
+const MAX_PACKAGE_FANOUT: usize = 4_096;
 
 impl ShardSink {
     fn flush(&mut self, store: &Path) -> Result<(), Error> {
@@ -1161,6 +1165,14 @@ fn tree_part(
 ) -> TreePart {
     let fs = cx.fs();
     let root = root.to_path_buf();
+    if !crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice()) {
+        return TreePart {
+            digest: 0,
+            reuse: None,
+            listings: Vec::new(),
+            walked: WalkedDeps::default(),
+        };
+    }
     let mut h = Hasher::new("tree");
     let mut covers: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut reusable = true;
@@ -2242,9 +2254,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let make_tracer = || tracer_for(&repo, opts, langs, graph_in_tree.as_deref());
     // The task workspace (every manifest read again) right after discovery,
     // overlapping the tracer and the hash cache.
-    let manifests = crate::smallfiles::SmallFiles::open(
-        &crate::cache_dir(&out).join(crate::cache_file::MANIFESTS),
-    );
+    let manifests = crate::smallfiles::SmallFiles::for_graph(&out);
     let (((ws, task_graph), (lock_loader, locks, lock_hashes)), (hashes, tracer)) = rayon::join(
         || {
             rayon::join(
@@ -2455,6 +2465,14 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 .as_ref()
                 .and_then(|m| cx.hashes.hash(&repo.join(m)).ok());
             let (key, old) = p.old.as_ref()?;
+            // Invalid walk-ups are not expanded. Missing the old shard retraces
+            // the package; a shard that loaded but fails the same check does too.
+            if !crate::normalize::walkups_ok(
+                old.get().package.root.as_str(),
+                old.get().probes.as_slice(),
+            ) {
+                return None;
+            }
             static HASH: Span = Span::new("validate: entry hashes of a package (stat)");
             static OBS: Span = Span::new("validate: observation digest of a package");
             let tv = Instant::now();
@@ -4241,6 +4259,34 @@ pub(crate) fn assemble(
                         request: request_of(e),
                         target: TargetRec::None,
                     });
+                }
+                // A package expansion past the budget is a covered uncertainty, not a
+                // dropped dependency and not one edge record per member.
+                if e.succ.len() > MAX_PACKAGE_FANOUT
+                    && e.edge.kind == turborepo_trace_core::RefKind::Package
+                {
+                    let dir = cx
+                        .tracer
+                        .path_of(e.succ[0])
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    let u = Uncertainty::new(
+                        turborepo_trace_core::UncertaintyKind::PatternTooBroad,
+                        e.edge.span,
+                        format!(
+                            "package expansion of {} files exceeds the budget; covered by the \
+                             package directory",
+                            e.succ.len()
+                        ),
+                    )
+                    .with_scope(turborepo_trace_core::UncertaintyScope {
+                        dir,
+                        pattern: "*".into(),
+                    });
+                    let effect = crate::convert::effect_of(e.edge.kind);
+                    push_unc(&u, line, effect, &mut uncs);
+                    continue;
                 }
                 for s in &e.succ {
                     let path = cx.tracer.path_of(*s);

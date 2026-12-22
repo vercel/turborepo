@@ -311,7 +311,9 @@ fn files_without_references() {
         b"import { AAA, BBB } from './c';\nconst MAX_SIZE = 3;\nconst X_Y: number = 1;\n\
           export const a = MAX_SIZE + 1;\nfoo(a == B_C, MAX_SIZE);\n\
           switch (a) { case FOO_BAR: break; }\nconst m = { method: 'POST', other: [AAA] };\n\
-          // NOTE: see DATA_FILE: docs\nconst t = a ? AAA : BBB;\n"
+          // NOTE: see DATA_FILE: docs\nconst t = a ? AAA : BBB;\n\
+          const s = 'AAA: BBB // CCC';\n",
+        Dialect::JS,
     ));
     for src in [
         "x = { DATA_FILE: 1 }",
@@ -326,9 +328,103 @@ fn files_without_references() {
         "spawn(c, { env: { ...process.env, DATA_FILE } })",
         "set(v,\n  'DATA_FILE',\n)",
         "cfg.DATA_FILE ||= v",
+        "x = {\n  // why\n  'DATA_FILE': v,\n}",
+        "const o = { /* c */ DATA_FILE: `v // w` }",
+        "const u = 'http://x'; set('DATA_FILE', v)",
+        "const s = `${ { DATA_FILE: 1 } }`",
+        "const re = a / b; set('DATA_FILE', v)",
+        "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };",
     ] {
-        assert!(super::env::may_have_facts(src.as_bytes()), "{src}");
+        assert!(
+            super::env::may_have_facts(src.as_bytes(), Dialect::JS),
+            "{src}"
+        );
     }
+}
+
+/// A quote inside a regex literal is not a string delimiter: the prefilter has
+/// to find an object key, or a string argument, later on the same line.
+#[test]
+fn regex_literal_quotes_do_not_hide_environment_facts() {
+    let src = "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("regex.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
+    );
+
+    let src = "const re = /\"/; vi.stubEnv('DATA_FILE', '/srv/data.json');\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("regex.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
+    );
+}
+
+/// A contextual keyword (`of`) followed by division can be lexed as a regex
+/// through the next `/`; the prefilter must not hide an object key between.
+#[test]
+fn division_after_contextual_keyword_does_not_hide_environment_facts() {
+    let src = "const of = 8, cfg = { half: of / 2, DATA_FILE: 'data.json', quarter: of / 4 };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+
+    // The apparent regex can end at a slash inside a string, leaving the key
+    // inside a mis-lexed string token after the regex.
+    let src = "const of = 8, cfg = { half: of / 2, y: 'a/b', DATA_FILE: 'data.json', quarter: of \
+               / 4 };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+
+    // Division after a function-expression body can also be mis-lexed as a
+    // regex, with the closing quote of `a/b` starting a string that swallows
+    // the key.
+    let src = "const n = function() {} / 2, y = 'a/b', cfg = { DATA_FILE: 'data.json' };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("function-division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+
+    // TypeScript generic type arguments end in `>`, which the lexer also
+    // treats as a regex-allowing predecessor.
+    let src = "type box<T> = number; const n = 8 as box<number> / 2, y = \"a/b\", cfg = { \
+               DATA_FILE: \"data.json\" };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::TS));
+    let fs = facts("generic-division.ts", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
 }
 
 /// Facts are off without the scan option, and for declaration files.
@@ -341,6 +437,140 @@ fn facts_are_opt_in() {
         Some("a.js"),
     );
     assert!(ex.facts.is_empty());
+}
+
+/// A chain of top-level functions that ends in a computed environment read.
+/// Discovery follows the calls up the chain; following one link per round over
+/// every body is cubic in the number of functions.
+#[test]
+fn a_delegation_chain_is_not_rescanned() {
+    let n = 1500;
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!(
+            "function f{i}(k: string): string {{ return f{}(k); }}\n",
+            i + 1
+        ));
+    }
+    src.push_str(&format!(
+        "function f{n}(k: string): string {{ return process.env[k] ?? 'none'; }}\nexport function \
+         read(k: string): string {{ return f0(k); }}\n"
+    ));
+    let start = std::time::Instant::now();
+    let _ = facts("chain.ts", &src);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+}
+
+/// The call chain is followed across more than one function, and a function
+/// past the file's discovery budget is still a candidate, so the helper at the
+/// head of the chain is found.
+#[test]
+fn helper_discovery_follows_calls_through_the_budget() {
+    let short = "function inner(k: string): string { return process.env[k]; }\nfunction mid(k: \
+                 string): string { return inner(k); }\nexport function read(k: string): string { \
+                 return mid(k); }\n";
+    assert_eq!(
+        helper(&facts("chain.ts", short), "read").map(|v| v.alts.clone()),
+        Some(vec![term(
+            EnvBase::Str,
+            vec![EnvPart::Var(EnvName::Arg(0))]
+        )])
+    );
+    let mut deep = String::from("export function read(k: string): string { return f4200(k); }\n");
+    for i in 0..4200 {
+        deep.push_str(&format!(
+            "function f{i}(k: string): string {{ return f{}(k); }}\n",
+            i + 1
+        ));
+    }
+    deep.push_str("function f4200(k: string): string { return process.env[k]; }\n");
+    let start = std::time::Instant::now();
+    let fs = facts("deep.ts", &deep);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    assert_eq!(
+        helper(&fs, "read").map(|v| v.alts.clone()),
+        Some(vec![term(
+            EnvBase::Str,
+            vec![EnvPart::Var(EnvName::Arg(0))]
+        )])
+    );
+}
+
+/// Thousands of declarations of one name cost discovery no more than the same
+/// file with every declaration named apart: each is one caller of the name,
+/// not an edge to every declaration that has it.
+#[test]
+fn same_named_functions_do_not_multiply_edges() {
+    let file = |same: bool| {
+        let mut src = String::new();
+        for i in 0..20_000 {
+            let name = if same {
+                String::from("samefn")
+            } else {
+                format!("f{i:05}")
+            };
+            src.push_str(&format!("function {name}(): string;\n"));
+        }
+        src.push_str(if same {
+            "function samefn(): string { return process.env[x] ?? 'none'; }\nexport function \
+             read(x: string): string { return samefn(x); }\n"
+        } else {
+            "function impl(): string { return process.env[x] ?? 'none'; }\nexport function read(x: \
+             string): string { return impl(x); }\n"
+        });
+        src
+    };
+    let timed = |src: &str| {
+        let start = std::time::Instant::now();
+        let _ = facts("overloads.ts", src);
+        start.elapsed()
+    };
+    let same = timed(&file(true));
+    let apart = timed(&file(false));
+    assert!(
+        same < apart * 3 + std::time::Duration::from_secs(1),
+        "same-named {same:?}, named apart {apart:?}"
+    );
+}
+
+/// A delegating function with a non-ASCII name is followed like any other.
+#[test]
+fn helper_discovery_follows_a_unicode_name() {
+    let fs = facts(
+        "uni.ts",
+        "function 読む(k: string): string { return process.env[k] ?? 'none'; }\nexport function \
+         read(k: string): string { return 読む(k); }\n",
+    );
+    assert_eq!(
+        helper(&fs, "read").map(|v| v.alts.clone()),
+        Some(vec![
+            term(EnvBase::Str, vec![EnvPart::Var(EnvName::Arg(0))]),
+            lit("none"),
+        ])
+    );
+}
+
+/// JavaScript identifiers may continue with combining marks and joiners; the
+/// backward callee scan has to keep all of them.
+#[test]
+fn helper_discovery_follows_unicode_marks_and_joiners() {
+    for callee in ["read\u{0301}", "read\u{200c}", "read\u{200d}"] {
+        let src = format!(
+            "function {callee}(k: string): string {{ return process.env[k] ?? 'none'; }}\nexport \
+             function read(k: string): string {{ return {callee}(k); }}\n"
+        );
+        let fs = facts("uni.ts", &src);
+        assert_eq!(
+            helper(&fs, "read").map(|v| v.alts.clone()),
+            Some(vec![
+                term(EnvBase::Str, vec![EnvPart::Var(EnvName::Arg(0))]),
+                lit("none"),
+            ]),
+            "callee {callee:?}"
+        );
+    }
 }
 
 /// Repeated candidate variable names in one call are evaluated once rather than
@@ -466,5 +696,47 @@ fn collector_budget_emits_conservative_unknown() {
     assert!(
         matches!(got[1].2.alts.as_slice(), [EnvAlt::Unknown(_)]),
         "{got:?}"
+    );
+}
+
+/// Upper-case expression statements on one line: every candidate asks which
+/// byte precedes it, and the prefilter answers every query in one forward pass
+/// instead of rescanning the text before each one.
+#[test]
+fn single_line_of_candidates_is_prefiltered_once() {
+    let mut src = String::new();
+    for _ in 0..40_000 {
+        src.push_str("AAAA;");
+    }
+    let start = std::time::Instant::now();
+    assert!(!super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    src.push_str("x = { DATA_FILE: v };");
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+}
+
+/// A file past the flow pass's size bound is not scanned: the prefilter reports
+/// a possible fact and the bounded pass decides.
+#[test]
+fn file_past_the_flow_size_bound_is_not_scanned() {
+    let src = vec![b' '; super::MAX_BYTES + 1];
+    assert!(super::env::may_have_facts(&src, Dialect::JS));
+}
+
+/// A file of candidates on one line still gives the assignment at its end.
+#[test]
+fn assignment_after_a_line_of_candidates() {
+    let mut src = String::new();
+    for _ in 0..2_000 {
+        src.push_str("AAAA;");
+    }
+    src.push_str("process.env.DATA_FILE = '/srv/data.json';\n");
+    let fs = facts("line.js", &src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
     );
 }

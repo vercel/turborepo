@@ -25,7 +25,7 @@ use serde_yaml_ng::Value;
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx::{self, PathFsx};
 
-use super::dockerfile::BuildVars;
+use super::dockerfile::{BuildVars, VarValue};
 use crate::{
     sources::{DiscoveredTask, Workspace},
     spec::{TaskId, TaskRef, TaskSpec},
@@ -150,6 +150,20 @@ fn scalar(v: &Value) -> Option<String> {
 pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
     let rel = ws.rel(file);
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let _guard = match super::guard_compose(file) {
+        Ok(g) => g,
+        Err(why) => {
+            let mut file_task =
+                DiscoveredTask::new(TaskId::docker(rel.clone(), None), rel.clone(), dir.clone());
+            file_task.files.push(file.to_path_buf());
+            let detail = format!("compose analysis {why}");
+            file_task
+                .spec
+                .uncertain(UncertaintyKind::UnknownCommand, detail.clone());
+            file_task.spec.membership(dir, "**", detail);
+            return vec![file_task];
+        }
+    };
     let env_file = dir.join(".env");
     let env = fsx::read_to_string(&env_file)
         .map(|s| dotenv(&s))
@@ -251,9 +265,11 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
                         for (k, v) in m {
                             if let Some(k) = scalar(k) {
                                 let v = match scalar(v) {
-                                    Some(v) => Some(interp(&v, &mut unknown)),
+                                    Some(v) => VarValue::Known(interp(&v, &mut unknown)),
                                     // `KEY:` without a value: from the environment.
-                                    None => env.get(&k).cloned(),
+                                    None => env
+                                        .get(&k)
+                                        .map_or(VarValue::Unset, |s| VarValue::Known(s.clone())),
                                 };
                                 args.insert(k, v);
                             }
@@ -262,10 +278,15 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
                     Some(Value::Sequence(s)) => {
                         for v in s.iter().filter_map(scalar) {
                             match v.split_once('=') {
-                                Some((k, v)) => {
-                                    args.insert(k.to_string(), Some(interp(v, &mut unknown)))
-                                }
-                                None => args.insert(v.clone(), env.get(&v).cloned()),
+                                Some((k, v)) => args.insert(
+                                    k.to_string(),
+                                    VarValue::Known(interp(v, &mut unknown)),
+                                ),
+                                None => args.insert(
+                                    v.clone(),
+                                    env.get(&v)
+                                        .map_or(VarValue::Unset, |s| VarValue::Known(s.clone())),
+                                ),
                             };
                         }
                     }
@@ -321,6 +342,22 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
         let ctx: PathBuf = fsx::join(&dir, &ctx_s);
         let df_path = fsx::join(&ctx, dockerfile.as_deref().unwrap_or("Dockerfile"));
         let a = super::analyze(ws, &df_path, inline.as_deref(), Some(&ctx), &args);
+        if a.stopped {
+            spec.uncertain(
+                UncertaintyKind::UnknownCommand,
+                format!("compose service `{name}`: Dockerfile analysis stopped"),
+            );
+            spec.membership(ctx.clone(), "**", "docker analysis cycle");
+            t.spec.merge(spec);
+            file_task.spec.dep(
+                TaskRef::Id {
+                    id: TaskId::docker(rel.clone(), Some(name.clone())),
+                },
+                "compose service",
+            );
+            out.push(t);
+            continue;
+        }
         if a.missing {
             spec.input(df_path.clone());
             spec.uncertain(

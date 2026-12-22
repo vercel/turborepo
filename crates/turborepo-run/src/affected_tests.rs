@@ -21,6 +21,7 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_repository::{
     native_tasks::NativeCommandProgram,
     package_graph::{PackageGraph, PackageName},
+    toolchain::ProbeEnv,
 };
 use turborepo_scm::SCM;
 use turborepo_task_id::TaskId;
@@ -37,6 +38,12 @@ pub struct AffectedTestsContext<'a> {
     pub root_turbo_json: &'a AbsoluteSystemPath,
     /// The local cache directory of the run.
     pub cache_dir: &'a AbsoluteSystemPath,
+    /// The base ref configuration resolved, when set.
+    pub scm_base: Option<&'a str>,
+    /// The head ref configuration resolved, when set.
+    pub scm_head: Option<&'a str>,
+    /// Managed-tool overrides for any toolchain subprocesses selection spawns.
+    pub probe_env: &'a ProbeEnv,
 }
 
 /// A task of the run whose command a toolchain inferred.

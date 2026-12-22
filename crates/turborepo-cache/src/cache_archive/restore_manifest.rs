@@ -1,7 +1,9 @@
 use std::{collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath};
+#[cfg(test)]
+use turbopath::AnchoredSystemPathBuf;
+use turbopath::{AbsoluteSystemPath, IntoUnix, RelativeUnixPath};
 
 use super::Error;
 use crate::format::generate_temp_path;
@@ -72,6 +74,7 @@ impl RestoreManifest {
 
     /// Records every entry in `paths` (relative to `anchor`) as it currently
     /// is on disk: regular files, directories, and symlinks.
+    #[cfg(test)]
     pub fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
         let mut manifest = Self::new();
         for path in paths {
@@ -258,6 +261,7 @@ impl RestoreManifest {
         Some(paths)
     }
 
+    #[cfg(test)]
     pub fn read(path: &AbsoluteSystemPath) -> Option<Self> {
         let contents = std::fs::read_to_string(path.as_path()).ok()?;
         serde_json::from_str(&contents).ok()

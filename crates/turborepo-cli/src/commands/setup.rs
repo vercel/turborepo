@@ -12,8 +12,8 @@ use turborepo_setup::{
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
+use turborepo_style::ColorConfig;
 use turborepo_turbo_json::ToolPolicy;
-use turborepo_ui::ColorConfig;
 
 use crate::cli::{Args, SetupArgs};
 
@@ -78,9 +78,9 @@ pub enum Error {
     #[diagnostic(
         code(turbo::setup::unclassified_libc),
         help(
-            "turbo reads the ELF interpreter of /bin/sh, then the libc.so.6 beside a glibc loader \
-             or the release a musl loader embeds, without running them. Managed setup requires a \
-             glibc host with those files."
+            "turbo reads the ELF interpreter of /bin/sh, then looks for libc.so.6 beside the \
+             glibc loader or in system library directories. On musl it reads the loader's \
+             embedded release. Managed setup requires a glibc host with readable system files."
         )
     )]
     UnclassifiedLibc(turborepo_platform::LibcError),

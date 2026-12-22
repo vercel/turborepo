@@ -36,11 +36,20 @@ turbo run [tasks] [options] [-- [args passed to tasks]]
   If you're using Yarn v1, you will need to use `-- --` (two sets of double dashes) to pass arguments through to tasks, e.g. `yarn turbo run build -- -- --sourcemap`. Yarn v1 consumes the first `--` before forwarding arguments to the underlying script.
 </Callout>
 
-If no tasks are provided, `turbo` will display what tasks are available for the packages in the repository.
+If no tasks are provided in an interactive terminal, `turbo run` opens a searchable task picker for the configured tasks in scope:
 
 ```bash title="Terminal"
 turbo run
 ```
+
+The picker supports:
+
+- Typing to filter by task or package name (`Tab` to clear, `Backspace` to edit)
+- Grouping by **Tasks** or **Packages** with `←` / `→`
+- Moving with `↑` / `↓` and toggling individual tasks or entire groups with `Space`
+- Running the focused or selected tasks with `Enter` (or canceling with `Esc` / `Ctrl+C`)
+
+Flags such as `--filter`, `--affected`, and `--dry` narrow the tasks shown in the picker and are preserved when the selected tasks run. In CI, non-interactive or redirected output, `TERM=dumb`, or repositories with no configured executable tasks, `turbo run` prints the available tasks and exits with status `1`.
 
 ## Options
 

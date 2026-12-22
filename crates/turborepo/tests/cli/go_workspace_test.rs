@@ -4,7 +4,7 @@
     allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)
 )]
 
-use std::{fs, path::Path, sync::OnceLock};
+use std::{fs, path::Path};
 #[cfg(unix)]
 use std::{
     process::{Child, Stdio},
@@ -76,13 +76,6 @@ fn setup_go_e2e_workspace(dir: &Path) {
     setup::setup_git(dir).unwrap();
 }
 
-fn shared_go_caches() -> &'static Path {
-    static CACHES: OnceLock<std::path::PathBuf> = OnceLock::new();
-    CACHES
-        .get_or_init(|| crate::common::integration_toolchain_cache_dir("go"))
-        .as_path()
-}
-
 /// Opt in to cold Go compilation/module caches when the cache itself is under
 /// test.
 fn cold_go_caches() -> tempfile::TempDir {
@@ -94,7 +87,7 @@ fn run_turbo(dir: &Path, args: &[&str]) -> std::process::Output {
 }
 
 fn run_turbo_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
-    run_turbo_with_env_and_go_caches(dir, args, env, shared_go_caches())
+    run_turbo_with_env_and_go_caches(dir, args, env, crate::common::go_toolchain_cache_dir())
 }
 
 fn run_turbo_with_env_and_go_caches(
@@ -122,7 +115,7 @@ fn run_turbo_with_env_and_go_caches(
 }
 
 fn run_go(dir: &Path, args: &[&str]) -> std::process::Output {
-    run_go_with_caches(dir, args, shared_go_caches())
+    run_go_with_caches(dir, args, crate::common::go_toolchain_cache_dir())
 }
 
 fn run_go_with_caches(dir: &Path, args: &[&str], caches: &Path) -> std::process::Output {
@@ -156,8 +149,8 @@ fn test_go_compilation_caches_are_shared_unless_cold_requested() {
         assert_command_success(&output, "read Go cache environment");
         String::from_utf8(output.stdout).unwrap()
     };
-    let shared = read_caches(shared_go_caches());
-    assert_eq!(shared, read_caches(shared_go_caches()));
+    let shared = read_caches(crate::common::go_toolchain_cache_dir());
+    assert_eq!(shared, read_caches(crate::common::go_toolchain_cache_dir()));
     let cold = cold_go_caches();
     let cold_env = read_caches(cold.path());
     assert_ne!(shared, cold_env);
@@ -168,7 +161,7 @@ fn test_go_compilation_caches_are_shared_unless_cold_requested() {
             caches.join("go-mod").display()
         )
     };
-    assert_eq!(shared, expected(shared_go_caches()));
+    assert_eq!(shared, expected(crate::common::go_toolchain_cache_dir()));
     assert_eq!(cold_env, expected(cold.path()));
 }
 

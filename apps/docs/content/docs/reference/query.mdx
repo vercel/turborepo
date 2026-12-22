@@ -77,9 +77,45 @@ query {
 
 You can also save the query as `ci-plan.gql` and run `turbo query ci-plan.gql`.
 
+### Workspace tasks and dependency paths
+
+The root field `tasks(filter: TaskPredicate)` selects tasks in the resolved workspace task graph.
+Unlike `package.tasks`, it excludes native scripts outside the graph.
+Omit `filter` to select all graph nodes. For example, find the paths from `web#build`
+to tasks that run `tsc`, and count the tasks without a command in the full
+dependency graph of `web#build`:
+
+```graphql title="task-paths.gql"
+query {
+  tasks(filter: {equal: {field: FULL_NAME, value: "web#build"}}) {
+    length
+    items { fullName }
+    withDependencies(filter: {equal: {field: COMMAND, value: null}}) {
+      length
+      items { fullName }
+    }
+    pathsTo(filter: {equal: {field: COMMAND, value: "tsc"}}) {
+      length
+      items {
+        fullName
+        directDependencies { items { fullName } }
+      }
+    }
+  }
+}
+```
+
+`pathsTo(filter: TaskPredicate!)` returns the union of all dependency paths from
+selected tasks to tasks matching the required filter. It includes both endpoints,
+even when a selected task itself matches (a zero-length path). `items` lists each
+task once, sorted by package name, then task name. `length` counts tasks, not paths.
+
+On these items, `directDependencies` lists only dependencies in the returned set.
+Other task relationships still use the full workspace graph.
+
 ### `withDependencies`
 
-`affectedTasks.withDependencies` returns the tasks in the collection and their
+`tasks.withDependencies` and `affectedTasks.withDependencies` return the tasks in the collection and their
 transitive dependencies, deduplicated by task ID and sorted by package name, then
 task name. `length` counts the unique tasks. An empty selection returns an empty
 collection.
@@ -166,7 +202,9 @@ query {
 '
 ```
 
-Task predicates support `and`, `or`, and `not`, as well as `equal` and `notEqual` on `NAME`, `FULL_NAME`, and `EXPERIMENTAL_CI`. `EXPERIMENTAL_CI` compares the resolved `experimentalCI` metadata as JSON: a boolean, an object, or `null` when unset. Objects use structural equality, not partial matching. An omitted predicate `value` is equivalent to explicit `null`. `NAME` and `FULL_NAME` equality still only matches strings, and `TAG` membership still only matches string labels. To select configured values other than `false`, combine `notEqual: {field: EXPERIMENTAL_CI, value: null}` and `notEqual: {field: EXPERIMENTAL_CI, value: false}` with `and`. This comparison does not interpret metadata contents or assign meaning to tags. The optional task `filter` is available on package task lists, task dependency/dependent lists, and `withDependencies`.
+Task predicates support `and`, `or`, and `not`, as well as `equal` and `notEqual` on `NAME`, `FULL_NAME`, `COMMAND`, and `EXPERIMENTAL_CI`. `COMMAND` compares the resolved `command`, including any command override, against an exact string or `null` for tasks without a command.
+
+`EXPERIMENTAL_CI` compares the resolved `experimentalCI` metadata as JSON: a boolean, an object, or `null` when unset. Objects use structural equality, not partial matching. An omitted predicate `value` is equivalent to explicit `null`. `NAME` and `FULL_NAME` equality still only matches strings, and `TAG` membership still only matches string labels. To select configured values other than `false`, combine `notEqual: {field: EXPERIMENTAL_CI, value: null}` and `notEqual: {field: EXPERIMENTAL_CI, value: false}` with `and`. This comparison does not interpret metadata contents or assign meaning to tags. The optional task `filter` is available on workspace and package task lists, task dependency/dependent lists, and `withDependencies`.
 
 For affected tasks, pass `taskFilter` alongside the existing package `filter` or task-name `tasks` arguments:
 

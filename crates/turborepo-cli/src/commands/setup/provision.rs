@@ -84,7 +84,6 @@ impl Transports {
             Some(mirror) => GoTransport::mirrored(policy, mirror)?,
             None => GoTransport::official(policy)?,
         };
-        // Also the private rustup's distribution server.
         let rustup = match &mirrors.rust {
             Some(mirror) => RustupTransport::mirrored(policy, mirror)?,
             None => RustupTransport::official(policy)?,
@@ -852,8 +851,7 @@ pub(super) fn run(
         } else {
             "frozen mode requires turbo.lock"
         }))?;
-    // Probe active host tools before provisioning or downloading anything so
-    // missing or incompatible host binaries fail fast.
+    // Only skip provisioning for tools the host can supply.
     let mut exclude_dirs = vec![root.join(".turbo/bin")];
     if let Some(store) = &tool_store {
         exclude_dirs.push(store.clone());
@@ -1059,7 +1057,13 @@ pub(super) fn run(
         (Some(plan), Some(rustup)) => {
             let scratch = session.scratch("rustup-")?;
             let rustup = rustup.executable(&session, prepared_rustup.as_ref(), scratch.path())?;
-            plan.prepare(&session, &desired, &rustup, &transports.rustup, preparation)?
+            runtime.block_on(plan.prepare(
+                &session,
+                &desired,
+                &rustup,
+                &transports.rustup,
+                preparation,
+            ))?
         }
         _ => None,
     };
@@ -1132,8 +1136,6 @@ pub(super) fn run(
         offline,
         std::time::SystemTime::now(),
     );
-    // Every adapter that transfers verified bytes itself. A Rust toolchain is
-    // fetched by the private rustup, so only its installer is counted.
     let mut report = ToolReport {
         downloaded_bytes: [
             prepared_node.as_ref().map(|p| p.downloaded_bytes()),
@@ -1144,6 +1146,7 @@ pub(super) fn run(
             prepared_uv.as_ref().map(|p| p.downloaded_bytes()),
             prepared_python.as_ref().map(|p| p.downloaded_bytes()),
             prepared_rustup.as_ref().map(|p| p.downloaded_bytes()),
+            prepared_rust.as_ref().map(|p| p.downloaded_bytes()),
             prepared_go.as_ref().map(|p| p.downloaded_bytes()),
         ]
         .into_iter()

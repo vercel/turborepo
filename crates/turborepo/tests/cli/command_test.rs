@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::common::{run_turbo, setup, turbo_output_filters};
+use crate::common::{run_turbo, run_turbo_with_env, setup, turbo_output_filters};
 
 fn version_txt() -> String {
     let path = crate::common::manifest_dir().join("../../version.txt");
@@ -131,6 +131,88 @@ fn test_login_test_run() {
     assert!(
         stdout.contains("Login test run successful"),
         "expected 'Login test run successful' in stdout, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_login_test_run_from_the_environment() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let output = run_turbo_with_env(tempdir.path(), &["login"], &[("TURBO_TEST_RUN", "1")]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        crate::common::combined_output(&output)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "Login test run successful"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "the trigger returns before any setup output: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn test_test_run_trigger_renamed() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let renamed = run_turbo_with_env(tempdir.path(), &["unlink"], &[("TURBO_TEST_RUN", "1")]);
+    assert_eq!(
+        renamed.status.code(),
+        Some(0),
+        "{}",
+        crate::common::combined_output(&renamed)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&renamed.stdout).trim(),
+        "Unlink test run successful"
+    );
+
+    let old_name = run_turbo_with_env(tempdir.path(), &["unlink"], &[("TEST_RUN", "1")]);
+    assert_eq!(
+        old_name.status.code(),
+        Some(0),
+        "{}",
+        crate::common::combined_output(&old_name)
+    );
+    let stdout = String::from_utf8_lossy(&old_name.stdout);
+    assert!(
+        stdout.contains("No Remote Caching config found"),
+        "the bare TEST_RUN name no longer skips the command: {stdout}"
+    );
+    assert!(!stdout.contains("test run successful"), "{stdout}");
+}
+
+#[test]
+fn test_test_run_from_the_environment_refuses_setup() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("turbo.json"),
+        r#"{"futureFlags":{"experimentalSetup":true}}"#,
+    )
+    .unwrap();
+    let output = run_turbo_with_env(
+        tempdir.path(),
+        &["setup", "--plan"],
+        &[("TURBO_TEST_RUN", "1")],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        crate::common::combined_output(&output)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("this setup mode is not implemented"),
+        "{stderr}"
     );
 }
 

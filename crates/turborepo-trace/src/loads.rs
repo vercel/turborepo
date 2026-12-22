@@ -79,42 +79,33 @@ fn npmrc_values(text: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// The scalar value of a top-level `key:` of YAML text and the items of its
-/// block list (`key:` followed by `  - item` lines). Enough for the few
-/// settings read here.
-fn yaml_values(text: &str, key: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
-            continue;
-        };
-        let clean = |s: &str| {
-            s.split(" #")
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['"', '\''])
-                .to_owned()
-        };
-        let v = clean(rest);
-        if !v.is_empty() {
-            out.push(v);
-            continue;
-        }
-        while let Some(next) = lines.peek() {
-            let t = next.trim_start();
-            if t.is_empty() || t.starts_with('#') {
-                lines.next();
-            } else if next.starts_with([' ', '\t', '-']) && t.starts_with('-') {
-                out.push(clean(t.trim_start_matches('-')));
-                lines.next();
-            } else {
-                break;
-            }
+/// A scalar YAML value as text. Nested maps and other shapes are unsupported.
+fn yaml_scalar(v: &serde_yaml_ng::Value) -> Result<String, ()> {
+    match v {
+        serde_yaml_ng::Value::String(s) => Ok(s.clone()),
+        serde_yaml_ng::Value::Bool(b) => Ok(b.to_string()),
+        serde_yaml_ng::Value::Number(n) => Ok(n.to_string()),
+        serde_yaml_ng::Value::Null => Ok(String::new()),
+        _ => Err(()),
+    }
+}
+
+/// The scalar `key` of a YAML document, or each element of its sequence (block
+/// or flow). `Err` when the document or that value is not a shape this reader
+/// understands.
+fn yaml_values(text: &str, key: &str) -> Result<Vec<String>, ()> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|_| ())?;
+    let Some(v) = doc.get(key) else {
+        return Ok(Vec::new());
+    };
+    match v {
+        serde_yaml_ng::Value::Sequence(xs) => xs.iter().map(yaml_scalar).collect(),
+        serde_yaml_ng::Value::Null => Ok(Vec::new()),
+        other => {
+            let s = yaml_scalar(other)?;
+            Ok(if s.is_empty() { Vec::new() } else { vec![s] })
         }
     }
-    out
 }
 
 /// The files at the repository root that decide the install layout
@@ -134,38 +125,40 @@ pub(crate) fn layout(root: &Path) -> Layout {
 pub(crate) fn layout_of(npmrc: Option<&str>, pnpm: Option<&str>, yarnrc: Option<&str>) -> Layout {
     let npmrc = npmrc.unwrap_or_default();
     if let Some(pnpm) = pnpm {
-        let setting = |npm: &str, yaml: &str| {
+        // An unreadable or unsupported document does not prove a strict layout.
+        let setting = |npm: &str, yaml: &str| -> Result<Vec<String>, ()> {
             let mut v = npmrc_values(npmrc, npm);
-            v.extend(yaml_values(pnpm, yaml));
-            v
+            v.extend(yaml_values(pnpm, yaml)?);
+            Ok(v)
         };
-        if setting("node-linker", "nodeLinker")
-            .iter()
-            .any(|v| v == "hoisted")
-        {
+        let Ok(node_linker) = setting("node-linker", "nodeLinker") else {
+            return Layout::Hoisted("pnpm workspace configuration is unreadable");
+        };
+        if node_linker.iter().any(|v| v == "hoisted") {
             return Layout::Hoisted("node-linker is hoisted");
         }
-        if setting("shamefully-hoist", "shamefullyHoist")
-            .iter()
-            .any(|v| v == "true")
-        {
+        let Ok(shamefully) = setting("shamefully-hoist", "shamefullyHoist") else {
+            return Layout::Hoisted("pnpm workspace configuration is unreadable");
+        };
+        if shamefully.iter().any(|v| v == "true") {
             return Layout::Hoisted("shamefully-hoist is on");
         }
         // The patterns pnpm hoisted publicly by default before version 10 stay in: a
         // workspace package with such a name was linked into the root.
         let mut public = vec!["*eslint*".to_owned(), "*prettier*".to_owned()];
-        public.extend(
-            setting("public-hoist-pattern", "publicHoistPattern")
-                .into_iter()
-                .filter(|p| !p.starts_with('!')),
-        );
+        let Ok(patterns) = setting("public-hoist-pattern", "publicHoistPattern") else {
+            return Layout::Hoisted("pnpm workspace configuration is unreadable");
+        };
+        public.extend(patterns.into_iter().filter(|p| !p.starts_with('!')));
         if public.iter().any(|p| p == "*") {
             return Layout::Hoisted("public-hoist-pattern is *");
         }
         return Layout::Strict { public };
     }
     if let Some(yarnrc) = yarnrc {
-        let linker = yaml_values(yarnrc, "nodeLinker");
+        let Ok(linker) = yaml_values(yarnrc, "nodeLinker") else {
+            return Layout::Hoisted("Yarn configuration is unreadable");
+        };
         return match linker.first().map(String::as_str) {
             None | Some("pnp" | "pnpm") => Layout::Strict { public: Vec::new() },
             Some(_) => Layout::Hoisted("Yarn's nodeLinker is node-modules"),
@@ -672,13 +665,20 @@ mod tests {
         assert!(npmrc_values(npmrc, "x").is_empty());
         let yaml = "packages:\n  - 'a/*'\nnodeLinker: isolated # default\npublicHoistPattern:\n  \
                     - pretty-bytes\n  # a comment\n  - '@types/react'\nsavePrefix: ''\n";
-        assert_eq!(yaml_values(yaml, "nodeLinker"), ["isolated"]);
+        assert_eq!(yaml_values(yaml, "nodeLinker").unwrap(), ["isolated"]);
         assert_eq!(
-            yaml_values(yaml, "publicHoistPattern"),
+            yaml_values(yaml, "publicHoistPattern").unwrap(),
             ["pretty-bytes", "@types/react"]
         );
-        assert_eq!(yaml_values(yaml, "packages"), ["a/*"]);
-        assert!(yaml_values(yaml, "shamefullyHoist").is_empty());
+        assert_eq!(yaml_values(yaml, "packages").unwrap(), ["a/*"]);
+        assert!(yaml_values(yaml, "shamefullyHoist").unwrap().is_empty());
+        let inline = "packages: ['a/*']\npublicHoistPattern: ['pretty-bytes', \"@types/react\"]\n";
+        assert_eq!(
+            yaml_values(inline, "publicHoistPattern").unwrap(),
+            ["pretty-bytes", "@types/react"]
+        );
+        assert!(yaml_values("publicHoistPattern: [", "publicHoistPattern").is_err());
+        assert!(yaml_values("publicHoistPattern: { a: 1 }\n", "publicHoistPattern").is_err());
     }
 
     #[test]
@@ -712,6 +712,20 @@ mod tests {
         std::fs::write(r.join(".yarnrc.yml"), "yarnPath: .yarn/releases/yarn.cjs\n").unwrap();
         assert!(!hoisted(r));
         std::fs::write(r.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        assert!(hoisted(r));
+        // A flow-style public hoist list is the same setting as a block list.
+        std::fs::write(r.join(".yarnrc.yml"), "").unwrap();
+        std::fs::write(
+            r.join("pnpm-workspace.yaml"),
+            "packages: ['p/*']\npublicHoistPattern: ['@x/*']\n",
+        )
+        .unwrap();
+        std::fs::write(r.join(".npmrc"), "").unwrap();
+        let Layout::Strict { public } = layout(r) else {
+            panic!("an inline public hoist pattern keeps the layout strict");
+        };
+        assert!(public.iter().any(|p| p == "@x/*"), "{public:?}");
+        std::fs::write(r.join("pnpm-workspace.yaml"), "publicHoistPattern: [\n").unwrap();
         assert!(hoisted(r));
     }
 }

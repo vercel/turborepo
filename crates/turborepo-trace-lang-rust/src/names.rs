@@ -581,16 +581,43 @@ impl<'a> Scan<'a> {
                         && self.punct(open + 4, b'(')
                         && self.ident(open + 5) == Some("test")))
         };
-        let whole = all
-            || (0..n).any(|i| {
-                self.punct(i, b'#')
-                    && self.punct(i + 1, b'!')
-                    && self.punct(i + 2, b'[')
-                    && cfg_test(i + 2)
-            });
-        let mut out = vec![whole; n];
-        if whole {
+        // `#![cfg(test)]` at file level covers the crate root. The same attribute
+        // inside `mod name { ... }` covers that module only.
+        let mut opens: Vec<usize> = Vec::new();
+        let mut file_level = all;
+        let mut module_ranges: Vec<(usize, usize)> = Vec::new();
+        if !all {
+            for i in 0..n {
+                match self.toks[i].kind {
+                    TokKind::Punct(b'{') => opens.push(i),
+                    TokKind::Punct(b'}') => {
+                        opens.pop();
+                    }
+                    TokKind::Punct(b'#')
+                        if self.punct(i + 1, b'!')
+                            && self.punct(i + 2, b'[')
+                            && cfg_test(i + 2) =>
+                    {
+                        match opens.last().copied() {
+                            None => file_level = true,
+                            Some(open) if self.brace_is_module(open) => {
+                                module_ranges.push((open, self.matching(open)));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = vec![file_level; n];
+        if file_level {
             return out;
+        }
+        for (open, end) in module_ranges {
+            for slot in out.iter_mut().take(end.saturating_add(1)).skip(open) {
+                *slot = true;
+            }
         }
         let mut i = 0;
         while i < n {
@@ -639,6 +666,24 @@ impl<'a> Scan<'a> {
             i = end + 1;
         }
         out
+    }
+
+    /// Whether `{` at `open` is the body of a `mod` item, not a function or
+    /// block.
+    fn brace_is_module(&self, open: usize) -> bool {
+        let mut k = open;
+        let mut steps = 0usize;
+        while k > 0 && steps < 8 {
+            k -= 1;
+            steps += 1;
+            if self.ident(k) == Some("mod") {
+                return true;
+            }
+            if matches!(self.toks[k].kind, TokKind::Punct(b';' | b'}' | b'{')) {
+                return false;
+            }
+        }
+        false
     }
 
     fn line(&self, at: u32) -> u32 {
@@ -2418,6 +2463,21 @@ pub fn helper() {
         let src = b"#![cfg(test)]\nfn fixture() { read(\"fixtures/one.json\"); }";
         let (always, tests) = names_by_build(src, false);
         assert!(always.is_empty());
+        assert_eq!(shapes(&tests), ["fixtures/one.json"]);
+        // An inline module's inner attribute does not hide production paths.
+        let src = r#"
+pub fn load() {
+    read("data/a.json");
+}
+mod tests {
+    #![cfg(test)]
+    fn fixture() {
+        read("fixtures/one.json");
+    }
+}
+"#;
+        let (always, tests) = names_by_build(src.as_bytes(), false);
+        assert_eq!(shapes(&always), ["data/a.json"]);
         assert_eq!(shapes(&tests), ["fixtures/one.json"]);
         // A file without tests has nothing of theirs.
         let (always, tests) = names_by_build(br#"fn f() { read("data/a.json"); }"#, false);

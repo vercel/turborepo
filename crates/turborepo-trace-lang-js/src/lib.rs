@@ -79,40 +79,54 @@ fn escape_use(src: &[u8], e: &flow::anchors::EnvEscape, out: &mut RefSink<'_>) {
     out.push(r);
 }
 
-/// The import that a `@jsxImportSource <module>` pragma stands for: with the
-/// automatic JSX runtime the transpiler loads the factory from
-/// `<module>/jsx-runtime` (the development transform from
-/// `<module>/jsx-dev-runtime`, which re-exports or mirrors it). The span is the
-/// module's name in the comment. Only the first pragma counts, as for a
-/// transpiler.
-fn jsx_import_source(src: &[u8]) -> Option<turborepo_trace_core::RawRef<'static>> {
+/// Imports a `@jsxImportSource <module>` pragma stands for. The automatic JSX
+/// runtime loads `<module>/jsx-runtime` in production and
+/// `<module>/jsx-dev-runtime` in development. Those entrypoints are
+/// independent: the development file does not import the production one.
+/// Extraction does not see the transform mode (no compiler options here), so
+/// both are emitted. The span is the module's name in the comment. Only the
+/// first pragma counts, as for a transpiler.
+fn jsx_import_source(src: &[u8]) -> Vec<turborepo_trace_core::RawRef<'static>> {
     use turborepo_trace_core::{RawRef, RefKind, Span, Specifier};
     const PRAGMA: &[u8] = b"@jsxImportSource";
-    let at = memchr::memmem::find(src, PRAGMA)? + PRAGMA.len();
-    let rest = src.get(at..)?;
+    let Some(at) = memchr::memmem::find(src, PRAGMA) else {
+        return Vec::new();
+    };
+    let at = at + PRAGMA.len();
+    let Some(rest) = src.get(at..) else {
+        return Vec::new();
+    };
     // The pragma and its value are separated by blanks on one line.
     let skip = rest
         .iter()
         .take_while(|b| matches!(b, b' ' | b'\t'))
         .count();
     if skip == 0 {
-        return None;
+        return Vec::new();
     }
     let value = &rest[skip..];
     let len = value
         .iter()
         .take_while(|b| !b.is_ascii_whitespace() && **b != b'*')
         .count();
-    let module = std::str::from_utf8(&value[..len]).ok()?;
+    let Ok(module) = std::str::from_utf8(&value[..len]) else {
+        return Vec::new();
+    };
     if module.is_empty() {
-        return None;
+        return Vec::new();
     }
     let start = (at + skip) as u32;
-    Some(RawRef::new(
-        RefKind::Import,
-        Specifier::Literal(format!("{module}/jsx-runtime").into()),
-        Span::new(start, start + len as u32),
-    ))
+    let span = Span::new(start, start + len as u32);
+    ["jsx-runtime", "jsx-dev-runtime"]
+        .into_iter()
+        .map(|entry| {
+            RawRef::new(
+                RefKind::Import,
+                Specifier::Literal(format!("{module}/{entry}").into()),
+                span,
+            )
+        })
+        .collect()
 }
 
 /// The Js language.
@@ -187,10 +201,10 @@ impl Language for JsLanguage {
                 out.fact(m.encode());
             }
         }
-        // A `@jsxImportSource <module>` pragma makes the transpiler import the JSX
-        // factory from `<module>/jsx-runtime`: an import no statement of the
-        // file writes.
-        if let Some(r) = jsx_import_source(src) {
+        // A `@jsxImportSource <module>` pragma makes the transpiler import a JSX
+        // runtime. The mode is not known here, so both entrypoints are recorded:
+        // an import no statement of the file writes.
+        for r in jsx_import_source(src) {
             out.push(r);
         }
         for r in ex.refs {
@@ -215,5 +229,43 @@ impl Language for JsLanguage {
             project,
             &resolve::JsResolveOptions::default(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use turborepo_trace_core::{ExtractCx, Language, PathInterner, RefSink, TraceOptions};
+
+    use super::JsLanguage;
+
+    fn import_specs(src: &str, name: &str) -> Vec<String> {
+        let path = Path::new(name);
+        let file = PathInterner::new().intern(path);
+        let options = TraceOptions::default();
+        let cx = ExtractCx {
+            file,
+            path,
+            options: &options,
+        };
+        let mut sink = RefSink::new();
+        JsLanguage.extract(src.as_bytes(), &cx, &mut sink);
+        sink.refs()
+            .iter()
+            .map(|r| r.spec.to_string())
+            .filter(|s| s.contains("jsx-"))
+            .collect()
+    }
+
+    #[test]
+    fn jsx_import_source_names_both_runtimes() {
+        let src = "/** @jsxImportSource @acme/jsx */\nexport const B = () => <b/>;\n";
+        assert_eq!(
+            import_specs(src, "button.tsx"),
+            ["@acme/jsx/jsx-runtime", "@acme/jsx/jsx-dev-runtime"]
+        );
+        assert!(import_specs("export const n = 1;\n", "plain.ts").is_empty());
+        assert!(import_specs("/** @jsxImportSource */\n", "bare.tsx").is_empty());
     }
 }

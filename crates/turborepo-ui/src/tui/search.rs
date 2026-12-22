@@ -1,7 +1,5 @@
 use std::{collections::HashSet, sync::Arc};
 
-use super::task::TasksByStatus;
-
 #[derive(Debug, Clone)]
 pub struct SearchResults {
     query: String,
@@ -14,22 +12,18 @@ pub struct SearchResults {
 }
 
 impl SearchResults {
-    pub fn new(tasks: &TasksByStatus) -> Self {
+    pub fn new<'a>(tasks: impl Iterator<Item = &'a str>) -> Self {
         Self {
-            tasks: tasks
-                .task_names_in_displayed_order()
-                .map(Arc::from)
-                .collect(),
+            tasks: tasks.map(Arc::from).collect(),
             query: String::new(),
             matches: HashSet::new(),
         }
     }
 
-    /// Updates search results with new search body
-    pub fn update_tasks(&mut self, tasks: &TasksByStatus) {
+    /// Updates search results with the task list's new names
+    pub fn update_tasks<'a>(&mut self, tasks: impl Iterator<Item = &'a str>) {
         self.tasks.clear();
-        self.tasks
-            .extend(tasks.task_names_in_displayed_order().map(Arc::from));
+        self.tasks.extend(tasks.map(Arc::from));
         self.update_matches();
     }
 
@@ -69,62 +63,46 @@ impl SearchResults {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tui::task::Task;
 
-    fn basic_task_list() -> TasksByStatus {
-        TasksByStatus {
-            planned: vec![
-                Task::new("app-a".into()),
-                Task::new("app-b".into()),
-                Task::new("pkg-a".into()),
-            ],
-            ..Default::default()
-        }
-    }
+    const TASKS: [&str; 3] = ["app-a", "app-b", "pkg-a"];
 
     #[test]
     fn test_no_query_no_matches() {
-        let task_list = basic_task_list();
-        let results = SearchResults::new(&task_list);
+        let results = SearchResults::new(TASKS.into_iter());
         assert!(!results.has_matches());
     }
 
     #[test]
     fn test_matches_first_result() {
-        let task_list = basic_task_list();
-        let mut results = SearchResults::new(&task_list);
+        let mut results = SearchResults::new(TASKS.into_iter());
         results.modify_query(|s| s.push_str("app"));
-        let result = results.first_match(task_list.task_names_in_displayed_order());
+        let result = results.first_match(TASKS.into_iter());
         assert_eq!(result, Some("app-a"));
-        let result = results.first_match(task_list.task_names_in_displayed_order().skip(1));
+        let result = results.first_match(TASKS.into_iter().skip(1));
         assert_eq!(result, Some("app-b"));
-        let result = results.first_match(task_list.task_names_in_displayed_order().skip(2));
+        let result = results.first_match(TASKS.into_iter().skip(2));
         assert_eq!(result, None);
     }
 
     #[test]
     fn test_update_task_rebuilds_matches() {
-        let mut task_list = basic_task_list();
-        let mut results = SearchResults::new(&task_list);
+        let mut results = SearchResults::new(TASKS.into_iter());
         results.modify_query(|s| s.push_str("app"));
         assert!(results.has_matches());
-        task_list.planned.remove(0);
-        task_list.planned.push(Task::new("app-c".into()));
-        results.update_tasks(&task_list);
+        results.update_tasks(["app-b", "app-c"].into_iter());
         assert!(results.has_matches());
-        let result = results.first_match(task_list.task_names_in_displayed_order());
+        let result = results.first_match(["app-b", "app-c"].into_iter());
         assert_eq!(result, Some("app-b"));
-        let result = results.first_match(task_list.task_names_in_displayed_order().skip(1));
+        let result = results.first_match(["app-b", "app-c"].into_iter().skip(1));
         assert_eq!(result, Some("app-c"));
     }
 
     #[test]
     fn test_no_match_on_empty_list() {
-        let task_list = basic_task_list();
-        let mut results = SearchResults::new(&task_list);
+        let mut results = SearchResults::new(TASKS.into_iter());
         results.modify_query(|s| s.push_str("app"));
         assert!(results.has_matches());
-        let result = results.first_match(std::iter::empty());
+        let result = results.first_match(std::iter::empty::<&str>());
         assert_eq!(result, None);
     }
 }

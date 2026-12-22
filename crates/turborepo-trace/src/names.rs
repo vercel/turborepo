@@ -24,11 +24,15 @@
 //! after the graph changed, only the list of data files is computed again.
 //!
 //! The manifests that tools read (`package.json`, `tsconfig.json`,
-//! `turbo.json`, `Cargo.toml`, lockfiles, CI workflows) contribute no names:
-//! what tools do with their strings is modeled by the graph's manifests and
-//! tasks. Runner configuration needs no rule here: a test reaches its runner's
-//! config through an edge that is not code loading (`RefFlags::CONFIG`), so the
-//! config's strings never pair with the test's reads.
+//! `turbo.json`, `Cargo.toml`, lockfiles, CI workflows) contribute no names
+//! when the only consumers are manifest or configuration edges: what tools do
+//! with those strings is modeled by the graph's manifests and tasks. A source
+//! file that imports or reads the same file as data contributes its strings
+//! like any other data file. If that file cannot be read, the readers stay
+//! uncertain instead of the names being discarded. Runner configuration needs
+//! no rule here: a test reaches its runner's config through an edge that is
+//! not code loading (`RefFlags::CONFIG`), so the config's strings never pair
+//! with the test's reads.
 //!
 //! `TURBO_TRACE_DEBUG_NAMES=0` turns the layer off (A/B measurements): the
 //! reads are open again.
@@ -41,8 +45,8 @@ use std::{
 
 use turborepo_trace_core::names::{self as facts, Encoded};
 use turborepo_trace_graph::{
-    AffectedOptions, AffectedReport, Change, EdgeAttr, Engine, GraphView, NameIndex, NodeId,
-    NodeSet, RefFlags, RefKind,
+    AffectedOptions, AffectedReport, Change, EdgeAttr, Engine, EntryResult, GraphView, NameIndex,
+    NodeId, NodeSet, Policy, RefFlags, RefKind, UncertainSite, Verdict,
 };
 use turborepo_trace_store::Graph;
 
@@ -71,6 +75,12 @@ pub(crate) struct Layer {
     /// written).
     pub data_scanned: usize,
     pub elapsed: Duration,
+    /// The changed-path index was not finished. Every entry that reaches a
+    /// named read must be selected: a partial index would drop names.
+    pub exhausted: bool,
+    /// Source files that read runtime data whose names could not be read.
+    /// Their computed reads stay open.
+    pub open_readers: Vec<NodeId>,
 }
 
 /// Whether `path` is a manifest or configuration that tools read (the package
@@ -100,18 +110,20 @@ pub(crate) fn is_tool_manifest(path: &str) -> bool {
             && name.ends_with(".json"))
 }
 
-/// Whether `path` is a data file whose strings can be names, and whether it is
-/// JSON.
+/// Whether `path` is JSON, YAML or TOML, and whether it is JSON. A tool
+/// manifest is included: [`data_nodes`] decides from the incoming edges whether
+/// it is runtime data or configuration only.
 fn data_kind(path: &str) -> Option<bool> {
-    if is_tool_manifest(path) {
-        return None;
-    }
     match path.rsplit_once('.').map(|x| x.1) {
         Some("json" | "json5" | "jsonc") => Some(true),
         Some("yaml" | "yml" | "toml") => Some(false),
         _ => None,
     }
 }
+
+/// Fact stored when a runtime-consumed manifest could not be scanned. An empty
+/// fact would discard its names and let the names bound close its readers.
+const UNANALYZED: &str = "names-unanalyzed";
 
 /// The `k`-th ancestor of the directory `dir` (`""` is the root).
 fn ancestor(dir: &str, k: u32) -> &str {
@@ -125,18 +137,70 @@ fn ancestor(dir: &str, k: u32) -> &str {
     d
 }
 
+/// Segment starts of `path`, including 0.
+fn segment_starts(path: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in path.bytes().enumerate() {
+        if b == b'/' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// Inserts each slice of `path` from `starts` to `end` that is no longer than a
+/// source name. Returns false when the hash budget is spent.
+fn insert_bounded<'a>(
+    shapes: &mut HashSet<&'a str>,
+    path: &'a str,
+    starts: &[usize],
+    end: usize,
+    hashed: &mut usize,
+) -> bool {
+    for &s in starts {
+        if s >= end {
+            continue;
+        }
+        let len = end - s;
+        if len > facts::MAX_LEN {
+            continue;
+        }
+        *hashed += len;
+        if *hashed > KEY_HASH_BUDGET {
+            return false;
+        }
+        shapes.insert(&path[s..end]);
+    }
+    true
+}
+
+/// Bytes of changed-path slices hashed into the shape set before the index
+/// stops and the query selects conservatively. A deep path otherwise hashes
+/// every overlapping subpath, and each hash reads the slice.
+const KEY_HASH_BUDGET: usize = 128 << 20;
+
+/// Segments in one changed path before the index stops. A repository path does
+/// not have this many.
+const KEY_SEGMENT_BUDGET: usize = 4_096;
+
 /// What a changed path can be named by: every suffix of the path and of each of
 /// its directories (and of the file without its extensions, for two or more
-/// segments), and every directory above it.
+/// segments), and every directory above it. Substrings longer than a source
+/// name ([`facts::MAX_LEN`]) are not indexed: a name cannot be one. Directory
+/// suffixes are expanded once and shared by the files under them.
 struct Keys<'a> {
     shapes: HashSet<&'a str>,
     /// Every suffix of a changed path that starts at a segment boundary, in
     /// order: what a shape whose last segment can be continued is looked up
-    /// in ([`Keys::continued`]).
+    /// in ([`Keys::continued`]). Longer than [`facts::MAX_LEN`] is truncated:
+    /// a name is not longer than that.
     suffixes: Vec<&'a str>,
     dirs: HashSet<&'a str>,
     /// The changed paths by directory: `(file name, path)`.
     files: std::collections::HashMap<&'a str, Vec<(&'a str, &'a str)>>,
+    /// The budget ran out. The sets are empty: a partial index would hide
+    /// names.
+    exhausted: bool,
 }
 
 impl<'a> Keys<'a> {
@@ -145,49 +209,85 @@ impl<'a> Keys<'a> {
         let mut suffixes = Vec::new();
         let mut dirs = HashSet::new();
         let mut files: std::collections::HashMap<&str, Vec<(&str, &str)>> = Default::default();
+        let mut dir_paths: Vec<&str> = Vec::new();
+        let mut hashed = 0usize;
+        let mut exhausted = false;
         dirs.insert("");
         for c in changes {
+            if exhausted {
+                break;
+            }
             let path = c.path.trim_matches('/');
             if path.is_empty() {
                 continue;
             }
-            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-            files.entry(dir).or_default().push((name, path));
-            let mut starts = vec![0usize];
-            let mut ends = Vec::new();
-            for (i, b) in path.bytes().enumerate() {
-                if b == b'/' {
-                    ends.push(i);
-                    starts.push(i + 1);
-                }
+            let (dir, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+            files.entry(dir).or_default().push((file_name, path));
+            let starts = segment_starts(path);
+            if starts.len() > KEY_SEGMENT_BUDGET {
+                exhausted = true;
+                break;
             }
-            ends.push(path.len());
-            suffixes.extend(starts.iter().map(|&s| &path[s..]));
+            for &s in &starts {
+                let end = (s + facts::MAX_LEN).min(path.len());
+                suffixes.push(&path[s..end]);
+            }
+            let mut d = dir;
+            loop {
+                if dirs.insert(d) && !d.is_empty() {
+                    dir_paths.push(d);
+                }
+                if d.is_empty() {
+                    break;
+                }
+                d = d.rsplit_once('/').map_or("", |x| x.0);
+            }
             let n = starts.len();
-            for end in 0..n {
-                if end + 1 < n {
-                    dirs.insert(&path[..ends[end]]);
-                }
-                for &s in &starts[..=end] {
-                    shapes.insert(&path[s..ends[end]]);
-                }
+            if !insert_bounded(&mut shapes, path, &starts, path.len(), &mut hashed) {
+                exhausted = true;
+                break;
             }
             let last = &path[starts[n - 1]..];
             for (i, b) in last.bytes().enumerate() {
-                if b == b'.' && i > 0 {
-                    for &s in &starts[..n - 1] {
-                        shapes.insert(&path[s..starts[n - 1] + i]);
-                    }
+                if b == b'.'
+                    && i > 0
+                    && !insert_bounded(
+                        &mut shapes,
+                        path,
+                        &starts[..n - 1],
+                        starts[n - 1] + i,
+                        &mut hashed,
+                    )
+                {
+                    exhausted = true;
+                    break;
                 }
             }
         }
-        suffixes.sort_unstable();
-        suffixes.dedup();
+        if !exhausted {
+            for d in dir_paths {
+                let starts = segment_starts(d);
+                if starts.len() > KEY_SEGMENT_BUDGET
+                    || !insert_bounded(&mut shapes, d, &starts, d.len(), &mut hashed)
+                {
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        if exhausted {
+            shapes.clear();
+            suffixes.clear();
+        } else {
+            suffixes.sort_unstable();
+            suffixes.dedup();
+        }
         Keys {
             shapes,
             suffixes,
             dirs,
             files,
+            exhausted,
         }
     }
 
@@ -647,7 +747,7 @@ struct DataEntry {
 /// Bump whenever the scanner or the encoding of a fact changes: an entry is
 /// validated per file by size and modification time, so a cache written by an
 /// older `turbo` would otherwise keep the names that older scanner read.
-const DATA_MAGIC: &[u8; 8] = b"TTNAMES4";
+const DATA_MAGIC: &[u8; 8] = b"TTNAMES5";
 
 /// What the list of data files is a function of: the manifest's shards.
 fn graph_key(g: &Graph) -> u64 {
@@ -739,22 +839,54 @@ fn reads_data(a: EdgeAttr) -> bool {
 }
 
 /// The data files that a first-party source file reads through an edge.
-fn data_nodes<V: GraphView>(g: &Graph, engine: &Engine<'_, V>) -> Vec<u32> {
+///
+/// A tool manifest is included only when a source imports or reads it as data.
+/// Manifest-only and configuration-only consumers stay out: their strings are
+/// modeled as configuration, not as names.
+fn data_nodes<G: GraphView, E: GraphView>(g: &G, engine: &Engine<'_, E>) -> Vec<u32> {
     let rev = engine.reverse();
     let mut out = Vec::new();
     for i in 0..g.node_count() {
         let n = NodeId(i);
-        if g.lang(n).is_some() || g.is_external(n) || data_kind(g.path(n)).is_none() {
+        let path = g.path(n);
+        if g.lang(n).is_some() || g.is_external(n) || data_kind(path).is_none() {
             continue;
         }
         let (srcs, attrs) = rev.neighbors(n);
-        if srcs.iter().zip(attrs).any(|(&s, &a)| {
-            reads_data(a) && g.lang(NodeId(s)).is_some_and(|l| !l.starts_with("task"))
-        }) {
+        let source = |s: u32| g.lang(NodeId(s)).is_some_and(|l| !l.starts_with("task"));
+        let keep = if is_tool_manifest(path) {
+            srcs.iter()
+                .zip(attrs)
+                .any(|(&s, &a)| turborepo_trace_graph::runtime_data_consumption(a) && source(s))
+        } else {
+            srcs.iter()
+                .zip(attrs)
+                .any(|(&s, &a)| reads_data(a) && source(s))
+        };
+        if keep {
             out.push(i);
         }
     }
     out
+}
+
+/// Source files that import or read `n` as runtime data.
+fn runtime_readers<G: GraphView, E: GraphView>(
+    g: &G,
+    engine: &Engine<'_, E>,
+    n: NodeId,
+) -> Vec<NodeId> {
+    let rev = engine.reverse();
+    let (srcs, attrs) = rev.neighbors(n);
+    srcs.iter()
+        .zip(attrs)
+        .filter_map(|(&s, &a)| {
+            let s = NodeId(s);
+            (turborepo_trace_graph::runtime_data_consumption(a)
+                && g.lang(s).is_some_and(|l| !l.starts_with("task")))
+            .then_some(s)
+        })
+        .collect()
 }
 
 /// The names of the data files, from the cache where a file is unchanged.
@@ -763,7 +895,7 @@ fn data_facts<V: GraphView>(
     engine: &Engine<'_, V>,
     root: &Path,
     cache: &Path,
-) -> (Vec<DataEntry>, usize) {
+) -> (Vec<DataEntry>, usize, Vec<NodeId>) {
     let key = graph_key(g);
     let cached = read_cache(cache);
     let fresh_list = cached.as_ref().is_none_or(|c| c.0 != key);
@@ -823,8 +955,9 @@ fn data_facts<V: GraphView>(
         e.len = len;
         e.mtime = mtime;
         e.fact = if len > MAX_DATA_BYTES {
-            // A large data file is not scanned: a documented gap.
-            String::new()
+            // A large ordinary data file is not scanned: a documented gap. A
+            // manifest consumed as data cannot be discarded the same way.
+            unreadable_fact(path)
         } else {
             match std::fs::read(&abs) {
                 Ok(src) => {
@@ -839,14 +972,30 @@ fn data_facts<V: GraphView>(
                         names.encode()
                     }
                 }
-                Err(_) => String::new(),
+                Err(_) => unreadable_fact(path),
             }
         };
     }
     if scanned > 0 || fresh_list {
         write_cache(g, cache, key, &entries);
     }
-    (entries, scanned)
+    let mut open_readers = Vec::new();
+    for e in &entries {
+        if e.fact == UNANALYZED {
+            open_readers.extend(runtime_readers(g, engine, NodeId(e.node)));
+        }
+    }
+    (entries, scanned, open_readers)
+}
+
+/// Empty names for an ordinary file that was not scanned. A tool manifest
+/// consumed as data stays open for its readers instead.
+fn unreadable_fact(path: &str) -> String {
+    if is_tool_manifest(path) {
+        UNANALYZED.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// The names of the graph that can name one of `changes`. `cache_dir` is
@@ -863,6 +1012,19 @@ pub(crate) fn build<V: GraphView>(
 ) -> Layer {
     let t = Instant::now();
     let keys = Keys::of(changes);
+    if keys.exhausted {
+        return Layer {
+            index: NameIndex::new(),
+            scoped: Vec::new(),
+            files: 0,
+            names: 0,
+            data_files: 0,
+            data_scanned: 0,
+            elapsed: t.elapsed(),
+            exhausted: true,
+            open_readers: Vec::new(),
+        };
+    }
     let mut index = NameIndex::new();
     let mut per_file = g.map_facts(facts::TAG, &|n, fact| {
         facts::decode(fact).map(|d| {
@@ -938,10 +1100,12 @@ pub(crate) fn build<V: GraphView>(
     }
     let t_facts = t.elapsed();
     let cache: PathBuf = cache_dir.join(turborepo_trace_store::cache_file::NAMES_DATA);
-    let (data, data_scanned) = data_facts(g, engine, root, &cache);
+    let (data, data_scanned, open_readers) = data_facts(g, engine, root, &cache);
     let mut data_files = 0;
     for e in &data {
-        if let Some(d) = facts::decode(&e.fact) {
+        if e.fact != UNANALYZED
+            && let Some(d) = facts::decode(&e.fact)
+        {
             data_files += 1;
             let n = NodeId(e.node);
             let f = file_names(&keys, n, g.path(n), &|| None, &d, true, &[], climb_cwd);
@@ -964,6 +1128,8 @@ pub(crate) fn build<V: GraphView>(
         data_files,
         data_scanned,
         elapsed: t.elapsed(),
+        exhausted: false,
+        open_readers,
     }
 }
 
@@ -1020,6 +1186,14 @@ pub(crate) fn apply<V: GraphView>(
 ) -> usize {
     if !opts.named {
         return 0;
+    }
+    if layer.exhausted {
+        let sites = engine.named_sites(opts);
+        let added = retain_uncertainty(g, engine, &sites, entries, opts, report);
+        if let Some((extra, into)) = also {
+            retain_uncertainty(g, engine, &sites, extra, opts, into);
+        }
+        return added;
     }
     let cwds = entry_cwds(g, frameworks);
     // The directories the commands of a build task run in, when that is known
@@ -1132,7 +1306,81 @@ pub(crate) fn apply<V: GraphView>(
             );
         }
     }
-    added + scoped_added
+    added + scoped_added + retain_uncertainty(g, engine, &layer.open_readers, entries, opts, report)
+}
+
+/// Selects every entry that reaches one of `sites`, as an open uncertainty.
+/// Used when a names index would otherwise hide names it could not read.
+fn retain_uncertainty<V: GraphView>(
+    g: &Graph,
+    engine: &Engine<'_, V>,
+    sites: &[NodeId],
+    entries: &NodeSet,
+    opts: &AffectedOptions,
+    report: &mut AffectedReport,
+) -> usize {
+    let verdict = match opts.policy {
+        Policy::Ignore => return 0,
+        Policy::Affected => Verdict::Affected,
+        Policy::Unknown => Verdict::Unknown,
+    };
+    if sites.is_empty() {
+        return 0;
+    }
+    let count = g.node_count() as usize;
+    let rev = engine.reverse();
+    let mut parent = vec![u32::MAX; count];
+    let mut queue = Vec::new();
+    for &s in sites {
+        if parent[s.index()] == u32::MAX {
+            parent[s.index()] = s.0;
+            queue.push(s.0);
+        }
+    }
+    let mut head = 0;
+    while head < queue.len() {
+        let n = queue[head];
+        head += 1;
+        let (srcs, _) = rev.neighbors(NodeId(n));
+        for &s in srcs {
+            if parent[s as usize] == u32::MAX {
+                parent[s as usize] = n;
+                queue.push(s);
+            }
+        }
+    }
+    let mut present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
+    let mut extra = Vec::new();
+    for e in entries.iter() {
+        if parent[e.index()] == u32::MAX || !present.insert(e) {
+            continue;
+        }
+        let mut witness = vec![e];
+        let mut n = e.0;
+        while parent[n as usize] != n && parent[n as usize] != u32::MAX && witness.len() <= count {
+            n = parent[n as usize];
+            witness.push(NodeId(n));
+        }
+        witness.reverse();
+        let site = witness.first().copied().unwrap_or(e);
+        extra.push(EntryResult {
+            entry: e,
+            verdict,
+            witness,
+            cause: None,
+            uncertain: Some(UncertainSite {
+                node: site,
+                reasons: Vec::new(),
+                bound: None,
+            }),
+        });
+    }
+    let added = extra.len();
+    report.entries.extend(extra);
+    report
+        .entries
+        .sort_by(|a, b| g.path(a.entry).cmp(g.path(b.entry)));
+    added
 }
 
 /// Merges the results of a names pass into `report`; returns how many entries
@@ -1361,5 +1609,143 @@ mod tests {
         assert_eq!(ancestor("a/b/c", 0), "a/b/c");
         assert_eq!(ancestor("a/b/c", 2), "a");
         assert_eq!(ancestor("a/b/c", 9), "");
+    }
+
+    #[test]
+    fn a_name_longer_than_a_source_string_is_not_indexed() {
+        let long = "n".repeat(facts::MAX_LEN + 8);
+        let path = format!("dir/{long}");
+        let changes = [Change::new(ChangeKind::Modified, path)];
+        let k = Keys::of(&changes);
+        assert!(!k.exhausted);
+        assert!(k.shapes.contains("dir"));
+        assert!(k.shapes.iter().all(|s| s.len() <= facts::MAX_LEN));
+        assert!(k.continued(&"n".repeat(8)));
+    }
+
+    #[test]
+    fn a_path_past_the_segment_budget_selects_conservatively() {
+        let path = std::iter::repeat_n("a", KEY_SEGMENT_BUDGET + 1)
+            .collect::<Vec<_>>()
+            .join("/");
+        let changes = [Change::new(ChangeKind::Modified, path)];
+        let k = Keys::of(&changes);
+        assert!(k.exhausted);
+        assert!(k.shapes.is_empty());
+        assert!(k.suffixes.is_empty());
+    }
+
+    #[test]
+    fn shared_directories_still_name_their_files() {
+        let changes = [
+            Change::new(ChangeKind::Modified, "pkg/src/a.ts"),
+            Change::new(ChangeKind::Added, "pkg/src/b.ts"),
+        ];
+        let k = Keys::of(&changes);
+        assert!(!k.exhausted);
+        assert!(k.shapes.contains("pkg/src"));
+        assert!(k.shapes.contains("src/a.ts"));
+        assert!(k.shapes.contains("src/b.ts"));
+        assert_eq!(k.files.get("pkg/src").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn a_manifest_read_as_data_is_a_data_file() {
+        use turborepo_trace_graph::{MemGraph, Phase};
+        let mut b = MemGraph::builder();
+        let pkg = b.file("pkg/package.json");
+        let reader = b.file("pkg/src/load.ts");
+        let only = b.file("other/package.json");
+        let tool = b.file("other/src/index.ts");
+        let configured = b.file("cfg/package.json");
+        let runner = b.file("cfg/src/test.ts");
+        let routes = b.file("pkg/data/routes.json");
+        let app = b.file("pkg/src/app.ts");
+        let attr = |k| EdgeAttr::new(k, Phase::Runtime, RefFlags::NONE);
+        b.add_edge_raw(reader, Some(pkg), attr(RefKind::FsRead), 0, None, None);
+        b.add_edge_raw(tool, Some(only), attr(RefKind::Manifest), 0, None, None);
+        b.add_edge_raw(
+            runner,
+            Some(configured),
+            attr(RefKind::FsRead).config(),
+            0,
+            None,
+            None,
+        );
+        b.add_edge_raw(app, Some(routes), attr(RefKind::FsRead), 0, None, None);
+        let g = b.build().unwrap();
+        let engine = Engine::new(&g);
+        let paths: Vec<&str> = data_nodes(&g, &engine)
+            .into_iter()
+            .map(|i| g.path(NodeId(i)))
+            .collect();
+        assert!(paths.contains(&"pkg/package.json"), "{paths:?}");
+        assert!(paths.contains(&"pkg/data/routes.json"), "{paths:?}");
+        assert!(!paths.contains(&"other/package.json"), "{paths:?}");
+        assert!(!paths.contains(&"cfg/package.json"), "{paths:?}");
+        assert_eq!(unreadable_fact("pkg/package.json"), UNANALYZED);
+        assert!(unreadable_fact("pkg/data/routes.json").is_empty());
+    }
+
+    #[test]
+    fn an_embedded_library_root_still_selects_the_dependent_crate() {
+        use turborepo_trace_graph::{Effect, MemGraph, Origin, Phase, UncertaintyKind};
+        let mut b = MemGraph::builder();
+        let loader = b.package("loader", None, "loader");
+        let report = b.package("report", None, "report");
+        let other = b.package("other", None, "other");
+        b.add_file("loader/Cargo.toml", loader, None, false);
+        b.add_file("report/Cargo.toml", report, None, false);
+        b.add_file("other/Cargo.toml", other, None, false);
+        let lib = b.add_file("loader/src/lib.rs", loader, Some("rust"), false);
+        b.uncertainty(lib, UncertaintyKind::ComputedSpecifier, 4, "path")
+            .uncertainty_class(Effect::Read, Origin::Param);
+        let dep = b.add_file("report/src/lib.rs", report, Some("rust"), false);
+        let embed = b.add_file("other/tests/embed.rs", other, Some("rust"), false);
+        let alone = b.add_file("other/src/lib.rs", other, Some("rust"), false);
+        let attr = |k| EdgeAttr::new(k, Phase::Runtime, RefFlags::NONE);
+        b.add_edge_raw(dep, Some(lib), attr(RefKind::Package), 0, None, None);
+        // A test file embeds the library as text. It is not a module of
+        // `other/src/lib.rs`: the names walk follows an embed edge up to
+        // whatever code-loads the embedding file, which would select `other`
+        // for a reason this case does not have.
+        b.add_edge_raw(
+            embed,
+            Some(lib),
+            EdgeAttr::new(RefKind::Embed, Phase::Build, RefFlags::NONE),
+            0,
+            None,
+            None,
+        );
+        let g = b.build().unwrap();
+        let engine = Engine::new(&g);
+        let only: Vec<&str> = crate::rustnames::test_modules(&engine)
+            .iter()
+            .map(|n| g.path(n))
+            .collect();
+        assert!(
+            !only.contains(&"loader/src/lib.rs"),
+            "library root classified as test-only: {only:?}"
+        );
+        let mut ix = NameIndex::new();
+        ix.add_shape(lib, "schemas/job.json", 2);
+        let entries = NodeSet::from_iter_in(g.node_count(), [dep, alone]);
+        let opts = AffectedOptions::default()
+            .named(true)
+            .named_in_package(false);
+        let selected: Vec<&str> = engine
+            .named_affected(
+                &ix,
+                &[Change::new(ChangeKind::Modified, "loader/schemas/job.json")],
+                &entries,
+                None,
+                &opts,
+                &|_| Vec::new(),
+                &|_| None,
+            )
+            .iter()
+            .map(|r| g.path(r.entry))
+            .collect();
+        assert_eq!(selected, ["report/src/lib.rs"]);
     }
 }

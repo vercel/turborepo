@@ -504,6 +504,30 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_go_mod_names_the_directory_instead_of_panicking() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("svc")).unwrap();
+        std::fs::create_dir_all(r.join("ok")).unwrap();
+        // `é` is two bytes. A byte-wise skip after `\` used to panic the parse.
+        std::fs::write(r.join("svc/go.mod"), "module \"\\\u{00e9}\"\n").unwrap();
+        std::fs::write(
+            r.join("ok/go.mod"),
+            "module example.com/ok\nignore (\n\t./a\n\t./b\n)\n",
+        )
+        .unwrap();
+        let w = Workspace::discover(r, &["svc/go.mod".into(), "ok/go.mod".into()]);
+        let name = |root: &str| {
+            w.packages
+                .iter()
+                .find(|p| p.root == root)
+                .map(|p| p.name.as_str())
+        };
+        assert_eq!(name("svc"), Some("go:svc"));
+        assert_eq!(name("ok"), Some("go:example.com/ok"));
+    }
+
+    #[test]
     fn discovery_and_owner() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();

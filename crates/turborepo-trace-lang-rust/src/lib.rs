@@ -151,7 +151,9 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// extracts every file again.
 /// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
 /// Version 11 scopes path bindings and recognizes fresh temporary directories.
-const FACTS_VERSION: u32 = 11;
+/// Version 12 decodes Rust unicode escapes in `#[path]` and does not treat an
+/// undecodable attribute as absent.
+const FACTS_VERSION: u32 = 12;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
@@ -251,8 +253,10 @@ impl Language for RustLanguage {
 pub struct BuildScriptInputs {
     /// The `rerun-if-changed` references (crate-root relative, build phase).
     pub rerun_if_changed: Vec<RawRef<'static>>,
-    /// Whether the script prints any `rerun-if-changed`. Without one, cargo
-    /// reruns it when any file in the package changes.
+    /// Whether the script prints a recognized `cargo:rerun-if-changed`. A
+    /// comment, an unrelated string, or an incomplete parse is not a
+    /// declaration: cargo still reruns the script when any file in the package
+    /// changes.
     pub declares_inputs: bool,
 }
 
@@ -275,9 +279,12 @@ pub fn build_script_inputs(src: &[u8], path: &Path, options: &TraceOptions) -> B
         })
         .map(|r| to_static(r.clone()))
         .collect();
+    // Only a printed directive counts. A comment or other string that merely
+    // contains the key must not disable cargo's whole-package fallback, and
+    // neither does a parse that did not finish.
+    let proved = !refs.is_empty() && sink.diagnostics().is_empty();
     BuildScriptInputs {
-        declares_inputs: !refs.is_empty()
-            || memchr::memmem::find(src, b"rerun-if-changed").is_some(),
+        declares_inputs: proved,
         rerun_if_changed: refs,
     }
 }
@@ -291,5 +298,34 @@ fn to_static(r: RawRef<'_>) -> RawRef<'static> {
         flags: r.flags,
         phase: r.phase,
         uncertainty: r.uncertainty,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(src: &str) -> BuildScriptInputs {
+        build_script_inputs(
+            src.as_bytes(),
+            Path::new("build.rs"),
+            &TraceOptions::default(),
+        )
+    }
+
+    #[test]
+    fn only_a_printed_directive_declares_inputs() {
+        let commented = inputs("// cargo:rerun-if-changed=src/x.c\nfn main() {}\n");
+        assert!(!commented.declares_inputs);
+        assert!(commented.rerun_if_changed.is_empty());
+        let unrelated = inputs(r#"fn main() { let s = "rerun-if-changed"; }"#);
+        assert!(!unrelated.declares_inputs);
+        assert!(unrelated.rerun_if_changed.is_empty());
+        let empty = inputs("fn main() {}\n");
+        assert!(!empty.declares_inputs);
+        assert!(empty.rerun_if_changed.is_empty());
+        let real = inputs(r#"fn main() { println!("cargo:rerun-if-changed=src/x.c"); }"#);
+        assert!(real.declares_inputs);
+        assert_eq!(real.rerun_if_changed.len(), 1);
     }
 }

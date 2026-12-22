@@ -212,10 +212,19 @@ fn test_repo_index_defers_non_utf8_paths_until_matching_package_query() {
 
     let scm = repo.scm();
     let root_pkg = AnchoredSystemPathBuf::from_raw("").unwrap();
+    let mut reported = Vec::new();
     let err = scm
-        .get_package_file_hashes::<&str>(&repo.root, &root_pkg, &[], false, None, Some(&index))
+        .get_package_file_hashes::<&str>(
+            &repo.root,
+            &root_pkg,
+            &[],
+            false,
+            Some(&mut |method| reported.push(method)),
+            Some(&index),
+        )
         .unwrap_err();
     assert!(matches!(err, Error::UnsupportedGitPath { .. }));
+    assert!(reported.is_empty());
 }
 
 #[test]

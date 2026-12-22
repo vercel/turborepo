@@ -224,7 +224,7 @@ impl ManagedSetup {
                 .create_with_contents(bytes)?;
             for (file, source) in &self.sources {
                 let target = destination.as_std_path().join(file);
-                turborepo_fs::copy_file(
+                super::copy::copy_file(
                     turbopath::AbsoluteSystemPathBuf::try_from(source.as_path())?,
                     turbopath::AbsoluteSystemPathBuf::try_from(target.as_path())?,
                 )?;

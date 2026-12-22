@@ -9,9 +9,8 @@ use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::{PackageName, PackageNode};
 
 use crate::{
-    BoundariesContext, BoundariesDiagnostic, Error, PackageGraphProvider, SecondaryDiagnostic,
-    TurboJsonProvider,
-    config::{Permissions, Rule},
+    BoundariesContext, BoundariesDiagnostic, Error, PackageGraphProvider, Permissions, Rule,
+    SecondaryDiagnostic, TurboJsonProvider,
 };
 
 pub type ProcessedRulesMap = HashMap<String, ProcessedRule>;

@@ -12,7 +12,7 @@
 //!
 //! The typed API ([`affected`], [`explain`], [`why`], [`lint`]) is what `turbo
 //! trace` calls. `why` explains a selection with the selection's own results
-//! (`witness`). `commands` (hidden) has the full option set of each command
+//! (`witness`). `commands` (hidden) has the option set of `affected`, `lint`,
 //! and `graph build`, for the crate's tests (`src/bin/trace_test_harness.rs`).
 //!
 //! Everything here is synchronous and CPU-bound (rayon inside): async callers
@@ -52,7 +52,6 @@ mod task_entries;
 pub mod transport;
 mod tsconfigdiff;
 mod tsgovern;
-mod why;
 mod witness;
 mod workflows;
 mod xfile;
@@ -98,18 +97,12 @@ pub mod commands {
         langs::LangArgs,
         lint::{LintCmd, LintFormat},
         selection::Mode,
-        why::{ExternalsArg, PhaseArg, TraceOpts, WhyCmd},
         witness::WhyOpts,
     };
 
     /// `affected`.
     pub fn affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode, Error> {
         finish(crate::affected::cmd_affected(cmd, out))
-    }
-
-    /// `why`.
-    pub fn why(cmd: WhyCmd, out: &mut dyn Write) -> Result<ExitCode, Error> {
-        finish(crate::why::cmd_why(cmd, out))
     }
 
     /// `lint`.

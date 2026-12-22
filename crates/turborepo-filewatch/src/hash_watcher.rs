@@ -194,6 +194,8 @@ struct Subscriber {
     query_rx: mpsc::Receiver<Query>,
     scm: SCMResource,
     next_version: AtomicUsize,
+    /// Flush count. Hash tasks queued before the latest flush stop early.
+    flushes: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -530,6 +532,7 @@ impl Subscriber {
             scm: SCMResource::new(scm),
             query_rx,
             next_version: AtomicUsize::new(0),
+            flushes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -664,6 +667,7 @@ impl Subscriber {
         // We need to send errors to any RPCs that are pending, and having an empty set
         // of hashes will cause handle_package_data_update to consider all
         // packages as new and rehash them.
+        self.flushes.fetch_add(1, Ordering::SeqCst);
         hashes.drain(reason);
         self.handle_package_data_update(package_data, graph_package_paths, hashes, hash_update_tx);
     }
@@ -823,12 +827,9 @@ impl Subscriber {
         (version, debouncer)
     }
 
-    /// Queues one debounced hashing task for several input specs of the same
-    /// package. A freshly built repo index is shared across all of them: one
-    /// read of git state instead of a `git ls-tree` + `git status` subprocess
-    /// pair per spec, and clean files reuse committed blob hashes instead of
-    /// being re-hashed per spec. If the index build fails, each spec falls
-    /// back to per-package hashing exactly as before.
+    /// Queues one debounced hashing task for several specs.
+    /// They share one repo index, so git state is read once.
+    /// If the index build fails, each spec falls back to per-package hashing.
     fn queue_package_hashes_batch(
         &self,
         specs: Vec<HashSpec>,
@@ -850,9 +851,15 @@ impl Subscriber {
         };
         let debouncer = Arc::new(debouncer);
         let debouncer_copy = debouncer.clone();
+        let flushes = self.flushes.clone();
+        let queued_at = flushes.load(Ordering::SeqCst);
+        let is_flushed = move || flushes.load(Ordering::SeqCst) != queued_at;
         tokio::task::spawn(async move {
             debouncer_copy.debounce().await;
             let scm_permit = scm.acquire_scm().await;
+            if is_flushed() {
+                return;
+            }
             // We awkwardly copy the actual SCM instance since we're sending it to a
             // different thread which requires it be 'static.
             let scm_instance = scm_permit.clone();
@@ -861,14 +868,16 @@ impl Subscriber {
                 let batch_packages: Vec<_> = specs.iter().map(|s| s.package_path.clone()).collect();
                 let index = scm_instance.build_repo_index_for_packages(&repo_root, &batch_packages);
                 for (spec, version) in specs.into_iter().zip(task_versions) {
-                    let telemetry = None;
+                    if is_flushed() {
+                        break;
+                    }
                     let inputs = spec.inputs.as_inputs();
                     let result = scm_instance.get_package_file_hashes(
                         &repo_root,
                         &spec.package_path,
                         &inputs,
                         spec.inputs.include_default_files(),
-                        telemetry,
+                        None,
                         index.as_ref(),
                     );
                     trace!("hashing complete for {:?}", spec);
@@ -1015,19 +1024,24 @@ impl Subscriber {
         // Package data updates are triggered by file events, so don't immediately
         // start rehashing, use the debouncer to wait for a quiet period.
         let immediate = false;
-        for package_path in package_paths {
-            let spec = HashSpec {
+        // Read git state once for all new packages.
+        let specs: Vec<_> = package_paths
+            .into_iter()
+            .map(|package_path| HashSpec {
                 package_path,
                 inputs: InputGlobs::Default,
-            };
-            if !hashes.contains_key(&spec) {
-                let (version, debouncer) =
-                    self.queue_package_hash(&spec, hash_update_tx, immediate);
+            })
+            .filter(|spec| !hashes.contains_key(spec))
+            .collect();
+        if !specs.is_empty() {
+            let (versions, debouncer) =
+                self.queue_package_hashes_batch(specs.clone(), hash_update_tx, immediate);
+            for (spec, version) in specs.into_iter().zip(versions) {
                 hashes.insert(
                     spec,
                     HashState::Pending {
                         version,
-                        debouncer,
+                        debouncer: debouncer.clone(),
                         txs: vec![],
                         rerun_after_current: false,
                     },
@@ -1750,6 +1764,49 @@ mod tests {
 
         drop(query_tx);
         drop(package_discovery_tx);
+    }
+
+    #[tokio::test]
+    async fn repeated_flushes_only_run_the_latest_hashes() {
+        let (_tmp, repo_root) = setup_fixture();
+        let (_package_discovery_tx, package_discovery_rx) = tokio::sync::watch::channel(None);
+        let (_query_tx, query_rx) = tokio::sync::mpsc::channel(1);
+        let (hash_update_tx, mut hash_update_rx) = tokio::sync::mpsc::channel(64);
+        let subscriber = Subscriber::new(
+            repo_root.clone(),
+            package_discovery_rx,
+            SCM::new(&repo_root),
+            query_rx,
+        );
+        let package_paths = ["packages/foo", "packages/bar"]
+            .map(|path| AnchoredSystemPathBuf::from_raw(path).unwrap())
+            .into_iter()
+            .collect::<HashSet<_>>();
+
+        let mut hashes = FileHashes::new();
+        for _ in 0..20 {
+            subscriber.flush_and_rehash(
+                &mut hashes,
+                &hash_update_tx,
+                &None,
+                &package_paths,
+                "test rescan",
+            );
+        }
+
+        // The channel closes once every queued task is done.
+        drop(hash_update_tx);
+        let mut updated = Vec::new();
+        while let Some(update) = hash_update_rx.recv().await {
+            assert!(update.result.is_ok());
+            match hashes.get_mut(&update.spec) {
+                Some(HashState::Pending { version, .. }) => assert_eq!(*version, update.version),
+                _ => panic!("expected pending hash"),
+            }
+            updated.push(update.spec.package_path);
+        }
+        assert_eq!(updated.len(), package_paths.len());
+        assert_eq!(updated.into_iter().collect::<HashSet<_>>(), package_paths);
     }
 
     #[tokio::test]

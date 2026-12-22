@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{AnalyzeInput, Observations, RefKind, Tracer};
+use turborepo_trace_core::{AnalyzeInput, Observations, RefKind, Target, Tracer, UncertaintyKind};
 use turborepo_trace_lang_rust::RustLanguage;
 
 fn basic() -> PathBuf {
@@ -68,6 +68,78 @@ fn observations(rels: &[&str]) -> Vec<FileObs> {
             )
         })
         .collect()
+}
+
+#[test]
+fn escaped_module_path_is_the_file_affected_tests_walk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("decoy.rs"), "pub fn decoy() {}\n").unwrap();
+    std::fs::write(
+        root.join("hidden.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn hidden() {}\n}\n",
+    )
+    .unwrap();
+    let lib = root.join("lib.rs");
+    std::fs::write(&lib, r#"#[path = "hid\u{6_4}en.rs"] mod decoy;"#).unwrap();
+    let tracer = Tracer::builder()
+        .base(&root)
+        .cwd(&root)
+        .confined(true)
+        .record(true)
+        .language(RustLanguage::new())
+        .build()
+        .unwrap();
+    let files = tracer.analyze(vec![AnalyzeInput {
+        path: lib,
+        cached: None,
+    }]);
+    let mods: Vec<_> = files[0]
+        .edges
+        .iter()
+        .filter(|e| e.edge.kind == RefKind::Mod)
+        .flat_map(|e| &e.succ)
+        .map(|id| tracer.path_of(*id).to_path_buf())
+        .collect();
+    assert_eq!(mods, [root.join("hidden.rs")]);
+    assert!(!mods.contains(&root.join("decoy.rs")));
+
+    std::fs::write(root.join("lib.rs"), r#"#[path = "\u{110000}"] mod decoy;"#).unwrap();
+    let tracer = Tracer::builder()
+        .base(&root)
+        .cwd(&root)
+        .confined(true)
+        .record(true)
+        .language(RustLanguage::new())
+        .build()
+        .unwrap();
+    let files = tracer.analyze(vec![AnalyzeInput {
+        path: root.join("lib.rs"),
+        cached: None,
+    }]);
+    let mod_edges: Vec<_> = files[0]
+        .edges
+        .iter()
+        .filter(|e| e.edge.kind == RefKind::Mod)
+        .collect();
+    assert!(mod_edges.iter().all(|e| e.succ.is_empty()), "{mod_edges:?}");
+    assert!(mod_edges.iter().any(|e| {
+        e.edge.to == Target::Unresolved
+            && e.edge
+                .uncertainty
+                .as_ref()
+                .is_some_and(|u| u.kind == UncertaintyKind::ParseIncomplete)
+    }));
+    assert!(files[0].edges.iter().all(|e| {
+        e.succ
+            .iter()
+            .all(|id| tracer.path_of(*id).as_ref() != root.join("decoy.rs"))
+    }));
 }
 
 #[test]

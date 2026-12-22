@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The inputs of this script. `compile_protos` prints the same lines when it
     // succeeds; naming them here declares them on every path, and to tools

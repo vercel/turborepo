@@ -395,6 +395,20 @@ impl<T> Spanned<T> {
         }
     }
 
+    /// Gets the span and a shared source buffer if both exist. If either
+    /// doesn't exist, returns `None` for the span and an empty shared source so
+    /// multiple diagnostics can share one file buffer without copying its text.
+    pub fn span_and_shared_text(
+        &self,
+        default_path: &str,
+    ) -> (Option<SourceSpan>, NamedSource<Arc<str>>) {
+        let path = self.path.as_ref().map_or(default_path, |p| p.as_ref());
+        match self.range.clone().zip(self.text.as_ref()) {
+            Some((range, text)) => (Some(range.into()), NamedSource::new(path, Arc::clone(text))),
+            None => (None, NamedSource::new(path, Arc::<str>::from(""))),
+        }
+    }
+
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Spanned<U> {
         Spanned {
             value: f(self.value),
@@ -570,5 +584,33 @@ mod tests {
             "Errors omitted due to diagnostic limit."
         );
         assert!(diags[0].source_code().is_none());
+    }
+
+    #[test]
+    fn test_spanned_span_and_shared_text_shares_source_buffer() {
+        let source: Arc<str> = Arc::from(r#"{"tasks":{"dev":{"persistent":true}}}"#);
+        let spanned = Spanned::new(())
+            .with_path(Arc::from("turbo.json"))
+            .with_range(10..15)
+            .with_text(Arc::clone(&source));
+
+        let (span1, text1) = spanned.span_and_shared_text("default.json");
+        let (span2, text2) = spanned.span_and_shared_text("default.json");
+
+        assert_eq!(span1, Some((10..15).into()));
+        assert_eq!(span2, span1);
+        assert_eq!(text1.name(), "turbo.json");
+        assert!(Arc::ptr_eq(&source, text1.inner()));
+        assert!(Arc::ptr_eq(text1.inner(), text2.inner()));
+    }
+
+    #[test]
+    fn test_spanned_span_and_shared_text_missing_metadata() {
+        let spanned = Spanned::new(());
+        let (span, text) = spanned.span_and_shared_text("turbo.json");
+
+        assert!(span.is_none());
+        assert_eq!(text.name(), "turbo.json");
+        assert!(text.inner().is_empty());
     }
 }

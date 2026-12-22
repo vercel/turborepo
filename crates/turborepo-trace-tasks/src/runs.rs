@@ -500,15 +500,21 @@ pub fn observe(
         }
     }
     // 4. Commands that mapped nothing and that the recognizers can't see
-    // through.
-    if out.runs.len() != m.runs {
+    // through. A computed task reference leaves literal launch words in the
+    // command text to scan.
+    let only_computed = out.runs.len() > m.runs
+        && out.runs[m.runs..]
+            .iter()
+            .all(|r| matches!(r, TestRun::Computed { .. }));
+    if out.runs.len() != m.runs && !only_computed {
         return;
     }
     if rep.recognition == Recognition::Unknown && wrapped_runs(cmd, cx, out) {
         return;
     }
     let opaque = matches!(rep.recognition, Recognition::Unknown | Recognition::Partial)
-        || recognizer == "docker";
+        || recognizer == "docker"
+        || only_computed;
     if opaque {
         scan_text(
             &rep.text,

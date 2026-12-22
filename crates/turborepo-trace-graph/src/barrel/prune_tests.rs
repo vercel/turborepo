@@ -171,6 +171,18 @@ fn erased_equal_file_selects_entries_that_are_not_transpiled_tests() {
         ts_jest("module.exports = { globals: { 'ts-jest': { isolatedModules: true } } }")
             .is_empty()
     );
+    // A comment is not an effective option. ts-jest still type-checks.
+    assert_eq!(
+        ts_jest(
+            "// isolatedModules: true\n// diagnostics: false\nmodule.exports = { preset: \
+             'ts-jest' }"
+        ),
+        ["t.test.ts"]
+    );
+    assert_eq!(
+        ts_jest("module.exports = { globals: { 'ts-jest': { /* isolatedModules: true */ } } }"),
+        ["t.test.ts"]
+    );
 
     // vitest with typecheck.
     let vitest = |cfg: &str| {
@@ -191,6 +203,8 @@ fn erased_equal_file_selects_entries_that_are_not_transpiled_tests() {
         vitest("export default { test: { typecheck: { enabled: true } } }"),
         ["t.test.ts"]
     );
+    // A commented typecheck option is not enabled. The runner still transpiles.
+    assert!(vitest("// typecheck: { enabled: true }\nexport default {}").is_empty());
 }
 
 #[test]
@@ -258,6 +272,32 @@ fn readers_of_the_erased_file_text_select() {
     let mut fx = erased_fixture();
     fx.edge("helper.ts", "types.ts", RefKind::Asset, "./types.ts", 0);
     fx.import("r.test.ts", "helper.ts", Some(&["h"]));
+    fx.jest("r.test.ts", "module.exports = {}");
+    assert_eq!(erased(fx, &[]).0, ["r.test.ts"]);
+
+    // A comment-only change is erased-equal, and a `?raw` import still sees it.
+    for (kind, spec) in [
+        (RefKind::Import, "./types.ts?raw"),
+        (RefKind::ReExport, "./types.ts?raw"),
+        (RefKind::DynamicImport, "./types.ts?raw"),
+        (
+            RefKind::Import,
+            "vitest:resolve.alias ./types.ts?raw -> /repo/types.ts",
+        ),
+    ] {
+        let mut fx = erased_fixture();
+        fx.edge("r.test.ts", "types.ts", kind, spec, 0);
+        fx.jest("r.test.ts", "module.exports = {}");
+        assert_eq!(erased(fx, &[]).0, ["r.test.ts"], "{spec}");
+    }
+    let mut fx = erased_fixture();
+    fx.edge(
+        "r.test.ts",
+        "types.ts",
+        RefKind::Import,
+        "./types.ts?url",
+        0,
+    );
     fx.jest("r.test.ts", "module.exports = {}");
     assert_eq!(erased(fx, &[]).0, ["r.test.ts"]);
 }
@@ -464,6 +504,39 @@ fn a_value_import_next_to_a_type_import_selects() {
 }
 
 #[test]
+fn a_ts_node_config_keeps_type_imports_of_a_babel_jest_test() {
+    // babel-jest transpiles the test. jest.config.ts is loaded by ts-node and
+    // imports a local type. That edge is not erased by the test transform.
+    let mut fx = Fx::new();
+    fx.import("t.test.ts", "lib.ts", Some(&["x"]));
+    import_type(&mut fx, "lib.ts", "types.ts");
+    fx.edge(
+        "t.test.ts",
+        "jest.config.ts",
+        RefKind::Require,
+        "jest:config jest.config.ts",
+        0,
+    );
+    import_type(&mut fx, "jest.config.ts", "cfg-types.ts");
+    fx.src.texts.insert(
+        "jest.config.ts".into(),
+        "import type { C } from './cfg-types';\nexport default {};\n".into(),
+    );
+    let (g, ids, src) = fx.build();
+    let (aff, _) = prune(
+        &g,
+        &ids,
+        &src,
+        &Case {
+            changes: &[(ChangeKind::Modified, "cfg-types.ts")],
+            runtime: true,
+            ..Case::default()
+        },
+    );
+    assert_eq!(aff, ["t.test.ts"]);
+}
+
+#[test]
 fn type_checking_runners_follow_type_only_edges() {
     let mut fx = type_edge_fixture();
     fx.edge(
@@ -661,4 +734,43 @@ fn hops() {
     );
     assert_eq!(hop("a.ts", &e(RefKind::FsRead, Some("./b"))), Hop::Data);
     assert_eq!(hop("a.ts", &e(RefKind::Worker, Some("./b"))), Hop::Other);
+    assert_eq!(
+        hop("a.ts", &e(RefKind::Import, Some("./types.ts?raw"))),
+        Hop::Data
+    );
+    assert_eq!(
+        hop("a.ts", &e(RefKind::ReExport, Some("./types.ts?raw"))),
+        Hop::Data
+    );
+    assert_eq!(
+        hop("a.ts", &e(RefKind::DynamicImport, Some("./types.ts?raw"))),
+        Hop::Data
+    );
+    assert_eq!(
+        hop(
+            "a.ts",
+            &e(
+                RefKind::Import,
+                Some("vitest:resolve.alias ./types.ts?raw -> /repo/types.ts")
+            )
+        ),
+        Hop::Data
+    );
+    assert_eq!(
+        hop("a.ts", &e(RefKind::Import, Some("!!raw-loader!./types.ts"))),
+        Hop::Data
+    );
+    assert_eq!(
+        hop("a.ts", &e(RefKind::Import, Some("./types.ts?url"))),
+        Hop::Other
+    );
+    let raw_request = Edge {
+        to: None,
+        attr: EdgeAttr::new(RefKind::Import, Phase::Runtime, RefFlags::NONE),
+        line: 0,
+        span: None,
+        specifier: Some("vitest:resolve.alias ./types.ts -> /repo/types.ts"),
+        request: Some("./types.ts?raw"),
+    };
+    assert_eq!(hop("a.ts", &raw_request), Hop::Data);
 }

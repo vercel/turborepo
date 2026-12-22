@@ -12,7 +12,6 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
     toolchain::ToolchainId,
 };
-use turborepo_task_executor::MfeConfigProvider;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{LoaderError, TurboJson, TurboJsonUpdater};
 
@@ -410,45 +409,6 @@ impl TurboJsonUpdater for MicrofrontendsConfigs {
     }
 }
 
-impl MfeConfigProvider for MicrofrontendsConfigs {
-    fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_has_mfe_proxy(self, task_id)
-    }
-
-    fn dev_task_port(&self, task_id: &TaskId) -> Option<u16> {
-        MicrofrontendsConfigs::dev_task_port(self, task_id)
-    }
-
-    fn task_uses_turborepo_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_uses_turborepo_proxy(self, task_id)
-    }
-
-    fn has_dev_task<'a>(&self, task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-        MicrofrontendsConfigs::has_dev_task(self, task_ids)
-    }
-
-    fn should_use_turborepo_proxy(&self) -> bool {
-        MicrofrontendsConfigs::should_use_turborepo_proxy(self)
-    }
-
-    fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-        self.configs.get(package_name).map(|info| {
-            info.tasks
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-    }
-
-    fn config_filename(&self, package_name: &str) -> Option<String> {
-        self.configs
-            .get(package_name)?
-            .path
-            .as_ref()
-            .map(|p| p.to_string())
-    }
-}
-
 // Internal struct used to capture the results of checking the package graph
 struct PackageGraphResult {
     configs: HashMap<String, ConfigInfo>,
@@ -629,7 +589,8 @@ mod test {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_microfrontends::MICROFRONTENDS_PACKAGE;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        bootstrap::Registry, package_graph::PackageGraph, package_json::PackageJson,
+        package_manager::PackageManager,
     };
 
     use super::*;
@@ -713,7 +674,7 @@ mod test {
         let graph = PackageGraph::builder(&root, PackageJson::default())
             .with_package_manager(PackageManager::Npm)
             .with_package_jsons(Some(HashMap::from([(path, manifest)])))
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build_lazy()
             .await
             .unwrap()
@@ -750,7 +711,7 @@ mod test {
         write_mfe_config(&root.join_component("member"), "member");
 
         let graph = PackageGraph::builder_optional(&root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();

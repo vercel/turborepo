@@ -455,6 +455,43 @@ pub const MAX_ELSEWHERE_COMPONENTS: usize = 64;
 /// reach the square on its own.
 pub const MAX_ELSEWHERE_BYTES: usize = 256 * 1024;
 
+/// Most components [`DirCache::lookup`] and [`DirCache::dir_exact`] will walk.
+///
+/// A checkout and a package store stay well under this. A longer path is not
+/// opened component by component: the walk is the work a deep probe asks for,
+/// and a recursive walk of it overflows the tracer.
+pub const MAX_LOOKUP_COMPONENTS: usize = 256;
+
+/// Most bytes of a path those lookups will walk. Longer than a path the
+/// operating system accepts (`PATH_MAX`), so a miss is not a file that can
+/// appear later.
+pub const MAX_LOOKUP_BYTES: usize = 16 * 1024;
+
+/// Whether `path` is too long or too deep to look up ([`MAX_LOOKUP_BYTES`],
+/// [`MAX_LOOKUP_COMPONENTS`]).
+pub fn exceeds_lookup_budget(path: &Path) -> bool {
+    path.as_os_str().len() > MAX_LOOKUP_BYTES
+        || path.components().nth(MAX_LOOKUP_COMPONENTS).is_some()
+}
+
+/// [`exceeds_lookup_budget`] for a specifier before it is joined to a base.
+pub fn spec_exceeds_lookup_budget(spec: &str) -> bool {
+    if spec.len() > MAX_LOOKUP_BYTES {
+        return true;
+    }
+    let mut n = 0usize;
+    for c in spec.split(['/', '\\']) {
+        if c.is_empty() || c == "." {
+            continue;
+        }
+        n += 1;
+        if n > MAX_LOOKUP_COMPONENTS {
+            return true;
+        }
+    }
+    false
+}
+
 /// One file or directory of the repository that a path may name which leaves
 /// the repository by the way it is written ([`seen_from_elsewhere`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -999,6 +1036,9 @@ impl DirCache {
     /// The kind of `path`, following symlinks, or `None` if it does not exist
     /// exactly as spelled.
     pub fn stat(&self, path: &Path) -> Option<Stat> {
+        if exceeds_lookup_budget(path) {
+            return None;
+        }
         #[cfg(windows)]
         if !self.permits_lookup(&normalize_if_needed(path)) {
             return None;
@@ -1022,6 +1062,9 @@ impl DirCache {
     /// finds nothing at either, and goes on at another place for the first:
     /// where the link leads.
     pub fn stat_or_dangling(&self, path: &Path) -> Result<Stat, bool> {
+        if exceeds_lookup_budget(path) {
+            return Err(false);
+        }
         #[cfg(windows)]
         if !self.permits_lookup(&normalize_if_needed(path)) {
             return Err(false);
@@ -1097,51 +1140,54 @@ impl DirCache {
     /// spelling. Memoized per directory; costs one binary search per
     /// component on first use.
     pub fn dir_exact(&self, dir: &Path) -> bool {
-        // The graph builder already canonicalized the checkout root. Stop
-        // here rather than listing its parents to check their spelling.
         #[cfg(windows)]
-        if self.confined() {
-            if !self.permits_lookup(dir) {
-                return false;
-            }
-            if self.base() == Some(dir) {
-                return true;
-            }
+        if !self.permits_lookup(dir) {
+            return false;
         }
-        let key = dir.as_os_str().as_bytes();
-        if let Some(v) = self.exact_dirs.get(key) {
-            return *v;
+        if exceeds_lookup_budget(dir) {
+            return false;
         }
-        let ok = match (dir.parent(), dir.file_name()) {
-            (Some(parent), Some(name)) => {
-                let parent = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                self.dir_exact(parent)
-                    && self
-                        .list_quiet(parent)
-                        .is_some_and(|l| match l.get(name.as_bytes()) {
-                            Some(e) => match e.kind {
-                                EntryKind::Dir => true,
-                                EntryKind::Symlink => matches!(
-                                    self.link_info(dir),
-                                    Some(LinkInfo {
-                                        kind: FileKind::Dir,
-                                        ..
-                                    })
-                                ),
-                                _ => false,
-                            },
-                            None => false,
-                        })
+        // The builder already canonicalized the checkout. Its parent cannot
+        // be listed by a confined Windows trace, even to check spelling.
+        let mut pending = Vec::new();
+        let mut current = dir;
+        let mut exact = loop {
+            if self.base() == Some(current) {
+                break true;
             }
-            // Root, `.` or empty: trust the OS.
-            _ => self.list_quiet(dir).is_some(),
+            if let Some(hit) = self.exact_dirs.get(current.as_os_str().as_bytes()) {
+                break *hit;
+            }
+            let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+                break self.list_quiet(current).is_some();
+            };
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            pending.push((current, parent, name));
+            current = parent;
         };
-        self.exact_dirs.insert(key.into(), ok);
-        ok
+        for (child, parent, name) in pending.into_iter().rev() {
+            exact = exact
+                && self.list_quiet(parent).is_some_and(|listing| {
+                    match listing.get(name.as_bytes()).map(|entry| entry.kind) {
+                        Some(EntryKind::Dir) => true,
+                        Some(EntryKind::Symlink) => matches!(
+                            self.link_info(child),
+                            Some(LinkInfo {
+                                kind: FileKind::Dir,
+                                ..
+                            })
+                        ),
+                        _ => false,
+                    }
+                });
+            self.exact_dirs
+                .insert(child.as_os_str().as_bytes().into(), exact);
+        }
+        exact
     }
 
     /// Whether `path` exists exactly as spelled (following symlinks).
@@ -1175,40 +1221,80 @@ impl DirCache {
     /// case-insensitive matching of every component and reports
     /// [`Lookup::CaseMismatch`] with the on-disk spelling.
     pub fn lookup(&self, path: &Path) -> Lookup {
+        if exceeds_lookup_budget(path) {
+            return Lookup::Missing;
+        }
         #[cfg(windows)]
         if !self.permits_lookup(&normalize_if_needed(path)) {
             return Lookup::Missing;
         }
         let path = normalize_if_needed(path);
+        if exceeds_lookup_budget(&path) {
+            return Lookup::Missing;
+        }
         if let Some(stat) = self.stat(&path) {
             return Lookup::Found(stat);
         }
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Lookup::Missing;
-        };
-        let parent_actual = if self.dir_exact(parent) {
-            parent.to_path_buf()
-        } else {
-            match self.lookup(parent) {
-                Lookup::CaseMismatch {
-                    actual,
-                    stat:
-                        Stat {
-                            kind: FileKind::Dir,
-                            ..
-                        },
-                } => actual,
-                _ => return Lookup::Missing,
+        self.lookup_case(&path)
+    }
+
+    /// Case-insensitive retry of a path whose exact [`DirCache::stat`] missed.
+    /// Ancestors are walked in a loop. A recursive walk of a deep relative
+    /// literal overflows the stack before the first listing.
+    fn lookup_case(&self, path: &Path) -> Lookup {
+        let mut stack = Vec::new();
+        let mut cur = path;
+        loop {
+            let Some(parent) = cur.parent() else {
+                return Lookup::Missing;
+            };
+            if cur.file_name().is_none() {
+                return Lookup::Missing;
             }
-        };
-        let Some(listing) = self.list_quiet(&parent_actual) else {
+            if self.dir_exact(parent) {
+                stack.push(cur);
+                break;
+            }
+            // The recursive form stats the parent first. A hit is `Found`, and
+            // the caller accepts only a case-mismatched directory.
+            if self.stat(parent).is_some() {
+                return Lookup::Missing;
+            }
+            stack.push(cur);
+            if stack.len() > MAX_LOOKUP_COMPONENTS {
+                return Lookup::Missing;
+            }
+            cur = parent;
+        }
+        let start = stack.len() - 1;
+        let Some(base) = stack[start].parent() else {
             return Lookup::Missing;
         };
-        if let Some(e) = listing.get_ignore_ascii_case(name.as_bytes()) {
+        let mut parent_actual = base.to_path_buf();
+        if parent_actual.as_os_str().is_empty() {
+            parent_actual = PathBuf::from(".");
+        }
+        for i in (0..=start).rev() {
+            let Some(name) = stack[i].file_name() else {
+                return Lookup::Missing;
+            };
+            let Some(listing) = self.list_quiet(&parent_actual) else {
+                return Lookup::Missing;
+            };
+            let Some(e) = listing.get_ignore_ascii_case(name.as_bytes()) else {
+                return Lookup::Missing;
+            };
             let actual = parent_actual.join(e.name());
-            if let Some(stat) = self.stat(&actual) {
+            let Some(stat) = self.stat(&actual) else {
+                return Lookup::Missing;
+            };
+            if i == 0 {
                 return Lookup::CaseMismatch { actual, stat };
             }
+            if stat.kind != FileKind::Dir {
+                return Lookup::Missing;
+            }
+            parent_actual = actual;
         }
         Lookup::Missing
     }
@@ -1532,6 +1618,12 @@ impl LinkResolver {
     /// Resolves `path` (absolute; normalized lexically first).
     pub fn resolve(&self, fs: &DirCache, path: &Path) -> RealPath {
         let path = normalize_if_needed(path);
+        if exceeds_lookup_budget(&path) {
+            return RealPath {
+                path: path.into_owned(),
+                links: Vec::new(),
+            };
+        }
         self.resolve_at(fs, &path, 0)
     }
 
@@ -1703,6 +1795,19 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn exact_lookup_starts_at_the_checkout_when_confined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("repo");
+        let src = base.join("member/src");
+        fs::create_dir_all(&src).unwrap();
+        let cache = DirCache::new();
+        cache.confine(&base, []);
+        assert!(cache.dir_exact(&src));
+        assert!(cache.cached_listing(tmp.path()).is_none());
+        assert!(!cache.dir_exact(&base.join("member/SRC")));
+    }
 
     #[cfg(windows)]
     #[test]
@@ -2167,6 +2272,23 @@ mod tests {
         }
         assert_eq!(c.lookup(&r.join("src/zzz")), Lookup::Missing);
         assert_eq!(c.lookup(&r.join("zzz/a.txt")), Lookup::Missing);
+    }
+
+    #[test]
+    fn a_long_nonexistent_path_is_not_walked() {
+        let c = DirCache::new();
+        let deep = PathBuf::from(format!("/{}", vec!["a"; 10_000].join("/")));
+        let relative = PathBuf::from(vec!["a"; 10_000].join("/"));
+        assert!(exceeds_lookup_budget(&deep));
+        assert!(spec_exceeds_lookup_budget(&format!(
+            "./{}",
+            vec!["a"; 10_000].join("/")
+        )));
+        assert_eq!(c.lookup(&deep), Lookup::Missing);
+        assert_eq!(c.lookup(&relative), Lookup::Missing);
+        assert!(c.stat(&deep).is_none());
+        assert!(!c.dir_exact(&deep));
+        assert_eq!(c.lookup(Path::new("/no/such/file")), Lookup::Missing);
     }
 
     #[test]

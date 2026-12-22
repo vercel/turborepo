@@ -101,6 +101,7 @@ pub mod grouping;
 mod logger;
 mod sink;
 pub mod sinks;
+mod task_event;
 
 pub use event::{
     Level, LogEvent, OutputChannel, SanitizedString, Scalar, Source, Subsystem, Value,
@@ -111,3 +112,4 @@ pub use logger::{
 };
 pub use sink::LogSink;
 pub use sinks::structured::{StructuredLogSink, StructuredTaskWriter, TeeWriter};
+pub use task_event::{CacheResult, OutputLogs, TaskEvent, TaskResult};

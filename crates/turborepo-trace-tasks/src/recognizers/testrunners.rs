@@ -67,14 +67,29 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
         // An unreadable config: its directory at least.
         out.test_run(fi.framework, dir);
     }
-    for p in &fi.projects {
-        // The tests this run executes ([`crate::runs`]): everything below the discovery
-        // roots (filters such as `--shard` or positional patterns only narrow it).
+    // Inputs stop at this many projects. The rest still run: a change to the
+    // job that invokes the runner has to select those tests, and an uncertainty
+    // is only an input.
+    const MAX_PROJECTS: usize = 256;
+    if fi.projects.len() > MAX_PROJECTS {
+        out.uncertain(
+            UncertaintyKind::PatternTooBroad,
+            format!(
+                "{}: {} projects exceed the trace budget",
+                fi.framework,
+                fi.projects.len()
+            ),
+        );
+    }
+    for (index, p) in fi.projects.iter().enumerate() {
         if p.discovery.roots.is_empty() {
             out.test_run(fi.framework, p.root_dir.clone());
         }
         for r in &p.discovery.roots {
             out.test_run(fi.framework, r.clone());
+        }
+        if index >= MAX_PROJECTS {
+            continue;
         }
         if let Some(c) = &p.config_file {
             add_code_config(c, out);
@@ -1246,5 +1261,51 @@ impl Recognizer for Coverage {
                 .recognize(&cmd.shifted(start), &deeper, out)
                 .recognition;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use turborepo_trace_frameworks::{FrameworkInputs, Project, TestDiscovery};
+
+    use super::add_framework_inputs;
+    use crate::spec::{TaskSpec, TestRun};
+
+    /// A Jest config the adapter accepts (its project budget is 1,024) still
+    /// runs the project past this slice. That project must stay a run: a
+    /// change to the invoking job selects the tests the job runs, and an
+    /// uncertainty alone does not.
+    #[test]
+    fn a_project_past_the_expansion_cap_stays_a_run() {
+        let mut projects = Vec::new();
+        for i in 0..257 {
+            let dir = PathBuf::from(format!("/repo/proj-{i}"));
+            projects.push(Project {
+                name: format!("p{i}"),
+                root_dir: dir.clone(),
+                discovery: TestDiscovery {
+                    roots: vec![dir],
+                    ..TestDiscovery::default()
+                },
+                ..Project::default()
+            });
+        }
+        let fi = FrameworkInputs {
+            framework: "jest",
+            projects,
+            ..FrameworkInputs::default()
+        };
+        let mut spec = TaskSpec::default();
+        add_framework_inputs(&fi, &mut spec);
+        let omitted = PathBuf::from("/repo/proj-256");
+        assert!(
+            spec.runs.iter().any(|r| matches!(
+                r,
+                TestRun::Tests { framework, dir } if framework == "jest" && dir == &omitted
+            )),
+            "project 257 must remain a run, not only an input"
+        );
     }
 }

@@ -10,12 +10,15 @@ license = "MIT"
 default = ["rustls-tls"]
 native-tls = [
   "turborepo-api-client/native-tls",
+  "turborepo-auth/native-tls",
   "turbo-updater/native-tls",
   "turborepo-run/native-tls",
   "turborepo-watch/native-tls",
 ]
 rustls-tls = [
   "turborepo-api-client/rustls-tls",
+  "turborepo-auth/rustls-tls",
+  "turborepo-http/rustls-tls",
   "turbo-updater/rustls-tls",
   "turborepo-run/rustls-tls",
   "turborepo-watch/rustls-tls",
@@ -37,9 +40,8 @@ tar = { version = "0.4.45", default-features = false }
 test-case = { workspace = true }
 tracing.workspace = true
 turborepo-download = { workspace = true, features = ["test-support"] }
-turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-util",
-] }
+# Loopback TLS fixtures for the docs client, which the factory builds.
+turborepo-http = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
@@ -99,6 +101,7 @@ turborepo-devtools = { path = "../turborepo-devtools" }
 turborepo-dirs = { path = "../turborepo-dirs" }
 turborepo-engine = { workspace = true }
 turborepo-gitignore = { workspace = true }
+turborepo-http = { workspace = true }
 turborepo-json-rewrite = { path = "../turborepo-json-rewrite" }
 turborepo-log = { workspace = true }
 turborepo-microfrontends = { workspace = true }
@@ -114,10 +117,12 @@ turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository" }
 turborepo-run = { workspace = true, default-features = false }
 turborepo-run-opts = { workspace = true }
+turborepo-secret = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup" }
 turborepo-setup-catalog = { workspace = true }
 turborepo-shim = { workspace = true }
 turborepo-signals = { workspace = true }
+turborepo-style = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-tool-install = { path = "../turborepo-tool-install" }

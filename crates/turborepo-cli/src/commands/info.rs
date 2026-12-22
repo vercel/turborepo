@@ -1,5 +1,4 @@
 use std::{
-    env,
     io::{self, IsTerminal},
     path::Path,
     process,
@@ -88,20 +87,20 @@ pub async fn run(base: CommandBase) {
     );
     turborepo_stdio::stdoutln!(
         "   Terminal (TERM): {}",
-        env::var("TERM").unwrap_or_else(|_| "unknown".to_owned())
+        base.env.term().unwrap_or("unknown")
     );
 
     turborepo_stdio::stdoutln!(
         "   Terminal program (TERM_PROGRAM): {}",
-        env::var("TERM_PROGRAM").unwrap_or_else(|_| "unknown".to_owned())
+        base.env.term_program().unwrap_or("unknown")
     );
     turborepo_stdio::stdoutln!(
         "   Terminal program version (TERM_PROGRAM_VERSION): {}",
-        env::var("TERM_PROGRAM_VERSION").unwrap_or_else(|_| "unknown".to_owned())
+        base.env.term_program_version().unwrap_or("unknown")
     );
     turborepo_stdio::stdoutln!(
         "   Shell (SHELL): {}",
-        env::var("SHELL").unwrap_or_else(|_| "unknown".to_owned())
+        base.env.shell().unwrap_or("unknown")
     );
     turborepo_stdio::stdoutln!("   stdin: {}", io::stdin().is_terminal());
     turborepo_stdio::stdoutln!("   Node.js version: {node_version}");

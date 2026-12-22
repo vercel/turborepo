@@ -25,8 +25,11 @@
 //! The parser never panics on any input and never executes anything.
 
 use std::{
-    collections::BTreeMap,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use turborepo_trace_core::UncertaintyKind;
@@ -50,6 +53,11 @@ pub struct Parsed {
     /// The working directory after the last command (for multi-line recipes
     /// that keep a shell, such as `.ONESHELL`).
     pub final_cwd: PathBuf,
+    /// Whether an expansion hit [`MAX_WORD`], [`MAX_EXPANSION`], or
+    /// [`MAX_RECOVERY_EXPANSION`], or the environment snapshot limit. Budget
+    /// exhaustion drops later expansions (including paths), so callers
+    /// conservatively cover more than the package directory.
+    pub expansion_budget_exhausted: bool,
 }
 
 /// Parses `src` with working directory `cwd` (absolute) and known variables
@@ -63,25 +71,37 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             heredocs: Vec::new(),
             depth: 0,
             arrays: BTreeMap::new(),
+            budget: Rc::new(ExpansionBudget::default()),
+            redirect_target: false,
+            assignment_value: false,
+            output_option_value: false,
+            unknown: BTreeSet::new(),
         },
         env: env.clone(),
+        exported: env.keys().cloned().collect(),
+        changed_exports: BTreeSet::new(),
         out: Vec::new(),
         cwd_unknown: false,
     };
     let mut cwd = cwd.to_path_buf();
     let mut stack = Vec::new();
     p.list(&mut cwd, &mut stack, 0);
-    let mut uncertainties: Vec<TaskUncertainty> =
-        p.lx.issues
-            .into_iter()
-            .map(|d| TaskUncertainty::new(UncertaintyKind::ShellUnsupported, d))
-            .collect();
+    let expansion_budget_exhausted = p.lx.budget.exhausted.get();
+    let mut issues = p.lx.issues;
+    if expansion_budget_exhausted && issues.is_empty() {
+        issues.push("shell expansion budget exhausted".to_owned());
+    }
+    let mut uncertainties: Vec<TaskUncertainty> = issues
+        .into_iter()
+        .map(|d| TaskUncertainty::new(UncertaintyKind::ShellUnsupported, d))
+        .collect();
     uncertainties.sort();
     uncertainties.dedup();
     Parsed {
         commands: p.out,
         uncertainties,
         final_cwd: cwd,
+        expansion_budget_exhausted,
     }
 }
 
@@ -122,6 +142,56 @@ struct Lexer {
     /// contents are not known (an element assignment, an append to an
     /// unknown array, too many literals).
     arrays: BTreeMap<String, Option<Vec<Vec<Word>>>>,
+    /// Shared by every lexer in one parse (nested array elements and
+    /// command substitutions included), so a per-parse budget covers all of
+    /// them.
+    budget: Rc<ExpansionBudget>,
+    /// Whether the current word is a redirection target, which charges
+    /// [`ExpansionBudget::recovery_used`] instead of the word budget so
+    /// input/output paths survive exhausted command arguments.
+    redirect_target: bool,
+    /// Whether the current word is an assignment value, which also charges
+    /// [`ExpansionBudget::recovery_used`] so output variables derived after
+    /// exhausted command arguments stay known.
+    assignment_value: bool,
+    /// Whether the current word is the argument of an output option.
+    output_option_value: bool,
+    /// Names whose current shell value came from a dynamic assignment.
+    unknown: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct ExpansionBudget {
+    /// Bytes of expanded values written into words so far ([`MAX_EXPANSION`]).
+    used: Cell<usize>,
+    /// Bytes of expanded values written into redirection targets and
+    /// assignment values so far ([`MAX_RECOVERY_EXPANSION`]).
+    recovery_used: Cell<usize>,
+    snapshot_bytes: Cell<usize>,
+    /// Whether any expansion limit was reached.
+    exhausted: Cell<bool>,
+}
+
+impl ExpansionBudget {
+    /// Retained recovery state outlives the command. Charge both the strings
+    /// and the map entries before cloning, even for unexpanded literal values.
+    fn reserve_snapshot(&self, sizes: impl Iterator<Item = usize>) -> bool {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let mut used = self.snapshot_bytes.get();
+        if used > LIMIT {
+            return false;
+        }
+        for size in sizes {
+            used = used.saturating_add(size);
+            if used > LIMIT {
+                self.snapshot_bytes.set(used);
+                self.exhausted.set(true);
+                return false;
+            }
+        }
+        self.snapshot_bytes.set(used);
+        true
+    }
 }
 
 const MAX_NEST: usize = 64;
@@ -129,6 +199,28 @@ const MAX_NEST: usize = 64;
 const MAX_SUBST: usize = 4;
 /// Maximum number of literals tracked for one array name.
 const MAX_ARRAY_LITERALS: usize = 8;
+/// Most bytes expanding a known variable may add to one word. A word is one
+/// argument, a path or a flag; sequential assignments that duplicate a value
+/// (`A=$A$A`) would otherwise grow it exponentially from a few hundred bytes
+/// of source. Past it the word keeps its source text and is dynamic.
+const MAX_WORD: usize = 4 * 1024;
+/// Most bytes one parse copies out of the environment. Each assignment of a
+/// duplicated value hands the next expansion a value no bigger than
+/// [`MAX_WORD`], but the copies still add up, so the parse as a whole is
+/// bounded too. Real scripts expand a few dozen values of a few dozen bytes.
+const MAX_EXPANSION: usize = 64 * 1024;
+/// Most bytes one parse copies into redirection targets and assignment values.
+/// Kept separate from [`MAX_EXPANSION`] so input and output paths survive a
+/// command whose arguments exhausted the main budget; losing an output path
+/// would also lose the links from importers to the producing task.
+const MAX_RECOVERY_EXPANSION: usize = 64 * 1024;
+/// Expanded values at most this long still resolve after both budgets are
+/// exhausted. Short values are common in paths and output variables; keeping
+/// them preserves producer links without allowing a flood of large arguments.
+/// Redirection targets, assignment values, and path-like values are kept
+/// regardless of length so long known output paths also keep their producer
+/// links.
+const MAX_POST_BUDGET_VALUE: usize = 256;
 
 impl Lexer {
     fn peek(&self) -> Option<char> {
@@ -175,89 +267,100 @@ impl Lexer {
     }
 
     fn next(&mut self, env: &Env) -> Tok {
-        self.skip_blank();
-        let start = self.i;
-        let Some(c) = self.peek() else {
-            return Tok::Eof;
-        };
-        let two = |l: &Lexer, s: &str| {
-            let mut it = s.chars();
-            it.next() == l.peek() && it.next() == l.peek_at(1)
-        };
-        match c {
-            '\n' => {
-                self.i += 1;
-                self.skip_heredoc_bodies();
-                return Tok::Sep(start);
-            }
-            ';' => {
-                if two(self, ";;") {
+        loop {
+            self.skip_blank();
+            let start = self.i;
+            let Some(c) = self.peek() else {
+                return Tok::Eof;
+            };
+            let two = |l: &Lexer, s: &str| {
+                let mut it = s.chars();
+                it.next() == l.peek() && it.next() == l.peek_at(1)
+            };
+            match c {
+                '\n' => {
+                    self.i += 1;
+                    self.skip_heredoc_bodies();
+                    return Tok::Sep(start);
+                }
+                ';' => {
+                    if two(self, ";;") {
+                        self.i += 2;
+                    } else {
+                        self.i += 1;
+                    }
+                    return Tok::Sep(start);
+                }
+                '&' if two(self, "&&") => {
                     self.i += 2;
-                } else {
+                    return Tok::Op(Connector::And, start);
+                }
+                '&' if two(self, "&>") => {
+                    self.i += 2;
+                    if self.peek() == Some('>') {
+                        self.i += 1;
+                        return Tok::Redir("&>>".into(), start);
+                    }
+                    return Tok::Redir("&>".into(), start);
+                }
+                '&' => {
                     self.i += 1;
+                    return Tok::Op(Connector::Background, start);
                 }
-                return Tok::Sep(start);
-            }
-            '&' if two(self, "&&") => {
-                self.i += 2;
-                return Tok::Op(Connector::And, start);
-            }
-            '&' if two(self, "&>") => {
-                self.i += 2;
-                if self.peek() == Some('>') {
+                '|' if two(self, "||") => {
+                    self.i += 2;
+                    return Tok::Op(Connector::Or, start);
+                }
+                '|' => {
                     self.i += 1;
-                    return Tok::Redir("&>>".into(), start);
+                    if self.peek() == Some('&') {
+                        self.i += 1;
+                    }
+                    return Tok::Op(Connector::Pipe, start);
                 }
-                return Tok::Redir("&>".into(), start);
-            }
-            '&' => {
-                self.i += 1;
-                return Tok::Op(Connector::Background, start);
-            }
-            '|' if two(self, "||") => {
-                self.i += 2;
-                return Tok::Op(Connector::Or, start);
-            }
-            '|' => {
-                self.i += 1;
-                if self.peek() == Some('&') {
+                '(' => {
                     self.i += 1;
+                    if self.peek() == Some('(') {
+                        // `(( … ))` arithmetic command.
+                        self.issue("arithmetic command `(( … ))`");
+                        self.skip_balanced('(', ')');
+                        continue;
+                    }
+                    return Tok::LParen(start);
                 }
-                return Tok::Op(Connector::Pipe, start);
-            }
-            '(' => {
-                self.i += 1;
-                if self.peek() == Some('(') {
-                    // `(( … ))` arithmetic command.
-                    self.issue("arithmetic command `(( … ))`");
-                    self.skip_balanced('(', ')');
-                    return self.next(env);
+                ')' => {
+                    self.i += 1;
+                    return Tok::RParen(start);
                 }
-                return Tok::LParen(start);
-            }
-            ')' => {
-                self.i += 1;
-                return Tok::RParen(start);
-            }
-            '<' | '>' => return self.redir(env, start, String::new()),
-            '0'..='9' => {
-                // `2>file`, `2>&1`.
-                let mut j = self.i;
-                while self.s.get(j).is_some_and(|c| c.is_ascii_digit()) {
-                    j += 1;
+                '<' | '>' => {
+                    if let Some(tok) = self.redir(start, String::new()) {
+                        return tok;
+                    }
                 }
-                if matches!(self.s.get(j), Some('<' | '>')) {
-                    let fd: String = self.s[self.i..j].iter().collect();
-                    self.i = j;
-                    return self.redir(env, start, fd);
+                '0'..='9' => {
+                    // `2>file`, `2>&1`.
+                    let mut j = self.i;
+                    while self.s.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                        j += 1;
+                    }
+                    if matches!(self.s.get(j), Some('<' | '>')) {
+                        let fd: String = self.s[self.i..j].iter().collect();
+                        self.i = j;
+                        if let Some(tok) = self.redir(start, fd) {
+                            return tok;
+                        }
+                    } else {
+                        return self.word(env, start);
+                    }
                 }
+                _ => return self.word(env, start),
             }
-            _ => {}
         }
-        self.word(env, start)
     }
 
-    fn redir(&mut self, env: &Env, start: usize, fd: String) -> Tok {
+    /// `None` when the redirection was an unsupported here-document: its
+    /// delimiter and body are consumed and no token is produced.
+    fn redir(&mut self, start: usize, fd: String) -> Option<Tok> {
         let mut op = fd;
         let c = self.peek().unwrap_or('>');
         self.i += 1;
@@ -270,7 +373,7 @@ impl Lexer {
             } else {
                 self.issue("here-document");
                 self.heredoc_delim();
-                return self.next(env);
+                return None;
             }
         } else if c == '>' && self.peek() == Some('>') {
             self.i += 1;
@@ -278,7 +381,7 @@ impl Lexer {
         } else if c == '<' && self.peek() == Some('(') || c == '>' && self.peek() == Some('(') {
             self.issue("process substitution");
             self.i += 1;
-            return Tok::ProcSubst(start);
+            return Some(Tok::ProcSubst(start));
         }
         if self.peek() == Some('&') {
             self.i += 1;
@@ -286,7 +389,7 @@ impl Lexer {
         } else if self.peek() == Some('|') && op.ends_with('>') {
             self.i += 1;
         }
-        Tok::Redir(op, start)
+        Some(Tok::Redir(op, start))
     }
 
     /// Reads a here-document delimiter; the body is skipped at the next
@@ -429,16 +532,39 @@ impl Lexer {
             heredocs: Vec::new(),
             depth: self.depth + 1,
             arrays: BTreeMap::new(),
+            budget: Rc::clone(&self.budget),
+            redirect_target: false,
+            // An array element is an assignment value: a known expansion past
+            // the word cap keeps its value within the recovery budget instead
+            // of leaving source to resolve against a later environment.
+            assignment_value: true,
+            output_option_value: false,
+            unknown: self.unknown.clone(),
         };
         let mut words = Vec::new();
-        loop {
+        let mut previous_is_option = false;
+        let mut env_snapshot: Option<std::sync::Arc<Env>> = None;
+        let unknown_snapshot = std::sync::Arc::new(self.unknown.clone());
+        let result = loop {
+            lx.output_option_value = previous_is_option;
             match lx.next(env) {
-                Tok::Word { word, .. } => words.push(word),
+                Tok::Word { mut word, .. } => {
+                    if word.dynamic {
+                        let snapshot =
+                            env_snapshot.get_or_insert_with(|| std::sync::Arc::new(env.clone()));
+                        word.assignment_env = Some(std::sync::Arc::clone(snapshot));
+                        word.assignment_unknown = Some(std::sync::Arc::clone(&unknown_snapshot));
+                    }
+                    previous_is_option = is_output_option(&word.text);
+                    words.push(word);
+                }
                 Tok::Sep(_) => {}
-                Tok::Eof => return Some(words),
-                _ => return None,
+                Tok::Eof => break Some(words),
+                _ => break None,
             }
-        }
+        };
+        self.issues.append(&mut lx.issues);
+        result
     }
 
     /// At the `'` of `$'…'` (ANSI-C quoting): the decoded text up to the
@@ -459,16 +585,23 @@ impl Lexer {
                     self.i += 1;
                     let Some(e) = self.peek() else { return };
                     self.i += 1;
-                    w.text.push(match e {
+                    let c = match e {
                         'n' => '\n',
                         't' => '\t',
                         'r' => '\r',
                         'e' | 'E' => '\u{1b}',
                         '0' => '\0',
                         c => c,
-                    });
+                    };
+                    if c == '$' {
+                        w.escaped_dollars.push(w.text.len());
+                    }
+                    w.text.push(c);
                 }
                 Some(c) => {
+                    if c == '$' {
+                        w.escaped_dollars.push(w.text.len());
+                    }
                     w.text.push(c);
                     self.i += 1;
                 }
@@ -497,8 +630,15 @@ impl Lexer {
                 heredocs: Vec::new(),
                 depth: self.depth + 1,
                 arrays: BTreeMap::new(),
+                budget: Rc::clone(&self.budget),
+                redirect_target: false,
+                assignment_value: false,
+                output_option_value: false,
+                unknown: BTreeSet::new(),
             },
             env: env.clone(),
+            exported: env.keys().cloned().collect(),
+            changed_exports: BTreeSet::new(),
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -645,6 +785,9 @@ impl Lexer {
             };
         }
         let first = self.i;
+        let next_assignment_value = self.assignment_value || assign.is_some();
+        let previous_assignment_value =
+            std::mem::replace(&mut self.assignment_value, next_assignment_value);
         while let Some(c) = self.peek() {
             if Self::is_word_end(c) {
                 // `${…}` / `$(…)` are consumed by `dollar`, so a terminator here ends the word.
@@ -665,6 +808,9 @@ impl Lexer {
                                 break;
                             }
                             Some(c) => {
+                                if c == '$' {
+                                    w.escaped_dollars.push(w.text.len());
+                                }
                                 w.text.push(c);
                                 self.i += 1;
                             }
@@ -689,6 +835,9 @@ impl Lexer {
                                 match n {
                                     Some('\n') => self.i += 2,
                                     Some(c @ ('$' | '`' | '"' | '\\')) => {
+                                        if c == '$' {
+                                            w.escaped_dollars.push(w.text.len());
+                                        }
                                         w.text.push(c);
                                         self.i += 2;
                                     }
@@ -712,6 +861,9 @@ impl Lexer {
                     match self.peek_at(1) {
                         Some('\n') => self.i += 2,
                         Some(c) => {
+                            if c == '$' {
+                                w.escaped_dollars.push(w.text.len());
+                            }
                             w.text.push(c);
                             self.i += 2;
                         }
@@ -728,8 +880,8 @@ impl Lexer {
                 '~' if self.i == first => {
                     match env.get("HOME") {
                         Some(h) => {
-                            w.text.push_str(h);
-                            w.explicit = false;
+                            let src = self.i..self.i + 1;
+                            self.expand(&mut w, h, src);
                         }
                         None => {
                             w.dynamic = true;
@@ -753,11 +905,17 @@ impl Lexer {
                 *a = None;
             }
         }
+        self.assignment_value = previous_assignment_value;
         match assign {
             Some(name) => {
                 let mut whole = Word::lit(format!("{name}={}", w.text));
                 whole.dynamic = w.dynamic;
                 whole.explicit = w.explicit;
+                whole.escaped_dollars = w
+                    .escaped_dollars
+                    .iter()
+                    .map(|p| p + name.len() + 1)
+                    .collect();
                 Tok::Word {
                     word: whole,
                     assign: Some((name, w)),
@@ -814,8 +972,7 @@ impl Lexer {
                         .iter()
                         .collect();
                     if let Some(dir) = self.directory_of(&inner, env) {
-                        w.text.push_str(&dir);
-                        w.explicit = false;
+                        self.expand(w, &dir, a..self.i);
                         return;
                     }
                 }
@@ -845,18 +1002,14 @@ impl Lexer {
                     .unwrap_or(inner.len());
                 let name = &inner[..name_end];
                 let rest = &inner[name_end..];
-                let val = env.get(name).cloned();
+                let val = env.get(name);
                 match (val, rest) {
-                    (Some(v), "") => {
-                        w.text.push_str(&v);
-                        w.explicit = false;
-                    }
+                    (Some(v), "") => self.expand(w, v, a..self.i),
                     (Some(v), r) if r.starts_with(":-") || r.starts_with('-') => {
                         if v.is_empty() && r.starts_with(":-") {
                             w.text.push_str(r.trim_start_matches(":-"));
                         } else {
-                            w.text.push_str(&v);
-                            w.explicit = false;
+                            self.expand(w, v, a..self.i);
                         }
                     }
                     _ => {
@@ -878,10 +1031,7 @@ impl Lexer {
                 }
                 let name: String = self.s[b..self.i].iter().collect();
                 match env.get(&name) {
-                    Some(v) => {
-                        w.text.push_str(v);
-                        w.explicit = false;
-                    }
+                    Some(v) => self.expand(w, v, a..self.i),
                     None => {
                         self.issue(format!("unknown variable `${name}`"));
                         w.text.push('$');
@@ -904,15 +1054,101 @@ impl Lexer {
             _ => w.text.push('$'),
         }
     }
+
+    /// Appends the expanded value `v` to `w`, keeping the source text
+    /// `self.s[src]` in its place once the word ([`MAX_WORD`]) or this parse
+    /// ([`MAX_EXPANSION`], or [`MAX_RECOVERY_EXPANSION`] for a redirection
+    /// target or assignment value) is past its budget. The word is then
+    /// dynamic: the shell may expand it to anything, so the parser stops
+    /// copying the value and reports it as a shell uncertainty.
+    fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
+        let len = w.text.len().saturating_add(v.len());
+        let fits_word = len <= MAX_WORD;
+        let fits_recovery_word = len <= MAX_RECOVERY_EXPANSION;
+        let recovery = self.redirect_target || self.assignment_value;
+        let used = if recovery {
+            &self.budget.recovery_used
+        } else {
+            &self.budget.used
+        };
+        let limit = if recovery {
+            MAX_RECOVERY_EXPANSION
+        } else {
+            MAX_EXPANSION
+        };
+        let used_bytes = used.get();
+        if fits_word && used_bytes.saturating_add(v.len()) <= limit {
+            used.set(used_bytes + v.len());
+            push_expanded(w, v);
+            w.explicit = false;
+            return;
+        }
+        let is_plain_path = !v.is_empty()
+            && v.bytes().all(|b| {
+                !b.is_ascii_whitespace()
+                    && !matches!(b, b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`')
+            })
+            && v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'));
+        let option_output = w.text.starts_with('-') && w.text.contains('=');
+        let preserves_output = self.redirect_target
+            || self.assignment_value
+            || self.output_option_value
+            || option_output
+            || is_plain_path;
+        let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
+        if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
+            self.budget.exhausted.set(true);
+            if used_bytes.saturating_add(v.len()) > limit {
+                self.issue(format!(
+                    "expanded values past {limit} bytes in one command line"
+                ));
+            }
+            push_expanded(w, v);
+            w.explicit = false;
+            return;
+        }
+        self.budget.exhausted.set(true);
+        if fits_word {
+            self.issue(format!(
+                "expanded values past {limit} bytes in one command line"
+            ));
+        } else {
+            self.issue(format!("an expanded word past {MAX_WORD} bytes"));
+        }
+        let src = src.start.min(self.s.len())..src.end.min(self.s.len());
+        w.text.extend(&self.s[src]);
+        w.dynamic = true;
+        w.explicit = false;
+    }
+}
+
+/// Appends an expanded value to `w`, recording the `$` characters it
+/// introduces: the outer shell does not expand them again, so inline shell
+/// recovery leaves them for the child shell.
+fn push_expanded(w: &mut Word, v: &str) {
+    let base = w.text.len();
+    for (i, b) in v.bytes().enumerate() {
+        if b == b'$' {
+            w.escaped_dollars.push(base + i);
+        }
+    }
+    w.text.push_str(v);
 }
 
 struct Parser {
     lx: Lexer,
     env: Env,
+    exported: BTreeSet<String>,
+    changed_exports: BTreeSet<String>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
     cwd_unknown: bool,
+}
+
+/// Whether a word is an option whose next argument may name an output path.
+fn is_output_option(s: &str) -> bool {
+    s.starts_with("--") || s.eq_ignore_ascii_case("-o") || s.eq_ignore_ascii_case("-O")
 }
 
 const KEYWORDS_SKIP: &[&str] = &[
@@ -937,6 +1173,9 @@ impl Parser {
         let mut in_test = false;
         let mut after_op = false;
         loop {
+            self.lx.redirect_target = pending_redir.is_some();
+            self.lx.output_option_value =
+                cur.argv.last().is_some_and(|w| is_output_option(&w.text));
             let tok = self.lx.next(&self.env);
             if in_test {
                 let was_op = std::mem::replace(&mut after_op, matches!(tok, Tok::Op(..)));
@@ -1033,6 +1272,9 @@ impl Parser {
                         let mut target = word;
                         if op.ends_with('&') {
                             target.text = format!("&{}", target.text);
+                            for p in &mut target.escaped_dollars {
+                                *p += 1;
+                            }
                         }
                         cur.redirects.push(Redirect {
                             op: op.trim_end_matches('&').to_string(),
@@ -1151,9 +1393,14 @@ impl Parser {
         if c.argv.is_empty() && c.redirects.is_empty() {
             // Bare assignments update the environment.
             for (k, v) in c.assigns {
+                if self.exported.contains(&k) {
+                    self.changed_exports.insert(k.clone());
+                }
                 if v.dynamic {
                     self.env.remove(&k);
+                    self.lx.unknown.insert(k);
                 } else {
+                    self.lx.unknown.remove(&k);
                     self.env.insert(k, v.text);
                 }
             }
@@ -1163,6 +1410,45 @@ impl Parser {
         c.cwd_computed = self.cwd_unknown;
         c.text = start.map(|s| self.lx.text(s, end)).unwrap_or_default();
         let prog = c.program().unwrap_or("").to_string();
+        let shell_prog = matches!(
+            prog.rsplit('/').next().unwrap_or(""),
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"
+        );
+        let dynamic = c.argv.iter().any(|w| w.dynamic);
+        if dynamic || shell_prog {
+            let bindings = self
+                .env
+                .iter()
+                .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len());
+            let unknown = self
+                .lx
+                .unknown
+                .iter()
+                .map(|k| size_of::<String>() + k.len());
+            let exports = self.changed_exports.iter().map(|k| {
+                size_of::<(String, Option<String>)>()
+                    + k.len()
+                    + self.env.get(k).map_or(0, String::len)
+            });
+            let outer = dynamic
+                .then_some(bindings.chain(unknown))
+                .into_iter()
+                .flatten();
+            if self.lx.budget.reserve_snapshot(outer.chain(exports)) {
+                if dynamic {
+                    c.shell_env = Some(self.env.clone());
+                    c.shell_unknown = Box::new(self.lx.unknown.clone());
+                }
+                if !self.changed_exports.is_empty() {
+                    c.shell_exports = Some(
+                        self.changed_exports
+                            .iter()
+                            .map(|name| (name.clone(), self.env.get(name).cloned()))
+                            .collect(),
+                    );
+                }
+            }
+        }
         match prog.as_str() {
             "cd" | "pushd" => {
                 let arg = c.argv.iter().skip(1).find(|w| !w.text.starts_with('-'));
@@ -1197,8 +1483,17 @@ impl Parser {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
                             self.env.remove(k);
+                            self.lx.unknown.insert(k.to_string());
                         } else {
                             self.env.insert(k.to_string(), v.to_string());
+                            self.lx.unknown.remove(k);
+                        }
+                        self.exported.insert(k.to_string());
+                        self.changed_exports.insert(k.to_string());
+                    } else if w.is_static() && !w.text.starts_with('-') {
+                        self.exported.insert(w.text.clone());
+                        if self.env.contains_key(&w.text) {
+                            self.changed_exports.insert(w.text.clone());
                         }
                     }
                 }
@@ -1224,6 +1519,20 @@ mod tests {
 
     fn argv(c: &Command) -> Vec<&str> {
         c.argv.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    #[test]
+    fn dynamic_commands_bound_retained_environments() {
+        let value = "a".repeat(2048);
+        let env = (0..64)
+            .map(|i| (format!("KEY{i}"), value.clone()))
+            .collect();
+        let parsed = parse(&"echo $UNKNOWN;".repeat(64), Path::new("/r"), &env);
+        assert_eq!(parsed.commands.len(), 64);
+        assert!(parsed.expansion_budget_exhausted);
+        assert!(!parsed.uncertainties.is_empty());
+        assert!(parsed.commands[0].shell_env.is_some());
+        assert!(parsed.commands.last().unwrap().shell_env.is_none());
     }
 
     #[test]
@@ -1500,6 +1809,24 @@ mod tests {
     }
 
     #[test]
+    fn a_long_run_of_skipped_redirections_does_not_exhaust_the_stack() {
+        for src in [
+            "<<EOF ".repeat(100_000),
+            "cat <<EOF 2<<B ".repeat(50_000),
+            "(( x )) ".repeat(100_000),
+        ] {
+            let r = p(&src);
+            assert!(
+                r.uncertainties
+                    .iter()
+                    .any(|u| u.detail.contains("here-document") || u.detail.contains("arithmetic"))
+            );
+        }
+        let r = p(&format!("{}tsc -p .", "<<EOF ".repeat(100_000)));
+        assert_eq!(argv(&r.commands[0]), ["tsc", "-p", "."]);
+    }
+
+    #[test]
     fn never_panics() {
         // A deterministic pseudo-random fuzz over shell-ish alphabets.
         let alphabet: Vec<char> = "ab $(){}[]'\"`\\|&;<>#=*?~\n\t-0129cdx!".chars().collect();
@@ -1539,5 +1866,227 @@ mod tests {
             assert_eq!(parsed.commands.len(), 1, "{ws:?}");
             assert_eq!(parsed.commands[0].argv.len(), 3, "{ws:?}");
         }
+    }
+
+    /// Sequential assignments that duplicate a value (`A=$A$A`) stop at the
+    /// expansion budget instead of growing the value exponentially. The
+    /// variable is no longer known afterwards, so a later `$A` stays dynamic.
+    #[test]
+    fn expansion_past_the_budget_is_dynamic() {
+        let mut src = String::from("A=0123456789");
+        for _ in 0..20 {
+            src.push_str("; A=$A$A");
+        }
+        src.push_str("; tsc --outDir $A");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("tsc"));
+        assert_eq!(argv(c), ["tsc", "--outDir", "$A"]);
+        assert!(c.argv[2].dynamic);
+        assert!(
+            r.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("expanded word past")),
+            "{:?}",
+            r.uncertainties
+        );
+        assert!(r.expansion_budget_exhausted);
+        // The assignment whose expansion ran out is not kept either.
+        assert!(
+            r.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("unknown variable `$A`"))
+        );
+        // An expansion that fits is unaffected.
+        let r = p("B=out; tsc --outDir $B/dist");
+        assert_eq!(argv(&r.commands[0]), ["tsc", "--outDir", "out/dist"]);
+        assert!(r.uncertainties.is_empty());
+        assert!(!r.expansion_budget_exhausted);
+    }
+
+    /// Redirection targets keep their own expansion budget, so input and
+    /// output paths survive a command that exhausted the argument budget.
+    #[test]
+    fn exhausted_argument_budget_still_resolves_redirection_paths() {
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..16 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; F=../fixtures/data.json; O=dist/out.js; node gen.js < $F > $O");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        let redirects: Vec<_> = c
+            .redirects
+            .iter()
+            .map(|r| (r.op.as_str(), r.target.text.as_str(), r.target.dynamic))
+            .collect();
+        assert_eq!(
+            redirects,
+            [
+                ("<", "../fixtures/data.json", false),
+                (">", "dist/out.js", false)
+            ]
+        );
+        assert!(r.uncertainties.is_empty(), "{:?}", r.uncertainties);
+        assert!(!r.expansion_budget_exhausted);
+
+        let mut src = format!("A={}", "x".repeat(4096));
+        src.push_str(&format!("; echo {}", "$A ".repeat(16)));
+        src.push_str("; echo $A; D=dist; O=$D/out.js; node gen.js > $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
+
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..16 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; echo $A; O=dist/out.js; node gen.js < ../fixtures/data.json > $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        let redirects: Vec<_> = c
+            .redirects
+            .iter()
+            .map(|r| (r.op.as_str(), r.target.text.as_str(), r.target.dynamic))
+            .collect();
+        assert_eq!(
+            redirects,
+            [
+                ("<", "../fixtures/data.json", false),
+                (">", "dist/out.js", false)
+            ]
+        );
+
+        // Exhaust the recovery budget too, then check short output paths still
+        // resolve as command arguments, assignment values, and redirects.
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        for _ in 0..17 {
+            src.push_str("; B=$A");
+        }
+        src.push_str("; D=dist; O=$D/out.js; esbuild in.js --outfile=$O > $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[2].text, "--outfile=dist/out.js");
+        assert!(!c.argv[2].dynamic);
+        assert_eq!(c.redirects[0].target.text, "dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
+
+        let base = format!("dist/{}", "p".repeat(300));
+        let long = format!("{base}/out.js");
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        for _ in 0..17 {
+            src.push_str("; B=$A");
+        }
+        src.push_str(&format!(
+            "; D={base}; O=$D/out.js; esbuild in.js --outfile=$O > $O"
+        ));
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[2].text, format!("--outfile={long}"));
+        assert!(!c.argv[2].dynamic);
+        assert_eq!(c.redirects[0].target.text, long);
+        assert!(!c.redirects[0].target.dynamic);
+
+        // A known inline shell command larger than the word limit remains
+        // static so the shell recognizer can still parse its redirect.
+        let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let src = format!("CMD=\"{inline}\"; bash -c \"$CMD\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("bash"));
+        assert_eq!(c.argv[2].text, "$CMD");
+        assert!(c.argv[2].dynamic);
+        assert!(
+            c.shell_env
+                .as_ref()
+                .is_some_and(|env| env.contains_key("CMD"))
+        );
+
+        // An interpolation inside an inline command keeps the surrounding
+        // command and redirect intact even when the value itself is plain.
+        let plain = "x".repeat(4200);
+        let src = format!("A={plain}; bash -c \"node gen.js --pad=$A > dist/out.js\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("bash"));
+        assert_eq!(c.argv[2].text, "node gen.js --pad=$A > dist/out.js");
+        assert!(c.argv[2].dynamic);
+
+        // A separate output-option argument keeps its path after exhaustion.
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; O=\"dist/some dir/out.js\"; esbuild in.js --outfile $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, "dist/some dir/out.js");
+        assert!(!c.argv[3].dynamic);
+
+        let long_dest = format!("dist/some dir/{}.js", "a".repeat(4200));
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str(&format!("; O=\"{long_dest}\"; esbuild in.js --dest $O"));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, long_dest);
+        assert!(!c.argv[3].dynamic);
+
+        let nested = format!("dist/{}", "build output/".repeat(24));
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str(&format!(
+            "; O=\"{nested}\"; cmd=(tsc src/index.ts --outDir \"$O\"); \"${{cmd[@]}}\""
+        ));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, nested);
+        assert!(!c.argv[3].dynamic);
+
+        src.truncate(src.len() - "; \"${cmd[@]}\"".len());
+        src.push_str("; cmd=(\n  tsc\n  src/index.ts\n  --outDir\n  \"$O\"\n); \"${cmd[@]}\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, nested);
+        assert!(!c.argv[3].dynamic);
+    }
+
+    /// Array elements run in nested lexers, but they spend the same per-parse
+    /// budget as the parent: two arrays cannot each keep 64 KiB of copies.
+    #[test]
+    fn arrays_share_the_parse_expansion_budget() {
+        let mut src = String::from("A=0123456789");
+        for _ in 0..8 {
+            src.push_str("; A=$A$A");
+        }
+        let elements = " $A".repeat(25);
+        src.push_str(&format!(
+            "; first=({elements}); second=({elements}); echo done"
+        ));
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted, "{:?}", r.uncertainties);
+        assert!(
+            r.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("expanded")),
+            "{:?}",
+            r.uncertainties
+        );
     }
 }

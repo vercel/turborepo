@@ -75,6 +75,12 @@ impl UISender {
             UISender::Tui(sender) => sender.pane_size().await,
         }
     }
+
+    pub fn subscribe_pane_size(&self) -> tokio::sync::watch::Receiver<Option<PaneSize>> {
+        match self {
+            UISender::Tui(sender) => sender.subscribe_pane_size(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,10 +123,8 @@ impl TaskSender {
     }
 
     pub fn status(&self, status: &str, result: CacheResult, output_logs: OutputLogs) {
-        // Ratatui does not render ANSI escape codes in the status, so strip them.
-        let status = console::strip_ansi_codes(status).into_owned();
         self.handle
-            .status(self.name.clone(), status, result, output_logs);
+            .status(self.name.clone(), status.to_string(), result, output_logs);
     }
 }
 

@@ -2,12 +2,9 @@
 //! nightly unit graph supplies targets and compilation dependencies. Trace
 //! supplies file inputs. Without either, keep the original command.
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    env,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use turborepo_repository::package_graph::PackageName;
+use turborepo_repository::{cargo::CargoTaskContract, package_graph::PackageName};
 use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
@@ -40,7 +37,6 @@ impl AffectedTests for CargoAffectedTests {
             root_turbo_json: cx.root_turbo_json,
             cache_dir: cx.cache_dir,
         };
-        let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
         for task in cargo {
             let Some(context) = cx
                 .package_graph
@@ -48,15 +44,20 @@ impl AffectedTests for CargoAffectedTests {
             else {
                 continue;
             };
-            let Some(members) = context.task_contract().cargo_workspace_members() else {
+            let Some(members) = context
+                .task_contract()
+                .contract::<CargoTaskContract>()
+                .and_then(CargoTaskContract::workspace_members)
+            else {
                 continue;
             };
             let selection = turborepo_rayon_compat::block_in_place(|| {
                 turborepo_trace::affected_cargo_packages(
                     &repo,
                     members,
-                    env_ref("TURBO_SCM_BASE"),
-                    env_ref("TURBO_SCM_HEAD"),
+                    cx.scm_base.map(str::to_owned),
+                    cx.scm_head.map(str::to_owned),
+                    cx.probe_env,
                 )
             });
             let selected = match selection {

@@ -18,7 +18,7 @@ use turborepo_repository::{
 };
 use unrs_resolver::{Resolution, ResolveError, Resolver};
 
-use crate::{BoundariesChecker, BoundariesDiagnostic, Error};
+use crate::{BoundariesChecker, BoundariesDiagnostic, Error, line_number};
 
 /// Resolves imports for one package, using the package's tsconfig if it has
 /// one.
@@ -404,6 +404,7 @@ fn check_import_as_tsconfig_path_alias(
 pub(crate) fn check_import(
     comments: &[Comment],
     source_text: &str,
+    newline_offsets: &[usize],
     diagnostics: &mut Vec<BoundariesDiagnostic>,
     warnings: &mut Vec<String>,
     package_name: &PackageName,
@@ -428,10 +429,7 @@ pub(crate) fn check_import(
             );
         }
         Some(_) => {
-            let line = source_text[..span.start as usize]
-                .chars()
-                .filter(|&c| c == '\n')
-                .count();
+            let line = line_number(newline_offsets, span.start as usize);
             warnings.push(format!("ignoring import on line {line} in {file_path}"));
 
             return Ok(());
@@ -1801,5 +1799,43 @@ mod test {
 
         assert_eq!(sources.len(), 2);
         assert!(Arc::ptr_eq(sources[0].inner(), sources[1].inner()));
+    }
+
+    #[test]
+    fn every_ignored_import_warns_with_its_own_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let package = PackageName::from("app");
+        // A contributor can repeat an ignored import as much as a file holds,
+        // so each warning has to locate its line without rescanning the file.
+        let count = 2_000;
+        let source: String = (0..count)
+            .map(|i| format!("// @boundaries-ignore reason {i}\nimport 'pkg{i}';\n"))
+            .collect();
+        let source_path = root.join_component("index.ts");
+        source_path.create_with_contents(&source).unwrap();
+
+        let resolver = test_resolver(None);
+        let locations = DependencyLocations {
+            package: package.as_str(),
+            workspace_packages: &HashSet::new(),
+            ambient_modules: &AmbientModules::default(),
+            internal_dependencies: &HashSet::new(),
+            external_declarations: PackageExternalDeclarations::new(&[], "app"),
+            implicit_dependencies: &HashMap::new(),
+            global_implicit_dependencies: &HashMap::new(),
+        };
+        let (diagnostics, mut warnings) =
+            BoundariesChecker::process_file(&package, root, &source_path, locations, &resolver)
+                .unwrap();
+
+        assert!(diagnostics.is_empty());
+        let mut expected: Vec<String> = (0..count)
+            .map(|i| format!("ignoring import on line {} in {source_path}", 2 * i + 1))
+            .collect();
+        // Imports arrive in module record order rather than source order.
+        warnings.sort();
+        expected.sort();
+        assert_eq!(warnings, expected);
     }
 }

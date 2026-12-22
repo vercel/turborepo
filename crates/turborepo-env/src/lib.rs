@@ -1,7 +1,6 @@
 //! Environment variable filtering for tasks and hashing for cache keys.
 
 #![deny(clippy::all)]
-
 use std::{
     collections::HashMap,
     env,
@@ -77,6 +76,10 @@ pub const BUILTIN_PASS_THROUGH_ENV: &[&str] = &[
     // GitHub Actions
     "GITHUB_*",
     "RUNNER_*",
+    // Azure workload identity
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "AZURE_FEDERATED_TOKEN_FILE",
     // NixOS
     "__NIXOS_*",
     "NIX_*",
@@ -327,6 +330,7 @@ impl DerefMut for EnvironmentVariableMap {
 }
 
 impl EnvironmentVariableMap {
+    #[allow(clippy::disallowed_methods)]
     pub fn infer() -> Self {
         EnvironmentVariableMap(env::vars().collect())
     }
@@ -933,6 +937,37 @@ mod tests {
             Some("oidc-token")
         );
         assert!(!actual.contains_key("UNLISTED_VAR"));
+    }
+
+    #[test]
+    fn test_builtin_pass_through_preserves_azure_workload_identity() {
+        let env = EnvironmentVariableMap::from(
+            [
+                ("AZURE_CLIENT_ID", "00000000-1111-2222-3333-444444444444"),
+                ("AZURE_TENANT_ID", "55555555-6666-7777-8888-999999999999"),
+                ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/secrets/azure/token"),
+                ("AZURE_CLIENT_SECRET", "must-not-pass"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect::<HashMap<_, _>>(),
+        );
+
+        let actual = env.builtin_pass_through_env().unwrap();
+
+        assert_eq!(
+            actual.get("AZURE_CLIENT_ID").map(String::as_str),
+            Some("00000000-1111-2222-3333-444444444444")
+        );
+        assert_eq!(
+            actual.get("AZURE_TENANT_ID").map(String::as_str),
+            Some("55555555-6666-7777-8888-999999999999")
+        );
+        assert_eq!(
+            actual.get("AZURE_FEDERATED_TOKEN_FILE").map(String::as_str),
+            Some("/var/run/secrets/azure/token")
+        );
+        assert!(!actual.contains_key("AZURE_CLIENT_SECRET"));
     }
 
     #[test]

@@ -9,13 +9,10 @@ description = "Task graph execution for Turborepo runs"
 workspace = true
 
 [dependencies]
-console = { workspace = true }
 convert_case = "0.6.0"
 futures = { workspace = true }
 itertools = { workspace = true }
 miette = { workspace = true }
-petgraph = { workspace = true }
-rayon = "1.7.0"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 tracing = { workspace = true }
@@ -49,4 +46,3 @@ insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 turborepo-microfrontends = { workspace = true }
-turborepo-repository = { workspace = true, features = ["test-util"] }

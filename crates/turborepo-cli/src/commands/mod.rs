@@ -1,16 +1,16 @@
 use std::time::Duration;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_api_client::{APIAuth, APIClient};
-use turborepo_auth::{TURBO_TOKEN_DIR, TURBO_TOKEN_FILE};
-use turborepo_dirs::config_dir;
+use turborepo_api_client::APIClient;
 use turborepo_run_opts::Opts;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
+use turborepo_turbo_json::RootConfig;
 
 use crate::{
     Args,
-    cli::{self, resolve_configuration_from_args},
+    cli::{self, resolve_configuration_from_args, resolve_configuration_from_args_and_root},
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
+    env::Env,
 };
 
 pub(crate) mod affected_tests;
@@ -43,7 +43,15 @@ pub struct CommandBase {
     pub repo_root: AbsoluteSystemPathBuf,
     pub color_config: ColorConfig,
     pub opts: Opts,
+    pub env: Env,
     version: &'static str,
+    /// The root configuration loaded while resolving settings. `None` when the
+    /// command is constructed from options without reading configuration.
+    #[expect(
+        dead_code,
+        reason = "the loaded root config is not read within this crate yet"
+    )]
+    root_config: Option<RootConfig>,
 }
 
 impl CommandBase {
@@ -53,8 +61,10 @@ impl CommandBase {
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
+        env: &Env,
     ) -> Result<Self, cli::Error> {
-        let config = Self::load_config(&repo_root, &args)?;
+        let (config, root_config) =
+            resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
         let (run_selector, execution_selector) = args.selectors();
         let opts = Opts::new(&repo_root, &run_selector, &execution_selector, config)?;
 
@@ -62,7 +72,9 @@ impl CommandBase {
             repo_root,
             color_config,
             opts,
+            env: env.clone(),
             version,
+            root_config,
         })
     }
 
@@ -73,12 +85,15 @@ impl CommandBase {
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
+        env: Env,
     ) -> Self {
         Self {
             repo_root,
             color_config,
             version,
             opts,
+            env,
+            root_config: None,
         }
     }
 
@@ -86,65 +101,44 @@ impl CommandBase {
     pub fn load_config(
         repo_root: &AbsoluteSystemPath,
         args: &Args,
+        env: &Env,
     ) -> Result<ConfigurationOptions, ConfigError> {
-        resolve_configuration_from_args(repo_root, args)
+        resolve_configuration_from_args(repo_root, args, env)
     }
 
     pub fn opts(&self) -> &Opts {
         &self.opts
     }
 
-    pub fn run_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, ConfigError> {
-        Ok(turborepo_run::RunBuilderInput {
+    pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
+        turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
             color_config: self.color_config,
             opts: self.opts.clone(),
             version: self.version,
-            api_auth: self.api_auth()?,
             managed_environment: None,
-        })
+        }
     }
 
     pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
-        let managed = managed::activate(self)?;
-        let mut input = self.run_builder_input()?;
+        let managed = managed::select(self)?;
+        let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
 
     pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
-        let managed = managed::activate_for_discovery(self)?;
-        let mut input = self.run_builder_input()?;
+        let managed = managed::select_for_discovery(self)?;
+        let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
 
-    // Getting all of the paths.
-    fn global_config_path(&self) -> Result<AbsoluteSystemPathBuf, ConfigError> {
-        let config_dir = config_dir()?.ok_or(ConfigError::NoGlobalConfigPath)?;
-
-        Ok(config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]))
-    }
     fn local_config_path(&self) -> AbsoluteSystemPathBuf {
         self.repo_root.join_components(&[".turbo", "config.json"])
     }
     fn root_turbo_json_path(&self) -> Result<AbsoluteSystemPathBuf, ConfigError> {
         resolve_turbo_config_path(&self.repo_root)
-    }
-
-    pub fn api_auth(&self) -> Result<Option<APIAuth>, ConfigError> {
-        let team_id = self.opts.api_client_opts.team_id.as_ref();
-        let team_slug = self.opts.api_client_opts.team_slug.as_ref();
-
-        let Some(token) = &self.opts.api_client_opts.token else {
-            return Ok(None);
-        };
-
-        Ok(Some(APIAuth {
-            team_id: team_id.map(|s| s.to_string()),
-            token: token.clone(),
-            team_slug: team_slug.map(|s| s.to_string()),
-        }))
     }
 
     pub fn api_client(&self) -> Result<APIClient, ConfigError> {

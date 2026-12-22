@@ -20,8 +20,10 @@
 //! [`TaskCli`] recognizer turns `task build` in other tasks into dependencies.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde_json::Value;
@@ -133,45 +135,207 @@ pub const UNKNOWN: &str = "${__TASKFILE_UNKNOWN}";
 /// statically (`sh:` variables).
 pub type Vars = BTreeMap<String, Option<String>>;
 
+/// Per-value cap for one cloned or appended template value.
+const VALUE_CAP: usize = 64 * 1024;
+/// Aggregate expanded bytes across root, include, and task variables.
+const TOTAL_CAP: usize = 8 * 1024 * 1024;
+/// Include loads in one discovery, including the root file.
+const VISIT_CAP: u32 = 512;
+/// Parsed Taskfile bytes retained in one discovery.
+const PARSED_CAP: usize = 8 * 1024 * 1024;
+/// Tasks and aliases emitted in one discovery.
+const TASK_CAP: u32 = 2_048;
+
+/// Shared expansion and include budget for one discovery.
+struct ExpandBound {
+    bytes: Cell<usize>,
+    visits: Cell<u32>,
+    parsed: Cell<usize>,
+    tasks: Cell<u32>,
+    exhausted: Cell<bool>,
+    value_cap: usize,
+    total_cap: usize,
+    visit_cap: u32,
+    parsed_cap: usize,
+    task_cap: u32,
+}
+
+impl ExpandBound {
+    fn new() -> Self {
+        Self::with_caps(VALUE_CAP, TOTAL_CAP, VISIT_CAP, PARSED_CAP, TASK_CAP)
+    }
+
+    fn with_caps(
+        value_cap: usize,
+        total_cap: usize,
+        visit_cap: u32,
+        parsed_cap: usize,
+        task_cap: u32,
+    ) -> Self {
+        Self {
+            bytes: Cell::new(0),
+            visits: Cell::new(0),
+            parsed: Cell::new(0),
+            tasks: Cell::new(0),
+            exhausted: Cell::new(false),
+            value_cap,
+            total_cap,
+            visit_cap,
+            parsed_cap,
+            task_cap,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted.get()
+    }
+
+    fn note(&self) {
+        self.exhausted.set(true);
+    }
+
+    /// Charges `n` before a clone or append. Over-budget values are not
+    /// materialized.
+    fn admit(&self, n: usize) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        if n > self.value_cap {
+            self.note();
+            return false;
+        }
+        match self.bytes.get().checked_add(n) {
+            Some(next) if next <= self.total_cap => {
+                self.bytes.set(next);
+                true
+            }
+            _ => {
+                self.note();
+                false
+            }
+        }
+    }
+
+    fn try_visit(&self) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        let n = self.visits.get();
+        if n >= self.visit_cap {
+            self.note();
+            return false;
+        }
+        self.visits.set(n + 1);
+        true
+    }
+
+    fn try_task(&self) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        let n = self.tasks.get();
+        if n >= self.task_cap {
+            self.note();
+            return false;
+        }
+        self.tasks.set(n + 1);
+        true
+    }
+
+    fn charge_parsed(&self, n: usize) -> bool {
+        if self.exhausted() {
+            return false;
+        }
+        match self.parsed.get().checked_add(n) {
+            Some(next) if next <= self.parsed_cap => {
+                self.parsed.set(next);
+                true
+            }
+            _ => {
+                self.note();
+                false
+            }
+        }
+    }
+}
+
 /// Expands Go-template actions (`{{.VAR}}`, `{{.VAR | default "x"}}`,
 /// `{{default "x" .VAR}}`) in `s`. Anything else becomes [`UNKNOWN`]. Returns
 /// the text and whether everything was known.
 pub fn expand_template(s: &str, vars: &Vars) -> (String, bool) {
-    let mut out = String::with_capacity(s.len());
+    expand_bounded(s, vars, &ExpandBound::new())
+}
+
+/// Like [`expand_template`], charging `bound`. Stops without materializing the
+/// string once the budget is exhausted.
+fn expand_bounded(s: &str, vars: &Vars, bound: &ExpandBound) -> (String, bool) {
+    if s.len() > bound.value_cap || bound.exhausted() {
+        bound.note();
+        return (UNKNOWN.to_string(), false);
+    }
+    let mut out = String::new();
     let mut rest = s;
     let mut known = true;
     while let Some(i) = rest.find("{{") {
+        if !bound.admit(i) {
+            return (UNKNOWN.to_string(), false);
+        }
         out.push_str(&rest[..i]);
         let after = &rest[i + 2..];
         let Some(j) = after.find("}}") else {
+            let tail = rest.len() - i;
+            if !bound.admit(tail) {
+                return (UNKNOWN.to_string(), false);
+            }
             out.push_str(&rest[i..]);
-            rest = "";
-            break;
+            return (out, known);
         };
         let inner = after[..j].trim().trim_matches('-').trim();
-        match eval_action(inner, vars) {
-            Some(v) => out.push_str(&v),
+        match eval_action(inner, vars, bound) {
+            Some(v) => {
+                if !bound.admit(v.len()) {
+                    return (UNKNOWN.to_string(), false);
+                }
+                out.push_str(&v);
+            }
+            None if bound.exhausted() => return (UNKNOWN.to_string(), false),
             None => {
                 known = false;
+                if !bound.admit(UNKNOWN.len()) {
+                    return (UNKNOWN.to_string(), false);
+                }
                 out.push_str(UNKNOWN);
             }
         }
         rest = &after[j + 2..];
     }
+    if !bound.admit(rest.len()) {
+        return (UNKNOWN.to_string(), false);
+    }
     out.push_str(rest);
     (out, known)
 }
 
-fn eval_action(inner: &str, vars: &Vars) -> Option<String> {
+fn eval_action(inner: &str, vars: &Vars, bound: &ExpandBound) -> Option<String> {
     let lookup = |name: &str| -> Option<Option<String>> {
         let n = name.trim_start_matches('.');
-        vars.get(n).cloned()
+        match vars.get(n) {
+            Some(Some(v)) if bound.admit(v.len()) => Some(Some(v.clone())),
+            Some(Some(_)) => None,
+            Some(None) => Some(None),
+            None => None,
+        }
     };
     let unquote = |s: &str| -> Option<String> {
         let s = s.trim();
-        (s.len() >= 2
-            && (s.starts_with('"') && s.ends_with('"') || s.starts_with('`') && s.ends_with('`')))
-        .then(|| s[1..s.len() - 1].to_string())
+        if s.len() >= 2
+            && (s.starts_with('"') && s.ends_with('"') || s.starts_with('`') && s.ends_with('`'))
+        {
+            let inner = &s[1..s.len() - 1];
+            bound.admit(inner.len()).then(|| inner.to_string())
+        } else {
+            None
+        }
     };
     if inner == "exeExt" {
         return Some(String::new());
@@ -207,28 +371,59 @@ fn eval_action(inner: &str, vars: &Vars) -> Option<String> {
     None
 }
 
+/// Clones values that still fit `bound`. Over-budget values become unknown.
+fn clone_vars_map(env: &BTreeMap<String, String>, bound: &ExpandBound) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in env {
+        if bound.admit(v.len()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn clone_vars(base: &Vars, bound: &ExpandBound) -> Vars {
+    let mut out = Vars::new();
+    for (k, v) in base {
+        let cloned = match v {
+            Some(s) if bound.admit(s.len()) => Some(s.clone()),
+            Some(_) => None,
+            None => None,
+        };
+        out.insert(k.clone(), cloned);
+    }
+    out
+}
+
 /// Evaluates a `vars:` map on top of `base` (later entries see earlier ones).
-fn eval_vars(map: Option<&Value>, base: &Vars) -> Vars {
-    let mut vars = base.clone();
+fn eval_vars(map: Option<&Value>, base: &Vars, bound: &ExpandBound) -> Vars {
+    let mut vars = clone_vars(base, bound);
     let Some(Value::Object(m)) = map else {
         return vars;
     };
     for (k, v) in m {
+        if bound.exhausted() {
+            vars.insert(k.clone(), None);
+            continue;
+        }
         let val = match v {
             Value::Object(o) if o.contains_key("sh") => None,
             Value::Object(o) => match o.get("ref").and_then(Value::as_str) {
-                Some(r) => vars
-                    .get(r.trim_start_matches('.').trim())
-                    .cloned()
-                    .flatten(),
+                Some(r) => match vars.get(r.trim_start_matches('.').trim()) {
+                    Some(Some(v)) if bound.admit(v.len()) => Some(v.clone()),
+                    _ => None,
+                },
                 None => None,
             },
             Value::Array(a) => {
                 let items: Option<Vec<String>> = a.iter().map(scalar).collect();
-                items.map(|i| i.join(" "))
+                items.and_then(|i| {
+                    let n = i.iter().fold(0usize, |n, s| n.saturating_add(s.len() + 1));
+                    bound.admit(n).then(|| i.join(" "))
+                })
             }
             x => scalar(x).and_then(|s| {
-                let (e, ok) = expand_template(&s, &vars);
+                let (e, ok) = expand_bounded(&s, &vars, bound);
                 ok.then_some(e)
             }),
         };
@@ -239,12 +434,21 @@ fn eval_vars(map: Option<&Value>, base: &Vars) -> Vars {
 
 /// Static environment from an `env:` map (values with unknown parts are
 /// dropped).
-fn eval_env(map: Option<&Value>, vars: &Vars, env: &mut BTreeMap<String, String>) {
+fn eval_env(
+    map: Option<&Value>,
+    vars: &Vars,
+    env: &mut BTreeMap<String, String>,
+    bound: &ExpandBound,
+) {
     if let Some(Value::Object(m)) = map {
         for (k, v) in m {
+            if bound.exhausted() {
+                env.remove(k);
+                continue;
+            }
             if let Some(s) = scalar(v) {
-                let (e, ok) = expand_template(&s, vars);
-                if ok {
+                let (e, ok) = expand_bounded(&s, vars, bound);
+                if ok && bound.admit(e.len()) {
                     env.insert(k.clone(), e);
                 } else {
                     env.remove(k);
@@ -282,6 +486,8 @@ impl TaskSource for Taskfile {
             root_dir: root_dir.clone(),
             rel_root: repo_rel(&cx.workspace.root, &root_dir),
             out: Vec::new(),
+            bound: ExpandBound::new(),
+            docs: BTreeMap::new(),
         };
         let mut base = Vars::new();
         base.insert(
@@ -292,6 +498,7 @@ impl TaskSource for Taskfile {
         base.insert("CLI_ARGS".into(), Some(String::new()));
         base.insert("CLI_FORCE".into(), Some("false".into()));
         l.load(&file, "", &root_dir, &base, &BTreeMap::new(), &[], 0);
+        l.seal(&root_dir);
         crate::sources::gha::script::sanitize_lines(&mut l.out);
         l.out
     }
@@ -301,6 +508,8 @@ struct Loader {
     root_dir: PathBuf,
     rel_root: String,
     out: Vec<DiscoveredTask>,
+    bound: ExpandBound,
+    docs: BTreeMap<PathBuf, Arc<Value>>,
 }
 
 impl Loader {
@@ -319,6 +528,45 @@ impl Loader {
         }
     }
 
+    fn seal(&mut self, cwd: &Path) {
+        if !self.bound.exhausted() {
+            return;
+        }
+        let detail = "taskfile discovery exceeded the static expansion budget";
+        for t in &mut self.out {
+            t.spec.uncertain(UncertaintyKind::UnsupportedSyntax, detail);
+        }
+        if self.out.is_empty() {
+            let mut t = DiscoveredTask::new(self.id("*"), "*", cwd.to_path_buf());
+            t.spec.uncertain(UncertaintyKind::UnsupportedSyntax, detail);
+            self.out.push(t);
+        }
+    }
+
+    /// Parsed document, cached so a repeated include is not parsed again.
+    /// `None` is unreadable. Budget exhaustion is [`ExpandBound::exhausted`]
+    /// and does not cache a fake document.
+    fn document(&mut self, file: &Path) -> Option<Arc<Value>> {
+        if let Some(hit) = self.docs.get(file) {
+            return Some(Arc::clone(hit));
+        }
+        if self.bound.exhausted() {
+            return None;
+        }
+        let src = fsx::read_to_string(file).ok()?;
+        if !self.bound.charge_parsed(src.len()) {
+            return None;
+        }
+        let parsed = parse_yaml(&src).filter(Value::is_object)?;
+        let arc = Arc::new(parsed);
+        self.docs.insert(file.to_path_buf(), Arc::clone(&arc));
+        Some(arc)
+    }
+
+    fn expand(&self, s: &str, vars: &Vars) -> (String, bool) {
+        expand_bounded(s, vars, &self.bound)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load(
         &mut self,
@@ -330,11 +578,16 @@ impl Loader {
         chain: &[PathBuf],
         depth: usize,
     ) {
+        if !self.bound.try_visit() {
+            return;
+        }
         let mut files: Vec<PathBuf> = chain.to_vec();
         files.push(file.to_path_buf());
         let tf_dir = file.parent().unwrap_or(&self.root_dir).to_path_buf();
-        let parsed = fsx::read_to_string(file).ok().and_then(|s| parse_yaml(&s));
-        let Some(doc) = parsed.filter(Value::is_object) else {
+        let Some(doc) = self.document(file) else {
+            if self.bound.exhausted() {
+                return;
+            }
             let name = if ns.is_empty() {
                 "*".to_string()
             } else {
@@ -349,18 +602,25 @@ impl Loader {
             self.out.push(t);
             return;
         };
-        let mut vars = inherited.clone();
-        vars.insert(
-            "TASKFILE_DIR".into(),
-            Some(tf_dir.to_string_lossy().into_owned()),
-        );
-        vars.insert("TASKFILE".into(), Some(file.to_string_lossy().into_owned()));
-        let vars = eval_vars(doc.get("vars"), &vars);
-        let mut env = inherited_env.clone();
-        eval_env(doc.get("env"), &vars, &mut env);
+        let mut vars = clone_vars(inherited, &self.bound);
+        let dir_s = tf_dir.to_string_lossy().into_owned();
+        if self.bound.admit(dir_s.len()) {
+            vars.insert("TASKFILE_DIR".into(), Some(dir_s));
+        } else {
+            vars.insert("TASKFILE_DIR".into(), None);
+        }
+        let file_s = file.to_string_lossy().into_owned();
+        if self.bound.admit(file_s.len()) {
+            vars.insert("TASKFILE".into(), Some(file_s));
+        } else {
+            vars.insert("TASKFILE".into(), None);
+        }
+        let vars = eval_vars(doc.get("vars"), &vars, &self.bound);
+        let mut env = clone_vars_map(inherited_env, &self.bound);
+        eval_env(doc.get("env"), &vars, &mut env, &self.bound);
         let dotenv: Vec<PathBuf> = str_list(doc.get("dotenv"))
             .iter()
-            .map(|d| fsx::join(&tf_dir, &expand_template(d, &vars).0))
+            .map(|d| fsx::join(&tf_dir, &self.expand(d, &vars).0))
             .collect();
         // Includes.
         if let Some(Value::Object(incs)) = doc.get("includes") {
@@ -375,8 +635,8 @@ impl Loader {
                     ),
                     _ => continue,
                 };
-                let (path, ok) = expand_template(&path, &vars);
-                if !ok || path.is_empty() || depth >= 8 {
+                let (path, ok) = self.expand(&path, &vars);
+                if !ok || path.is_empty() || depth >= 8 || self.bound.exhausted() {
                     continue;
                 }
                 let mut p = fsx::join(&tf_dir, &path);
@@ -390,7 +650,7 @@ impl Loader {
                     continue;
                 }
                 let sub_dir = match dir {
-                    Some(d) => fsx::join(&tf_dir, &expand_template(&d, &vars).0),
+                    Some(d) => fsx::join(&tf_dir, &self.expand(&d, &vars).0),
                     None => default_dir.to_path_buf(),
                 };
                 let sub_ns = if flatten {
@@ -400,9 +660,12 @@ impl Loader {
                 } else {
                     format!("{ns}:{name}")
                 };
-                let sub_vars = eval_vars(inc_vars, &vars);
+                let sub_vars = eval_vars(inc_vars, &vars, &self.bound);
                 if !fsx::is_file(&p) {
                     continue; // `optional: true`, or a missing include (task fails).
+                }
+                if self.bound.exhausted() {
+                    break;
                 }
                 self.load(&p, &sub_ns, &sub_dir, &sub_vars, &env, &files, depth + 1);
             }
@@ -425,14 +688,22 @@ impl Loader {
                 Value::Object(_) => def.clone(),
                 _ => continue,
             };
-            let mut tvars = vars.clone();
-            tvars.insert("TASK".into(), Some(full.clone()));
-            tvars.insert("ALIAS".into(), Some(full.clone()));
-            let tvars = eval_vars(def.get("vars"), &tvars);
+            if !self.bound.try_task() {
+                break;
+            }
+            let mut tvars = clone_vars(&vars, &self.bound);
+            if self.bound.admit(full.len()) {
+                tvars.insert("TASK".into(), Some(full.clone()));
+                tvars.insert("ALIAS".into(), Some(full.clone()));
+            } else {
+                tvars.insert("TASK".into(), None);
+                tvars.insert("ALIAS".into(), None);
+            }
+            let tvars = eval_vars(def.get("vars"), &tvars, &self.bound);
             let mut spec = TaskSpec::default();
             let cwd = match def.get("dir").and_then(scalar) {
                 Some(d) => {
-                    let (d, ok) = expand_template(&d, &tvars);
+                    let (d, ok) = self.expand(&d, &tvars);
                     if !ok {
                         spec.uncertain(
                             UncertaintyKind::CwdDependent,
@@ -445,13 +716,13 @@ impl Loader {
             };
             let mut tvars = tvars;
             tvars.insert("TASK_DIR".into(), Some(cwd.to_string_lossy().into_owned()));
-            let mut tenv = env.clone();
-            eval_env(def.get("env"), &tvars, &mut tenv);
+            let mut tenv = clone_vars_map(&env, &self.bound);
+            eval_env(def.get("env"), &tvars, &mut tenv, &self.bound);
             for d in &dotenv {
                 spec.input(d.clone());
             }
             for d in str_list(def.get("dotenv")) {
-                spec.input(fsx::join(&cwd, &expand_template(&d, &tvars).0));
+                spec.input(fsx::join(&cwd, &self.expand(&d, &tvars).0));
             }
             // Declared inputs and outputs.
             let mut excludes = Vec::new();
@@ -459,12 +730,12 @@ impl Loader {
                 match s {
                     Value::Object(o) => {
                         if let Some(e) = o.get("exclude").and_then(scalar) {
-                            excludes.push(expand_template(&e, &tvars).0);
+                            excludes.push(self.expand(&e, &tvars).0);
                         }
                     }
                     x => {
                         if let Some(g) = scalar(&x) {
-                            let (g, ok) = expand_template(&g, &tvars);
+                            let (g, ok) = self.expand(&g, &tvars);
                             if ok {
                                 add_glob(&cwd, &g, "taskfile sources", &mut spec);
                             } else {
@@ -482,7 +753,7 @@ impl Loader {
             }
             for g in list(def.get("generates")) {
                 let Some(g) = scalar(&g) else { continue };
-                let (g, ok) = expand_template(&g, &tvars);
+                let (g, ok) = self.expand(&g, &tvars);
                 if !ok {
                     continue;
                 }
@@ -511,7 +782,7 @@ impl Loader {
                     );
                 }
                 if let Some(n) = n {
-                    let (n, ok) = expand_template(&n, &tvars);
+                    let (n, ok) = self.expand(&n, &tvars);
                     if ok {
                         spec.dep(
                             TaskRef::Id {
@@ -538,11 +809,14 @@ impl Loader {
                         x => scalar(x),
                     };
                     if let Some(s) = s {
-                        lines.push(expand_template(&s, &tvars).0);
+                        lines.push(self.expand(&s, &tvars).0);
                     }
                 }
             }
             for a in str_list(def.get("aliases")) {
+                if !self.bound.try_task() {
+                    break;
+                }
                 let alias = if ns.is_empty() {
                     a.clone()
                 } else {
@@ -553,6 +827,12 @@ impl Loader {
                 t.spec
                     .dep(TaskRef::Id { id: self.id(&full) }, "taskfile alias");
                 self.out.push(t);
+            }
+            if self.bound.exhausted() {
+                spec.uncertain(
+                    UncertaintyKind::UnsupportedSyntax,
+                    format!("task `{full}` exceeded the static expansion budget"),
+                );
             }
             let mut t = DiscoveredTask::new(self.id(&full), full.clone(), cwd);
             t.lines = lines;
@@ -584,9 +864,21 @@ impl Loader {
                     Some(Value::Array(a)) => Some(a.iter().filter_map(scalar).collect()),
                     Some(Value::Object(f)) if f.get("var").is_some() => {
                         let v = f.get("var").and_then(scalar).unwrap_or_default();
-                        match vars.get(&v).cloned().flatten() {
-                            Some(val) => Some(val.split_whitespace().map(str::to_string).collect()),
-                            None => {
+                        match vars.get(&v) {
+                            Some(Some(val)) if self.bound.admit(val.len()) => {
+                                Some(val.split_whitespace().map(str::to_string).collect())
+                            }
+                            Some(Some(_)) => {
+                                spec.uncertain(
+                                    UncertaintyKind::UnsupportedSyntax,
+                                    format!(
+                                        "`for` over `{v}` exceeded the expansion budget in task \
+                                         `{task}`"
+                                    ),
+                                );
+                                return;
+                            }
+                            _ => {
                                 spec.uncertain(
                                     UncertaintyKind::UnknownCommand,
                                     format!("`for` over computed `{v}` in task `{task}`"),
@@ -604,22 +896,33 @@ impl Loader {
                     }
                 };
                 let runs: Vec<Vars> = match items {
-                    None => vec![vars.clone()],
+                    None => vec![clone_vars(vars, &self.bound)],
                     Some(items) => items
                         .into_iter()
                         .map(|it| {
-                            let mut v = vars.clone();
-                            v.insert("ITEM".into(), Some(it));
+                            let mut v = clone_vars(vars, &self.bound);
+                            if self.bound.admit(it.len()) {
+                                v.insert("ITEM".into(), Some(it));
+                            } else {
+                                v.insert("ITEM".into(), None);
+                            }
                             v
                         })
                         .collect(),
                 };
                 for v in runs {
+                    if self.bound.exhausted() {
+                        spec.uncertain(
+                            UncertaintyKind::UnsupportedSyntax,
+                            format!("task `{task}` exceeded the static expansion budget"),
+                        );
+                        break;
+                    }
                     if let Some(s) = o.get("cmd").and_then(scalar) {
-                        lines.push(expand_template(&s, &v).0);
+                        lines.push(self.expand(&s, &v).0);
                     }
                     if let Some(n) = o.get("task").and_then(scalar) {
-                        let (n, ok) = expand_template(&n, &v);
+                        let (n, ok) = self.expand(&n, &v);
                         if ok {
                             spec.dep(
                                 TaskRef::Id {
@@ -638,7 +941,7 @@ impl Loader {
             }
             x => {
                 if let Some(s) = scalar(x) {
-                    lines.push(expand_template(&s, vars).0);
+                    lines.push(self.expand(&s, vars).0);
                 }
             }
         }
@@ -791,6 +1094,97 @@ mod tests {
         assert_eq!(v["c"]["d"], "on");
         assert_eq!(v["1"], "y");
         assert!(parse_yaml("a: [").is_none());
+    }
+
+    #[test]
+    fn template_budget_stops_expansion() {
+        let mut v = Vars::new();
+        v.insert("A".into(), Some("x".repeat(VALUE_CAP + 1)));
+        let (out, ok) = expand_template("pre {{.A}} post", &v);
+        assert!(!ok);
+        assert_eq!(out, UNKNOWN);
+        assert!(out.len() < 64);
+        let small = vars(&[("A", Some("hello"))]);
+        let bound = ExpandBound::with_caps(VALUE_CAP, 12, VISIT_CAP, PARSED_CAP, TASK_CAP);
+        let (out, ok) = expand_bounded("{{.A}}{{.A}}", &small, &bound);
+        assert!(!ok);
+        assert_eq!(out, UNKNOWN);
+        assert!(!out.contains("hellohello"));
+    }
+
+    fn write_includes(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("Taskfile.yml"),
+            "version: '3'\nincludes:\n  a: child.yml\n  b: child.yml\ntasks:\n  root:\n    \
+             cmds:\n      - echo hi\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("child.yml"),
+            "version: '3'\ntasks:\n  build:\n    cmds:\n      - echo build\n",
+        )
+        .unwrap();
+    }
+
+    fn load_includes(dir: &Path, visit_cap: u32) -> Vec<DiscoveredTask> {
+        let mut l = Loader {
+            root_dir: dir.to_path_buf(),
+            rel_root: ".".into(),
+            out: Vec::new(),
+            bound: ExpandBound::with_caps(VALUE_CAP, TOTAL_CAP, visit_cap, PARSED_CAP, TASK_CAP),
+            docs: BTreeMap::new(),
+        };
+        l.load(
+            &dir.join("Taskfile.yml"),
+            "",
+            dir,
+            &Vars::new(),
+            &BTreeMap::new(),
+            &[],
+            0,
+        );
+        l.seal(dir);
+        l.out
+    }
+
+    #[test]
+    fn normal_include_expansion() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-taskfile-inc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_includes(&dir);
+        let out = load_includes(&dir, VISIT_CAP);
+        let names: Vec<_> = out.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"a:build"));
+        assert!(names.contains(&"b:build"));
+        assert!(names.contains(&"root"));
+        assert!(out.iter().all(|t| t.spec.uncertainties.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_fanout_stops_with_uncertainty() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-taskfile-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_includes(&dir);
+        let out = load_includes(&dir, 1);
+        let names: Vec<_> = out.iter().map(|t| t.name.as_str()).collect();
+        assert!(!names.iter().any(|n| n.contains("build")));
+        assert!(out.iter().any(|t| !t.spec.uncertainties.is_empty()));
+        assert!(out.len() < 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

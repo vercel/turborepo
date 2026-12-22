@@ -1,7 +1,6 @@
 use std::{backtrace::Backtrace, collections::HashMap, io::Read};
 
 use petgraph::graph::DiGraph;
-use sha2::{Digest, Sha512};
 use tar::Entry;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 
@@ -42,20 +41,6 @@ impl<'a> CacheReader<'a> {
         };
 
         Ok(CacheReader { reader })
-    }
-
-    pub fn get_sha(mut self) -> Result<Vec<u8>, Error> {
-        let mut hasher = Sha512::new();
-        let mut buffer = [0; 8192];
-        loop {
-            let n = self.reader.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
-
-        Ok(hasher.finalize().to_vec())
     }
 
     pub fn restore(
@@ -220,7 +205,7 @@ fn record_symlink<T: Read>(
         .link_name()?
         .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
     let target = target.to_str().ok_or_else(|| {
-        Error::PathError(
+        Error::Path(
             turbopath::PathError::InvalidUnicode(target.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
@@ -565,7 +550,7 @@ mod tests {
                 matches!(error, crate::cache_archive::Error::GitMetadataWrite(_, _))
                     // The path parser already rejects some Windows aliases
                     // before they reach the Git metadata check.
-                    || cfg!(windows) && matches!(error, crate::cache_archive::Error::PathError(_, _))
+                    || cfg!(windows) && matches!(error, crate::cache_archive::Error::Path(_, _))
             );
             assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
         }
@@ -1570,7 +1555,7 @@ mod tests {
             assert!(
                 matches!(
                     result,
-                    Err(crate::cache_archive::Error::PathError(
+                    Err(crate::cache_archive::Error::Path(
                         turbopath::PathError::NotRelative(_),
                         _
                     ))

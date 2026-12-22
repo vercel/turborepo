@@ -1,4 +1,6 @@
 // Inspired by https://github.com/pvolok/mprocs/blob/master/src/clipboard.rs
+#![allow(clippy::disallowed_methods)]
+
 use std::process::Stdio;
 
 use base64::Engine;

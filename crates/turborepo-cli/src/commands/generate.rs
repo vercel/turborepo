@@ -138,6 +138,9 @@ fn call_turbo_gen(
         .args(["--json", raw_args])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+        config_dirs.apply_to_command(&mut package_manager_process);
+    }
 
     let child = spawn_child(package_manager_process).map_err(Error::PackageManagerCommandFailed)?;
     let status = child.wait().map_err(Error::PackageManagerCommandFailed)?;

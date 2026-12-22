@@ -464,6 +464,31 @@ fn adding_tag_filter_preserves_package_affected_semantics() {
     let normal = run("--filter=my-app");
     assert!(!normal.is_empty());
     assert_eq!(normal, run("--filter=tag:ci"));
+
+    let from_other_pkg = crate::common::run_turbo_with_env(
+        &dir.join("packages/util"),
+        &[
+            "run",
+            "build",
+            "--affected",
+            "--filter=tag:ci",
+            "--dry=json",
+        ],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    assert!(
+        from_other_pkg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_other_pkg.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&from_other_pkg.stdout).unwrap();
+    let from_other_pkg_tasks: HashSet<_> = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["taskId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(normal, from_other_pkg_tasks);
 }
 
 #[test]

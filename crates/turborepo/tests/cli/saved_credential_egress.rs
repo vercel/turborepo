@@ -160,10 +160,16 @@ async fn custom_api_logout_without_invalidation_clears_mixed_stores_without_requ
     let text = crate::common::combined_output(&output);
     assert!(output.status.success(), "{text}");
     requests.assert_calls_async(0).await;
-    for path in paths {
+    for path in [&paths[0], &paths[1]] {
         let document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(document, serde_json::json!({"other": true}));
     }
+    let legacy_document: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths[2]).unwrap()).unwrap();
+    assert_eq!(
+        legacy_document,
+        serde_json::json!({"token": "synthetic-legacy", "other": true})
+    );
     assert!(!text.contains("synthetic-"), "{text}");
 }

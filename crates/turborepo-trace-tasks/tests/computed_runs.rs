@@ -9,7 +9,10 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use turborepo_trace_tasks::{
@@ -27,6 +30,9 @@ const REFERENCES: usize = 5_000;
 /// A copy of the command text per computed reference costs tens of MB at this
 /// length and grows quadratically.
 const BUDGET: usize = 32 * 1024 * 1024;
+
+/// Serializes the measurement windows that reset the process-global [`PEAK`].
+static MEASURE: Mutex<()> = Mutex::new(());
 
 /// The live heap, and its high-water mark, so one recognition can be measured.
 struct Counted;
@@ -79,6 +85,7 @@ static GLOBAL: Counted = Counted;
 /// Recognizes `script` as the command line of a package script and returns the
 /// recognized spec and the peak allocation during recognition.
 fn recognize(script: &str) -> (Recognition, TaskSpec, usize) {
+    let _measured = MEASURE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir();
     let env = BTreeMap::new();
     let cmd = shell::parse(script, &dir, &env).commands.remove(0);
@@ -123,6 +130,31 @@ fn computed_task_arguments_share_one_diagnostic() {
             "{REFERENCES} computed references peaked at {} MB, over the {} MB budget",
             peak / (1024 * 1024),
             BUDGET / (1024 * 1024)
+        );
+    }
+}
+
+/// A runtime-selected package-manager script still records the computed task
+/// reference and any literal test-runner prefix in the command.
+#[test]
+fn a_computed_jest_script_keeps_its_literal_test_launch() {
+    for script in ["pnpm run jest:$SHARD", "npm run \"jest:$SHARD\""] {
+        let (recognition, out, _) = recognize(script);
+        assert_eq!(recognition, Recognition::Partial, "{script}");
+        assert!(
+            out.runs
+                .iter()
+                .any(|r| matches!(r, TestRun::Computed { .. })),
+            "{script}: {:?}",
+            out.runs
+        );
+        assert!(
+            out.runs.iter().any(|r| matches!(
+                r,
+                TestRun::Tests { framework, .. } if framework == "jest"
+            )),
+            "{script}: {:?}",
+            out.runs
         );
     }
 }

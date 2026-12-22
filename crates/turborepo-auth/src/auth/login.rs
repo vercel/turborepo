@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     net::TcpListener,
@@ -7,8 +9,8 @@ use std::{
 pub use error::Error;
 use tracing::warn;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
-use turborepo_types::Credential;
-use turborepo_ui::{BOLD, ColorConfig, start_spinner};
+use turborepo_secret::Credential;
+use turborepo_style::{BOLD, ColorConfig, start_spinner};
 use url::Url;
 
 use crate::{
@@ -346,7 +348,7 @@ pub(super) async fn login_vercel_device_flow<T: Client>(
         );
     }
 
-    let spinner = start_spinner("Waiting for authentication...");
+    let spinner = start_spinner(color_config, "Waiting for authentication...");
 
     let token_set = device_flow::poll_for_token(
         &http_client,
@@ -435,7 +437,7 @@ async fn login_redirect<T: Client>(
         .append_pair("state", &state);
 
     turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
-    let spinner = start_spinner("Waiting for your authorization...");
+    let spinner = start_spinner(color_config, "Waiting for your authorization...");
 
     let url = login_url.as_str();
     if !cfg!(test) && webbrowser::open(url).is_err() {
@@ -836,7 +838,7 @@ mod tests {
             .expect("Test server failed to start")
             .expect("Server setup failed");
 
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let url = format!("http://localhost:{port}");
 
         let api_client = MockApiClient::new();
@@ -857,7 +859,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().await;
         unsafe { env::set_var("TURBO_TEST_CSRF_STATE", "test-login-state") };
 
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
         let callback = spawn_login_callback(port, "fresh-login-token", "test-login-state");
@@ -887,7 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_vercel_login_rejects_untrusted_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::with_base_url("https://attacker.test/api");
         let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
 
@@ -902,7 +904,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_login_rejects_repo_controlled_login_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -922,7 +924,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_login_rejects_repo_controlled_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::with_base_url("https://attacker.test/api");
 
         let options = LoginOptions {
@@ -943,7 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_login_rejects_http_remote_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -1014,7 +1016,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().await;
         let turbo_config_dir = create_mock_config_dir();
         let vercel_config_dir = create_mock_config_dir();
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         unsafe {
@@ -1044,7 +1046,7 @@ mod tests {
     #[tokio::test]
     async fn test_reuse_existing_token_discards_token_rejected_by_a_bare_403() {
         let api_client = MockApiClient::new();
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
 
         let reused = reuse_existing_token_with_recovery(
             Token::existing("rejected-response-token".to_string()),
@@ -1063,7 +1065,7 @@ mod tests {
     #[tokio::test]
     async fn test_reuse_existing_token_propagates_an_unavailable_response() {
         let api_client = MockApiClient::new();
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
 
         let result = reuse_existing_token_with_recovery(
             Token::existing("unavailable-token".to_string()),

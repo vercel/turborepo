@@ -9,7 +9,7 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheSource, LazyScmState,
+    CacheError, CacheHitMetadata, CacheSource,
     artifact_body::{Artifact, ArtifactBody},
     cache_archive::{CacheReader, CacheWriter},
     format::{
@@ -31,7 +31,7 @@ pub enum Error {
     #[error("Failed to write cache metadata file")]
     MetadataWriteFailure(serde_json::Error, #[backtrace] Backtrace),
     #[error("Invalid file path: {0}")]
-    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
     #[error(transparent)]
     Archive(#[from] crate::cache_archive::Error),
 }
@@ -40,7 +40,6 @@ pub enum Error {
 pub struct FSCache {
     cache_directory: Arc<AbsoluteSystemPathBuf>,
     analytics_recorder: Option<AnalyticsSender>,
-    scm_state: LazyScmState,
 }
 
 /// Outcome of [`FSCache::lookup`].
@@ -57,6 +56,9 @@ pub(crate) enum LocalLookup {
     ManifestTooLarge,
 }
 
+/// A local entry's `-meta.json` sidecar: the entry's hash, the task duration
+/// that produced it, and the Git state the writer passed in, so an entry can be
+/// traced back to the commit (and working-tree state) that produced it.
 #[derive(Debug, Deserialize, Serialize)]
 struct CacheMetadata {
     hash: String,
@@ -87,7 +89,6 @@ impl FSCache {
         cache_dir: &Utf8Path,
         repo_root: &AbsoluteSystemPath,
         analytics_recorder: Option<AnalyticsSender>,
-        scm_state: LazyScmState,
     ) -> Result<Self, Error> {
         debug!(
             "FSCache::new called with cache_dir={}, repo_root={}",
@@ -100,7 +101,6 @@ impl FSCache {
         Ok(FSCache {
             cache_directory: Arc::new(cache_directory),
             analytics_recorder,
-            scm_state,
         })
     }
 
@@ -267,6 +267,8 @@ impl FSCache {
         paths: EntryPaths<'_>,
         manifest: &crate::cache_archive::RestoreManifest,
         duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
         // Write manifest alongside the archive so the first fetch() can
         // skip decompression when outputs are still on disk.
@@ -275,12 +277,11 @@ impl FSCache {
         // Write metadata file atomically using write-to-temp-then-rename pattern
         let metadata_path = paths.meta();
 
-        let resolved = self.scm_state.get();
         let meta = CacheMetadata {
             hash: paths.hash().to_string(),
             duration,
-            sha: resolved.and_then(|s| s.sha.clone()),
-            dirty_hash: resolved.and_then(|s| s.dirty_hash.clone()),
+            sha: sha.map(str::to_owned),
+            dirty_hash: dirty_hash.map(str::to_owned),
         };
 
         let meta_json = serde_json::to_string(&meta)
@@ -309,6 +310,8 @@ impl FSCache {
         hash: &str,
         files: &[AnchoredSystemPathBuf],
         duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
@@ -319,7 +322,7 @@ impl FSCache {
         // Finish the archive (performs atomic rename from temp to final path)
         cache_item.finish()?;
 
-        self.write_sidecars(paths, &manifest, duration)?;
+        self.write_sidecars(paths, &manifest, duration, sha, dirty_hash)?;
 
         Ok(())
     }
@@ -333,6 +336,8 @@ impl FSCache {
         hash: &str,
         artifact: &crate::artifact_body::Artifact,
         duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
@@ -351,11 +356,12 @@ impl FSCache {
         }
         temp_path.rename(&cache_path)?;
 
-        self.write_sidecars(paths, artifact.manifest(), duration)?;
+        self.write_sidecars(paths, artifact.manifest(), duration, sha, dirty_hash)?;
 
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
         evict_cache_dir(self.cache_directory.as_ref(), max_age, max_size)
     }
@@ -453,13 +459,25 @@ impl ArtifactStore for FSCache {
         key: &'a str,
         artifact: &'a Arc<Artifact>,
         duration: u64,
+        sha: Option<&'a str>,
+        dirty_hash: Option<&'a str>,
     ) -> StoreFuture<'a, Result<(), CacheError>> {
         let fs = self.clone();
         let key = key.to_owned();
         let artifact = Arc::clone(artifact);
+        let sha = sha.map(str::to_owned);
+        let dirty_hash = dirty_hash.map(str::to_owned);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || fs.put_archive(&key, &artifact, duration))
-                .await??;
+            tokio::task::spawn_blocking(move || {
+                fs.put_archive(
+                    &key,
+                    &artifact,
+                    duration,
+                    sha.as_deref(),
+                    dirty_hash.as_deref(),
+                )
+            })
+            .await??;
             Ok(())
         })
     }
@@ -470,13 +488,27 @@ impl ArtifactStore for FSCache {
         key: &'a str,
         files: &'a [AnchoredSystemPathBuf],
         duration: u64,
+        sha: Option<&'a str>,
+        dirty_hash: Option<&'a str>,
     ) -> StoreFuture<'a, Result<(), CacheError>> {
         let fs = self.clone();
         let anchor = anchor.to_owned();
         let key = key.to_owned();
         let files = files.to_vec();
+        let sha = sha.map(str::to_owned);
+        let dirty_hash = dirty_hash.map(str::to_owned);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || fs.put(&anchor, &key, &files, duration)).await??;
+            tokio::task::spawn_blocking(move || {
+                fs.put(
+                    &anchor,
+                    &key,
+                    &files,
+                    duration,
+                    sha.as_deref(),
+                    dirty_hash.as_deref(),
+                )
+            })
+            .await??;
             Ok(())
         })
     }
@@ -639,14 +671,11 @@ mod test {
     use turbopath::AnchoredSystemPath;
     use turborepo_analytics::start_analytics;
     use turborepo_api_client::{APIAuth, APIClient};
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
-    use crate::{
-        CacheScmState,
-        test_cases::{TestCase, get_test_cases, validate_analytics},
-    };
+    use crate::test_cases::{TestCase, get_test_cases, validate_analytics};
 
     #[tokio::test]
     async fn test_fs_cache() -> Result<()> {
@@ -696,7 +725,6 @@ mod test {
             Utf8Path::new(""),
             repo_root_path,
             Some(analytics_sender.clone()),
-            LazyScmState::resolved(None),
         )?;
 
         let expected_miss = cache.fetch(repo_root_path, test_case.hash)?;
@@ -707,7 +735,14 @@ mod test {
             .iter()
             .map(|f| f.path().to_owned())
             .collect();
-        cache.put(repo_root_path, test_case.hash, &files, test_case.duration)?;
+        cache.put(
+            repo_root_path,
+            test_case.hash,
+            &files,
+            test_case.duration,
+            None,
+            None,
+        )?;
 
         let (status, files) = cache.fetch(repo_root_path, test_case.hash)?.unwrap();
 
@@ -761,19 +796,14 @@ mod test {
             .join_component("turbo-build.log")
             .create_with_contents("log")?;
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let files = vec![
             AnchoredSystemPathBuf::from_raw("packages/app/.turbo/turbo-build.log")?,
             AnchoredSystemPathBuf::from_raw("packages/app/dist")?,
             AnchoredSystemPathBuf::from_raw("packages/app/dist/file.txt")?,
         ];
 
-        cache.put(repo_root_path, "symlinked-parent", &files, 50)?;
+        cache.put(repo_root_path, "symlinked-parent", &files, 50, None, None)?;
         let result = cache.fetch(repo_root_path, "symlinked-parent")?;
 
         assert!(result.is_some());
@@ -798,40 +828,25 @@ mod test {
         let duration = 100;
 
         // Create multiple caches pointing to the same directory
-        let cache1 = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        let cache2 = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        let cache3 = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache1 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        let cache2 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        let cache3 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 
         // Perform concurrent writes
         let handle1 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache1.put(&repo_root, hash, &files, duration) })
+            tokio::spawn(async move { cache1.put(&repo_root, hash, &files, duration, None, None) })
         };
         let handle2 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache2.put(&repo_root, hash, &files, duration) })
+            tokio::spawn(async move { cache2.put(&repo_root, hash, &files, duration, None, None) })
         };
         let handle3 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache3.put(&repo_root, hash, &files, duration) })
+            tokio::spawn(async move { cache3.put(&repo_root, hash, &files, duration, None, None) })
         };
 
         // All writes should succeed (or at least not corrupt the cache)
@@ -840,12 +855,7 @@ mod test {
         let _ = handle3.await?;
 
         // The cache should be readable
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let result = cache.fetch(repo_root_path, hash)?;
         assert!(
             result.is_some(),
@@ -872,35 +882,22 @@ mod test {
         let duration = 100;
 
         // First write to establish the cache
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, hash, &files, duration)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, hash, &files, duration, None, None)?;
 
         // Update the source file
         test_file.create_with_contents("updated content")?;
 
         // Perform concurrent read and write
-        let cache_write = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        let cache_read = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache_write = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        let cache_read = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 
         let write_handle = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache_write.put(&repo_root, hash, &files, duration + 1) })
+            tokio::spawn(async move {
+                cache_write.put(&repo_root, hash, &files, duration + 1, None, None)
+            })
         };
 
         // Perform multiple reads while write is happening
@@ -937,23 +934,13 @@ mod test {
         let duration = 100;
 
         // Write to cache first
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, hash, &files, duration)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, hash, &files, duration, None, None)?;
 
         // Perform concurrent reads
         let mut handles = Vec::new();
         for _ in 0..10 {
-            let cache = FSCache::new(
-                Utf8Path::new("cache"),
-                repo_root_path,
-                None,
-                LazyScmState::resolved(None),
-            )?;
+            let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
             let repo_root = repo_root_path.to_owned();
             handles.push(tokio::spawn(async move { cache.fetch(&repo_root, hash) }));
         }
@@ -984,39 +971,24 @@ mod test {
         let duration = 100;
 
         // Perform concurrent writes
-        let cache1 = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        let cache2 = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        let cache3 = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache1 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        let cache2 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        let cache3 = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 
         let handle1 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache1.put(&repo_root, hash, &files, duration) })
+            tokio::spawn(async move { cache1.put(&repo_root, hash, &files, duration, None, None) })
         };
         let handle2 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache2.put(&repo_root, hash, &files, duration) })
+            tokio::spawn(async move { cache2.put(&repo_root, hash, &files, duration, None, None) })
         };
         let handle3 = {
             let files = files.clone();
             let repo_root = repo_root_path.to_owned();
-            tokio::spawn(async move { cache3.put(&repo_root, hash, &files, duration) })
+            tokio::spawn(async move { cache3.put(&repo_root, hash, &files, duration, None, None) })
         };
 
         // Wait for all writes to complete
@@ -1062,13 +1034,16 @@ mod test {
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("content")?;
 
-        let scm_state = LazyScmState::resolved(Some(CacheScmState {
-            sha: Some("abc123def456".to_string()),
-            dirty_hash: Some("fedcba654321".to_string()),
-        }));
-        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None, scm_state)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
-        cache.put(repo_root_path, "scm-test-hash", &files, 42)?;
+        cache.put(
+            repo_root_path,
+            "scm-test-hash",
+            &files,
+            42,
+            Some("abc123def456"),
+            Some("fedcba654321"),
+        )?;
 
         let meta_path = repo_root_path
             .join_component("cache")
@@ -1090,14 +1065,9 @@ mod test {
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("content")?;
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
-        cache.put(repo_root_path, "no-scm-hash", &files, 10)?;
+        cache.put(repo_root_path, "no-scm-hash", &files, 10, None, None)?;
 
         let meta_path = repo_root_path
             .join_component("cache")
@@ -1115,12 +1085,7 @@ mod test {
     async fn test_corrupt_local_archive_reports_an_archive_failure() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         repo_root_path
             .join_component("cache")
             .join_component("corrupt.tar.zst")
@@ -1212,13 +1177,7 @@ mod test {
         );
         filetime::set_file_mtime(tmp_file.as_std_path(), two_hours_ago).unwrap();
 
-        let cache = FSCache::new(
-            camino::Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
         // Evict entries older than 7 days
         let (removed, reclaimed) = cache.evict(Some(Duration::from_secs(86400 * 7)), None);
@@ -1253,13 +1212,7 @@ mod test {
         meta.create_with_contents(r#"{"hash":"all_fresh","duration":10}"#)
             .unwrap();
 
-        let cache = FSCache::new(
-            camino::Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
         let (removed, _) = cache.evict(Some(Duration::from_secs(86400 * 7)), None);
         assert_eq!(removed, 0);
@@ -1272,13 +1225,7 @@ mod test {
         let repo_root = tempdir().unwrap();
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path()).unwrap();
 
-        let cache = FSCache::new(
-            camino::Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
         let (removed, reclaimed) = cache.evict(Some(Duration::from_secs(86400)), None);
         assert_eq!(removed, 0);
@@ -1339,13 +1286,7 @@ mod test {
         )
         .unwrap();
 
-        let cache = FSCache::new(
-            camino::Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
         // Set max size to ~1500 bytes — enough for 1 entry but not 2.
         // Total is ~3000 bytes, so we need to evict the 2 oldest.
@@ -1368,13 +1309,7 @@ mod test {
         let tar = cache_dir.join_component(&format!("{hash}.tar.zst"));
         tar.create_with_contents("tiny").unwrap();
 
-        let cache = FSCache::new(
-            camino::Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = FSCache::new(camino::Utf8Path::new("cache"), repo_root_path, None).unwrap();
 
         // 10GB limit — way more than our tiny entry
         let (removed, _) = cache.evict(None, Some(10 * 1024 * 1024 * 1024));
@@ -1395,13 +1330,8 @@ mod test {
                 "modify" => output.create_with_contents("changed after archiving")?,
                 _ => output.remove_file()?,
             }
-            let cache = FSCache::new(
-                Utf8Path::new("cache"),
-                anchor,
-                None,
-                LazyScmState::resolved(None),
-            )?;
-            cache.put_archive("before-install", &artifact, 50)?;
+            let cache = FSCache::new(Utf8Path::new("cache"), anchor, None)?;
+            cache.put_archive("before-install", &artifact, 50, None, None)?;
 
             cache
                 .fetch(anchor, "before-install")?
@@ -1424,13 +1354,8 @@ mod test {
             if change == "retarget" {
                 link.symlink_to_file("b.txt")?;
             }
-            let cache = FSCache::new(
-                Utf8Path::new("cache"),
-                anchor,
-                None,
-                LazyScmState::resolved(None),
-            )?;
-            cache.put_archive("before-install", &artifact, 50)?;
+            let cache = FSCache::new(Utf8Path::new("cache"), anchor, None)?;
+            cache.put_archive("before-install", &artifact, 50, None, None)?;
 
             cache
                 .fetch(anchor, "before-install")?
@@ -1459,13 +1384,8 @@ mod test {
                 "modify" => output.create_with_contents("changed after restore")?,
                 _ => output.remove_file()?,
             }
-            let cache = FSCache::new(
-                Utf8Path::new("cache"),
-                anchor,
-                None,
-                LazyScmState::resolved(None),
-            )?;
-            cache.put_archive("after-restore", &artifact, 50)?;
+            let cache = FSCache::new(Utf8Path::new("cache"), anchor, None)?;
+            cache.put_archive("after-restore", &artifact, 50, None, None)?;
 
             cache
                 .fetch(anchor, "after-restore")?
@@ -1492,13 +1412,8 @@ mod test {
             if change == "retarget" {
                 link.symlink_to_file("b.txt")?;
             }
-            let cache = FSCache::new(
-                Utf8Path::new("cache"),
-                anchor,
-                None,
-                LazyScmState::resolved(None),
-            )?;
-            cache.put_archive("after-restore", &artifact, 50)?;
+            let cache = FSCache::new(Utf8Path::new("cache"), anchor, None)?;
+            cache.put_archive("after-restore", &artifact, 50, None, None)?;
 
             cache
                 .fetch(anchor, "after-restore")?
@@ -1552,17 +1467,12 @@ mod test {
             let repo_root = tempdir()?;
             let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
             let files = symlinked_outputs(repo_root_path)?;
-            let cache = FSCache::new(
-                Utf8Path::new("cache"),
-                repo_root_path,
-                None,
-                LazyScmState::resolved(None),
-            )?;
+            let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
             if installer == "put" {
-                cache.put(repo_root_path, "symlinks", &files, 50)?;
+                cache.put(repo_root_path, "symlinks", &files, 50, None, None)?;
             } else {
                 let artifact = crate::artifact_body::Artifact::from_files(repo_root_path, &files)?;
-                cache.put_archive("symlinks", &artifact, 50)?;
+                cache.put_archive("symlinks", &artifact, 50, None, None)?;
             }
 
             let dist = repo_root_path.join_component("dist");
@@ -1601,13 +1511,8 @@ mod test {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let files = symlinked_outputs(repo_root_path)?;
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, "restored", &files, 50)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, "restored", &files, 50, None, None)?;
 
         let dist = repo_root_path.join_component("dist");
         dist.remove_dir_all()?;
@@ -1664,13 +1569,8 @@ mod test {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let files = symlinked_outputs(repo_root_path)?;
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, "legacy", &files, 50)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, "legacy", &files, 50, None, None)?;
 
         // Rewrite the manifest the way an older turbo wrote it: no version
         // and no symlink entries.
@@ -1734,13 +1634,8 @@ mod test {
         ];
         let hash = "partial_change_test";
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, hash, &files, 50)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, hash, &files, 50, None, None)?;
 
         let stable_mtime_before = stable_file.symlink_metadata()?.modified()?;
 
@@ -1779,18 +1674,13 @@ mod test {
         let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
         let hash = "lookup_outcomes";
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         assert!(matches!(
             cache.lookup(repo_root_path, hash, u64::MAX)?,
             LocalLookup::Miss
         ));
 
-        cache.put(repo_root_path, hash, &files, 50)?;
+        cache.put(repo_root_path, hash, &files, 50, None, None)?;
         match cache.lookup(repo_root_path, hash, u64::MAX)? {
             LocalLookup::Unchanged(metadata, restored) => {
                 assert_eq!(metadata.time_saved, 50);
@@ -1839,13 +1729,8 @@ mod test {
         }
         let hash = "manifest_written_before_return";
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, hash, &files, 50)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, hash, &files, 50, None, None)?;
 
         // Outputs are gone, as after a branch switch or a clean: every file
         // is restored and gets a new mtime.
@@ -1886,13 +1771,8 @@ mod test {
         let files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
         let hash = "restored_link_sidecar";
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
-        cache.put(repo_root_path, hash, &files, 50)?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
+        cache.put(repo_root_path, hash, &files, 50, None, None)?;
 
         dist.remove_dir_all()?;
         cache
@@ -1945,13 +1825,7 @@ mod test {
         double_suffix.create_with_contents("stale double").unwrap();
         filetime::set_file_mtime(double_suffix.as_std_path(), ten_days_ago).unwrap();
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None).unwrap();
         let (removed, _) = cache.evict(Some(Duration::from_secs(86400 * 7)), None);
 
         assert_eq!(removed, 1);
@@ -1970,15 +1844,10 @@ mod test {
         output.create_with_contents("hello")?;
         let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
 
-        let cache = FSCache::new(
-            Utf8Path::new("cache"),
-            repo_root_path,
-            None,
-            LazyScmState::resolved(None),
-        )?;
+        let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 
         assert_eq!(cache.exists("0123456789abcdef")?, None);
-        cache.put(repo_root_path, "0123456789abcdef", &files, 123)?;
+        cache.put(repo_root_path, "0123456789abcdef", &files, 123, None, None)?;
         assert_eq!(
             cache.exists("0123456789abcdef")?,
             Some(CacheHitMetadata {
@@ -1990,7 +1859,7 @@ mod test {
         );
 
         let artifact = crate::artifact_body::Artifact::from_files(repo_root_path, &files)?;
-        cache.put_archive("fedcba9876543210", &artifact, 456)?;
+        cache.put_archive("fedcba9876543210", &artifact, 456, None, None)?;
         assert_eq!(
             cache.exists("fedcba9876543210")?,
             Some(CacheHitMetadata {

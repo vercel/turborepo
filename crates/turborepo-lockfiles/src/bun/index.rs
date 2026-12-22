@@ -1,7 +1,7 @@
 //! Package indexing for efficient lockfile lookups.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
 
@@ -26,10 +26,11 @@ pub struct PackageIndex {
     /// Maps (workspace_name, package_name) -> lockfile key
     workspace_scoped: HashMap<(StringRef, StringRef), StringRef>,
 
-    /// Bundled dependency lookup
-    /// Maps (parent_key, dep_name) -> lockfile key
-    /// BTreeMap for deterministic iteration in find_package().
-    bundled_deps: BTreeMap<(StringRef, StringRef), StringRef>,
+    /// Bundled dependency lookup indexed by dependency name.
+    /// Maps dep_name -> `(parent_key, lockfile_key)` pairs sorted by
+    /// `parent_key` so `find_package()` resolves in O(1) while preserving
+    /// deterministic first-parent selection.
+    bundled_by_name: HashMap<StringRef, Vec<(StringRef, StringRef)>>,
 
     /// Nested/aliased entry lookup for version-spec fallback resolution.
     /// Maps package name (from the entry's ident) -> lockfile keys that
@@ -112,7 +113,7 @@ impl PackageIndex {
         let mut by_key = HashMap::with_capacity(packages.len());
         let mut by_ident: HashMap<StringRef, Vec<StringRef>> = HashMap::new();
         let mut workspace_scoped = HashMap::new();
-        let mut bundled_deps = BTreeMap::new();
+        let mut bundled_by_name: HashMap<StringRef, Vec<(StringRef, StringRef)>> = HashMap::new();
         let mut nested_by_name: HashMap<StringRef, Vec<StringRef>> = HashMap::new();
 
         for prepared in prepared {
@@ -135,8 +136,15 @@ impl PackageIndex {
             match secondary {
                 Secondary::None => {}
                 Secondary::Bundled => {
-                    if let Some(scoped) = scoped {
-                        bundled_deps.insert(scoped, key_ref);
+                    if let Some((parent, dep_name)) = scoped {
+                        match bundled_by_name.entry(dep_name) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(vec![(parent, key_ref)]);
+                            }
+                            Entry::Occupied(mut slot) => {
+                                slot.get_mut().push((parent, key_ref));
+                            }
+                        }
                     }
                 }
                 Secondary::Nested(name) => nested_by_name.entry(name).or_default().push(key_ref),
@@ -148,11 +156,17 @@ impl PackageIndex {
             keys.sort();
         }
 
+        for entries in bundled_by_name.values_mut() {
+            if entries.len() > 1 {
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            }
+        }
+
         Self {
             by_key,
             by_ident,
             workspace_scoped,
-            bundled_deps,
+            bundled_by_name,
             nested_by_name,
         }
     }
@@ -180,12 +194,12 @@ impl PackageIndex {
         Some((key.as_ref(), entry))
     }
 
-    /// Get all lockfile keys that map to a given ident.
+    /// Every lockfile key that installs `ident`, in key order.
     ///
-    /// This is useful when you need to find all aliases for a package.
-    #[cfg(test)]
-    pub fn get_all_keys_for_ident(&self, ident: &str) -> Option<&[StringRef]> {
-        self.by_ident.get(ident).map(|v| v.as_slice())
+    /// One ident can be installed at several keys, and the installations can
+    /// resolve their own nested dependencies differently.
+    pub fn keys_for_ident(&self, ident: &str) -> &[StringRef] {
+        self.by_ident.get(ident).map_or(&[], |keys| keys.as_slice())
     }
 
     /// Get a workspace-scoped package entry.
@@ -220,10 +234,11 @@ impl PackageIndex {
     /// bundled.
     #[cfg(test)]
     pub fn get_bundled(&self, parent: &str, dep: &str) -> Option<&PackageEntry> {
-        // Use a temporary Arc for the lookup key
-        let lookup_key = (Arc::from(parent), Arc::from(dep));
-        let key = self.bundled_deps.get(&lookup_key)?;
-        self.by_key.get(key)
+        let entries = self.bundled_by_name.get(dep)?;
+        let idx = entries
+            .binary_search_by(|(p, _)| p.as_ref().cmp(parent))
+            .ok()?;
+        self.by_key.get(&entries[idx].1)
     }
 
     /// Iterate over nested/aliased entries whose ident's package name matches
@@ -265,13 +280,14 @@ impl PackageIndex {
             return Some((name, entry));
         }
 
-        // Try bundled (search all parents)
-        for ((_parent, dep_name), key) in &self.bundled_deps {
-            if dep_name.as_ref() == name
-                && let Some(entry) = self.by_key.get(key)
-            {
-                return Some((key.as_ref(), entry));
-            }
+        // Try bundled
+        if let Some((_, key)) = self
+            .bundled_by_name
+            .get(name)
+            .and_then(|entries| entries.first())
+            && let Some(entry) = self.by_key.get(key)
+        {
+            return Some((key.as_ref(), entry));
         }
 
         None
@@ -339,7 +355,7 @@ mod tests {
         assert_eq!(entry.ident, "lodash@4.17.21");
 
         // Should have both keys indexed
-        let all_keys = index.get_all_keys_for_ident("lodash@4.17.21").unwrap();
+        let all_keys = index.keys_for_ident("lodash@4.17.21");
         assert_eq!(all_keys.len(), 2);
         assert!(all_keys.iter().any(|k| k.as_ref() == "lodash"));
         assert!(all_keys.iter().any(|k| k.as_ref() == "web/lodash"));
@@ -472,5 +488,56 @@ mod tests {
         let (key, entry) = index.find_package(None, "bundled").unwrap();
         assert_eq!(key, "parent/bundled");
         assert_eq!(entry.ident, "bundled@1.0.0");
+    }
+
+    #[test]
+    fn test_package_index_bundled_first_parent_selection() {
+        let mut packages = Map::new();
+        // Full-key order places "a-b/shared" before "a/shared" ('-' < '/'),
+        // while parent order places "a" before "a-b" before "z-parent".
+        packages.insert(
+            "z-parent/shared".to_string(),
+            create_bundled_entry("shared@3.0.0"),
+        );
+        packages.insert(
+            "a-b/shared".to_string(),
+            create_bundled_entry("shared@2.0.0"),
+        );
+        packages.insert("a/shared".to_string(), create_bundled_entry("shared@1.0.0"));
+        packages.insert(
+            "@scope/parent/@other/dep".to_string(),
+            create_bundled_entry("@other/dep@4.0.0"),
+        );
+
+        let index = PackageIndex::new(&packages);
+
+        let (key, entry) = index.find_package(None, "shared").unwrap();
+        assert_eq!(key, "a/shared");
+        assert_eq!(entry.ident, "shared@1.0.0");
+
+        assert_eq!(
+            index.get_bundled("a", "shared").unwrap().ident,
+            "shared@1.0.0"
+        );
+        assert_eq!(
+            index.get_bundled("a-b", "shared").unwrap().ident,
+            "shared@2.0.0"
+        );
+        assert_eq!(
+            index.get_bundled("z-parent", "shared").unwrap().ident,
+            "shared@3.0.0"
+        );
+        assert!(index.get_bundled("missing", "shared").is_none());
+
+        let (key, entry) = index.find_package(None, "@other/dep").unwrap();
+        assert_eq!(key, "@scope/parent/@other/dep");
+        assert_eq!(entry.ident, "@other/dep@4.0.0");
+        assert_eq!(
+            index
+                .get_bundled("@scope/parent", "@other/dep")
+                .unwrap()
+                .ident,
+            "@other/dep@4.0.0"
+        );
     }
 }

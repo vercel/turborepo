@@ -49,11 +49,12 @@ You can [apply filters](/docs/crafting-your-repository/running-tasks#using-filte
 
 ## `turbo run`
 
-To determine which tasks can be run in your monorepo, simply call `turbo run` without any tasks. You will get a list of
-tasks and the packages in which they are defined:
+To browse and run tasks in your monorepo, call `turbo run` without any tasks. In an interactive terminal, `turbo` opens a searchable task picker grouped by task or package (respecting flags like `--filter` and `--affected`).
+
+In non-interactive environments (such as CI or piped output), `turbo run` prints the list of tasks and the packages in which they are defined:
 
 ```bash title="Terminal"
-> turbo run
+> turbo run | cat
 No tasks provided, here are some potential ones
 
   lint

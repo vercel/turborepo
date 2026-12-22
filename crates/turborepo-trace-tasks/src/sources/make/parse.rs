@@ -33,10 +33,20 @@ use super::eval::{
 
 /// Maximum include nesting.
 const MAX_INCLUDE_DEPTH: usize = 16;
+/// Include attempts in one parse, including missing files and repeated aliases.
+const MAX_INCLUDE_VISITS: usize = 64;
+/// Bytes of makefile text parsed across every include.
+const MAX_PARSE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum makefile size read.
 const MAX_FILE: usize = 4 * 1024 * 1024;
 /// Maximum number of rules kept.
 const MAX_RULES: usize = 20_000;
+/// Nested `ifeq` / `ifdef` frames. Deeper nesting is skipped.
+const MAX_COND_DEPTH: usize = 32;
+/// Logical lines parsed across every included file.
+const MAX_PARSE_LINES: usize = 200_000;
+/// Missing includes and other probes retained for the whole makefile.
+const MAX_PROBES: usize = 1_024;
 
 /// One rule (a static pattern rule is split into one rule per target).
 #[derive(Clone, Debug, Default)]
@@ -200,6 +210,10 @@ pub fn parse_file(path: &Path) -> Db {
         prefix: '\t',
         cur_rules: Vec::new(),
         stack: Vec::new(),
+        visits: 0,
+        bytes: 0,
+        lines_seen: 0,
+        incomplete: false,
     };
     p.include(path, 0, true);
     if !p.cond.is_empty() {
@@ -224,7 +238,14 @@ pub fn parse_str(path: &Path, src: &str) -> Db {
         prefix: '\t',
         cur_rules: Vec::new(),
         stack: vec![path.to_path_buf()],
+        visits: 1,
+        bytes: src.len().min(MAX_PARSE_BYTES),
+        lines_seen: 0,
+        incomplete: false,
     };
+    if src.len() > MAX_PARSE_BYTES {
+        p.note_incomplete("make parse byte limit");
+    }
     p.text(src, 0);
     db
 }
@@ -237,23 +258,71 @@ struct Parser<'d> {
     cur_rules: Vec<usize>,
     /// Files being read (cycle guard).
     stack: Vec<PathBuf>,
+    /// Include attempts so far, shared by the whole parse.
+    visits: usize,
+    /// Makefile bytes parsed so far.
+    bytes: usize,
+    /// Logical lines parsed so far.
+    lines_seen: usize,
+    incomplete: bool,
 }
 
 impl Parser<'_> {
+    fn note_incomplete(&mut self, detail: &str) {
+        if !self.incomplete {
+            self.incomplete = true;
+            self.db
+                .issue(UncertaintyKind::ParseIncomplete, detail.to_string());
+        }
+    }
+
+    fn remember_probe(&mut self, path: &Path) {
+        if self.db.missing.iter().any(|m| m == path) {
+            return;
+        }
+        if self.db.missing.len() >= MAX_PROBES {
+            self.note_incomplete("make include probe limit");
+            return;
+        }
+        self.db.missing.push(path.to_path_buf());
+    }
+
+    fn remember_file(&mut self, path: &Path) {
+        if self.db.files.iter().any(|f| f == path) {
+            return;
+        }
+        if self.db.files.len() >= MAX_PROBES {
+            self.note_incomplete("make include probe limit");
+            return;
+        }
+        self.db.files.push(path.to_path_buf());
+    }
+
     /// Reads `path`. `top`: the main makefile (a missing one is not a probe).
     fn include(&mut self, path: &Path, depth: usize, top: bool) -> bool {
+        // Cycle and depth guards stay as they were. The visit and byte budgets
+        // are shared across the whole parse, so repeated includes cannot
+        // multiply work by alias.
         if depth > MAX_INCLUDE_DEPTH || self.stack.iter().any(|p| p == path) {
             return true;
         }
+        self.visits += 1;
+        if self.incomplete || self.visits > MAX_INCLUDE_VISITS {
+            self.note_incomplete("make include limit");
+            return true;
+        }
         let Ok(bytes) = fsx::read(path) else {
-            if !top && !self.db.missing.iter().any(|m| m == path) {
-                self.db.missing.push(path.to_path_buf());
+            if !top {
+                self.remember_probe(path);
             }
             return false;
         };
-        if !self.db.files.iter().any(|f| f == path) {
-            self.db.files.push(path.to_path_buf());
+        if self.bytes.saturating_add(bytes.len()) > MAX_PARSE_BYTES {
+            self.note_incomplete("make parse byte limit");
+            return true;
         }
+        self.bytes += bytes.len().min(MAX_FILE);
+        self.remember_file(path);
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE)]).into_owned();
         self.stack.push(path.to_path_buf());
         // MAKEFILE_LIST grows with every file read.
@@ -279,14 +348,19 @@ impl Parser<'_> {
         true
     }
 
+    /// Whether the current line is skipped. Does not allocate.
+    fn skipped(&self) -> bool {
+        self.cond.iter().any(|f| f.dead || f.state == Branch::False)
+    }
+
     /// The conditional context: `None` when skipped, else the descriptions of
     /// the unknown conditionals around.
     fn active(&self) -> Option<Vec<Issue>> {
+        if self.skipped() {
+            return None;
+        }
         let mut out = Vec::new();
         for f in &self.cond {
-            if f.dead || f.state == Branch::False {
-                return None;
-            }
             if f.state == Branch::Unknown {
                 out.push((UncertaintyKind::ConditionalResolution, f.desc.clone()));
             }
@@ -301,6 +375,11 @@ impl Parser<'_> {
             .collect();
         let mut i = 0;
         while i < lines.len() {
+            if self.incomplete || self.lines_seen >= MAX_PARSE_LINES {
+                self.note_incomplete("make parse work limit");
+                break;
+            }
+            self.lines_seen += 1;
             let line = lines[i];
             i += 1;
             // Recipe lines.
@@ -493,36 +572,38 @@ impl Parser<'_> {
                 }
             }
             "else" => {
-                let Some(top) = self.cond.last().cloned() else {
+                if self.cond.last().is_none() {
                     self.db
                         .issue(UncertaintyKind::ParseIncomplete, "extraneous `else`");
                     return;
-                };
-                let (w, r) = split_word(rest.trim());
-                let mut f = top.clone();
-                if f.dead {
+                }
+                if self.cond.last().is_some_and(|f| f.dead) {
                     if let Some(last) = self.cond.last_mut() {
                         last.state = Branch::False;
                     }
                     return;
                 }
-                if top.any_true {
+                let (w, r) = split_word(rest.trim());
+                let Some(mut f) = self.cond.last().cloned() else {
+                    return;
+                };
+                if f.any_true {
                     f.state = Branch::False;
                 } else if matches!(w, "ifeq" | "ifneq" | "ifdef" | "ifndef") {
                     let (c, desc) = self.eval_cond(w, r);
-                    f.state = match (c, top.any_unknown) {
+                    f.state = match (c, f.any_unknown) {
                         (Branch::True, false) => Branch::True,
                         (Branch::False, _) => Branch::False,
                         _ => Branch::Unknown,
                     };
                     f.desc = desc;
                 } else {
-                    f.state = if top.any_unknown {
+                    f.state = if f.any_unknown {
                         Branch::Unknown
                     } else {
                         Branch::True
                     };
-                    f.desc = format!("else of {}", top.desc);
+                    f.desc = format!("else of {}", f.desc);
                 }
                 f.any_true |= f.state == Branch::True;
                 f.any_unknown |= f.state == Branch::Unknown;
@@ -531,7 +612,18 @@ impl Parser<'_> {
                 }
             }
             _ => {
-                let dead = self.active().is_none();
+                if self.cond.len() >= MAX_COND_DEPTH {
+                    self.note_incomplete("make conditional nesting limit");
+                    self.cond.push(Frame {
+                        state: Branch::False,
+                        any_true: false,
+                        any_unknown: false,
+                        dead: true,
+                        desc: String::new(),
+                    });
+                    return;
+                }
+                let dead = self.skipped();
                 if dead {
                     self.cond.push(Frame {
                         state: Branch::False,
@@ -643,7 +735,10 @@ impl Parser<'_> {
                 continue;
             }
             let paths: Vec<PathBuf> = if crate::glob::is_glob(&w) {
-                let (found, g) = super::eval::wildcard_word(&self.db.dir, &w);
+                let (found, g, limited) = super::eval::wildcard_word(&self.db.dir, &w);
+                if limited {
+                    self.note_incomplete("make wildcard walk exceeded its budget");
+                }
                 globs.push(g);
                 found.iter().map(|f| fsx::join(&self.db.dir, f)).collect()
             } else {
@@ -850,7 +945,16 @@ impl Parser<'_> {
             }
             // Make expands wildcards in prerequisites (not in pattern prerequisites).
             let expanded: Vec<String> = if crate::glob::is_glob(w) && !w.contains('%') {
-                let (found, g) = super::eval::wildcard_word(&self.db.dir, w);
+                let (found, g, limited) = super::eval::wildcard_word(&self.db.dir, w);
+                if limited {
+                    push_issue(
+                        &mut issues,
+                        (
+                            UncertaintyKind::ParseIncomplete,
+                            "make wildcard walk exceeded its budget".to_string(),
+                        ),
+                    );
+                }
                 globs.push(g);
                 if found.is_empty() {
                     vec![w.to_string()]
@@ -1294,5 +1398,42 @@ mod tests {
         );
         assert_eq!(d.default_goal().as_deref(), Some("build"));
         assert_eq!(d.rules[0].recipe, vec![" go test ./...".to_string()]);
+    }
+
+    #[test]
+    fn nested_conditionals_are_bounded() {
+        let mut src = String::new();
+        for _ in 0..MAX_COND_DEPTH + 8 {
+            src.push_str("ifeq (1,1)\n");
+        }
+        src.push_str("V = kept\n");
+        for _ in 0..MAX_COND_DEPTH + 8 {
+            src.push_str("endif\n");
+        }
+        let d = db(&src);
+        assert!(
+            d.issues
+                .iter()
+                .any(|(k, m)| *k == UncertaintyKind::ParseIncomplete && m.contains("nesting"))
+        );
+        // Past the nesting budget the inner assignment is skipped, not expanded.
+        assert!(!d.vars.contains_key("V"));
+    }
+
+    #[test]
+    fn include_visits_are_bounded() {
+        let mut src = String::new();
+        for i in 0..MAX_INCLUDE_VISITS + 20 {
+            src.push_str(&format!("include missing-{i}.mk\n"));
+        }
+        src.push_str("all:\n\techo ok\n");
+        let d = db(&src);
+        assert!(d.missing.len() <= MAX_PROBES);
+        assert!(d.missing.len() <= MAX_INCLUDE_VISITS);
+        assert!(
+            d.issues
+                .iter()
+                .any(|(k, m)| *k == UncertaintyKind::ParseIncomplete && m.contains("include"))
+        );
     }
 }

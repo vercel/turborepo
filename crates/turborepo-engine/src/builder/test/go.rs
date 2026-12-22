@@ -49,7 +49,6 @@ impl RepositoryContributor for GoObservation {
             let module = |name: &str, directory: &str, relationships| {
                 DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson::default(),
                     self.root.join_components(
                         &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
                     ),
@@ -65,7 +64,6 @@ impl RepositoryContributor for GoObservation {
             let lib = module("lib", "packages/lib", Vec::new());
             let workspace = DiscoveredPackage::aggregate(
                 "go-workspace".to_string(),
-                PackageJson::default(),
                 self.root.join_component("go.work"),
             )
             .with_native_relationships(vec![

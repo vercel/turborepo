@@ -28,6 +28,10 @@
 //! - A check (`--check`, `--list-different`) keeps the dependency: the caller
 //!   then fails on any unformatted file. So do linters with `--fix`, which
 //!   report what they can't fix.
+//! - A `pre<script>` or `post<script>` hook keeps the dependency unless that
+//!   hook is also formatting-only. The package manager runs those hooks around
+//!   the script, and around every script the line invokes. A hook runs as a
+//!   script body, so its own `pre`/`post` scripts do not run.
 
 use std::path::Path;
 
@@ -69,9 +73,74 @@ pub fn formats_in_place(prog: &str, cmd: &Command) -> bool {
 /// Whether every command of the script line `line`, run in `dir`, is an
 /// in-place formatter ([`formats_in_place`]) or a call of a script of the same
 /// package that is. Unsupported shell syntax, redirections and any other
-/// command make it `false`.
+/// command make it `false`. A named script's lifecycle hooks are not part of
+/// `line`. [`script_formats_in_place`] includes them.
 pub fn format_only(line: &str, dir: &Path, cx: &RecognizeCx<'_>) -> bool {
     format_only_at(line, dir, cx, 0)
+}
+
+/// Whether script `name` in `dir` only formats in place, including every
+/// lifecycle hook the package manager runs for it and for scripts it invokes.
+///
+/// A missing script, a non-string script, or a hook that is not proven
+/// formatting-only is `false`: the caller keeps the dependency.
+pub fn script_formats_in_place(dir: &Path, name: &str, cx: &RecognizeCx<'_>) -> bool {
+    script_formats_in_place_at(dir, name, cx, 0)
+}
+
+/// A `package.json` script body.
+enum ScriptBody {
+    /// No such script.
+    Absent,
+    /// A string command line.
+    Text(String),
+    /// Present, but not a string. Not proven formatting-only.
+    Opaque,
+}
+
+fn script_body(dir: &Path, name: &str) -> ScriptBody {
+    let Some(manifest) = read_json(&dir.join("package.json")) else {
+        return ScriptBody::Absent;
+    };
+    let Some(scripts) = manifest.get("scripts").and_then(|s| s.as_object()) else {
+        return ScriptBody::Absent;
+    };
+    match scripts.get(name) {
+        None => ScriptBody::Absent,
+        Some(v) => match v.as_str() {
+            Some(s) => ScriptBody::Text(s.to_string()),
+            None => ScriptBody::Opaque,
+        },
+    }
+}
+
+fn script_formats_in_place_at(dir: &Path, name: &str, cx: &RecognizeCx<'_>, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    if !hooks_format_only(dir, name, cx, depth) {
+        return false;
+    }
+    match script_body(dir, name) {
+        ScriptBody::Text(text) => format_only_at(&text, dir, cx, depth),
+        _ => false,
+    }
+}
+
+/// `pre<name>` and `post<name>` run as script bodies, not as `npm run`. Their
+/// own hooks do not run. A hook that invokes another script is followed by
+/// [`format_only_at`], which checks that script's hooks.
+fn hooks_format_only(dir: &Path, name: &str, cx: &RecognizeCx<'_>, depth: usize) -> bool {
+    for prefix in ["pre", "post"] {
+        let hook = format!("{prefix}{name}");
+        match script_body(dir, &hook) {
+            ScriptBody::Absent => {}
+            ScriptBody::Opaque => return false,
+            ScriptBody::Text(text) if !format_only_at(&text, dir, cx, depth) => return false,
+            ScriptBody::Text(_) => {}
+        }
+    }
+    true
 }
 
 fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) -> bool {
@@ -89,9 +158,10 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
         // The script of the same package that a package-manager command runs, before
         // wrappers are stripped (`pnpm fmt:all` is not a wrapper around a program).
         if let Some(name) = local_script(c)
-            && let Some(text) = script_text(dir, name)
+            && !matches!(script_body(dir, name), ScriptBody::Absent)
         {
-            return !c.args().any(is_check_flag) && format_only_at(&text, dir, cx, depth + 1);
+            return !c.args().any(is_check_flag)
+                && script_formats_in_place_at(dir, name, cx, depth + 1);
         }
         let mut scratch = TaskSpec::default();
         let real = strip_wrappers(c, cx, &mut scratch);
@@ -121,11 +191,10 @@ fn local_script(cmd: &Command) -> Option<&str> {
 
 /// The command line of script `name` in the package at `dir`.
 pub fn script_text(dir: &Path, name: &str) -> Option<String> {
-    read_json(&dir.join("package.json"))?
-        .get("scripts")?
-        .get(name)?
-        .as_str()
-        .map(str::to_owned)
+    match script_body(dir, name) {
+        ScriptBody::Text(s) => Some(s),
+        _ => None,
+    }
 }
 
 /// Removes the in-place dependencies of a task that produces outputs (see the
@@ -194,5 +263,124 @@ mod tests {
         ] {
             assert!(!only(line), "{line}");
         }
+    }
+
+    #[test]
+    fn formatting_hooks_stay_in_place_and_generators_do_not() {
+        let root = std::env::temp_dir().join(format!("tt-fmt-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "scripts": {
+                    "fmt": "prettier --write .",
+                    "prefmt": "oxfmt .",
+                    "postfmt": "prettier --write src",
+                    "wrap": "pnpm fmt",
+                    "gen": "prettier --write .",
+                    "pregen": "node scripts/pregen.js src/schema.json",
+                    "nested": "pnpm inner",
+                    "inner": "prettier --write .",
+                    "preinner": "node scripts/pregen.js src/schema.json",
+                    "opaque": "prettier --write .",
+                    "preopaque": ["not", "a", "string"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let env = Env::new();
+        let scripts = Vec::new();
+        let cx = RecognizeCx {
+            repo_root: &root,
+            package_root: &root,
+            env: &env,
+            task_name: None,
+            scripts: &scripts,
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        assert!(script_formats_in_place(&root, "fmt", &cx));
+        assert!(script_formats_in_place(&root, "wrap", &cx));
+        assert!(!script_formats_in_place(&root, "gen", &cx));
+        assert!(!script_formats_in_place(&root, "nested", &cx));
+        assert!(!script_formats_in_place(&root, "opaque", &cx));
+        assert!(!script_formats_in_place(&root, "missing", &cx));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hook_generator_inputs_stay_reachable_from_generated_outputs() {
+        let root = std::env::temp_dir().join(format!("tt-fmt-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/gen")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("src/schema.json"), "{}").unwrap();
+        std::fs::write(root.join("src/extra.json"), "{}").unwrap();
+        std::fs::write(root.join("src/gen/out.js"), "").unwrap();
+        std::fs::write(root.join("scripts/pregen.js"), "").unwrap();
+        std::fs::write(root.join("scripts/postgen.js"), "").unwrap();
+        std::fs::write(root.join("gen.js"), "").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "hooks",
+                "scripts": {
+                    "generate": "node gen.js > src/gen/out.js && npm run fmt",
+                    "fmt": "prettier --write .",
+                    "prefmt": "node scripts/pregen.js src/schema.json",
+                    "postfmt": "node scripts/postgen.js src/extra.json",
+                    "use": "node src/gen/out.js"
+                }
+            }"#,
+        )
+        .unwrap();
+        let ws = crate::sources::Workspace::discover(&root);
+        let set = crate::discover(&ws, &crate::Options::default());
+        let generate_id = "task:.#generate".parse().unwrap();
+        let generate = set.get(&generate_id).unwrap();
+        assert!(
+            generate.spec.outputs.iter().any(|o| o.links_producer()),
+            "{:?}",
+            generate.spec.outputs
+        );
+        assert!(
+            generate.spec.task_deps.iter().any(|d| {
+                matches!(&d.target, crate::spec::TaskRef::Local { name } if name == "fmt")
+                    && !d.in_place
+            }),
+            "{:?}",
+            generate.spec.task_deps
+        );
+        let produced = generate
+            .spec
+            .outputs
+            .iter()
+            .find(|o| o.links_producer() && o.path.ends_with("src/gen/out.js"))
+            .unwrap_or_else(|| panic!("no generated output: {:?}", generate.spec.outputs))
+            .path
+            .clone();
+        let producers = set.producers_of(&produced);
+        assert!(
+            producers.iter().any(|t| t.name == "generate"),
+            "{:?}",
+            producers
+                .iter()
+                .map(|t| t.id.to_string())
+                .collect::<Vec<_>>()
+        );
+        let mut reachable = Vec::new();
+        for producer in producers {
+            for task in set.closure(&producer.id) {
+                reachable.extend(task.spec.inputs.iter().cloned());
+            }
+        }
+        let has = |name: &str| reachable.iter().any(|p| p.ends_with(name));
+        assert!(
+            has("src/schema.json"),
+            "schema not reachable: {reachable:?}"
+        );
+        assert!(has("src/extra.json"), "extra not reachable: {reachable:?}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

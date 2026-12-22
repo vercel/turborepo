@@ -2,11 +2,16 @@
 //! release identity, profiles, renames and per-target component tarballs are
 //! read; everything else is ignored, never interpreted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use crate::lock::MAX_SOURCE_BYTES;
+
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+/// A profile names packages, each costs at most one part of one toolchain, and
+/// a lock holds at most 64 parts. rustup's own profiles list at most 13.
+const MAX_PROFILE_MEMBERS: usize = 64;
 const DIST: &str = "https://static.rust-lang.org/dist/";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -23,8 +28,10 @@ pub struct Manifest {
     pkg: BTreeMap<String, Package>,
     #[serde(default)]
     renames: BTreeMap<String, Rename>,
+    /// A profile names a set of packages, so a member listed twice is one
+    /// member: resolution cannot be multiplied by repeating it.
     #[serde(default)]
-    profiles: BTreeMap<String, Vec<String>>,
+    profiles: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +91,14 @@ impl Manifest {
         {
             return Err(Error::Invalid);
         }
+        // Bound each profile before anything is resolved from it.
+        if manifest
+            .profiles
+            .values()
+            .any(|members| members.len() > MAX_PROFILE_MEMBERS)
+        {
+            return Err(Error::Invalid);
+        }
         Ok(manifest)
     }
 
@@ -96,8 +111,8 @@ impl Manifest {
         self.pkg.get("rust")?.version.split(' ').next()
     }
 
-    pub fn profile(&self, name: &str) -> Option<&[String]> {
-        self.profiles.get(name).map(Vec::as_slice)
+    pub fn profile(&self, name: &str) -> Option<&BTreeSet<String>> {
+        self.profiles.get(name)
     }
 
     /// Short names (`clippy`) map to their published package
@@ -109,14 +124,17 @@ impl Manifest {
     }
 
     /// The tarballs for this host target, or the target-independent `*` ones.
-    /// Unavailable and off-origin entries, and entries without both a gzip
-    /// and a matching xz copy, are absent, not errors.
+    /// Unavailable and off-origin entries, entries without both a gzip and a
+    /// matching xz copy, and URLs the lock cannot pin, are absent, not errors.
     pub fn tarball(&self, package: &str, target: &str) -> Option<Tarball<'_>> {
         let targets = &self.pkg.get(package)?.target;
         let entry = targets.get(target).or_else(|| targets.get("*"))?;
         let url = entry.url.as_deref().filter(|_| entry.available)?;
         let (sha256, xz_sha256) = (entry.hash.as_deref()?, entry.xz_hash.as_deref()?);
         let xz_url = entry.xz_url.as_deref()?;
+        if url.len() > MAX_SOURCE_BYTES || xz_url.len() > MAX_SOURCE_BYTES {
+            return None;
+        }
         let file = url.strip_prefix(DIST)?.rsplit('/').next()?;
         let stem = file.strip_suffix(".tar.gz")?;
         let hex = |digest: &str| {
@@ -258,5 +276,63 @@ pub(crate) mod tests {
         let zst = base.replacen("xz_url", "zst_url = \"x\"\nxz_url", 1);
         let manifest = Manifest::parse(zst.as_bytes()).unwrap();
         assert!(manifest.tarball("rustc", host).unwrap().zst);
+    }
+
+    #[test]
+    fn a_profile_member_is_one_package_however_often_it_is_listed() {
+        let base = fixture("1.99.0", "2026-10-01");
+        let repeated = base.replace(
+            "minimal = [\"rustc\", \"cargo\", \"rust-std\", \"rust-mingw\"]",
+            &format!(
+                "minimal = [\"rustc\", \"cargo\", \"rust-std\", \"rust-mingw\"{}]",
+                ", \"rustc\"".repeat(200_000)
+            ),
+        );
+        let manifest = Manifest::parse(repeated.as_bytes()).unwrap();
+        let members = manifest.profile("minimal").unwrap();
+        assert_eq!(members.len(), 4);
+        assert!(members.contains("rustc") && members.contains("cargo"));
+    }
+
+    #[test]
+    fn a_profile_beyond_the_member_limit_is_rejected() {
+        let base = fixture("1.99.0", "2026-10-01");
+        let profile = |members: usize| {
+            let members = (0..members)
+                .map(|member| format!("\"package-{member}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            base.replace(
+                "minimal = [\"rustc\", \"cargo\", \"rust-std\", \"rust-mingw\"]",
+                &format!("minimal = [{members}]"),
+            )
+        };
+        assert!(
+            Manifest::parse(profile(MAX_PROFILE_MEMBERS).as_bytes())
+                .unwrap()
+                .profile("minimal")
+                .is_some_and(|members| members.len() == MAX_PROFILE_MEMBERS)
+        );
+        assert_eq!(
+            Manifest::parse(profile(MAX_PROFILE_MEMBERS + 1).as_bytes()).err(),
+            Some(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_tarball_url_the_lock_cannot_pin_is_absent() {
+        let base = fixture("1.99.0", "2026-10-01");
+        let host = "x86_64-unknown-linux-gnu";
+        let padding = "x".repeat(MAX_SOURCE_BYTES);
+        let padded = base.replace(
+            &[DIST, "2026-10-01/rustc-"].concat(),
+            &format!("{DIST}2026-10-01/{padding}/rustc-"),
+        );
+        assert!(padded.len() < MAX_MANIFEST_BYTES);
+        let manifest = Manifest::parse(padded.as_bytes()).unwrap();
+        assert_eq!(manifest.tarball("rustc", host), None);
+        // The same manifest resolves its other packages: one oversized entry is
+        // absent, not a reason to refuse the manifest.
+        assert!(manifest.tarball("cargo", host).is_some());
     }
 }

@@ -1,7 +1,6 @@
 // miette's derive macro causes false positives for these lints
 #![allow(unused_assignments)]
 
-mod config;
 mod imports;
 mod tags;
 
@@ -16,7 +15,6 @@ use std::{
     },
 };
 
-pub use config::{BoundariesConfig, Permissions, Rule, RulesMap};
 use globwalk::{Settings, ValidatedGlob};
 use indicatif::ProgressBar;
 use miette::{Diagnostic, NamedSource, Report, SourceSpan};
@@ -35,7 +33,8 @@ use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageGraph, PackageGraphNodeKind, PackageName, PackageNode},
 };
-use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
+use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
+pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
 
 use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
 
@@ -516,6 +515,23 @@ fn parse_with_comments(
 }
 
 pub struct BoundariesChecker;
+
+/// The byte offset of every newline in `contents`.
+///
+/// Built once per file so that the line a span sits on costs a binary search
+/// instead of rescanning the file from its start for each span.
+fn newline_offsets(contents: &str) -> Vec<usize> {
+    contents
+        .match_indices('\n')
+        .map(|(offset, _)| offset)
+        .collect()
+}
+
+/// The number of newlines before `offset`, which is the zero-based line that
+/// holds it.
+fn line_number(newline_offsets: &[usize], offset: usize) -> usize {
+    newline_offsets.partition_point(|&newline| newline < offset)
+}
 
 /// The offset of the first character of the line that holds `offset`.
 fn line_start(contents: &str, offset: usize) -> usize {
@@ -1003,11 +1019,13 @@ impl BoundariesChecker {
 
         let mut diagnostics = Vec::new();
         let mut warnings = Vec::new();
+        let newline_offsets = newline_offsets(&file_content);
 
         for import_result in &imports {
             imports::check_import(
                 &comments,
                 &file_content,
+                &newline_offsets,
                 &mut diagnostics,
                 &mut warnings,
                 package_name,
@@ -2040,5 +2058,26 @@ mod tests {
             path.read_to_string().unwrap(),
             format!("// @boundaries-ignore reason\n{line}")
         );
+    }
+
+    #[test]
+    fn line_number_counts_newlines_before_the_offset() {
+        let source = "one\r\ntwo\n\nfour";
+        let newlines = newline_offsets(source);
+
+        assert_eq!(line_number(&newlines, 0), 0);
+        assert_eq!(
+            line_number(&newlines, 4),
+            0,
+            "a newline ends the line it sits on"
+        );
+        assert_eq!(
+            line_number(&newlines, 5),
+            1,
+            "the first byte of the second line"
+        );
+        assert_eq!(line_number(&newlines, 9), 2, "an empty line still counts");
+        assert_eq!(line_number(&newlines, source.len()), 3);
+        assert_eq!(line_number(&[], 7), 0, "a file with no newline is one line");
     }
 }

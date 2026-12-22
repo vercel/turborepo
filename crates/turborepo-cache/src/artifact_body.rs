@@ -72,6 +72,7 @@ pub(crate) type UploadStream = Pin<
 >;
 
 impl ArtifactBody {
+    #[cfg(test)]
     pub(crate) fn restore(
         self: &Arc<Self>,
         anchor: &AbsoluteSystemPath,
