@@ -10,17 +10,7 @@ where
     T: HashableMessage,
 {
     fn try_hash(self) -> Result<String, Error> {
-        let message = self.into_builder()?;
-
-        debug_assert_eq!(
-            message.get_segments_for_output().len(),
-            1,
-            "message is not canonical"
-        );
-
-        let buf = message.get_segments_for_output()[0];
-
-        let out = xxhash_rust::xxh64::xxh64(buf, 0);
+        let out = self.try_hash_u64()?;
 
         Ok(hex::encode(out.to_be_bytes()))
     }
