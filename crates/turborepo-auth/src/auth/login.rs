@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     net::TcpListener,

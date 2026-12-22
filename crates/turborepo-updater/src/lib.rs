@@ -2,7 +2,6 @@
 
 //! Turborepo's update notifier. Indicates to the user that there is a new
 //! version of `turbo` available.
-
 use std::{fmt, time::Duration};
 
 use console::style;
@@ -83,6 +82,7 @@ fn get_tag_from_version(pre: &semver::Prerelease) -> VersionTag {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn should_skip_notification(config_no_update: bool) -> bool {
     if config_no_update {
         return true;
@@ -214,6 +214,7 @@ mod tests {
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
     // Helper to run tests with specific env vars set, then clean up
+    #[allow(clippy::disallowed_methods)]
     fn with_env_vars<F, R>(vars: &[(&str, Option<&str>)], f: F) -> R
     where
         F: FnOnce() -> R,

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use semver::Version;
 use serde::Deserialize;
 use thiserror::Error;

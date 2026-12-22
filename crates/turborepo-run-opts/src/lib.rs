@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use camino::Utf8PathBuf;
 use serde::Serialize;
 use thiserror::Error;

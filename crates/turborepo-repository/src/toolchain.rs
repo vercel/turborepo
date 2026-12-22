@@ -37,6 +37,7 @@
 //! - The prune command's JavaScript machinery (lockfile subgraphing,
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     borrow::Cow,

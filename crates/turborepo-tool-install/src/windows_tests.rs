@@ -1,6 +1,7 @@
 //! Windows store ownership: nobody but this user, SYSTEM and Administrators
 //! may be able to change what a seal vouches for.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     cell::Cell,

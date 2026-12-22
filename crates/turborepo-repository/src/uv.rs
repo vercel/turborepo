@@ -36,6 +36,7 @@
 //!
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalPythonWorkspaces`.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},

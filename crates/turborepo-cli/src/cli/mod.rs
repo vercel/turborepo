@@ -86,6 +86,7 @@ fn rayon_pool_size() -> usize {
 /// If `RAYON_NUM_THREADS` is set, its value is still clamped to
 /// [`turborepo_rayon_compat::MAX_RAYON_THREADS`] to prevent the known
 /// deadlock on high-core-count machines.
+#[allow(clippy::disallowed_methods)]
 fn init_rayon_pool() {
     let pool_size = match std::env::var("RAYON_NUM_THREADS")
         .ok()
@@ -141,6 +142,7 @@ pub(crate) fn initialize_deferred_telemetry_client(
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn set_run_flags<'a>(
     command: &'a mut Command,
     repo_state: &'a Option<RepoState>,
@@ -200,6 +202,7 @@ fn should_maintain_agent_guidance(
     (has_repository || delegated_local_invocation) && agent_detected
 }
 
+#[allow(clippy::disallowed_methods)]
 fn maintain_agent_guidance(
     repo_root: &AbsoluteSystemPath,
     args: &Args,

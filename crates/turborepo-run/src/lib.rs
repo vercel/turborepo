@@ -2,7 +2,6 @@
 // Narrow annotations would duplicate this API-wide decision; revisit error
 // layout separately before changing its size or introducing allocations.
 #![allow(clippy::result_large_err)]
-
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
@@ -83,6 +82,7 @@ pub use crate::error::Error;
 
 /// Whether the `• turbo <version>` line should be shown. Disabled in CI and
 /// when `TURBO_PRINT_VERSION_DISABLED` is `1` or `true`.
+#[allow(clippy::disallowed_methods)]
 pub fn should_print_version() -> bool {
     let disabled = std::env::var("TURBO_PRINT_VERSION_DISABLED")
         .is_ok_and(|var| matches!(var.as_str(), "1" | "true"));

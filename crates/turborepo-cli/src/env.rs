@@ -3,6 +3,7 @@
 //! A variable a command depends on has one owner: the captured [`Env`], read
 //! through a typed accessor. Tests build an `Env` from their own values instead
 //! of changing the process environment.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::HashMap,

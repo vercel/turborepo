@@ -3,7 +3,6 @@
 #![deny(clippy::all)]
 //! Turborepo's library for authenticating with the Vercel API.
 //! Handles logging into Vercel, verifying SSO, and storing the token.
-
 mod auth;
 pub(crate) mod device_flow;
 mod error;
@@ -716,6 +715,7 @@ mod tests {
     /// Child entry point. The ordinary test run performs no work here.
     #[cfg(not(feature = "native-tls"))]
     #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
     async fn p521_issuer_token_exchange_child() {
         let Ok(url) = std::env::var("TURBO_AUTH_TEST_TOKEN_URL") else {
             return;

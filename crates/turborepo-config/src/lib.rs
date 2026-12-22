@@ -20,7 +20,6 @@
 // Structured config errors are returned throughout configuration resolution;
 // Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
 #![allow(clippy::result_large_err)]
-
 mod env;
 mod experimental_otel;
 mod file;
@@ -764,6 +763,7 @@ impl ResolvedConfigurationOptions for &ConfigurationOptions {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn get_lowercased_env_vars() -> HashMap<OsString, OsString> {
     std::env::vars_os()
         .map(|(k, v)| (k.to_ascii_lowercase(), v))

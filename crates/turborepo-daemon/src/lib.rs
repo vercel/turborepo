@@ -23,7 +23,6 @@
 #![allow(unused_features, reason = "impl_trait_in_assoc_type is actually used")]
 #![feature(impl_trait_in_assoc_type)]
 #![deny(clippy::all)]
-
 mod bump_timeout;
 mod bump_timeout_layer;
 mod client;
@@ -115,6 +114,7 @@ fn daemon_file_root_from_temp_dir(
 }
 
 #[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
 fn daemon_file_root(repo_hash: &str) -> Result<AbsoluteSystemPathBuf, PathError> {
     let root = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)

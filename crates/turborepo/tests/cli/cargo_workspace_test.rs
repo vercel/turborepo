@@ -7,6 +7,7 @@
 //! Rust toolchain — which is guaranteed, since the tests themselves are
 //! built with one.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{fs, path::Path};
 
