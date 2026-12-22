@@ -202,4 +202,27 @@ describe("clean-globs", () => {
       "Found both turbo.json and turbo.jsonc"
     );
   });
+
+  it("cleans globalDependencies globs", () => {
+    const { root } = useFixture({
+      fixture: "global-dependencies"
+    });
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes["turbo.json"].action).toBe("modified");
+
+    const turboJson = fs.readJsonSync(
+      path.join(root, "turbo.json")
+    ) as { globalDependencies: string[] };
+
+    expect(turboJson.globalDependencies).toEqual([
+      "../../app-store/**",
+      "**/result.json"
+    ]);
+  });
 });

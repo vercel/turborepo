@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../../../../docs/public/schema.json",
+  "globalDependencies": ["../../app-store/**/**", "**/**/result.json"],
+  "pipeline": {
+    "build": {
+      "outputs": ["../../app-store/**/**"]
+    }
+  }
+}
