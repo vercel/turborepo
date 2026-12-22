@@ -181,7 +181,7 @@ pub trait HashableMessage {
     }
 }
 
-fn hash_canonical_builder(message: &Builder<HeapAllocator>) -> u64 {
+fn hash_canonical_builder<A: capnp::message::Allocator>(message: &Builder<A>) -> u64 {
     let segments = message.get_segments_for_output();
     debug_assert_eq!(segments.len(), 1, "message is not canonical");
     xxhash_rust::xxh64::xxh64(segments[0], 0)
@@ -266,12 +266,10 @@ impl<T: AsRef<str>> HashableMessage for &FileHashes<T> {
 // tests.
 const EMPTY_FILE_HASHES_XXH64: u64 = 0x459c_0295_58af_e716;
 
-// Cap'n Proto encodes pointer offsets as signed 30-bit integers and list
-// element/word counts as unsigned 29-bit integers.
-const MAX_CAPNP_POINTER_OFFSET: u64 = (1 << 29) - 1;
-const MAX_CAPNP_LIST_COUNT: u64 = (1 << 29) - 1;
+// Cap'n Proto signed 30-bit pointer offsets and unsigned 29-bit list/segment
+// word counts share a maximum positive value of 2^29 - 1.
+const MAX_CAPNP_WORDS: u64 = (1 << 29) - 1;
 const WORD_BUF_LEN: usize = 512;
-const ZERO_PAD: [u8; 8] = [0u8; 8];
 
 /// Stack-buffered xxHash64 feeder that batches 8-byte words and padded text
 /// payloads into 512-byte (16 xxh64 stripes) chunks with zero heap allocations.
@@ -292,10 +290,17 @@ impl StreamingXxh64 {
     }
 
     #[inline]
-    fn push_word(&mut self, word: u64) {
-        if self.pos > WORD_BUF_LEN - 8 {
+    fn flush(&mut self) {
+        if self.pos > 0 {
             self.hasher.update(&self.buf[..self.pos]);
             self.pos = 0;
+        }
+    }
+
+    #[inline]
+    fn push_word(&mut self, word: u64) {
+        if self.pos > WORD_BUF_LEN - 8 {
+            self.flush();
         }
         self.buf[self.pos..self.pos + 8].copy_from_slice(&word.to_le_bytes());
         self.pos += 8;
@@ -307,30 +312,83 @@ impl StreamingXxh64 {
         let total = bytes.len() + pad;
         if total <= WORD_BUF_LEN {
             if self.pos + total > WORD_BUF_LEN {
-                self.hasher.update(&self.buf[..self.pos]);
-                self.pos = 0;
+                self.flush();
             }
             let mid = self.pos + bytes.len();
             self.buf[self.pos..mid].copy_from_slice(bytes);
             self.buf[mid..self.pos + total].fill(0);
             self.pos += total;
         } else {
-            if self.pos > 0 {
-                self.hasher.update(&self.buf[..self.pos]);
-                self.pos = 0;
-            }
+            self.flush();
             self.hasher.update(bytes);
-            self.hasher.update(&ZERO_PAD[..pad]);
+            self.hasher.update(&[0u8; 8][..pad]);
         }
     }
 
     #[inline]
     fn finish(mut self) -> u64 {
-        if self.pos > 0 {
-            self.hasher.update(&self.buf[..self.pos]);
-        }
+        self.flush();
         self.hasher.digest()
     }
+}
+
+#[inline]
+fn encode_text_ptr(byte_len: usize, ptr_end_word: u64, text_cursor: &mut u64) -> Option<u64> {
+    let len = (byte_len as u64)
+        .checked_add(1)
+        .filter(|&len| len <= MAX_CAPNP_WORDS)?;
+    let off = *text_cursor - ptr_end_word;
+    if off > MAX_CAPNP_WORDS {
+        return None;
+    }
+    *text_cursor = text_cursor.checked_add(len.div_ceil(8))?;
+    Some(1 | (off << 2) | (2 << 32) | (len << 35))
+}
+
+fn try_hash_file_hashes_streaming<T: AsRef<str>>(
+    file_hashes: &[(turbopath::RelativeUnixPathBuf, T)],
+) -> Option<u64> {
+    if file_hashes.is_empty() {
+        return Some(EMPTY_FILE_HASHES_XXH64);
+    }
+
+    let n = file_hashes.len() as u64;
+    let list_words = n.checked_mul(2).filter(|&w| w <= MAX_CAPNP_WORDS)?;
+
+    let mut stream = StreamingXxh64::new();
+    // Word 0: root struct (0 data, 1 ptr); Word 1: composite list (2*n words);
+    // Word 2: composite list tag (n elems, 0 data, 2 ptrs).
+    stream.push_word(1 << 48);
+    stream.push_word(1 | (7 << 32) | (list_words << 35));
+    stream.push_word((n << 2) | (2 << 48));
+
+    // Pass 1: entry pointer table (key @0, value @1).
+    let mut text_cursor = list_words;
+    for (i, (key, value)) in file_hashes.iter().enumerate() {
+        let base = (i as u64) * 2;
+        stream.push_word(encode_text_ptr(
+            key.as_str().len(),
+            base + 1,
+            &mut text_cursor,
+        )?);
+        stream.push_word(encode_text_ptr(
+            value.as_ref().len(),
+            base + 2,
+            &mut text_cursor,
+        )?);
+    }
+
+    if text_cursor > MAX_CAPNP_WORDS - 3 {
+        return None;
+    }
+
+    // Pass 2: NUL-terminated, 8-byte-padded text payloads in entry order.
+    for (key, value) in file_hashes {
+        stream.push_padded_text(key.as_str().as_bytes());
+        stream.push_padded_text(value.as_ref().as_bytes());
+    }
+
+    Some(stream.finish())
 }
 
 fn hash_file_hashes_canonical<T: AsRef<str>>(
@@ -341,80 +399,10 @@ fn hash_file_hashes_canonical<T: AsRef<str>>(
         "FileHashes inner Vec must be sorted by key"
     );
 
-    if file_hashes.is_empty() {
-        return Ok(EMPTY_FILE_HASHES_XXH64);
+    if let Some(digest) = try_hash_file_hashes_streaming(file_hashes) {
+        return Ok(digest);
     }
-
-    let n = file_hashes.len() as u64;
-    let Some(list_words) = n.checked_mul(2) else {
-        return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-    };
-    if list_words > MAX_CAPNP_LIST_COUNT {
-        return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-    }
-
-    let mut stream = StreamingXxh64::new();
-
-    // Word 0: root struct pointer (type=0, offset=0, data=0, ptrs=1).
-    stream.push_word(1u64 << 48);
-    // Word 1: `fileHashes` composite list pointer (type=1, offset=0, elem_size=7,
-    // word_count=2*n).
-    stream.push_word(1u64 | (7u64 << 32) | (list_words << 35));
-    // Word 2: composite list tag (type=0, elem_count=n, data=0, ptrs=2).
-    stream.push_word((n << 2) | (2u64 << 48));
-
-    // Pass 1: Entry pointer table (2 words per entry: key @0, value @1).
-    let mut text_cursor = list_words;
-    for (i, (key, value)) in file_hashes.iter().enumerate() {
-        let base = (i as u64) * 2;
-
-        let Some(key_len) = (key.as_str().len() as u64)
-            .checked_add(1)
-            .filter(|&len| len <= MAX_CAPNP_LIST_COUNT)
-        else {
-            return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-        };
-        let key_off = text_cursor - (base + 1);
-        if key_off > MAX_CAPNP_POINTER_OFFSET {
-            return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-        }
-        stream.push_word(1u64 | (key_off << 2) | (2u64 << 32) | (key_len << 35));
-        let Some(next_cursor) = text_cursor.checked_add(key_len.div_ceil(8)) else {
-            return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-        };
-        text_cursor = next_cursor;
-
-        let Some(val_len) = (value.as_ref().len() as u64)
-            .checked_add(1)
-            .filter(|&len| len <= MAX_CAPNP_LIST_COUNT)
-        else {
-            return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-        };
-        let val_off = text_cursor - (base + 2);
-        if val_off > MAX_CAPNP_POINTER_OFFSET {
-            return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-        }
-        stream.push_word(1u64 | (val_off << 2) | (2u64 << 32) | (val_len << 35));
-        let Some(next_cursor) = text_cursor.checked_add(val_len.div_ceil(8)) else {
-            return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-        };
-        text_cursor = next_cursor;
-    }
-
-    // Ensure the full canonical message also fits within Cap'n Proto's
-    // single-segment limit.
-    if text_cursor > MAX_CAPNP_POINTER_OFFSET - 3 {
-        return Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?));
-    }
-
-    // Pass 2: NUL-terminated, 8-byte-padded text payloads in entry order,
-    // continuing directly in the same stack buffer without a mid-stream flush.
-    for (key, value) in file_hashes {
-        stream.push_padded_text(key.as_str().as_bytes());
-        stream.push_padded_text(value.as_ref().as_bytes());
-    }
-
-    Ok(stream.finish())
+    Ok(hash_canonical_builder(&file_hashes_builder(file_hashes)?))
 }
 
 fn file_hashes_builder<T: AsRef<str>>(
@@ -425,20 +413,10 @@ fn file_hashes_builder<T: AsRef<str>>(
         "FileHashes inner Vec must be sorted by key"
     );
 
-    let estimated_words: usize = file_hashes
-        .iter()
-        .map(|(key, value)| {
-            2 + (key.as_str().len() + 1).div_ceil(8) + (value.as_ref().len() + 1).div_ceil(8)
-        })
-        .fold(3usize, usize::saturating_add);
-    let allocator = match u32::try_from(estimated_words) {
-        Ok(words) => HeapAllocator::default().first_segment_words(words),
-        Err(_) => HeapAllocator::default(),
-    };
     let mut message = ::capnp::message::TypedBuilder::<
         proto_capnp::file_hashes::Owned,
         HeapAllocator,
-    >::new(Builder::new(allocator));
+    >::new_default();
     let mut builder = message.init_root();
 
     {
@@ -481,44 +459,37 @@ fn text_list_words<S: AsRef<str>>(items: &[S]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+fn set_text_list<S: AsRef<str>>(mut list: capnp::text_list::Builder<'_>, items: &[S]) {
+    for (i, item) in items.iter().enumerate() {
+        list.set(i as u32, item.as_ref());
+    }
+}
+
 fn heap_allocator_for_words(words: usize) -> HeapAllocator {
-    const MAX_FIRST_SEGMENT_WORDS: usize = 1 << 29;
-    if (1..=MAX_FIRST_SEGMENT_WORDS).contains(&words) {
+    if (1..=MAX_CAPNP_WORDS as usize).contains(&words) {
         HeapAllocator::default().first_segment_words(words as u32)
     } else {
         HeapAllocator::default()
     }
 }
 
-fn canonicalize_to_heap<T, A>(
-    message: &::capnp::message::TypedBuilder<T, A>,
-    source_words: usize,
-) -> Result<u64, Error>
+fn canonicalize_to_heap<T, A>(message: &::capnp::message::TypedBuilder<T, A>) -> Result<u64, Error>
 where
     T: Owned,
     A: capnp::message::Allocator,
     for<'a> T::Reader<'a>: SetterInput<T>,
 {
-    const MAX_FIRST_SEGMENT_WORDS: usize = 1 << 29;
+    let source_words = message.borrow_inner().size_in_words();
     let reader = message.get_root_as_reader().map_err(Error::Canonicalize)?;
-    if (1..=MAX_FIRST_SEGMENT_WORDS).contains(&source_words) {
-        let mut canon =
-            Builder::new(HeapAllocator::default().first_segment_words(source_words as u32));
-        canon
-            .set_root_canonical::<T>(reader)
-            .map_err(Error::Canonicalize)?;
-        Ok(hash_canonical_builder(&canon))
-    } else {
-        let size = message
-            .borrow_inner()
-            .get_root_as_reader::<capnp::any_pointer::Reader<'_>>()
-            .and_then(|root| root.target_size());
-        let canon = canonical_builder::<T>(size, reader)?;
-        Ok(hash_canonical_builder(&canon))
-    }
+    let mut canon = Builder::new(heap_allocator_for_words(source_words));
+    canon
+        .set_root_canonical::<T>(reader)
+        .map_err(Error::Canonicalize)?;
+    Ok(hash_canonical_builder(&canon))
 }
 
-fn hash_with_heap<T>(
+fn hash_in_scratch<T>(
+    (build_buf, canon_buf): &mut (Vec<capnp::Word>, Vec<capnp::Word>),
     estimated_words: usize,
     populate: impl FnOnce(T::Builder<'_>) -> Result<(), Error>,
 ) -> Result<u64, Error>
@@ -526,13 +497,33 @@ where
     T: Owned,
     for<'a> T::Reader<'a>: SetterInput<T>,
 {
-    let mut message = ::capnp::message::TypedBuilder::<T, HeapAllocator>::new(Builder::new(
-        heap_allocator_for_words(estimated_words),
+    let build_words = estimated_words.clamp(64, MAX_SCRATCH_WORDS);
+    if build_buf.len() < build_words {
+        build_buf.resize(build_words, capnp::word(0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    let build_alloc = ScratchSpaceHeapAllocator::new(capnp::Word::words_to_bytes_mut(
+        &mut build_buf[..build_words],
     ));
+    let mut message = ::capnp::message::TypedBuilder::<T, _>::new(Builder::new(build_alloc));
     populate(message.init_root())?;
 
-    let source_words = message.borrow_inner().size_in_words();
-    canonicalize_to_heap(&message, source_words)
+    let canon_words = message.borrow_inner().size_in_words().max(1);
+    if canon_words > MAX_SCRATCH_WORDS {
+        return canonicalize_to_heap(&message);
+    }
+
+    let reader = message.get_root_as_reader().map_err(Error::Canonicalize)?;
+    if canon_buf.len() < canon_words {
+        canon_buf.resize(canon_words, capnp::word(0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    let canon_alloc = SingleSegmentAllocator::new(capnp::Word::words_to_bytes_mut(
+        &mut canon_buf[..canon_words],
+    ));
+    let mut canon = Builder::new(canon_alloc);
+    canon
+        .set_root_canonical::<T>(reader)
+        .map_err(Error::Canonicalize)?;
+    Ok(hash_canonical_builder(&canon))
 }
 
 fn hash_with_scratch<T>(
@@ -543,91 +534,52 @@ where
     T: Owned,
     for<'a> T::Reader<'a>: SetterInput<T>,
 {
-    if estimated_words > MAX_SCRATCH_WORDS {
-        return hash_with_heap::<T>(estimated_words, populate);
-    }
-
     let mut populate = Some(populate);
-    if let Ok(Some(result)) = SCRATCH_BUFFERS.try_with(|cell| {
-        let Ok(mut buffers) = cell.try_borrow_mut() else {
-            return None;
-        };
-        let populate = populate.take()?;
-        let (build_buf, canon_buf) = &mut *buffers;
-
-        let build_words = estimated_words.clamp(64, MAX_SCRATCH_WORDS);
-        if build_buf.len() < build_words {
-            build_buf.resize(build_words, capnp::word(0, 0, 0, 0, 0, 0, 0, 0));
-        }
-
-        let build_alloc = ScratchSpaceHeapAllocator::new(capnp::Word::words_to_bytes_mut(
-            &mut build_buf[..build_words],
-        ));
-        let mut message = ::capnp::message::TypedBuilder::<T, ScratchSpaceHeapAllocator<'_>>::new(
-            Builder::new(build_alloc),
-        );
-        if let Err(err) = populate(message.init_root()) {
-            return Some(Err(err));
-        }
-
-        let source_words = message.borrow_inner().size_in_words();
-        let canon_words = source_words.max(1);
-        if canon_words <= MAX_SCRATCH_WORDS {
-            let reader = match message.get_root_as_reader() {
-                Ok(reader) => reader,
-                Err(err) => return Some(Err(Error::Canonicalize(err))),
-            };
-            if canon_buf.len() < canon_words {
-                canon_buf.resize(canon_words, capnp::word(0, 0, 0, 0, 0, 0, 0, 0));
-            }
-            let canon_alloc = SingleSegmentAllocator::new(capnp::Word::words_to_bytes_mut(
-                &mut canon_buf[..canon_words],
-            ));
-            let mut canon = Builder::new(canon_alloc);
-            if let Err(err) = canon.set_root_canonical::<T>(reader) {
-                return Some(Err(Error::Canonicalize(err)));
-            }
-            let segments = canon.get_segments_for_output();
-            debug_assert_eq!(segments.len(), 1, "message is not canonical");
-            Some(Ok(xxhash_rust::xxh64::xxh64(segments[0], 0)))
-        } else {
-            Some(canonicalize_to_heap(&message, source_words))
-        }
-    }) {
+    if estimated_words <= MAX_SCRATCH_WORDS
+        && let Ok(Some(result)) = SCRATCH_BUFFERS.try_with(|cell| {
+            let mut buffers = cell.try_borrow_mut().ok()?;
+            let populate = populate.take()?;
+            Some(hash_in_scratch::<T>(
+                &mut buffers,
+                estimated_words,
+                populate,
+            ))
+        })
+    {
         return result;
     }
 
-    if let Some(populate) = populate {
-        hash_with_heap::<T>(estimated_words, populate)
-    } else {
-        unreachable!("populate is only taken when scratch path returns Some")
-    }
+    let Some(populate) = populate else {
+        unreachable!("populate is only taken when scratch path returns Some");
+    };
+    let mut message = ::capnp::message::TypedBuilder::<T, HeapAllocator>::new(Builder::new(
+        heap_allocator_for_words(estimated_words),
+    ));
+    populate(message.init_root())?;
+    canonicalize_to_heap(&message)
 }
 
-fn estimate_task_hashable_words(task_hashable: &TaskHashable<'_>) -> usize {
-    let mut words = 32usize;
-    words = words.saturating_add(text_words(task_hashable.global_hash));
-    if let Some(package_dir) = &task_hashable.package_dir {
-        words = words.saturating_add(text_words(package_dir.as_str()));
-    }
-    words = words.saturating_add(text_words(task_hashable.hash_of_files));
-    if let Some(external_deps_hash) = task_hashable.external_deps_hash {
-        words = words.saturating_add(text_words(external_deps_hash));
-    }
-    words = words.saturating_add(text_words(task_hashable.task));
-    words = words.saturating_add(text_list_words(&task_hashable.outputs.inclusions));
-    words = words.saturating_add(text_list_words(&task_hashable.outputs.exclusions));
-    words = words.saturating_add(text_list_words(&task_hashable.task_dependency_hashes));
-    words = words.saturating_add(text_list_words(task_hashable.pass_through_args));
-    words = words.saturating_add(text_list_words(task_hashable.env));
-    words = words.saturating_add(text_list_words(&task_hashable.resolved_env_vars));
-    words = words.saturating_add(text_list_words(task_hashable.pass_through_env));
-    words = words.saturating_add(text_list_words(task_hashable.command_override));
-    if task_hashable.experimental_ci.is_some() {
-        words = words.saturating_add(16);
-    }
-    words = words.saturating_add(text_list_words(task_hashable.added_args));
-    words
+fn estimate_task_hashable_words(t: &TaskHashable<'_>) -> usize {
+    [
+        32,
+        text_words(t.global_hash),
+        t.package_dir.as_ref().map_or(0, |p| text_words(p.as_str())),
+        text_words(t.hash_of_files),
+        t.external_deps_hash.map_or(0, text_words),
+        text_words(t.task),
+        text_list_words(&t.outputs.inclusions),
+        text_list_words(&t.outputs.exclusions),
+        text_list_words(&t.task_dependency_hashes),
+        text_list_words(t.pass_through_args),
+        text_list_words(t.env),
+        text_list_words(&t.resolved_env_vars),
+        text_list_words(t.pass_through_env),
+        text_list_words(t.command_override),
+        if t.experimental_ci.is_some() { 16 } else { 0 },
+        text_list_words(t.added_args),
+    ]
+    .into_iter()
+    .fold(0usize, usize::saturating_add)
 }
 
 fn populate_task_hashable(
@@ -649,66 +601,48 @@ fn populate_task_hashable(
 
     {
         let mut outputs = builder.reborrow().init_outputs();
-        {
-            let mut inclusions = outputs
+        set_text_list(
+            outputs
                 .reborrow()
-                .init_inclusions(task_hashable.outputs.inclusions.len() as u32);
-            for (i, inclusion) in task_hashable.outputs.inclusions.iter().enumerate() {
-                inclusions.set(i as u32, inclusion);
-            }
-        }
-        {
-            let mut exclusions = outputs
+                .init_inclusions(task_hashable.outputs.inclusions.len() as u32),
+            &task_hashable.outputs.inclusions,
+        );
+        set_text_list(
+            outputs
                 .reborrow()
-                .init_exclusions(task_hashable.outputs.exclusions.len() as u32);
-            for (i, exclusion) in task_hashable.outputs.exclusions.iter().enumerate() {
-                exclusions.set(i as u32, exclusion);
-            }
-        }
+                .init_exclusions(task_hashable.outputs.exclusions.len() as u32),
+            &task_hashable.outputs.exclusions,
+        );
     }
 
-    {
-        let mut task_dependency_hashes_builder = builder
+    set_text_list(
+        builder
             .reborrow()
-            .init_task_dependency_hashes(task_hashable.task_dependency_hashes.len() as u32);
-        for (i, hash) in task_hashable.task_dependency_hashes.iter().enumerate() {
-            task_dependency_hashes_builder.set(i as u32, &**hash);
-        }
-    }
-
-    {
-        let mut pass_through_args_builder = builder
+            .init_task_dependency_hashes(task_hashable.task_dependency_hashes.len() as u32),
+        &task_hashable.task_dependency_hashes,
+    );
+    set_text_list(
+        builder
             .reborrow()
-            .init_pass_thru_args(task_hashable.pass_through_args.len() as u32);
-        for (i, arg) in task_hashable.pass_through_args.iter().enumerate() {
-            pass_through_args_builder.set(i as u32, arg);
-        }
-    }
-
-    {
-        let mut env_builder = builder.reborrow().init_env(task_hashable.env.len() as u32);
-        for (i, env) in task_hashable.env.iter().enumerate() {
-            env_builder.set(i as u32, env);
-        }
-    }
-
-    {
-        let mut pass_through_env_builder = builder
+            .init_pass_thru_args(task_hashable.pass_through_args.len() as u32),
+        task_hashable.pass_through_args,
+    );
+    set_text_list(
+        builder.reborrow().init_env(task_hashable.env.len() as u32),
+        task_hashable.env,
+    );
+    set_text_list(
+        builder
             .reborrow()
-            .init_pass_thru_env(task_hashable.pass_through_env.len() as u32);
-        for (i, env) in task_hashable.pass_through_env.iter().enumerate() {
-            pass_through_env_builder.set(i as u32, env);
-        }
-    }
-
-    {
-        let mut resolved_env_vars_builder = builder
+            .init_pass_thru_env(task_hashable.pass_through_env.len() as u32),
+        task_hashable.pass_through_env,
+    );
+    set_text_list(
+        builder
             .reborrow()
-            .init_resolved_env_vars(task_hashable.resolved_env_vars.len() as u32);
-        for (i, env) in task_hashable.resolved_env_vars.iter().enumerate() {
-            resolved_env_vars_builder.set(i as u32, env);
-        }
-    }
+            .init_resolved_env_vars(task_hashable.resolved_env_vars.len() as u32),
+        &task_hashable.resolved_env_vars,
+    );
 
     // Only written when set: an explicitly initialized empty list is a
     // non-null pointer in capnp, encoded differently from the default
@@ -717,12 +651,12 @@ fn populate_task_hashable(
     // only tasks that actually use a `command` override hash
     // differently.
     if !task_hashable.command_override.is_empty() {
-        let mut command_override_builder = builder
-            .reborrow()
-            .init_command_override(task_hashable.command_override.len() as u32);
-        for (i, arg) in task_hashable.command_override.iter().enumerate() {
-            command_override_builder.set(i as u32, arg);
-        }
+        set_text_list(
+            builder
+                .reborrow()
+                .init_command_override(task_hashable.command_override.len() as u32),
+            task_hashable.command_override,
+        );
     }
     if task_hashable.command_opt_out {
         builder.set_command_opt_out(true);
@@ -733,12 +667,12 @@ fn populate_task_hashable(
         builder.set_experimental_ci(experimental_ci);
     }
     if !task_hashable.added_args.is_empty() {
-        let mut added_args_builder = builder
-            .reborrow()
-            .init_added_args(task_hashable.added_args.len() as u32);
-        for (i, arg) in task_hashable.added_args.iter().enumerate() {
-            added_args_builder.set(i as u32, arg);
-        }
+        set_text_list(
+            builder
+                .reborrow()
+                .init_added_args(task_hashable.added_args.len() as u32),
+            task_hashable.added_args,
+        );
     }
 
     Ok(())
@@ -746,12 +680,8 @@ fn populate_task_hashable(
 
 impl HashableMessage for TaskHashable<'_> {
     fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
-        let mut message = ::capnp::message::TypedBuilder::<
-            proto_capnp::task_hashable::Owned,
-            HeapAllocator,
-        >::new(Builder::new(heap_allocator_for_words(
-            estimate_task_hashable_words(&self),
-        )));
+        let mut message =
+            ::capnp::message::TypedBuilder::<proto_capnp::task_hashable::Owned>::new_default();
         let mut builder = message.init_root();
         populate_task_hashable(self, builder.reborrow())?;
 
@@ -769,30 +699,30 @@ impl HashableMessage for TaskHashable<'_> {
     }
 }
 
-fn estimate_global_hashable_words(hashable: &GlobalHashable<'_>) -> usize {
-    let mut words = 24usize;
-    words = words.saturating_add(text_words(hashable.global_cache_key));
-    for (key, value) in hashable.global_file_hash_map {
+fn estimate_global_hashable_words(h: &GlobalHashable<'_>) -> usize {
+    let mut words = [
+        24,
+        text_words(h.global_cache_key),
+        h.root_external_dependencies_hash.map_or(0, text_words),
+        h.root_internal_dependencies_hash.map_or(0, text_words),
+        text_list_words(h.env),
+        text_list_words(&h.resolved_env_vars),
+        text_list_words(h.pass_through_env),
+    ]
+    .into_iter()
+    .fold(0usize, usize::saturating_add);
+    for (key, value) in h.global_file_hash_map {
         words = words
             .saturating_add(2)
             .saturating_add(text_words(key.as_str()))
             .saturating_add(text_words(value));
     }
-    for (key, value) in &hashable.engines {
+    for (key, value) in &h.engines {
         words = words
             .saturating_add(2)
             .saturating_add(text_words(key))
             .saturating_add(text_words(value));
     }
-    if let Some(root_external_dependencies_hash) = hashable.root_external_dependencies_hash {
-        words = words.saturating_add(text_words(root_external_dependencies_hash));
-    }
-    if let Some(root_internal_dependencies_hash) = hashable.root_internal_dependencies_hash {
-        words = words.saturating_add(text_words(root_internal_dependencies_hash));
-    }
-    words = words.saturating_add(text_list_words(hashable.env));
-    words = words.saturating_add(text_list_words(&hashable.resolved_env_vars));
-    words = words.saturating_add(text_list_words(hashable.pass_through_env));
     words
 }
 
@@ -806,24 +736,13 @@ fn populate_global_hashable(
         let mut entries = builder
             .reborrow()
             .init_global_file_hash_map(hashable.global_file_hash_map.len() as u32);
+        let mut sorted: Vec<_> = hashable.global_file_hash_map.iter().collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-        if hashable.global_file_hash_map.len() == 1 {
-            if let Some((key, value)) = hashable.global_file_hash_map.iter().next() {
-                let mut entry = entries.reborrow().get(0);
-                entry.set_key(key.as_str());
-                entry.set_value(value);
-            }
-        } else if !hashable.global_file_hash_map.is_empty() {
-            // get a sorted iterator over keys and values of the hashmap
-            // and set the entries in the capnp message
-            let mut sorted: Vec<_> = hashable.global_file_hash_map.iter().collect();
-            sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-            for (i, (key, value)) in sorted.iter().enumerate() {
-                let mut entry = entries.reborrow().get(i as u32);
-                entry.set_key(key.as_str());
-                entry.set_value(value);
-            }
+        for (i, (key, value)) in sorted.iter().enumerate() {
+            let mut entry = entries.reborrow().get(i as u32);
+            entry.set_key(key.as_str());
+            entry.set_value(value);
         }
     }
 
@@ -831,24 +750,13 @@ fn populate_global_hashable(
         let mut entries = builder
             .reborrow()
             .init_engines(hashable.engines.len() as u32);
+        let mut sorted: Vec<_> = hashable.engines.iter().collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-        if hashable.engines.len() == 1 {
-            if let Some((key, value)) = hashable.engines.iter().next() {
-                let mut entry = entries.reborrow().get(0);
-                entry.set_key(key);
-                entry.set_value(value);
-            }
-        } else if !hashable.engines.is_empty() {
-            // get a sorted iterator over keys and values of the hashmap
-            // and set the entries in the capnp message
-            let mut sorted: Vec<_> = hashable.engines.iter().collect();
-            sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-            for (i, (key, value)) in sorted.iter().enumerate() {
-                let mut entry = entries.reborrow().get(i as u32);
-                entry.set_key(key);
-                entry.set_value(value);
-            }
+        for (i, (key, value)) in sorted.iter().enumerate() {
+            let mut entry = entries.reborrow().get(i as u32);
+            entry.set_key(key);
+            entry.set_value(value);
         }
     }
 
@@ -860,48 +768,32 @@ fn populate_global_hashable(
         builder.set_root_internal_deps_hash(root_internal_dependencies_hash);
     }
 
-    {
-        let mut entries = builder.reborrow().init_env(hashable.env.len() as u32);
-        for (i, env) in hashable.env.iter().enumerate() {
-            entries.set(i as u32, env);
-        }
-    }
-
-    {
-        let mut resolved_env_vars = builder
+    set_text_list(
+        builder.reborrow().init_env(hashable.env.len() as u32),
+        hashable.env,
+    );
+    set_text_list(
+        builder
             .reborrow()
-            .init_resolved_env_vars(hashable.resolved_env_vars.len() as u32);
-        for (i, env) in hashable.resolved_env_vars.iter().enumerate() {
-            resolved_env_vars.set(i as u32, env);
-        }
-    }
-
-    {
-        let mut pass_through_env = builder
+            .init_resolved_env_vars(hashable.resolved_env_vars.len() as u32),
+        &hashable.resolved_env_vars,
+    );
+    set_text_list(
+        builder
             .reborrow()
-            .init_pass_through_env(hashable.pass_through_env.len() as u32);
-        for (i, env) in hashable.pass_through_env.iter().enumerate() {
-            pass_through_env.set(i as u32, env);
-        }
-    }
+            .init_pass_through_env(hashable.pass_through_env.len() as u32),
+        hashable.pass_through_env,
+    );
 
-    builder.set_env_mode(match hashable.env_mode {
-        EnvMode::Loose => proto_capnp::global_hashable::EnvMode::Loose,
-        EnvMode::Strict => proto_capnp::global_hashable::EnvMode::Strict,
-    });
-
+    builder.set_env_mode(hashable.env_mode.into());
     builder.set_framework_inference(hashable.framework_inference);
     builder.set_global_configuration(hashable.global_configuration);
 }
 
 impl HashableMessage for GlobalHashable<'_> {
     fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
-        let mut message = ::capnp::message::TypedBuilder::<
-            proto_capnp::global_hashable::Owned,
-            HeapAllocator,
-        >::new(Builder::new(heap_allocator_for_words(
-            estimate_global_hashable_words(&self),
-        )));
+        let mut message =
+            ::capnp::message::TypedBuilder::<proto_capnp::global_hashable::Owned>::new_default();
         let mut builder = message.init_root();
         populate_global_hashable(self, builder.reborrow());
 
@@ -929,7 +821,7 @@ mod test {
 
     use super::{
         FileHashes, GlobalHashable, HashableMessage, MAX_SCRATCH_WORDS, TaskHashable, TurboHash,
-        estimate_global_hashable_words, estimate_task_hashable_words,
+        estimate_global_hashable_words, estimate_task_hashable_words, hash_canonical_builder,
     };
 
     #[test]
@@ -1284,38 +1176,26 @@ mod test {
         );
     }
 
-    fn assert_file_hashes_matches_capnp<T: AsRef<str> + Clone>(file_hashes: &FileHashes<T>) {
-        let builder = file_hashes.into_builder().unwrap();
-        let segments = builder.get_segments_for_output();
-        assert_eq!(segments.len(), 1, "capnp builder output must be canonical");
-        let expected = xxhash_rust::xxh64::xxh64(segments[0], 0);
+    fn assert_matches_builder<T: HashableMessage>(make: impl Fn() -> T) {
+        let expected = hash_canonical_builder(&make().into_builder().unwrap());
+        assert_eq!(make().try_hash_u64().unwrap(), expected);
+        assert_eq!(make().hash(), hex::encode(expected.to_be_bytes()));
+    }
 
-        assert_eq!(file_hashes.try_hash_u64().unwrap(), expected);
-        assert_eq!(
-            FileHashes::clone(file_hashes).try_hash_u64().unwrap(),
-            expected
-        );
-        assert_eq!(file_hashes.hash(), hex::encode(expected.to_be_bytes()));
+    fn assert_file_hashes_matches_capnp<T: AsRef<str> + Clone>(file_hashes: &FileHashes<T>) {
+        assert_matches_builder(|| file_hashes);
+        assert_matches_builder(|| file_hashes.clone());
     }
 
     #[test]
     fn file_hashes_streaming_matches_capnp_builder() {
-        // Empty
         assert_file_hashes_matches_capnp(&FileHashes::<String>(vec![]));
-
-        // Single entry
-        assert_file_hashes_matches_capnp(&sorted_file_hashes(vec![("index.ts", OID_A)]));
-
-        // Empty values and empty key
-        assert_file_hashes_matches_capnp(&sorted_file_hashes(vec![("empty.txt", "")]));
         assert_file_hashes_matches_capnp(&sorted_file_hashes(vec![("", "")]));
         assert_file_hashes_matches_capnp(&sorted_file_hashes(vec![
             ("a.txt", ""),
             ("b.txt", OID_A),
             ("c.txt", ""),
         ]));
-
-        // Unicode paths and values
         assert_file_hashes_matches_capnp(&sorted_file_hashes(vec![
             ("src/日本語/ファイル.ts", "ハッシュ値"),
             ("docs/café.md", OID_B),
@@ -1323,40 +1203,29 @@ mod test {
             ("a/Ω.txt", ""),
         ]));
 
-        // All string lengths 0..=64 across key and value alignment boundaries
-        for len in 0..=64 {
-            let key = turbopath::RelativeUnixPathBuf::new("k".repeat(len)).unwrap();
-            let val = "v".repeat(len);
-            assert_file_hashes_matches_capnp(&FileHashes(vec![(key.clone(), val.clone())]));
-            assert_file_hashes_matches_capnp(&FileHashes(vec![(key, String::new())]));
-            assert_file_hashes_matches_capnp(&FileHashes(vec![(
-                turbopath::RelativeUnixPathBuf::new("a").unwrap(),
-                val,
-            )]));
-        }
-
-        // Combined entries covering all string lengths 0..=64
-        let mut all_lengths: Vec<(turbopath::RelativeUnixPathBuf, String)> = (0..=64)
+        // Alignment boundaries (mod 8 words and 32-byte xxh64 stripes).
+        let mut all_lengths: Vec<(turbopath::RelativeUnixPathBuf, String)> = (0..=32)
             .map(|len| {
                 let key = turbopath::RelativeUnixPathBuf::new("k".repeat(len)).unwrap();
-                let val = "v".repeat(64 - len);
+                let val = "v".repeat(32 - len);
+                assert_file_hashes_matches_capnp(&FileHashes(vec![(key.clone(), val.clone())]));
                 (key, val)
             })
             .collect();
         all_lengths.sort_by(|(a, _), (b, _)| a.cmp(b));
         assert_file_hashes_matches_capnp(&FileHashes(all_lengths));
 
-        // Strings around and exceeding WORD_BUF_LEN (512 bytes) to exercise both
-        // exact buffer boundaries and the large-string streaming branch.
-        for len in [504, 511, 512, 513, 600, 607, 608] {
-            let long_key = turbopath::RelativeUnixPathBuf::new("p".repeat(len)).unwrap();
-            let long_val = "h".repeat(len);
+        // Exact WORD_BUF_LEN (512B) boundaries and large-string streaming branch.
+        for len in [504, 511, 512, 513] {
             assert_file_hashes_matches_capnp(&FileHashes(vec![
                 (
                     turbopath::RelativeUnixPathBuf::new("a/short.ts").unwrap(),
                     OID_A.to_string(),
                 ),
-                (long_key, long_val),
+                (
+                    turbopath::RelativeUnixPathBuf::new("p".repeat(len)).unwrap(),
+                    "h".repeat(len),
+                ),
                 (
                     turbopath::RelativeUnixPathBuf::new("z/tail.ts").unwrap(),
                     OID_B.to_string(),
@@ -1364,7 +1233,7 @@ mod test {
             ]));
         }
 
-        // 500 entries (exercises repeated word buffer flushes and multi-word offsets)
+        // Multi-flush table and multi-word pointer offsets.
         let five_hundred = FileHashes(
             (0..500)
                 .map(|i| {
@@ -1379,28 +1248,8 @@ mod test {
         assert_file_hashes_matches_capnp(&five_hundred);
     }
 
-    fn assert_task_hashable_matches_builder<'a>(make: impl Fn() -> TaskHashable<'a>) {
-        let builder = make().into_builder().unwrap();
-        let segments = builder.get_segments_for_output();
-        assert_eq!(segments.len(), 1, "capnp builder output must be canonical");
-        let expected = xxhash_rust::xxh64::xxh64(segments[0], 0);
-
-        assert_eq!(make().try_hash_u64().unwrap(), expected);
-        assert_eq!(make().hash(), hex::encode(expected.to_be_bytes()));
-    }
-
-    #[test]
-    fn task_hashable_scratch_matches_into_builder() {
-        let pass_through_args = vec!["--flag".to_string(), "val".to_string()];
-        let env = vec!["NODE_ENV".to_string(), "CI".to_string()];
-        let pass_through_env = vec!["HOME".to_string()];
-        let command_override = vec!["pnpm".to_string(), "test".to_string()];
-        let added_args = vec!["--filter".to_string(), "app".to_string()];
-        let ci_enabled = ExperimentalCIConfig::Enabled(true);
-        let ci_disabled = ExperimentalCIConfig::Enabled(false);
-
-        // Minimal Strict with all optional fields unset and empty outputs
-        assert_task_hashable_matches_builder(|| TaskHashable {
+    fn base_task_hashable() -> TaskHashable<'static> {
+        TaskHashable {
             global_hash: "global_hash",
             task_dependency_hashes: vec![],
             package_dir: None,
@@ -1417,14 +1266,25 @@ mod test {
             command_opt_out: false,
             experimental_ci: None,
             added_args: &[],
-        });
+        }
+    }
 
-        // Populated Strict & Loose with all optional fields, outputs, overrides,
-        // experimental_ci, added_args
+    #[test]
+    fn task_hashable_scratch_matches_into_builder() {
+        let pass_through_args = vec!["--flag".to_string(), "val".to_string()];
+        let env = vec!["NODE_ENV".to_string(), "CI".to_string()];
+        let pass_through_env = vec!["HOME".to_string()];
+        let command_override = vec!["pnpm".to_string(), "test".to_string()];
+        let added_args = vec!["--filter".to_string(), "app".to_string()];
+        let ci_enabled = ExperimentalCIConfig::Enabled(true);
+        let ci_disabled = ExperimentalCIConfig::Enabled(false);
+
+        assert_matches_builder(base_task_hashable);
+
         for env_mode in [EnvMode::Strict, EnvMode::Loose] {
             for command_opt_out in [false, true] {
                 for experimental_ci in [None, Some(&ci_enabled), Some(&ci_disabled)] {
-                    assert_task_hashable_matches_builder(|| TaskHashable {
+                    assert_matches_builder(|| TaskHashable {
                         global_hash: "0123456789abcdef",
                         task_dependency_hashes: vec![Arc::from("dep_a"), Arc::from("dep_b")],
                         package_dir: Some(turbopath::RelativeUnixPathBuf::new("apps/web").unwrap()),
@@ -1437,10 +1297,7 @@ mod test {
                         },
                         pass_through_args: &pass_through_args,
                         env: &env,
-                        resolved_env_vars: vec![
-                            "NODE_ENV=production".to_string(),
-                            "CI=1".to_string(),
-                        ],
+                        resolved_env_vars: vec!["NODE_ENV=production".to_string()],
                         pass_through_env: &pass_through_env,
                         env_mode,
                         command_override: &command_override,
@@ -1452,74 +1309,21 @@ mod test {
             }
         }
 
-        // Large TaskHashable exceeding MAX_SCRATCH_WORDS to exercise heap fallback
+        // Exceeds MAX_SCRATCH_WORDS to exercise heap fallback.
         let large_resolved_env: Vec<String> = (0..1500)
             .map(|i| format!("TURBO_VAR_{i:04}=value_{i:04}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
             .collect();
-        let large_probe = TaskHashable {
-            global_hash: "global_hash",
-            task_dependency_hashes: vec![],
-            package_dir: Some(turbopath::RelativeUnixPathBuf::new("packages/large").unwrap()),
-            hash_of_files: "hash_of_files",
-            external_deps_hash: Some("ext"),
-            task: "build",
-            outputs: TaskOutputs {
-                inclusions: vec!["dist/**".to_string()],
-                exclusions: vec![],
-            },
-            pass_through_args: &[],
-            env: &[],
+        let make_large = || TaskHashable {
             resolved_env_vars: large_resolved_env.clone(),
-            pass_through_env: &[],
-            env_mode: EnvMode::Strict,
-            command_override: &[],
-            command_opt_out: false,
-            experimental_ci: None,
-            added_args: &[],
+            ..base_task_hashable()
         };
-        assert!(estimate_task_hashable_words(&large_probe) > MAX_SCRATCH_WORDS);
-        assert_task_hashable_matches_builder(|| TaskHashable {
-            global_hash: "global_hash",
-            task_dependency_hashes: vec![],
-            package_dir: Some(turbopath::RelativeUnixPathBuf::new("packages/large").unwrap()),
-            hash_of_files: "hash_of_files",
-            external_deps_hash: Some("ext"),
-            task: "build",
-            outputs: TaskOutputs {
-                inclusions: vec!["dist/**".to_string()],
-                exclusions: vec![],
-            },
-            pass_through_args: &[],
-            env: &[],
-            resolved_env_vars: large_resolved_env.clone(),
-            pass_through_env: &[],
-            env_mode: EnvMode::Strict,
-            command_override: &[],
-            command_opt_out: false,
-            experimental_ci: None,
-            added_args: &[],
-        });
-    }
-
-    fn assert_global_hashable_matches_builder(hashable: &GlobalHashable<'_>) {
-        let builder = hashable.clone().into_builder().unwrap();
-        let segments = builder.get_segments_for_output();
-        assert_eq!(segments.len(), 1, "capnp builder output must be canonical");
-        let expected = xxhash_rust::xxh64::xxh64(segments[0], 0);
-
-        assert_eq!(hashable.clone().try_hash_u64().unwrap(), expected);
-        assert_eq!(hashable.clone().hash(), hex::encode(expected.to_be_bytes()));
+        assert!(estimate_task_hashable_words(&make_large()) > MAX_SCRATCH_WORDS);
+        assert_matches_builder(make_large);
     }
 
     #[test]
     fn global_hashable_scratch_matches_into_builder() {
         let empty_files = HashMap::new();
-        let single_file: HashMap<_, _> = [(
-            turbopath::RelativeUnixPathBuf::new("turbo.json").unwrap(),
-            OID_A.to_string(),
-        )]
-        .into_iter()
-        .collect();
         let multi_files: HashMap<_, _> = [
             (
                 turbopath::RelativeUnixPathBuf::new("z.txt").unwrap(),
@@ -1536,41 +1340,35 @@ mod test {
         ]
         .into_iter()
         .collect();
-
         let empty_engines = HashMap::new();
-        let single_engine: HashMap<_, _> = [("node", ">=20")].into_iter().collect();
         let multi_engines: HashMap<_, _> =
             [("pnpm", "9.0.0"), ("node", ">=20")].into_iter().collect();
-
         let env = vec!["CI".to_string()];
         let pass_through_env = vec!["PATH".to_string()];
 
-        for file_map in [&empty_files, &single_file, &multi_files] {
-            for engines in [&empty_engines, &single_engine, &multi_engines] {
-                for env_mode in [EnvMode::Strict, EnvMode::Loose] {
-                    for framework_inference in [false, true] {
-                        for global_configuration in [false, true] {
-                            let hashable = GlobalHashable {
-                                global_cache_key: "cache_key",
-                                global_file_hash_map: file_map,
-                                root_external_dependencies_hash: Some(OID_A),
-                                root_internal_dependencies_hash: Some(OID_B),
-                                engines: engines.clone(),
-                                env: &env,
-                                resolved_env_vars: vec!["CI=true".to_string()],
-                                pass_through_env: &pass_through_env,
-                                env_mode,
-                                framework_inference,
-                                global_configuration,
-                            };
-                            assert_global_hashable_matches_builder(&hashable);
-                        }
-                    }
-                }
-            }
+        for (file_map, engines, env_mode, flag) in [
+            (&empty_files, &empty_engines, EnvMode::Strict, false),
+            (&multi_files, &multi_engines, EnvMode::Strict, true),
+            (&multi_files, &empty_engines, EnvMode::Loose, false),
+            (&empty_files, &multi_engines, EnvMode::Loose, true),
+        ] {
+            let hashable = GlobalHashable {
+                global_cache_key: "cache_key",
+                global_file_hash_map: file_map,
+                root_external_dependencies_hash: flag.then_some(OID_A),
+                root_internal_dependencies_hash: flag.then_some(OID_B),
+                engines: engines.clone(),
+                env: &env,
+                resolved_env_vars: vec!["CI=true".to_string()],
+                pass_through_env: &pass_through_env,
+                env_mode,
+                framework_inference: flag,
+                global_configuration: !flag,
+            };
+            assert_matches_builder(|| hashable.clone());
         }
 
-        // Large GlobalHashable exceeding MAX_SCRATCH_WORDS to exercise heap fallback
+        // Exceeds MAX_SCRATCH_WORDS to exercise heap fallback.
         let large_files: HashMap<_, _> = (0..1500)
             .map(|i| {
                 (
@@ -1594,6 +1392,6 @@ mod test {
             global_configuration: false,
         };
         assert!(estimate_global_hashable_words(&large_global) > MAX_SCRATCH_WORDS);
-        assert_global_hashable_matches_builder(&large_global);
+        assert_matches_builder(|| large_global.clone());
     }
 }

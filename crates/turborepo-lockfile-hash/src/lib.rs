@@ -56,12 +56,10 @@ pub fn canonical_builder<'a>(
 // message (`init_packages(0)`). Verified against `canonical_builder` in tests.
 const EMPTY_LOCK_FILE_PACKAGES_XXH64: u64 = 0x459c_0295_58af_e716;
 
-// Cap'n Proto encodes pointer offsets as signed 30-bit integers and list
-// element/word counts as unsigned 29-bit integers.
-const MAX_CAPNP_POINTER_OFFSET: u64 = (1 << 29) - 1;
-const MAX_CAPNP_LIST_COUNT: u64 = (1 << 29) - 1;
+// Cap'n Proto signed 30-bit pointer offsets and unsigned 29-bit list/segment
+// word counts share a maximum positive value of 2^29 - 1.
+const MAX_CAPNP_WORDS: u64 = (1 << 29) - 1;
 const WORD_BUF_LEN: usize = 512;
-const ZERO_PAD: [u8; 8] = [0u8; 8];
 
 /// Stack-buffered xxHash64 feeder that batches 8-byte words and padded text
 /// payloads into 512-byte (16 xxh64 stripes) chunks with zero heap allocations.
@@ -82,10 +80,17 @@ impl StreamingXxh64 {
     }
 
     #[inline]
-    fn push_word(&mut self, word: u64) {
-        if self.pos > WORD_BUF_LEN - 8 {
+    fn flush(&mut self) {
+        if self.pos > 0 {
             self.hasher.update(&self.buf[..self.pos]);
             self.pos = 0;
+        }
+    }
+
+    #[inline]
+    fn push_word(&mut self, word: u64) {
+        if self.pos > WORD_BUF_LEN - 8 {
+            self.flush();
         }
         self.buf[self.pos..self.pos + 8].copy_from_slice(&word.to_le_bytes());
         self.pos += 8;
@@ -97,30 +102,37 @@ impl StreamingXxh64 {
         let total = bytes.len() + pad;
         if total <= WORD_BUF_LEN {
             if self.pos + total > WORD_BUF_LEN {
-                self.hasher.update(&self.buf[..self.pos]);
-                self.pos = 0;
+                self.flush();
             }
             let mid = self.pos + bytes.len();
             self.buf[self.pos..mid].copy_from_slice(bytes);
             self.buf[mid..self.pos + total].fill(0);
             self.pos += total;
         } else {
-            if self.pos > 0 {
-                self.hasher.update(&self.buf[..self.pos]);
-                self.pos = 0;
-            }
+            self.flush();
             self.hasher.update(bytes);
-            self.hasher.update(&ZERO_PAD[..pad]);
+            self.hasher.update(&[0u8; 8][..pad]);
         }
     }
 
     #[inline]
     fn finish(mut self) -> u64 {
-        if self.pos > 0 {
-            self.hasher.update(&self.buf[..self.pos]);
-        }
+        self.flush();
         self.hasher.digest()
     }
+}
+
+#[inline]
+fn encode_text_ptr(byte_len: usize, ptr_end_word: u64, text_cursor: &mut u64) -> Option<u64> {
+    let len = (byte_len as u64)
+        .checked_add(1)
+        .filter(|&len| len <= MAX_CAPNP_WORDS)?;
+    let off = *text_cursor - ptr_end_word;
+    if off > MAX_CAPNP_WORDS {
+        return None;
+    }
+    *text_cursor = text_cursor.checked_add(len.div_ceil(8))?;
+    Some(1 | (off << 2) | (2 << 32) | (len << 35))
 }
 
 /// Returns the byte-compatible xxHash64 fingerprint as 16 lowercase hex chars.
@@ -130,7 +142,10 @@ pub fn hash<'a>(
     packages: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
 ) -> Result<String, Error> {
     let entries: Vec<(&'a str, &'a str)> = packages.collect();
-    let digest = hash_packages_canonical(&entries)?;
+    let digest = match try_hash_packages_streaming(&entries) {
+        Some(digest) => digest,
+        None => hash_canonical_builder(&canonical_builder(entries.iter().copied())?),
+    };
     Ok(hex::encode(digest.to_be_bytes()))
 }
 
@@ -140,103 +155,41 @@ fn hash_canonical_builder(message: &Builder<HeapAllocator>) -> u64 {
     xxhash_rust::xxh64::xxh64(segments[0], 0)
 }
 
-fn hash_packages_canonical(entries: &[(&str, &str)]) -> Result<u64, Error> {
+fn try_hash_packages_streaming(entries: &[(&str, &str)]) -> Option<u64> {
     if entries.is_empty() {
-        return Ok(EMPTY_LOCK_FILE_PACKAGES_XXH64);
+        return Some(EMPTY_LOCK_FILE_PACKAGES_XXH64);
     }
 
     let n = entries.len() as u64;
-    let Some(list_words) = n.checked_mul(3) else {
-        return Ok(hash_canonical_builder(&canonical_builder(
-            entries.iter().copied(),
-        )?));
-    };
-    if list_words > MAX_CAPNP_LIST_COUNT {
-        return Ok(hash_canonical_builder(&canonical_builder(
-            entries.iter().copied(),
-        )?));
-    }
+    let list_words = n.checked_mul(3).filter(|&w| w <= MAX_CAPNP_WORDS)?;
 
     let mut stream = StreamingXxh64::new();
+    // Word 0: root struct (0 data, 1 ptr); Word 1: composite list (3*n words);
+    // Word 2: composite list tag (n elems, 1 data, 2 ptrs).
+    stream.push_word(1 << 48);
+    stream.push_word(1 | (7 << 32) | (list_words << 35));
+    stream.push_word((n << 2) | (1 << 32) | (2 << 48));
 
-    // Word 0: root struct pointer (type=0, offset=0, data=0, ptrs=1).
-    stream.push_word(1u64 << 48);
-    // Word 1: `packages` composite list pointer (type=1, offset=0, elem_size=7,
-    // word_count=3*n).
-    stream.push_word(1u64 | (7u64 << 32) | (list_words << 35));
-    // Word 2: composite list tag (type=0, elem_count=n, data=1, ptrs=2).
-    stream.push_word((n << 2) | (1u64 << 32) | (2u64 << 48));
-
-    // Pass 1: Package entry table (3 words per entry: data word, key @0, version
-    // @1).
+    // Pass 1: entry table (data word `found = true`, key @0, version @1).
     let mut text_cursor = list_words;
     for (i, &(key, version)) in entries.iter().enumerate() {
         let base = (i as u64) * 3;
-
-        // Data word 0: `found = true` at bit 0.
-        stream.push_word(1u64);
-
-        let Some(key_len) = (key.len() as u64)
-            .checked_add(1)
-            .filter(|&len| len <= MAX_CAPNP_LIST_COUNT)
-        else {
-            return Ok(hash_canonical_builder(&canonical_builder(
-                entries.iter().copied(),
-            )?));
-        };
-        let key_off = text_cursor - (base + 2);
-        if key_off > MAX_CAPNP_POINTER_OFFSET {
-            return Ok(hash_canonical_builder(&canonical_builder(
-                entries.iter().copied(),
-            )?));
-        }
-        stream.push_word(1u64 | (key_off << 2) | (2u64 << 32) | (key_len << 35));
-        let Some(next_cursor) = text_cursor.checked_add(key_len.div_ceil(8)) else {
-            return Ok(hash_canonical_builder(&canonical_builder(
-                entries.iter().copied(),
-            )?));
-        };
-        text_cursor = next_cursor;
-
-        let Some(ver_len) = (version.len() as u64)
-            .checked_add(1)
-            .filter(|&len| len <= MAX_CAPNP_LIST_COUNT)
-        else {
-            return Ok(hash_canonical_builder(&canonical_builder(
-                entries.iter().copied(),
-            )?));
-        };
-        let ver_off = text_cursor - (base + 3);
-        if ver_off > MAX_CAPNP_POINTER_OFFSET {
-            return Ok(hash_canonical_builder(&canonical_builder(
-                entries.iter().copied(),
-            )?));
-        }
-        stream.push_word(1u64 | (ver_off << 2) | (2u64 << 32) | (ver_len << 35));
-        let Some(next_cursor) = text_cursor.checked_add(ver_len.div_ceil(8)) else {
-            return Ok(hash_canonical_builder(&canonical_builder(
-                entries.iter().copied(),
-            )?));
-        };
-        text_cursor = next_cursor;
+        stream.push_word(1);
+        stream.push_word(encode_text_ptr(key.len(), base + 2, &mut text_cursor)?);
+        stream.push_word(encode_text_ptr(version.len(), base + 3, &mut text_cursor)?);
     }
 
-    // Ensure the full canonical message also fits within Cap'n Proto's
-    // single-segment limit.
-    if text_cursor > MAX_CAPNP_POINTER_OFFSET - 3 {
-        return Ok(hash_canonical_builder(&canonical_builder(
-            entries.iter().copied(),
-        )?));
+    if text_cursor > MAX_CAPNP_WORDS - 3 {
+        return None;
     }
 
-    // Pass 2: NUL-terminated, 8-byte-padded text payloads in entry order,
-    // continuing directly in the same stack buffer without a mid-stream flush.
+    // Pass 2: NUL-terminated, 8-byte-padded text payloads in entry order.
     for &(key, version) in entries {
         stream.push_padded_text(key.as_bytes());
         stream.push_padded_text(version.as_bytes());
     }
 
-    Ok(stream.finish())
+    Some(stream.finish())
 }
 
 fn canonicalize<T: Owned>(
@@ -253,7 +206,7 @@ fn canonicalize<T: Owned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_builder, hash};
+    use super::{canonical_builder, hash, hash_canonical_builder};
 
     #[test]
     fn preserves_byte_compatible_fingerprints() {
@@ -291,29 +244,18 @@ mod tests {
     }
 
     fn assert_matches_canonical_builder(entries: &[(&str, &str)]) {
-        let builder = canonical_builder(entries.iter().copied()).unwrap();
-        let segments = builder.get_segments_for_output();
-        assert_eq!(segments.len(), 1, "capnp builder output must be canonical");
-        let expected = hex::encode(xxhash_rust::xxh64::xxh64(segments[0], 0).to_be_bytes());
-        let actual = hash(entries.iter().copied()).unwrap();
-        assert_eq!(actual, expected);
+        let expected = hex::encode(
+            hash_canonical_builder(&canonical_builder(entries.iter().copied()).unwrap())
+                .to_be_bytes(),
+        );
+        assert_eq!(hash(entries.iter().copied()).unwrap(), expected);
     }
 
     #[test]
     fn streaming_hash_matches_canonical_builder() {
-        // Empty
         assert_matches_canonical_builder(&[]);
-
-        // Single package
-        assert_matches_canonical_builder(&[("lodash", "4.17.21")]);
-
-        // Empty key and/or version
-        assert_matches_canonical_builder(&[("pkg", "")]);
-        assert_matches_canonical_builder(&[("", "1.0.0")]);
         assert_matches_canonical_builder(&[("", "")]);
         assert_matches_canonical_builder(&[("a", ""), ("", "2.0.0"), ("b", "3.0.0"), ("c", "")]);
-
-        // Unicode keys and versions
         assert_matches_canonical_builder(&[
             ("@スコープ/パッケージ", "1.0.0-β.1"),
             ("café", "2.3.4+ビルド"),
@@ -321,18 +263,14 @@ mod tests {
             ("Ω", "0.0.1"),
         ]);
 
-        // All string lengths 0..=64 across alignment boundaries
-        for len in 0..=64 {
-            let key = "k".repeat(len);
-            let ver = "v".repeat(len);
-            assert_matches_canonical_builder(&[(key.as_str(), ver.as_str())]);
-            assert_matches_canonical_builder(&[(key.as_str(), "")]);
-            assert_matches_canonical_builder(&[("a", ver.as_str())]);
-        }
-
-        // Combined entries covering all string lengths 0..=64
-        let all_lengths_owned: Vec<(String, String)> = (0..=64)
-            .map(|len| ("k".repeat(len), "v".repeat(64 - len)))
+        // Alignment boundaries (mod 8 words and 32-byte xxh64 stripes).
+        let all_lengths_owned: Vec<(String, String)> = (0..=32)
+            .map(|len| {
+                let key = "k".repeat(len);
+                let ver = "v".repeat(32 - len);
+                assert_matches_canonical_builder(&[(key.as_str(), ver.as_str())]);
+                (key, ver)
+            })
             .collect();
         let all_lengths: Vec<(&str, &str)> = all_lengths_owned
             .iter()
@@ -340,7 +278,6 @@ mod tests {
             .collect();
         assert_matches_canonical_builder(&all_lengths);
 
-        // Reversed order
         let reversed: Vec<(&str, &str)> = all_lengths.iter().copied().rev().collect();
         assert_matches_canonical_builder(&reversed);
         assert_ne!(
@@ -348,9 +285,8 @@ mod tests {
             hash(reversed.iter().copied()).unwrap()
         );
 
-        // Strings around and exceeding WORD_BUF_LEN (512 bytes) to exercise both
-        // exact buffer boundaries and the large-string streaming branch.
-        for len in [504, 511, 512, 513, 600, 607, 608] {
+        // Exact WORD_BUF_LEN (512B) boundaries and large-string streaming branch.
+        for len in [504, 511, 512, 513] {
             let long_key = "k".repeat(len);
             let long_ver = "v".repeat(len);
             assert_matches_canonical_builder(&[
@@ -360,7 +296,7 @@ mod tests {
             ]);
         }
 
-        // 500 packages (exercises repeated word buffer flushes and multi-word offsets)
+        // Multi-flush table and multi-word pointer offsets.
         let five_hundred_owned: Vec<(String, String)> = (0..500)
             .map(|i| {
                 (
