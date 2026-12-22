@@ -202,9 +202,20 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         &self,
         changed_files: &'b HashSet<AnchoredSystemPathBuf>,
     ) -> Option<&'b AnchoredSystemPathBuf> {
-        changed_files
-            .iter()
-            .find(|f| is_default_global_file(f.as_str(), self.managed_setup))
+        // Berry and Berry-backed wrappers read the working tree's `.yarnrc.yml`
+        // when interpreting both current and historical lockfiles, so a root
+        // `.yarnrc.yml` change (such as retargeting a catalog) must invalidate
+        // every package conservatively.
+        let uses_yarnrc = self.pkg_graph.package_manager().is_some_and(|pm| {
+            matches!(
+                crate::package_manager::javascript::LockfileFormat::from(pm),
+                crate::package_manager::javascript::LockfileFormat::Berry
+            )
+        });
+        changed_files.iter().find(|f| {
+            is_default_global_file(f.as_str(), self.managed_setup)
+                || (uses_yarnrc && f.as_str() == crate::package_manager::yarnrc::YARNRC_FILENAME)
+        })
     }
 
     pub fn changed_packages(
@@ -591,5 +602,68 @@ mod test {
         );
 
         assert_eq!(changes, expected);
+    }
+
+    #[tokio::test]
+    async fn test_yarnrc_change_invalidates_all_packages_for_berry_formats() {
+        use crate::{
+            package_graph::PackageGraphBuilder, package_json::PackageJson,
+            package_manager::PackageManager,
+        };
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = turbopath::AbsoluteSystemPathBuf::try_from(root_tmp.path()).unwrap();
+        root.join_component("yarn.lock")
+            .create_with_contents("__metadata:\n  version: 8\n")
+            .unwrap();
+        let yarnrc = AnchoredSystemPathBuf::from_raw(".yarnrc.yml").unwrap();
+
+        for pm in [
+            PackageManager::Berry,
+            PackageManager::Nub {
+                lockfile: Box::new(PackageManager::Berry),
+            },
+            PackageManager::Aube {
+                lockfile: Box::new(PackageManager::Berry),
+            },
+        ] {
+            let graph = PackageGraphBuilder::new(&root, PackageJson::default())
+                .with_package_manager(pm.clone())
+                .with_package_jsons(Some(HashMap::new()))
+                .with_lockfile(None)
+                .build()
+                .await
+                .unwrap();
+            let detector =
+                GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
+            let mapper = ChangeMapper::new(&graph, vec![], detector);
+            let changes = mapper
+                .changed_packages(HashSet::from([yarnrc.clone()]), LockfileContents::Unchanged)
+                .unwrap();
+            assert_eq!(
+                changes,
+                PackageChanges::All(AllPackageChangeReason::DefaultGlobalFileChanged {
+                    file: yarnrc.clone(),
+                }),
+                "{pm:?} must treat root .yarnrc.yml changes as global"
+            );
+        }
+
+        // Non-Berry package managers do not treat `.yarnrc.yml` as a default global
+        // file.
+        let pnpm_graph = PackageGraphBuilder::new(&root, PackageJson::default())
+            .with_package_manager(PackageManager::Pnpm9)
+            .with_package_jsons(Some(HashMap::new()))
+            .with_lockfile(None)
+            .build()
+            .await
+            .unwrap();
+        let detector =
+            GlobalDepsPackageChangeMapper::new(&pnpm_graph, std::iter::empty::<&str>()).unwrap();
+        let mapper = ChangeMapper::new(&pnpm_graph, vec![], detector);
+        let changes = mapper
+            .changed_packages(HashSet::from([yarnrc.clone()]), LockfileContents::Unchanged)
+            .unwrap();
+        assert!(matches!(changes, PackageChanges::Some(_)));
     }
 }

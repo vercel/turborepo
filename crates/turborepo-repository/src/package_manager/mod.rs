@@ -25,9 +25,7 @@ use npm::NpmDetector;
 use regex::Regex;
 use serde::Deserialize;
 use thiserror::Error;
-use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, RelativeUnixPath,
-};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
 use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spec};
@@ -35,7 +33,12 @@ use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spe
 use crate::{
     discovery,
     package_json::{self, PackageJson},
-    package_manager::{pnpm::PnpmDetector, vlt::VltDetector, yarn::YarnDetector},
+    package_manager::{
+        javascript::{JsPackageManager, LockfileFormat},
+        pnpm::PnpmDetector,
+        vlt::VltDetector,
+        yarn::YarnDetector,
+    },
     repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
@@ -294,10 +297,7 @@ impl PackageManager {
 
     /// Whether this package manager uses a pnpm-family lockfile.
     pub fn is_pnpm_family(&self) -> bool {
-        matches!(
-            self.lockfile_manager(),
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
-        )
+        LockfileFormat::from(self).is_pnpm()
     }
 
     /// Re-resolves the underlying lockfile manager for wrapper managers from
@@ -555,10 +555,7 @@ impl PackageManager {
     /// has no install mode that skips `devDependencies` at all, so a copy of
     /// the repository without those workspaces must not name them.
     pub fn requires_dev_workspaces_on_install(&self) -> bool {
-        matches!(
-            self.lockfile_manager(),
-            PackageManager::Bun | PackageManager::Vlt
-        )
+        LockfileFormat::from(self).requires_dev_workspaces_on_install()
     }
 
     /// Try to extract the package manager from package.json.
@@ -869,21 +866,7 @@ impl PackageManager {
     }
 
     fn same_lockfile_family(left: &Self, right: &Self) -> bool {
-        Self::same_concrete_lockfile_family(left.lockfile_manager(), right.lockfile_manager())
-    }
-
-    fn same_concrete_lockfile_family(left: &Self, right: &Self) -> bool {
-        matches!(
-            (left, right),
-            (
-                PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9,
-                PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
-            ) | (PackageManager::Npm, PackageManager::Npm)
-                | (PackageManager::Bun, PackageManager::Bun)
-                | (PackageManager::Vlt, PackageManager::Vlt)
-                | (PackageManager::Yarn, PackageManager::Yarn)
-                | (PackageManager::Berry, PackageManager::Berry)
-        )
+        LockfileFormat::from(left).same_family(LockfileFormat::from(right))
     }
 
     fn invalid_dev_engines_package_manager_at(
@@ -1200,17 +1183,7 @@ impl PackageManager {
     }
 
     pub fn lockfile_name(&self) -> &'static str {
-        match self {
-            PackageManager::Npm => npm::LOCKFILE,
-            PackageManager::Bun => bun::LOCKFILE,
-            PackageManager::Vlt => vlt::LOCKFILE,
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => pnpm::LOCKFILE,
-            PackageManager::Yarn | PackageManager::Berry => yarn::LOCKFILE,
-            PackageManager::Aube { lockfile } => lockfile.lockfile_name(),
-            // nub uses the lockfile of whichever package manager the project
-            // already uses; delegate to the resolved underlying manager.
-            PackageManager::Nub { lockfile } => lockfile.lockfile_name(),
-        }
+        LockfileFormat::from(self).lockfile_name()
     }
 
     pub fn workspace_configuration_path(&self) -> Option<&'static str> {
@@ -1232,108 +1205,22 @@ impl PackageManager {
         }
     }
 
-    #[tracing::instrument(skip(self, root_package_json, repo_files))]
     pub fn read_lockfile(
         &self,
         root_path: &AbsoluteSystemPath,
         root_package_json: &PackageJson,
         repo_files: &RepoFiles,
     ) -> Result<Box<dyn Lockfile>, Error> {
-        if let PackageManager::Nub { lockfile } = self {
-            if lockfile.is_pnpm_family()
-                && let Some(native_lockfile) = nub::native_lockfile_path(root_path)
-            {
-                let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
-                return lockfile.parse_lockfile(root_package_json, &contents, None);
-            }
-            return lockfile.read_lockfile(root_path, root_package_json, repo_files);
-        }
-        if let PackageManager::Aube { lockfile } = self {
-            let native_lockfile = root_path.join_component(aube::LOCKFILE);
-            if native_lockfile.exists() {
-                let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
-                return lockfile.parse_lockfile(root_package_json, &contents, None);
-            }
-            return lockfile.read_lockfile(root_path, root_package_json, repo_files);
-        }
-
-        // For pnpm, check if per-workspace lockfiles are configured
-        if matches!(
-            self,
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
-        ) && let Some(lockfile) =
-            self.try_read_pnpm_per_workspace_lockfiles(root_path, root_package_json, repo_files)?
-        {
-            return Ok(lockfile);
-        }
-
-        let lockfile_path = self.lockfile_path(root_path);
-        let contents = lockfile_path
-            .read_bounded(MAX_METADATA_FILE_BYTES)
-            .map_err(|_| Error::LockfileMissing(lockfile_path.clone()))?;
-
-        // Read .yarnrc.yml for Berry to get catalog information
-        let yarnrc = if matches!(self, PackageManager::Berry) {
-            Some(yarnrc::YarnRc::from_file(root_path)?)
-        } else {
-            None
-        };
-
-        self.parse_lockfile(root_package_json, &contents, yarnrc)
+        JsPackageManager::from(self).read_lockfile(root_path, root_package_json, repo_files)
     }
 
-    #[tracing::instrument(skip(self, root_package_json, contents, yarnrc))]
     pub fn parse_lockfile(
         &self,
         root_package_json: &PackageJson,
         contents: &[u8],
         yarnrc: Option<yarnrc::YarnRc>,
     ) -> Result<Box<dyn Lockfile>, Error> {
-        Ok(match self {
-            PackageManager::Npm => Box::new(turborepo_lockfiles::NpmLockfile::load(contents)?),
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-                Box::new(turborepo_lockfiles::PnpmLockfile::from_bytes(contents)?)
-            }
-            PackageManager::Yarn => {
-                Box::new(turborepo_lockfiles::Yarn1Lockfile::from_bytes(contents)?)
-            }
-            PackageManager::Bun => {
-                Box::new(turborepo_lockfiles::BunLockfile::from_bytes(contents)?)
-            }
-            PackageManager::Vlt => Box::new(turborepo_lockfiles::VltLockfile::load(contents)?),
-            PackageManager::Berry => {
-                // Take ownership of yarnrc fields to avoid cloning
-                let (catalog, catalogs, package_extensions) = yarnrc
-                    .map(|y| (y.catalog, y.catalogs, y.package_extensions))
-                    .unwrap_or((None, None, None));
-
-                let manifest = turborepo_lockfiles::BerryManifest::new(
-                    root_package_json
-                        .resolutions
-                        .iter()
-                        .flatten()
-                        .map(|(k, v)| (k.clone(), v.clone())),
-                    catalog,
-                    catalogs,
-                )
-                .with_package_extensions(
-                    package_extensions
-                        .into_iter()
-                        .flatten()
-                        .map(|(selector, extension)| {
-                            (selector, extension.dependencies.unwrap_or_default())
-                        }),
-                );
-                Box::new(turborepo_lockfiles::BerryLockfile::load(
-                    contents,
-                    Some(manifest),
-                )?)
-            }
-            // nub delegates to the parser of the lockfile actually present.
-            PackageManager::Nub { lockfile } | PackageManager::Aube { lockfile } => {
-                return lockfile.parse_lockfile(root_package_json, contents, yarnrc);
-            }
-        })
+        LockfileFormat::from(self).parse_lockfile(root_package_json, contents, yarnrc)
     }
 
     pub fn prune_patched_packages<R: AsRef<RelativeUnixPath>>(
@@ -1342,108 +1229,11 @@ impl PackageManager {
         patches: &[R],
         repo_root: &AbsoluteSystemPath,
     ) -> PackageJson {
-        match self {
-            PackageManager::Berry => yarn::prune_patches(package_json, patches),
-            PackageManager::Pnpm9 | PackageManager::Pnpm6 | PackageManager::Pnpm => {
-                pnpm::prune_patches(package_json, patches, repo_root)
-            }
-            PackageManager::Bun => bun::prune_patches(package_json, patches),
-            PackageManager::Npm => npm::prune_patches(package_json, patches),
-            PackageManager::Yarn => unreachable!("yarn 1 doesn't have a concept of patches"),
-            PackageManager::Vlt => unreachable!("vlt doesn't have a concept of patches"),
-            // nub delegates patch pruning to the underlying package manager.
-            PackageManager::Nub { lockfile } | PackageManager::Aube { lockfile } => {
-                lockfile.prune_patched_packages(package_json, patches, repo_root)
-            }
-        }
-    }
-
-    /// When pnpm is configured with `shared-workspace-lockfile=false`, each
-    /// workspace gets its own `pnpm-lock.yaml`. This method reads and
-    /// merges them into a single lockfile. Returns `None` if shared
-    /// lockfile mode is active (the default).
-    #[expect(
-        clippy::expect_used,
-        reason = "workspace package.json paths have parents inside the repository"
-    )]
-    fn try_read_pnpm_per_workspace_lockfiles(
-        &self,
-        root_path: &AbsoluteSystemPath,
-        _root_package_json: &PackageJson,
-        repo_files: &RepoFiles,
-    ) -> Result<Option<Box<dyn Lockfile>>, Error> {
-        let npmrc = npmrc::NpmRc::from_file(root_path)
-            .inspect_err(|e| tracing::debug!("unable to read npmrc: {e}"))
-            .unwrap_or_default();
-
-        // shared-workspace-lockfile defaults to true
-        if npmrc.shared_workspace_lockfile != Some(false) {
-            return Ok(None);
-        }
-
-        tracing::debug!(
-            "shared-workspace-lockfile=false detected, reading per-workspace lockfiles"
-        );
-
-        let lockfile_name = self.lockfile_name();
-        let root_lockfile_path = root_path.join_component(lockfile_name);
-        let root_contents = root_lockfile_path
-            .read_bounded(MAX_METADATA_FILE_BYTES)
-            .map_err(|_| Error::LockfileMissing(root_lockfile_path.clone()))?;
-
-        let mut lockfile = turborepo_lockfiles::PnpmLockfile::from_bytes(&root_contents)?;
-
-        // Discover workspace directories by finding all package.json files
-        let globs = self.get_workspace_globs(root_path, repo_files)?;
-        let workspace_package_jsons: Vec<_> = globs.get_package_jsons(root_path)?.collect();
-
-        let mut workspace_lockfile_data: Vec<(String, Vec<u8>)> = Vec::new();
-        for pkg_json_path in &workspace_package_jsons {
-            let ws_dir = pkg_json_path.parent().expect("package.json has parent dir");
-            let ws_lockfile_path = ws_dir.join_component(lockfile_name);
-            if ws_lockfile_path.exists() {
-                let relative_path = root_path
-                    .anchor(ws_dir)
-                    .expect("workspace is under repo root");
-                let unix_path = relative_path.to_unix();
-                let bytes = ws_lockfile_path
-                    .read_bounded(MAX_METADATA_FILE_BYTES)
-                    .map_err(|e| {
-                        tracing::warn!(
-                            "Failed to read per-workspace lockfile at {}: {}",
-                            ws_lockfile_path,
-                            e
-                        );
-                        Error::Io(std::io::Error::other(format!(
-                            "Failed to read {ws_lockfile_path}"
-                        )))
-                    })?;
-                workspace_lockfile_data.push((unix_path.to_string(), bytes));
-            }
-        }
-
-        let refs: Vec<(&str, &[u8])> = workspace_lockfile_data
-            .iter()
-            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
-            .collect();
-        lockfile.merge_per_workspace_lockfiles(&refs)?;
-
-        Ok(Some(Box::new(lockfile)))
+        LockfileFormat::from(self).prune_patched_packages(package_json, patches, repo_root)
     }
 
     pub fn lockfile_path(&self, turbo_root: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
-        if matches!(self, PackageManager::Nub { lockfile } if lockfile.is_pnpm_family())
-            && let Some(native_lockfile) = nub::native_lockfile_path(turbo_root)
-        {
-            return native_lockfile;
-        }
-        if matches!(self, PackageManager::Aube { .. })
-            && turbo_root.join_component(aube::LOCKFILE).exists()
-        {
-            return turbo_root.join_component(aube::LOCKFILE);
-        }
-
-        turbo_root.join_component(self.lockfile_name())
+        JsPackageManager::from(self).lockfile_path(turbo_root)
     }
 
     pub fn arg_separator(&self, user_args: &[impl AsRef<str>]) -> Option<&str> {

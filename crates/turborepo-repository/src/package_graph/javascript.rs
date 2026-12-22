@@ -19,7 +19,7 @@ use crate::{
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::{PackageManager, javascript::LockfileFormat},
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     toolchain::ToolchainId,
 };
@@ -1233,14 +1233,9 @@ impl ResolutionDiff for JavaScriptResolutionDiff {
         context: &ResolutionDiffContext<'_>,
         previous_contents: &[u8],
     ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
-        let yarnrc = matches!(self.package_manager, PackageManager::Berry)
-            .then(|| crate::package_manager::yarnrc::YarnRc::from_file(context.root()))
-            .transpose()?;
-        let previous = self.package_manager.parse_lockfile(
-            &self.root_package_json,
-            previous_contents,
-            yarnrc,
-        )?;
+        let format = LockfileFormat::from(&self.package_manager);
+        let yarnrc = format.read_yarnrc(context.root())?;
+        let previous = format.parse_lockfile(&self.root_package_json, previous_contents, yarnrc)?;
         let current_lockfile = self
             .current_lockfile
             .as_deref()
@@ -1312,14 +1307,10 @@ impl PackageGraph {
             .root_package_json
             .as_ref()
             .ok_or(ChangedPackagesError::NoLockfile)?;
-        let yarnrc = matches!(package_manager, PackageManager::Berry)
-            .then(|| crate::package_manager::yarnrc::YarnRc::from_file(self.repo_root()))
-            .transpose()?;
-        let previous = package_manager.parse_lockfile(
-            root_package_json,
-            previous_lockfile_contents,
-            yarnrc,
-        )?;
+        let format = LockfileFormat::from(package_manager);
+        let yarnrc = format.read_yarnrc(self.repo_root())?;
+        let previous =
+            format.parse_lockfile(root_package_json, previous_lockfile_contents, yarnrc)?;
         self.changed_packages_from_lockfile(previous.as_ref())
     }
 

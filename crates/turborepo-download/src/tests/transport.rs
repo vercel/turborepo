@@ -463,6 +463,7 @@ async fn p521_issuer_default_bootstrap_trust_and_proxy() -> TestResult {
 }
 
 /// Child entry point. The ordinary test run performs no work here.
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
 async fn injected_root_child() -> TestResult {
     let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL") else {
