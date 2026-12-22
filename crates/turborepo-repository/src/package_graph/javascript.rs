@@ -1233,14 +1233,9 @@ impl ResolutionDiff for JavaScriptResolutionDiff {
         context: &ResolutionDiffContext<'_>,
         previous_contents: &[u8],
     ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
-        let yarnrc = matches!(self.package_manager, PackageManager::Berry)
-            .then(|| crate::package_manager::yarnrc::YarnRc::from_file(context.root()))
-            .transpose()?;
-        let previous = self.package_manager.parse_lockfile(
-            &self.root_package_json,
-            previous_contents,
-            yarnrc,
-        )?;
+        let format = LockfileFormat::from(&self.package_manager);
+        let yarnrc = format.read_yarnrc(context.root())?;
+        let previous = format.parse_lockfile(&self.root_package_json, previous_contents, yarnrc)?;
         let current_lockfile = self
             .current_lockfile
             .as_deref()
