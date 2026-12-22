@@ -95,6 +95,11 @@ cp "OUTSIDE/manifest-$3.toml" "$tc/lib/rustlib/multirust-channel-manifest.toml"
             manifest("1.99.0").into_bytes(),
         ),
     ];
+    for package in ["cargo", "rust-std", "rustc"] {
+        let path = format!("/dist/2026-10-01/{package}-1.99.0-{}.tar.xz", triple());
+        let body = format!("https://static.rust-lang.org{path}").into_bytes();
+        routes.push((path, body));
+    }
     for arch in ["x86_64", "aarch64"] {
         for os in [
             "apple-darwin",
