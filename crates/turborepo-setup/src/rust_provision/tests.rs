@@ -63,11 +63,6 @@ fn rustup(dir: &Path, components: &[&str], manifest: &str, status: i32) -> PathB
     path
 }
 
-fn official() -> RustupTransport {
-    let fixture = crate::source_policy::test_support::OwnedSetupFixture::new().unwrap();
-    RustupTransport::official(&fixture.policy().unwrap()).unwrap()
-}
-
 fn calls(dir: &Path) -> Vec<String> {
     fs::read_to_string(dir.join("log"))
         .unwrap_or_default()
@@ -76,8 +71,8 @@ fn calls(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_shims() {
+#[tokio::test]
+async fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_shims() {
     let (repo, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let plan = RustPlan::from_lock(&lock(locked()), TARGET).unwrap();
     let desired = vec![plan.inventory_tool().clone()];
@@ -88,9 +83,11 @@ fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_shims(
         0,
     );
     let store = TestStore::open(repo.path());
-    let transport = official();
+    let server = component_server(&plan, false);
+    let transport = RustupTransport::loopback_http_for_tests(server.origin()).unwrap();
     let prepared = plan
         .prepare(&store, &desired, &binary, &transport, IfNeeded)
+        .await
         .unwrap()
         .unwrap();
     let [call] = calls(fixtures.path()).try_into().unwrap();
@@ -101,10 +98,8 @@ fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_shims(
         "toolchain install 1.99.0 --no-self-update --profile minimal --component clippy --target \
          wasm32-unknown-unknown"
     );
-    assert_eq!(
-        (dist, update),
-        (rustup::ORIGIN, "https://static.rust-lang.org/rustup")
-    );
+    assert_eq!(dist, url::Url::from_file_path(cargo_home).unwrap().as_str());
+    assert_eq!(update, format!("{dist}/rustup"));
     // Both homes are fresh and private in the store's staging, never the
     // caller's.
     let staging = store.store().root().join("tmp");
@@ -140,46 +135,57 @@ fn locked_toolchains_install_through_private_rustup_and_publish_toolchain_shims(
 
     assert!(
         plan.prepare(&store, &desired, &binary, &transport, IfNeeded)
+            .await
             .unwrap()
             .is_none()
     );
     assert_eq!(calls(fixtures.path()).len(), 1);
     assert!(
         plan.prepare(&store, &desired, &binary, &transport, Fresh)
+            .await
             .unwrap()
             .is_some()
     );
     assert_eq!(calls(fixtures.path()).len(), 2);
 }
 
-/// A mirror changes only where the private rustup downloads from. The
-/// manifest rustup verified its components against must still carry the
-/// locked official URLs and digests.
-#[test]
-fn mirrored_installs_still_bind_rustups_manifest_to_the_lock() {
+#[tokio::test]
+async fn mirror_digest_mismatch_never_starts_rustup_or_publishes_a_tree() {
     let repo = tempfile::tempdir().unwrap();
     let plan = RustPlan::from_lock(&lock(locked()), TARGET).unwrap();
-    let desired = vec![plan.inventory_tool().clone()];
+    let desired = [plan.inventory_tool().clone()];
     let store = TestStore::open(repo.path());
     let owned = crate::source_policy::test_support::OwnedSetupFixture::new().unwrap();
-    let mirror = crate::mirror::Mirror::loopback_for_tests("http://127.0.0.1:9/rust/").unwrap();
-    let transport = RustupTransport::mirrored(&owned.policy().unwrap(), &mirror).unwrap();
-    let manifest = fixture("1.99.0", "2026-10-01");
-    let rewritten = manifest.replace(rustup::ORIGIN, "http://127.0.0.1:9/rust");
-    for (manifest, verified) in [(manifest, true), (rewritten, false)] {
-        let fixtures = tempfile::tempdir().unwrap();
-        let binary = rustup(fixtures.path(), &COMPONENTS, &manifest, 0);
-        let result = plan.prepare(&store, &desired, &binary, &transport, IfNeeded);
-        assert_eq!(result.is_ok(), verified);
-        assert!(verified || matches!(result, Err(Error::Mismatch)));
-        let [call] = calls(fixtures.path()).try_into().unwrap();
-        let mirrored = "|http://127.0.0.1:9/rust|http://127.0.0.1:9/rust/rustup";
-        assert!(call.ends_with(mirrored), "{call}");
+    let fixtures = tempfile::tempdir().unwrap();
+    let binary = rustup(
+        fixtures.path(),
+        &COMPONENTS,
+        &fixture("1.99.0", "2026-10-01"),
+        0,
+    );
+    for corrupt in [true, false] {
+        let server = component_server(&plan, corrupt);
+        let mirror = crate::mirror::Mirror::loopback_for_tests(server.origin()).unwrap();
+        let transport = RustupTransport::mirrored(&owned.policy().unwrap(), &mirror).unwrap();
+        let result = plan
+            .prepare(&store, &desired, &binary, &transport, IfNeeded)
+            .await;
+        if corrupt {
+            assert!(matches!(
+                result,
+                Err(Error::Download(turborepo_download::Error::DigestMismatch))
+            ));
+            assert!(calls(fixtures.path()).is_empty());
+            assert!(store.current().unwrap().is_none());
+        } else {
+            assert!(result.unwrap().is_some());
+            assert_eq!(calls(fixtures.path()).len(), 1);
+        }
     }
 }
 
-#[test]
-fn failed_or_mismatched_installs_publish_nothing() {
+#[tokio::test]
+async fn failed_or_mismatched_installs_publish_nothing() {
     let repo = tempfile::tempdir().unwrap();
     let plan = RustPlan::from_lock(&lock(locked()), TARGET).unwrap();
     let desired = vec![plan.inventory_tool().clone()];
@@ -209,7 +215,11 @@ fn failed_or_mismatched_installs_publish_nothing() {
     ] {
         let fixtures = tempfile::tempdir().unwrap();
         let binary = rustup(fixtures.path(), components, manifest, status);
-        let result = plan.prepare(&store, &desired, &binary, &official(), IfNeeded);
+        let server = component_server(&plan, false);
+        let transport = RustupTransport::loopback_http_for_tests(server.origin()).unwrap();
+        let result = plan
+            .prepare(&store, &desired, &binary, &transport, IfNeeded)
+            .await;
         assert!(
             matches!(result, Err(Error::Rustup(_) | Error::Mismatch)),
             "{components:?}"
@@ -309,4 +319,60 @@ fn locked_selections_must_satisfy_declarations_and_official_shapes() {
             dyld_fallback: Some("toolchains/1.99.0-aarch64-apple-darwin/lib".into()),
         })
     );
+}
+
+#[tokio::test]
+#[ignore = "requires rustup and tar with xz support"]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn real_rustup_installs_from_the_private_distribution() {
+    use std::process::Command;
+    let repo = tempfile::tempdir().unwrap();
+    let mut tool = locked();
+    let Installation::Managed { artifacts } = &mut tool.installation else {
+        unreachable!()
+    };
+    let mut routes = Vec::new();
+    for (name, part) in artifacts.get_mut(&TARGET).unwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, component) = part.root_prefix.as_ref().unwrap().split_once('/').unwrap();
+        let base = dir.path().join(root);
+        let bin = base.join(component).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(base.join("rust-installer-version"), "3\n").unwrap();
+        fs::write(base.join("components"), format!("{component}\n")).unwrap();
+        fs::write(
+            base.join(component).join("manifest.in"),
+            format!("file:bin/{name}\n"),
+        )
+        .unwrap();
+        fs::write(bin.join(name), "#!/bin/sh\necho 'rustc 1.99.0'\n").unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        let output = Command::new("tar")
+            .current_dir(dir.path())
+            .args(["-cJf", "-", root])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let xz = part.alternates.get_mut(&AlternateFormat::TarXz).unwrap();
+        xz.sha256 = hex::encode(Sha256::digest(&output.stdout));
+        routes.push((
+            xz.url.trim_start_matches(rustup::ORIGIN).to_owned(),
+            output.stdout,
+        ));
+    }
+    let plan = RustPlan::from_lock(&lock(tool), TARGET).unwrap();
+    let server = crate::source_policy::test_support::LoopbackServer::new(routes, |_| {}).unwrap();
+    let transport = RustupTransport::loopback_http_for_tests(server.origin()).unwrap();
+    let store = TestStore::open(repo.path());
+    let rustup = which::which("rustup").unwrap();
+    plan.prepare(
+        &store,
+        std::slice::from_ref(&plan.tool),
+        &rustup,
+        &transport,
+        IfNeeded,
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }

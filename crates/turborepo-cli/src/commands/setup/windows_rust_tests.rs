@@ -116,7 +116,7 @@ impl Repo {
     }
 
     fn upstream(&self) -> LoopbackServer {
-        LoopbackServer::new([(INSTALLER.into(), self.installer.clone())], |_| {}).unwrap()
+        self.resolver()
     }
 
     /// Official release metadata, every platform's checksum and the channel.
@@ -128,6 +128,11 @@ impl Repo {
             ("/rustup/release-stable.toml".into(), release),
             ("/dist/channel-rust-1.99.0.toml".into(), manifest().into()),
         ];
+        for package in ["cargo", "rust-std", "rustc"] {
+            let path = format!("/dist/2026-10-01/{package}-1.99.0-{HOST}.tar.xz");
+            let body = format!("https://static.rust-lang.org{path}").into_bytes();
+            routes.push((path, body));
+        }
         for arch in ["x86_64", "aarch64"] {
             for os in ["apple-darwin", "unknown-linux-gnu", "unknown-linux-musl"] {
                 let path = format!("/rustup/archive/1.29.1/{arch}-{os}/rustup-init.sha256");
@@ -241,7 +246,7 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
     let lock = fs::read(repo.owned.root().join("turbo.lock")).unwrap();
     let upstream = repo.upstream();
     assert_eq!(repo.ok(&upstream, FROZEN), 0);
-    assert_eq!(upstream.requests(), [INSTALLER]);
+    assert_eq!(upstream.requests()[0], INSTALLER);
     // One private install by the staged rustup.exe, never rustup-init's setup.
     assert_eq!(repo.calls(), [INSTALL]);
 
@@ -294,7 +299,7 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
     for flags in [FROZEN, CHECK] {
         assert_eq!(repo.ok(&upstream, flags), 0);
     }
-    assert_eq!((upstream.hits(), repo.calls().len()), (1, 1));
+    assert_eq!((upstream.hits(), repo.calls().len()), (4, 1));
     assert_eq!(repo.manifest(), manifest);
     assert_eq!(
         fs::read(repo.owned.root().join("turbo.lock")).unwrap(),
