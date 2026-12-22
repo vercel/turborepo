@@ -439,7 +439,8 @@ impl BerryLockfile {
             let dependencies = dependencies
                 .into_iter()
                 .map(|(name, range)| {
-                    let mut descriptor = Descriptor::new(&name, &range)?;
+                    let range = self.catalog_range(&name, &range)?.unwrap_or(&range);
+                    let mut descriptor = Descriptor::new(&name, range)?;
                     if descriptor.protocol().is_none()
                         && let Some(range) = self.resolver.get(&descriptor)
                     {
@@ -806,34 +807,42 @@ impl BerryLockfile {
         })
     }
 
+    /// The version a `catalog:` reference stands for, or `None` when the range
+    /// names no catalog. Yarn records the resolved version in the lockfile, so
+    /// every range read from a manifest has to be translated before it is
+    /// matched against a lockfile entry.
+    fn catalog_range(&self, name: &str, range: &str) -> Result<Option<&str>, Error> {
+        if self.catalogs.is_empty() {
+            return Ok(None);
+        }
+        let Some(catalog_spec) = range.strip_prefix("catalog:") else {
+            return Ok(None);
+        };
+        // catalog: with no name uses the default catalog
+        let catalog_name = if catalog_spec.is_empty() {
+            "default"
+        } else {
+            catalog_spec
+        };
+
+        self.catalogs
+            .get(catalog_name)
+            .and_then(|catalog| catalog.get(name))
+            .map(|version| version.as_str())
+            .ok_or_else(|| Error::MissingCatalogEntry {
+                name: name.to_string(),
+                catalog: catalog_name.to_string(),
+            })
+            .map(Some)
+    }
+
     fn resolve_dependency(
         &self,
         locator: &Locator,
         name: &str,
         range: &str,
     ) -> Result<Descriptor<'static>, Error> {
-        // Handle catalog: protocol (Yarn 4+)
-        let resolved_range = if !self.catalogs.is_empty() && range.starts_with("catalog:") {
-            let catalog_spec = &range["catalog:".len()..];
-            // catalog: with no name uses the default catalog
-            let catalog_name = if catalog_spec.is_empty() {
-                "default"
-            } else {
-                catalog_spec
-            };
-
-            // Look up the version in the specified catalog
-            self.catalogs
-                .get(catalog_name)
-                .and_then(|catalog| catalog.get(name))
-                .map(|version| version.as_str())
-                .ok_or_else(|| Error::MissingCatalogEntry {
-                    name: name.to_string(),
-                    catalog: catalog_name.to_string(),
-                })?
-        } else {
-            range
-        };
+        let resolved_range = self.catalog_range(name, range)?.unwrap_or(range);
 
         let mut dependency = Descriptor::new(name, resolved_range)?;
         // If there's no protocol we attempt to find a known one
@@ -1548,6 +1557,61 @@ mod test {
             !String::from_utf8(without_parser.encode().unwrap())
                 .unwrap()
                 .contains("@babel/types@npm:^7.8.3")
+        );
+    }
+
+    #[test]
+    fn test_prune_resolves_catalog_in_project_package_extension() {
+        let yaml = r#"__metadata:
+  version: 10
+  cacheKey: 10c0
+
+"is-number@npm:7.0.0":
+  version: 7.0.0
+  resolution: "is-number@npm:7.0.0"
+  languageName: node
+  linkType: hard
+
+"kind-of@npm:6.0.3":
+  version: 6.0.3
+  resolution: "kind-of@npm:6.0.3"
+  languageName: node
+  linkType: hard
+
+"site@workspace:packages/site":
+  version: 0.0.0-use.local
+  resolution: "site@workspace:packages/site"
+  dependencies:
+    is-number: "npm:7.0.0"
+  languageName: unknown
+  linkType: soft
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+"#;
+
+        let mut catalog = Map::new();
+        catalog.insert("kind-of".to_string(), "6.0.3".to_string());
+        let manifest = BerryManifest::new([], Some(catalog), None).with_package_extensions([(
+            "is-number@7.0.0".to_string(),
+            [("kind-of".to_string(), "catalog:".to_string())],
+        )]);
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), Some(manifest)).unwrap();
+        let pruned = lockfile
+            .subgraph(
+                &["packages/site".to_string()],
+                &["is-number@npm:7.0.0".to_string()],
+            )
+            .unwrap();
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        assert!(
+            encoded.contains("\"kind-of@npm:6.0.3\""),
+            "catalog: in a package extension should keep the resolved dependency: {encoded}"
         );
     }
 
