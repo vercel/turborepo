@@ -54,7 +54,9 @@ With [`cacheMaxAge`](/docs/reference/configuration#cachemaxage) or [`cacheMaxSiz
 
 ## In `turbo run`
 
-`turbo run` uses the selection for the `test` task that Turborepo infers for a [Cargo workspace](/docs/guides/tools/rust#built-in-tasks). The task runs the tests of the crates that your changes can affect. You do not need `TURBO_EXPERIMENTAL_TRACE`, a flag, or a script between `turbo trace affected` and Cargo.
+For the `test` task that Turborepo infers for a [Cargo workspace](/docs/guides/tools/rust#built-in-tasks), `turbo run` asks nightly Cargo for its [unit graph](https://doc.rust-lang.org/cargo/reference/unstable.html#unit-graph). Cargo plans the workspace test targets and their compilation dependencies without building them. Turborepo traces the files those targets use, including runtime inputs such as fixtures. This works on Windows as well as macOS and Linux. You do not need `TURBO_EXPERIMENTAL_TRACE`.
+
+If the active Cargo cannot provide a compatible unit graph, `turbo run` runs the full workspace test command. This includes stable Cargo. The standalone `turbo trace affected` command does not require nightly Cargo.
 
 ```bash title="Terminal"
 turbo run test
@@ -72,16 +74,18 @@ affected tests: acme-rust#test runs the tests of 2 of 14 crates
 
 The changes are those that [`turbo trace affected`](#turbo-trace-affected) reads without flags. They start at [`TURBO_SCM_BASE`](/docs/reference/system-environment-variables#turbo_scm_base), else at the base of the pull request or push in GitHub Actions, else at the merge base with `main`. They end at [`TURBO_SCM_HEAD`](/docs/reference/system-environment-variables#turbo_scm_head), else at the working tree. The changes are unknown when the base is not in the checkout, as in a shallow clone, and outside a git repository.
 
-The `--exclude` arguments are part of the task's command, so they are part of its hash and appear in `--dry` output. Arguments after `--` still go to the test binaries.
+If only integration tests are affected, Turborepo adds `--test <name>` for each selected binary. Cargo applies these names across all selected crates. If any selected crate needs other targets, Turborepo omits `--test` so Cargo still runs unit tests and doctests.
+
+The `--exclude` and `--test` arguments are part of the task's command, so they are part of its hash and appear in `--dry` output. Arguments after `--` still go to the test binaries.
 
 A task with a [`command`](/docs/guides/tools/rust#create-your-own-tasks) in `turbo.json` runs that command as written. To always run every test, give the task a `command`.
 
 What `turbo run` does not do yet:
 
-- **By crate, not by test.** A crate with one selected test runs all of its tests.
+- **No individual test filters.** Cargo runs every test in each selected binary.
 - **The workspace task only.** The `test` task of one crate (`turbo run test --filter=<crate>`) and the tasks of other test runners run as they are.
 - **No graph from the cache.** `turbo run` builds or refreshes the graph in `.turbo/trace`. It does not fetch one [through Turborepo's cache](#storage-and-caching).
-- **Every test on Windows**, and whenever the selection fails or selects every test.
+- **No partial results on failure.** If selection fails, Turborepo runs every test.
 
 ## `turbo trace affected`
 

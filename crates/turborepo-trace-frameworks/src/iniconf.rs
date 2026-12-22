@@ -108,10 +108,27 @@ pub fn ini_section(text: &str, name: &str) -> Option<Vec<(String, IniValue)>> {
     })
 }
 
+/// A configuration larger than static tracing will read. Callers that can
+/// record uncertainty should treat this as a failed analysis, not as an
+/// absent table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TomlBudgetExceeded;
+
+/// Bytes of one TOML document static tracing will parse.
+const MAX_TOML_BYTES: usize = 1024 * 1024;
+/// Bytes of one continued value.
+const MAX_VALUE_BYTES: usize = 256 * 1024;
+
 /// The string and string-array values of TOML table `name` (dotted header).
 /// Other value types are kept as their source text. `None` if the table is
-/// absent.
-pub fn toml_table(text: &str, name: &str) -> Option<Vec<(String, IniValue)>> {
+/// absent. [`Err`] when `text` or a continued value exceeds the trace budget.
+pub fn toml_table_limited(
+    text: &str,
+    name: &str,
+) -> Result<Option<Vec<(String, IniValue)>>, TomlBudgetExceeded> {
+    if text.len() > MAX_TOML_BYTES {
+        return Err(TomlBudgetExceeded);
+    }
     let mut lines = text.lines().peekable();
     let mut found = false;
     let mut out = Vec::new();
@@ -137,56 +154,140 @@ pub fn toml_table(text: &str, name: &str) -> Option<Vec<(String, IniValue)>> {
         };
         let key = t[..eq].trim().trim_matches('"').to_owned();
         let mut value = t[eq + 1..].trim().to_owned();
-        // Multi-line arrays and strings.
-        let open = |v: &str| -> bool {
-            if v.starts_with("\"\"\"") || v.starts_with("'''") {
-                let q = &v[..3];
-                return v.len() < 6 || !v[3..].contains(q);
-            }
-            if v.starts_with('[') {
-                return bracket_depth(v) > 0;
-            }
-            false
-        };
-        while open(&value) {
+        if value.len() > MAX_VALUE_BYTES {
+            return Err(TomlBudgetExceeded);
+        }
+        // Multi-line arrays and strings. Closure is tracked on the new line
+        // only: rescanning the accumulated value is quadratic in its length.
+        let mut cont = Continuation::start(&value);
+        while cont.open() {
             let Some(next) = lines.next() else {
                 break;
             };
-            value.push('\n');
+            if value.len() + next.len() + 1 > MAX_VALUE_BYTES {
+                return Err(TomlBudgetExceeded);
+            }
+            // A closer on its own line is not content. Keeping the joiner would
+            // leave a trailing newline that the string literal does not have.
+            if !cont.closer_only(next) {
+                value.push('\n');
+            }
             value.push_str(next);
+            cont.feed(next);
         }
         out.push((key, toml_value(&value)));
     }
-    found.then_some(out)
+    Ok(found.then_some(out))
 }
 
-/// Bracket depth at the end of `v`, ignoring brackets inside strings and
-/// comments.
-fn bracket_depth(v: &str) -> i32 {
-    let mut depth = 0;
-    let mut quote: Option<char> = None;
-    let mut chars = v.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some('"'), '\\') => {
-                chars.next();
-            }
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '[') => depth += 1,
-            (None, ']') => depth -= 1,
-            (None, '#') => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        break;
-                    }
-                }
-            }
-            _ => {}
+/// [`toml_table_limited`], with a budget failure reported as an absent table.
+/// Prefer [`toml_table_limited`] where a failure must stay visible.
+pub fn toml_table(text: &str, name: &str) -> Option<Vec<(String, IniValue)>> {
+    toml_table_limited(text, name).ok().flatten()
+}
+
+/// How a continued TOML value is still open, updated one line at a time.
+enum Continuation {
+    Done,
+    Triple { quote: char, tail: u8 },
+    Brackets(BracketScan),
+}
+
+impl Continuation {
+    fn start(value: &str) -> Self {
+        if value.starts_with("\"\"\"") || value.starts_with("'''") {
+            let quote = value.chars().next().unwrap_or('"');
+            let mut c = Continuation::Triple { quote, tail: 0 };
+            c.feed_triple(&value[3..]);
+            c
+        } else if value.starts_with('[') {
+            let mut scan = BracketScan::default();
+            scan.feed(value);
+            Continuation::Brackets(scan)
+        } else {
+            Continuation::Done
         }
     }
-    depth
+
+    fn open(&self) -> bool {
+        match self {
+            Continuation::Done => false,
+            Continuation::Triple { tail, .. } => *tail < 3,
+            Continuation::Brackets(s) => s.depth > 0,
+        }
+    }
+
+    /// A line that is only the closing triple quote, not more string content.
+    fn closer_only(&self, line: &str) -> bool {
+        let Continuation::Triple { quote, tail } = *self else {
+            return false;
+        };
+        if tail >= 3 {
+            return false;
+        }
+        let closer = if quote == '"' { "\"\"\"" } else { "'''" };
+        line.trim() == closer
+    }
+
+    fn feed(&mut self, line: &str) {
+        match self {
+            Continuation::Done => {}
+            Continuation::Triple { .. } => {
+                // A newline is not a quote, so it breaks a closer split across lines.
+                self.feed_triple("\n");
+                self.feed_triple(line);
+            }
+            Continuation::Brackets(s) => s.feed(line),
+        }
+    }
+
+    fn feed_triple(&mut self, s: &str) {
+        let Continuation::Triple { quote, tail } = self else {
+            return;
+        };
+        if *tail >= 3 {
+            return;
+        }
+        for c in s.chars() {
+            if c == *quote {
+                *tail += 1;
+                if *tail >= 3 {
+                    return;
+                }
+            } else {
+                *tail = 0;
+            }
+        }
+    }
+}
+
+/// Bracket depth, quote, and comment state carried across lines.
+#[derive(Default)]
+struct BracketScan {
+    depth: i32,
+    quote: Option<char>,
+    escape: bool,
+}
+
+impl BracketScan {
+    fn feed(&mut self, line: &str) {
+        for c in line.chars() {
+            if self.escape {
+                self.escape = false;
+                continue;
+            }
+            match (self.quote, c) {
+                (Some('"'), '\\') => self.escape = true,
+                (Some(q), c) if c == q => self.quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => self.quote = Some(c),
+                (None, '[') => self.depth += 1,
+                (None, ']') => self.depth -= 1,
+                (None, '#') => break,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn toml_value(v: &str) -> IniValue {
@@ -256,4 +357,39 @@ fn next_toml_string(v: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IniValue, toml_table, toml_table_limited};
+
+    #[test]
+    fn multiline_array_and_string_close_without_rescanning() {
+        let text = r#"
+[tool.uv.workspace]
+members = [
+  "packages/*",
+  "apps/*",
+]
+note = """
+line
+"""
+"#;
+        let t = toml_table(text, "tool.uv.workspace").unwrap();
+        assert_eq!(
+            t.iter().find(|(k, _)| k == "members").map(|(_, v)| v),
+            Some(&IniValue::List(vec!["packages/*".into(), "apps/*".into()]))
+        );
+        assert_eq!(
+            t.iter().find(|(k, _)| k == "note").map(|(_, v)| v),
+            Some(&IniValue::Str("line".into()))
+        );
+    }
+
+    #[test]
+    fn an_oversized_document_is_a_budget_failure() {
+        let text = format!("[t]\nk = \"{}\"\n", "x".repeat(2 * 1024 * 1024));
+        assert!(toml_table_limited(&text, "t").is_err());
+        assert!(toml_table(&text, "t").is_none());
+    }
 }

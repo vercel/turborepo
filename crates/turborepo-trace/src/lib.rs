@@ -12,8 +12,8 @@
 //!
 //! The typed API ([`affected`], [`explain`], [`why`], [`lint`]) is what `turbo
 //! trace` calls. `why` explains a selection with the selection's own results
-//! (`witness`). `commands` (hidden) has the full option set of each command
-//! and `graph build`, for the crate's tests (`examples/harness.rs`).
+//! (`witness`). `commands` (hidden) has the option set of `affected`, `lint`,
+//! and `graph build`, for the crate's tests (`src/bin/trace_test_harness.rs`).
 //!
 //! Everything here is synchronous and CPU-bound (rayon inside): async callers
 //! use `spawn_blocking`.
@@ -52,15 +52,14 @@ mod task_entries;
 pub mod transport;
 mod tsconfigdiff;
 mod tsgovern;
-mod why;
 mod witness;
 mod workflows;
 mod xfile;
 
 pub use adapter::Packages;
 pub use api::{
-    AffectedRequest, AffectedTest, AffectedTests, Changes, LintRequest, Reason, Repo,
-    RunnerSelection, UncoveredTask, WhyRequest, affected, affected_by_changes, explain, lint,
+    AffectedRequest, AffectedTest, AffectedTests, CargoTests, Changes, LintRequest, Reason, Repo,
+    RunnerSelection, UncoveredTask, WhyRequest, affected, affected_cargo_packages, explain, lint,
     prefetch_requests, supported, why,
 };
 pub use error::Error;
@@ -85,8 +84,8 @@ impl From<u8> for ExitCode {
 }
 
 /// The full option set of each command and `graph build`, for the crate's
-/// tests (the test harness, `examples/harness.rs`, drives the library through
-/// these). `turbo trace` uses the typed API at the crate root.
+/// tests. The test harness drives the library through these options.
+/// `turbo trace` uses the typed API at the crate root.
 #[doc(hidden)]
 pub mod commands {
     use std::io::Write;
@@ -98,18 +97,12 @@ pub mod commands {
         langs::LangArgs,
         lint::{LintCmd, LintFormat},
         selection::Mode,
-        why::{ExternalsArg, PhaseArg, TraceOpts, WhyCmd},
         witness::WhyOpts,
     };
 
     /// `affected`.
     pub fn affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode, Error> {
         finish(crate::affected::cmd_affected(cmd, out))
-    }
-
-    /// `why`.
-    pub fn why(cmd: WhyCmd, out: &mut dyn Write) -> Result<ExitCode, Error> {
-        finish(crate::why::cmd_why(cmd, out))
     }
 
     /// `lint`.

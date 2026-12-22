@@ -10,6 +10,7 @@
 //! indexes, Cargo sources, Go proxies, and their environment settings) neither
 //! selects nor blocks these downloads. Dependency installers retain their
 //! native configuration; setup does not interpret their dependency sources.
+#![allow(clippy::disallowed_methods)]
 
 use std::ffi::OsString;
 

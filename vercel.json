@@ -10,6 +10,43 @@
     "bootstrapping": {
       "installCommand": "bash scripts/vercel-ci-install-tools.sh",
       "installEnv": {}
-    }
+    },
+    "tasks": [
+      {
+        "name": "turborepo-crates#test",
+        "env": {
+          "TURBO_SCM_BASE": {
+            "constant": {
+              "value": "origin/main"
+            }
+          },
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      },
+      {
+        "name": "turborepo-crates#lint",
+        "env": {
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      },
+      {
+        "name": "turbo#build",
+        "env": {
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      }
+    ]
   }
 }

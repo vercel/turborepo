@@ -7,8 +7,7 @@ use std::{
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 
 use crate::{
-    CacheError,
-    cache_archive::{CacheReader, CacheWriter, RestoreManifest},
+    cache_archive::{self, CacheReader, CacheWriter, RestoreManifest},
     signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
 };
 
@@ -21,7 +20,7 @@ impl Artifact {
     pub(crate) fn from_files(
         anchor: &AbsoluteSystemPath,
         files: &[AnchoredSystemPathBuf],
-    ) -> Result<Self, CacheError> {
+    ) -> Result<Self, cache_archive::Error> {
         let mut cache_archive = CacheWriter::spooled(ARTIFACT_MEMORY_THRESHOLD)?;
         let manifest = cache_archive.add_files(anchor, files)?;
         let mut spool = cache_archive.finish_spooled()?;
@@ -73,12 +72,21 @@ pub(crate) type UploadStream = Pin<
 >;
 
 impl ArtifactBody {
+    #[cfg(test)]
     pub(crate) fn restore(
         self: &Arc<Self>,
         anchor: &AbsoluteSystemPath,
-    ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), CacheError> {
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
+        self.restore_with_manifest(anchor, None)
+    }
+
+    pub(crate) fn restore_with_manifest(
+        self: &Arc<Self>,
+        anchor: &AbsoluteSystemPath,
+        previous_manifest: Option<&RestoreManifest>,
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
         let mut cache_reader = CacheReader::from_reader(self.reader()?, true)?;
-        let (files, manifest) = cache_reader.restore(anchor, None)?;
+        let (files, manifest) = cache_reader.restore(anchor, previous_manifest)?;
         Ok((
             files,
             Artifact {
@@ -90,7 +98,7 @@ impl ArtifactBody {
 
     /// Converts a spooled artifact into its shared representation, keeping
     /// small artifacts in memory and large ones on disk.
-    pub(crate) fn from_spool(mut spool: tempfile::SpooledTempFile) -> Result<Self, CacheError> {
+    pub(crate) fn from_spool(mut spool: tempfile::SpooledTempFile) -> std::io::Result<Self> {
         if spool.is_rolled() {
             let mut file = spool.into_file()?;
             // Rewind so the first consumer reads from the start.
@@ -143,7 +151,7 @@ impl ArtifactBody {
 
     /// Copies the complete archive bytes to `writer`, reading from the start
     /// in bounded chunks regardless of where previous consumers stopped.
-    pub(crate) fn copy_to(&self, mut writer: impl Write) -> Result<(), CacheError> {
+    pub(crate) fn copy_to(&self, mut writer: impl Write) -> std::io::Result<()> {
         std::io::copy(&mut self.reader()?, &mut writer)?;
         Ok(())
     }

@@ -385,3 +385,59 @@ globalConfigurationRuleTester.run(
     ]
   }
 );
+
+// Test that an env wildcard pattern that fails to match does not explore every
+// wildcard split of the key
+const wildcardCwd = path.join(
+  __dirname,
+  "../../../../__fixtures__/configs/wildcard-matching"
+);
+const wildcardOptions = () => ({
+  options: [{ cwd: wildcardCwd }]
+});
+
+// A backtracking matcher needs seconds to fail these keys against the
+// fixture's `*A*A*A*A*A*A*A*A*A*A*B` and `*A*A*A*A*A*A*A*A*A*A*C` patterns.
+const wildcardAdversarialKey = (suffix: string) => `${suffix}${"A".repeat(36)}`;
+const wildcardMatchingKey = (suffix: string) => `${"A".repeat(10)}${suffix}`;
+
+const wildcardRuleTester = new RuleTester({
+  languageOptions: { ecmaVersion: 2020, sourceType: "script" }
+});
+
+wildcardRuleTester.run(`${RULES.noUndeclaredEnvVars} (wildcards)`, rule, {
+  valid: [
+    {
+      code: `var x = process.env.${wildcardMatchingKey("B")};`,
+      ...wildcardOptions()
+    },
+    {
+      code: `var x = process.env.${wildcardMatchingKey("C")};`,
+      ...wildcardOptions()
+    }
+  ],
+  invalid: [
+    {
+      code: `var x = process.env.${wildcardAdversarialKey("B")};`,
+      ...wildcardOptions(),
+      errors: [
+        {
+          message: `${wildcardAdversarialKey(
+            "B"
+          )} is not listed as a dependency in turbo.json`
+        }
+      ]
+    },
+    {
+      code: `var x = process.env.${wildcardAdversarialKey("C")};`,
+      ...wildcardOptions(),
+      errors: [
+        {
+          message: `${wildcardAdversarialKey(
+            "C"
+          )} is not listed as a dependency in turbo.json`
+        }
+      ]
+    }
+  ]
+});

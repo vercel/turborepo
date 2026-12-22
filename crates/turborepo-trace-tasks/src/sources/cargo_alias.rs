@@ -150,21 +150,40 @@ impl CargoAliases {
     }
 }
 
-/// The cargo workspace root above `dir` (the topmost `Cargo.toml` with
-/// `[workspace]` below the repo root), else the nearest `Cargo.toml`'s
-/// directory.
+/// A nested Cargo workspace owns its own build inputs, even when the repo
+/// root is also a workspace. Standalone crates use their manifest directory.
 pub fn workspace_root(dir: &Path, repo_root: &Path) -> Option<PathBuf> {
     let nearest = find_up(dir, "Cargo.toml", Some(repo_root))?;
-    let mut root = nearest.parent()?.to_path_buf();
-    for x in dir.ancestors() {
-        if !x.starts_with(repo_root) {
-            break;
+    let package = nearest.parent()?;
+    for root in package.ancestors().take_while(|p| p.starts_with(repo_root)) {
+        let Some(manifest) = fsx::read_to_string(root.join("Cargo.toml"))
+            .ok()
+            .and_then(|s| s.parse::<toml::Table>().ok())
+        else {
+            continue;
+        };
+        if root == package
+            && let Some(path) = manifest
+                .get("package")
+                .and_then(|p| p.get("workspace"))
+                .and_then(|w| w.as_str())
+        {
+            let explicit = fsx::join(package, path);
+            // One membership covers both the workspace and the crate. For a
+            // sibling workspace, keep the wider repository bound.
+            return Some(
+                if explicit.starts_with(repo_root) && package.starts_with(&explicit) {
+                    explicit
+                } else {
+                    repo_root.to_path_buf()
+                },
+            );
         }
-        if fsx::read_to_string(x.join("Cargo.toml")).is_ok_and(|s| s.contains("[workspace]")) {
-            root = x.to_path_buf();
+        if manifest.get("workspace").is_some_and(|w| w.is_table()) {
+            return Some(root.to_path_buf());
         }
     }
-    Some(root)
+    Some(package.to_path_buf())
 }
 
 /// The directory of the workspace member named `name` (or whose directory is

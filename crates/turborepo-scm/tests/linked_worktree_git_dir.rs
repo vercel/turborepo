@@ -7,6 +7,7 @@
 //! cargo gives it a test binary of its own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 

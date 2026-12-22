@@ -38,6 +38,16 @@ pub enum LockfileChange {
     ChangedPackages(HashSet<turborepo_lockfiles::Package>),
 }
 
+/// One file that can change external resolution, as it stood before the
+/// change. A changed resolution file only describes what is affected once the
+/// ecosystem that owns it resolves the difference.
+pub struct ChangedResolutionFile {
+    /// The file's repository-relative path, which selects the resolver.
+    pub path: AnchoredSystemPathBuf,
+    /// The file's contents at the base of the compared range.
+    pub previous_contents: Vec<u8>,
+}
+
 /// This describes the state of a change to a lockfile.
 pub enum LockfileContents {
     /// Changes resolved from two explicit SCM snapshots.
@@ -48,12 +58,9 @@ pub enum LockfileContents {
     /// previous lockfile (i.e. `git status`, or perhaps a lockfile that was
     /// deleted or otherwise inaccessible with the information we have)
     UnknownChange,
-    /// We know the lockfile changed and have its repository-relative path and
-    /// the contents of the previous lockfile.
-    Changed {
-        path: AnchoredSystemPathBuf,
-        previous_contents: Vec<u8>,
-    },
+    /// We know these resolution files changed and have their contents before
+    /// the change. Every one of them contributes affected packages.
+    Changed(Vec<ChangedResolutionFile>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -116,6 +123,37 @@ pub fn merge_changed_packages<T: Hash + Eq>(
 ) {
     for (package, reason) in new_changes {
         changed_packages.entry(package).or_insert(reason);
+    }
+}
+
+/// Merges lockfile-derived changes into the packages changed by files.
+///
+/// Each package carries a single reason, but a package can be invalidated for
+/// two independent reasons at once: a file inside it changed, and its resolved
+/// dependency closure changed. Task-level affectedness seeds a package's tasks
+/// from its lockfile reason, so a file change must not swallow it.
+pub fn merge_lockfile_changes(
+    changed_packages: &mut HashMap<WorkspacePackage, PackageInclusionReason>,
+    lockfile_changes: impl IntoIterator<Item = ExternalDependencyChange>,
+) {
+    for change in lockfile_changes {
+        let already_lockfile_change = changed_packages.get(&change.package).is_some_and(|reason| {
+            matches!(
+                reason,
+                PackageInclusionReason::LockfileChanged { .. }
+                    | PackageInclusionReason::ConservativeRootLockfileChanged
+            )
+        });
+        if already_lockfile_change {
+            continue;
+        }
+        changed_packages.insert(
+            change.package,
+            PackageInclusionReason::LockfileChanged {
+                added: change.added,
+                removed: change.removed,
+            },
+        );
     }
 }
 
@@ -196,13 +234,20 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                 } => (packages, root_dependency_changed),
             };
         let mut changes = match lockfile_contents {
-            LockfileContents::Changed {
-                path,
-                previous_contents,
-            } => self.apply_lockfile_changes(
-                changed_pkgs,
-                self.get_changed_packages_from_lockfile(&path, &previous_contents),
-            ),
+            LockfileContents::Changed(changed) => {
+                // Every changed resolution file contributes. A file whose
+                // comparison cannot be resolved leaves the whole change
+                // undetermined, so one ecosystem's precise comparison never
+                // hides another's.
+                let resolved = changed
+                    .iter()
+                    .map(|file| {
+                        self.get_changed_packages_from_lockfile(&file.path, &file.previous_contents)
+                    })
+                    .collect::<Result<Vec<_>, ChangeMapError>>()
+                    .map(|each| each.concat());
+                self.apply_lockfile_changes(changed_pkgs, resolved)
+            }
             LockfileContents::Resolved(changes) => {
                 self.apply_lockfile_changes(changed_pkgs, Ok(changes))
             }
@@ -257,20 +302,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             "found {} packages changed by lockfile",
             lockfile_changes.len()
         );
-        merge_changed_packages(
-            &mut changed_pkgs,
-            lockfile_changes.into_iter().map(|change| {
-                let ExternalDependencyChange {
-                    package,
-                    added,
-                    removed,
-                } = change;
-                (
-                    package,
-                    PackageInclusionReason::LockfileChanged { added, removed },
-                )
-            }),
-        );
+        merge_lockfile_changes(&mut changed_pkgs, lockfile_changes);
 
         if let Err(error) = self.add_relationship_affected_packages(&mut changed_pkgs) {
             tracing::error!(%error, "relationship affectedness projection failed");

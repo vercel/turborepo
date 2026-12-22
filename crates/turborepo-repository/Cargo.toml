@@ -40,6 +40,7 @@ turborepo-lockfile-hash = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-package-manager = { workspace = true }
 turborepo-rayon-compat = { workspace = true }
+turborepo-task-id = { workspace = true }
 wax = { workspace = true }
 which = { workspace = true }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
@@ -52,6 +53,3 @@ insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
-
-[features]
-test-util = []

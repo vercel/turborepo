@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeSet, HashMap},
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_graphql::Object;
 use itertools::Itertools;
@@ -84,31 +80,29 @@ impl Package {
             .count()
     }
 
-    pub fn get_tasks(&self) -> HashMap<String, Spanned<String>> {
+    /// The script of a single task. Clones that one script rather than the
+    /// workspace's whole script table, so representing many tasks stays cheap.
+    pub fn get_script(&self, task: &str) -> Option<Spanned<String>> {
         self.run
             .repo_context()
             .pkg_dep_graph()
-            .package_task_context(&self.name)
-            .map(|context| {
-                context
-                    .native_tasks()
-                    .tasks()
-                    .iter()
-                    .filter_map(|task| {
-                        task.script()
-                            .cloned()
-                            .map(|script| (task.name().to_string(), script))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .package_task_context(&self.name)?
+            .native_tasks()
+            .get(task)?
+            .script()
+            .cloned()
     }
 
     pub fn get_task_names(&self) -> BTreeSet<String> {
         // Resolved graph entries include scriptless configured tasks. Keep
         // native scripts too, even when they are not configured in the graph.
-        self.get_tasks()
-            .into_keys()
+        self.run
+            .repo_context()
+            .pkg_dep_graph()
+            .package_task_context(&self.name)
+            .map(|context| context.native_tasks().script_names())
+            .unwrap_or_default()
+            .into_iter()
             .chain(
                 self.run
                     .task_ids_for_package(self.name.as_str())
@@ -277,13 +271,12 @@ impl Package {
     }
 
     async fn tasks(&self, filter: Option<TaskPredicate>) -> Array<RepositoryTask> {
-        let scripts = self.get_tasks();
         self.get_task_names()
             .into_iter()
             .map(|name| RepositoryTask {
-                script: scripts.get(&name).cloned(),
                 name,
                 package: self.clone(),
+                path_ids: None,
             })
             .filter(|task| {
                 filter

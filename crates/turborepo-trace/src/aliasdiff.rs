@@ -193,22 +193,83 @@ impl<'a> Changed<'a> {
     }
 }
 
-/// The request a recorded specifier stands for: the import as written.
-/// Framework edges are labelled (`vitest:resolve.alias <request> ->
-/// <rewritten>`, `vitest:mock <request>`).
-fn request_of(spec: &str) -> &str {
-    let rest = match spec.split_once(' ') {
+/// The import request recovered from an edge.
+#[derive(Debug, PartialEq, Eq)]
+enum Request<'a> {
+    /// Exact original request, matched verbatim without trimming or splitting.
+    Exact(&'a str),
+    /// Unstructured alias label whose original request cannot be separated
+    /// unambiguously from its rewritten target: conservatively treated as
+    /// affected.
+    Ambiguous,
+    /// Edge carries no module request.
+    None,
+}
+
+fn is_alias_label(label: &str) -> bool {
+    matches!(
+        label,
+        "jest:moduleNameMapper"
+            | "vitest:resolve.alias"
+            | "vitest:test.alias"
+            | "jest:resolve.alias"
+    )
+}
+
+/// The request a recorded specifier stands for when no structured
+/// [`turborepo_trace_graph::Edge::request`] is present: raw specifiers stay
+/// verbatim, and labelled alias edges (`vitest:resolve.alias <request> ->
+/// <rewritten>`) split only when the delimiter is unambiguous.
+fn request_of(spec: &str) -> Request<'_> {
+    if spec.is_empty() {
+        return Request::None;
+    }
+    match spec.split_once(' ') {
         Some((label, rest))
             if label.contains(':')
                 && label.bytes().all(|b| {
                     b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.')
                 }) =>
         {
-            rest
+            if is_alias_label(label) {
+                match rest.split_once(" -> ") {
+                    Some((req, rewritten)) if !rewritten.contains(" -> ") => {
+                        if req.is_empty() {
+                            Request::None
+                        } else {
+                            Request::Exact(req)
+                        }
+                    }
+                    _ => Request::Ambiguous,
+                }
+            } else if rest.is_empty() {
+                Request::None
+            } else {
+                Request::Exact(rest)
+            }
         }
-        _ => spec,
-    };
-    rest.split_once(" -> ").map_or(rest, |(r, _)| r).trim()
+        _ => Request::Exact(spec),
+    }
+}
+
+/// The original request an edge represents. Structured [`Edge::request`] and
+/// source-extracted edges (`span.is_some()`) are matched verbatim without
+/// delimiter splitting or trimming.
+fn edge_request<'a>(e: &turborepo_trace_graph::Edge<'a>) -> Request<'a> {
+    if let Some(req) = e.request {
+        return if req.is_empty() {
+            Request::None
+        } else {
+            Request::Exact(req)
+        };
+    }
+    if e.span.is_some() {
+        return match e.specifier {
+            Some(spec) if !spec.is_empty() => Request::Exact(spec),
+            _ => Request::None,
+        };
+    }
+    e.specifier.map_or(Request::None, request_of)
 }
 
 /// Among `tests`, the ones that reach a file with a request `changed` affects
@@ -234,14 +295,17 @@ fn reaching(
     let mut affected: Vec<NodeId> = Vec::new();
     while let Some(v) = todo.pop() {
         if !turborepo_trace_store::tasks::is_pseudo_lang(g.lang(v)) && !g.is_external(v) {
-            let hit = view.out_edges(v).any(|e| {
-                e.specifier.is_some_and(|spec| {
-                    let request = request_of(spec);
-                    !request.is_empty()
-                        && *memo
-                            .entry(request)
-                            .or_insert_with(|| changed.affects(request))
-                })
+            let hit = view.out_edges(v).any(|e| match edge_request(&e) {
+                Request::Exact(request) => *memo
+                    .entry(request)
+                    .or_insert_with(|| changed.affects(request)),
+                Request::Ambiguous => true,
+                Request::None => false,
+            }) || g.extracted_requests(v).any(|request| {
+                !request.is_empty()
+                    && *memo
+                        .entry(request)
+                        .or_insert_with(|| changed.affects(request))
             });
             if hit {
                 affected.push(v);
@@ -514,16 +578,62 @@ mod tests {
 
     #[test]
     fn requests() {
-        assert_eq!(request_of("server-only"), "server-only");
-        assert_eq!(request_of("./a b"), "./a b");
+        assert_eq!(request_of("server-only"), Request::Exact("server-only"));
+        assert_eq!(request_of("./a b"), Request::Exact("./a b"));
+        assert_eq!(request_of("foo -> bar"), Request::Exact("foo -> bar"));
+        assert_eq!(
+            request_of(" padded -> spec "),
+            Request::Exact(" padded -> spec ")
+        );
         assert_eq!(
             request_of("vitest:resolve.alias server-only -> packages/x/stub.ts"),
-            "server-only"
+            Request::Exact("server-only")
         );
-        assert_eq!(request_of("vitest:mock @/lib/db"), "@/lib/db");
+        assert_eq!(
+            request_of("vitest:resolve.alias foo -> bar -> packages/x/stub.ts"),
+            Request::Ambiguous
+        );
+        assert_eq!(
+            request_of("vitest:mock @/lib/db"),
+            Request::Exact("@/lib/db")
+        );
+        assert_eq!(
+            request_of("vitest:mock foo -> bar"),
+            Request::Exact("foo -> bar")
+        );
         assert_eq!(
             request_of("vitest:config packages/x/vitest.config.ts"),
-            "packages/x/vitest.config.ts"
+            Request::Exact("packages/x/vitest.config.ts")
+        );
+
+        let attr = turborepo_trace_graph::EdgeAttr::new(
+            turborepo_trace_graph::RefKind::Require,
+            turborepo_trace_graph::Phase::Runtime,
+            turborepo_trace_graph::RefFlags::NONE,
+        );
+        // Structured request wins verbatim over the display label.
+        let aliased = turborepo_trace_graph::Edge {
+            to: None,
+            attr,
+            line: 0,
+            span: None,
+            specifier: Some("vitest:resolve.alias foo -> bar -> packages/x/stub.ts"),
+            request: Some("foo -> bar"),
+        };
+        assert_eq!(edge_request(&aliased), Request::Exact("foo -> bar"));
+        // Source-extracted edge with a colon-bearing specifier is not stripped as a
+        // label.
+        let extracted = turborepo_trace_graph::Edge {
+            to: None,
+            attr,
+            line: 1,
+            span: Some(turborepo_trace_graph::Span { start: 0, end: 20 }),
+            specifier: Some("virtual:ns -> target"),
+            request: None,
+        };
+        assert_eq!(
+            edge_request(&extracted),
+            Request::Exact("virtual:ns -> target")
         );
     }
 

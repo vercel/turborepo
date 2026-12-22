@@ -120,9 +120,13 @@ pub(crate) fn dump(
     let mut present: BTreeSet<(&str, String, std::borrow::Cow<'static, str>)> = BTreeSet::new();
     let mut present_ix: BTreeSet<(String, usize)> = BTreeSet::new();
     let mut paths = Vec::new();
+    let walkups_ok = crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice());
     for (i, p) in s.probes.iter().enumerate() {
         for (tag, expand) in PRESENCE {
             paths.clear();
+            if !walkups_ok {
+                continue;
+            }
             expand(p, &mut paths);
             for rel in &paths {
                 let a = abs(&root, rel);

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     backtrace::Backtrace,
     collections::HashSet,
@@ -75,7 +77,7 @@ impl SCM {
         let Self::Git(git) = self else {
             return Ok(HashSet::new());
         };
-        let pathspec = git.root.anchor(turbo_root)?;
+        let pathspec = git.root().anchor(turbo_root)?;
         let pathspec = if pathspec.as_str().is_empty() {
             String::new()
         } else {
@@ -162,7 +164,7 @@ impl SCM {
     pub fn is_path_committed(&self, path: &AbsoluteSystemPath) -> Result<bool, Error> {
         match self {
             Self::Git(git) => {
-                let relative = git.root.anchor(path)?.to_unix();
+                let relative = git.root().anchor(path)?.to_unix();
                 let output = git.execute_git_command(
                     &[
                         "--literal-pathspecs",
@@ -593,7 +595,7 @@ impl GitRepo {
         // workspaces) that subprocess re-hashes every tracked file with
         // sha1dc and costs seconds of serial wall time.
         let info_attributes_exists = self
-            .root
+            .root()
             .join_components(&[".git", "info", "attributes"])
             .exists();
         if let Some((root, sensitivity)) =
@@ -740,9 +742,10 @@ impl GitRepo {
 
         use sha2::Digest;
 
-        let mut child = match crate::git_command(self.bin.as_std_path())
+        let mut child = match self
+            .cli
+            .command()
             .args(args)
-            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -889,7 +892,7 @@ impl GitRepo {
         merge_base: bool,
         on_committed: impl FnOnce(&HashSet<AnchoredSystemPathBuf>),
     ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
-        let turbo_root_relative_to_git_root = self.root.anchor(turbo_root)?;
+        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
         let pathspec = turbo_root_relative_to_git_root.as_str();
 
         let mut files = HashSet::new();
@@ -960,8 +963,8 @@ impl GitRepo {
     }
 
     pub fn execute_git_command(&self, args: &[&str], pathspec: &str) -> Result<Vec<u8>, Error> {
-        let mut command = crate::git_command(self.bin.as_std_path());
-        command.args(args).current_dir(&self.root);
+        let mut command = self.cli.command();
+        command.args(args);
 
         if !pathspec.is_empty() {
             command.arg("--").arg(pathspec);
@@ -1001,7 +1004,7 @@ impl GitRepo {
         turbo_root: &AbsoluteSystemPath,
         path: &RelativeUnixPath,
     ) -> Result<AnchoredSystemPathBuf, Error> {
-        let absolute_file_path = self.root.join_unix_path(path);
+        let absolute_file_path = self.root().join_unix_path(path);
         let anchored_to_turbo_root_file_path = turbo_root.anchor(&absolute_file_path)?;
         Ok(anchored_to_turbo_root_file_path)
     }
@@ -1011,7 +1014,7 @@ impl GitRepo {
         base: &RangeBase,
         file_path: &AbsoluteSystemPath,
     ) -> Result<Vec<u8>, Error> {
-        let anchored_file_path = self.root.anchor(file_path)?;
+        let anchored_file_path = self.root().anchor(file_path)?;
         let revision = self.resolve_range_base(base)?;
         let arg = format!("{}:{}", revision, anchored_file_path.to_unix());
 
@@ -3240,16 +3243,8 @@ mod tests {
     }
 
     fn make_git_repo(root: &AbsoluteSystemPath) -> GitRepo {
-        let bin = GitRepo::find_bin().expect("git binary required for tests");
-        GitRepo {
-            root: root.to_owned(),
-            bin,
-            attrs: std::sync::OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            file_hash_mode: crate::FileHashMode::ContentOnly,
-            slowest_files: None,
-            change_prefetch: Default::default(),
-        }
+        let bin = crate::GitCli::find_bin().expect("git binary required for tests");
+        GitRepo::with_bin_and_root(bin, root.to_owned())
     }
 
     #[test]

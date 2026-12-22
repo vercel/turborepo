@@ -28,7 +28,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 use bitflags::bitflags;
@@ -261,63 +261,127 @@ fn class_edges<'l>(
         .collect()
 }
 
-fn classes<'l>(old: &'l Lockfile, new: &'l Lockfile, ids: &Identities) -> Classes {
+/// Worklist refinement. `None` when the graph would force more than a linear
+/// amount of work; the caller then treats every closure as changed.
+fn classes<'l>(old: &'l Lockfile, new: &'l Lockfile, ids: &Identities) -> Option<Classes> {
     let mut strings: FxHashMap<&'l str, u32> = FxHashMap::default();
     let sides = [
         class_edges(old, &mut strings),
         class_edges(new, &mut strings),
     ];
-    let mut cur = [ids.old.clone(), ids.new.clone()];
-    let mut count = {
-        let mut seen: Vec<u32> = cur.iter().flatten().copied().collect();
-        seen.sort_unstable();
-        seen.dedup();
-        seen.len()
-    };
-    let total = cur[0].len() + cur[1].len();
-    let mut table: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
-    let mut key: Vec<u32> = Vec::new();
-    // Each round splits classes by the classes of the edge targets; it stops when a
-    // round splits nothing. At most one round per package (each round but the
-    // last adds a class).
-    for _ in 0..=total {
-        table.clear();
-        let mut next = [
-            Vec::with_capacity(cur[0].len()),
-            Vec::with_capacity(cur[1].len()),
-        ];
-        for side in 0..2 {
-            for (i, edges) in sides[side].iter().enumerate() {
-                key.clear();
-                key.push(cur[side][i]);
-                for &(name, kind, target) in edges {
-                    let target = if kind == 0 {
-                        cur[side][target as usize]
-                    } else {
-                        target
-                    };
-                    key.extend([name, u32::from(kind), target]);
-                }
-                let id = table.len() as u32;
-                let class = match table.get(key.as_slice()) {
-                    Some(&c) => c,
-                    None => {
-                        table.insert(key.clone(), id);
-                        id
+    let mut class = [ids.old.clone(), ids.new.clone()];
+    let mut rev = [
+        vec![Vec::<u32>::new(); class[0].len()],
+        vec![Vec::<u32>::new(); class[1].len()],
+    ];
+    let mut edge_count = 0usize;
+    for side in 0..2 {
+        for (src, edges) in sides[side].iter().enumerate() {
+            edge_count += edges.len();
+            for &(_, kind, target) in edges {
+                if kind == 0 {
+                    let t = target as usize;
+                    if t < rev[side].len() {
+                        rev[side][t].push(src as u32);
                     }
-                };
-                next[side].push(class);
+                }
             }
         }
-        let stable = table.len() == count;
-        count = table.len();
-        cur = next;
-        if stable {
-            break;
+    }
+    let n = class[0].len() + class[1].len();
+    let budget = 64usize.saturating_mul(n.saturating_add(edge_count).saturating_add(1));
+    let mut work = 0usize;
+    let mut next_id = ids.in_old.len() as u32;
+    let mut size: HashMap<u32, usize> = HashMap::new();
+    for classes in &class {
+        for &c in classes {
+            *size.entry(c).or_default() += 1;
         }
     }
-    let [old, new] = cur;
-    Classes { old, new }
+    // Simultaneous waves. A class keeps its id when every member still agrees, so
+    // a dependency cycle does not renumber forever. Only packages whose target
+    // class moved are recomputed.
+    type Members = Vec<(u8, u32)>;
+    let mut batch = Members::with_capacity(n);
+    for (side, classes) in class.iter().enumerate() {
+        batch.extend((0..classes.len()).map(|i| (side as u8, i as u32)));
+    }
+    let mut queued = [vec![false; class[0].len()], vec![false; class[1].len()]];
+    while !batch.is_empty() {
+        let mut groups: HashMap<u32, HashMap<Vec<u32>, Members>> = HashMap::new();
+        let mut dirty_count: HashMap<u32, usize> = HashMap::new();
+        for (side_u, i_u) in batch.drain(..) {
+            queued[side_u as usize][i_u as usize] = false;
+            let side = side_u as usize;
+            let i = i_u as usize;
+            let edges = &sides[side][i];
+            work += 1 + edges.len();
+            if work > budget {
+                return None;
+            }
+            let mut sig = Vec::with_capacity(edges.len() * 3);
+            for &(name, kind, target) in edges {
+                let target = if kind == 0 {
+                    class[side][target as usize]
+                } else {
+                    target
+                };
+                sig.extend([name, u32::from(kind), target]);
+            }
+            let cid = class[side][i];
+            *dirty_count.entry(cid).or_default() += 1;
+            groups
+                .entry(cid)
+                .or_default()
+                .entry(sig)
+                .or_default()
+                .push((side_u, i_u));
+        }
+        let mut moved: Vec<(u8, u32)> = Vec::new();
+        for (cid, by_sig) in groups {
+            let full =
+                dirty_count.get(&cid).copied().unwrap_or(0) == size.get(&cid).copied().unwrap_or(0);
+            let keep = if full && by_sig.len() > 1 {
+                by_sig
+                    .iter()
+                    .max_by_key(|(_, members)| members.len())
+                    .map(|(sig, _)| sig.clone())
+            } else if full {
+                // One signature and every member was recomputed: the class is stable.
+                continue;
+            } else {
+                None
+            };
+            for (sig, members) in by_sig {
+                if keep.as_ref().is_some_and(|k| k == &sig) {
+                    continue;
+                }
+                let new_id = next_id;
+                next_id = next_id.saturating_add(1);
+                if let Some(left) = size.get_mut(&cid) {
+                    *left = left.saturating_sub(members.len());
+                }
+                size.insert(new_id, members.len());
+                for (side_u, i_u) in members {
+                    class[side_u as usize][i_u as usize] = new_id;
+                    moved.push((side_u, i_u));
+                }
+            }
+        }
+        for (side_u, i_u) in moved {
+            for &src in &rev[side_u as usize][i_u as usize] {
+                work += 1;
+                if work > budget {
+                    return None;
+                }
+                if !std::mem::replace(&mut queued[side_u as usize][src as usize], true) {
+                    batch.push((side_u, src));
+                }
+            }
+        }
+    }
+    let [old, new] = class;
+    Some(Classes { old, new })
 }
 
 /// Interned content identities of both lockfiles' packages (shared numbering).
@@ -432,10 +496,82 @@ pub fn diff(old: &Lockfile, new: &Lockfile) -> LockDiff {
         }
     }
 
-    let classes = classes(old, new, &ids);
-    let (affected, reached) = affected(old, new, &ids, &classes, &same_id);
+    match classes(old, new, &ids) {
+        Some(classes) => {
+            let (affected, reached) = affected(old, new, &ids, &classes, &same_id);
+            out.affected = affected;
+            out.importers = importer_diffs(old, new, &ids, &classes, &reached);
+            out
+        }
+        None => conservative_closures(out, old, new, &ids),
+    }
+}
+
+/// Closure comparison exceeded its work budget. Every new package is
+/// closure-changed, and every importer dependency is affected.
+fn conservative_closures(
+    mut out: LockDiff,
+    old: &Lockfile,
+    new: &Lockfile,
+    ids: &Identities,
+) -> LockDiff {
+    let mut affected = AffectedPackages::default();
+    for (j, p) in new.packages().iter().enumerate() {
+        if !ids.in_old[ids.new[j] as usize] {
+            affected.identity_changed.insert(p.id.clone());
+        }
+        affected.closure_changed.insert(p.id.clone());
+    }
+    for (i, p) in old.packages().iter().enumerate() {
+        if !ids.in_new[ids.old[i] as usize] {
+            affected.removed_identities.insert(p.id.clone());
+        }
+    }
+    let mut importers = Vec::new();
+    let mut push = |path: String, status: ImporterStatus, edges: &[DepEdge]| {
+        let mut names: Vec<String> = edges.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        if status != ImporterStatus::Present || !names.is_empty() {
+            importers.push(ImporterDiff {
+                path,
+                status,
+                changed: Vec::new(),
+                affected: names,
+            });
+        }
+    };
+    let (oi, ni) = (old.importers(), new.importers());
+    let (mut i, mut j) = (0, 0);
+    while i < oi.len() || j < ni.len() {
+        match merge_order(oi.get(i).map(|x| &x.path), ni.get(j).map(|x| &x.path)) {
+            Ordering::Less => {
+                push(
+                    oi[i].path.clone(),
+                    ImporterStatus::Removed,
+                    &oi[i].dependencies,
+                );
+                i += 1;
+            }
+            Ordering::Greater => {
+                push(
+                    ni[j].path.clone(),
+                    ImporterStatus::Added,
+                    &ni[j].dependencies,
+                );
+                j += 1;
+            }
+            Ordering::Equal => {
+                let mut edges = oi[i].dependencies.clone();
+                edges.extend(ni[j].dependencies.iter().cloned());
+                push(ni[j].path.clone(), ImporterStatus::Present, &edges);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
     out.affected = affected;
-    out.importers = importer_diffs(old, new, &ids, &classes, &reached);
+    out.importers = importers;
     out
 }
 
@@ -635,4 +771,59 @@ fn importer_diffs(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Lockfile, LockfileFormat, LockfileMeta,
+        model::{DepEdge, DepKind, LockedPackage, Target},
+    };
+
+    fn pkg(id: &str, dep: Option<&str>) -> LockedPackage {
+        let mut p = LockedPackage::new(id, "foo", "1.0.0");
+        p.integrity = Some("sha512-same".into());
+        if let Some(d) = dep {
+            p.dependencies.push(DepEdge {
+                name: "foo".into(),
+                kind: DepKind::Prod,
+                target: Target::Package(d.into()),
+                specifier: None,
+            });
+        }
+        p
+    }
+
+    fn lock(pkgs: Vec<LockedPackage>) -> Lockfile {
+        Lockfile::from_parts(
+            LockfileFormat::Pnpm,
+            "9.0",
+            pkgs,
+            Vec::new(),
+            LockfileMeta::default(),
+        )
+    }
+
+    #[test]
+    fn peer_variant_chain_marks_the_dependents() {
+        let old = lock(vec![pkg("foo@1.0.0", None)]);
+        let new = lock(vec![
+            pkg("foo@1.0.0", None),
+            pkg("foo@1.0.0(peer@1)", Some("foo@1.0.0")),
+            pkg("foo@1.0.0(peer@2)", Some("foo@1.0.0(peer@1)")),
+        ]);
+        let d = diff(&old, &new);
+        let changed = d.affected_packages().closure_changed.clone();
+        assert!(changed.contains("foo@1.0.0(peer@1)"));
+        assert!(changed.contains("foo@1.0.0(peer@2)"));
+        assert!(!changed.contains("foo@1.0.0"));
+    }
+
+    #[test]
+    fn identical_packages_are_unchanged() {
+        let a = lock(vec![pkg("foo@1.0.0", None)]);
+        let b = lock(vec![pkg("foo@1.0.0", None)]);
+        assert!(diff(&a, &b).is_empty());
+    }
 }

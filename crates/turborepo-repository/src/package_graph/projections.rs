@@ -82,6 +82,10 @@ impl RelationshipIndex {
         let mut prune_all = vec![Vec::new(); names.len()];
         let mut prune_production = vec![Vec::new(); names.len()];
 
+        // Peer declarations use package.json names, not graph IDs. Build the
+        // index only when a required peer is encountered. Native namesakes
+        // are never installable JavaScript peers.
+        let mut peer_workspaces = None;
         for group in relationships.groups() {
             let Some(source) = lookup_identity(&non_root_lookup, root, group.source()) else {
                 unreachable!("validated relationship source must have a scope ID")
@@ -101,11 +105,19 @@ impl RelationshipIndex {
                 // workspace even when the peer specifier was classified external
                 // or a duplicate dev declaration won the graph projection.
                 // Optional peers are never retained here.
-                if relationship.kind() == (DependencyKind::Peer { optional: false })
-                    && let Some(target) =
-                        lookup_identity(&non_root_lookup, root, relationship.declaration_name())
-                {
-                    required_peers.push(target);
+                if relationship.kind() == (DependencyKind::Peer { optional: false }) {
+                    let peers = peer_workspaces.get_or_insert_with(|| {
+                        repository
+                            .package_json_packages()
+                            .filter_map(|(identity, _)| {
+                                let id = non_root_lookup.get(identity)?;
+                                Some((repository.manifest_name(identity), *id))
+                            })
+                            .collect::<HashMap<_, _>>()
+                    });
+                    if let Some(&target) = peers.get(relationship.declaration_name()) {
+                        required_peers.push(target);
+                    }
                 }
 
                 let input_declaration_is_first =

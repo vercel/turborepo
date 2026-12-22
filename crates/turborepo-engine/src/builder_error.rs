@@ -38,6 +38,15 @@ pub enum Error {
     #[error(transparent)]
     #[diagnostic(transparent)]
     MissingTurboJsonExtends(Box<MissingTurboJsonExtends>),
+    #[error(
+        "Package `{workspace}` extends `{selector}`, which matches multiple toolchains. Specify \
+         one of: {choices}"
+    )]
+    AmbiguousExtends {
+        workspace: PackageName,
+        selector: String,
+        choices: String,
+    },
     #[error(transparent)]
     #[diagnostic(transparent)]
     CyclicExtends(Box<CyclicExtends>),

@@ -97,6 +97,7 @@ impl TurborepoMfeConfig {
 
     /// Gets the custom config filename from environment variable if set.
     /// Returns None if not set, or Error if invalid.
+    #[allow(clippy::disallowed_methods)]
     fn get_custom_config_name() -> Result<Option<String>, Error> {
         match std::env::var(CUSTOM_CONFIG_ENV_VAR) {
             Ok(filename) if !filename.is_empty() => {

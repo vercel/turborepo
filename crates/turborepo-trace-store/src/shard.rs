@@ -27,9 +27,9 @@ use rkyv::{Archive, Deserialize, Serialize, util::AlignedVec};
 use turbopath::{MAX_TRACE_ARTIFACT_BYTES, read_regular_file_bounded_bytes};
 
 /// Version of the shard layout. Bump on any change to the types in this module.
-/// (45: the key of a file that imports a workspace package through a lockfile
-/// link has the config chain that governs the link's resolution.)
-pub const FORMAT_VERSION: u32 = 45;
+/// (46: `EdgeRec::request` carries the original module request separately from
+/// a human-readable framework edge label.)
+pub const FORMAT_VERSION: u32 = 46;
 
 const MAGIC: &[u8; 8] = b"DTSHARD\0";
 const HEADER: usize = 32;
@@ -394,6 +394,8 @@ pub struct EdgeRec {
     pub span: [u32; 2],
     /// The specifier as written.
     pub spec: String,
+    /// Original module request when `spec` is a human-readable framework label.
+    pub request: Option<String>,
     /// Where it points.
     pub target: TargetRec,
 }
@@ -799,9 +801,101 @@ fn check(bytes: &[u8], name: &str) -> Result<std::ops::Range<usize>, ShardError>
 /// for it: it only detects damage, and anyone who can write a store file (a
 /// commit that adds `.turbo/trace`, a cache entry) can recompute it.
 fn validate(s: LoadedShard, name: &str) -> Result<LoadedShard, ShardError> {
-    rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
+    let shard = rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
         .map_err(|e| ShardError::Archive(name.into(), e.to_string()))?;
+    check_refs(shard).map_err(|e| ShardError::Archive(name.into(), e))?;
     Ok(s)
+}
+
+/// Checks every cross-table reference of a structurally valid archive: that a
+/// `u32` addresses an entry is no part of what `rkyv::access` proves, and the
+/// readers of a shard ([`crate::filereuse`] planning reuse, [`crate::compose`]
+/// and [`crate::build`]) index these tables directly. A shard that fails is
+/// read as a cache miss, so a crafted index retraces its package instead of
+/// panicking the build.
+fn check_refs(s: &ArchivedShard) -> Result<(), String> {
+    let out_of_range =
+        |table: &str, i: u32, len: usize| format!("{table} index {i} out of range ({len} entries)");
+    let all = |table: &str, ix: &rkyv::vec::ArchivedVec<rkyv::Archived<u32>>, len: usize| {
+        for i in ix.iter() {
+            if i.to_native() as usize >= len {
+                return Err(out_of_range(table, i.to_native(), len));
+            }
+        }
+        Ok(())
+    };
+    let one = |table: &str, i: u32, len: usize| {
+        if (i as usize) < len {
+            Ok(())
+        } else {
+            Err(out_of_range(table, i, len))
+        }
+    };
+    let files = s.files.len();
+    let probes = s.probes.len();
+    let memberships = s.memberships.len();
+    let configs = s.configs.len();
+    let found = s.obs.found.len();
+    let links = s.obs.links.len();
+    let details = s.details.len();
+    let groups = s.key_groups.len();
+
+    all("path_configs", &s.path_configs, configs)?;
+    all("hub_members", &s.hub_members, memberships)?;
+    all("key_only", &s.key_only, memberships)?;
+    for f in s.tests.iter() {
+        one("tests[].file", f.file.to_native(), files)?;
+    }
+    for t in s.tasks.iter() {
+        one("tasks[].file", t.file.to_native(), files)?;
+    }
+    for h in s.hubs.iter() {
+        one("hubs[].file", h.file.to_native(), files)?;
+    }
+    for p in s.parts.iter() {
+        one("parts[].file", p.file.to_native(), files)?;
+    }
+    for g in s.key_groups.iter() {
+        all("key_groups[].probes", &g.probes, probes)?;
+        all("key_groups[].memberships", &g.memberships, memberships)?;
+        all("key_groups[].configs", &g.configs, configs)?;
+        all("key_groups[].links", &g.links, links)?;
+    }
+    for f in s.files.iter() {
+        all("files[].key_configs", &f.key_configs, configs)?;
+        all("files[].key_groups", &f.key_groups, groups)?;
+        all("files[].found", &f.found, found)?;
+        all("files[].links", &f.links, links)?;
+        for u in f.uncertainties.iter() {
+            one(
+                "files[].uncertainties[].detail",
+                u.detail.to_native(),
+                details,
+            )?;
+        }
+        for r in f.refs.iter() {
+            all("refs[].probes", &r.probes, probes)?;
+            all("refs[].memberships", &r.memberships, memberships)?;
+            all("refs[].configs", &r.configs, configs)?;
+            for e in r.edges.iter() {
+                if let ArchivedTargetRec::File(t) = &e.target {
+                    one("edges[].target", t.to_native(), files)?;
+                }
+            }
+        }
+    }
+    let states = &s.obs.states;
+    for p in states.probes.iter() {
+        one("states.probes[].probe", p.probe.to_native(), probes)?;
+    }
+    // A walk-up with a non-canonical directory, more levels than the package has
+    // ancestors in the repository, or an expansion past the budget is a cache
+    // miss: the package is traced again instead of the refresh allocating the
+    // expansion.
+    if !crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice()) {
+        return Err("walk-up record is not a canonical path inside the repository".into());
+    }
+    Ok(())
 }
 
 /// Parses shard file bytes.
@@ -904,17 +998,24 @@ pub const LOG_FILE: &str = "pack.log";
 /// Maps a pack file or log read-only (a heap copy where mapping fails, or for
 /// empty files).
 fn map_file(path: &Path) -> Option<Buf> {
-    let f = std::fs::File::open(path).ok()?;
+    map_open_file(&std::fs::File::open(path).ok()?)
+}
+
+fn map_open_file(f: &std::fs::File) -> Option<Buf> {
     let len = f.metadata().ok()?.len() as usize;
     if len > 0 {
         // SAFETY: store files are written by rename (pack) or appended to (log); the
         // only truncation cuts a log's torn tail, beyond every record a reader
         // indexed.
-        if let Ok(m) = unsafe { memmap2::Mmap::map(&f) } {
+        if let Ok(m) = unsafe { memmap2::Mmap::map(f) } {
             return Some(Buf::Map(m));
         }
     }
-    read_aligned(path).map(Buf::Heap)
+    use turborepo_trace_core::os::FileExt;
+    let mut buf = AlignedVec::with_capacity(len);
+    buf.resize(len, 0);
+    f.read_exact_at(&mut buf, 0).ok()?;
+    Some(Buf::Heap(buf))
 }
 
 fn read_aligned(path: &Path) -> Option<AlignedVec> {
@@ -1182,12 +1283,8 @@ impl Pack {
     /// many were found.
     // Invariant: a fixed-width range of the slice converts to an array of that width.
     #[allow(clippy::expect_used)]
-    pub fn forget(path: &Path, keys: &[String]) -> std::io::Result<usize> {
+    pub(crate) fn forget(f: &std::fs::File, keys: &[String]) -> std::io::Result<usize> {
         use turborepo_trace_core::os::FileExt;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
         let mut head = [0u8; 16];
         f.read_exact_at(&mut head, 0)?;
         if &head[..8] != PACK_MAGIC {
@@ -1216,7 +1313,11 @@ impl Pack {
 
     /// Reads a pack file alone (`None` if missing or malformed).
     pub fn read(path: &Path) -> Option<Pack> {
-        let b = map_file(path)?;
+        Self::from_file(&std::fs::File::open(path).ok()?)
+    }
+
+    pub(crate) fn from_file(f: &std::fs::File) -> Option<Pack> {
+        let b = map_open_file(f)?;
         let ix = pack_index(&b)?;
         let sizes = [b.len() as u64, 0];
         Some(Pack {
@@ -1315,6 +1416,7 @@ mod tests {
                         attr: 7,
                         span: [1, 9],
                         spec: "./b".into(),
+                        request: None,
                         target: TargetRec::Cross(CrossRec {
                             name: "react".into(),
                             version: Some("18.0.0".into()),

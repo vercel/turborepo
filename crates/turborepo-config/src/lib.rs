@@ -20,7 +20,6 @@
 // Structured config errors are returned throughout configuration resolution;
 // Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
 #![allow(clippy::result_large_err)]
-
 mod env;
 mod experimental_otel;
 mod file;
@@ -50,10 +49,11 @@ use turborepo_repository::{
     package_graph::PackageName,
 };
 use turborepo_scm::WorktreeInfo;
-use turborepo_turbo_json::FutureFlags;
+use turborepo_secret::Credential;
+use turborepo_turbo_json::{FutureFlags, RootConfig};
 /// Configuration file names, shared with the loader.
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
-use turborepo_types::{ConfigurationSource, Credential, EnvMode, LogOrder, UIMode};
+use turborepo_types::{ConfigurationSource, EnvMode, LogOrder, UIMode};
 
 // The first Some value wins as config sources are merged highest-priority
 // first.
@@ -344,6 +344,11 @@ pub struct ConfigurationOptions {
     /// turbo.json or `TURBO_LOG_FILE` env var.
     #[serde(rename = "logFile")]
     pub log_file: Option<LogFileConfig>,
+    /// True when no Turborepo or legacy Vercel auth token was found, the
+    /// resolved API URL is Vercel, and Vercel CLI has a device-bound DPoP
+    /// login.
+    #[serde(skip)]
+    pub vercel_dpop_login_detected: Option<bool>,
 }
 
 impl Merge for ConfigurationOptions {
@@ -357,7 +362,7 @@ impl Merge for ConfigurationOptions {
             remote_only, remote_cache_read_only, run_summary,
             allow_no_turbo_json, tui_scrollback_length, concurrency,
             no_update_notifier, agent_guidance, sso_login_callback_port, future_flags,
-            log_file; nested = experimental_observability
+            log_file, vercel_dpop_login_detected; nested = experimental_observability
         );
     }
 }
@@ -484,6 +489,10 @@ impl ConfigurationOptions {
 
     pub fn token(&self) -> Option<&str> {
         self.credential().map(Credential::expose)
+    }
+
+    pub fn vercel_dpop_login_detected(&self) -> bool {
+        self.vercel_dpop_login_detected.unwrap_or(false)
     }
 
     pub fn signature(&self) -> bool {
@@ -754,6 +763,7 @@ impl ResolvedConfigurationOptions for &ConfigurationOptions {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn get_lowercased_env_vars() -> HashMap<OsString, OsString> {
     std::env::vars_os()
         .map(|(k, v)| (k.to_ascii_lowercase(), v))
@@ -811,6 +821,26 @@ impl TurborepoConfigBuilder {
         environment: HashMap<OsString, OsString>,
         file_inputs: Option<ConfigurationFileInputs>,
     ) -> Result<ConfigurationOptions, Error> {
+        self.build_with_optional_inputs_with_root(environment, file_inputs)
+            .map(|(config, _)| config)
+    }
+
+    /// Resolves configuration against an explicit environment snapshot and
+    /// explicit global config/auth file paths, returning the loaded root
+    /// configuration alongside the resolved settings.
+    pub fn build_with_inputs_and_root(
+        &self,
+        environment: HashMap<OsString, OsString>,
+        file_inputs: ConfigurationFileInputs,
+    ) -> Result<(ConfigurationOptions, Option<RootConfig>), Error> {
+        self.build_with_optional_inputs_with_root(environment, Some(file_inputs))
+    }
+
+    fn build_with_optional_inputs_with_root(
+        &self,
+        environment: HashMap<OsString, OsString>,
+        file_inputs: Option<ConfigurationFileInputs>,
+    ) -> Result<(ConfigurationOptions, Option<RootConfig>), Error> {
         let environment = environment
             .into_iter()
             .map(|(key, value)| (key.to_ascii_lowercase(), value))
@@ -854,7 +884,7 @@ impl TurborepoConfigBuilder {
         let env_var_config = EnvVars::new(&env_vars)?;
         let override_env_var_config = OverrideEnvVars::new(&env_vars)?;
 
-        let sources: [(ConfigurationSource, Box<dyn ResolvedConfigurationOptions>); 6] = [
+        let sources: [(ConfigurationSource, Box<dyn ResolvedConfigurationOptions>); 5] = [
             (ConfigurationSource::Cli, Box::new(&self.override_config)),
             (ConfigurationSource::Environment, Box::new(env_var_config)),
             (
@@ -863,7 +893,6 @@ impl TurborepoConfigBuilder {
             ),
             (ConfigurationSource::LocalConfig, Box::new(local_config)),
             (ConfigurationSource::GlobalConfig, Box::new(&global_config)),
-            (ConfigurationSource::TurboJson, Box::new(turbo_json)),
         ];
 
         let mut config = sources.into_iter().try_fold(
@@ -875,8 +904,18 @@ impl TurborepoConfigBuilder {
                 Ok(acc)
             },
         )?;
+
+        // The shared turbo.json is the lowest-priority source, and its path is
+        // resolved from the already-merged higher-priority settings, so a
+        // `--root-turbo-json` flag or `TURBO_ROOT_TURBO_JSON` environment
+        // variable is honored before the file is read. Load the root config
+        // once and derive the settings from that loaded value.
+        let root_config = turbo_json.load_root_config(&config)?;
+        let turbo_options = TurboJsonReader::configuration_options_from_root(root_config.as_ref())?;
+        config.merge(turbo_options.with_url_sources(ConfigurationSource::TurboJson));
+
         config.merge(global_auth.get_configuration_options(&config)?);
-        Ok(config)
+        Ok((config, root_config))
     }
 }
 
@@ -1628,7 +1667,7 @@ mod test {
     #[test_case::test_case("env_vercel")]
     #[test_case::test_case("default_vercel")]
     fn coexisting_credentials_follow_source_precedence(url_source: &str) {
-        use turborepo_types::Credential;
+        use turborepo_secret::Credential;
 
         const CUSTOM: &str = "http://127.0.0.1:9099";
         for stores in [
@@ -1914,5 +1953,79 @@ mod test {
             config.login_url_source(),
             Some(ConfigurationSource::Environment)
         );
+    }
+
+    #[test]
+    fn test_detects_vercel_dpop_login_only_when_unauthenticated_against_vercel() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let repo = root.join_component("repo");
+        repo.create_dir_all().unwrap();
+        let vercel_cli = root.join_component("com.vercel.cli");
+        vercel_cli.create_dir_all().unwrap();
+        vercel_cli
+            .join_component("config.json")
+            .create_with_contents(r#"{"dpopLogin": true}"#)
+            .unwrap();
+
+        let inputs = crate::ConfigurationFileInputs {
+            global_config_path: root.join_components(&["turborepo", "config.json"]),
+            global_auth_path: root.join_components(&["turborepo", "auth.json"]),
+            legacy_auth_path: Some(vercel_cli.join_component("auth.json")),
+        };
+
+        let unauthenticated = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(unauthenticated.token().is_none());
+        assert!(unauthenticated.vercel_dpop_login_detected());
+
+        let with_custom_api = TurborepoConfigBuilder::new(&repo)
+            .with_api_url(Some("https://cache.example.com".into()))
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(!with_custom_api.vercel_dpop_login_detected());
+
+        let with_env_token = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(
+                HashMap::from([(OsString::from("TURBO_TOKEN"), OsString::from("env-token"))]),
+                inputs.clone(),
+            )
+            .unwrap();
+        assert!(!with_env_token.vercel_dpop_login_detected());
+
+        inputs.global_auth_path.ensure_dir().unwrap();
+        inputs
+            .global_auth_path
+            .create_with_contents(r#"{"token":"turbo-token"}"#)
+            .unwrap();
+        let with_turbo_auth = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert_eq!(with_turbo_auth.token(), Some("turbo-token"));
+        assert!(!with_turbo_auth.vercel_dpop_login_detected());
+
+        vercel_cli
+            .join_component("auth.json")
+            .create_with_contents(r#"{"token":"legacy-vercel-token"}"#)
+            .unwrap();
+        inputs.global_auth_path.create_with_contents("{}").unwrap();
+        let logged_out_turbo_auth = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(logged_out_turbo_auth.token().is_none());
+        assert!(logged_out_turbo_auth.vercel_dpop_login_detected());
+
+        for broken in ["", "{not-json"] {
+            inputs
+                .global_auth_path
+                .create_with_contents(broken)
+                .unwrap();
+            let with_broken_turbo_auth = TurborepoConfigBuilder::new(&repo)
+                .build_with_inputs(HashMap::new(), inputs.clone())
+                .unwrap();
+            assert_eq!(with_broken_turbo_auth.token(), Some("legacy-vercel-token"));
+            assert!(!with_broken_turbo_auth.vercel_dpop_login_detected());
+        }
     }
 }

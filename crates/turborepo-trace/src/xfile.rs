@@ -402,20 +402,21 @@ impl GraphWorld<'_> {
     /// in the order of their ids, each once.
     fn importers_from(&self, file: u32, sources: Vec<u32>) -> Vec<Importer> {
         let mut out: Vec<Importer> = Vec::new();
+        // A file may declare the same module many times, each declaration an
+        // importer of its own: a set, so that each answer costs one lookup
+        // whatever the file's size.
+        let mut seen: HashSet<Importer> = HashSet::new();
         for s in sources {
-            // The edges of one source are next to each other in `out`: a duplicate can only
-            // be among them.
-            let first = out.len();
             for &(to, at) in self.loads_of(s).iter() {
                 let imp = Importer { file: s, at };
-                if to == file && !out[first..].contains(&imp) {
+                if to == file && seen.insert(imp.clone()) {
                     out.push(imp);
                 }
             }
         }
         for s in self.derived.get(&file).into_iter().flatten() {
             let imp = Importer { file: *s, at: None };
-            if !out.contains(&imp) {
+            if seen.insert(imp.clone()) {
                 out.push(imp);
             }
         }
@@ -427,14 +428,19 @@ impl GraphWorld<'_> {
         // What one of the file's own references with that specifier resolves to (also
         // through a test runner's alias: `<runner>:<source> <spec> -> <request>`).
         let aliased = |label: &str| {
-            let (left, _) = label.split_once(" -> ")?;
-            let (head, s) = left.rsplit_once(' ')?;
+            let (left, rewritten) = label.split_once(" -> ")?;
+            if rewritten.contains(" -> ") {
+                return None;
+            }
+            let (head, s) = left.split_once(' ')?;
             (head.contains(':') && s == spec).then_some(())
         };
         let mut out: Vec<u32> = Vec::new();
         for e in self.g.out_edges(NodeId(file)) {
             let named = e.specifier == Some(spec)
-                || (e.span.is_none() && e.specifier.and_then(aliased).is_some());
+                || (e.span.is_none()
+                    && (e.request == Some(spec)
+                        || (e.request.is_none() && e.specifier.and_then(aliased).is_some())));
             if named
                 && !reads_only(e.attr.kind())
                 && let Some(t) = e.to

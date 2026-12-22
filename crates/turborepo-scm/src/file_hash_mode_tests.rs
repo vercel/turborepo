@@ -108,7 +108,7 @@ fn package_hash(
             let SCM::Git(git) = &mut scm else {
                 panic!("expected Git")
             };
-            git.bin = root.join_component("missing-git");
+            git.set_bin(root.join_component("missing-git"));
             None
         }
         _ => None,
@@ -261,7 +261,7 @@ fn exact_inputs_hash_executable_permissions_without_package_defaults() {
                     let SCM::Git(git) = &mut scm else {
                         panic!("expected Git")
                     };
-                    git.bin = root.join_component("missing-git");
+                    git.set_bin(root.join_component("missing-git"));
                     None
                 }
                 _ => None,

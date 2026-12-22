@@ -4439,6 +4439,58 @@ mod plain_exclusion_test {
             }
         }
     }
+
+    /// A compiled exclusion and a plain exclusion that both match the same
+    /// directory prune it once. Pruning a directory twice discards the walk of
+    /// the directory above it, so its unexcluded children stop being walked.
+    #[test]
+    fn overlapping_compiled_and_plain_exclusions_prune_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "crates/a1/src/lib.rs",
+            "crates/a1/.turbo/turbo-build.log",
+            "crates/b/src/lib.rs",
+            "crates/c/src/lib.rs",
+        ] {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let include = [ValidatedGlob::from_str("{crates,packages}/**").unwrap()];
+        // `crates/a*/**` compiles to a wax exclusion (its `a*` segment is not
+        // plain); `crates/a1/**` is matched by path comparison. Both match
+        // `crates/a1`, and only that directory is excluded.
+        let exclude: Vec<ValidatedGlob> = ["crates/a*/**", "crates/a1/**"]
+            .into_iter()
+            .map(|ex| ValidatedGlob::from_str(ex).unwrap())
+            .collect();
+        for walk_type in [WalkType::Files, WalkType::All] {
+            let plain = globwalk(&root, &include, &exclude, walk_type).unwrap();
+            let mut compiled =
+                compile_globs(&root, &include, &exclude, Settings::default()).unwrap();
+            assert!(!compiled.plain_exclusions.is_empty());
+            assert!(!compiled.ex_patterns.is_empty());
+            let (_, _, exclude_paths) =
+                preprocess_paths_and_globs(&root, &include, &exclude, false).unwrap();
+            compiled.plain_exclusions.clear();
+            compiled.ex_patterns = exclude_paths
+                .into_iter()
+                .map(glob_with_contextual_error)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            compiled.ex_filter = FilterAny::any(compiled.ex_patterns.clone()).unwrap();
+            let wax_only = walk_compiled_globs(&compiled, walk_type, Settings::default()).unwrap();
+            assert_eq!(plain, wax_only, "{walk_type:?}");
+        }
+        assert_eq!(
+            globwalk(&root, &include, &exclude, WalkType::Files).unwrap(),
+            ["crates/b/src/lib.rs", "crates/c/src/lib.rs"]
+                .into_iter()
+                .map(|file| AbsoluteSystemPathBuf::try_from(tmp.path().join(file)).unwrap())
+                .collect::<HashSet<_>>(),
+        );
+    }
 }
 
 #[cfg(test)]

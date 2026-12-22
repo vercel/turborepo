@@ -31,7 +31,7 @@ pub enum X {
         index: u32,
     },
     /// A property.
-    Field(Box<X>, String),
+    Field(Box<X>, Prop),
     /// Any element.
     Elem(Box<X>),
     /// Any property.
@@ -104,35 +104,52 @@ pub enum X {
     Changed {
         /// The callees and the position of the object among their arguments.
         by: Vec<(X, u32)>,
-        /// The property read ([`ELEMENT`]: an element; `None`: any property or
-        /// element).
-        prop: Option<String>,
+        /// The property read (`None`: any property or element).
+        prop: Option<Prop>,
     },
 }
 
 /// A read that [`X::Reach`] repeats.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Read {
-    /// `.name` ([`AS_ARRAY`]: as the receiver of an array method).
-    Field(String),
+    /// `.name`.
+    Field(Prop),
     /// Any element.
     Elem,
     /// Any property.
     Any,
 }
 
-/// The property name that stands for "as the receiver of an array method"
-/// (`xs.map(f)` hands `f` the elements of an array; a string or a plain object
-/// in its place has no such method): an array is itself, anything else nothing.
-pub const AS_ARRAY: &str = "\u{0}array";
+/// A property a value is read by: the name of one, or one of the reads that
+/// stand for what an array method hands out. A synthetic read is a kind of its
+/// own, never a name: no source can write one as a property.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Prop {
+    /// `o.name`, `o['name']`: the property `name`.
+    Name(String),
+    /// As the receiver of an array method (`xs.map(f)` hands `f` the elements
+    /// of an array; a string or a plain object in its place has no such
+    /// method): an array is itself, anything else nothing.
+    AsArray,
+    /// An element an array method hands out: the elements of an array, nothing
+    /// of anything else ([`Prop::AsArray`] and an element read as one step of
+    /// an [`X::Reach`]).
+    ArrayElem,
+    /// Any element (`o[i]`).
+    Elem,
+}
 
-/// The property name that stands for "an element, as an array method hands it
-/// out": the elements of an array, nothing of anything else ([`AS_ARRAY`] and
-/// an element read as one step of an [`X::Reach`]).
-pub const ARRAY_ELEMENT: &str = "\u{0}array[]";
-
-/// The property name that stands for "an element" in [`X::Changed::prop`].
-pub const ELEMENT: &str = "\u{0}[]";
+impl Prop {
+    /// A name for reports.
+    pub fn show(&self) -> String {
+        match self {
+            Prop::Name(n) => n.clone(),
+            Prop::AsArray => "as array".to_owned(),
+            Prop::ArrayElem => "each".to_owned(),
+            Prop::Elem => "[]".to_owned(),
+        }
+    }
+}
 
 /// The argument position that stands for the receiver of a method call.
 pub const RECEIVER: u32 = u32::MAX;
@@ -336,13 +353,12 @@ pub struct Writes {
 
 impl Writes {
     /// Whether a write of the file can change what a read of `prop` sees
-    /// ([`ELEMENT`]: of an element; `None`: of any property or element). A
-    /// property assigned by name does not change which elements an array
-    /// has.
-    pub fn hits(&self, prop: Option<&str>) -> bool {
+    /// (`None`: of any property or element). A property assigned by name does
+    /// not change which elements an array has.
+    pub fn hits(&self, prop: Option<&Prop>) -> bool {
         match prop {
-            Some(ELEMENT) | Some(AS_ARRAY) | Some(ARRAY_ELEMENT) => self.any || self.arrays,
-            Some(p) => self.any || self.props.iter().any(|x| x == p),
+            Some(Prop::Elem | Prop::AsArray | Prop::ArrayElem) => self.any || self.arrays,
+            Some(Prop::Name(p)) => self.any || self.props.iter().any(|x| x == p),
             None => self.any || self.arrays || !self.props.is_empty(),
         }
     }

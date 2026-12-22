@@ -152,6 +152,9 @@ impl Source {
 const MAX_DEPTH: u32 = 6;
 /// Tokens looked at per expression.
 const MAX_STEPS: u32 = 20_000;
+/// Expression nesting the walk descends into. The token budget alone leaves a
+/// long conditional chain one stack frame per branch.
+const MAX_EXPR_DEPTH: u32 = 80;
 
 /// File names (without extension) whose exported functions Next.js calls with
 /// the request.
@@ -318,6 +321,8 @@ struct Walk<'a, 'r> {
     /// Bindings and functions already followed: `(file id, token)`.
     seen: Vec<(u32, usize)>,
     steps: u32,
+    /// Current expression nesting.
+    nest: u32,
     /// A parameter no caller binds was read since this was last cleared.
     param_read: bool,
 }
@@ -341,6 +346,7 @@ impl<'a, 'r> Walk<'a, 'r> {
             ev: Eval::new(files),
             seen: Vec::new(),
             steps: 0,
+            nest: 0,
             param_read: false,
         }
     }
@@ -383,9 +389,17 @@ impl<'a, 'r> Walk<'a, 'r> {
     /// member can be any of its contents.
     fn value(&mut self, f: &JsFile, a: usize, b: usize, field: bool, depth: u32) -> Source {
         self.steps += 1;
-        if self.steps > MAX_STEPS || a >= b || b > f.toks.len() {
+        if self.steps > MAX_STEPS || self.nest >= MAX_EXPR_DEPTH || a >= b || b > f.toks.len() {
             return Source::Code;
         }
+        self.nest += 1;
+        let s = self.value_inner(f, a, b, field, depth);
+        self.nest -= 1;
+        s
+    }
+
+    /// [`Self::value`] once the nesting check has passed.
+    fn value_inner(&mut self, f: &JsFile, a: usize, b: usize, field: bool, depth: u32) -> Source {
         let (a, b) = self.ev.strip(f, a, b);
         if a >= b {
             return Source::Code;
@@ -1064,5 +1078,25 @@ mod tests {
             src("/app/components/c.tsx", listener, "sink"),
             Source::Input
         );
+    }
+
+    /// A conditional chain fits the token cap at bracket depth zero and used
+    /// to overflow the stack once the walk followed each branch.
+    #[test]
+    fn deep_conditional_chain_does_not_overflow() {
+        let code = format!("sink(a ? b : {}c)", "a ? b : ".repeat(20_000));
+        assert_eq!(src("/app/components/x.tsx", &code, "sink"), Source::Code);
+    }
+
+    /// Nested call arguments reach the same recursion through `value` without
+    /// a conditional.
+    #[test]
+    fn deep_call_nesting_does_not_overflow() {
+        let code = format!(
+            "sink({}location.href{})",
+            "String(".repeat(20_000),
+            ")".repeat(20_000)
+        );
+        assert_eq!(src("/app/components/x.tsx", &code, "sink"), Source::Code);
     }
 }

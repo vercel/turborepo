@@ -14,8 +14,7 @@
     },
     "additionalTools": {
       "cargo-deny": "0.19.2",
-      "protoc": "26.1",
-      "zig": "0.17.0"
+      "protoc": "26.1"
     }
   },
   // The following are used by tools such as pnpm, gh actions to setup pnpm, etc.
@@ -32,6 +31,7 @@
     "SCCACHE_REGION",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
+    "GHOSTTY_DIR",
     "RUSTC_WRAPPER",
     "SDKROOT",
     "CARGO_INCREMENTAL",
@@ -59,11 +59,13 @@
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
-      "tags": ["ci", "ci:cpus:16"]
+      // The Ghostty GNU archive needs arc4random_buf from glibc 2.36+.
+      "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
     },
     // CI partitions the crates that `turborepo-crates#test` selects across
     // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
@@ -72,6 +74,7 @@
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
@@ -87,6 +90,7 @@
     "turborepo-crates#lint": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/clippy.toml",
         "$TURBO_ROOT$/Cargo.lock"
       ],
@@ -208,11 +212,12 @@
     "turbo#build": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
       ],
-      // Vercel CI builds this for `lockfile-tests#check-lockfiles`.
-      "tags": ["ci:cpus:16"]
+      // Use the same glibc as lockfile-tests#check-lockfiles, which runs this binary.
+      "tags": ["ci:cpus:16", "ci:os:ubuntu"]
     },
     "turborepo-lsp#build": {
       "inputs": [
@@ -229,7 +234,6 @@
     "topo": {
       "dependsOn": ["^topo"]
     },
-    "check-examples": {},
     "check-lockfiles": {}
   }
 }

@@ -57,9 +57,14 @@
 //! [`Fact::at`] finds what one import uses, [`Fact::taint`] the rows of the
 //! bindings that are asked about; nothing is decoded that is not asked for.
 
-use std::{cell::RefCell, collections::BTreeMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write as _,
+    path::Path,
+};
 
-use super::{Asked, Callee, Cond, Export, FUEL, Kind, Module, Oracle, Prop, Step, Taint};
+use super::{Asked, Budget, Callee, Cond, Export, FUEL, Kind, Module, Oracle, Prop, Step, Taint};
 use crate::{
     Dialect,
     extract::exports::{self as ex, Names, scan_shape},
@@ -70,7 +75,7 @@ pub const TAG: &str = "exports:";
 
 /// The version of the format after the tag. Bump on any change of [`encode`] or
 /// of what [`Module::rows`] computes.
-const VERSION: &str = "1";
+const VERSION: &str = "3";
 
 /// Files larger than this have a shape and no rows: a bundle that is checked in
 /// is not worth a full parse, and nobody narrows a change through it.
@@ -79,6 +84,18 @@ const MAX_PARSED: usize = 512 * 1024;
 /// A member-level row is kept for at most this many member names of one
 /// binding; a binding with more is read as a whole.
 const MAX_MEMBERS: usize = 64;
+
+/// Aggregate statement, reference, export and condition checks spent across
+/// every seed and member row of one module's relation. Past this bound the
+/// file falls back to a conservative no-rows fact instead of incomplete rows.
+const ROW_WORK_BUDGET: usize = 200_000;
+
+/// Maximum serialized byte length of a file's relation fact when rows are
+/// included. Past this bound the fact falls back to shape-only with no rows.
+const MAX_FACT_BYTES: usize = 512 * 1024;
+
+const TOO_MUCH_WORK: &str = "a relation too large to build";
+const TOO_LARGE_TO_STORE: &str = "a relation too large to store";
 
 const LIST: char = '\u{1f}';
 const SUB: char = '\u{1e}';
@@ -326,42 +343,209 @@ pub struct Rows {
     pub seeds: Vec<Seed>,
 }
 
-/// Which references to the seed's bindings a row follows.
-enum Mode<'a> {
-    All,
-    Whole,
-    Member(&'a str),
+/// Precomputed reverse indexes over a [`Module`] for [`Module::rows`].
+struct RowIndex {
+    /// Per top-level binding: `(stmt_index, ref_index)` value references to it.
+    binding_refs: Vec<Vec<(u32, u32)>>,
+    /// Per top-level binding: export indexes whose definition is that binding.
+    binding_exports: Vec<Vec<u32>>,
+    /// Per top-level statement: export indexes whose definition is that
+    /// statement.
+    stmt_exports: Vec<Vec<u32>>,
+}
+
+impl RowIndex {
+    fn new(module: &Module) -> Self {
+        let mut binding_exports = vec![Vec::new(); module.bindings.len()];
+        let mut stmt_exports = vec![Vec::new(); module.stmts.len()];
+        for (i, def) in module.exports.values().enumerate() {
+            match def {
+                Export::Binding(b) => binding_exports[*b as usize].push(i as u32),
+                Export::Stmt(s) => stmt_exports[*s as usize].push(i as u32),
+                Export::From(_) => {}
+            }
+        }
+        Self {
+            binding_refs: module.binding_refs(),
+            binding_exports,
+            stmt_exports,
+        }
+    }
+}
+
+/// Reusable generation stamps, BFS scratch and aggregate work budget across
+/// every seed and member row of [`Module::rows`].
+struct RowScratch {
+    /// Remaining work units across all seeds and member rows of this module.
+    budget: usize,
+    /// Generation stamp per binding (tainted in the current row iff `==
+    /// stamp`).
+    binding_gen: Vec<u32>,
+    /// Generation stamp per statement (tainted in the current row iff `==
+    /// stamp`).
+    stmt_gen: Vec<u32>,
+    /// Current row's generation stamp.
+    stamp: u32,
+    /// Reusable BFS queue and tainted-statement list for the current row.
+    tainted_stmts: Vec<u32>,
+}
+
+impl RowScratch {
+    fn new(module: &Module, budget: usize) -> Self {
+        Self {
+            budget,
+            binding_gen: vec![0; module.bindings.len()],
+            stmt_gen: vec![0; module.stmts.len()],
+            stamp: 0,
+            tainted_stmts: Vec::new(),
+        }
+    }
+}
+
+fn spend(budget: &mut usize, cost: usize) -> Result<(), &'static str> {
+    *budget = budget.checked_sub(cost).ok_or(TOO_MUCH_WORK)?;
+    Ok(())
+}
+
+/// State shared across every seed and member row of [`Module::rows`].
+struct RowBuilder<'a> {
+    module: &'a Module,
+    roots: Vec<Vec<u32>>,
+    reduced: Vec<Option<Vec<Atom>>>,
+    index: RowIndex,
+    scratch: RowScratch,
+    cond_index: HashMap<usize, u32>,
+    why_index: HashMap<&'a str, u32>,
+    out: Rows,
+}
+
+impl<'a> RowBuilder<'a> {
+    fn why(&mut self, text: &'a str) -> u32 {
+        *self.why_index.entry(text).or_insert_with(|| {
+            self.out.whys.push(text.to_owned());
+            self.out.whys.len() as u32 - 1
+        })
+    }
+
+    fn row(&mut self, seed: &[u32], initial_stmts: &[u32]) -> Result<Row, &'static str> {
+        spend(&mut self.scratch.budget, 1)?;
+        self.scratch.stamp += 1;
+        let stamp = self.scratch.stamp;
+        self.scratch.tainted_stmts.clear();
+        let mut exports: Vec<u32> = Vec::new();
+        for &b in seed {
+            spend(&mut self.scratch.budget, 1)?;
+            if self.scratch.binding_gen[b as usize] != stamp {
+                self.scratch.binding_gen[b as usize] = stamp;
+                let ex = &self.index.binding_exports[b as usize];
+                spend(&mut self.scratch.budget, ex.len())?;
+                exports.extend_from_slice(ex);
+            }
+        }
+        for &stmt_i in initial_stmts {
+            spend(&mut self.scratch.budget, 1)?;
+            if self.scratch.stmt_gen[stmt_i as usize] != stamp {
+                self.scratch.stmt_gen[stmt_i as usize] = stamp;
+                self.scratch.tainted_stmts.push(stmt_i);
+                let ex = &self.index.stmt_exports[stmt_i as usize];
+                spend(&mut self.scratch.budget, ex.len())?;
+                exports.extend_from_slice(ex);
+            }
+        }
+        let mut cursor = 0;
+        while cursor < self.scratch.tainted_stmts.len() {
+            let i = self.scratch.tainted_stmts[cursor] as usize;
+            cursor += 1;
+            let declares = &self.module.stmts[i].declares;
+            spend(&mut self.scratch.budget, declares.len())?;
+            for &b in declares {
+                if self.module.bindings[b as usize].import.is_some()
+                    || self.scratch.binding_gen[b as usize] == stamp
+                {
+                    continue;
+                }
+                self.scratch.binding_gen[b as usize] = stamp;
+                let ex = &self.index.binding_exports[b as usize];
+                spend(&mut self.scratch.budget, ex.len())?;
+                exports.extend_from_slice(ex);
+                let deps = &self.index.binding_refs[b as usize];
+                spend(&mut self.scratch.budget, deps.len())?;
+                for &(next_stmt, _) in deps {
+                    if self.scratch.stmt_gen[next_stmt as usize] != stamp {
+                        self.scratch.stmt_gen[next_stmt as usize] = stamp;
+                        self.scratch.tainted_stmts.push(next_stmt);
+                        let stmt_ex = &self.index.stmt_exports[next_stmt as usize];
+                        spend(&mut self.scratch.budget, stmt_ex.len())?;
+                        exports.extend_from_slice(stmt_ex);
+                    }
+                }
+            }
+        }
+        self.scratch.tainted_stmts.sort_unstable();
+        let mut loads: Vec<Load> = Vec::new();
+        for idx in 0..self.scratch.tainted_stmts.len() {
+            let i = self.scratch.tainted_stmts[idx] as usize;
+            let s = &self.module.stmts[i];
+            spend(&mut self.scratch.budget, 1 + s.extends.len())?;
+            // A class that extends a tainted value, other than a class or a plain function
+            // of this module (those stay constructors whatever they read).
+            if s.extends.iter().any(|&b| {
+                self.scratch.binding_gen[b as usize] == stamp
+                    && !matches!(
+                        self.module.bindings[b as usize].kind,
+                        Kind::Class | Kind::Function
+                    )
+            }) {
+                let reason = self.why("a class that extends a changed value");
+                loads.push(Load::Always(reason));
+                break;
+            }
+            let Some(e) = &s.evaluated else { continue };
+            spend(&mut self.scratch.budget, self.roots[i].len())?;
+            let always = e.unless.is_empty()
+                || self.roots[i]
+                    .iter()
+                    .any(|&r| self.scratch.binding_gen[r as usize] == stamp);
+            let cond_at = match (&self.reduced[i], always) {
+                (Some(atoms), false) => {
+                    let at = *self.cond_index.entry(i).or_insert_with(|| {
+                        self.out.conds.push(atoms.clone());
+                        self.out.conds.len() as u32 - 1
+                    });
+                    Some(at)
+                }
+                _ => None,
+            };
+            let reason = self.why(&e.why);
+            match cond_at {
+                Some(at) => loads.push(Load::Unless(reason, at)),
+                None => {
+                    loads.push(Load::Always(reason));
+                    break;
+                }
+            }
+        }
+        exports.sort_unstable();
+        exports.dedup();
+        Ok(Row {
+            any: !self.scratch.tainted_stmts.is_empty(),
+            exports,
+            loads,
+        })
+    }
 }
 
 impl Module {
     /// The rows of the module: [`Module::taint_members`] for each import
     /// binding on its own. See the module documentation.
-    pub fn rows(&self) -> Rows {
-        let mut out = Rows {
+    ///
+    /// Returns `Err(reason)` when building the rows exceeds
+    /// [`ROW_WORK_BUDGET`], so callers emit a conservative no-rows fact.
+    pub fn rows(&self) -> Result<Rows, &'static str> {
+        let out = Rows {
             exports: self.exports.keys().cloned().collect(),
             ..Rows::default()
         };
-        // Per statement with a conditional chain: its roots, and the questions on which
-        // it only builds a value (`None`: it never does).
-        let mut roots: Vec<Vec<u32>> = vec![Vec::new(); self.stmts.len()];
-        let mut reduced: Vec<Option<Vec<Atom>>> = vec![None; self.stmts.len()];
-        for (i, s) in self.stmts.iter().enumerate() {
-            let Some(e) = s.evaluated.as_ref().filter(|e| !e.unless.is_empty()) else {
-                continue;
-            };
-            roots[i] = e
-                .unless
-                .iter()
-                .map(|c| match c {
-                    Cond::Builds { root, .. } => *root,
-                    Cond::Prim { binding } => *binding,
-                })
-                .collect();
-            let rec = Recorder::default();
-            if e.unless.iter().all(|c| self.holds(c, None, &rec, FUEL)) {
-                reduced[i] = Some(rec.0.into_inner());
-            }
-        }
         // The bindings of each imported name of each import declaration.
         let mut groups: BTreeMap<(u32, SeedKind, String), (Vec<u32>, bool)> = BTreeMap::new();
         for (b, binding) in self.bindings.iter().enumerate() {
@@ -375,61 +559,91 @@ impl Module {
             g.0.push(b as u32);
             g.1 |= !i.type_only;
         }
-        let mut cond_index: BTreeMap<usize, u32> = BTreeMap::new();
+        if groups.is_empty() {
+            return Ok(out);
+        }
+        // Per statement with a conditional chain: its roots (sorted, unique), and
+        // the questions on which it only builds a value (`None`: it never does).
+        let mut roots: Vec<Vec<u32>> = vec![Vec::new(); self.stmts.len()];
+        let mut reduced: Vec<Option<Vec<Atom>>> = vec![None; self.stmts.len()];
+        let mut budget = Budget::new();
+        for (i, s) in self.stmts.iter().enumerate() {
+            let Some(e) = s.evaluated.as_ref().filter(|e| !e.unless.is_empty()) else {
+                continue;
+            };
+            let mut stmt_roots: Vec<u32> = e
+                .unless
+                .iter()
+                .map(|c| match c {
+                    Cond::Builds { root, .. } => *root,
+                    Cond::Prim { binding } => *binding,
+                })
+                .collect();
+            stmt_roots.sort_unstable();
+            stmt_roots.dedup();
+            roots[i] = stmt_roots;
+            let rec = Recorder::default();
+            if e.unless
+                .iter()
+                .all(|c| self.holds(c, None, &rec, FUEL, &mut budget))
+            {
+                reduced[i] = Some(rec.0.into_inner());
+            }
+        }
+        let mut builder = RowBuilder {
+            module: self,
+            roots,
+            reduced,
+            index: RowIndex::new(self),
+            scratch: RowScratch::new(self, ROW_WORK_BUDGET),
+            cond_index: HashMap::new(),
+            why_index: HashMap::new(),
+            out,
+        };
         for ((start, kind, name), (bindings, value)) in groups {
-            let all = self.row(
-                &bindings,
-                &Mode::All,
-                &roots,
-                &reduced,
-                &mut cond_index,
-                &mut out,
-            );
-            // Member names that some statement reads without using the binding otherwise.
-            let mut members: Vec<&str> = Vec::new();
-            for (i, s) in self.stmts.iter().enumerate() {
-                for r in s
-                    .refs
-                    .iter()
-                    .filter(|r| r.value && bindings.contains(&r.binding))
-                {
-                    if roots[i].contains(&r.binding) {
-                        continue;
-                    }
-                    for m in r.members.iter().flatten() {
-                        if !members.contains(&m.as_str()) {
-                            members.push(m);
+            spend(&mut builder.scratch.budget, 1)?;
+            let mut all_stmts: Vec<u32> = Vec::new();
+            let mut whole_stmts: Vec<u32> = Vec::new();
+            let mut member_stmts: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+            let mut too_many_members = false;
+            for &b in &bindings {
+                let refs = &builder.index.binding_refs[b as usize];
+                spend(&mut builder.scratch.budget, refs.len())?;
+                for &(stmt_i, ref_i) in refs {
+                    all_stmts.push(stmt_i);
+                    let r = &self.stmts[stmt_i as usize].refs[ref_i as usize];
+                    let whole = r.members.is_none()
+                        || builder.roots[stmt_i as usize].binary_search(&b).is_ok();
+                    if whole {
+                        whole_stmts.push(stmt_i);
+                    } else if !too_many_members && let Some(ms) = &r.members {
+                        spend(&mut builder.scratch.budget, ms.len())?;
+                        for m in ms {
+                            if !member_stmts.contains_key(m.as_str())
+                                && member_stmts.len() == MAX_MEMBERS
+                            {
+                                too_many_members = true;
+                                member_stmts.clear();
+                                break;
+                            }
+                            member_stmts.entry(m.as_str()).or_default().push(stmt_i);
                         }
                     }
                 }
             }
-            members.sort_unstable();
-            let parts = (!members.is_empty() && members.len() <= MAX_MEMBERS).then(|| {
-                let whole = self.row(
-                    &bindings,
-                    &Mode::Whole,
-                    &roots,
-                    &reduced,
-                    &mut cond_index,
-                    &mut out,
-                );
-                let rows = members
-                    .iter()
-                    .map(|m| {
-                        let row = self.row(
-                            &bindings,
-                            &Mode::Member(m),
-                            &roots,
-                            &reduced,
-                            &mut cond_index,
-                            &mut out,
-                        );
-                        ((*m).to_owned(), row)
-                    })
-                    .collect();
-                (whole, rows)
-            });
-            out.seeds.push(Seed {
+            let all = builder.row(&bindings, &all_stmts)?;
+            let parts = if !too_many_members && !member_stmts.is_empty() {
+                let whole = builder.row(&bindings, &whole_stmts)?;
+                let mut rows = Vec::with_capacity(member_stmts.len());
+                for (m, stmts) in member_stmts {
+                    let row = builder.row(&bindings, &stmts)?;
+                    rows.push((m.to_owned(), row));
+                }
+                Some((whole, rows))
+            } else {
+                None
+            };
+            builder.out.seeds.push(Seed {
                 start,
                 kind,
                 name,
@@ -438,120 +652,7 @@ impl Module {
                 parts,
             });
         }
-        out
-    }
-
-    /// What the module derives from the import bindings `seed`, following the
-    /// references to them that `mode` selects.
-    fn row(
-        &self,
-        seed: &[u32],
-        mode: &Mode<'_>,
-        roots: &[Vec<u32>],
-        reduced: &[Option<Vec<Atom>>],
-        cond_index: &mut BTreeMap<usize, u32>,
-        out: &mut Rows,
-    ) -> Row {
-        let mut tainted = vec![false; self.bindings.len()];
-        for &b in seed {
-            tainted[b as usize] = true;
-        }
-        // Whether statement `i` reads the seed through reference `r`. A statement whose
-        // conditional chain is rooted in the binding uses it as a whole.
-        let direct = |i: usize, r: &super::Ref| {
-            let whole = r.members.is_none() || roots[i].contains(&r.binding);
-            match mode {
-                Mode::All => true,
-                Mode::Whole => whole,
-                Mode::Member(m) => {
-                    !whole
-                        && r.members
-                            .as_ref()
-                            .is_some_and(|ms| ms.iter().any(|x| x == m))
-                }
-            }
-        };
-        let mut stmt_tainted = vec![false; self.stmts.len()];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (i, s) in self.stmts.iter().enumerate() {
-                if stmt_tainted[i]
-                    || !s.refs.iter().any(|r| {
-                        r.value
-                            && tainted[r.binding as usize]
-                            && (!seed.contains(&r.binding) || direct(i, r))
-                    })
-                {
-                    continue;
-                }
-                stmt_tainted[i] = true;
-                changed = true;
-                for &b in &s.declares {
-                    if self.bindings[b as usize].import.is_none() {
-                        tainted[b as usize] = true;
-                    }
-                }
-            }
-        }
-        fn why(text: &str, out: &mut Rows) -> u32 {
-            match out.whys.iter().position(|w| w == text) {
-                Some(at) => at as u32,
-                None => {
-                    out.whys.push(text.to_owned());
-                    out.whys.len() as u32 - 1
-                }
-            }
-        }
-        let mut loads: Vec<Load> = Vec::new();
-        'stmts: for (i, s) in self.stmts.iter().enumerate() {
-            if !stmt_tainted[i] {
-                continue;
-            }
-            // A class that extends a tainted value, other than a class or a plain function
-            // of this module (those stay constructors whatever they read).
-            if s.extends.iter().any(|&b| {
-                tainted[b as usize]
-                    && !matches!(self.bindings[b as usize].kind, Kind::Class | Kind::Function)
-            }) {
-                loads.push(Load::Always(why(
-                    "a class that extends a changed value",
-                    out,
-                )));
-                break 'stmts;
-            }
-            let Some(e) = &s.evaluated else { continue };
-            let always = e.unless.is_empty() || roots[i].iter().any(|&r| tainted[r as usize]);
-            match (&reduced[i], always) {
-                (Some(atoms), false) => {
-                    let at = *cond_index.entry(i).or_insert_with(|| {
-                        out.conds.push(atoms.clone());
-                        out.conds.len() as u32 - 1
-                    });
-                    loads.push(Load::Unless(why(&e.why, out), at));
-                }
-                _ => {
-                    loads.push(Load::Always(why(&e.why, out)));
-                    break 'stmts;
-                }
-            }
-        }
-        let exports = self
-            .exports
-            .values()
-            .enumerate()
-            .filter(|(_, def)| match def {
-                Export::Binding(b) => tainted[*b as usize],
-                Export::Stmt(i) => stmt_tainted[*i as usize],
-                Export::From(_) => false,
-            })
-            .map(|(i, _)| i as u32)
-            .collect();
-        Row {
-            any: stmt_tainted.contains(&true),
-            exports,
-            loads,
-        }
+        Ok(builder.out)
     }
 }
 
@@ -732,16 +833,19 @@ fn parse_atom(s: &str) -> Option<Atom> {
     })
 }
 
-fn row_text(r: &Row, out: &mut String) {
+fn row_text(r: &Row, out: &mut String, limit: usize) -> bool {
     out.push(if r.any { '+' } else { '~' });
     for (i, e) in r.exports.iter().enumerate() {
         if i > 0 {
             out.push('.');
         }
-        out.push_str(&e.to_string());
+        let _ = write!(out, "{e}");
+        if out.len() > limit {
+            return false;
+        }
     }
     if r.loads.is_empty() {
-        return;
+        return out.len() <= limit;
     }
     out.push(';');
     for (i, l) in r.loads.iter().enumerate() {
@@ -750,17 +854,17 @@ fn row_text(r: &Row, out: &mut String) {
         }
         match l {
             Load::Always(why) => {
-                out.push('a');
-                out.push_str(&why.to_string());
+                let _ = write!(out, "a{why}");
             }
             Load::Unless(why, cond) => {
-                out.push('u');
-                out.push_str(&why.to_string());
-                out.push('-');
-                out.push_str(&cond.to_string());
+                let _ = write!(out, "u{why}-{cond}");
             }
         }
+        if out.len() > limit {
+            return false;
+        }
     }
+    out.len() <= limit
 }
 
 /// Reads a row; the empty string is the row of a binding nothing reads.
@@ -799,7 +903,7 @@ fn blank(r: &Row) -> bool {
 /// Writes the fact of a file from its shape and rows (`Err`: why it has none).
 ///
 /// ```text
-/// exports:1<TAB>[m][t][u][a]    an ES module with facts; an export hands out a function
+/// exports:3<TAB>[m][t][u][a]    an ES module with facts; an export hands out a function
 ///                                that reads `this`; understood; every edge uses everything
 /// P<TAB>name...                  the exports of a file with a side-effect-free top level
 /// U<TAB>start<TAB>a              an import or require that uses everything
@@ -879,8 +983,12 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
     // sorted; `None` when it has a namespace binding (what that uses is the
     // shape's to say).
     let bound = |start: u32| -> Option<Vec<&str>> {
+        let from = seeds.partition_point(|s| s.start < start);
         let mut names = Vec::new();
-        for s in seeds.iter().filter(|s| s.start == start) {
+        for s in &seeds[from..] {
+            if s.start != start {
+                break;
+            }
             if s.kind == SeedKind::Namespace {
                 return None;
             }
@@ -955,6 +1063,9 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         for n in &rows.exports {
             out.push('\t');
             out.push_str(n);
+            if out.len() > MAX_FACT_BYTES {
+                return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+            }
         }
     }
     if !rows.whys.is_empty() {
@@ -962,6 +1073,9 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         for w in &rows.whys {
             out.push('\t');
             out.push_str(w);
+            if out.len() > MAX_FACT_BYTES {
+                return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+            }
         }
     }
     for c in &rows.conds {
@@ -969,13 +1083,16 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         for a in c {
             out.push('\t');
             ok &= atom_text(a, &mut out);
+            if out.len() > MAX_FACT_BYTES {
+                return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+            }
         }
     }
     let mut last = None;
     for s in &rows.seeds {
         if last != Some(s.start) {
             out.push_str("\nB\t");
-            out.push_str(&s.start.to_string());
+            let _ = write!(out, "{}", s.start);
             last = Some(s.start);
         }
         out.push('\t');
@@ -986,20 +1103,29 @@ fn encode(shape: &ex::Shape<'_>, rows: Result<&Rows, &str>, flags: Flags) -> Str
         });
         out.push(if s.value { 'v' } else { 't' });
         out.push_str(&s.name);
+        if out.len() > MAX_FACT_BYTES {
+            return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+        }
         if s.parts.is_none() && blank(&s.all) {
             continue;
         }
         out.push(LIST);
-        row_text(&s.all, &mut out);
+        if !row_text(&s.all, &mut out, MAX_FACT_BYTES) {
+            return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+        }
         if let Some((whole, members)) = &s.parts {
             out.push(LIST);
-            row_text(whole, &mut out);
+            if !row_text(whole, &mut out, MAX_FACT_BYTES) {
+                return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+            }
             for (m, row) in members {
                 ok &= !m.contains(LIST);
                 out.push(LIST);
                 out.push_str(m);
                 out.push(LIST);
-                row_text(row, &mut out);
+                if !row_text(row, &mut out, MAX_FACT_BYTES) {
+                    return encode(shape, Err(TOO_LARGE_TO_STORE), flags);
+                }
             }
         }
     }
@@ -1057,7 +1183,7 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
                 Ok(m) => {
                     flags.es_module = true;
                     flags.reads_this = m.reads_this();
-                    Ok(m.rows())
+                    m.rows()
                 }
                 Err(why) => {
                     flags.reads_this = has_this();
@@ -1289,11 +1415,13 @@ impl<'a> Fact<'a> {
     /// (`None`: everything).
     pub fn uses(&self) -> Vec<(u32, Option<Vec<&'a str>>)> {
         let mut out: Vec<(u32, Option<Vec<&'a str>>)> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
         for l in self.lines('U') {
             let mut f = l.split('\t');
             let Some(start) = f.next().and_then(|s| s.parse().ok()) else {
                 continue;
             };
+            seen.insert(start);
             match f.next() {
                 Some("a") => out.push((start, None)),
                 Some("n") => out.push((start, Some(f.collect()))),
@@ -1306,7 +1434,7 @@ impl<'a> Fact<'a> {
                 continue;
             };
             let Ok(start) = start.parse() else { continue };
-            if !out.iter().any(|u| u.0 == start)
+            if !seen.contains(&start)
                 && let Some(names) = Self::bound(seeds)
             {
                 out.push((start, Some(names)));
@@ -1466,11 +1594,7 @@ impl<'a> Fact<'a> {
             }
             let row = parse_row(r)?;
             out.any |= row.any;
-            for e in row.exports {
-                if !exports.contains(&e) {
-                    exports.push(e);
-                }
-            }
+            exports.extend(row.exports);
             for l in row.loads {
                 let (why, holds) = match l {
                     Load::Always(why) => (why, false),
@@ -1515,6 +1639,7 @@ impl<'a> Fact<'a> {
         if !exports.is_empty() {
             let names: Vec<&str> = self.lines('E').next()?.split('\t').collect();
             exports.sort_unstable();
+            exports.dedup();
             for e in exports {
                 out.exports.push((*names.get(e as usize)?).to_owned());
             }
@@ -1555,7 +1680,7 @@ mod tests {
         let m = Module::read(name, src, false).expect("facts");
         let text = fact_of(name, src);
         let f = Fact::parse(&text).expect("parses");
-        let (mut decoded, rows) = (f.rows().expect("rows"), m.rows());
+        let (mut decoded, rows) = (f.rows().expect("rows"), m.rows().expect("rows"));
         if decoded.exports.is_empty() {
             // The exports are listed only when a row refers to one.
             decoded.exports = rows.exports.clone();
@@ -1945,5 +2070,160 @@ mod tests {
             assert!(atom_text(&a, &mut text));
             assert_eq!(parse_atom(&text), Some(a), "{text:?}");
         }
+    }
+
+    #[test]
+    fn reverse_chain_uses_worklist_and_respects_work_budget() {
+        fn build_reverse_chain(imports: usize, chain: usize) -> String {
+            let mut src = String::from("import { ");
+            for i in 0..imports {
+                if i > 0 {
+                    src.push_str(", ");
+                }
+                let _ = write!(src, "i{i}");
+            }
+            src.push_str(" } from './a';\nexport const unrelated = 1;\n");
+            for c in 0..chain {
+                if c == 0 {
+                    let _ = writeln!(src, "export function c0() {{ return c1(); }}");
+                } else if c + 1 < chain {
+                    let _ = writeln!(src, "function c{c}() {{ return c{}(); }}", c + 1);
+                } else {
+                    let _ = write!(src, "function c{c}() {{ return [");
+                    for i in 0..imports {
+                        if i > 0 {
+                            src.push(',');
+                        }
+                        let _ = write!(src, "i{i}");
+                    }
+                    src.push_str("]; }\n");
+                }
+            }
+            src
+        }
+
+        let small = build_reverse_chain(20, 200);
+        let text = fact_of("small.ts", &small);
+        let f = Fact::parse(&text).expect("parses");
+        assert_eq!(f.no_rows(), None);
+        let names = ["i0".to_owned()];
+        let asked = [Asked {
+            start: 0,
+            names: Some(&names),
+            rebound: &[],
+        }];
+        let t = f
+            .taint(&asked, &BTreeMap::new(), &Alone)
+            .expect("taint answer");
+        assert_eq!(t.exports, vec!["c0".to_owned()]);
+        let m = Module::read("small.ts", &small, false).expect("read");
+        assert_eq!(m.taint_members(&asked, &BTreeMap::new(), &Alone), Some(t));
+
+        let big = build_reverse_chain(400, 600);
+        assert!(big.len() < MAX_PARSED);
+        let m = Module::read("big.ts", &big, false).expect("read");
+        assert_eq!(m.rows(), Err(TOO_MUCH_WORK));
+        let text = fact_of("big.ts", &big);
+        let f = Fact::parse(&text).expect("parses");
+        assert!(f.understood() && f.es_module());
+        assert_eq!(f.no_rows(), Some(TOO_MUCH_WORK));
+        assert_eq!(f.taint(&asked, &BTreeMap::new(), &Alone), None);
+        let uses = f.uses();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].0, 0);
+        assert_eq!(uses[0].1.as_ref().map(Vec::len), Some(400));
+
+        let mut member_src = String::from("import { ");
+        let member_imports = 40;
+        let members_per_import = 20;
+        for i in 0..member_imports {
+            if i > 0 {
+                member_src.push_str(", ");
+            }
+            let _ = write!(member_src, "i{i}");
+        }
+        member_src.push_str(" } from './a';\n");
+        let chain = 150;
+        for c in 0..chain {
+            if c == 0 {
+                let _ = writeln!(member_src, "export function c0() {{ return c1(); }}");
+            } else if c + 1 < chain {
+                let _ = writeln!(member_src, "function c{c}() {{ return c{}(); }}", c + 1);
+            } else {
+                let _ = write!(member_src, "function c{c}() {{ return [");
+                for i in 0..member_imports {
+                    for k in 0..members_per_import {
+                        if i > 0 || k > 0 {
+                            member_src.push(',');
+                        }
+                        let _ = write!(member_src, "i{i}.m{k}");
+                    }
+                }
+                member_src.push_str("]; }\n");
+            }
+        }
+        assert!(member_src.len() < MAX_PARSED);
+        let text = fact_of("members.ts", &member_src);
+        let f = Fact::parse(&text).expect("parses");
+        assert!(f.understood());
+        assert_eq!(f.no_rows(), Some(TOO_MUCH_WORK));
+        assert_eq!(f.taint(&asked, &BTreeMap::new(), &Alone), None);
+    }
+
+    #[test]
+    fn oversized_serialized_relation_falls_back_to_no_rows() {
+        // Export aliases let rows fit inside `ROW_WORK_BUDGET` while their
+        // serialized export lists exceed `MAX_FACT_BYTES`.
+        let imports = 120;
+        let exports = 1500;
+        let mut src = String::from("import { ");
+        for i in 0..imports {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            let _ = write!(src, "i{i}");
+        }
+        src.push_str(" } from './a';\nfunction h() { return [");
+        for i in 0..imports {
+            if i > 0 {
+                src.push(',');
+            }
+            let _ = write!(src, "i{i}");
+        }
+        src.push_str("]; }\nexport { ");
+        for e in 0..exports {
+            if e > 0 {
+                src.push_str(", ");
+            }
+            let _ = write!(src, "h as e{e}");
+        }
+        src.push_str(" };\n");
+        assert!(src.len() < MAX_PARSED);
+        let m = Module::read("wide.ts", &src, false).expect("read");
+        assert!(
+            m.rows().is_ok(),
+            "rows fit inside the work budget so the byte cap is what fires"
+        );
+        let text = fact_of("wide.ts", &src);
+        assert!(text.len() <= MAX_FACT_BYTES, "len={}", text.len());
+        let f = Fact::parse(&text).expect("parses");
+        assert!(f.understood() && f.es_module());
+        assert_eq!(f.no_rows(), Some(TOO_LARGE_TO_STORE));
+        let names = ["i0".to_owned()];
+        assert_eq!(
+            f.taint(
+                &[Asked {
+                    start: 0,
+                    names: Some(&names),
+                    rebound: &[],
+                }],
+                &BTreeMap::new(),
+                &Alone,
+            ),
+            None
+        );
+        let uses = f.uses();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].1.as_ref().map(Vec::len), Some(imports));
     }
 }

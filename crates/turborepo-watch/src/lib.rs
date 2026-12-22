@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    env,
     future::Future,
     ops::DerefMut as _,
     sync::{Arc, Mutex},
@@ -17,10 +16,10 @@ use tokio::{
 use tracing::{debug, instrument, trace};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::resolve_turbo_config_path;
-use turborepo_daemon::{PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait};
 use turborepo_engine::TaskNode;
 use turborepo_filewatch::{
-    FileSystemWatcher, cookies::CookieWriter, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
+    FileSystemWatcher, PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
+    cookies::CookieWriter, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
     package_watcher::PackageWatcher,
 };
 use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
@@ -446,11 +445,16 @@ impl WatchTaskSelection<'_> {
 }
 
 impl WatchClient {
-    /// `base.managed_environment` is the startup selection, already activated
-    /// for turbo's own probes; `select_managed` reselects for each rerun.
+    /// `base.managed_environment` is the startup selection; `select_managed`
+    /// reselects for each rerun. Managed-tool variables are passed onto each
+    /// probe's `Command` rather than written to the process environment.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the watch client wires its long-lived collaborators at construction"
     )]
     pub async fn new(
         base: RunBuilderInput,
@@ -460,6 +464,7 @@ impl WatchClient {
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
         subscriber: &TurboSubscriber,
         verbosity: u8,
+        global_warning: Option<String>,
     ) -> Result<Self, Error> {
         let signal = get_signal()?;
         let handler = SignalHandler::new(signal);
@@ -516,11 +521,17 @@ impl WatchClient {
             source,
             scm,
         ));
-        // The watcher builds its own graph and must enable the same ecosystems.
+        // The watcher builds its own graph and must enable the same ecosystems
+        // and managed-tool probe overrides.
+        let probe_env = match &base.managed_environment {
+            Some(tools) => tools.probe_env().map_err(run::Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
         let graph_features =
             turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
                 &base.opts.future_flags,
-            );
+            )
+            .with_probe_env(probe_env);
         let package_changes_watcher = PackageChangesWatcher::new(
             base.repo_root.clone(),
             watcher.source(),
@@ -557,13 +568,12 @@ impl WatchClient {
         let sinks = LogSinks::new(base.color_config);
         sinks.init_logger();
 
-        if let Ok(message) = env::var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) {
+        if let Some(message) = global_warning {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
                 message,
             )
             .emit();
-            unsafe { env::remove_var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) };
         }
 
         if verbosity > 0
@@ -578,12 +588,10 @@ impl WatchClient {
 
         let watched_packages = run.get_relevant_packages();
 
-        // Emit the prelude while TerminalSink is still active so it
-        // lands in the main terminal buffer (survives TUI alternate-
-        // screen). TuiSink buffers these events and flushes on connect().
+        // Emit the prelude before TUI startup so it lands in the main terminal
+        // buffer (survives TUI alternate-screen). TuiSink buffers these events
+        // and flushes on connect().
         run.emit_run_prelude_logs();
-
-        sinks.disable_for_tui();
 
         let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone())?.unzip();
 
@@ -989,7 +997,6 @@ impl WatchClient {
                     repo_root: self.base.repo_root.clone(),
                     version: self.base.version,
                     color_config: self.base.color_config,
-                    api_auth: self.base.api_auth.clone(),
                     managed_environment: self.reselect_managed()?,
                 };
 
@@ -1074,7 +1081,6 @@ impl WatchClient {
                     repo_root: self.base.repo_root.clone(),
                     version: self.base.version,
                     color_config: self.base.color_config,
-                    api_auth: self.base.api_auth.clone(),
                     managed_environment: self.reselect_managed()?,
                 };
 
@@ -1128,7 +1134,7 @@ mod test {
 
     use tokio::sync::{Notify, broadcast, oneshot};
     use turbopath::AnchoredSystemPathBuf;
-    use turborepo_daemon::PackageChangeEvent;
+    use turborepo_filewatch::PackageChangeEvent;
     use turborepo_repository::{package_graph::PackageName, toolchain::WatchSpec};
 
     use super::{

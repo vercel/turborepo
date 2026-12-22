@@ -7,7 +7,8 @@
 
 use turborepo_trace_graph::{
     AffectedOptions, ChangeKind, ChangeSet, Disposition, Effect, Engine, GraphView, LoadReach,
-    MemGraph, NodeSet, Origin, PackageId, Policy, RefFlags, RefKind, UncertaintyKind, Verdict,
+    MemGraph, NodeId, NodeSet, Origin, PackageId, Patch, Patched, Policy, RefFlags, RefKind,
+    UncertaintyKind, Verdict,
 };
 
 /// A service repository whose test harness boots a framework that loads
@@ -131,13 +132,21 @@ fn rule() -> AffectedOptions {
         .loads_step(false)
 }
 
-fn tests(g: &MemGraph) -> NodeSet {
+fn tests<G: GraphView>(g: &G) -> NodeSet {
     Engine::new(g).query("**/*.test.ts").unwrap().nodes
 }
 
 /// What the engine selects, then what the bounded loads add: `(path, reason)`.
 fn select(f: &Fixture, cs: &ChangeSet, opts: &AffectedOptions) -> (Vec<String>, Vec<String>) {
-    let g = &f.g;
+    select_in(&f.g, &f.reach, cs, opts)
+}
+
+fn select_in<G: GraphView>(
+    g: &G,
+    reach: &LoadReach,
+    cs: &ChangeSet,
+    opts: &AffectedOptions,
+) -> (Vec<String>, Vec<String>) {
     let e = Engine::new(g);
     let entries = tests(g);
     let report = e.affected(cs, &entries, opts);
@@ -147,16 +156,7 @@ fn select(f: &Fixture, cs: &ChangeSet, opts: &AffectedOptions) -> (Vec<String>, 
         selected.insert(r.entry);
         first.push(g.path(r.entry).to_owned());
     }
-    let (found, _) = e.bounded_loads(
-        &f.reach,
-        cs,
-        &cs.files,
-        &[],
-        &entries,
-        None,
-        &selected,
-        opts,
-    );
+    let (found, _) = e.bounded_loads(reach, cs, &cs.files, &[], &entries, None, &selected, opts);
     let added = found
         .iter()
         .map(|r| {
@@ -538,4 +538,98 @@ fn findings_say_how_the_edge_is_written_and_what_is_left_out() {
     // The runner's config edge and the read of a root file are counted, not
     // reported.
     assert_eq!((r.runner, r.into_root), (1, 1));
+}
+
+/// A helper whose load depends on a value nobody supplies, a file whose path
+/// the record's text names, and a test that reaches the helper:
+///
+/// ```text
+/// packages/loader   helper.ts: require(name)              declares dep
+/// packages/dep      d.ts
+/// packages/decoy    index.ts
+/// services/x        x.test.ts -> packages/loader/helper.ts   declares loader
+/// ```
+/// `(graph, reach, the file with the load, the file its text names, the test)`.
+fn decoy_fixture() -> (MemGraph, LoadReach, NodeId, NodeId, NodeId) {
+    let mut gb = MemGraph::builder();
+    let loader = gb.package("@x/loader", None, "packages/loader");
+    let dep = gb.package("@x/dep", None, "packages/dep");
+    let decoy = gb.package("@x/decoy", None, "packages/decoy");
+    let x = gb.package("svc-x", None, "services/x");
+    let helper = gb.add_file("packages/loader/helper.ts", loader, Some("js"), false);
+    gb.add_file("packages/dep/d.ts", dep, Some("js"), false);
+    let decoy_file = gb.add_file("packages/decoy/index.ts", decoy, Some("js"), false);
+    let test = gb.add_file("services/x/x.test.ts", x, Some("js"), false);
+    gb.edge(test, helper, RefKind::Import);
+    // The delimiter a bound record carries, inside the source between the
+    // parentheses of the load: a contributor writes that text.
+    gb.uncertainty(
+        helper,
+        UncertaintyKind::ComputedSpecifier,
+        1,
+        "require(/*; a value passed to packages/decoy/index.ts:1 */ name)",
+    )
+    .uncertainty_class(Effect::Load, Origin::Unknown);
+    let g = gb.build().unwrap();
+    let mut reach = LoadReach::new(g.package_count());
+    reach.add(loader, dep);
+    reach.add(x, loader);
+    reach.finish();
+    (g, reach, helper, decoy_file, test)
+}
+
+/// The detail of a bound record holds the source it was extracted from, so the
+/// delimiter in it is not a fact: the load is resolved from the file that has
+/// it, and a change in what that file's package declares fires it.
+#[test]
+fn a_records_text_says_nothing_about_where_a_load_is_resolved() {
+    let (g, reach, helper, decoy, test) = decoy_fixture();
+    let e = Engine::new(&g);
+    // The text names an existing file of another package: it is still source.
+    assert_eq!(g.node_by_path("packages/decoy/index.ts"), Some(decoy));
+    assert_ne!(g.package(decoy), g.package(helper));
+    assert_eq!(e.loading_files(helper, &opts()), [helper]);
+    let (first, added) = select_in(&g, &reach, &changed("packages/dep/d.ts"), &opts());
+    assert!(first.is_empty());
+    assert_eq!(paths(&added), [g.path(test)]);
+    // A change in the package the text names selects nothing.
+    let (first, added) = select_in(&g, &reach, &changed("packages/decoy/index.ts"), &opts());
+    assert!(first.is_empty() && added.is_empty());
+}
+
+/// The binding layer moves a load's record to the file that supplies its value
+/// and names the file with the load on the record: that field, and not the
+/// record's text, is where the bound starts.
+#[test]
+fn a_bound_record_names_the_file_its_load_is_resolved_from() {
+    let (g, reach, helper, _, passer) = decoy_fixture();
+    let mut patch = Patch::new();
+    patch.add_uncertainty_loading_from(
+        passer,
+        UncertaintyKind::ComputedSpecifier,
+        7,
+        "require(/*; a value passed to packages/loader/helper.ts:3 */ name)",
+        Effect::Load,
+        Origin::Unknown,
+        helper,
+    );
+    // A cached patch keeps the same bound.
+    let patch = Patch::from_bytes(&patch.to_bytes()).unwrap();
+    let bounded = Patched::new(&g, patch);
+    let e = Engine::new(&bounded);
+    assert_eq!(e.loading_files(passer, &opts()), [helper]);
+    // The load fires for what `packages/loader` declares, so the test that
+    // passes the value is selected.
+    let (first, added) = select_in(&bounded, &reach, &changed("packages/dep/d.ts"), &opts());
+    assert!(first.is_empty());
+    assert_eq!(paths(&added), ["services/x/x.test.ts"]);
+    // The graph interchange format carries the field, so an exported graph
+    // answers the same.
+    let mut json = Vec::new();
+    turborepo_trace_graph::json::write_json(&bounded, None, false, &mut json).unwrap();
+    let exported = MemGraph::from_json_slice(&json).unwrap();
+    assert_eq!(
+        Engine::new(&exported).loading_files(passer, &opts()),
+        [helper]
+    );
 }

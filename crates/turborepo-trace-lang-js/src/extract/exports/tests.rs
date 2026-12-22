@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -153,6 +155,15 @@ fn mocks_use_everything() {
     let s = ts("import { a } from './x';\njest.requireActual('./x');\n");
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = ts("import { a } from './x';\njest.mock(name);\n");
+    assert!(s.uses_all);
+    let s =
+        ts("import { a } from \
+            './x';\njest['requireActual']('./x');\nvi[\"importActual\"]('./y');\n");
+    assert_eq!(use_of(&s, "./x"), Names::All);
+    assert!(s.mocked.contains(&"./x"), "{:?}", s.mocked);
+    assert!(s.mocked.contains(&"./y"), "{:?}", s.mocked);
+    assert!(!s.uses_all);
+    let s = ts("import { a } from './x';\njest[name]('./x');\n");
     assert!(s.uses_all);
     // Not a mock: a member of something else.
     let s = ts("import { a } from './x';\nfoo.jest.mock('./x');\n");
@@ -426,15 +437,36 @@ fn malformed_input_is_not_understood() {
 
 #[test]
 fn deep_nesting_does_not_overflow() {
+    // The pure-expression walk stops at `MAX_NESTING` without clearing
+    // `understood`, so a file past it stays understood and not side-effect
+    // free.
     let n = 200_000;
     let src = format!("export const a = {}1{};\n", "[".repeat(n), "]".repeat(n));
     let s = ts(&src);
-    assert!(!s.side_effect_free);
+    assert!(s.understood && !s.side_effect_free);
     let src = format!("export const a = {}1;\n", "-".repeat(n));
     let s = ts(&src);
-    assert!(!s.side_effect_free);
+    assert!(s.understood && !s.side_effect_free);
     let src = format!("export const a = {}1{};\n", "(".repeat(n), ")".repeat(n));
-    assert!(!ts(&src).side_effect_free);
+    let s = ts(&src);
+    assert!(s.understood && !s.side_effect_free);
+}
+
+#[test]
+fn deep_statement_nesting_does_not_overflow() {
+    // The statement walk follows nested `export` keywords one call per keyword.
+    // A small fixed stack makes a missing bound fail here instead of eating the
+    // test thread's 8 MiB.
+    let src = "export ".repeat(50_000);
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let s = scan_shape(src.as_bytes(), Dialect::JS);
+            assert!(!s.understood && !s.side_effect_free);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -561,4 +593,18 @@ fn shape_corpus_dump() {
             })
         );
     }
+}
+
+#[test]
+fn statement_nesting_does_not_lower_the_expression_limit() {
+    // The statement walk keeps its own budget, so the `export const` wrapper
+    // does not spend the pure-expression walk's. Base branch reports this file
+    // as pure.
+    let src = format!(
+        "export const a = {}1{};\n",
+        "[".repeat(127),
+        "]".repeat(127)
+    );
+    let s = ts(&src);
+    assert!(s.understood && s.side_effect_free);
 }

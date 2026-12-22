@@ -17,10 +17,6 @@ include = [
   "LICENSE-APACHE",
 ]
 
-[features]
-default = ["strict"]
-strict = []          # Warnings are errors
-
 [lints]
 workspace = true
 

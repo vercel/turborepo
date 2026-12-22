@@ -5,6 +5,7 @@
 //! trace ...` (`Args::new`), as before the command existed, so a task named
 //! `trace` still runs. It is not a configuration key, not in `TURBO_MAPPING`
 //! and not a task-hash input.
+#![allow(clippy::disallowed_methods)]
 
 use std::{env, io::Write, time::Instant};
 
@@ -128,7 +129,7 @@ fn affected_text(tests: &AffectedTests) -> String {
     let mut last: Option<&str> = None;
     for test in &tests.items {
         if last != Some(test.path.as_str()) {
-            text.push_str(&test.path);
+            text.push_str(&one_line(&test.path));
             text.push('\n');
         }
         last = Some(&test.path);
@@ -136,19 +137,18 @@ fn affected_text(tests: &AffectedTests) -> String {
     text
 }
 
-/// `--base`/`--head` fall back to `TURBO_SCM_BASE`/`TURBO_SCM_HEAD` when
-/// those are set and not empty, as in `turbo query affected`.
-fn ref_arg(cli_value: Option<&String>, env_var: &str) -> Option<String> {
-    cli_value
-        .cloned()
-        .or_else(|| env::var(env_var).ok().filter(|value| !value.is_empty()))
-}
-
-fn affected_request(args: &TraceAffectedArgs, packages: Option<Vec<String>>) -> AffectedRequest {
+/// `--base`/`--head` override the refs the configuration resolved from
+/// `TURBO_SCM_BASE`/`TURBO_SCM_HEAD`, as in `turbo query affected`.
+fn affected_request(
+    args: &TraceAffectedArgs,
+    packages: Option<Vec<String>>,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> AffectedRequest {
     let changes = if args.changed.is_empty() {
         Changes::Scm {
-            base: ref_arg(args.base.as_ref(), "TURBO_SCM_BASE"),
-            head: ref_arg(args.head.as_ref(), "TURBO_SCM_HEAD"),
+            base: args.base.clone().or_else(|| scm_base.map(str::to_owned)),
+            head: args.head.clone().or_else(|| scm_head.map(str::to_owned)),
         }
     } else {
         Changes::Files(args.changed.clone())
@@ -162,9 +162,8 @@ fn affected_request(args: &TraceAffectedArgs, packages: Option<Vec<String>>) -> 
 }
 
 /// The request of `turbo trace why`: its changes are read as those of
-/// `affected` (`--base`, `--head`, `--changed`, the same environment
-/// variables).
-fn why_request(args: &TraceWhyArgs) -> WhyRequest {
+/// `affected` (`--base`, `--head`, `--changed`, the same configuration).
+fn why_request(args: &TraceWhyArgs, scm_base: Option<&str>, scm_head: Option<&str>) -> WhyRequest {
     let changes = TraceAffectedArgs {
         base: args.base.clone(),
         head: args.head.clone(),
@@ -176,7 +175,7 @@ fn why_request(args: &TraceWhyArgs) -> WhyRequest {
     WhyRequest {
         test: args.test.clone(),
         file: args.file.clone(),
-        affected: affected_request(&changes, None),
+        affected: affected_request(&changes, None, scm_base, scm_head),
         summary: args.summary,
         top: args.top,
         json: args.json,
@@ -229,17 +228,22 @@ async fn run_inner(
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
     let filtered = matches!(&command, TraceCommand::Affected(a) if !a.filter.is_empty());
+    let scm_base = base.opts.scm_base().map(str::to_owned);
+    let scm_head = base.opts.scm_head().map(str::to_owned);
 
     // `affected` reads its changes through turbo's SCM layer once the run is
     // built: the same queries start now, while turbo builds its package graph.
     let prefetch = match &command {
         TraceCommand::Affected(args) => turborepo_trace::prefetch_requests(
             &base.repo_root,
-            &affected_request(args, None).changes,
+            &affected_request(args, None, scm_base.as_deref(), scm_head.as_deref()).changes,
         ),
-        TraceCommand::Why(args) if args.file.is_none() => {
-            turborepo_trace::prefetch_requests(&base.repo_root, &why_request(args).affected.changes)
-        }
+        TraceCommand::Why(args) if args.file.is_none() => turborepo_trace::prefetch_requests(
+            &base.repo_root,
+            &why_request(args, scm_base.as_deref(), scm_head.as_deref())
+                .affected
+                .changes,
+        ),
         _ => Vec::new(),
     };
     // The trace needs turbo's package graph, SCM and cache, not its task graph
@@ -296,7 +300,9 @@ async fn run_inner(
     // (`turborepo_trace::transport`). Neither can fail the command.
     let cache = run_cache.async_cache();
     let transport = match &command {
-        TraceCommand::Affected(args) => Some(affected_request(args, None).changes),
+        TraceCommand::Affected(args) => {
+            Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref()).changes)
+        }
         _ => None,
     };
     if let Some(changes) = &transport
@@ -320,7 +326,12 @@ async fn run_inner(
         let mut out = turborepo_stdio::stdout().lock();
         match command {
             TraceCommand::Affected(args) => {
-                let request = affected_request(&args, filtered_packages);
+                let request = affected_request(
+                    &args,
+                    filtered_packages,
+                    scm_base.as_deref(),
+                    scm_head.as_deref(),
+                );
                 if !args.explain.is_empty() {
                     turborepo_trace::explain(&repo, &request, &args.explain, &mut out)?;
                     out.flush().map_err(turborepo_trace::Error::Io)?;
@@ -341,7 +352,11 @@ async fn run_inner(
                 Ok(if args.exit_code { tests.exit_code() } else { 0 })
             }
             TraceCommand::Why(args) => {
-                let code = turborepo_trace::why(&repo, &why_request(&args), &mut out)?;
+                let code = turborepo_trace::why(
+                    &repo,
+                    &why_request(&args, scm_base.as_deref(), scm_head.as_deref()),
+                    &mut out,
+                )?;
                 out.flush().map_err(turborepo_trace::Error::Io)?;
                 Ok(code)
             }
@@ -380,6 +395,31 @@ mod tests {
     use turborepo_trace::Reason;
 
     use super::*;
+
+    #[test]
+    fn affected_request_takes_resolved_refs_and_flags_override() {
+        let args = TraceAffectedArgs::default();
+        let Changes::Scm { base, head } =
+            affected_request(&args, None, Some("main"), Some("HEAD")).changes
+        else {
+            panic!("expected the repository refs to select by SCM changes");
+        };
+        assert_eq!(base.as_deref(), Some("main"));
+        assert_eq!(head.as_deref(), Some("HEAD"));
+
+        let args = TraceAffectedArgs {
+            base: Some("origin/main".into()),
+            head: Some("feature".into()),
+            ..Default::default()
+        };
+        let Changes::Scm { base, head } =
+            affected_request(&args, None, Some("main"), Some("HEAD")).changes
+        else {
+            panic!("expected the flags to select by SCM changes");
+        };
+        assert_eq!(base.as_deref(), Some("origin/main"));
+        assert_eq!(head.as_deref(), Some("feature"));
+    }
 
     #[test]
     fn gate_accepts_one_and_true_only() {
@@ -480,6 +520,19 @@ mod tests {
             value["affectedTests"]["items"][1]["reason"]["__typename"],
             "FileChanged"
         );
+    }
+
+    #[test]
+    fn control_characters_are_escaped_only_in_text() {
+        let mut tests = sample();
+        tests.items[0].path = "a\nb\x1b.test.ts".into();
+        assert_eq!(
+            affected_text(&tests),
+            "a\\nb\\u{1b}.test.ts\npackages/b/b.test.ts\n"
+        );
+        let selection: serde_json::Value =
+            serde_json::from_str(&runners_json(&tests).unwrap()).unwrap();
+        assert_eq!(selection["files"][0], tests.items[0].path);
     }
 
     #[test]

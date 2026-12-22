@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{ArrowFunctionExpression, Function};
 use oxc_span::Span;
-use turborepo_trace_core::eval::Value;
+use turborepo_trace_core::eval::{MAX_KNOWN_STR, Value};
 
 use crate::extract::{
     evaluator::JsVal,
@@ -170,7 +170,91 @@ pub(crate) enum Builtin {
 
 impl<'a> V<'a> {
     pub(crate) fn str(s: impl Into<String>) -> V<'a> {
-        V::Js(JsVal::Str(Value::Str(s.into())))
+        let s = s.into();
+        if s.len() > MAX_KNOWN_STR {
+            return V::unknown(Tag::Unknown, "", "string too long");
+        }
+        V::Js(JsVal::Str(Value::Str(s)))
+    }
+
+    /// Bytes a deep clone of `v` would retain. Shared containers are counted
+    /// once. A walk that hits the step cap returns a value large enough that
+    /// the caller treats the budget as exhausted.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut steps = 8_192u32;
+        let mut seen: Vec<*const ()> = Vec::new();
+        fn value_bytes(v: &Value, steps: &mut u32) -> usize {
+            if *steps == 0 {
+                return usize::MAX / 4;
+            }
+            *steps -= 1;
+            match v {
+                Value::Str(s) => s.len(),
+                Value::Unknown { reason } => reason.len(),
+                Value::Pattern(p) => p
+                    .iter()
+                    .map(|x| match x {
+                        turborepo_trace_core::eval::PatPart::Lit(s) => s.len(),
+                        turborepo_trace_core::eval::PatPart::Wild { reason } => reason.len(),
+                    })
+                    .sum(),
+                Value::Alternatives(a) => a.iter().map(|x| value_bytes(x, steps)).sum(),
+            }
+        }
+        fn js_bytes(j: &JsVal, steps: &mut u32) -> usize {
+            if *steps == 0 {
+                return usize::MAX / 4;
+            }
+            *steps -= 1;
+            match j {
+                JsVal::Str(v) | JsVal::Path(_, v) | JsVal::Url(_, v) | JsVal::Resolved(_, v) => {
+                    value_bytes(v, steps)
+                }
+                JsVal::Unknown(r) => r.len(),
+                JsVal::Alts(vs) | JsVal::Arr(vs) => vs.iter().map(|x| js_bytes(x, steps)).sum(),
+                _ => 1,
+            }
+        }
+        fn rec<'a>(v: &V<'a>, steps: &mut u32, seen: &mut Vec<*const ()>) -> usize {
+            if *steps == 0 {
+                return usize::MAX / 4;
+            }
+            *steps -= 1;
+            match v {
+                V::Js(j) => js_bytes(j, steps),
+                V::Object(o) => {
+                    let p = Rc::as_ptr(o) as *const ();
+                    if seen.contains(&p) {
+                        return 0;
+                    }
+                    seen.push(p);
+                    o.props
+                        .iter()
+                        .map(|(_, x)| rec(x, steps, seen))
+                        .sum::<usize>()
+                        + o.open.as_ref().map(|x| rec(x, steps, seen)).unwrap_or(0)
+                }
+                V::Array(a) => {
+                    let p = Rc::as_ptr(a) as *const ();
+                    if seen.contains(&p) {
+                        return 0;
+                    }
+                    seen.push(p);
+                    a.elems.iter().map(|x| rec(x, steps, seen)).sum::<usize>()
+                        + a.rest.as_ref().map(|x| rec(x, steps, seen)).unwrap_or(0)
+                }
+                V::Alts(vs) => {
+                    let p = Rc::as_ptr(vs) as *const ();
+                    if seen.contains(&p) {
+                        return 0;
+                    }
+                    seen.push(p);
+                    vs.iter().map(|x| rec(x, steps, seen)).sum()
+                }
+                _ => 1,
+            }
+        }
+        rec(self, &mut steps, &mut seen)
     }
 
     /// An unknown value with origin `tag`; `text` is cleaned source text.

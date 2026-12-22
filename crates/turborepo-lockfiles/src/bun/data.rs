@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -165,7 +163,6 @@ impl LockfileVersion {
 #[derive(Debug)]
 pub struct BunLockfile {
     pub(super) data: BunLockfileData,
-    pub(super) key_to_entry: HashMap<String, String>,
     pub(super) index: PackageIndex,
 }
 

@@ -5,8 +5,25 @@ edition = { workspace = true }
 license = "MIT"
 description = "The command logic of `turbo trace`: the tests a change affects, why, and the lints"
 publish = false
+# The integration tests compile as the one `trace` program below: a file in
+# `tests/` is a module of it, not a program of its own.
+autotests = false
 
 [lib]
+bench = false
+
+# Every integration test of this crate compiles into this one program. A test
+# that needs its own process gets a `[[test]]` entry of its own.
+[[test]]
+name = "trace"
+path = "tests/trace/main.rs"
+
+# Cargo builds binary targets even for a single `cargo test --test <name>`.
+# Keep CARGO_BIN_EXE_* valid in shell-based rustc wrappers.
+[[bin]]
+name = "trace_test_harness"
+path = "src/bin/trace_test_harness.rs"
+test = false
 bench = false
 
 [features]
@@ -35,6 +52,8 @@ oxc_transformer = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Workspace install layout (`loads`): pnpm and Yarn configuration are YAML.
+serde_yaml_ng = { workspace = true }
 # `affected --tests playwright`: the recorder stores the git blob id of each spec file.
 sha1 = { workspace = true }
 thiserror = { workspace = true }
@@ -59,14 +78,13 @@ turborepo-trace-lang-rust = { workspace = true, optional = true }
 turborepo-trace-lockfile = { workspace = true }
 turborepo-trace-store = { workspace = true }
 turborepo-trace-tasks = { workspace = true }
+usage = { package = "usage-rs", version = "=6.5.0" }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # The tests set debug switches.
 turborepo-trace-core = { workspace = true, features = ["debug-knobs"] }
-# The test harness (`examples/harness.rs`): a command line over the library, for the tests.
-tempfile = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0" }
 # The package-root parity test builds turbo's package graph (async).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

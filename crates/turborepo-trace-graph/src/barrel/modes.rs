@@ -48,6 +48,50 @@ pub enum Runner {
     Isolated,
 }
 
+/// Whether `entry` reaches a first-party type-only edge through a loader that
+/// is not the test transform (config, global setup, a worker, a custom
+/// transformer). Those modules are not proven to use the entry's isolated
+/// transform, so the type-only edge is kept by evaluating the entry with every
+/// edge.
+fn loader_boundary_keeps_types<G: GraphView>(g: &G, entry: NodeId) -> bool {
+    use super::erase::{Hop, hop};
+
+    let mut stack = Vec::new();
+    let mut seen = NodeSet::new(g.node_count());
+    for e in g.out_edges(entry) {
+        if hop(g.path(entry), &e) != Hop::Other {
+            continue;
+        }
+        if e.flags().contains(RefFlags::TYPE_ONLY) {
+            return true;
+        }
+        if let Some(to) = e.to
+            && !g.is_external(to)
+        {
+            stack.push(to);
+        }
+    }
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        for e in g.out_edges(n) {
+            if e.flags().contains(RefFlags::TYPE_ONLY) {
+                match e.to {
+                    Some(to) if g.is_external(to) => {}
+                    _ => return true,
+                }
+            }
+            if let Some(to) = e.to
+                && !g.is_external(to)
+            {
+                stack.push(to);
+            }
+        }
+    }
+    false
+}
+
 /// Whether every edge `a → b` the engine follows is type-only (and there is
 /// one).
 pub(crate) fn type_only_hop<G: GraphView>(g: &G, a: NodeId, b: NodeId) -> bool {
@@ -172,7 +216,11 @@ impl<G: GraphView> Engine<'_, G> {
         let mut isolated = NodeSet::new(g.node_count());
         let mut rest = NodeSet::new(g.node_count());
         for n in entries.iter() {
-            if b.runner(g, n) == Runner::Isolated {
+            // Type-only edges are dropped only for modules the isolated test transform
+            // erases. A runner config, global setup, worker or other loader is not that
+            // transform (ts-node loads a TypeScript jest config). If that cone has a
+            // first-party type-only edge, the entry is evaluated with every edge.
+            if b.runner(g, n) == Runner::Isolated && !loader_boundary_keeps_types(g, n) {
                 isolated.insert(n);
             } else {
                 rest.insert(n);

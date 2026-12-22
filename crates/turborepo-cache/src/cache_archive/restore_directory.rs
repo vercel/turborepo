@@ -30,16 +30,16 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
 
-use crate::CacheError;
+use super::Error;
 
 /// Cache artifacts must never modify Git metadata, including nested
 /// repositories and case variants on case-insensitive filesystems.
-pub(super) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), CacheError> {
+pub(super) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Error> {
     if path
         .components()
         .any(|component| turbopath::is_git_metadata_component(component.as_str()))
     {
-        return Err(CacheError::GitMetadataWrite(
+        return Err(Error::GitMetadataWrite(
             path.to_string(),
             Backtrace::capture(),
         ));
@@ -51,7 +51,7 @@ pub fn restore_directory(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &Entry<impl io::Read>,
-) -> Result<AnchoredSystemPathBuf, CacheError> {
+) -> Result<AnchoredSystemPathBuf, Error> {
     let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
 
     dir_cache.safe_mkdir_all(anchor, &processed_name, entry.header().mode()?)?;
@@ -100,7 +100,7 @@ pub struct CachedDirTree {
 }
 
 impl CachedDirTree {
-    pub fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, CacheError> {
+    pub fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, Error> {
         #[cfg(unix)]
         {
             let root = open_restore_root(&initial_anchor)?;
@@ -137,7 +137,7 @@ impl CachedDirTree {
         path: AnchoredSystemPathBuf,
         logical_target: AnchoredSystemPathBuf,
         raw_target: &str,
-    ) -> Result<AnchoredSystemPathBuf, CacheError> {
+    ) -> Result<AnchoredSystemPathBuf, Error> {
         let physical_path = self.physical_entry_path(&path)?;
         let physical_target = if Utf8Path::new(raw_target).is_absolute() {
             self.resolve_restored_symlinks(&logical_target)?
@@ -172,13 +172,13 @@ impl CachedDirTree {
         path: AnchoredSystemPathBuf,
         logical_target: AnchoredSystemPathBuf,
         _raw_target: &str,
-    ) -> Result<AnchoredSystemPathBuf, CacheError> {
+    ) -> Result<AnchoredSystemPathBuf, Error> {
         self.restored_symlinks.insert(path);
         Ok(logical_target)
     }
 
     #[cfg(any(unix, windows))]
-    pub fn forget_symlink(&mut self, path: &AnchoredSystemPath) -> Result<(), CacheError> {
+    pub fn forget_symlink(&mut self, path: &AnchoredSystemPath) -> Result<(), Error> {
         let physical_path = self.physical_entry_path(path)?;
         #[cfg_attr(windows, allow(unused_variables))]
         let removed = self.restored_symlinks.remove(&physical_path).is_some();
@@ -206,7 +206,7 @@ impl CachedDirTree {
         _anchor: &AbsoluteSystemPath,
         processed_name: &AnchoredSystemPath,
         mode: u32,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         validate_restore_path(processed_name)?;
         let expanded = self.resolve_restored_symlinks(processed_name)?;
         validate_restore_path(&expanded)?;
@@ -220,14 +220,14 @@ impl CachedDirTree {
     pub(crate) fn destination(
         &self,
         processed_name: &AnchoredSystemPath,
-    ) -> Result<RestoreDestination, CacheError> {
+    ) -> Result<RestoreDestination, Error> {
         validate_restore_path(processed_name)?;
         let file_name = processed_name
             .as_path()
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| {
-                CacheError::InvalidFilePath(processed_name.to_string(), Backtrace::capture())
+                Error::InvalidFilePath(processed_name.to_string(), Backtrace::capture())
             })?;
         let expanded_parent = match processed_name.parent() {
             Some(parent) => self.resolve_restored_symlinks(parent)?,
@@ -258,12 +258,12 @@ impl CachedDirTree {
     fn physical_entry_path(
         &self,
         path: &AnchoredSystemPath,
-    ) -> Result<AnchoredSystemPathBuf, CacheError> {
+    ) -> Result<AnchoredSystemPathBuf, Error> {
         let file_name = path
             .as_path()
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| CacheError::InvalidFilePath(path.to_string(), Backtrace::capture()))?;
+            .ok_or_else(|| Error::InvalidFilePath(path.to_string(), Backtrace::capture()))?;
         let mut physical_path = match path.parent() {
             Some(parent) => self.resolve_restored_symlinks(parent)?,
             None => AnchoredSystemPathBuf::default(),
@@ -277,7 +277,7 @@ impl CachedDirTree {
     fn resolve_restored_symlinks(
         &self,
         path: &AnchoredSystemPath,
-    ) -> Result<AnchoredSystemPathBuf, CacheError> {
+    ) -> Result<AnchoredSystemPathBuf, Error> {
         let mut pending: VecDeque<String> = path
             .components()
             .map(|component| component.as_str().to_owned())
@@ -294,10 +294,7 @@ impl CachedDirTree {
                     expanded = expanded
                         .parent()
                         .ok_or_else(|| {
-                            CacheError::LinkOutsideOfDirectory(
-                                path.to_string(),
-                                Backtrace::capture(),
-                            )
+                            Error::LinkOutsideOfDirectory(path.to_string(), Backtrace::capture())
                         })?
                         .to_owned();
                     continue;
@@ -312,7 +309,7 @@ impl CachedDirTree {
 
             expansions += 1;
             if expansions > 64 {
-                return Err(CacheError::CycleDetected(Backtrace::capture()));
+                return Err(Error::CycleDetected(Backtrace::capture()));
             }
 
             let suffix = std::mem::take(&mut pending);
@@ -335,10 +332,7 @@ impl CachedDirTree {
     /// leaves the anchor is removed rather than left behind for the next
     /// reader to follow.
     #[cfg(any(unix, windows))]
-    pub fn validate_restored_symlinks(
-        &self,
-        anchor: &AbsoluteSystemPath,
-    ) -> Result<(), CacheError> {
+    pub fn validate_restored_symlinks(&self, anchor: &AbsoluteSystemPath) -> Result<(), Error> {
         let real_anchor = anchor.to_realpath()?;
         let mut failure = None;
 
@@ -359,7 +353,7 @@ impl CachedDirTree {
             if !inside {
                 remove_restored_symlink(anchor, path);
                 failure.get_or_insert_with(|| {
-                    CacheError::LinkOutsideOfDirectory(link.raw.clone(), Backtrace::capture())
+                    Error::LinkOutsideOfDirectory(link.raw.clone(), Backtrace::capture())
                 });
             }
         }
@@ -375,7 +369,7 @@ impl CachedDirTree {
         &self,
         path: &AnchoredSystemPath,
         mode: u32,
-    ) -> Result<Rc<File>, CacheError> {
+    ) -> Result<Rc<File>, Error> {
         let mut chain = self.open_chain.borrow_mut();
         let mut directory = self.root.clone();
         for (depth, component) in path.components().enumerate() {
@@ -402,7 +396,7 @@ impl CachedDirTree {
         &self,
         path: &AnchoredSystemPath,
         _mode: u32,
-    ) -> Result<WindowsDirectory, CacheError> {
+    ) -> Result<WindowsDirectory, Error> {
         let mut current_path = self.root_path.clone();
         let mut handles = vec![self.root.try_clone()?];
         for component in path.components() {
@@ -416,7 +410,7 @@ impl CachedDirTree {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn remove_symlink(path: &AbsoluteSystemPath) -> Result<(), CacheError> {
+    fn remove_symlink(path: &AbsoluteSystemPath) -> Result<(), Error> {
         // On Windows, directory symlinks require remove_dir rather than
         // remove_file. Try remove_file first; fall back to remove_dir.
         #[cfg(not(windows))]
@@ -461,7 +455,7 @@ impl CachedDirTree {
         anchor: &AbsoluteSystemPath,
         processed_name: &AnchoredSystemPath,
         mode: u32,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         validate_restore_path(processed_name)?;
         let (mut calculated_anchor, start_idx) = self.get_starting_point(processed_name);
         let components: Vec<_> = processed_name.components().collect();
@@ -627,7 +621,7 @@ impl RestoreDestination {
         &self,
         reader: &mut impl io::Read,
         mode: u32,
-    ) -> Result<Option<std::fs::Metadata>, CacheError> {
+    ) -> Result<Option<std::fs::Metadata>, Error> {
         // Always write a new inode. Opening an existing leaf directly could
         // modify an out-of-tree hardlink or follow a symlink. Staging under a
         // temporary name is avoided because a killed restore would leave that
@@ -642,7 +636,7 @@ impl RestoreDestination {
         Ok(file.metadata().ok())
     }
 
-    pub fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), CacheError> {
+    pub fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), Error> {
         let target = CString::new(target).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -688,7 +682,7 @@ impl RestoreDestination {
         &self,
         reader: &mut impl io::Read,
         _mode: u32,
-    ) -> Result<Option<std::fs::Metadata>, CacheError> {
+    ) -> Result<Option<std::fs::Metadata>, Error> {
         let destination = self.parent_path.join_component(&self.file_name);
         let mut file = create_new_windows_file(&destination)?;
         if let Err(error) = io::copy(reader, &mut file) {
@@ -700,7 +694,7 @@ impl RestoreDestination {
         Ok(None)
     }
 
-    pub fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), CacheError> {
+    pub fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
         let destination = self.parent_path.join_component(&self.file_name);
         for _ in 0..16 {
             let result = if target_is_dir {
@@ -931,14 +925,14 @@ fn check_path(
     original_anchor: &AbsoluteSystemPath,
     accumulated_anchor: &AbsoluteSystemPath,
     segment: &AnchoredSystemPath,
-) -> Result<AbsoluteSystemPathBuf, CacheError> {
+) -> Result<AbsoluteSystemPathBuf, Error> {
     // Check if the segment itself is sneakily an absolute path...
     // (looking at you, Windows. CON, AUX...)
     if segment
         .components()
         .any(|c| matches!(c, Utf8Component::Prefix(_) | Utf8Component::RootDir))
     {
-        return Err(CacheError::LinkOutsideOfDirectory(
+        return Err(Error::LinkOutsideOfDirectory(
             segment.to_string(),
             Backtrace::capture(),
         ));
@@ -973,7 +967,7 @@ fn check_path(
     if let Some(real_target) = realpath_existing_prefix(&link_target_path)?
         && !real_target.starts_with(&real_anchor)
     {
-        return Err(CacheError::LinkOutsideOfDirectory(
+        return Err(Error::LinkOutsideOfDirectory(
             link_target.to_string(),
             Backtrace::capture(),
         ));
@@ -984,7 +978,7 @@ fn check_path(
         return Ok(clean_target);
     }
 
-    Err(CacheError::LinkOutsideOfDirectory(
+    Err(Error::LinkOutsideOfDirectory(
         link_target.to_string(),
         Backtrace::capture(),
     ))
@@ -992,7 +986,7 @@ fn check_path(
 
 pub(crate) fn realpath_existing_prefix(
     path: &AbsoluteSystemPath,
-) -> Result<Option<AbsoluteSystemPathBuf>, CacheError> {
+) -> Result<Option<AbsoluteSystemPathBuf>, Error> {
     let mut candidate = path.as_path().to_path_buf();
 
     loop {

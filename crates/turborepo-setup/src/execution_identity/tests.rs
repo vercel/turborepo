@@ -483,3 +483,79 @@ fn sha512_native_pnpm_parts_contribute_their_digest() {
         selected.fingerprint()
     );
 }
+
+#[test]
+fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
+    use crate::host_tools::{HostKind, HostToolRecord, HostTools};
+
+    let mut value = fixture();
+    let js = value["tools"]
+        .as_object_mut()
+        .unwrap()
+        .remove("javascript")
+        .unwrap();
+    value["tools"]
+        .as_object_mut()
+        .unwrap()
+        .insert("node".into(), js);
+    let parsed = lock(&value);
+    let selected = ids(&["node", "npm", "pnpm"]);
+
+    let managed = ExecutionSnapshot::select(&parsed, context(), &selected).unwrap();
+    assert!(!managed.has_host_tools());
+
+    let host_record = |version: &str, path: &str| {
+        HostTools::from_map(BTreeMap::from([(
+            "node".into(),
+            HostToolRecord {
+                kind: HostKind::Host,
+                executable: path.into(),
+                version: version.into(),
+                bundled_npm_version: None,
+                executables: BTreeMap::from([("node".into(), path.into())]),
+            },
+        )]))
+        .unwrap()
+    };
+
+    // Host node with the same version as managed has kind: "host", so its
+    // fingerprint is distinct from managed.
+    let host_24_0_0 = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &host_record("24.0.0", "/usr/local/bin/node"),
+    )
+    .unwrap();
+    assert!(host_24_0_0.has_host_tools());
+    assert_ne!(host_24_0_0.fingerprint(), managed.fingerprint());
+    let identity: Value = serde_json::from_slice(host_24_0_0.canonical_identity()).unwrap();
+    assert_eq!(identity["tools"]["node"]["version"], json!("24.0.0"));
+    assert_eq!(
+        identity["tools"]["node"]["installation"],
+        json!({"kind": "host"})
+    );
+
+    // Different container paths with the exact same probed version produce the
+    // same Remote Cache fingerprint.
+    let host_relocated = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &host_record("24.0.0", "/nix/store/abc-nodejs/bin/node"),
+    )
+    .unwrap();
+    assert_eq!(host_relocated.fingerprint(), host_24_0_0.fingerprint());
+
+    // A container runtime patch (24.0.0 -> 24.0.1) changes the fingerprint.
+    let host_24_0_1 = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &host_record("24.0.1", "/usr/local/bin/node"),
+    )
+    .unwrap();
+    assert_ne!(host_24_0_1.fingerprint(), host_24_0_0.fingerprint());
+    let patched: Value = serde_json::from_slice(host_24_0_1.canonical_identity()).unwrap();
+    assert_eq!(patched["tools"]["node"]["version"], json!("24.0.1"));
+}

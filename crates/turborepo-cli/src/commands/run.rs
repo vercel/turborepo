@@ -1,4 +1,4 @@
-use std::{env, future::Future, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use tracing::Instrument;
 use turborepo_api_client::SharedHttpClient;
@@ -8,7 +8,7 @@ use turborepo_run::{self as run, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_types::DryRunMode;
+use turborepo_types::{DryRunMode, GraphOpts};
 use turborepo_ui::{LogSinks, sender::UISender};
 
 use crate::commands::{CommandBase, managed};
@@ -55,12 +55,16 @@ pub async fn run(
     query_server: Option<Arc<dyn QueryServer>>,
     subscriber: &TurboSubscriber,
     verbosity: u8,
+    global_warning: Option<String>,
 ) -> Result<i32, run::Error> {
-    let managed = managed::activate(&base)?;
+    let managed = managed::select(&base)?;
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
-    let mut sinks = LogSinks::new(base.color_config);
+    let stdout_reserved = matches!(base.opts.run_opts.graph, Some(GraphOpts::Stdout))
+        || matches!(base.opts.run_opts.dry_run, Some(DryRunMode::Json))
+        || base.opts.json;
+    let mut sinks = LogSinks::with_stdout_reserved(base.color_config, stdout_reserved);
 
     // Set up structured logging before initializing the global logger so
     // turbo messages during build() are also captured.
@@ -69,22 +73,21 @@ pub async fn run(
         sinks.with_structured_sink(sink.clone());
     }
 
-    // In --json mode, disable the TerminalSink before init_logger so ALL
+    // In --json mode, omit TerminalSink and TuiSink from the logger so ALL
     // messages (including the shim warning below) go exclusively through
     // the StructuredLogSink.
     if base.opts.json {
-        sinks.terminal.disable();
+        sinks.without_terminal();
     }
 
     sinks.init_logger();
 
-    if let Ok(message) = env::var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) {
+    if let Some(message) = global_warning {
         turborepo_log::warn(
             turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
             message,
         )
         .emit();
-        unsafe { env::remove_var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) };
     }
 
     // When verbosity is active, redirect tracing to a file before build()
@@ -102,7 +105,7 @@ pub async fn run(
 
     let mut run_builder = {
         let _span = tracing::info_span!("run_builder_new").entered();
-        let mut input = base.run_builder_input()?;
+        let mut input = base.run_builder_input();
         input.managed_environment = managed;
         RunBuilder::new(input, Some(http_client))?
     };
@@ -111,7 +114,7 @@ pub async fn run(
     }
     // The inferred test tasks run the tests the change can affect.
     run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
-        crate::commands::affected_tests::TraceAffectedTests::new(repo_root.clone()),
+        crate::commands::affected_tests::CargoAffectedTests,
     ));
 
     let result = execute_run(run_builder, &handler, telemetry, sinks, subscriber).await;
@@ -151,36 +154,16 @@ async fn run_with_ui(
 
     let json_mode = run.opts().json;
 
-    // JSON and other machine-readable modes own stdout.
-    if run.opts().run_opts.graph.is_some()
-        || matches!(run.opts().run_opts.dry_run, Some(DryRunMode::Json))
-        || json_mode
-    {
-        sinks.suppress_stdout();
-    }
-
-    // In --json mode, disable the TerminalSink before the prelude so nothing
-    // leaks to the terminal. The StructuredLogSink captures everything via the
-    // Logger.
-    if json_mode {
-        sinks.terminal.disable();
-    }
-
-    // Emit the prelude while TerminalSink is still active so it lands in the
-    // main terminal buffer (survives TUI alternate-screen). TuiSink buffers
-    // these events and flushes on connect().
+    // Emit the prelude before TUI startup so it lands in the main terminal
+    // buffer (survives TUI alternate-screen). TuiSink buffers these events and
+    // flushes on connect().
     run.emit_run_prelude_logs();
-
-    if !json_mode {
-        sinks.disable_for_tui();
-    }
 
     let (sender, handle) = {
         let _span = tracing::info_span!("start_ui").entered();
-        // The TUI needs a handle to the terminal sink so it can re-enable
-        // streamed output when the user toggles out of the alternate screen,
-        // and its watchdog restores streamed output if the render thread exits
-        // mid-run.
+        // When the TUI starts, its thread holds the screen guard on the
+        // terminal sink, silencing streamed output until the user toggles out
+        // of the alternate screen or the render thread exits.
         run.start_ui(sinks.terminal.clone())?.unzip()
     };
 
@@ -195,11 +178,9 @@ async fn run_with_ui(
         } else {
             subscriber.suppress_stderr();
         }
-    } else if !json_mode {
-        // Only re-enable the TerminalSink when NOT in --json mode. In --json
-        // mode it stays disabled — all output goes through StructuredLogSink.
+    } else {
         sinks.enable_for_stream();
-        if subscriber.stderr_redirect_path().is_some() {
+        if !json_mode && subscriber.stderr_redirect_path().is_some() {
             subscriber.restore_stderr();
         }
     }

@@ -26,6 +26,7 @@
 //! Every failure message includes the offending argv (escaped) so it can become
 //! a unit test.
 #![allow(dead_code)]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,
@@ -869,11 +870,11 @@ impl<'a> Gen<'a> {
 
     fn word(&mut self, mode: Mode) -> Word {
         let text = self.word_text(mode);
-        Word {
-            glob: text.contains(['*', '?', '[']) && self.rng.one_in(2),
-            dynamic: self.rng.one_in(12),
-            text,
-        }
+        let mut w = Word::lit(text);
+        w.glob = w.text.contains(['*', '?', '[']) && self.rng.one_in(2);
+        w.dynamic = self.rng.one_in(12);
+        w.explicit = !w.dynamic;
+        w
     }
 
     /// A random command whose program is `program`.
@@ -968,6 +969,9 @@ impl<'a> Gen<'a> {
                 cwd_computed: false,
                 next: Default::default(),
                 text,
+                shell_env: None,
+                shell_exports: None,
+                shell_unknown: Box::default(),
             },
             package_root,
             mode,
@@ -1313,14 +1317,6 @@ pub fn assert_no_failures(what: &str, fails: &[Failure], cases: usize) {
 // ---- Per-tool fixtures
 // -------------------------------------------------------------------------
 
-/// The directory that holds the shared `fixtures/` (the plugin testkit crate).
-pub fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../turborepo-trace-testkit")
-        .canonicalize()
-        .expect("fixtures root")
-}
-
 fn rel(s: String, root: &Path) -> String {
     s.replace(&format!("{}/", root.display()), "")
         .replace(&root.display().to_string(), ".")
@@ -1328,7 +1324,7 @@ fn rel(s: String, root: &Path) -> String {
 
 /// Commands of `<dir>/commands.txt` (blank lines and `#` comments skipped).
 pub fn commands_file(dir: &str) -> Vec<String> {
-    let p = workspace_root().join(dir).join("commands.txt");
+    let p = Path::new(dir).join("commands.txt");
     std::fs::read_to_string(&p)
         .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
         .lines()
@@ -1337,13 +1333,13 @@ pub fn commands_file(dir: &str) -> Vec<String> {
         .collect()
 }
 
-/// Recognizes each command line in the fixture directory `dir` (relative to the
-/// workspace root; it is both repo and package root) and renders the recognized
+/// Recognizes each command line in the fixture directory `dir` (both repo
+/// and package root) and renders the recognized
 /// `TaskSpec`s with paths relative to the fixture. Checks the invariants
 /// (absolute normalized paths, `Full` without unknown commands, deterministic)
 /// on every line and panics on a violation.
 pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
-    let root = workspace_root().join(dir);
+    let root = Path::new(dir);
     let root = root
         .canonicalize()
         .unwrap_or_else(|e| panic!("fixture dir {}: {e}", root.display()));
@@ -1432,10 +1428,10 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
 /// #[macro_use]
 /// mod testkit;
 ///
-/// // Inline commands; the directory (relative to the workspace root) is the repo and package root.
-/// recognizer_fixture!(tsc_basic, "fixtures/tasks/recognizers/ts", ["tsc -p tsconfig.build.json", "tsc --noEmit"]);
+/// const TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../turborepo-trace-testkit/fixtures/tasks/recognizers/ts");
+/// recognizer_fixture!(tsc_basic, TS, ["tsc -p tsconfig.build.json", "tsc --noEmit"]);
 /// // Or one command per line from `<dir>/commands.txt`.
-/// recognizer_fixture!(ts_family, "fixtures/tasks/recognizers/ts");
+/// recognizer_fixture!(ts_family, TS);
 /// ```
 macro_rules! recognizer_fixture {
     ($name:ident, $dir:expr, [$($cmd:expr),* $(,)?]) => {

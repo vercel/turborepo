@@ -622,7 +622,10 @@ pub fn effects(
                 let differs = match (&old, git) {
                     // No base revision: every job defined by a changed file.
                     (_, None) => touched(d).is_some(),
-                    (Some(o), Some(_)) => o.get(job).map(|x| &x.value) != Some(&d.value),
+                    (Some(o), Some(_)) => match o.get(job) {
+                        None => true,
+                        Some(x) => x.incomplete || d.incomplete || x.value != d.value,
+                    },
                     (None, Some(_)) => true,
                 };
                 if differs {

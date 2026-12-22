@@ -87,8 +87,10 @@ const READ_ONLY: &[&str] = &["lint"];
 /// Prisma seed configured as `prisma db seed`, an `npm run` of a script that
 /// runs itself), and that line can name the command that dispatches it. Past
 /// the limit the command is an uncertainty, which the registry covers with its
-/// package directory.
-const MAX_DEPTH: usize = 16;
+/// package directory. A chain of one wrapper around itself (`c8 c8 jest`) is
+/// unwrapped inside the wrapper's own recognition, and its length counts
+/// against this bound rather than against the command budget.
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// How many commands one recognition tree may interpret, the top one
 /// included.
@@ -98,6 +100,14 @@ const MAX_DEPTH: usize = 16;
 /// into two at every level). The budget is shared by everything one recognized
 /// command dispatches, so fan-out cannot buy more.
 const MAX_COMMANDS: usize = 1024;
+
+/// Most distinct absolute paths one task may record as written
+/// ([`TaskSpec::written`]).
+///
+/// A script of thousands of distinct absolute path arguments grows this list
+/// with the manifest; a real command names a few. Past the bound the task is
+/// uncertain and its whole repository covers what the rest may name.
+const MAX_WRITTEN: usize = 1024;
 
 /// What one recognition tree may spend on dispatch: how deep one command
 /// follows another, and how many commands in total.
@@ -197,6 +207,12 @@ impl RecognizeCx<'_> {
     /// an input.
     pub fn whole_package(&self, out: &mut TaskSpec, reason: &str) {
         out.membership(self.package_root, "**", reason);
+    }
+
+    /// Adds the conservative fallback for a name that may be any file of the
+    /// repository: every file in the repository is an input.
+    pub fn whole_repo(&self, out: &mut TaskSpec, reason: &str) {
+        out.membership(self.repo_root, "**", reason);
     }
 }
 
@@ -724,27 +740,39 @@ impl Registry {
         let real = strip_wrappers(cmd, cx, out);
         // Absolute paths the command writes out: what they name does not depend on
         // where the checkout is ([`TaskSpec::written`]).
+        let mut written_truncated = false;
         let words = real
             .argv
             .iter()
             .chain(real.redirects.iter().map(|r| &r.target));
-        for w in words.filter(|w| w.is_static() && !w.glob) {
-            let text = match w.text.split_once("=/") {
-                Some((flag, rest)) if flag.starts_with('-') => {
-                    &w.text[w.text.len() - rest.len() - 1..]
-                }
-                _ => w.text.as_str(),
+        for w in words {
+            let Some(text) = w.written_path() else {
+                continue;
             };
-            if real.writes(text) {
-                let p = fsx::normalize(Path::new(text));
-                // Not a path below the root of this checkout: a runner's own location is
-                // expanded into the text of its commands (`{toxinidir}/x`,
-                // `{{justfile_directory()}}/x`, `${{ github.workspace }}/x`), and that path
-                // is the tool's, to be looked up where it is.
-                if !p.starts_with(cx.repo_root) && !out.written.contains(&p) {
-                    out.written.push(p);
-                }
+            let p = fsx::normalize(Path::new(text));
+            // Not a path below the root of this checkout: a runner's own location is
+            // expanded into the text of its commands (`{toxinidir}/x`,
+            // `{{justfile_directory()}}/x`, `${{ github.workspace }}/x`), and that path
+            // is the tool's, to be looked up where it is.
+            if p.starts_with(cx.repo_root) || out.written.contains(&p) {
+                continue;
             }
+            if out.written.len() >= MAX_WRITTEN {
+                out.uncertain(
+                    UncertaintyKind::PatternTooBroad,
+                    format!(
+                        "more than {MAX_WRITTEN} absolute paths written by one task; the rest are \
+                         not recorded as written"
+                    ),
+                );
+                cx.whole_repo(
+                    out,
+                    &format!("more than {MAX_WRITTEN} absolute paths written"),
+                );
+                written_truncated = true;
+                break;
+            }
+            out.written.insert(p);
         }
         let mut env = cx.env.clone();
         for (k, v) in &real.assigns {
@@ -799,7 +827,11 @@ impl Registry {
                 text: cmd.text.clone(),
                 program,
                 recognizer: None,
-                recognition: Recognition::Ignored,
+                recognition: if written_truncated {
+                    Recognition::Partial
+                } else {
+                    Recognition::Ignored
+                },
             };
         };
         if let Some(r) = found.map(|i| self.recognizers[i]) {
@@ -829,6 +861,9 @@ impl Registry {
                     recognition = Recognition::Partial;
                 }
             }
+            if written_truncated {
+                recognition = Recognition::Partial;
+            }
             return CommandReport {
                 text: cmd.text.clone(),
                 program,
@@ -836,7 +871,10 @@ impl Registry {
                 recognition,
             };
         }
-        if let Some(rep) = unknown_program_hook(cmd, &real, &cx2, out, &prog) {
+        if let Some(mut rep) = unknown_program_hook(cmd, &real, &cx2, out, &prog) {
+            if written_truncated {
+                rep.recognition = Recognition::Partial;
+            }
             return rep;
         }
         // A program whose path is computed (`"$ROOT/scripts/build.sh"`, `./bin/*`):
@@ -878,7 +916,11 @@ impl Registry {
                 text: cmd.text.clone(),
                 program,
                 recognizer: Some("script-file"),
-                recognition: Recognition::Full,
+                recognition: if written_truncated {
+                    Recognition::Partial
+                } else {
+                    Recognition::Full
+                },
             };
         }
         out.uncertain(UncertaintyKind::UnknownCommand, prog.clone());

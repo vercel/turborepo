@@ -65,7 +65,7 @@ pub mod vocab;
 pub use change::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeList, ChangeSet,
     ChangeSource, Disposition, EntryResult, GivenChanges, Policy, ScopedPackage, UncertainSite,
-    UncertaintyCounts, UncertaintyNote, Verdict,
+    UncertaintyCounts, UncertaintyNote, Verdict, config_consumption, runtime_data_consumption,
 };
 pub use engine::{Engine, EngineOptions, FUNCTIONS, QueryResult, Value};
 pub use floor::{

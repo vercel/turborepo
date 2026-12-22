@@ -1,19 +1,9 @@
-use turborepo_microfrontends_config::MicrofrontendsConfigs;
-
 use super::Error;
 
 // Re-export CommandFactory from turborepo-task-executor with our Error type
 pub type CommandFactory<'a> = turborepo_task_executor::CommandFactory<'a, Error>;
 
-// Re-export ToolchainCommandProvider from turborepo-task-executor with our
-// MicrofrontendsConfigs type
-pub type ToolchainCommandProvider<'a> =
-    turborepo_task_executor::ToolchainCommandProvider<'a, MicrofrontendsConfigs>;
-
-// Re-export MicroFrontendProxyProvider from turborepo-task-executor with our
-// MicrofrontendsConfigs type
-pub type MicroFrontendProxyProvider<'a> =
-    turborepo_task_executor::MicroFrontendProxyProvider<'a, MicrofrontendsConfigs>;
+pub use turborepo_task_executor::{MicroFrontendProxyProvider, ToolchainCommandProvider};
 
 #[cfg(test)]
 mod test {
@@ -23,6 +13,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_env::EnvironmentVariableMap;
     use turborepo_microfrontends::{MICROFRONTENDS_PACKAGE, TurborepoMfeConfig as Config};
+    use turborepo_microfrontends_config::MicrofrontendsConfigs;
     use turborepo_process::Command;
     use turborepo_repository::{
         package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,

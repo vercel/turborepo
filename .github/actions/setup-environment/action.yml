@@ -51,6 +51,6 @@ runs:
         cache: ${{ inputs.rust-cache }}
         github-token: ${{ inputs.github-token }}
 
-    - name: "Setup Zig"
+    - name: "Setup Ghostty"
       if: inputs.rust == 'true'
-      uses: ./.github/actions/setup-zig
+      uses: ./.github/actions/setup-ghostty

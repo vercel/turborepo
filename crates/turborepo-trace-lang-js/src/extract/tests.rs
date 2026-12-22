@@ -33,6 +33,60 @@ fn none() -> Vec<String> {
 }
 
 #[test]
+fn unicode_line_terminators_do_not_hide_a_load() {
+    assert_eq!(js("// c\u{2028}require('./dep')"), ["require ./dep"]);
+    assert_eq!(js("// c\u{2029}require('./dep')"), ["require ./dep"]);
+    assert_eq!(js("#!node\u{2028}require('./dep')"), ["require ./dep"]);
+}
+
+#[test]
+fn escaped_loader_names_are_loads() {
+    assert_eq!(js(r"req\u0075ire('./dep')"), ["require ./dep"]);
+    assert_eq!(js(r"module.\u0072equire('./dep')"), ["require ./dep"]);
+    assert_eq!(
+        js(
+            r"const { createRequire } = require('node:module'); create\u0052equire(import.meta.url)('./dep')"
+        ),
+        ["require node:module", "require ./dep"]
+    );
+    let ex = scan(
+        br"req\u12ire('./dep'); require('./kept')",
+        Dialect::JS,
+        ScanOptions::default(),
+    );
+    assert!(
+        ex.diagnostics
+            .iter()
+            .any(|d| d.kind == UncertaintyKind::ParseIncomplete),
+        "an incomplete escape must not drop the call quietly"
+    );
+    assert!(ex.refs.iter().any(|r| r.spec.to_string().contains("kept")));
+}
+
+#[test]
+fn contextual_words_used_as_bindings_do_not_hide_a_load() {
+    assert_eq!(
+        js("const of = require;\nof / require('./dep') / 1;"),
+        ["require ./dep"]
+    );
+    assert_eq!(
+        js("function f() { const await = require; await / require('./dep') / 1; }"),
+        ["require ./dep"]
+    );
+    assert_eq!(
+        js("function g() { const yield = require; yield / require('./dep') / 1; }"),
+        ["require ./dep"]
+    );
+    // A real for-of regex is not a load; the load after it is.
+    assert_eq!(
+        js("for (const x of /require('nope')/) require('./dep');"),
+        ["require ./dep"]
+    );
+    assert!(js("async function f() { await /require('nope')/; }").is_empty());
+    assert!(js("function* g() { yield /require('nope')/; }").is_empty());
+}
+
+#[test]
 fn static_imports() {
     assert_eq!(js("import x from 'a'"), ["import a"]);
     assert_eq!(js("import {a as b, c} from \"a\""), ["import a"]);
@@ -606,6 +660,36 @@ fn ft(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn repeated_array_predecessors_stay_bounded() {
+    // `with` makes the value-flow pass decline the file, so the token evaluator's
+    // result is what the scan keeps. A shared array join there is still `lib/x`.
+    let small = fj(
+        "with (0) {}\nconst a = ['lib', 'x'];\nconst b = a;\nconst c = a;\nrequire(b.join('/') + \
+         ':' + c.join('/'));\n",
+    );
+    assert_eq!(small.len(), 1, "{small:?}");
+    assert!(
+        small[0].contains("lib/x:lib/x"),
+        "repeated reads of one array still join: {small:?}"
+    );
+    assert!(
+        fj("let a = ['lib', 'x'];\nrequire(a.join('/'));\n")
+            .iter()
+            .any(|s| s.contains("lib/x")),
+        "a let binding is still joined"
+    );
+    let mut src = String::from("with (0) {}\nconst a0 = ['x'];\n");
+    for i in 0..24 {
+        src.push_str(&format!("const a{} = [a{}, a{}];\n", i + 1, i, i));
+    }
+    src.push_str("require(a24.join('/'));\n");
+    let got = fj(&src);
+    assert_eq!(got.len(), 1, "{got:?}");
+    // The unchecked-flow note is short. An expanded copy of the chain is not.
+    assert!(got[0].len() < 400, "{got:?}");
+}
+
+#[test]
 fn evaluated_module_specifiers() {
     assert_eq!(fj("require('u' + 'rl')"), ["require url"]);
     assert_eq!(
@@ -751,6 +835,50 @@ fn malformed_declaration_chain_stays_linear() {
     let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     assert_eq!(ex.refs.len(), 1);
+}
+
+/// A file that binds many `stat` results to the same kind-only name, sized so
+/// that scanning the whole file once per binding would take minutes.
+#[test]
+fn many_bound_stat_results_stay_linear() {
+    let mut src = String::from("import fs from 'fs';\n");
+    for i in 0..8_000 {
+        src.push_str(&format!(
+            "function f{i}(p) {{ const st = fs.statSync(p); if (st.isFile()) n++; }}\n"
+        ));
+    }
+    let start = std::time::Instant::now();
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(ex.refs.len(), 8_001);
+    assert!(
+        ex.refs
+            .iter()
+            .skip(1)
+            .all(|r| r.flags.contains(RefFlags::NAMES)),
+        "every bound result observes names only"
+    );
+}
+
+/// One file's answer covers every binding in it, and a binding read for its
+/// contents keeps that one a content read.
+#[test]
+fn each_bound_stat_result_is_classified_on_its_own() {
+    let src = "
+import fs from 'fs';
+function a() { const st = fs.statSync('/a'); return st.isFile(); }
+function b() { const st = fs.lstatSync('/b'); return st.isDirectory(); }
+function c() { const other = fs.statSync('/c'); return other.size; }
+";
+    assert_eq!(
+        fj(src),
+        [
+            "import fs",
+            "fs_read /a optional names",
+            "fs_read /b optional names",
+            "fs_read /c optional",
+        ]
+    );
 }
 
 #[test]
@@ -1754,6 +1882,57 @@ return r({
             "require acorn {aliased_loader: browserify bundle: `s` is the module's `require` and \
              the dependency is not bundled}"
         ]
+    );
+}
+
+#[test]
+fn deep_pass_browserify_nested_tables() {
+    // `require` is a prefilter trigger: without it the file is not lexed, and the
+    // deep pass never runs.
+    let src = r#"
+var n = new Error("x"); n.code = "MODULE_NOT_FOUND";
+var keep = typeof require;
+r({
+  1: [function (s, e, t) {
+    s("outer");
+    r({ 2: [function (s, e, t) { s("inner"); }, {}] });
+  }, { "./local": 2 }]
+});
+"#;
+    let got = fj(src);
+    assert!(
+        got.iter().any(|s| s.starts_with("require outer")),
+        "{got:?}"
+    );
+    assert!(
+        got.iter().any(|s| s.starts_with("require inner")),
+        "{got:?}"
+    );
+    assert!(got.iter().all(|s| !s.contains("./local")), "{got:?}");
+}
+
+#[test]
+fn deep_pass_browserify_nest_bound_keeps_the_outer_require() {
+    let mut src = String::from(
+        "var n = new Error('x'); n.code = 'MODULE_NOT_FOUND';\nvar keep = typeof require;\n",
+    );
+    src.push_str("r({1:[function (s, e, t) { s(\"kept\"); ");
+    for i in 0..12 {
+        src.push_str(&format!("r({{ {i}: [function (s, e, t) {{ "));
+    }
+    for _ in 0..12 {
+        src.push_str("}, {}] }); ");
+    }
+    src.push_str("}, {}] });\n");
+    let got = fj(&src);
+    assert!(got.iter().any(|s| s.starts_with("require kept")), "{got:?}");
+    let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
+    assert!(
+        ex.diagnostics
+            .iter()
+            .any(|d| d.kind == UncertaintyKind::ParseIncomplete),
+        "{:?}",
+        ex.diagnostics
     );
 }
 

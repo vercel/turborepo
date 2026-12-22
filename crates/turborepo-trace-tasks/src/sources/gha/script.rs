@@ -18,6 +18,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
@@ -144,6 +145,35 @@ impl Recognizer for ShellBuiltin {
 
 /// Maximum nesting of scripts running or sourcing scripts.
 const MAX_DEPTH: usize = 6;
+
+/// Script files one task command may inline. Depth alone leaves a fan-out of
+/// `n` calls unbounded (`n ^ MAX_DEPTH` parses).
+const MAX_SCRIPT_VISITS: u32 = 64;
+/// Parsed commands one task command's script tree may recognize.
+const MAX_SCRIPT_COMMANDS: u32 = 512;
+/// Spec entries one task command's script tree may accumulate.
+const MAX_SCRIPT_ENTRIES: u32 = 4096;
+
+struct ScriptExpand {
+    visits: u32,
+    commands: u32,
+    entries: u32,
+    memo: HashMap<String, MemoSlot>,
+}
+
+enum MemoSlot {
+    InProgress,
+    Done(Box<TaskSpec>),
+}
+
+fn fresh_expand() -> ScriptExpand {
+    ScriptExpand {
+        visits: 0,
+        commands: 0,
+        entries: 0,
+        memo: HashMap::new(),
+    }
+}
 
 /// Whether `p` names a shell script by its extension.
 pub fn is_script_path(p: &str) -> bool {
@@ -395,6 +425,149 @@ pub fn lossy_same_len(src: &[u8]) -> String {
     blank_odd_whitespace(&s).into_owned()
 }
 
+/// The variable name of a word that is exactly `$NAME` or `${NAME}`.
+fn simple_var_ref(s: &str) -> Option<&str> {
+    let name = s
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| s.strip_prefix('$'))?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then_some(name)
+}
+
+/// Expands known `$VAR` / `${VAR}` references in an outer inline word before
+/// the child shell parses the resulting command text. Values stay literal
+/// source, so operators inside a command variable become syntax only in the
+/// fresh child parse. `escaped` holds byte offsets in `s` of `$` characters
+/// the outer shell escaped (`\$`), which stay for the child shell. When
+/// `child_env` is given, an unset outer name that only the child environment
+/// defines expands to nothing, as it would in the outer shell.
+fn outer_expand_source(
+    s: &str,
+    env: &Env,
+    unknown: &std::collections::BTreeSet<String>,
+    escaped: &[usize],
+    child_env: Option<&Env>,
+) -> String {
+    const CAP: usize = 512 * 1024;
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if escaped.contains(&i) {
+                out.push('$');
+                i += 1;
+                continue;
+            }
+            let mut default_value: Option<(&str, bool)> = None;
+            let (name, end) = if bytes.get(i + 1) == Some(&b'{') {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'}') && j > start {
+                    (&s[start..j], j + 1)
+                } else if j > start
+                    && bytes.get(j) == Some(&b':')
+                    && bytes.get(j + 1) == Some(&b'-')
+                {
+                    let dstart = j + 2;
+                    match bytes[dstart..].iter().position(|&b| b == b'}') {
+                        Some(rel) => {
+                            let close = dstart + rel;
+                            default_value = Some((&s[dstart..close], true));
+                            (&s[start..j], close + 1)
+                        }
+                        None => ("", i),
+                    }
+                } else if j > start && bytes.get(j) == Some(&b'-') {
+                    let dstart = j + 1;
+                    match bytes[dstart..].iter().position(|&b| b == b'}') {
+                        Some(rel) => {
+                            let close = dstart + rel;
+                            default_value = Some((&s[dstart..close], false));
+                            (&s[start..j], close + 1)
+                        }
+                        None => ("", i),
+                    }
+                } else {
+                    ("", i)
+                }
+            } else {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > start {
+                    (&s[start..j], j)
+                } else {
+                    ("", i)
+                }
+            };
+            if !name.is_empty() {
+                if unknown.contains(name) && child_env.is_some_and(|child| child.contains_key(name))
+                {
+                    // An unknown outer value must stay unresolved even when a
+                    // child-only binding defines the same name.
+                    out.push_str(&format!("${{__TURBO_TRACE_UNKNOWN_{name}}}"));
+                    i = end;
+                    continue;
+                }
+                let value = if unknown.contains(name) {
+                    // A dynamic assignment may hold anything, including the
+                    // empty string or a value the default would change.
+                    None
+                } else {
+                    match (env.get(name), default_value) {
+                        (Some(v), Some((d, true))) if v.is_empty() => Some(d),
+                        (Some(v), _) => Some(v.as_str()),
+                        (None, Some((d, _))) => Some(d),
+                        (None, None) => None,
+                    }
+                };
+                if let Some(value) = value
+                    && out.len().saturating_add(value.len()) <= CAP
+                {
+                    out.push_str(value);
+                    i = end;
+                    continue;
+                }
+                if default_value.is_none()
+                    && !unknown.contains(name)
+                    && let Some(child) = child_env
+                    && !env.contains_key(name)
+                    && child.contains_key(name)
+                {
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let Some(c) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Source of a dynamic inline command word, recovered for reparsing: known
+/// outer references expanded and `$` references left for the child shell.
+pub(crate) fn recover_word_source_unknown(
+    w: &Word,
+    outer_env: &Env,
+    unknown: &std::collections::BTreeSet<String>,
+    child_env: Option<&Env>,
+) -> String {
+    let text = blank_odd_whitespace(&w.text);
+    let outer_env = w.assignment_env.as_deref().unwrap_or(outer_env);
+    outer_expand_source(&text, outer_env, unknown, &w.escaped_dollars, child_env)
+}
+
 /// Replaces whitespace characters other than space, tab, CR and LF (vertical
 /// tab, form feed, NBSP, U+2028, ...) with spaces of the same UTF-8 length. The
 /// task shell parser treats them as word ends without skipping them, which
@@ -489,6 +662,94 @@ thread_local! {
     static STACK: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     /// Shell functions defined by the scripts being inlined (and the files they sourced).
     static FUNCS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Visits, parsed commands and memoized expansions of the script tree
+    /// currently being inlined. Reset when a top-level script command starts.
+    static EXPAND: RefCell<ScriptExpand> = RefCell::new(fresh_expand());
+}
+
+fn reset_expand() {
+    EXPAND.with(|e| *e.borrow_mut() = fresh_expand());
+}
+
+fn script_over_budget() -> bool {
+    EXPAND.with(|e| {
+        let e = e.borrow();
+        e.visits > MAX_SCRIPT_VISITS
+            || e.commands > MAX_SCRIPT_COMMANDS
+            || e.entries > MAX_SCRIPT_ENTRIES
+    })
+}
+
+fn note_script_budget(out: &mut TaskSpec, shown: &str) {
+    out.uncertain(
+        UncertaintyKind::UnknownCommand,
+        format!("script `{shown}` exceeded the expansion budget"),
+    );
+}
+
+fn charge_visit(shown: &str, out: &mut TaskSpec) -> bool {
+    let over = EXPAND.with(|e| {
+        let mut e = e.borrow_mut();
+        e.visits = e.visits.saturating_add(1);
+        e.visits > MAX_SCRIPT_VISITS
+            || e.commands > MAX_SCRIPT_COMMANDS
+            || e.entries > MAX_SCRIPT_ENTRIES
+    });
+    if over {
+        note_script_budget(out, shown);
+        false
+    } else {
+        true
+    }
+}
+
+fn charge_commands(n: usize) -> bool {
+    EXPAND.with(|e| {
+        let mut e = e.borrow_mut();
+        e.commands = e.commands.saturating_add(n as u32);
+        e.commands > MAX_SCRIPT_COMMANDS
+    })
+}
+
+fn charge_entries(n: u32) {
+    EXPAND.with(|e| {
+        let mut e = e.borrow_mut();
+        e.entries = e.entries.saturating_add(n);
+    });
+}
+
+fn spec_entries(s: &TaskSpec) -> u32 {
+    (s.inputs.len()
+        + s.data_inputs.len()
+        + s.memberships.len()
+        + s.task_deps.len()
+        + s.entries.len()
+        + s.outputs.len()
+        + s.uncertainties.len()
+        + s.toolchain.len()
+        + s.configs.len()) as u32
+}
+
+/// Key for a script expansion that depends only on the file, the directory it
+/// runs in, its static arguments and the environment the parser sees.
+fn script_memo_key(path: &Path, cwd: &Path, args: &[Word], env: &shell::Env) -> String {
+    let mut s = String::new();
+    s.push_str(&path.to_string_lossy());
+    s.push('\0');
+    s.push_str(&cwd.to_string_lossy());
+    s.push('\0');
+    for a in args {
+        s.push_str(&a.text);
+        s.push('\0');
+    }
+    s.push('\0');
+    for (k, v) in env {
+        s.push_str(k);
+        s.push('=');
+        s.push_str(v);
+        s.push('\0');
+    }
+    s
 }
 
 /// `bash x.sh`, `sh -c '…'`, `./scripts/x.sh`, `source x.sh` / `. x.sh` in task
@@ -517,6 +778,9 @@ impl Recognizer for ShellScript {
         cmd.program_name().is_some_and(|n| SHELLS.contains(&n))
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+        if STACK.with(|s| s.borrow().is_empty()) {
+            reset_expand();
+        }
         let prog = cmd.program().unwrap_or("").to_string();
         if prog == "." || prog == "source" {
             let Some(w) = cmd.argv.get(1) else {
@@ -558,13 +822,6 @@ impl Recognizer for ShellScript {
                 inline_script(&p, &w.text, args, cmd, cx, out)
             }
             ShellInvocation::Inline(w) => {
-                if w.dynamic {
-                    out.uncertain(
-                        UncertaintyKind::ShellUnsupported,
-                        format!("`{shell_name} -c` with a computed command"),
-                    );
-                    return Recognition::Partial;
-                }
                 if STACK.with(|s| s.borrow().len()) >= MAX_DEPTH {
                     out.uncertain(
                         UncertaintyKind::UnknownCommand,
@@ -572,17 +829,95 @@ impl Recognizer for ShellScript {
                     );
                     return Recognition::Partial;
                 }
-                let parsed = shell::parse(&blank_odd_whitespace(&w.text), &cmd.cwd, cx.env);
+                let outer_env = w
+                    .assignment_env
+                    .as_deref()
+                    .unwrap_or_else(|| cmd.shell_env.as_ref().unwrap_or(cx.env));
+                let known = if w.dynamic {
+                    simple_var_ref(&w.text).and_then(|name| outer_env.get(name))
+                } else {
+                    None
+                };
+                if w.dynamic && known.is_none() {
+                    out.uncertain(
+                        UncertaintyKind::ShellUnsupported,
+                        format!("`{shell_name} -c` with a computed command"),
+                    );
+                }
+                let mut child_env = cx.env.clone();
+                if let Some(exports) = &cmd.shell_exports {
+                    for (k, v) in exports {
+                        match v {
+                            Some(value) => {
+                                child_env.insert(k.clone(), value.clone());
+                            }
+                            None => {
+                                child_env.remove(k);
+                            }
+                        }
+                    }
+                }
+                for (k, w) in &cmd.assigns {
+                    if w.is_static() {
+                        let value = cx.env.get(k).cloned().unwrap_or_else(|| w.text.clone());
+                        child_env.insert(k.clone(), value);
+                    } else {
+                        child_env.remove(k);
+                    }
+                }
+                let outer_interpolation = w.dynamic && known.is_none();
+                let source = match known {
+                    Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
+                    None if outer_interpolation => {
+                        std::borrow::Cow::Owned(recover_word_source_unknown(
+                            w,
+                            outer_env,
+                            w.assignment_unknown
+                                .as_deref()
+                                .unwrap_or(cmd.shell_unknown.as_ref()),
+                            Some(&child_env),
+                        ))
+                    }
+                    None => blank_odd_whitespace(&w.text),
+                };
+                // The child shell expands what recovery leaves for it: escaped
+                // references and references introduced by an outer variable's
+                // value, alongside the command-prefix environment. Unset outer
+                // names that only the child environment defines were already
+                // removed by recovery, as the outer shell would have done.
+                let parsed = shell::parse(&source, &cmd.cwd, &child_env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties
                     .extend(parsed.uncertainties.iter().cloned());
+                if charge_commands(parsed.commands.len()) || script_over_budget() {
+                    note_script_budget(out, &format!("{shell_name} -c"));
+                    return Recognition::Partial;
+                }
                 STACK.with(|s| s.borrow_mut().push(PathBuf::from("<-c>")));
                 let mut r = if parsed.uncertainties.is_empty() {
                     Recognition::Full
                 } else {
                     Recognition::Partial
                 };
+                let child_cx = RecognizeCx {
+                    env: &child_env,
+                    ..*cx
+                };
                 for c in &parsed.commands {
-                    r = worse(r, registry().recognize(c, cx, out).recognition);
+                    if script_over_budget() {
+                        note_script_budget(out, &format!("{shell_name} -c"));
+                        r = Recognition::Partial;
+                        break;
+                    }
+                    let before = spec_entries(out);
+                    r = worse(r, registry().recognize(c, &child_cx, out).recognition);
+                    charge_entries(spec_entries(out).saturating_sub(before));
                 }
                 STACK.with(|s| {
                     s.borrow_mut().pop();
@@ -634,9 +969,40 @@ fn inline_script(
         );
         return Recognition::Partial;
     }
+    let memo_key = if args.iter().all(|a| a.is_static()) {
+        Some(script_memo_key(path, &cmd.cwd, args, cx.env))
+    } else {
+        None
+    };
+    if let Some(key) = &memo_key {
+        let hit = EXPAND.with(|e| match e.borrow().memo.get(key) {
+            Some(MemoSlot::Done(spec)) => Some((**spec).clone()),
+            _ => None,
+        });
+        if let Some(spec) = hit {
+            let partial = !spec.uncertainties.is_empty();
+            out.merge(spec);
+            return if partial {
+                Recognition::Partial
+            } else {
+                Recognition::Full
+            };
+        }
+    }
+    if !charge_visit(shown, out) {
+        return Recognition::Partial;
+    }
+    if let Some(key) = &memo_key {
+        EXPAND.with(|e| {
+            e.borrow_mut()
+                .memo
+                .insert(key.clone(), MemoSlot::InProgress);
+        });
+    }
     let Ok(src) = cx.read_to_string(path) else {
         // Missing (perhaps generated by an earlier task) or unreadable: contents
         // unknown.
+        forget_memo(&memo_key);
         out.uncertain(
             UncertaintyKind::UnknownCommand,
             format!("script `{shown}` not readable"),
@@ -646,6 +1012,7 @@ fn inline_script(
     if let Some(interp) = shebang_interpreter(&src)
         && !SHELLS.contains(&interp.as_str())
     {
+        forget_memo(&memo_key);
         // `./scripts/gen.sh` with a `#!/usr/bin/env node` shebang.
         return match interp.as_str() {
             "node" | "tsx" | "ts-node" | "bun" => {
@@ -681,51 +1048,91 @@ fn inline_script(
         }
     }
     let parsed = shell::parse(&rw.text, &cmd.cwd, &env);
+    let mut added = TaskSpec::default();
+    if parsed.expansion_budget_exhausted {
+        added.membership(
+            cx.repo_root.to_path_buf(),
+            "**",
+            "shell expansion budget exhausted",
+        );
+    }
     if !parsed.uncertainties.is_empty() {
         // Command substitutions and `eval` may start tests ([`crate::runs`]).
-        crate::runs::scan_unsupported_shell(&rw.text, cx.repo_root, out);
+        crate::runs::scan_unsupported_shell(&rw.text, cx.repo_root, &mut added);
     }
     let mut r = Recognition::Full;
     for u in &parsed.uncertainties {
         if u.detail.contains("of a shell file") {
             continue; // `source` is followed below.
         }
-        out.uncertainties.push(u.clone());
+        added.uncertainties.push(u.clone());
         r = Recognition::Partial;
     }
-    STACK.with(|s| s.borrow_mut().push(path.to_path_buf()));
-    FUNCS.with(|f| f.borrow_mut().extend(functions(&rw.text)));
-    let cx2 = RecognizeCx { env: &env, ..*cx };
-    for c in &parsed.commands {
-        let prog = c.program().unwrap_or("");
-        let is_func = FUNCS.with(|f| f.borrow().iter().any(|n| n == prog));
-        if SHELL_BUILTINS.contains(&prog) || is_func {
-            // A builtin or a function defined by the scripts (its body's commands are
-            // recognized where it is defined): only its redirections matter.
-            for rd in &c.redirects {
-                if rd.is_null() || rd.target.dynamic {
-                    continue;
-                }
-                let p = c.path(&rd.target.text);
-                if rd.is_input() {
-                    out.input(p);
-                } else if rd.op != "<<<" {
-                    out.write(p, cx.repo_root);
-                }
+    if charge_commands(parsed.commands.len()) {
+        note_script_budget(&mut added, shown);
+        r = Recognition::Partial;
+    } else {
+        STACK.with(|s| s.borrow_mut().push(path.to_path_buf()));
+        FUNCS.with(|f| f.borrow_mut().extend(functions(&rw.text)));
+        let cx2 = RecognizeCx { env: &env, ..*cx };
+        for c in &parsed.commands {
+            if script_over_budget() {
+                note_script_budget(&mut added, shown);
+                r = Recognition::Partial;
+                break;
             }
-            continue;
+            let prog = c.program().unwrap_or("");
+            let is_func = FUNCS.with(|f| f.borrow().iter().any(|n| n == prog));
+            if SHELL_BUILTINS.contains(&prog) || is_func {
+                // A builtin or a function defined by the scripts (its body's commands are
+                // recognized where it is defined): only its redirections matter.
+                for rd in &c.redirects {
+                    if rd.is_null() || rd.target.dynamic {
+                        continue;
+                    }
+                    let p = c.path(&rd.target.text);
+                    if rd.is_input() {
+                        added.input(p);
+                    } else if rd.op != "<<<" {
+                        added.write(p, cx.repo_root);
+                    }
+                }
+                continue;
+            }
+            let before = spec_entries(&added);
+            r = worse(r, registry().recognize(c, &cx2, &mut added).recognition);
+            charge_entries(spec_entries(&added).saturating_sub(before));
         }
-        r = worse(r, registry().recognize(c, &cx2, out).recognition);
+        let outermost = STACK.with(|s| {
+            let mut s = s.borrow_mut();
+            s.pop();
+            s.is_empty()
+        });
+        if outermost {
+            FUNCS.with(|f| f.borrow_mut().clear());
+        }
     }
-    let outermost = STACK.with(|s| {
-        let mut s = s.borrow_mut();
-        s.pop();
-        s.is_empty()
-    });
-    if outermost {
-        FUNCS.with(|f| f.borrow_mut().clear());
+    if let Some(key) = &memo_key {
+        EXPAND.with(|e| {
+            e.borrow_mut()
+                .memo
+                .insert(key.clone(), MemoSlot::Done(Box::new(added.clone())));
+        });
     }
-    r
+    let partial = r == Recognition::Partial || !added.uncertainties.is_empty();
+    out.merge(added);
+    if partial { Recognition::Partial } else { r }
+}
+
+fn forget_memo(key: &Option<String>) {
+    if let Some(key) = key {
+        EXPAND.with(|e| {
+            let mut e = e.borrow_mut();
+            if matches!(e.memo.get(key), Some(MemoSlot::InProgress)) {
+                e.memo.remove(key);
+            }
+        });
+    }
 }
 
 /// The interpreter named by a `#!` line (`#!/usr/bin/env -S node --x` → `node`,
@@ -853,6 +1260,407 @@ mod tests {
     }
 
     #[test]
+    fn inline_shell_environment_scope() {
+        let root = Path::new("/repo");
+        let env = std::collections::BTreeMap::new();
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let run = |script: &str| {
+            let parsed = shell::parse(script, root, &env);
+            let mut out = TaskSpec::default();
+            for c in &parsed.commands {
+                registry().recognize(c, &cx, &mut out);
+            }
+            out
+        };
+
+        let out = run(r#"OUT=dist sh -c 'node gen.js > "$OUT/out.js"' _ "$@""#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"export OUT=old; OUT=new sh -c 'node gen.js > "$OUT/out.js"' _ "$@""#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("new/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("old/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let mut inherited = std::collections::BTreeMap::new();
+        inherited.insert("OUT".to_string(), "dist".to_string());
+        let inherited_cx = RecognizeCx {
+            env: &inherited,
+            ..cx
+        };
+        let parsed = shell::parse(
+            r#"OUT=$(mktemp -d); sh -c "node gen.js > $OUT/out.js""#,
+            root,
+            &inherited,
+        );
+        let mut out = TaskSpec::default();
+        for c in &parsed.commands {
+            registry().recognize(c, &inherited_cx, &mut out);
+        }
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"OUT=dist sh -c "node gen.js > $OUT/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"OUT=$(printf generated); sh -c "node gen.js > ${OUT:-dist}/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"OUT=$(printf generated); OUT=child sh -c "node gen.js > dist/$OUT.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/.js") || o.path == root.join("dist/child.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out =
+            run(r#"OUT=$(printf generated); concurrently "node gen.js > ${OUT:-dist}/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"export OUT=old; sh -c 'node gen.js > "$OUT/out.js"'"#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("old/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let mut composite = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            composite.push_str("; echo $A");
+        }
+        composite.push_str("; O=dist/out.js; node gen.js < ../fixtures/data.json > $O");
+        let out = run(&composite);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let inline = format!("bash -c '{composite}'");
+        let out = run(&inline);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!("SCRIPT='{composite}'; bash -c \"$SCRIPT\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "SCRIPT='{composite}'; bash -c \"set -e; $SCRIPT\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let big = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
+        let out = run(&format!("SCRIPT='{big}'; bash -c \"set -e; $SCRIPT\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!("CMD='{big}'; bash -c \"${{CMD:-}}\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!("CMD='{big}'; bash -c \"${{CMD-}}\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "CMD='node gen.js --pad={} > \"$OUT/out.js\"'; OUT=dist bash -c \"set -e; $CMD\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "OUT=outer; PAD={}; OUT=inner bash -c $'node gen.js > $OUT/out.js '\"--pad=$PAD\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("inner/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("outer/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let mut protected = String::new();
+        for i in 0..9 {
+            protected.push_str(&format!(
+                "I={i}; cmd=(esbuild src/index.js --outfile=dist/out.js \
+                 'literal=$I'\"$EXTRA_ENTRY\"); "
+            ));
+        }
+        protected.push_str("\"${cmd[@]}\"");
+        let pout = run(&protected);
+        assert!(
+            pout.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            pout.outputs
+        );
+        let big = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
+        let out = run(&format!(
+            "CMD='{big}'; cmd=(bash -c \"set -e; $CMD\"); CMD=$(date); \"${{cmd[@]}}\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let old = format!("node gen.js --pad={} > dist/old.js", "x".repeat(70_000));
+        let new = format!("node gen.js --pad={} > dist/new.js", "x".repeat(70_000));
+        let script = format!(
+            "CMD='{old}'\ncmd=(bash -c \"$CMD\")\nCMD='{new}'\ncmd=(bash -c \
+             \"$CMD\")\n\"${{cmd[@]}}\""
+        );
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/old.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/new.js")),
+            "{:?}",
+            out.outputs
+        );
+        let mut script = String::new();
+        for i in 0..9 {
+            script.push_str(&format!(
+                "I={i}; cmd=(esbuild src/index.js --outfile=dist/out.js \"$EXTRA_ENTRY\"); "
+            ));
+        }
+        script.push_str("\"${cmd[@]}\"");
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let out = run(&format!(
+            "CMD='{inline}'; cmd=(bash -c \"$CMD\"); CMD=true; \"${{cmd[@]}}\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
+        let out = run(&format!(
+            "CMD='{inline}'; cmd=(bash -c \"$CMD\"); CMD=true; \"${{cmd[@]}}\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "OUT=outer; PAD={}; OUT=inner bash -c 'node gen.js > $OUT/out.js '\"--pad=$PAD\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("inner/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("outer/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "TPL='$OUT'; OUT=outer; PAD={}; OUT=inner bash -c \"node gen.js > $TPL/out.js \
+             --pad=$PAD\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("inner/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("outer/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "PAD={}; OUT=dist bash -c \"node gen.js --pad=$PAD > \\$OUT/out.js\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let big_command = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let out = run(&format!(
+            "CMD='{big_command}'; bash -c \"$CMD; echo \\$HOME\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(r#"OUT=dist bash -c "node gen.js > $OUT \$HOME""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let mut outer = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            outer.push_str("; echo $A");
+        }
+        outer.push_str(
+            "; SCRIPT='O=dist/out.js; node gen.js < ../fixtures/data.json > $O'; bash -c \
+             \"$SCRIPT\"",
+        );
+        let out = run(&outer);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"CMD='node gen.js > dist/out.js' sh -c '$CMD'"#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(
+            r#"OUT=dist; sh -c 'cat ../fixtures/data.json > "${OUT:-fallback}/out.js"' _ "$@""#,
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+    }
+
+    #[test]
     fn invocations() {
         let p = |s: &str| shell::parse(s, Path::new("/r"), &Env::new()).commands[0].clone();
         let c = p("bash -euo pipefail x.sh a");
@@ -865,5 +1673,86 @@ mod tests {
         );
         let c = p("bash");
         assert_eq!(shell_invocation(&c), ShellInvocation::Stdin);
+    }
+
+    fn recognize_at(root: &Path, line: &str) -> TaskSpec {
+        let env = Env::new();
+        let cmd = shell::parse(line, root, &env).commands.remove(0);
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: Some("t"),
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let mut out = TaskSpec::default();
+        registry().recognize(&cmd, &cx, &mut out);
+        out
+    }
+
+    /// The same child script called many times is expanded once. Its input
+    /// stays.
+    #[test]
+    fn repeated_script_calls_are_reused() {
+        let root = PathBuf::from("/repo-script-memo");
+        let wide = root.join("wide.sh");
+        let child = root.join("c.sh");
+        let mut body = String::new();
+        for _ in 0..40 {
+            body.push_str("bash c.sh\n");
+        }
+        turborepo_trace_frameworks::fsx::with_contents(
+            vec![
+                (wide, body.into_bytes()),
+                (child, b"cat notes.txt\n".to_vec()),
+            ],
+            || {
+                let out = recognize_at(&root, "bash wide.sh");
+                assert!(
+                    out.uncertainties
+                        .iter()
+                        .all(|u| !u.detail.contains("expansion budget")),
+                    "{:?}",
+                    out.uncertainties
+                );
+                assert!(
+                    out.inputs.iter().any(|p| p.ends_with("notes.txt")),
+                    "{:?}",
+                    out.inputs
+                );
+            },
+        );
+    }
+
+    /// Distinct script calls stop at the visit budget instead of expanding
+    /// without a bound.
+    #[test]
+    fn distinct_script_calls_stop_at_the_budget() {
+        let root = PathBuf::from("/repo-script-budget");
+        let wide = root.join("wide.sh");
+        let mut body = String::new();
+        let mut files = Vec::new();
+        for i in 0..80 {
+            body.push_str(&format!("bash c{i}.sh\n"));
+            files.push((root.join(format!("c{i}.sh")), b"echo ok\n".to_vec()));
+        }
+        files.push((wide, body.into_bytes()));
+        turborepo_trace_frameworks::fsx::with_contents(files, || {
+            let out = recognize_at(&root, "bash wide.sh");
+            assert!(
+                out.uncertainties
+                    .iter()
+                    .any(|u| u.detail.contains("expansion budget")),
+                "{:?}",
+                out.uncertainties
+            );
+            assert!(
+                out.memberships.iter().any(|m| m.pattern == "**"),
+                "{:?}",
+                out.memberships
+            );
+        });
     }
 }

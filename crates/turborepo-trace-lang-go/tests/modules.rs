@@ -204,6 +204,44 @@ fn workspace_replacements_win() {
     assert_eq!(dir_of(&loc), Some(r.join("other").as_path()), "{loc:?}");
 }
 
+#[test]
+fn workspace_wildcard_overrides_module_exact_version() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(
+        r,
+        &[
+            (
+                "go.work",
+                "go 1.22\n\nuse ./app\nuse ./app\nuse app\n\nreplace example.com/x => ./forks/x\n",
+            ),
+            (
+                "app/go.mod",
+                "module example.com/app\n\ngo 1.22\n\nrequire example.com/x v1.0.0\n\nreplace \
+                 example.com/x v1.0.0 => ../other\n",
+            ),
+            ("app/app_test.go", "package app\n"),
+            ("forks/x/go.mod", "module example.com/x\n"),
+            ("forks/x/x.go", "package x\n"),
+            ("other/x.go", "package x\n"),
+        ],
+    );
+    let (res, fs) = resolver(r, GoOptions::default());
+    let loc = res.locate(&fs, &r.join("app"), "example.com/x");
+    assert_eq!(dir_of(&loc), Some(r.join("forks/x").as_path()), "{loc:?}");
+    let ctx = turborepo_trace_lang_go::modules::work_ctx(
+        &fs,
+        &r.join("go.work"),
+        VendorMode::Off,
+        &r.join("mod"),
+    );
+    assert_eq!(
+        ctx.main.len(),
+        1,
+        "duplicate use directories are one module"
+    );
+}
+
 /// The modules a not-downloaded import may come from, as `module@version`.
 fn candidates(loc: &PkgLoc) -> Vec<String> {
     match loc {

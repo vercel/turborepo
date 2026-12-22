@@ -5,10 +5,19 @@ edition = { workspace = true }
 license = "MIT"
 description = "Whole-repo graph for `turbo trace`: per-package shards, content-addressed store, incremental rebuild and composition"
 publish = false
+# The integration tests compile as the one `store` program below: a file in
+# `tests/` is a module of it, not a program of its own.
+autotests = false
 
 [lib]
 name = "turborepo_trace_store"
 bench = false
+
+# Every integration test of this crate compiles into this one program. A test
+# that needs its own process gets a `[[test]]` entry of its own.
+[[test]]
+name = "store"
+path = "tests/store/main.rs"
 
 [dependencies]
 dashmap = { workspace = true }
@@ -20,6 +29,7 @@ rkyv = "0.8"
 rustc-hash = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 turbopath = { workspace = true }
@@ -33,9 +43,11 @@ turborepo-trace-tasks = { workspace = true }
 xxhash-rust = { workspace = true }
 zstd = { version = "0.13", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 proptest = { workspace = true }
-tempfile = { workspace = true }
 # The tests cover Go and Rust packages: their adapters are on for the tests.
 turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
 turborepo-trace-lang-go = { workspace = true }

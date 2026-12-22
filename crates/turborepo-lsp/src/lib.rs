@@ -1867,6 +1867,19 @@ mod tests {
     }
 
     #[test]
+    fn glob_validation_rejects_oversized_repetition_bounds() {
+        let cache = GlobValidationCache::default();
+        let over_u32 = u64::from(u32::MAX) + 1;
+        for expression in [
+            format!("<?:{over_u32}>"),
+            format!("<?:{over_u32},>"),
+            format!("<?:1,{over_u32}>"),
+        ] {
+            assert!(cache.error(&expression).is_some(), "{expression}");
+        }
+    }
+
+    #[test]
     fn glob_validation_cache_is_bounded() {
         let cache = GlobValidationCache::default();
         for i in 0..GLOB_VALIDATION_CACHE_LIMIT + 10 {

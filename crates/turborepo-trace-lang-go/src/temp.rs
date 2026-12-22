@@ -48,12 +48,16 @@
 //! another file in one block and is used in another block of the same function
 //! (Go block scoping), and `TMPDIR` pointing into the repository.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::lex::{Kind, Tok, string_value};
 
 /// Values longer than this many tokens are not read.
 const MAX_VALUE_TOKENS: usize = 256;
+
+/// Binding checks during temp-root propagation. Past this, unresolved names
+/// stay non-temporary (a read there is still a repository read).
+const MAX_TEMP_WORK: usize = 50_000;
 
 /// The temp roots of a file (see the module docs).
 #[derive(Debug, Default)]
@@ -286,43 +290,71 @@ impl TempRoots {
             }
         }
 
-        // Fixpoint: a name is a temp root when every binding of it in its function is a
-        // temp value.
+        // A name is a temp root when every binding of it in its function is a temp
+        // value. Bindings are indexed by function and name; facts move along reverse
+        // edges (a name that mentions another) instead of rescanning the file.
         let mut out = TempRoots {
             func_of,
             roots: HashSet::new(),
             handles,
         };
-        // Declared in the function (a local), and nothing else there.
-        let mut candidates: Vec<(u32, &[u8])> = binds
-            .iter()
-            .filter(|b| b.func != 0 && b.declares && !other.contains(&(b.func, b.name)))
-            .map(|b| (b.func, b.name))
-            .collect();
-        candidates.sort_unstable();
-        candidates.dedup();
-        loop {
-            let mut grew = false;
-            for &(f, name) in &candidates {
-                if out.roots.contains(&(f, name.to_vec())) {
-                    continue;
-                }
-                let own = || binds.iter().filter(|b| b.func == f && b.name == name);
-                // One binding must be a temp value on its own; the others may build on the
-                // name itself (`home = filepath.Join(home, "user")`).
-                let base = own().any(|b| out.temp_value(src, toks, &sig, b.value.0, b.value.1, f));
-                if !base {
-                    continue;
-                }
-                out.roots.insert((f, name.to_vec()));
-                if own().all(|b| out.temp_value(src, toks, &sig, b.value.0, b.value.1, f)) {
-                    grew = true;
-                } else {
-                    out.roots.remove(&(f, name.to_vec()));
+        type NameKey<'s> = (u32, &'s [u8]);
+        let mut by_name: HashMap<NameKey<'_>, Vec<usize>> = HashMap::new();
+        for (i, b) in binds.iter().enumerate() {
+            if b.func == 0 || other.contains(&(b.func, b.name)) {
+                continue;
+            }
+            // Every binding of the name, including a later `name = …` that does not
+            // declare it. A candidate still needs one declaration in the function.
+            by_name.entry((b.func, b.name)).or_default().push(i);
+        }
+        by_name.retain(|_, idxs| idxs.iter().any(|&i| binds[i].declares));
+        let mut rev: HashMap<NameKey<'_>, Vec<NameKey<'_>>> = HashMap::new();
+        for (&(f, name), idxs) in &by_name {
+            for &i in idxs {
+                let (a, b) = binds[i].value;
+                for k in a..b.min(sig.len()) {
+                    let t = toks[sig[k]];
+                    if t.kind != Kind::Ident {
+                        continue;
+                    }
+                    let w = t.text(src);
+                    if w != name && by_name.contains_key(&(f, w)) {
+                        rev.entry((f, w)).or_default().push((f, name));
+                    }
                 }
             }
-            if !grew {
+        }
+        let mut work: VecDeque<(u32, &[u8])> = by_name.keys().copied().collect();
+        let mut steps = 0usize;
+        while let Some((f, name)) = work.pop_front() {
+            steps += 1;
+            if steps > MAX_TEMP_WORK {
+                // Unresolved names stay non-temporary.
                 break;
+            }
+            if out.root(f, name) {
+                continue;
+            }
+            let Some(idxs) = by_name.get(&(f, name)).cloned() else {
+                continue;
+            };
+            let is_temp = |out: &TempRoots, i: usize| {
+                let (a, b) = binds[i].value;
+                out.temp_value(src, toks, &sig, a, b, f)
+            };
+            // One binding must be a temp value on its own; the others may build on the
+            // name itself (`home = filepath.Join(home, "user")`).
+            if !idxs.iter().any(|&i| is_temp(&out, i)) {
+                continue;
+            }
+            out.roots.insert((f, name.to_vec()));
+            if idxs.iter().all(|&i| is_temp(&out, i)) {
+                if let Some(deps) = rev.get(&(f, name)) {
+                    work.extend(deps.iter().copied());
+                }
+            } else {
+                out.roots.remove(&(f, name.to_vec()));
             }
         }
         out
@@ -521,6 +553,20 @@ func TestB(t *testing.T) {
                 "1:dir", "1:home", "1:nested", "1:plus", "1:sub", "1:sys", "1:work"
             ]
         );
+    }
+
+    #[test]
+    fn reverse_ordered_aliases_are_still_temp_roots() {
+        let src = r#"package p
+import "path/filepath"
+func TestA(t *testing.T) {
+    c := filepath.Join(b, "c")
+    b := filepath.Join(a, "b")
+    a := t.TempDir()
+    _ = c
+}
+"#;
+        assert_eq!(roots(src), ["1:a", "1:b", "1:c"]);
     }
 
     #[test]

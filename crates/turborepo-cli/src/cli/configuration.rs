@@ -1,9 +1,10 @@
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_config::ExperimentalObservabilityOptions;
+use turborepo_turbo_json::RootConfig;
 
 use super::Args;
 use crate::config::{
-    ConfigurationOptions, Error as ConfigError, resolve_configuration_with_overrides,
+    ConfigurationOptions, Error as ConfigError, resolve_configuration_with_overrides_and_root,
 };
 
 /// Converts CLI args into the top-precedence configuration override layer.
@@ -66,12 +67,28 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
 pub(crate) fn resolve_configuration_from_args(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
+    env: &crate::Env,
 ) -> Result<ConfigurationOptions, ConfigError> {
+    resolve_configuration_from_args_and_root(repo_root, args, env).map(|(config, _)| config)
+}
+
+/// Like [`resolve_configuration_from_args`], but also returns the root
+/// configuration loaded while resolving settings, so the command state can
+/// share it without re-reading the file.
+pub(crate) fn resolve_configuration_from_args_and_root(
+    repo_root: &AbsoluteSystemPath,
+    args: &Args,
+    env: &crate::Env,
+) -> Result<(ConfigurationOptions, Option<RootConfig>), ConfigError> {
     let overrides = cli_overrides_from_args(args)?;
-    let (environment, file_inputs) = crate::cli::configuration_inputs_from_process()?;
-    let config =
-        resolve_configuration_with_overrides(repo_root, overrides, environment, file_inputs)?;
-    Ok(config)
+    let (environment, file_inputs) = crate::cli::configuration_inputs(env)?;
+    let (config, root_config) = resolve_configuration_with_overrides_and_root(
+        repo_root,
+        overrides,
+        environment,
+        file_inputs,
+    )?;
+    Ok((config, root_config))
 }
 
 #[cfg(test)]

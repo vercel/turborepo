@@ -375,8 +375,8 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
     }
 
     fn repetition(input: Input) -> ParseResult<TokenKind<Annotation>> {
-        fn bounds(input: Input) -> ParseResult<(usize, Option<usize>)> {
-            type BoundResult<T> = Result<T, <usize as FromStr>::Err>;
+        fn bounds(input: Input) -> ParseResult<(u32, Option<u32>)> {
+            type BoundResult<T> = Result<T, <u32 as FromStr>::Err>;
 
             branch::alt((
                 sequence::preceded(
@@ -391,9 +391,9 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
                                     combinator::opt(character::digit1),
                                 ),
                                 |(lower, upper): (Input, Option<_>)| -> BoundResult<_> {
-                                    let lower = lower.parse::<usize>()?;
+                                    let lower = lower.parse::<u32>()?;
                                     let upper =
-                                        upper.map(|upper| upper.parse::<usize>()).transpose()?;
+                                        upper.map(|upper| upper.parse::<u32>()).transpose()?;
                                     Ok((lower, upper))
                                 },
                             ),
@@ -401,7 +401,7 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
                         error::context(
                             "converged",
                             combinator::map_res(character::digit1, |n: Input| -> BoundResult<_> {
-                                let n = n.parse::<usize>()?;
+                                let n = n.parse::<u32>()?;
                                 Ok((n, Some(n)))
                             }),
                         ),

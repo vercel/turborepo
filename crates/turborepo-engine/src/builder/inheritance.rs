@@ -1,10 +1,44 @@
 use std::collections::HashSet;
 
-use turborepo_repository::package_graph::PackageName;
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{HasConfigBeyondExtends, RawTaskDefinition, TurboJson};
 
 use crate::{BuilderError, TurboJsonLoader};
+
+/// Unlike task selectors, an extends entry names one configuration. Resolve
+/// each hop relative to its declaring workspace, not the original task owner.
+pub(super) fn resolve_extends(
+    graph: Option<&PackageGraph>,
+    workspace: &PackageName,
+    selector: &str,
+) -> Result<PackageName, BuilderError> {
+    let Some(graph) = graph else {
+        return Ok(PackageName::from(selector));
+    };
+    let matches = graph.resolve_package_selector(selector);
+    match matches.as_slice() {
+        // Preserve the authored name for the loader's missing-config diagnostic.
+        [] => Ok(PackageName::from(selector)),
+        [only] => Ok(only.clone()),
+        _ => {
+            let owner = graph.package_toolchain(workspace);
+            matches
+                .iter()
+                .find(|candidate| graph.package_toolchain(candidate) == owner)
+                .cloned()
+                .ok_or_else(|| BuilderError::AmbiguousExtends {
+                    workspace: workspace.clone(),
+                    selector: selector.to_owned(),
+                    choices: matches
+                        .iter()
+                        .map(PackageName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                })
+        }
+    }
+}
 
 /// Controls whether validation is performed during task inheritance resolution.
 ///
@@ -33,6 +67,7 @@ pub enum ValidationMode {
 /// not see that task from C (unless A explicitly re-adds it).
 pub struct TaskInheritanceResolver<'a, L: TurboJsonLoader> {
     loader: &'a L,
+    graph: Option<&'a PackageGraph>,
     /// Controls validation of `extends: false` usage.
     /// Set to `Validate` at entry point, `Skip` in recursive calls.
     validation_mode: ValidationMode,
@@ -57,9 +92,15 @@ impl<'a, L: TurboJsonLoader> TaskInheritanceResolver<'a, L> {
     pub fn new(loader: &'a L) -> Self {
         Self {
             loader,
+            graph: None,
             validation_mode: ValidationMode::Validate,
             implicit_tasks: HashSet::new(),
         }
+    }
+
+    pub(super) fn with_graph(mut self, graph: &'a PackageGraph) -> Self {
+        self.graph = Some(graph);
+        self
     }
 
     pub fn with_implicit_tasks(
@@ -109,7 +150,7 @@ impl<'a, L: TurboJsonLoader> TaskInheritanceResolver<'a, L> {
 
         // Collect inherited tasks from the extends chain
         let (inherited_tasks, chain_exclusions) =
-            self.collect_from_extends_chain(turbo_json, state)?;
+            self.collect_from_extends_chain(workspace, turbo_json, state)?;
 
         // Process tasks from this turbo.json
         self.process_local_tasks(turbo_json, &inherited_tasks, state)?;
@@ -128,6 +169,7 @@ impl<'a, L: TurboJsonLoader> TaskInheritanceResolver<'a, L> {
     /// chains.
     fn collect_from_extends_chain(
         &self,
+        workspace: &PackageName,
         turbo_json: &TurboJson,
         state: &mut ResolutionState,
     ) -> Result<(HashSet<TaskName<'static>>, HashSet<TaskName<'static>>), BuilderError> {
@@ -135,7 +177,7 @@ impl<'a, L: TurboJsonLoader> TaskInheritanceResolver<'a, L> {
         let mut chain_exclusions = HashSet::new();
 
         for extend in turbo_json.extends.as_inner().iter() {
-            let extend_package = PackageName::from(extend.as_str());
+            let extend_package = resolve_extends(self.graph, workspace, extend)?;
 
             // Skip if already visited (cycle detection without cloning)
             if state.visited.contains(&extend_package) {
@@ -145,6 +187,7 @@ impl<'a, L: TurboJsonLoader> TaskInheritanceResolver<'a, L> {
             // Create a child resolver that skips validation (only validate at entry point)
             let child_resolver = TaskInheritanceResolver {
                 loader: self.loader,
+                graph: self.graph,
                 validation_mode: ValidationMode::Skip,
                 implicit_tasks: HashSet::new(),
             };
@@ -171,6 +214,7 @@ impl<'a, L: TurboJsonLoader> TaskInheritanceResolver<'a, L> {
         if turbo_json.extends.is_empty() && !state.visited.contains(&PackageName::Root) {
             let child_resolver = TaskInheritanceResolver {
                 loader: self.loader,
+                graph: self.graph,
                 validation_mode: ValidationMode::Skip,
                 implicit_tasks: HashSet::new(),
             };

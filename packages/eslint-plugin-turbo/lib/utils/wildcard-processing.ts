@@ -1,66 +1,105 @@
 import type { EnvWildcard } from "@turbo/types";
 
-const reRegExpChar = /[\\^$.*+?()[\]{}|]/g;
-const reHasRegExpChar = RegExp(reRegExpChar.source);
-function escapeRegExp(string: string) {
-  return string && reHasRegExpChar.test(string)
-    ? string.replace(reRegExpChar, "\\$&")
-    : string || "";
-}
-
 const wildcard = "*";
 const wildcardEscape = "\\";
-const regexWildcardSegment = ".*";
 
-export function wildcardToRegexPattern(pattern: string): string {
-  const regexString: Array<string> = [];
+// Patterns come from `turbo.json`, so they are untrusted. Compiling one to a
+// regex (`*a*a*...*b` to `.*a.*a.*...b`) lets a backtracking engine explore
+// exponentially many wildcard splits before a failing match gives up, so
+// patterns are matched by hand instead.
+type PatternToken = { kind: "literal"; char: string } | { kind: "wildcard" };
 
-  let previousIndex = 0;
-  let previousRune: null | string = null;
-
-  for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i];
-    if (char === wildcard) {
-      if (previousRune === wildcardEscape) {
-        // Found a literal *
-
-        // Replace the trailing "\*" with just "*" before adding the segment.
-        regexString.push(
-          escapeRegExp(`${pattern.slice(previousIndex, i - 1)}*`)
-        );
-      } else {
-        // Found a wildcard
-
-        // Add in the static segment since the last wildcard. Can be zero length.
-        regexString.push(escapeRegExp(pattern.slice(previousIndex, i)));
-
-        // Add a dynamic segment if it isn't adjacent to another dynamic segment.
-        if (regexString.at(-1) !== regexWildcardSegment) {
-          regexString.push(regexWildcardSegment);
-        }
-      }
-
-      // Advance the pointer.
-      previousIndex = i + 1;
-    }
-    previousRune = char;
-  }
-
-  // Add the last static segment. Can be zero length.
-  regexString.push(escapeRegExp(pattern.slice(previousIndex)));
-
-  return regexString.join("");
-}
-
-interface Testable {
+export interface Testable {
   test: (input: string) => boolean;
+  source: string;
 }
 
-const NO_PATTERNS = {
+const NO_PATTERNS: Testable = {
+  source: "",
   test(_: string): boolean {
     return false;
   }
 };
+
+function parsePattern(pattern: string): Array<PatternToken> {
+  const tokens: Array<PatternToken> = [];
+
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    if (char === wildcard) {
+      // Collapse adjacent wildcards into a single one.
+      if (tokens.at(-1)?.kind !== "wildcard") {
+        tokens.push({ kind: "wildcard" });
+      }
+    } else if (char === wildcardEscape && pattern[i + 1] === wildcard) {
+      // Found a literal *
+      tokens.push({ kind: "literal", char: wildcard });
+      i++;
+    } else {
+      tokens.push({ kind: "literal", char });
+    }
+  }
+
+  return tokens;
+}
+
+// matches reports whether `input` matches `tokens`. It backtracks only to the
+// most recently seen wildcard, and moves that wildcard forward one character at
+// a time, so the work stays bounded by the pattern length times the input length.
+function matches(tokens: Array<PatternToken>, input: string): boolean {
+  let tokenIndex = 0;
+  let inputIndex = 0;
+  let wildcardTokenIndex = -1;
+  let wildcardInputIndex = 0;
+
+  while (inputIndex < input.length) {
+    const token = tokens[tokenIndex];
+    if (token?.kind === "literal" && token.char === input[inputIndex]) {
+      tokenIndex++;
+      inputIndex++;
+    } else if (token?.kind === "wildcard") {
+      wildcardTokenIndex = tokenIndex;
+      wildcardInputIndex = inputIndex;
+      tokenIndex++;
+    } else if (wildcardTokenIndex !== -1) {
+      // Let the last wildcard consume one more character and retry from the
+      // token after it.
+      wildcardInputIndex++;
+      inputIndex = wildcardInputIndex;
+      tokenIndex = wildcardTokenIndex + 1;
+    } else {
+      return false;
+    }
+  }
+
+  // Any remaining tokens must all be wildcards, which match the empty rest.
+  while (tokens[tokenIndex]?.kind === "wildcard") {
+    tokenIndex++;
+  }
+
+  return tokenIndex === tokens.length;
+}
+
+export function wildcardMatcher(pattern: string): Testable {
+  const tokens = parsePattern(pattern);
+
+  return {
+    source: pattern,
+    test: (input: string) => matches(tokens, input)
+  };
+}
+
+function anyOfMatcher(patterns: Array<string>): Testable {
+  if (patterns.length === 0) {
+    return NO_PATTERNS;
+  }
+
+  const matchers = patterns.map(wildcardMatcher);
+  return {
+    source: patterns.join("|"),
+    test: (input: string) => matchers.some((matcher) => matcher.test(input))
+  };
+}
 
 export interface WildcardTests {
   inclusions: Testable;
@@ -79,31 +118,16 @@ export function wildcardTests(
     const isLiteralLeadingExclamation = wildcardPattern.startsWith("\\!");
 
     if (isExclude) {
-      const excludePattern = wildcardToRegexPattern(wildcardPattern.slice(1));
-      excludePatterns.push(excludePattern);
+      excludePatterns.push(wildcardPattern.slice(1));
     } else if (isLiteralLeadingExclamation) {
-      const includePattern = wildcardToRegexPattern(wildcardPattern.slice(1));
-      includePatterns.push(includePattern);
+      includePatterns.push(wildcardPattern.slice(1));
     } else {
-      const includePattern = wildcardToRegexPattern(wildcardPattern);
-      includePatterns.push(includePattern);
+      includePatterns.push(wildcardPattern);
     }
   }
 
-  // Set some defaults.
-  let inclusions = NO_PATTERNS;
-  let exclusions = NO_PATTERNS;
-
-  // Override if they're not empty.
-  if (includePatterns.length > 0) {
-    inclusions = new RegExp(`^(${includePatterns.join("|")})$`);
-  }
-  if (excludePatterns.length > 0) {
-    exclusions = new RegExp(`^(${excludePatterns.join("|")})$`);
-  }
-
   return {
-    inclusions,
-    exclusions
+    inclusions: anyOfMatcher(includePatterns),
+    exclusions: anyOfMatcher(excludePatterns)
   };
 }

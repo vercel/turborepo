@@ -397,8 +397,8 @@ function shouldOwnWindowsCtrlC() {
   }
 
   const args = process.argv.slice(2);
-  // Exec's command reads the console directly, like the TUI does.
-  if (usesTui(args) || selectsExec(args)) {
+  // Exec's command and the task picker read the console directly, like the TUI does.
+  if (usesTui(args) || selectsExec(args) || selectsPicker(args)) {
     return false;
   }
 
@@ -452,6 +452,101 @@ const GLOBAL_OPTIONAL_VALUE_FLAGS = new Set([
   "--experimental-otel-metrics-task-details",
   "--experimental-otel-use-remote-cache-token",
 ]);
+
+// Run and execution flags. Keep in step with RunArgs and ExecutionArgs in
+// crates/turborepo-cli/src/cli/args.rs.
+// `--single-package` is intentionally omitted: native parsing strips it before
+// identifying subcommands (see `Args::remove_single_package`), so
+// `turbo --single-package run` selects the `run` command rather than a task.
+const RUN_BOOL_FLAGS = new Set([
+  "--affected",
+  "--continue",
+  "--daemon",
+  "--json",
+  "--no-cache",
+  "--no-daemon",
+  "--only",
+  "--parallel",
+]);
+
+const RUN_VALUE_FLAGS = new Set([
+  "-F",
+  "--cache",
+  "--cache-dir",
+  "--cache-workers",
+  "--concurrency",
+  "--filter",
+  "--global-deps",
+  "--log-order",
+  "--log-prefix",
+  "--output-logs",
+  "--pkg-inference-root",
+]);
+
+const RUN_OPTIONAL_VALUE_FLAGS = new Set([
+  "--anon-profile",
+  "--dry",
+  "--dry-run",
+  "--env-mode",
+  "--force",
+  "--framework-inference",
+  "--graph",
+  "--log-file",
+  "--profile",
+  "--remote-cache-read-only",
+  "--remote-only",
+  "--summarize",
+]);
+
+function isRunFlag(arg, flag) {
+  return (
+    RUN_BOOL_FLAGS.has(flag) ||
+    RUN_VALUE_FLAGS.has(flag) ||
+    RUN_OPTIONAL_VALUE_FLAGS.has(flag) ||
+    /^-v*F/.test(arg)
+  );
+}
+
+// `turbo run` (or leading run flags with the default `run` subcommand) without
+// any task arguments opens the interactive task picker on a terminal.
+function selectsPicker(args) {
+  let seenRun = false;
+  let seenLeadingRunFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      break;
+    }
+    if (arg.startsWith("-")) {
+      const equals = arg.indexOf("=");
+      const flag = equals === -1 ? arg : arg.slice(0, equals);
+      if (!seenRun && isRunFlag(arg, flag)) {
+        seenLeadingRunFlag = true;
+      }
+      if (equals === -1) {
+        const next = args[i + 1];
+        if (
+          GLOBAL_VALUE_FLAGS.has(arg) ||
+          RUN_VALUE_FLAGS.has(arg) ||
+          /^-v*F$/.test(arg) ||
+          ((GLOBAL_OPTIONAL_VALUE_FLAGS.has(arg) ||
+            RUN_OPTIONAL_VALUE_FLAGS.has(arg)) &&
+            next !== undefined &&
+            !next.startsWith("-"))
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (!seenRun && !seenLeadingRunFlag && arg === "run") {
+      seenRun = true;
+      continue;
+    }
+    return false;
+  }
+  return seenRun || seenLeadingRunFlag;
+}
 
 // The command is the first word that is not a flag or a flag's value, so a
 // task or argument named `exec` does not select it.

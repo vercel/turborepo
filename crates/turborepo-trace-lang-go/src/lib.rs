@@ -188,6 +188,8 @@ impl Language for GoLanguage {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.ends_with("_test.go"));
+        // Name scanning and anchor following share a byte budget (`names::names_with`,
+        // `anchors::follow`). A file past it names every path instead of scanning.
         let names = names::names_with(src, test_file, anchors_enabled());
         // The parent steps of a file without names still raise how far the climbing
         // strings of the other files of its package can climb.

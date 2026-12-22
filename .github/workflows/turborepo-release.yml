@@ -376,12 +376,19 @@ jobs:
           # we want more specific settings
           cache: false
 
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-
       - name: Build Setup
         if: ${{ matrix.settings.setup }}
         run: ${{ matrix.settings.setup }}
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+
+      - name: Setup Ghostty
+        uses: ./.github/actions/setup-ghostty
+        with:
+          target: ${{ matrix.settings.target }}
 
       - name: Test Windows standalone installer
         if: runner.os == 'Windows'

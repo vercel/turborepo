@@ -63,8 +63,10 @@
 //!      checker is deliberately incomplete: when in doubt, the file is not
 //!      side-effect free.
 //!
-//! Lexer errors and failed heuristic JSX make the whole shape unknown
-//! ([`Shape::understood`] false). Linear time; never panics.
+//! Lexer errors, failed heuristic JSX and statement nesting past
+//! [`MAX_NESTING`] make the whole shape unknown ([`Shape::understood`] false);
+//! pure-expression nesting past [`MAX_NESTING`] conservatively clears
+//! [`Shape::side_effect_free`]. Linear time; never panics.
 
 use std::collections::{HashMap, HashSet};
 
@@ -130,7 +132,8 @@ pub struct ReExport<'s> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shape<'s> {
     /// False when the lexer reported an error (or heuristic JSX failed on both
-    /// readings): nothing else in the shape may be relied on.
+    /// readings, or statement nesting exceeded [`MAX_NESTING`]): nothing else
+    /// in the shape may be relied on.
     pub understood: bool,
     /// The file has `import` or `export` statements (an ES module, not a
     /// script).
@@ -253,6 +256,7 @@ pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
         pending: Vec::new(),
         exporting: false,
         decl_exports: Vec::new(),
+        stmt_nesting: 0,
         nesting: 0,
     };
     s.module_pass();
@@ -261,7 +265,9 @@ pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
     s.shape
 }
 
-/// Maximum nesting of pure expressions the side-effect checker follows.
+/// Maximum nesting each walk over a file follows. The statement walk and the
+/// pure-expression walk each keep their own count, which bounds their recursion
+/// depth without one walk narrowing the other's budget.
 const MAX_NESTING: u32 = 256;
 
 fn lex_all(lx: &mut Lexer<'_>) -> Vec<Token> {
@@ -337,7 +343,9 @@ struct Scanner<'s> {
     /// side-effect pass parsed them (cross-checked against
     /// [`Shape::exports`]).
     decl_exports: Vec<&'s str>,
-    /// Current pure-expression nesting.
+    /// Current nesting of the statements the side-effect checker follows.
+    stmt_nesting: u32,
+    /// Current nesting of the pure expressions it follows.
     nesting: u32,
 }
 
@@ -506,8 +514,12 @@ impl<'s> Scanner<'s> {
                 let w = self.text(i);
                 if w == b"exports" {
                     self.shape.exports_open = true;
-                } else if (w == b"jest" || w == b"vi") && self.kind(i + 1) == TokKind::Dot {
-                    self.mock_call(i);
+                } else if w == b"jest" || w == b"vi" || w == b"vitest" {
+                    if self.kind(i + 1) == TokKind::Dot {
+                        self.mock_call(i);
+                    } else if self.kind(i + 1) == TokKind::LBracket {
+                        self.mock_bracket(i);
+                    }
                 }
             }
             i += 1;
@@ -726,6 +738,52 @@ impl<'s> Scanner<'s> {
             k += 1;
         }
         Names::Some(out)
+    }
+
+    /// `jest['requireActual'](` and other literal computed spellings of a mock
+    /// API. A computed key that is not a known method is a hazard: the file's
+    /// references use everything, so a replacement is not assumed to hold.
+    fn mock_bracket(&mut self, i: usize) {
+        let key = i + 2;
+        if self.kind(i + 3) != TokKind::RBracket {
+            self.shape.uses_all = true;
+            return;
+        }
+        let Some(method) = self.literal(key) else {
+            self.shape.uses_all = true;
+            return;
+        };
+        if !MOCK_FNS.contains(&method) {
+            self.shape.uses_all = true;
+            return;
+        }
+        let call = i + 4;
+        if self.kind(call) != TokKind::LParen {
+            self.shape.uses_all = true;
+            return;
+        }
+        self.record_mock_arg(call + 1);
+    }
+
+    /// The first argument of a mock call whose `(` is just before `a`.
+    fn record_mock_arg(&mut self, a: usize) {
+        if self.is_literal_tok(a) && matches!(self.kind(a + 1), TokKind::Comma | TokKind::RParen) {
+            match self.literal(a) {
+                Some(s) => self.shape.mocked.push(s),
+                None => self.shape.uses_all = true,
+            }
+        } else if self.tok(a).kw == Kw::Import
+            && self.kind(a + 1) == TokKind::LParen
+            && self.is_literal_tok(a + 2)
+            && self.kind(a + 3) == TokKind::RParen
+        {
+            match self.literal(a + 2) {
+                Some(s) => self.shape.mocked.push(s),
+                None => self.shape.uses_all = true,
+            }
+        } else {
+            self.shape.uses_all = true;
+        }
     }
 
     /// `jest.x(` / `vi.x(` at `i`.
@@ -1137,6 +1195,19 @@ impl<'s> Scanner<'s> {
     }
 
     fn statement(&mut self, i: usize) -> Option<usize> {
+        if self.stmt_nesting >= MAX_NESTING {
+            // `export` chains and other statement wrappers nest calls here. A
+            // file past the limit is not one the walk can answer for.
+            self.shape.understood = false;
+            return None;
+        }
+        self.stmt_nesting += 1;
+        let r = self.statement_inner(i);
+        self.stmt_nesting -= 1;
+        r
+    }
+
+    fn statement_inner(&mut self, i: usize) -> Option<usize> {
         let t = self.tok(i);
         match t.kind {
             TokKind::Semi => Some(i + 1),

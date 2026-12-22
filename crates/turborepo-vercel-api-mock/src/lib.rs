@@ -17,8 +17,8 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, sync::Mutex};
 use turborepo_vercel_api::{
-    AnalyticsEvent, CachingStatus, CachingStatusResponse, Membership, Role, Team, TeamsResponse,
-    User, UserResponse, telemetry::TelemetryEvent,
+    AnalyticsEvent, ArtifactHeaders, CachingStatus, CachingStatusResponse, Membership, Role, Team,
+    TeamsResponse, User, UserResponse, telemetry::TelemetryEvent,
 };
 
 pub const EXPECTED_TOKEN: &str = "expected_token";
@@ -205,13 +205,13 @@ pub async fn start_test_server(
                     };
 
                     let Some(duration) = headers
-                        .get("x-artifact-duration")
+                        .get(ArtifactHeaders::DURATION_MS)
                         .and_then(|header_value| header_value.to_str().ok())
                         .and_then(|duration| duration.parse::<u32>().ok())
                     else {
                         return (
                             StatusCode::BAD_REQUEST,
-                            "x-artifact-duration header is missing",
+                            format!("{} header is missing", ArtifactHeaders::DURATION_MS),
                         )
                             .into_response();
                     };
@@ -225,11 +225,11 @@ pub async fn start_test_server(
                     durations_map.insert(hash.clone(), duration);
 
                     let sha = headers
-                        .get("x-artifact-sha")
+                        .get(ArtifactHeaders::SHA)
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
                     let dirty_hash = headers
-                        .get("x-artifact-dirty-hash")
+                        .get(ArtifactHeaders::DIRTY_HASH)
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
                     put_metadata_ref
@@ -278,7 +278,7 @@ pub async fn start_test_server(
                     .unwrap_or(0);
                 let mut headers = HeaderMap::new();
 
-                headers.insert("x-artifact-duration", HeaderValue::from(duration));
+                headers.insert(ArtifactHeaders::DURATION_MS, HeaderValue::from(duration));
 
                 if let Some((sha, dirty_hash)) = get_metadata_ref.lock().await.get(&hash).cloned() {
                     if let Some(sha) = sha {
@@ -289,7 +289,7 @@ pub async fn start_test_server(
                                 Vec::new(),
                             );
                         };
-                        headers.insert("x-artifact-sha", value);
+                        headers.insert(ArtifactHeaders::SHA, value);
                     }
                     if let Some(dirty_hash) = dirty_hash {
                         let Ok(value) = HeaderValue::from_str(&dirty_hash) else {
@@ -299,7 +299,7 @@ pub async fn start_test_server(
                                 Vec::new(),
                             );
                         };
-                        headers.insert("x-artifact-dirty-hash", value);
+                        headers.insert(ArtifactHeaders::DIRTY_HASH, value);
                     }
                 }
 
@@ -315,7 +315,7 @@ pub async fn start_test_server(
                     return (StatusCode::NOT_FOUND, headers);
                 };
 
-                headers.insert("x-artifact-duration", HeaderValue::from(duration));
+                headers.insert(ArtifactHeaders::DURATION_MS, HeaderValue::from(duration));
 
                 if let Some((sha, dirty_hash)) = head_metadata_ref.lock().await.get(&hash).cloned()
                 {
@@ -323,13 +323,13 @@ pub async fn start_test_server(
                         let Ok(value) = HeaderValue::from_str(&sha) else {
                             return (StatusCode::INTERNAL_SERVER_ERROR, HeaderMap::new());
                         };
-                        headers.insert("x-artifact-sha", value);
+                        headers.insert(ArtifactHeaders::SHA, value);
                     }
                     if let Some(dirty_hash) = dirty_hash {
                         let Ok(value) = HeaderValue::from_str(&dirty_hash) else {
                             return (StatusCode::INTERNAL_SERVER_ERROR, HeaderMap::new());
                         };
-                        headers.insert("x-artifact-dirty-hash", value);
+                        headers.insert(ArtifactHeaders::DIRTY_HASH, value);
                     }
                 }
 

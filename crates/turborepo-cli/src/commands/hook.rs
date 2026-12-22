@@ -3,6 +3,7 @@
 //! never a repository-local turbo, and never resolves, downloads, installs, or
 //! writes locks or records; it creates at most the empty store directory.
 //! Out-of-date tools stay active with a notice; `turbo run` stays strict.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,

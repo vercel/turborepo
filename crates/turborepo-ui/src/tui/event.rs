@@ -82,14 +82,14 @@ pub enum Event {
     SearchBackspace,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Direction {
     Up,
     Down,
 }
 
 /// Which task output to stream when leaving the TUI for streamed logs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamScope {
     /// Stream every task's output, interleaved with per-task prefixes.
     All,
@@ -132,6 +132,37 @@ impl From<turborepo_types::OutputLogsMode> for OutputLogs {
             turborepo_types::OutputLogsMode::HashOnly => OutputLogs::HashOnly,
             turborepo_types::OutputLogsMode::NewOnly => OutputLogs::NewOnly,
             turborepo_types::OutputLogsMode::ErrorsOnly => OutputLogs::ErrorsOnly,
+        }
+    }
+}
+
+impl From<turborepo_log::OutputLogs> for OutputLogs {
+    fn from(value: turborepo_log::OutputLogs) -> Self {
+        match value {
+            turborepo_log::OutputLogs::Full => OutputLogs::Full,
+            turborepo_log::OutputLogs::None => OutputLogs::None,
+            turborepo_log::OutputLogs::HashOnly => OutputLogs::HashOnly,
+            turborepo_log::OutputLogs::NewOnly => OutputLogs::NewOnly,
+            turborepo_log::OutputLogs::ErrorsOnly => OutputLogs::ErrorsOnly,
+        }
+    }
+}
+
+impl From<turborepo_log::CacheResult> for CacheResult {
+    fn from(value: turborepo_log::CacheResult) -> Self {
+        match value {
+            turborepo_log::CacheResult::Hit => CacheResult::Hit,
+            turborepo_log::CacheResult::Miss => CacheResult::Miss,
+        }
+    }
+}
+
+impl From<turborepo_log::TaskResult> for TaskResult {
+    fn from(value: turborepo_log::TaskResult) -> Self {
+        match value {
+            turborepo_log::TaskResult::Success => TaskResult::Success,
+            turborepo_log::TaskResult::Failure => TaskResult::Failure,
+            turborepo_log::TaskResult::CacheHit => TaskResult::CacheHit,
         }
     }
 }

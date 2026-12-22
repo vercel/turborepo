@@ -491,6 +491,11 @@ pub struct Edge {
     pub span: Span,
     /// The specifier as written (display form), for reports.
     pub spec: Box<str>,
+    /// The original module request when `spec` is a human-readable label (for
+    /// example a framework alias rewrite `<runner>:<source> <spec> ->
+    /// <rewritten>` or a framework module input). `None` when `spec` itself is
+    /// the raw specifier or the edge carries no module request.
+    pub request: Option<Box<str>>,
     /// Why this edge is not certain, if it is not.
     pub uncertainty: Option<Uncertainty>,
 }

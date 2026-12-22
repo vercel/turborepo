@@ -21,7 +21,7 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use turborepo_tool_install::{
-    Export, Launch, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
+    Export, Launch, LaunchProgram, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
 };
 
 use crate::{
@@ -225,7 +225,7 @@ impl RustPlan {
         let export = |path: &str| match &proxy_sha256 {
             Some(_) => Export::File(PROXY.to_owned()),
             None => Export::Launch(Launch {
-                program: TreeRef::new("rust", format!("{toolchain}/{path}")),
+                program: LaunchProgram::Tree(TreeRef::new("rust", format!("{toolchain}/{path}"))),
                 args: Vec::new(),
                 dyld_fallback: dyld_fallback.clone(),
             }),

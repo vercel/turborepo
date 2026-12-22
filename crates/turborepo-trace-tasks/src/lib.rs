@@ -307,6 +307,12 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 for line in &d.lines {
                     lines.push(line.clone());
                     let parsed = shell::parse(line, &d.cwd, &env);
+                    if parsed.expansion_budget_exhausted {
+                        // Expansions past the budget stay dynamic, so a later path
+                        // can disappear even outside this package. Cover the
+                        // repository rather than only the package.
+                        spec.membership(ws.root.clone(), "**", "shell expansion budget exhausted");
+                    }
                     if !parsed.uncertainties.is_empty() {
                         // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");
@@ -330,12 +336,14 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                         let rep = reg.recognize(cmd, &rcx, &mut spec);
                         // A command is transparent when it has no file effect, when it only
                         // runs other tasks (`pnpm typegen`: their writes are theirs), or when
-                        // it is made of parts. Anything else (`node patch-dist.js`) may write
-                        // files the spec doesn't name.
-                        opaque |= spec.parts.len() == before.0
-                            && rep.recognition != Recognition::Ignored
+                        // it is fully recognized and made of parts (`tsc -b`). Adding parts
+                        // is not proof that a partial command has no other effects: an
+                        // inferred compiler wrapper (`acme-build` runs `tsc` and then patches
+                        // the emit) may rewrite what the parts wrote.
+                        let added_parts = spec.parts.len() > before.0;
+                        opaque |= rep.recognition != Recognition::Ignored
                             && (rep.recognition != Recognition::Full
-                                || footprint(&spec) != before.1);
+                                || (!added_parts && footprint(&spec) != before.1));
                         recs.push(rep.recognition);
                         commands.push(rep);
                     }

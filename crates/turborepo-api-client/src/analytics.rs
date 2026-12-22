@@ -38,7 +38,7 @@ impl AnalyticsClient for APIClient {
 mod test {
     use std::time::Duration;
 
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
 
     use super::*;
     use crate::build_user_agent;

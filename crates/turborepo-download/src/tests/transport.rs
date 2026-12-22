@@ -2,6 +2,7 @@
 //! no process-global env mutation or dependency on the developer's proxy/CA.
 use std::{io, net::SocketAddr, sync::Mutex};
 
+use reqwest::redirect::Policy;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
@@ -43,7 +44,7 @@ impl Local {
     async fn listen(
         certificate: Option<&[u8]>,
         tunnel: Option<SocketAddr>,
-        response: &str,
+        response: impl AsRef<[u8]>,
     ) -> Result<Self, Box<dyn StdError>> {
         let acceptor = if let Some(certificate) = certificate {
             let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -63,7 +64,7 @@ impl Local {
         let addr = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
-        let response = response.to_owned();
+        let response = response.as_ref().to_owned();
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await?;
@@ -95,7 +96,7 @@ impl Local {
                         .await?;
                     let _ = copy_bidirectional(&mut stream, &mut upstream).await;
                 } else {
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&response).await;
                 }
                 let _ = stream.shutdown().await;
             }
@@ -168,6 +169,7 @@ fn assert_private(error: &Error) {
 
 // Child-only entry point. The ordinary test run performs no work here.
 #[tokio::test]
+#[allow(clippy::disallowed_methods)]
 async fn environment_child() -> TestResult {
     let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_URL") else {
         return Ok(());
@@ -229,13 +231,12 @@ async fn environment_child() -> TestResult {
     Ok(())
 }
 
-async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestResult {
+/// Runs one test of this binary in a child process, with the proxy and
+/// certificate environment the download reads cleared, so a fixture can own
+/// that environment without touching other tests.
+async fn child(test: &str, vars: &[(&str, &str)]) -> TestResult {
     let mut command = Command::new(std::env::current_exe()?);
-    command.args([
-        "--exact",
-        "tests::transport::environment_child",
-        "--nocapture",
-    ]);
+    command.args(["--exact", test, "--nocapture"]);
     for name in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -248,14 +249,12 @@ async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestRe
         "REQUEST_METHOD",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS",
+        "TURBO_DOWNLOAD_TEST_P521",
+        "TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT",
     ] {
         command.env_remove(name);
     }
-    command.env_remove("TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS");
-    command.env_remove("TURBO_DOWNLOAD_TEST_P521");
-    command.env_remove("TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT");
-    command.env("TURBO_DOWNLOAD_TEST_URL", url);
-    command.env("TURBO_DOWNLOAD_TEST_EXPECTED", expected);
     command.envs(vars.iter().copied());
     let output = command.output().await?;
     assert!(
@@ -265,6 +264,20 @@ async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestRe
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
+}
+
+async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestResult {
+    child(
+        "tests::transport::environment_child",
+        &[
+            ("TURBO_DOWNLOAD_TEST_URL", url),
+            ("TURBO_DOWNLOAD_TEST_EXPECTED", expected),
+        ]
+        .into_iter()
+        .chain(vars.iter().copied())
+        .collect::<Vec<_>>(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -290,6 +303,80 @@ async fn loopback_fixture_ignores_proxy_and_native_root_environment() -> TestRes
     .await?;
     assert_eq!(http.hits(), 1);
     assert!(proxy.requests()?.is_empty());
+    Ok(())
+}
+
+/// The default client, built by `turborepo-http` with this crate's profile,
+/// refuses a redirect on its own. Only the download follows a hop, to a target
+/// it approved, so a client that followed this one would reach a destination
+/// nobody approved.
+#[tokio::test]
+async fn default_client_refuses_a_redirect_the_transport_would_follow() -> TestResult {
+    let target = Local::listen(None, None, OK).await?;
+    let response = format!(
+        "HTTP/1.1 302 Redirect\r\nLocation: {}/artifact\r\nContent-Length: 0\r\nConnection: \
+         close\r\n\r\n",
+        target.http_origin()
+    );
+    let source = Local::listen(None, None, &response).await?;
+    environment(
+        &format!("{}/artifact", source.http_origin()),
+        &[],
+        "RedirectRejected",
+    )
+    .await?;
+    assert_eq!(source.requests()?.len(), 1);
+    assert!(target.requests()?.is_empty());
+    Ok(())
+}
+
+/// gzip of `abc`, so a body the server encoded is real gzip.
+const ABC_GZIP: [u8; 23] = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0xc2,
+    0x41, 0x24, 0x35, 0x03, 0x00, 0x00, 0x00,
+];
+
+/// A body the server encoded reaches the caller as it arrived, so the digest a
+/// caller pins covers the bytes on the wire. The control client below does
+/// decode the same body, which is what the profile turns off.
+#[tokio::test]
+async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: \
+         close\r\n\r\n",
+        ABC_GZIP.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&ABC_GZIP);
+    let origin = Local::listen(None, None, &response).await?;
+    let url = format!("{}/artifact", origin.http_origin());
+    let client = DownloadClient::with_http_builder(
+        http_fixture_builder(),
+        [ApprovedOrigin::loopback_http_for_tests(
+            &origin.http_origin(),
+        )?],
+    )?;
+    assert_eq!(
+        client.read_metadata(&url, limits(ABC_GZIP.len())?).await?,
+        ABC_GZIP
+    );
+    // The download asks for the bytes it will digest, and asks once.
+    let requests = origin.requests()?;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("accept-encoding: identity"),
+        "the download asks for an undecoded body"
+    );
+    // Control: the decoding feature is compiled into this test build, so a
+    // client left to decode gives back the artifact, not the wire bytes.
+    let decoding = Client::builder().no_proxy().gzip(true).build()?;
+    assert_eq!(
+        decoding.get(&url).send().await?.bytes().await?.as_ref(),
+        b"abc"
+    );
+    assert_eq!(origin.requests()?.len(), 2);
     Ok(())
 }
 
@@ -371,6 +458,55 @@ async fn p521_issuer_default_bootstrap_trust_and_proxy() -> TestResult {
     )
     .await?;
     assert_eq!(proxy.requests()?.len(), 1);
+    assert_eq!(origin.requests()?.len(), 1);
+    Ok(())
+}
+
+/// Child entry point. The ordinary test run performs no work here.
+#[tokio::test]
+async fn injected_root_child() -> TestResult {
+    let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL") else {
+        return Ok(());
+    };
+    // No other client has been built in this process, so an injected builder
+    // has to leave behind a provider that can verify the roots it brought.
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    let builder = Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .tls_built_in_native_certs(false)
+        .tls_built_in_webpki_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+            P521_CA_PATH,
+        )?)?);
+    let parsed = Url::parse(&url)?;
+    let client = DownloadClient::with_http_builder(
+        builder,
+        [ApprovedOrigin::https(
+            &parsed.origin().ascii_serialization(),
+        )?],
+    )?;
+    assert_eq!(
+        client.read_metadata(&url, limits(3)?).await?,
+        b"abc".to_vec()
+    );
+    Ok(())
+}
+
+/// An injected builder brings its own roots, and the transport still installs
+/// the process provider that verifies the chains those roots anchor. A chain
+/// signed by a P-521 issuer is the case ring alone cannot verify.
+#[tokio::test]
+async fn injected_roots_get_the_provider_that_verifies_them() -> TestResult {
+    let origin = Local::listen(Some(P521_SERVER), None, OK).await?;
+    child(
+        "tests::transport::injected_root_child",
+        &[(
+            "TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL",
+            &format!("{}/artifact", origin.https_origin()),
+        )],
+    )
+    .await?;
     assert_eq!(origin.requests()?.len(), 1);
     Ok(())
 }

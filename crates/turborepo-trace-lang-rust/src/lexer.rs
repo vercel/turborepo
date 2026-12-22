@@ -150,14 +150,19 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
     out.clear();
     let n = src.len();
     let mut i = 0usize;
-    // Shebang (not an inner attribute `#![`).
-    if src.starts_with(b"#!")
-        && !src[2..]
-            .iter()
-            .find(|b| !b.is_ascii_whitespace())
+    // A leading UTF-8 BOM is not a token. Offsets stay in the original buffer.
+    if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+    // Shebang (not an inner attribute `#![`), including one after a BOM.
+    let head = &src[i..];
+    if head.starts_with(b"#!")
+        && !head
+            .get(2..)
+            .and_then(|rest| rest.iter().find(|b| !b.is_ascii_whitespace()))
             .is_some_and(|b| *b == b'[')
     {
-        i = memchr(b'\n', src).unwrap_or(n);
+        i += memchr(b'\n', head).unwrap_or(head.len());
     }
     let push = |out: &mut Vec<Tok>, kind, s: usize, e: usize, cs: usize, ce: usize| {
         out.push(Tok {
@@ -394,6 +399,41 @@ fn prefixed_literal(
     }
 }
 
+/// Most bytes scanned inside a char `\u{...}` after `{`. Six hex digits plus
+/// separators stay well under this. A longer body is not a char literal.
+const MAX_CHAR_UNICODE_BODY: usize = 64;
+
+/// Closing-quote offset of a char escape starting at `q` (`'`), or `None`.
+///
+/// `\u{...}` counts hex digits (at most six) and skips `_` after the first
+/// digit. Other escapes use a short window (`'\u{10FFFF}'` without separators).
+fn char_escape_close(src: &[u8], q: usize) -> Option<usize> {
+    let n = src.len();
+    if src.get(q + 2) == Some(&b'u') && src.get(q + 3) == Some(&b'{') {
+        let mut i = q + 4;
+        let mut digits = 0usize;
+        let limit = (i + MAX_CHAR_UNICODE_BODY).min(n);
+        while i < limit {
+            match src[i] {
+                b'_' if digits > 0 => i += 1,
+                b'}' if (1..=6).contains(&digits) => {
+                    return (src.get(i + 1) == Some(&b'\'')).then_some(i + 1);
+                }
+                b if b.is_ascii_hexdigit() && digits < 6 => {
+                    digits += 1;
+                    i += 1;
+                }
+                _ => return None,
+            }
+        }
+        return None;
+    }
+    let lim = (q + 14).min(n);
+    memchr3(b'\'', b'\n', b'"', &src[(q + 3).min(lim)..lim])
+        .map(|p| p + (q + 3).min(lim))
+        .filter(|&p| src[p] == b'\'')
+}
+
 /// At a `'` (offset `q`; the token starts at `start`, before a `b` prefix): a
 /// char literal, a lifetime/label, or a lone quote. Returns the next offset.
 fn char_or_lifetime(
@@ -413,12 +453,7 @@ fn char_or_lifetime(
     };
     match src.get(q + 1).copied() {
         Some(b'\\') => {
-            // Escape: find the closing quote within a short window (`'\u{10FFFF}'`).
-            let lim = (q + 14).min(n);
-            if let Some(p) = memchr3(b'\'', b'\n', b'"', &src[(q + 3).min(lim)..lim])
-                .map(|p| p + (q + 3).min(lim))
-                .filter(|&p| src[p] == b'\'')
-            {
+            if let Some(p) = char_escape_close(src, q) {
                 out.push(tok(TokKind::Char, p + 1));
                 return p + 1;
             }
@@ -519,6 +554,22 @@ mod tests {
             .map(|(_, s)| s.as_str())
             .collect();
         assert_eq!(chars, ["'x'", "'\\n'", "'\\u{1F600}'", "b'q'", "'é'"]);
+        let underscored = kinds("let c = '\\u{0_041}'; let s = \"te\\u{7_3}ts.rs\";");
+        assert!(
+            underscored
+                .iter()
+                .any(|(k, s)| *k == TokKind::Char && s == "'\\u{0_041}'")
+        );
+        let texts: Vec<_> = {
+            let mut out = Vec::new();
+            let mut issues = Vec::new();
+            let src = "let s = \"te\\u{7_3}ts.rs\";";
+            tokenize(src.as_bytes(), &mut out, &mut issues);
+            out.iter()
+                .filter_map(|t| t.text(src.as_bytes()).map(|s| s.into_owned()))
+                .collect()
+        };
+        assert_eq!(texts, ["tests.rs"]);
         let lts: Vec<_> = k
             .iter()
             .filter(|(k, _)| *k == TokKind::Lifetime)
@@ -556,5 +607,20 @@ mod tests {
     fn shebang_but_not_inner_attribute() {
         assert_eq!(kinds("#!/usr/bin/env run\nx").len(), 1);
         assert_eq!(kinds("#![allow(x)]").first().unwrap().1, "#");
+    }
+
+    #[test]
+    fn utf8_bom_is_not_a_token_and_offsets_stay_in_the_original_buffer() {
+        let src = "\u{feff}mod kept;";
+        let mut out = Vec::new();
+        let mut issues = Vec::new();
+        tokenize(src.as_bytes(), &mut out, &mut issues);
+        assert_eq!(out[0].start, 3);
+        assert_eq!(
+            &src.as_bytes()[out[0].start as usize..out[0].end as usize],
+            b"mod"
+        );
+        let bom_shebang = "\u{feff}#!/usr/bin/env run\nmod kept;";
+        assert_eq!(kinds(bom_shebang)[0].1, "mod");
     }
 }

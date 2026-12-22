@@ -4,12 +4,14 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex, RwLock},
 };
 
 use ignore::{Match, gitignore::Gitignore};
 use tracing::warn;
+#[cfg(windows)]
+use turbopath::AbsoluteSystemPathBuf;
+use turborepo_scm::GitCli;
 
 /// A repository-wide, immutable-at-read-time view of Git's ignore rules.
 ///
@@ -19,6 +21,7 @@ use tracing::warn;
 pub struct RepositoryIgnore {
     root: Arc<PathBuf>,
     match_root: Arc<PathBuf>,
+    git: Option<Arc<GitCli>>,
     state: Arc<RwLock<RepositoryState>>,
     refresh_lock: Arc<Mutex<()>>,
 }
@@ -55,10 +58,12 @@ impl RepositoryIgnore {
     pub fn new(root: &Path) -> Self {
         let root = Arc::new(normalize_lexically(root));
         let match_root = Arc::new(normalize_path(&root));
-        let state = RepositoryState::load(&match_root);
+        let git = git_cli(&match_root).map(Arc::new);
+        let state = RepositoryState::load(&match_root, git.as_deref());
         Self {
             root,
             match_root,
+            git,
             state: Arc::new(RwLock::new(state)),
             refresh_lock: Arc::new(Mutex::new(())),
         }
@@ -71,7 +76,7 @@ impl RepositoryIgnore {
     /// sources or worktree root, or a tracked path whose ignore relevance
     /// flipped.
     pub fn refresh(&self) -> bool {
-        self.refresh_with(|| RepositoryState::load(&self.match_root))
+        self.refresh_with(|| RepositoryState::load(&self.match_root, self.git.as_deref()))
     }
 
     fn refresh_with(&self, load: impl FnOnce() -> RepositoryState) -> bool {
@@ -198,12 +203,12 @@ impl RepositoryIgnore {
 }
 
 impl RepositoryState {
-    fn load(root: &Path) -> Self {
+    fn load(root: &Path, git: Option<&GitCli>) -> Self {
         // Re-discovering the context makes an explicit refresh observe changes
         // to core.excludesFile and core.worktree.
-        let context = GitContext::discover(root);
+        let context = GitContext::discover(root, git);
         Self {
-            snapshot: Snapshot::load(root, &context),
+            snapshot: Snapshot::load(root, &context, git),
             control_paths: context.control_paths(root),
             derived_controls: context.derived_controls(),
         }
@@ -211,13 +216,22 @@ impl RepositoryState {
 }
 
 impl GitContext {
-    fn discover(root: &Path) -> Self {
-        let worktree_root = command_path(root, &["rev-parse", "--show-toplevel"], false, root)
+    fn discover(root: &Path, git: Option<&GitCli>) -> Self {
+        let Some(git) = git else {
+            return Self {
+                worktree_root: root.to_path_buf(),
+                index: None,
+                info_exclude: None,
+                global_exclude: None,
+                config: HashSet::new(),
+            };
+        };
+        let worktree_root = command_path(git, &["rev-parse", "--show-toplevel"], false, root)
             .unwrap_or_else(|| root.to_path_buf());
-        let index = git_path(root, "index");
-        let info_exclude = git_path(root, "info/exclude");
+        let index = git_path(git, root, "index");
+        let info_exclude = git_path(git, root, "info/exclude");
         let discovered_global_exclude = command_path(
-            root,
+            git,
             &["config", "--path", "--null", "--get", "core.excludesFile"],
             true,
             &worktree_root,
@@ -236,9 +250,9 @@ impl GitContext {
         });
         #[cfg(not(target_os = "macos"))]
         let global_exclude = discovered_global_exclude;
-        let config = git_path(root, "config")
+        let config = git_path(git, root, "config")
             .into_iter()
-            .chain(git_path(root, "config.worktree"))
+            .chain(git_path(git, root, "config.worktree"))
             .collect();
         Self {
             worktree_root,
@@ -285,13 +299,13 @@ fn paths_share_device(left: &Path, right: &Path) -> bool {
 }
 
 impl Snapshot {
-    fn load(root: &Path, context: &GitContext) -> Self {
+    fn load(root: &Path, context: &GitContext, git: Option<&GitCli>) -> Self {
         let mut snapshot = Self {
             worktree_root: context.worktree_root.clone(),
             ..Self::default()
         };
         snapshot.load_matchers(root, context);
-        snapshot.load_tracked(root);
+        snapshot.load_tracked(root, git);
         snapshot
     }
 
@@ -362,20 +376,15 @@ impl Snapshot {
         }
     }
 
-    fn load_tracked(&mut self, root: &Path) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.worktree_root)
-            .args(["ls-files", "-z", "--cached", "--full-name"])
-            .output();
-        let Ok(output) = output else {
+    fn load_tracked(&mut self, root: &Path, git: Option<&GitCli>) {
+        let Some(git) = git else {
             return;
         };
-        if !output.status.success() {
+        let dir = git_dir(&self.worktree_root);
+        let Ok(stdout) = git.output_in(&dir, ["ls-files", "-z", "--cached", "--full-name"]) else {
             return;
-        }
-        for raw in output
-            .stdout
+        };
+        for raw in stdout
             .split(|byte| *byte == 0)
             .filter(|raw| !raw.is_empty())
         {
@@ -473,27 +482,33 @@ fn directories_between(base: &Path, descendant: &Path) -> Vec<PathBuf> {
     directories
 }
 
-fn git_path(root: &Path, name: &str) -> Option<PathBuf> {
-    command_path(root, &["rev-parse", "--git-path", name], false, root)
+fn git_cli(root: &Path) -> Option<GitCli> {
+    GitCli::new(git_dir(root)).ok()
+}
+
+fn git_dir(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(abs) = AbsoluteSystemPathBuf::try_from(path)
+        && let Ok(real) = abs.to_realpath()
+    {
+        return real.into();
+    }
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn git_path(git: &GitCli, root: &Path, name: &str) -> Option<PathBuf> {
+    command_path(git, &["rev-parse", "--git-path", name], false, root)
 }
 
 fn command_path(
-    root: &Path,
+    git: &GitCli,
     args: &[&str],
     nul_terminated: bool,
     relative_base: &Path,
 ) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let stdout = git.output(args).ok()?;
     let terminator = if nul_terminated { 0 } else { b'\n' };
-    let raw = output.stdout.split(|byte| *byte == terminator).next()?;
+    let raw = stdout.split(|byte| *byte == terminator).next()?;
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     if raw.is_empty() {
         return None;
@@ -883,6 +898,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn non_git_directory_applies_local_gitignore_without_git_controls() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+        fs::write(root.join("pkg/ignored.tmp"), "ignored").unwrap();
+        fs::write(root.join("pkg/kept.txt"), "kept").unwrap();
+
+        let model = RepositoryIgnore::new(&root);
+        assert!(!model.is_relevant(&root.join("pkg/ignored.tmp"), false));
+        assert!(model.is_relevant(&root.join("pkg/kept.txt"), false));
+        assert!(!model.is_relevant(&temp.path().join("outside.txt"), false));
+        assert_eq!(
+            model.control_paths(),
+            vec![fs::canonicalize(root.join(".gitignore")).unwrap()]
+        );
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn tracked_non_utf8_paths_remain_relevant() {
@@ -908,5 +942,33 @@ mod tests {
 
         let model = RepositoryIgnore::new(root);
         assert!(model.is_relevant(&path, false));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn non_utf8_repo_directory_preserves_git_ignore_and_tracked_state() {
+        use std::{
+            ffi::OsString,
+            os::unix::{ffi::OsStringExt, fs::symlink},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(OsString::from_vec(b"repo-\xff".to_vec()));
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "*.txt\n").unwrap();
+        fs::write(root.join("tracked.txt"), "tracked").unwrap();
+        fs::write(root.join("untracked.txt"), "untracked").unwrap();
+        git(&root, &["add", "-f", "tracked.txt"]);
+
+        let model = RepositoryIgnore::new(&root);
+        assert!(model.is_relevant(&root.join("tracked.txt"), false));
+        assert!(!model.is_relevant(&root.join("untracked.txt"), false));
+
+        let link = temp.path().join("utf8-link");
+        symlink(&root, &link).unwrap();
+        let linked = RepositoryIgnore::new(&link);
+        assert!(linked.is_relevant(&link.join("tracked.txt"), false));
+        assert!(!linked.is_relevant(&link.join("untracked.txt"), false));
     }
 }

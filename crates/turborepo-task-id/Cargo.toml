@@ -12,7 +12,7 @@ schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 ts-rs = { workspace = true }
-turborepo-repository = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 test-case = { workspace = true }

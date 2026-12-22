@@ -737,6 +737,13 @@ impl Run<'_> {
             "env" => out.env.push(it.text.clone()),
             "run" => {
                 let parsed = crate::shell::parse(&it.text, &it.base, self.cx.env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        self.cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties.extend(parsed.uncertainties);
                 for c in &parsed.commands {
                     registry().recognize(c, self.cx, out);

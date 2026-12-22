@@ -56,14 +56,200 @@ const getAllMdxFilePaths = async (): Promise<string[]> => {
   );
 };
 
+type JsxTag = {
+  kind: "open" | "close" | "self-closing" | "open-and-self-closing";
+  start: number;
+  end: number;
+};
+
+const NO_CLOSING_BRACKET = "no-closing-bracket";
+
+const isUpper = (char: string | undefined): boolean =>
+  typeof char === "string" && char >= "A" && char <= "Z";
+
+const isWordChar = (char: string | undefined): boolean =>
+  typeof char === "string" &&
+  ((char >= "a" && char <= "z") ||
+    (char >= "A" && char <= "Z") ||
+    (char >= "0" && char <= "9") ||
+    char === "_");
+
+const isWhitespace = (char: string | undefined): boolean =>
+  typeof char === "string" && /\s/.test(char);
+
+// Reads one JSX tag starting at `start`, looking no further than its closing
+// `>`. Unmatched tags are left in place instead of rescanning the rest of the
+// heading, so many unmatched tags cost linear time. Returns
+// `NO_CLOSING_BRACKET` when no `>` follows, which means no later tag can form.
+const parseJsxTag = (
+  text: string,
+  start: number
+): JsxTag | typeof NO_CLOSING_BRACKET | undefined => {
+  if (text[start + 1] === "/") {
+    if (!isUpper(text[start + 2])) {
+      return undefined;
+    }
+    let cursor = start + 3;
+    while (isWordChar(text[cursor])) {
+      cursor++;
+    }
+    return text[cursor] === ">"
+      ? { kind: "close", start, end: cursor + 1 }
+      : undefined;
+  }
+
+  if (!isUpper(text[start + 1])) {
+    return undefined;
+  }
+
+  let cursor = start + 2;
+  while (isWordChar(text[cursor])) {
+    cursor++;
+  }
+
+  if (text[cursor] === ">") {
+    return { kind: "open", start, end: cursor + 1 };
+  }
+  if (text[cursor] === "/" && text[cursor + 1] === ">") {
+    return { kind: "self-closing", start, end: cursor + 2 };
+  }
+  if (!isWhitespace(text[cursor])) {
+    return undefined;
+  }
+
+  let end = cursor + 1;
+  while (end < text.length && text[end] !== ">") {
+    end++;
+  }
+  if (end === text.length) {
+    return NO_CLOSING_BRACKET;
+  }
+
+  return {
+    // `<Component prop={<Child />} />` ends with `/>`, while
+    // `<Component prop={<Child />}>` does not. Either can open a pair, because
+    // the paired-tag pass only looks for the next closing tag.
+    kind: text[end - 1] === "/" ? "open-and-self-closing" : "open",
+    start,
+    end: end + 1
+  };
+};
+
+const tokenizeJsxTags = (text: string): JsxTag[] => {
+  const tags: JsxTag[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf("<", searchFrom);
+    if (start === -1) {
+      break;
+    }
+
+    const tag = parseJsxTag(text, start);
+    if (tag === NO_CLOSING_BRACKET) {
+      break;
+    }
+    if (tag === undefined) {
+      searchFrom = start + 1;
+      continue;
+    }
+
+    tags.push(tag);
+    searchFrom = tag.end;
+  }
+
+  return tags;
+};
+
+// Finds `</Component>` tags by scanning the text, so a closing tag nested in
+// another tag's props still closes the component it belongs to.
+const findClosingTags = (text: string): JsxTag[] => {
+  const closingTags: JsxTag[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf("</", searchFrom);
+    if (start === -1) {
+      break;
+    }
+
+    let cursor = start + 2;
+    if (!isUpper(text[cursor])) {
+      searchFrom = start + 1;
+      continue;
+    }
+    cursor++;
+    while (isWordChar(text[cursor])) {
+      cursor++;
+    }
+    if (text[cursor] !== ">") {
+      searchFrom = start + 1;
+      continue;
+    }
+
+    closingTags.push({ kind: "close", start, end: cursor + 1 });
+    searchFrom = cursor + 1;
+  }
+
+  return closingTags;
+};
+
+// Removes `<Component>...</Component>` pairs. Each opening tag is matched to
+// the next closing tag in one forward pass, so unmatched tags cost linear time
+// instead of rescanning the rest of the heading.
+const stripPairedJsxComponents = (text: string): string => {
+  const openingTags = tokenizeJsxTags(text).filter(
+    (tag) => tag.kind === "open" || tag.kind === "open-and-self-closing"
+  );
+  const closingTags = findClosingTags(text);
+
+  let stripped = "";
+  let cursor = 0;
+  let closingIndex = 0;
+  for (const openingTag of openingTags) {
+    if (openingTag.start < cursor) {
+      continue;
+    }
+    while (
+      closingIndex < closingTags.length &&
+      closingTags[closingIndex].start < openingTag.end
+    ) {
+      closingIndex++;
+    }
+    if (closingIndex === closingTags.length) {
+      break;
+    }
+
+    const closingTag = closingTags[closingIndex];
+    stripped += text.slice(cursor, openingTag.start);
+    cursor = closingTag.end;
+    closingIndex++;
+  }
+
+  return stripped + text.slice(cursor);
+};
+
+// Removes the `<Component />` tags that are not part of a pair.
+const stripSelfClosingJsxComponents = (text: string): string => {
+  let stripped = "";
+  let cursor = 0;
+
+  for (const tag of tokenizeJsxTags(text)) {
+    if (tag.kind !== "self-closing" && tag.kind !== "open-and-self-closing") {
+      continue;
+    }
+    stripped += text.slice(cursor, tag.start);
+    cursor = tag.end;
+  }
+
+  return stripped + text.slice(cursor);
+};
+
 // Strips JSX components from heading text so slugs match the rendered output.
 // The link checker parses raw markdown (not MDX), so JSX tags like
 // <ExperimentalBadge>Experimental</ExperimentalBadge> appear as text.
 const stripJsxComponents = (text: string): string =>
-  text
-    .replace(/<[A-Z]\w*(?:\s[^>]*)?>[\s\S]*?<\/[A-Z]\w*>/g, "")
-    .replace(/<[A-Z]\w*(?:\s[^>]*)?\/>/g, "")
-    .trim();
+  stripSelfClosingJsxComponents(stripPairedJsxComponents(text)).trim();
 
 // Returns the slugs of all headings in a tree
 const getHeadingsFromMarkdownTree = (

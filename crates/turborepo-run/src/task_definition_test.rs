@@ -82,6 +82,7 @@ fn raw_input(value: &str) -> RawTaskInput {
           experimental_ci: None,
           command: None,
           added_args: vec![],
+          cargo_test_binaries: Default::default(),
         }
       ; "full"
     )]
@@ -137,6 +138,7 @@ fn raw_input(value: &str) -> RawTaskInput {
             experimental_ci: None,
             command: None,
             added_args: vec![],
+            cargo_test_binaries: Default::default(),
         }
       ; "full (windows)"
     )]

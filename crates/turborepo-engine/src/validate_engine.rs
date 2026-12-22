@@ -1,3 +1,5 @@
+use std::{collections::BinaryHeap, sync::Arc};
+
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use thiserror::Error;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
@@ -5,6 +7,14 @@ use turborepo_task_id::TaskId;
 use turborepo_types::{TaskCommandOverride, TaskDefinition, UIMode};
 
 use crate::{Built, Engine, TaskNode};
+
+/// Maximum number of individual validation errors retained by
+/// [`Engine::validate`].
+const MAX_VALIDATION_ERRORS: usize = 50;
+
+/// Maximum aggregate byte size of owned string fields retained across
+/// validation errors before truncating.
+const MAX_VALIDATION_ERROR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error, Diagnostic, PartialEq, PartialOrd, Eq, Ord)]
 pub enum ValidateError {
@@ -17,12 +27,12 @@ pub enum ValidateError {
     MissingPackageJson { package: String },
     #[error("\"{persistent_task}\" is a persistent task, \"{dependant}\" cannot depend on it")]
     DependencyOnPersistentTask {
+        persistent_task: String,
+        dependant: String,
         #[label("persistent task")]
         span: Option<SourceSpan>,
         #[source_code]
-        text: NamedSource<String>,
-        persistent_task: String,
-        dependant: String,
+        text: NamedSource<Arc<str>>,
     },
     #[error(
         "You have {persistent_count} persistent tasks but `turbo` is configured for concurrency \
@@ -38,6 +48,94 @@ pub enum ValidateError {
          `turbo.json`, use the `--ui=tui` flag, or set `TURBO_UI=true` as an environment variable."
     )]
     InteractiveNeedsUI { task: String },
+    #[error("Additional validation errors omitted (showing first {shown}).")]
+    AdditionalErrorsOmitted { shown: usize },
+}
+
+impl ValidateError {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::MissingTask {
+                task_id,
+                package_name,
+            } => task_id.len() + package_name.len(),
+            Self::MissingPackageJson { package } => package.len(),
+            Self::DependencyOnPersistentTask {
+                persistent_task,
+                dependant,
+                text,
+                ..
+            } => persistent_task.len() + dependant.len() + text.name().len(),
+            Self::PersistentTasksExceedConcurrency { .. } => 0,
+            Self::InteractiveNeedsUI { task } => task.len(),
+            Self::AdditionalErrorsOmitted { .. } => 0,
+        }
+    }
+}
+
+struct ValidationErrors {
+    errors: Vec<ValidateError>,
+    retained_bytes: usize,
+    max_errors: usize,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl ValidationErrors {
+    fn new(max_errors: usize, max_bytes: usize) -> Self {
+        Self {
+            errors: Vec::new(),
+            retained_bytes: 0,
+            max_errors,
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn remaining_slots(&self) -> usize {
+        self.max_errors.saturating_sub(self.errors.len())
+    }
+
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    fn push(&mut self, error: ValidateError) -> bool {
+        if self.truncated || self.errors.len() >= self.max_errors {
+            self.truncated = true;
+            return false;
+        }
+
+        let error_bytes = error.retained_bytes();
+        if !self.errors.is_empty()
+            && self.retained_bytes.saturating_add(error_bytes) > self.max_bytes
+        {
+            self.truncated = true;
+            return false;
+        }
+
+        self.retained_bytes = self.retained_bytes.saturating_add(error_bytes);
+        self.errors.push(error);
+        true
+    }
+
+    fn finish(mut self) -> Result<(), Vec<ValidateError>> {
+        if self.errors.is_empty() && !self.truncated {
+            return Ok(());
+        }
+
+        self.errors.sort();
+        if self.truncated {
+            let shown = self.errors.len();
+            let notice = ValidateError::AdditionalErrorsOmitted { shown };
+            self.errors.push(notice);
+        }
+        Err(self.errors)
+    }
 }
 
 /// Returns whether a task resolves to a runnable command.
@@ -107,7 +205,6 @@ impl Engine<Built, TaskDefinition> {
     }
 
     /// Validates the engine against a package graph and execution settings.
-    #[allow(clippy::expect_used)]
     pub fn validate(
         &self,
         package_graph: &PackageGraph,
@@ -115,108 +212,131 @@ impl Engine<Built, TaskDefinition> {
         ui_mode: UIMode,
         will_execute_tasks: bool,
     ) -> Result<(), Vec<ValidateError>> {
-        // TODO(olszewski) once this is hooked up to a real run, we should
-        // see if using rayon to parallelize would provide a speedup
-        let (persistent_count, mut validation_errors) = self
-            .task_graph()
-            .node_indices()
-            .map(|node_index| {
-                let task_node = self
-                    .task_graph()
-                    .node_weight(node_index)
-                    .expect("graph should contain weight for node index");
-                let TaskNode::Task(task_id) = task_node else {
-                    // No need to check the root node if that's where we are.
-                    return Ok(false);
-                };
+        self.validate_with_limits(
+            package_graph,
+            concurrency,
+            ui_mode,
+            will_execute_tasks,
+            MAX_VALIDATION_ERRORS,
+            MAX_VALIDATION_ERROR_BYTES,
+        )
+    }
 
-                for dep_index in self
-                    .task_graph()
-                    .neighbors_directed(node_index, petgraph::Direction::Outgoing)
-                {
-                    let dep_node = self
-                        .task_graph()
-                        .node_weight(dep_index)
-                        .expect("index comes from iterating the graph and must be present");
-                    let TaskNode::Task(dep_id) = dep_node else {
-                        // No need to check the root node
-                        continue;
-                    };
+    fn validate_with_limits(
+        &self,
+        package_graph: &PackageGraph,
+        concurrency: u32,
+        ui_mode: UIMode,
+        will_execute_tasks: bool,
+        max_errors: usize,
+        max_error_bytes: usize,
+    ) -> Result<(), Vec<ValidateError>> {
+        let mut persistent_count = 0u32;
+        let mut validation_errors = ValidationErrors::new(max_errors, max_error_bytes);
 
-                    let task_definition =
-                        self.task_definition(dep_id)
-                            .ok_or_else(|| ValidateError::MissingTask {
-                                task_id: dep_id.to_string(),
-                                package_name: dep_id.package().to_string(),
-                            })?;
-
-                    let package_name = PackageName::from(dep_id.package());
-                    let Some(_dep_context) = package_graph.package_task_context(&package_name)
-                    else {
-                        return Err(ValidateError::MissingPackageJson {
-                            package: dep_id.package().to_string(),
-                        });
-                    };
-                    if task_definition.persistent && task_has_command(self, package_graph, dep_id) {
-                        let (span, text) = self
-                            .task_locations()
-                            .get(dep_id)
-                            .map(|spanned| spanned.span_and_text("turbo.json"))
-                            .unwrap_or((None, NamedSource::new("", String::new())));
-
-                        return Err(ValidateError::DependencyOnPersistentTask {
-                            span,
-                            text,
-                            persistent_task: dep_id.to_string(),
-                            dependant: task_id.to_string(),
-                        });
+        for node_index in self.task_graph().node_indices() {
+            match self.validate_node(node_index, package_graph) {
+                Ok(true) => persistent_count += 1,
+                Ok(false) => (),
+                Err(error) => {
+                    if !validation_errors.push(error) {
+                        break;
                     }
                 }
-
-                // check if the package for the task defines an executable native task
-                let package_name = PackageName::from(task_id.package().to_string());
-                let Some(_context) = package_graph.package_task_context(&package_name) else {
-                    return Err(ValidateError::MissingPackageJson {
-                        package: task_id.package().to_string(),
-                    });
-                };
-
-                let package_has_task = task_has_command(self, package_graph, task_id);
-
-                let task_is_persistent = self
-                    .task_definition(task_id)
-                    .is_some_and(|task_def| task_def.persistent);
-
-                Ok(task_is_persistent && package_has_task)
-            })
-            .fold((0, Vec::new()), |(mut count, mut errs), result| {
-                match result {
-                    Ok(true) => count += 1,
-                    Ok(false) => (),
-                    Err(e) => errs.push(e),
-                }
-                (count, errs)
-            });
+            }
+        }
 
         // there must always be at least one concurrency 'slot' available for
         // non-persistent tasks otherwise we get race conditions
-        if will_execute_tasks && persistent_count >= concurrency {
+        if !validation_errors.is_truncated()
+            && will_execute_tasks
+            && persistent_count >= concurrency
+        {
             validation_errors.push(ValidateError::PersistentTasksExceedConcurrency {
                 persistent_count,
                 concurrency,
-            })
+            });
         }
 
-        if will_execute_tasks {
-            validation_errors.extend(validate_interactive(self, ui_mode));
+        if !validation_errors.is_truncated() && will_execute_tasks {
+            validate_interactive(self, ui_mode, &mut validation_errors);
         }
 
-        validation_errors.sort();
+        validation_errors.finish()
+    }
 
-        match validation_errors.is_empty() {
-            true => Ok(()),
-            false => Err(validation_errors),
+    #[allow(clippy::expect_used)]
+    fn validate_node(
+        &self,
+        node_index: petgraph::graph::NodeIndex,
+        package_graph: &PackageGraph,
+    ) -> Result<bool, ValidateError> {
+        let task_node = self
+            .task_graph()
+            .node_weight(node_index)
+            .expect("graph should contain weight for node index");
+        let TaskNode::Task(task_id) = task_node else {
+            // No need to check the root node if that's where we are.
+            return Ok(false);
+        };
+
+        for dep_index in self
+            .task_graph()
+            .neighbors_directed(node_index, petgraph::Direction::Outgoing)
+        {
+            let dep_node = self
+                .task_graph()
+                .node_weight(dep_index)
+                .expect("index comes from iterating the graph and must be present");
+            let TaskNode::Task(dep_id) = dep_node else {
+                // No need to check the root node
+                continue;
+            };
+
+            let Some(task_definition) = self.task_definition(dep_id) else {
+                return Err(ValidateError::MissingTask {
+                    task_id: dep_id.to_string(),
+                    package_name: dep_id.package().to_string(),
+                });
+            };
+
+            let package_name = PackageName::from(dep_id.package());
+            let Some(_dep_context) = package_graph.package_task_context(&package_name) else {
+                return Err(ValidateError::MissingPackageJson {
+                    package: dep_id.package().to_string(),
+                });
+            };
+            if task_definition.persistent && task_has_command(self, package_graph, dep_id) {
+                let (span, text) = self
+                    .task_locations()
+                    .get(dep_id)
+                    .map(|spanned| spanned.span_and_shared_text("turbo.json"))
+                    .unwrap_or_else(|| (None, NamedSource::new("", Arc::<str>::from(""))));
+
+                return Err(ValidateError::DependencyOnPersistentTask {
+                    persistent_task: dep_id.to_string(),
+                    dependant: task_id.to_string(),
+                    span,
+                    text,
+                });
+            }
         }
+
+        // check if the package for the task defines an executable native task
+        let package_name = PackageName::from(task_id.package().to_string());
+        let Some(_context) = package_graph.package_task_context(&package_name) else {
+            return Err(ValidateError::MissingPackageJson {
+                package: task_id.package().to_string(),
+            });
+        };
+
+        let package_has_task = task_has_command(self, package_graph, task_id);
+
+        let task_is_persistent = self
+            .task_definition(task_id)
+            .is_some_and(|task_def| task_def.persistent);
+
+        Ok(task_is_persistent && package_has_task)
     }
 }
 
@@ -224,25 +344,55 @@ impl Engine<Built, TaskDefinition> {
 fn validate_interactive(
     engine: &Engine<Built, TaskDefinition>,
     ui_mode: UIMode,
-) -> Vec<ValidateError> {
+    validation_errors: &mut ValidationErrors,
+) {
     // If experimental_ui is being used, then we don't need check for interactive
     // tasks
     if matches!(ui_mode, UIMode::Tui) {
-        return Vec::new();
+        return;
     }
-    engine
-        .task_definitions()
-        .iter()
-        .filter_map(|(task, definition)| {
-            if definition.interactive {
-                Some(ValidateError::InteractiveNeedsUI {
-                    task: task.to_string(),
-                })
-            } else {
-                None
+    let remaining = validation_errors.remaining_slots();
+    if remaining == 0 {
+        if engine
+            .task_definitions()
+            .values()
+            .any(|def| def.interactive)
+        {
+            validation_errors.mark_truncated();
+        }
+        return;
+    }
+
+    // Retain the lexicographically smallest interactive task IDs so capped
+    // diagnostics do not depend on HashMap iteration order.
+    let mut smallest = BinaryHeap::with_capacity(remaining.min(engine.task_definitions().len()));
+    let mut overflowed = false;
+    for (task, definition) in engine.task_definitions() {
+        if !definition.interactive {
+            continue;
+        }
+        if smallest.len() < remaining {
+            smallest.push(task);
+        } else {
+            overflowed = true;
+            if smallest.peek().is_some_and(|largest| task < *largest) {
+                smallest.pop();
+                smallest.push(task);
             }
-        })
-        .collect()
+        }
+    }
+
+    for task in smallest.into_sorted_vec() {
+        let error = ValidateError::InteractiveNeedsUI {
+            task: task.to_string(),
+        };
+        if !validation_errors.push(error) {
+            return;
+        }
+    }
+    if overflowed {
+        validation_errors.mark_truncated();
+    }
 }
 
 #[cfg(test)]
@@ -252,9 +402,11 @@ mod test {
     use turbopath::AbsoluteSystemPath;
     use turborepo_errors::Spanned;
     use turborepo_repository::{
+        bootstrap::Registry,
         discovery::{DiscoveryResponse, PackageDiscovery, WorkspaceData},
         package_graph::PackageGraph,
         package_json::PackageJson,
+        toolchain::ToolchainId,
     };
 
     use super::*;
@@ -374,7 +526,7 @@ mod test {
             .with_package_discovery(DummyDiscovery(
                 turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
             ))
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();
@@ -635,5 +787,238 @@ mod test {
         .unwrap();
 
         engine.validate(&graph, 10, UIMode::Stream, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn validation_shares_source_and_caps_persistent_dependency_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+
+        let source: Arc<str> = Arc::from(format!(
+            r#"{{"tasks":{{"dev":{{"persistent":true}},"pad":"{}"}}}}"#,
+            "x".repeat(64 * 1024)
+        ));
+        let dev = TaskId::new("a", "dev");
+        let dev_idx = engine.get_index(&dev);
+        engine.add_definition(
+            dev.clone(),
+            TaskDefinition {
+                persistent: true,
+                ..Default::default()
+            },
+        );
+        engine.add_task_location(
+            dev.clone(),
+            Spanned::new(())
+                .with_path(Arc::from("turbo.json"))
+                .with_range(10..15)
+                .with_text(Arc::clone(&source)),
+        );
+        engine.connect_to_root(&dev);
+
+        for i in 0..(MAX_VALIDATION_ERRORS + 20) {
+            let task = TaskId::from_static("a".to_string(), format!("task_{i:03}"));
+            let task_idx = engine.get_index(&task);
+            engine.add_definition(task, TaskDefinition::default());
+            engine.task_graph_mut().add_edge(task_idx, dev_idx, ());
+        }
+        let engine = engine.seal();
+
+        let graph = PackageGraph::builder(
+            AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
+            PackageJson::default(),
+        )
+        .with_package_discovery(DummyDiscovery(
+            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
+        ))
+        .build()
+        .await
+        .unwrap();
+
+        let errors = engine
+            .validate(&graph, 10, UIMode::Stream, false)
+            .expect_err("persistent dependencies should be rejected");
+
+        let shown = MAX_VALIDATION_ERRORS;
+        assert_eq!(errors.len(), shown + 1);
+        assert_eq!(
+            errors.last(),
+            Some(&ValidateError::AdditionalErrorsOmitted { shown })
+        );
+        assert_eq!(
+            errors.last().unwrap().to_string(),
+            format!("Additional validation errors omitted (showing first {shown}).")
+        );
+
+        let retained = &errors[..shown];
+        assert!(retained.windows(2).all(|pair| pair[0] <= pair[1]));
+        for error in retained {
+            let ValidateError::DependencyOnPersistentTask {
+                persistent_task,
+                span,
+                text,
+                ..
+            } = error
+            else {
+                panic!("expected DependencyOnPersistentTask, got {error:?}");
+            };
+            assert_eq!(persistent_task, "a#dev");
+            assert_eq!(*span, Some((10..15).into()));
+            assert_eq!(text.name(), "turbo.json");
+            assert!(Arc::ptr_eq(&source, text.inner()));
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_does_not_truncate_at_exact_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+
+        let dev = TaskId::new("a", "dev");
+        let dev_idx = engine.get_index(&dev);
+        engine.add_definition(
+            dev.clone(),
+            TaskDefinition {
+                persistent: true,
+                ..Default::default()
+            },
+        );
+        engine.connect_to_root(&dev);
+
+        for i in 0..MAX_VALIDATION_ERRORS {
+            let task = TaskId::from_static("a".to_string(), format!("task_{i:03}"));
+            let task_idx = engine.get_index(&task);
+            engine.add_definition(task, TaskDefinition::default());
+            engine.task_graph_mut().add_edge(task_idx, dev_idx, ());
+        }
+        let engine = engine.seal();
+
+        let graph = PackageGraph::builder(
+            AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
+            PackageJson::default(),
+        )
+        .with_package_discovery(DummyDiscovery(
+            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
+        ))
+        .build()
+        .await
+        .unwrap();
+
+        let errors = engine
+            .validate(&graph, 10, UIMode::Stream, false)
+            .expect_err("persistent dependencies should be rejected");
+
+        assert_eq!(errors.len(), MAX_VALIDATION_ERRORS);
+        for error in &errors {
+            let is_omitted = matches!(error, ValidateError::AdditionalErrorsOmitted { .. });
+            assert!(!is_omitted);
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_caps_aggregate_error_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+
+        let source: Arc<str> = Arc::from(r#"{"tasks":{"dev":{"persistent":true}}}"#);
+        let dev = TaskId::new("a", "dev");
+        let dev_idx = engine.get_index(&dev);
+        engine.add_definition(
+            dev.clone(),
+            TaskDefinition {
+                persistent: true,
+                ..Default::default()
+            },
+        );
+        engine.add_task_location(
+            dev.clone(),
+            Spanned::new(())
+                .with_path(Arc::from("turbo.json"))
+                .with_range(10..15)
+                .with_text(Arc::clone(&source)),
+        );
+        engine.connect_to_root(&dev);
+
+        for i in 0..3 {
+            let task = TaskId::from_static("a".to_string(), format!("task_{i}"));
+            let task_idx = engine.get_index(&task);
+            engine.add_definition(task, TaskDefinition::default());
+            engine.task_graph_mut().add_edge(task_idx, dev_idx, ());
+        }
+        let engine = engine.seal();
+
+        let graph = PackageGraph::builder(
+            AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
+            PackageJson::default(),
+        )
+        .with_package_discovery(DummyDiscovery(
+            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
+        ))
+        .build()
+        .await
+        .unwrap();
+
+        // Each error owns "a#dev" (5) + "a#task_N" (8) + "turbo.json" (10) = 23
+        // bytes, so a 32-byte budget retains the first error and omits the
+        // rest.
+        let errors = engine
+            .validate_with_limits(&graph, 10, UIMode::Stream, false, 10, 32)
+            .expect_err("persistent dependencies should be rejected");
+
+        assert_eq!(errors.len(), 2);
+        let first = &errors[0];
+        let is_dep = matches!(first, ValidateError::DependencyOnPersistentTask { .. });
+        assert!(is_dep);
+        assert_eq!(
+            errors[1],
+            ValidateError::AdditionalErrorsOmitted { shown: 1 }
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_caps_interactive_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+
+        for i in 0..(MAX_VALIDATION_ERRORS + 10) {
+            let task = TaskId::from_static("a".to_string(), format!("interactive_{i:03}"));
+            engine.get_index(&task);
+            engine.add_definition(
+                task,
+                TaskDefinition {
+                    interactive: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let engine = engine.seal();
+
+        let graph = PackageGraph::builder(
+            AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
+            PackageJson::default(),
+        )
+        .with_package_discovery(DummyDiscovery(
+            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
+        ))
+        .build()
+        .await
+        .unwrap();
+
+        let errors = engine
+            .validate(&graph, 100, UIMode::Stream, true)
+            .expect_err("interactive tasks without tui should be rejected");
+
+        let shown = MAX_VALIDATION_ERRORS;
+        let expected: Vec<ValidateError> = (0..shown)
+            .map(|i| ValidateError::InteractiveNeedsUI {
+                task: format!("a#interactive_{i:03}"),
+            })
+            .collect();
+        assert_eq!(errors.len(), shown + 1);
+        assert_eq!(&errors[..shown], expected.as_slice());
+        assert_eq!(
+            errors.last(),
+            Some(&ValidateError::AdditionalErrorsOmitted { shown })
+        );
     }
 }

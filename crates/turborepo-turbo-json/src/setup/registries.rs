@@ -6,7 +6,7 @@
 //! unique, and every `from` in `setup.additionalTools` names a declared
 //! registry, so leaving `"aqua"` out blocks it.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use biome_deserialize::{
     Deserializable, DeserializableValue, DeserializationDiagnostic, VisitableType,
@@ -21,6 +21,7 @@ use crate::error::Error;
 
 /// The name of the registry built into `turbo`.
 pub const BUILTIN_REGISTRY: &str = "aqua";
+const MAX_REGISTRIES: usize = 64;
 
 /// The registry built into `turbo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
@@ -117,10 +118,17 @@ pub fn registry_package(source: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) fn validate(raw: &[Spanned<RawSetupRegistry>]) -> Result<Vec<SetupRegistry>, Error> {
-    let mut registries: Vec<SetupRegistry> = Vec::new();
+    if let Some(excess) = raw.get(MAX_REGISTRIES) {
+        let reason = format!("`setup.registries` declares at most {MAX_REGISTRIES} registries");
+        return Err(invalid(excess, reason));
+    }
+    let mut registries = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::with_capacity(raw.len());
     for entry in raw {
-        let (registry, declared_at) = match entry.as_inner() {
-            RawSetupRegistry::Builtin(BuiltinRegistry::Aqua) => (SetupRegistry::Aqua, entry.to(())),
+        let (registry, name, declared_at) = match entry.as_inner() {
+            RawSetupRegistry::Builtin(BuiltinRegistry::Aqua) => {
+                (SetupRegistry::Aqua, BUILTIN_REGISTRY, entry.to(()))
+            }
             RawSetupRegistry::Declaration(RawSetupRegistryDeclaration { name, path }) => {
                 if name.as_str() == BUILTIN_REGISTRY {
                     let reason = "`aqua` names the built-in registry, which is declared as the \
@@ -147,11 +155,10 @@ pub(super) fn validate(raw: &[Spanned<RawSetupRegistry>]) -> Result<Vec<SetupReg
                     name: name.as_inner().clone(),
                     path: path.as_inner().clone(),
                 };
-                (registry, name.to(()))
+                (registry, name.as_str(), name.to(()))
             }
         };
-        let name = registry.name();
-        if registries.iter().any(|other| other.name() == name) {
+        if !seen.insert(name) {
             let reason = format!("the registry {name:?} is declared more than once");
             return Err(invalid(&declared_at, reason));
         }

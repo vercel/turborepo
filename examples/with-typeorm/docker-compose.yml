@@ -4,10 +4,13 @@ services:
     container_name: turborepo_mysql
     restart: always
     ports:
-      - 3306:3306
+      - "127.0.0.1:3306:3306"
     environment:
-      MYSQL_DATABASE: root
-      MYSQL_ALLOW_EMPTY_PASSWORD: 1
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-turborepo}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in your environment or .env file}"
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_USER: "${MYSQL_USER:-turborepo}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in your environment or .env file}"
     volumes:
       - database:/var/lib/mysql
 

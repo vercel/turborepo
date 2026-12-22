@@ -73,6 +73,15 @@ impl Relationship {
         relationship
     }
 
+    pub(crate) fn qualify_target(&mut self, names: &std::collections::HashMap<String, String>) {
+        if let RelationshipTarget::Internal(target) = &mut self.target
+            && let Some(identity) = names.get(target)
+        {
+            let declared = std::mem::replace(target, identity.clone());
+            self.declaration_alias.get_or_insert(declared);
+        }
+    }
+
     pub fn declaration_name(&self) -> &str {
         self.declaration_alias
             .as_deref()

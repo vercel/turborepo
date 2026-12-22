@@ -9,7 +9,6 @@
 //! finds from its own image path, so a hard link in the managed bin could not
 //! start. Windows exports a batch launcher that runs the interpreter in
 //! place instead, from a dot directory that uv's install-directory scan skips.
-
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -313,6 +312,7 @@ impl PreparedPython {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn compile_command(installation: &Path, interpreter: &str, stdlib: &str) -> Command {
     let mut command = Command::new(installation.join(interpreter));
     command

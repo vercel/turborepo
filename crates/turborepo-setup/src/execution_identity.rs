@@ -9,7 +9,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use turborepo_platform::{Architecture, OperatingSystem, Platform as HostPlatform};
 
-use crate::lock::{Artifact, Format, Installation, Lock, Platform, additional};
+use crate::{
+    host_tools::HostTools,
+    lock::{Artifact, Format, Installation, Lock, Platform, additional},
+};
 
 pub const IDENTITY_DOMAIN: &str = "turborepo.setup.execution.v1";
 
@@ -160,6 +163,11 @@ pub enum SelectedInstallation {
     Bundled {
         owner: String,
     },
+    /// A host-provided runtime validated from `PATH`
+    /// (`TURBO_SETUP_HOST_TOOLS`). Its probed actual version is hashed into
+    /// [`ExecutionSnapshot::fingerprint`], never its machine-local
+    /// filesystem path.
+    Host,
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +197,18 @@ impl ExecutionSnapshot {
         context: ExecutionContext,
         selected_ids: &BTreeSet<String>,
     ) -> Result<Self, Error> {
-        Self::select_with(lock, context, selected_ids, None)
+        Self::select_with(lock, context, selected_ids, None, &HostTools::empty())
+    }
+
+    /// [`ExecutionSnapshot::select`], substituting any active host-provided
+    /// tools with their probed exact version and `kind: "host"` identity.
+    pub fn select_with_host(
+        lock: &Lock,
+        context: ExecutionContext,
+        selected_ids: &BTreeSet<String>,
+        host_tools: &HostTools,
+    ) -> Result<Self, Error> {
+        Self::select_with(lock, context, selected_ids, None, host_tools)
     }
 
     /// `select` for a clone-local `turbo setup --no-lock` selection. Nothing
@@ -201,7 +220,29 @@ impl ExecutionSnapshot {
         context: ExecutionContext,
         selected_ids: &BTreeSet<String>,
     ) -> Result<Self, Error> {
-        Self::select_with(selection, context, selected_ids, Some(CLONE_LOCAL))
+        Self::select_with(
+            selection,
+            context,
+            selected_ids,
+            Some(CLONE_LOCAL),
+            &HostTools::empty(),
+        )
+    }
+
+    /// [`ExecutionSnapshot::select_clone_local`] with host-provided tools.
+    pub fn select_clone_local_with_host(
+        selection: &Lock,
+        context: ExecutionContext,
+        selected_ids: &BTreeSet<String>,
+        host_tools: &HostTools,
+    ) -> Result<Self, Error> {
+        Self::select_with(
+            selection,
+            context,
+            selected_ids,
+            Some(CLONE_LOCAL),
+            host_tools,
+        )
     }
 
     fn select_with(
@@ -209,6 +250,7 @@ impl ExecutionSnapshot {
         context: ExecutionContext,
         selected_ids: &BTreeSet<String>,
         resolution: Option<&'static str>,
+        host_tools: &HostTools,
     ) -> Result<Self, Error> {
         if selected_ids.is_empty() {
             return Err(Error::EmptySelection);
@@ -227,36 +269,41 @@ impl ExecutionSnapshot {
             if !ADAPTERS.contains(&tool.adapter.as_str()) {
                 return Err(Error::UnsupportedAdapter);
             }
-            let installation = match &tool.installation {
-                Installation::Managed { artifacts } => {
-                    let (platform, parts) = artifacts
-                        .get_key_value(&context.artifact_platform)
-                        .or_else(|| artifacts.get_key_value(&Platform::Any))
-                        .ok_or(Error::MissingArtifacts)?;
-                    SelectedInstallation::Managed {
-                        platform: *platform,
-                        parts: parts
-                            .iter()
-                            .map(|(name, artifact)| {
-                                (name.clone(), SelectedArtifact::from(artifact))
-                            })
-                            .collect(),
+            let (version, installation) = if let Some(host) = host_tools.get(id) {
+                (host.version.clone(), SelectedInstallation::Host)
+            } else {
+                let installation = match &tool.installation {
+                    Installation::Managed { artifacts } => {
+                        let (platform, parts) = artifacts
+                            .get_key_value(&context.artifact_platform)
+                            .or_else(|| artifacts.get_key_value(&Platform::Any))
+                            .ok_or(Error::MissingArtifacts)?;
+                        SelectedInstallation::Managed {
+                            platform: *platform,
+                            parts: parts
+                                .iter()
+                                .map(|(name, artifact)| {
+                                    (name.clone(), SelectedArtifact::from(artifact))
+                                })
+                                .collect(),
+                        }
                     }
-                }
-                Installation::Bundled { owner } => {
-                    if !selected_ids.contains(owner) {
-                        return Err(Error::MissingOwner);
+                    Installation::Bundled { owner } => {
+                        if !selected_ids.contains(owner) {
+                            return Err(Error::MissingOwner);
+                        }
+                        SelectedInstallation::Bundled {
+                            owner: owner.clone(),
+                        }
                     }
-                    SelectedInstallation::Bundled {
-                        owner: owner.clone(),
-                    }
-                }
+                };
+                (tool.version.clone(), installation)
             };
             tools.insert(
                 id.clone(),
                 SelectedTool {
                     adapter: tool.adapter.clone(),
-                    version: tool.version.clone(),
+                    version,
                     options: semantic_options(tool),
                     installation,
                 },
@@ -288,6 +335,12 @@ impl ExecutionSnapshot {
     /// Selected from a `turbo setup --no-lock` record rather than turbo.lock.
     pub fn clone_local(&self) -> bool {
         self.resolution == Some(CLONE_LOCAL)
+    }
+    /// Whether any selected tool in this snapshot is host-provided.
+    pub fn has_host_tools(&self) -> bool {
+        self.tools
+            .values()
+            .any(|tool| matches!(tool.installation, SelectedInstallation::Host))
     }
     pub fn tools(&self) -> &BTreeMap<String, SelectedTool> {
         &self.tools
@@ -335,6 +388,7 @@ enum InstallationIdentity<'a> {
     Bundled {
         owner: &'a str,
     },
+    Host,
 }
 
 impl<'a> From<&'a SelectedTool> for ToolIdentity<'a> {
@@ -345,6 +399,7 @@ impl<'a> From<&'a SelectedTool> for ToolIdentity<'a> {
             // explicit execution context, regardless of the selector key.
             SelectedInstallation::Managed { parts, .. } => InstallationIdentity::Managed { parts },
             SelectedInstallation::Bundled { owner } => InstallationIdentity::Bundled { owner },
+            SelectedInstallation::Host => InstallationIdentity::Host,
         };
         Self {
             adapter: &tool.adapter,

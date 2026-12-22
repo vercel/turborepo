@@ -113,6 +113,16 @@ impl PackageKey {
             _ => None,
         }
     }
+
+    /// Returns true if this key is a valid top-level package name, either a
+    /// non-empty unscoped name or a `@scope/name` with both parts non-empty.
+    pub fn is_top_level(&self) -> bool {
+        match self {
+            Self::Simple(name) => !name.is_empty() && !name.starts_with('@'),
+            Self::Scoped { scope, name } => !scope.is_empty() && !name.is_empty(),
+            Self::Nested { .. } | Self::ScopedNested { .. } => false,
+        }
+    }
 }
 
 fn split_nested_key(s: &str) -> Option<(&str, &str)> {
@@ -482,6 +492,20 @@ mod tests {
         assert_eq!(key.name(), "core");
         assert_eq!(key.to_string(), "@babel/core");
         assert_eq!(key.parent(), None);
+        assert!(key.is_top_level());
+    }
+
+    #[test]
+    fn test_package_key_is_top_level() {
+        assert!(PackageKey::parse("lodash").is_top_level());
+        assert!(PackageKey::parse("@babel/core").is_top_level());
+        assert!(!PackageKey::parse("").is_top_level());
+        assert!(!PackageKey::parse("@").is_top_level());
+        assert!(!PackageKey::parse("@scope").is_top_level());
+        assert!(!PackageKey::parse("@scope/").is_top_level());
+        assert!(!PackageKey::parse("@/pkg").is_top_level());
+        assert!(!PackageKey::parse("parent/child").is_top_level());
+        assert!(!PackageKey::parse("@scope/a/b").is_top_level());
     }
 
     #[test]

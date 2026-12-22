@@ -1230,7 +1230,11 @@ fn join_relative(from: &str, spec: &str) -> Option<String> {
 /// manifest's directory (the root request). For a module mapper or alias edge
 /// the request is what the import was rewritten to. A candidate outside the
 /// package without any such specifier reached the manifest some other way: it
-/// counts as a root request.
+/// counts as a root request. That last rule does not apply to a task: its only
+/// manifest inputs are the configs its work reads, not requests of its own. A
+/// task whose specifier names the package is a toolchain consumer (a preload, a
+/// tool, a plugin): the specifier names the package as a whole, so any changed
+/// field that decides what a runtime loader of the package gets reaches it.
 fn resolution_seeds(
     engine: &Engine<'_, View<'_>>,
     path: &str,
@@ -1254,14 +1258,17 @@ fn resolution_seeds(
     let remaps_files = ["exports", "browser", "typesVersions"]
         .iter()
         .any(|f| old.get(f) != new.get(f));
+    // Whether a field that decides what a runtime loader of the package gets
+    // changed (`types` and its relatives reach only type resolution).
+    let runtime_changed = ["exports", "imports", "main", "module", "browser"]
+        .iter()
+        .any(|f| old.get(f) != new.get(f));
     let mut out = ResolutionSeeds {
         runtime: Vec::new(),
         types: Vec::new(),
     };
     for n in candidates {
-        if turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n)) {
-            continue;
-        }
+        let task = turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n));
         let from = g.path(n);
         let inside = dir.is_empty()
             || from
@@ -1317,7 +1324,8 @@ fn resolution_seeds(
                 None => requests.push((request, type_only)),
             }
         }
-        if requests.is_empty() && !inside {
+        let requested = !requests.is_empty();
+        if requests.is_empty() && !inside && !task {
             requests.push((".".to_owned(), false));
         }
         let (mut runtime, mut types) = (false, false);
@@ -1335,6 +1343,15 @@ fn resolution_seeds(
             } else if o.any() {
                 types = true;
             }
+        }
+        if task {
+            // A task's edge names its toolchain package, not the entry of it the
+            // task loads: any runtime resolution change of the manifest can change
+            // what the task runs. Its work does not type-check through the package.
+            if requested && runtime_changed && crate::exportsdiff::runtime_changed(old, new)? {
+                out.runtime.push(n);
+            }
+            continue;
         }
         if runtime {
             out.runtime.push(n);

@@ -301,7 +301,9 @@ pub async fn save(
         .map_err(|e| format!("cannot pack the graph: {e}"))?;
     let anchor = AbsoluteSystemPathBuf::try_from(out.as_path()).map_err(|e| e.to_string())?;
     let files = vec![AnchoredSystemPathBuf::from_raw(FILE).map_err(|e| e.to_string())?];
-    let put = cache.put(anchor, key, files, duration_ms).await;
+    // `turbo trace` runs without capturing Git state, so the graph entry
+    // records none.
+    let put = cache.put(anchor, key, files, duration_ms, None, None).await;
     let written = match put {
         Ok(()) => cache.wait().await,
         Err(e) => Err(e),

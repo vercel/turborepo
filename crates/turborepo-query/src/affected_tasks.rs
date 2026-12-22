@@ -48,12 +48,16 @@ pub struct AffectedTask {
 ///    change (lockfile, global dep, missing git ref), every task in the engine
 ///    is returned immediately with the corresponding reason.
 ///
-/// 2. **Direct input matching**: Each task's `inputs` globs are checked against
+/// 2. **Resolution fallback**: A changed file the global hash covers as a
+///    conservative external-resolution fallback — the root manifest of a
+///    workspace without a readable lockfile — affects every task.
+///
+/// 3. **Direct input matching**: Each task's `inputs` globs are checked against
 ///    the changed files. Packages whose lockfile-derived external dependency
 ///    closure changed seed their own tasks directly, even when no package-local
 ///    file changed.
 ///
-/// 3. **Graph propagation**: BFS from directly affected tasks through the task
+/// 4. **Graph propagation**: BFS from directly affected tasks through the task
 ///    dependency graph in O(V + E). If task A depends on task B and B is
 ///    affected, A is marked affected with a `DependencyTaskChanged` reason.
 pub fn calculate_affected_tasks(
@@ -137,6 +141,27 @@ pub(crate) fn calculate_affected_tasks_with_packages(
 
     // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
+
+    // A resolution fallback input is a global hash input: without a readable
+    // lockfile the root manifest stands in for external resolution, so its
+    // change moves every task hash even though no lockfile path changed.
+    if let Some(fallback) = run
+        .repo_context()
+        .pkg_dep_graph()
+        .changed_external_resolution_fallback(&changed_files.files)
+    {
+        let file_path = fallback.to_string();
+        return Ok(run
+            .task_ids()
+            .into_iter()
+            .map(|task_id| AffectedTask {
+                task_id,
+                reason: TaskChangeReason::GlobalFileChanged {
+                    file_path: file_path.clone(),
+                },
+            })
+            .collect());
+    }
 
     // Phase 1: Direct task affectedness — check each task's inputs against
     // changed files. The run side owns the engine-specific matching and returns
@@ -248,18 +273,21 @@ mod tests {
     use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
     use turborepo_query_api::{AffectedPackagesError, BoundariesFuture};
     use turborepo_repository::{
-        change_mapper::{AllPackageChangeReason, PackageInclusionReason},
+        change_mapper::{
+            AllPackageChangeReason, ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents,
+            PackageChanges, PackageInclusionReason,
+        },
         discovery::{DiscoveryResponse, PackageDiscovery},
-        package_graph::{PackageGraph, PackageName},
+        package_graph::{ExternalDependencyChange, PackageGraph, PackageName, WorkspacePackage},
         package_json::PackageJson,
         package_manager::PackageManager,
     };
     use turborepo_run_context::RepoContext;
     use turborepo_scm::SCM;
+    use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
     use turborepo_turbo_json::TurboJson;
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
-    use turborepo_ui::ColorConfig;
 
     use super::*;
     use crate::{Package, QueryRun};
@@ -293,6 +321,13 @@ mod tests {
             };
             pkgs.insert(path, pkg);
         }
+        // A lockfile that parses keeps external resolution exact, so the root
+        // manifest is not a global-hash fallback.
+        std::fs::write(
+            repo_root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
         PackageGraph::builder(repo_root, PackageJson::default())
             .with_package_discovery(MockDiscovery)
             .with_package_jsons(Some(pkgs))
@@ -449,6 +484,15 @@ mod tests {
                 .collect()
         }
 
+        fn collect_task_dependents(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
+            let task_ids = task_ids.iter().map(engine_task_id).collect();
+            self.engine
+                .collect_task_dependents(&task_ids)
+                .iter()
+                .map(query_task_id)
+                .collect()
+        }
+
         fn calculate_affected_packages(
             &self,
             base: Option<String>,
@@ -591,9 +635,9 @@ mod tests {
             use turborepo_repository::{
                 external_resolution::{
                     ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-                    GO_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
+                    PackageResolution, ResolutionCompleteness,
                 },
-                go::{GoModule, native_tasks_for_module, native_tasks_for_workspace},
+                go::{self, GoModule, native_tasks_for_module, native_tasks_for_workspace},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, ToolchainId, WorkspaceRoot},
             };
@@ -621,7 +665,6 @@ mod tests {
                     .map(|module| {
                         DiscoveredPackage::package(
                             Some(module.module_path.rsplit('/').next().unwrap().to_string()),
-                            PackageJson::default(),
                             module.manifest_path.clone(),
                         )
                         .with_native_relationships(module.relationships.clone())
@@ -631,7 +674,6 @@ mod tests {
                 packages.push(
                     DiscoveredPackage::aggregate(
                         "go-workspace".to_string(),
-                        PackageJson::default(),
                         root.join_component("go.work"),
                     )
                     .with_native_relationships(vec![
@@ -649,7 +691,7 @@ mod tests {
                 let members = ["api", "lib", "go-workspace"];
                 Ok(
                     discovered.with_external_resolution(ExternalResolutionDomain::new(
-                        GO_RESOLUTION_DOMAIN.clone(),
+                        go::RESOLUTION_DOMAIN.clone(),
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.into_iter().map(str::to_string),
@@ -899,6 +941,191 @@ mod tests {
         let result: serde_json::Value = serde_json::from_str(&result.result_json).unwrap();
         assert!(result.get("errors").is_none(), "{result}");
         result["data"].clone()
+    }
+
+    async fn task_paths_run(root: &AbsoluteSystemPath) -> Arc<MockQueryRun> {
+        use turborepo_errors::Spanned;
+        use turborepo_types::ExperimentalCIConfig;
+
+        let packages = ["web", "api", "real"]
+            .into_iter()
+            .map(|name| {
+                let mut pkg = PackageJson {
+                    name: Some(Spanned::new(name.to_string())),
+                    ..Default::default()
+                };
+                if name == "real" {
+                    pkg.scripts.insert(
+                        "deployment".to_string(),
+                        Spanned::new("vercel deploy".to_string()),
+                    );
+                }
+                (
+                    root.join_components(&["packages", name, "package.json"]),
+                    pkg,
+                )
+            })
+            .collect();
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(packages))
+            .build()
+            .await
+            .unwrap();
+        let check = TaskDefinition {
+            experimental_ci: Some(ExperimentalCIConfig::Enabled(true)),
+            command: Some(TaskCommandOverride::Argv(vec![
+                "run".into(),
+                "check".into(),
+            ])),
+            ..Default::default()
+        };
+        let web = TaskId::new("web", "check");
+        let api = TaskId::new("api", "check");
+        let prepare = TaskId::new("web", "prepare");
+        let build = TaskId::new("web", "build");
+        let web_deploy = TaskId::new("web", "deployment");
+        let api_deploy = TaskId::new("api", "deployment");
+        let real = TaskId::new("real", "deployment");
+        let engine = make_engine_with_edges(
+            &[
+                (web.clone(), check.clone()),
+                (prepare.clone(), TaskDefinition::default()),
+                (web_deploy.clone(), TaskDefinition::default()),
+                (real.clone(), TaskDefinition::default()),
+                (
+                    build.clone(),
+                    TaskDefinition {
+                        command: Some(TaskCommandOverride::Argv(vec!["build".into()])),
+                        ..Default::default()
+                    },
+                ),
+                (api_deploy.clone(), TaskDefinition::default()),
+                (api.clone(), check),
+            ],
+            &[
+                (web.clone(), prepare.clone()),
+                (web.clone(), api_deploy.clone()),
+                (web.clone(), build.clone()),
+                (web, real),
+                (api, prepare.clone()),
+                (prepare.clone(), web_deploy.clone()),
+                (prepare, api_deploy),
+                (web_deploy, build),
+            ],
+        );
+        Arc::new(MockQueryRun {
+            engine,
+            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            affected_packages: HashMap::new(),
+            changed_files: HashSet::new(),
+            recorded_calls: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn task_paths_keep_shared_non_ci_steps_and_prune_only_path_edges() {
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let data = query_data(task_paths_run(root).await, r#"{
+            tasks(filter: {equal: {field: EXPERIMENTAL_CI, value: true}}) {
+                length items { fullName directDependencies { items { fullName } } }
+                withDependencies { length items { fullName } }
+                scripts: withDependencies(filter: {equal: {field: COMMAND, value: "vercel deploy"}}) {
+                    length items { fullName }
+                }
+                pathsTo(filter: {and: [
+                    {equal: {field: NAME, value: "deployment"}},
+                    {equal: {field: COMMAND, value: null}}
+                ]}) { length items { fullName directDependencies { items { fullName } } } }
+            }
+            package(name: "web") {
+                tasks(filter: {equal: {field: NAME, value: "check"}}) {
+                    items { fullName directDependencies { items { fullName } } }
+                }
+            }
+            affectedTasks { length }
+        }"#).await;
+        let tasks = &data["tasks"];
+        let node = |name: &str, deps: &[&str]| {
+            let items = deps
+                .iter()
+                .map(|dep| json!({"fullName": dep}))
+                .collect::<Vec<_>>();
+            json!({"fullName": name, "directDependencies": {"items": items}})
+        };
+        let web = node(
+            "web#check",
+            &[
+                "api#deployment",
+                "real#deployment",
+                "web#build",
+                "web#prepare",
+            ],
+        );
+        assert_eq!(tasks["length"], 2);
+        assert_eq!(
+            tasks["items"],
+            json!([node("api#check", &["web#prepare"]), web])
+        );
+        assert_eq!(data["package"]["tasks"]["items"], json!([web]));
+        assert_eq!(data["affectedTasks"]["length"], 0);
+        assert_eq!(
+            tasks["withDependencies"],
+            json!({"length": 7, "items": [
+                {"fullName": "api#check"}, {"fullName": "api#deployment"},
+                {"fullName": "real#deployment"}, {"fullName": "web#build"},
+                {"fullName": "web#check"}, {"fullName": "web#deployment"},
+                {"fullName": "web#prepare"}
+            ]})
+        );
+        assert_eq!(
+            tasks["scripts"],
+            json!({"length": 1, "items": [{"fullName": "real#deployment"}]})
+        );
+        assert_eq!(
+            tasks["pathsTo"],
+            json!({"length": 5, "items": [
+                node("api#check", &["web#prepare"]),
+                node("api#deployment", &[]),
+                node("web#check", &["api#deployment", "web#prepare"]),
+                node("web#deployment", &[]),
+                node("web#prepare", &["api#deployment", "web#deployment"])
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn task_paths_include_self_and_return_empty_for_missing_or_unreachable_endpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let data = query_data(task_paths_run(root).await, r#"{
+            tasks(filter: {equal: {field: FULL_NAME, value: "api#check"}}) {
+                same: pathsTo(filter: {equal: {field: COMMAND, value: "run check"}}) {
+                    length items { fullName directDependencies { length } }
+                }
+                missing: pathsTo(filter: {equal: {field: NAME, value: "missing"}}) { length items { fullName } }
+                unreachable: pathsTo(filter: {equal: {field: FULL_NAME, value: "web#check"}}) { length items { fullName } }
+            }
+            empty: tasks(filter: {equal: {field: NAME, value: "missing"}}) {
+                pathsTo(filter: {}) { length items { fullName } }
+            }
+        }"#).await;
+        assert_eq!(
+            data["tasks"]["same"],
+            serde_json::json!({"length": 1, "items": [
+                {"fullName": "api#check", "directDependencies": {"length": 0}}
+            ]})
+        );
+        for result in [
+            &data["tasks"]["missing"],
+            &data["tasks"]["unreachable"],
+            &data["empty"]["pathsTo"],
+        ] {
+            assert_eq!(result, &serde_json::json!({"length": 0, "items": []}));
+        }
     }
 
     async fn tagged_query_run(root: &AbsoluteSystemPath) -> Arc<MockQueryRun> {
@@ -1381,6 +1608,92 @@ mod tests {
         assert_eq!(data["affectedTasks"]["length"], 0);
     }
 
+    /// One workspace with many configured tasks and one long script nothing
+    /// asks for. Representing each affected task used to rebuild and clone the
+    /// workspace's whole script table, so the cost grew with tasks × script
+    /// bytes. This listing took 29.3 s before the table stopped being rebuilt
+    /// per task, and 0.12 s after.
+    #[tokio::test]
+    async fn affected_tasks_query_does_not_rebuild_the_script_table() {
+        const TASKS: usize = 4_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut scripts = std::collections::BTreeMap::from([(
+            "unused".to_string(),
+            turborepo_errors::Spanned::new("x".repeat(1024 * 1024)),
+        )]);
+        for index in 0..TASKS {
+            scripts.insert(
+                format!("task{index:05}"),
+                turborepo_errors::Spanned::new("echo hi".to_string()),
+            );
+        }
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(HashMap::from([(
+                root.join_components(&["packages", "app", "package.json"]),
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    scripts,
+                    ..Default::default()
+                },
+            )])))
+            .build()
+            .await
+            .unwrap();
+        let definition = TaskDefinition {
+            command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+            ..Default::default()
+        };
+        let tasks = (0..TASKS)
+            .map(|index| {
+                (
+                    TaskId::from_static("app".to_string(), format!("task{index:05}")),
+                    definition.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            engine: make_engine(&tasks),
+            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            affected_packages: HashMap::from([(
+                PackageName::from("app"),
+                PackageInclusionReason::FileChanged {
+                    file: AnchoredSystemPathBuf::from_raw("packages/app/src/index.ts").unwrap(),
+                },
+            )]),
+            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+                "packages/app/src/index.ts",
+            )
+            .unwrap()]),
+            recorded_calls: Default::default(),
+        });
+
+        let started = std::time::Instant::now();
+        let data = query_data(
+            run.clone(),
+            "{ affectedTasks { length items { fullName } } }",
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(data["affectedTasks"]["length"], TASKS);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "listing {TASKS} affected tasks took {elapsed:?}"
+        );
+
+        let script = query_data(
+            run,
+            r#"{ affectedTasks(tasks: ["task00007"]) { items { fullName script } } }"#,
+        )
+        .await;
+        assert_eq!(
+            script["affectedTasks"]["items"],
+            serde_json::json!([{"fullName": "app#task00007", "script": "echo hi"}])
+        );
+    }
+
     #[tokio::test]
     async fn affected_tasks_query_preserves_global_dependency_reason() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1598,7 +1911,7 @@ mod tests {
             recorded_calls: Default::default(),
         });
         let package = Package::new(run, PackageName::from("app")).unwrap();
-        assert!(package.get_tasks().is_empty());
+        assert_eq!(package.get_script("build"), None);
         assert_eq!(
             package.get_task_names().into_iter().collect::<Vec<_>>(),
             ["build", "check", "local-command"]
@@ -1666,17 +1979,9 @@ mod tests {
                         .root
                         .join_components(&path.split('/').collect::<Vec<_>>());
                     let package = if kind == CargoPackageKind::Workspace {
-                        DiscoveredPackage::aggregate(
-                            name.to_string(),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::aggregate(name.to_string(), manifest)
                     } else {
-                        DiscoveredPackage::package(
-                            Some(name.to_string()),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::package(Some(name.to_string()), manifest)
                     };
                     package
                         .with_native_relationships(Vec::new())
@@ -2223,6 +2528,103 @@ mod tests {
         );
     }
 
+    /// A lockfile invalidation must survive a file change in the same package.
+    /// A package carries one inclusion reason, and task-level affectedness
+    /// seeds a package's tasks from the lockfile reason, so a file outside the
+    /// task's inputs must not swallow the dependency invalidation.
+    #[tokio::test]
+    async fn lockfile_change_survives_a_file_change_in_the_same_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a", "lib-b"]).await;
+
+        let a_typecheck = TaskId::new("lib-a", "typecheck");
+        let b_typecheck = TaskId::new("lib-b", "typecheck");
+
+        let engine = make_engine(&[
+            (a_typecheck.clone(), TaskDefinition::default()),
+            (
+                b_typecheck.clone(),
+                TaskDefinition {
+                    inputs: TaskInputs {
+                        globs: vec!["src/**".to_string()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        // lib-b's only changed file is outside lib-b#typecheck's inputs, so only
+        // the lockfile invalidation can select the task.
+        let changed_files: HashSet<AnchoredSystemPathBuf> =
+            ["packages/lib-b/README.md", "pnpm-lock.yaml"]
+                .iter()
+                .map(|file| AnchoredSystemPathBuf::from_raw(*file).unwrap())
+                .collect();
+
+        let package_changes = ChangeMapper::new(
+            &pkg_graph,
+            vec![],
+            GlobalDepsPackageChangeMapper::new(&pkg_graph, std::iter::empty::<&str>()).unwrap(),
+        )
+        .changed_packages(
+            changed_files.clone(),
+            LockfileContents::Resolved(vec![ExternalDependencyChange {
+                package: WorkspacePackage {
+                    name: PackageName::from("lib-b"),
+                    path: AnchoredSystemPathBuf::from_raw("packages/lib-b").unwrap(),
+                },
+                added: Vec::new(),
+                removed: Vec::new(),
+            }]),
+        )
+        .unwrap();
+        let PackageChanges::Some(changed_packages) = package_changes else {
+            panic!("expected a scoped change set, got {package_changes:?}");
+        };
+        let affected_packages: HashMap<PackageName, PackageInclusionReason> = changed_packages
+            .into_iter()
+            .map(|(package, reason)| (package.name, reason))
+            .collect();
+        assert!(
+            matches!(
+                affected_packages.get(&PackageName::from("lib-b")),
+                Some(PackageInclusionReason::LockfileChanged { .. })
+            ),
+            "lib-b must keep the lockfile reason: {affected_packages:?}"
+        );
+
+        let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            affected_packages,
+            changed_files,
+        });
+
+        let result = calculate_affected_tasks(&mock, None, None).unwrap();
+        let affected: HashMap<_, _> = result
+            .into_iter()
+            .map(|task| (task.task_id, task.reason))
+            .collect();
+
+        assert_eq!(
+            affected.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([query_task_id(&b_typecheck)]),
+            "lib-b#typecheck must stay affected by the lockfile change alone"
+        );
+        assert!(
+            matches!(
+                affected.get(&query_task_id(&b_typecheck)),
+                Some(TaskChangeReason::PackageDependencyChanged { package_name })
+                    if package_name == "lib-b"
+            ),
+            "expected package dependency reason, got {:?}",
+            affected.get(&query_task_id(&b_typecheck))
+        );
+    }
+
     #[tokio::test]
     async fn invalid_input_glob_conservatively_changes_all_tasks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2302,7 +2704,6 @@ mod tests {
             Box::pin(async move {
                 let root = DiscoveredPackage::aggregate(
                     "acme".into(),
-                    PackageJson::default(),
                     self.root.join_component("pyproject.toml"),
                 )
                 .with_native_relationships(vec![])
@@ -2329,7 +2730,6 @@ mod tests {
                 ]);
                 let app = DiscoveredPackage::package(
                     Some("py-app".into()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "py-app", "pyproject.toml"]),
                 )
@@ -2360,7 +2760,6 @@ mod tests {
                 ]);
                 let lib = DiscoveredPackage::package(
                     Some("py-lib".into()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "py-lib", "pyproject.toml"]),
                 )

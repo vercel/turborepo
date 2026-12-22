@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 /// Configuration for telemetry.
 ///
 /// This module is responsible for reading and writing the telemetry

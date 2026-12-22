@@ -6,7 +6,12 @@
 //! `requirements*.txt`):
 //!
 //! - the importers it governs are the first-party packages below its directory
-//!   that no deeper lockfile of the same ecosystem governs;
+//!   that no deeper lockfile of the same ecosystem governs. Boundaries come
+//!   from the resolution model graph construction uses (a JS lockfile only at
+//!   the repository root; every `Cargo.lock` and `go.mod`/`go.sum`), not from
+//!   every lockfile-shaped path in the change set. A nested JS lockfile is
+//!   ignored and does not narrow the root lockfile. A change whose governance
+//!   is not that model is workspace-wide and stays a file change;
 //! - with the old contents (`--since <rev>`, through `git show`), the old and
 //!   new lockfiles are parsed and diffed; every package in
 //!   `affected_packages().closure_changed` (its own identity or anything in its
@@ -741,6 +746,20 @@ fn under(dir: &str, root: &str) -> bool {
     dir.is_empty() || root == dir || root.starts_with(&format!("{dir}/"))
 }
 
+/// Whether `path` is a lockfile graph construction actually resolves.
+///
+/// JS lockfiles are read only at the repository root (`load_lockfile`). A
+/// nested `yarn.lock` (empty, comment-only, or otherwise) is ignored and must
+/// not become a boundary. Cargo and Go load every lockfile the walk finds.
+fn governing_boundary(path: &str) -> bool {
+    let (dir, name) = split(path);
+    match ecosystem(name) {
+        Some("npm") => dir.is_empty(),
+        Some("crates" | "go") => true,
+        _ => false,
+    }
+}
+
 fn canon(eco: &str, name: &str) -> String {
     if eco == "pypi" {
         name.to_ascii_lowercase().replace(['_', '.'], "-")
@@ -838,11 +857,15 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
     let mut lock_dirs: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     let lockfiles = g.manifest().lockfiles.iter().map(|l| l.path.as_str());
     for p in lockfiles.chain(changes.iter().map(|c| c.path.as_str())) {
+        if !governing_boundary(p) {
+            continue;
+        }
         let (dir, name) = split(p);
         if let Some(eco) = ecosystem(name) {
             lock_dirs.entry(eco).or_default().insert(dir.to_owned());
         }
     }
+    let all_first: Vec<PackageId> = first.iter().map(|(_, p)| *p).collect();
     let governed = |eco: &str, dir: &str| -> Vec<PackageId> {
         let deeper: Vec<&String> = lock_dirs
             .get(eco)
@@ -864,6 +887,32 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
     for c in changes {
         let (dir, name) = split(&c.path);
         let Some(eco) = ecosystem(name) else { continue };
+        if !governing_boundary(&c.path) {
+            // Not a lockfile the package manager resolves. Do not narrow the
+            // root scope (already excluded from `lock_dirs`). Governance is
+            // uncertain, so every package of this ecosystem changes for every
+            // importer and the file stays a change.
+            let mut n = 0usize;
+            for ((e, _), list) in &ext {
+                if e != eco {
+                    continue;
+                }
+                for (_, p) in list {
+                    n += 1;
+                    fx.packages.push(PackageChange {
+                        package: *p,
+                        importers: all_first.clone(),
+                        source: c.path.clone(),
+                        reason: "lockfile changed, governance uncertain",
+                    });
+                }
+            }
+            fx.notes.push(format!(
+                "{}: not a governing lockfile: all {n} {eco} package(s) changed for every importer",
+                c.path
+            ));
+            continue;
+        }
         if eco == "npm" {
             js_lock_changed = true;
         }
@@ -1094,5 +1143,53 @@ mod tests {
         assert_eq!(eco_of("pypi:requests"), ("pypi", "requests"));
         assert_eq!(eco_of("@scope/x"), ("npm", "@scope/x"));
         assert_eq!(canon("pypi", "Foo_Bar.baz"), "foo-bar-baz");
+    }
+
+    #[test]
+    fn nested_yarn_lock_does_not_narrow_root() {
+        // An empty or comment-only nested yarn.lock is not a boundary. A root
+        // Yarn dependency update still governs importers under that directory.
+        let paths = [
+            "yarn.lock",
+            "apps/web/yarn.lock",
+            "apps/docs/yarn.lock",
+            "services/api/Cargo.lock",
+            "go.sum",
+        ];
+        assert!(governing_boundary("yarn.lock"));
+        assert!(!governing_boundary("apps/web/yarn.lock"));
+        assert!(governing_boundary("services/api/Cargo.lock"));
+        assert!(governing_boundary("go.sum"));
+        let mut lock_dirs: std::collections::BTreeMap<
+            &'static str,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for p in paths {
+            if !governing_boundary(p) {
+                continue;
+            }
+            let (dir, name) = split(p);
+            lock_dirs
+                .entry(ecosystem(name).unwrap())
+                .or_default()
+                .insert(dir.to_owned());
+        }
+        let npm = lock_dirs.get("npm").unwrap();
+        assert!(npm.contains(""));
+        assert!(!npm.contains("apps/web"));
+        assert!(lock_dirs.get("crates").unwrap().contains("services/api"));
+        let roots = ["", "apps/web", "apps/docs", "services/api"];
+        let deeper: Vec<&String> = lock_dirs
+            .get("npm")
+            .into_iter()
+            .flatten()
+            .filter(|d| d.as_str() != "" && under("", d))
+            .collect();
+        let governed: Vec<&str> = roots
+            .iter()
+            .copied()
+            .filter(|r| under("", r) && !deeper.iter().any(|d| under(d, r)))
+            .collect();
+        assert_eq!(governed, ["", "apps/web", "apps/docs", "services/api"]);
     }
 }

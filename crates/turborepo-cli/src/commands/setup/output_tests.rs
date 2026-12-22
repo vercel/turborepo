@@ -1,7 +1,7 @@
 use std::{io::Write, time::Duration};
 
 use turborepo_repository::toolchain::ToolchainId;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 use super::*;
 
