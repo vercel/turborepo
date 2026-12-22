@@ -6,17 +6,10 @@ use ratatui::{
 };
 use turborepo_ghostty::TerminalWidget;
 
-use super::{PANE_LEFT_PADDING_WITH_SIDEBAR, TerminalOutput, app::LayoutSections};
+use super::{PANE_LEFT_PADDING_WITH_SIDEBAR, TerminalOutput, app::LayoutSections, keymap::hints};
 
-const EXIT_INTERACTIVE_HINT: &str = "Ctrl-z - Stop interacting";
-const ENTER_INTERACTIVE_HINT: &str = "i - Interact";
 const CANCEL_SELECTION: &str = "Hold Shift - Prevent copy";
 const COPIED_TO_CLIPBOARD: &str = "Copied to clipboard!";
-const HAS_SELECTION: &str = "c - Copy to clipboard | Click to unselect";
-const SCROLL_LOGS: &str = "u/d - Scroll logs";
-const PAGE_LOGS: &str = "U/D - Page logs";
-const JUMP_IN_LOGS: &str = "t/b - Jump to top/bottom";
-const TASK_LIST_HIDDEN: &str = "h - Show task list";
 
 pub struct TerminalPane<'a, W> {
     terminal_output: &'a mut TerminalOutput<W>,
@@ -47,54 +40,53 @@ impl<'a, W> TerminalPane<'a, W> {
         self.terminal_output.stdin.is_some()
     }
 
-    fn footer(&self) -> Line<'_> {
-        let format_messages = |messages: &[&str]| -> Line {
-            // Spaces are used to pad the footer text for aesthetics
-            let formatted_messages = format!("   {}", messages.join("   "));
-
-            Line::styled(
-                formatted_messages,
-                Style::default().add_modifier(Modifier::DIM),
-            )
-            .left_aligned()
-        };
-
+    fn footer(&self) -> Line<'static> {
         // Selection flows replace the usual key binds with the one relevant
         // message: how to prevent the copy while dragging, confirmation
         // right after a copy, and the options for a selection that was kept
         // by releasing with shift held.
         if self.terminal_output.is_selecting() {
-            return format_messages(&[CANCEL_SELECTION]);
+            return footer_line(&[CANCEL_SELECTION.to_owned()]);
         }
         if self.show_copied_notice {
-            return format_messages(&[COPIED_TO_CLIPBOARD]);
+            return footer_line(&[COPIED_TO_CLIPBOARD.to_owned()]);
         }
         if self.terminal_output.has_selection() {
-            return format_messages(&[HAS_SELECTION]);
+            return footer_line(&[hints::COPY_SELECTION.line()]);
         }
 
-        let build_message_vec = |footer_text: &[&str]| -> Line {
-            let mut messages = Vec::new();
-            messages.extend_from_slice(footer_text);
-
-            if !self.has_sidebar {
-                messages.push(TASK_LIST_HIDDEN);
-            }
-
-            format_messages(&messages)
+        let mut messages = match self.section {
+            LayoutSections::Pane => vec![hints::EXIT_INTERACTIVE.line()],
+            LayoutSections::TaskList if self.has_stdin() => vec![
+                hints::ENTER_INTERACTIVE.line(),
+                hints::SCROLL_LOGS.line(),
+                hints::PAGE_LOGS.line(),
+                hints::JUMP_LOGS.line(),
+            ],
+            LayoutSections::TaskList
+            | LayoutSections::Search { .. }
+            | LayoutSections::SearchLocked { .. } => vec![
+                hints::SCROLL_LOGS.line(),
+                hints::PAGE_LOGS.line(),
+                hints::JUMP_LOGS.line(),
+            ],
         };
 
-        match self.section {
-            LayoutSections::Pane => build_message_vec(&[EXIT_INTERACTIVE_HINT]),
-            LayoutSections::TaskList if self.has_stdin() => {
-                build_message_vec(&[ENTER_INTERACTIVE_HINT, SCROLL_LOGS, PAGE_LOGS, JUMP_IN_LOGS])
-            }
-            LayoutSections::TaskList => build_message_vec(&[SCROLL_LOGS, PAGE_LOGS, JUMP_IN_LOGS]),
-            LayoutSections::Search { .. } | LayoutSections::SearchLocked { .. } => {
-                build_message_vec(&[SCROLL_LOGS, PAGE_LOGS, JUMP_IN_LOGS])
-            }
+        if !self.has_sidebar {
+            messages.push(hints::TASK_LIST.line());
         }
+
+        footer_line(&messages)
     }
+}
+
+/// Spaces are used to pad the footer text for aesthetics
+fn footer_line(messages: &[String]) -> Line<'static> {
+    Line::styled(
+        format!("   {}", messages.join("   ")),
+        Style::default().add_modifier(Modifier::DIM),
+    )
+    .left_aligned()
 }
 
 impl<W> Widget for &mut TerminalPane<'_, W> {
@@ -143,6 +135,55 @@ impl<W> TerminalPane<'_, W> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::tui::{
+        event::{Event, StreamScope},
+        keymap::bound_hint_events,
+    };
+
+    #[test]
+    fn test_footer_hints_name_bound_keys() {
+        for hint in [
+            hints::EXIT_INTERACTIVE.line(),
+            hints::ENTER_INTERACTIVE.line(),
+            hints::COPY_SELECTION.line(),
+            hints::SCROLL_LOGS.line(),
+            hints::PAGE_LOGS.line(),
+            hints::JUMP_LOGS.line(),
+            hints::TASK_LIST.line(),
+        ] {
+            assert!(
+                !bound_hint_events(&hint).is_empty(),
+                "no key labels in {hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_task_list_hint_matches_sidebar_binding() {
+        let events = bound_hint_events(&hints::TASK_LIST.line());
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], Event::ToggleSidebar));
+
+        let stream = bound_hint_events("h - Show selected task logs");
+        assert!(matches!(
+            stream[0],
+            Event::ToggleStream {
+                scope: StreamScope::SelectedTask
+            }
+        ));
+    }
+
+    #[test]
+    fn test_footer_hidden_task_list_hint() {
+        let mut term: TerminalOutput<Vec<u8>> =
+            TerminalOutput::new(16, 16, None, 2048).expect("terminal output");
+        let pane = TerminalPane::new(&mut term, "foo", &LayoutSections::TaskList, false, false);
+        assert_eq!(
+            String::from(pane.footer()),
+            "   u/d - Scroll logs   Shift+u/Shift+d - Page logs   t/b - Jump to top/bottom   \
+             Shift+h - Show task list"
+        );
+    }
 
     #[test]
     fn test_footer_interactive() {
@@ -151,7 +192,8 @@ mod test {
         let pane = TerminalPane::new(&mut term, "foo", &LayoutSections::TaskList, true, false);
         assert_eq!(
             String::from(pane.footer()),
-            "   i - Interact   u/d - Scroll logs   U/D - Page logs   t/b - Jump to top/bottom"
+            "   i - Interact   u/d - Scroll logs   Shift+u/Shift+d - Page logs   t/b - Jump to \
+             top/bottom"
         );
     }
 
@@ -162,7 +204,7 @@ mod test {
         let pane = TerminalPane::new(&mut term, "foo", &LayoutSections::TaskList, true, false);
         assert_eq!(
             String::from(pane.footer()),
-            "   u/d - Scroll logs   U/D - Page logs   t/b - Jump to top/bottom"
+            "   u/d - Scroll logs   Shift+u/Shift+d - Page logs   t/b - Jump to top/bottom"
         );
     }
 

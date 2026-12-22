@@ -66,6 +66,8 @@ uv packages come in two types:
 
 Both package types can be used as targets for [`--filter`](/docs/reference/run#--filter-string) and [`affected`](/docs/reference/run#--affected) calculations.
 
+If other languages share the name `vercel-blob`, `vercel-blob#test` selects all matching tasks. Use [`--filter=python:vercel-blob`](/docs/reference/run#filtering-by-toolchain) or `python:vercel-blob#test` to select only the Python project.
+
 ## Built-in tasks
 
 Turborepo natively registers tasks that are common to all uv workspaces.

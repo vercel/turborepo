@@ -195,9 +195,12 @@ const HOISTING_TRANSFORMERS: &[&str] = &["babel-jest", "ts-jest", "@swc/jest"];
 /// The transformer `next/jest` configures (SWC with the jest option).
 const NEXT_JEST_TRANSFORMER: &str = "next/dist/build/swc/jest-transformer";
 
-/// File names a transform of test code applies to.
-const CODE_SAMPLES: &[&str] = &[
-    "/r/a.js", "/r/a.jsx", "/r/a.ts", "/r/a.tsx", "/r/a.cjs", "/r/a.cts",
+/// Extensions Jest treats as code. A transform pattern is irrelevant to code
+/// only when its shape forces every match to end in some other extension. A
+/// finite sample of paths is not that proof: a filename or directory pattern
+/// misses every sample and still transforms a test.
+const CODE_EXTS: &[&str] = &[
+    "cjs", "cjsx", "cts", "ctsx", "js", "jsx", "mjs", "mjsx", "mts", "mtsx", "ts", "tsx",
 ];
 
 fn hoists(request: &str) -> bool {
@@ -268,7 +271,294 @@ fn wrapper_hoists(file: &Path) -> bool {
             return false;
         }
     }
-    found
+    found && exports_delegate(&src, file)
+}
+
+/// Extensions a pattern requires at the end of every match, when that is the
+/// only way it can match. `None` when the shape is not a proof.
+fn terminal_extensions(pattern: &str) -> Option<Vec<String>> {
+    let p = pattern.trim().strip_suffix('$')?;
+    let p = p.strip_prefix('^').unwrap_or(p);
+    let p = p
+        .strip_prefix(".*")
+        .or_else(|| p.strip_prefix(".+"))
+        .unwrap_or(p);
+    let rest = p.strip_prefix("\\.")?;
+    let inner = if let Some(inner) = rest.strip_prefix("(?:").and_then(|s| s.strip_suffix(')')) {
+        inner
+    } else if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        inner
+    } else if rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Some(vec![rest.to_string()]);
+    } else {
+        return None;
+    };
+    if inner.contains(['(', ')', '*', '+', '?', '{', '\\', '.', '[', ']']) {
+        return None;
+    }
+    let exts: Vec<String> = inner.split('|').map(str::to_string).collect();
+    if exts
+        .iter()
+        .any(|e| e.is_empty() || !e.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    Some(exts)
+}
+
+/// Whether `pattern` cannot match a code file. Unsupported regexes and every
+/// shape that is not an end-anchored non-code extension are not a proof.
+fn proven_irrelevant_to_code(pattern: &str) -> bool {
+    let re = crate::JsRegex::new(pattern.to_string(), "");
+    if !re.is_supported() {
+        return false;
+    }
+    let Some(exts) = terminal_extensions(pattern) else {
+        return false;
+    };
+    !exts.is_empty() && exts.iter().all(|e| !CODE_EXTS.contains(&e.as_str()))
+}
+
+/// Names a hoisting transformer exports as the processor Jest calls.
+const PROCESSOR_EXPORTS: &[&str] = &["createTransformer", "process", "processAsync"];
+
+/// Whether `src` exports a processor that is a direct use of a hoisting
+/// transformer, not a function that may return the source unchanged.
+///
+/// A binding or `require` of the transformer, re-exported as the module or as
+/// `createTransformer` / `process` / `processAsync`, is direct. A function or
+/// method body is not: a conditional `return src` is not visible as
+/// delegation. Anything else keeps the unreliable-mocks hazard.
+fn exports_delegate(src: &[u8], file: &Path) -> bool {
+    use turborepo_trace_lang_js::lexer::{Dialect, Lexer, TokKind, Token};
+
+    let mut lx = Lexer::new(src, Dialect::from_path(file));
+    let mut toks = Vec::new();
+    loop {
+        let t = lx.next_token();
+        if t.kind == TokKind::Eof || toks.len() > 50_000 {
+            break;
+        }
+        if t.kind != TokKind::TripleSlash {
+            toks.push(t);
+        }
+    }
+    let text = |t: &Token| std::str::from_utf8(t.text(src)).unwrap_or("").to_owned();
+    let lit = |t: &Token| {
+        t.literal_content(src)
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .map(str::to_owned)
+    };
+    let is_hoist_lit = |t: &Token| lit(t).is_some_and(|s| hoists(&s));
+
+    /// A local name bound to a hoisting transformer, or to one of its processor
+    /// exports.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Bind {
+        Module,
+        Method(&'static str),
+    }
+    let mut binds: Vec<(String, Bind)> = Vec::new();
+    let bind_of = |binds: &[(String, Bind)], name: &str| {
+        binds.iter().find(|(n, _)| n == name).map(|(_, b)| *b)
+    };
+
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].depth != 0 {
+            i += 1;
+            continue;
+        }
+        // `const { createTransformer } = require('babel-jest')` and
+        // `const babel = require('babel-jest')`.
+        if text(&toks[i]) == "const" || text(&toks[i]) == "let" || text(&toks[i]) == "var" {
+            if toks.get(i + 1).is_some_and(|t| t.kind == TokKind::LBrace) {
+                let mut k = i + 2;
+                let mut names: Vec<(String, &'static str)> = Vec::new();
+                let mut ok = true;
+                while k < toks.len() && toks[k].kind != TokKind::RBrace {
+                    if toks[k].kind == TokKind::Comma {
+                        k += 1;
+                        continue;
+                    }
+                    if toks[k].kind != TokKind::Ident {
+                        ok = false;
+                        break;
+                    }
+                    let exported = text(&toks[k]);
+                    let local = if toks.get(k + 1).is_some_and(|t| t.kind == TokKind::Colon)
+                        && toks.get(k + 2).is_some_and(|t| t.kind == TokKind::Ident)
+                    {
+                        let local = text(&toks[k + 2]).to_owned();
+                        k += 3;
+                        local
+                    } else {
+                        let local = exported.to_owned();
+                        k += 1;
+                        local
+                    };
+                    if let Some(method) = PROCESSOR_EXPORTS.iter().copied().find(|m| *m == exported)
+                    {
+                        names.push((local, method));
+                    } else {
+                        ok = false;
+                    }
+                }
+                if ok
+                    && toks.get(k).is_some_and(|t| t.kind == TokKind::RBrace)
+                    && toks.get(k + 1).is_some_and(|t| t.kind == TokKind::Assign)
+                    && text(&toks.get(k + 2).copied().unwrap_or(toks[i])) == "require"
+                    && toks.get(k + 3).is_some_and(|t| t.kind == TokKind::LParen)
+                    && toks.get(k + 4).is_some_and(&is_hoist_lit)
+                    && toks.get(k + 5).is_some_and(|t| t.kind == TokKind::RParen)
+                {
+                    for (local, method) in names {
+                        binds.push((local, Bind::Method(method)));
+                    }
+                }
+            } else if toks.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident)
+                && toks.get(i + 2).is_some_and(|t| t.kind == TokKind::Assign)
+                && text(&toks.get(i + 3).copied().unwrap_or(toks[i])) == "require"
+                && toks.get(i + 4).is_some_and(|t| t.kind == TokKind::LParen)
+                && toks.get(i + 5).is_some_and(&is_hoist_lit)
+                && toks.get(i + 6).is_some_and(|t| t.kind == TokKind::RParen)
+                && !toks.get(i + 7).is_some_and(|t| t.kind == TokKind::Dot)
+            {
+                binds.push((text(&toks[i + 1]).to_owned(), Bind::Module));
+            }
+        }
+        i += 1;
+    }
+
+    /// A direct processor value starting at `j`: a hoisting `require`, a member
+    /// of one, or a binding of one. Not a function body.
+    fn direct(
+        toks: &[Token],
+        j: usize,
+        text: &impl Fn(&Token) -> String,
+        is_hoist_lit: &impl Fn(&Token) -> bool,
+        binds: &[(String, Bind)],
+        bind_of: &impl Fn(&[(String, Bind)], &str) -> Option<Bind>,
+    ) -> Option<usize> {
+        let t = toks.get(j)?;
+        if t.kind == TokKind::Ident
+            && text(t) == "require"
+            && toks.get(j + 1)?.kind == TokKind::LParen
+        {
+            if !is_hoist_lit(toks.get(j + 2)?) || toks.get(j + 3)?.kind != TokKind::RParen {
+                return None;
+            }
+            let mut end = j + 4;
+            if toks.get(end).is_some_and(|d| d.kind == TokKind::Dot)
+                && toks.get(end + 1).is_some_and(|m| m.kind == TokKind::Ident)
+            {
+                let member = text(&toks[end + 1]);
+                if member != "default" && !PROCESSOR_EXPORTS.contains(&member.as_str()) {
+                    return None;
+                }
+                end += 2;
+            }
+            if toks.get(end).is_some_and(|p| p.kind == TokKind::LParen) {
+                return None;
+            }
+            return Some(end);
+        }
+        if t.kind == TokKind::Ident {
+            match bind_of(binds, text(t).as_str())? {
+                Bind::Module | Bind::Method(_) => {
+                    if toks.get(j + 1).is_some_and(|d| d.kind == TokKind::Dot) {
+                        let member = text(toks.get(j + 2)?);
+                        if member != "default" && !PROCESSOR_EXPORTS.contains(&member.as_str()) {
+                            return None;
+                        }
+                        if toks.get(j + 3).is_some_and(|p| p.kind == TokKind::LParen) {
+                            return None;
+                        }
+                        return Some(j + 3);
+                    }
+                    return Some(j + 1);
+                }
+            }
+        }
+        None
+    }
+
+    let mut exported = false;
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].depth != 0 {
+            i += 1;
+            continue;
+        }
+        let assigns = (text(&toks[i]) == "module"
+            && toks.get(i + 1).is_some_and(|t| t.kind == TokKind::Dot)
+            && text(&toks.get(i + 2).copied().unwrap_or(toks[i])) == "exports"
+            && toks.get(i + 3).is_some_and(|t| t.kind == TokKind::Assign))
+        .then_some(i + 4);
+        let assigns = assigns.or_else(|| {
+            (text(&toks[i]) == "export"
+                && text(&toks.get(i + 1).copied().unwrap_or(toks[i])) == "default")
+                .then_some(i + 2)
+        });
+        let Some(j) = assigns else {
+            i += 1;
+            continue;
+        };
+        let Some(t) = toks.get(j) else {
+            return false;
+        };
+        if t.kind == TokKind::LBrace {
+            let mut k = j + 1;
+            let mut any = false;
+            while k < toks.len() && toks[k].kind != TokKind::RBrace {
+                if toks[k].kind == TokKind::Comma {
+                    k += 1;
+                    continue;
+                }
+                if toks[k].kind != TokKind::Ident {
+                    return false;
+                }
+                let key = text(&toks[k]);
+                if !PROCESSOR_EXPORTS.contains(&key.as_str()) {
+                    return false;
+                }
+                if toks.get(k + 1).is_some_and(|n| {
+                    n.kind == TokKind::LParen
+                        || n.kind == TokKind::Colon
+                            && toks
+                                .get(k + 2)
+                                .is_some_and(|f| text(f) == "function" || f.kind == TokKind::LParen)
+                }) {
+                    return false;
+                }
+                if toks.get(k + 1).is_some_and(|n| n.kind == TokKind::Colon) {
+                    let Some(end) = direct(&toks, k + 2, &text, &is_hoist_lit, &binds, &bind_of)
+                    else {
+                        return false;
+                    };
+                    k = end;
+                } else {
+                    match bind_of(&binds, key.as_str()) {
+                        Some(Bind::Method(m)) if m == key => {}
+                        Some(Bind::Module) => {}
+                        _ => return false,
+                    }
+                    k += 1;
+                }
+                any = true;
+            }
+            if !any {
+                return false;
+            }
+            exported = true;
+        } else if direct(&toks, j, &text, &is_hoist_lit, &binds, &bind_of).is_some() {
+            exported = true;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    exported
 }
 
 /// Why the jest `transform` table `tv` of a project with root `root` may leave
@@ -276,8 +566,9 @@ fn wrapper_hoists(file: &Path) -> bool {
 /// transformer known to hoist them (a package of [`HOISTING_TRANSFORMERS`], or
 /// a file of the repository that only wraps one, [`wrapper_hoists`]), or a
 /// table that is not fully known. `None` for no table (jest's default is
-/// `babel-jest`) and for a table of known transformers; entries whose pattern
-/// matches no code file (style and asset stubs) do not count.
+/// `babel-jest`) and for a table of known transformers; a pattern counts unless
+/// it is proven not to match a code file (a style or asset stub). A pattern
+/// that misses a sample path still counts.
 pub fn transform_keeps_mocks(tv: Option<&ConfigVal>, root: &Path) -> Option<String> {
     for alt in tv.map(ConfigVal::alternatives).unwrap_or_default() {
         match alt {
@@ -287,8 +578,7 @@ pub fn transform_keeps_mocks(tv: Option<&ConfigVal>, root: &Path) -> Option<Stri
                     return Some("the transform table is not fully known".into());
                 }
                 for (pattern, v) in &o.entries {
-                    let re = crate::JsRegex::new(pattern.clone(), "");
-                    if re.is_supported() && !CODE_SAMPLES.iter().any(|s| re.is_match(s)) {
+                    if proven_irrelevant_to_code(pattern) {
                         continue;
                     }
                     for a in v.alternatives() {
@@ -676,11 +966,26 @@ mod tests {
             "module.exports = require('./other');\nrequire('@swc/jest');\n",
         )
         .unwrap();
+        std::fs::write(
+            d.path().join("pass.cjs"),
+            "const babel = require('babel-jest');\nmodule.exports = { process(src) { return src; \
+             } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("cond.cjs"),
+            "const babel = require('babel-jest');\nmodule.exports = { process(src, filename) { if \
+             (filename.endsWith('.skip.js')) return src; return babel.process(src, filename); } \
+             };\n",
+        )
+        .unwrap();
         for (file, ok) in [
             ("<rootDir>/wrap.cjs", true),
             ("<rootDir>/own.cjs", false),
             ("<rootDir>/rel.cjs", false),
             ("<rootDir>/missing.cjs", false),
+            ("<rootDir>/pass.cjs", false),
+            ("<rootDir>/cond.cjs", false),
         ] {
             assert_eq!(
                 transform_keeps_mocks(Some(&table(&[(code, s(file))])), d.path()).is_none(),
@@ -701,6 +1006,67 @@ mod tests {
             o.open = Some("...spread".into());
         }
         assert!(transform_keeps_mocks(Some(&open), Path::new("/repo")).is_some());
+        // A filename or directory pattern is not skipped because it misses a sample
+        // path. A non-hoisting transformer on it is a hazard. An extension stub is not.
+        for (pattern, hazard) in [
+            (r"special\.test\.js$", true),
+            (r"/fixtures/.*\.js$", true),
+            (r"\.(css|svg)$", false),
+        ] {
+            assert_eq!(
+                transform_keeps_mocks(Some(&table(&[(pattern, s("<rootDir>/own.cjs"))])), d.path())
+                    .is_some(),
+                hazard,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn bracket_access_of_the_real_module_undoes_a_replacement() {
+        let d = project();
+        for src in [
+            "import { m } from './m';\njest.mock('./m', () => \
+             ({}));\njest['requireActual']('./m');\n",
+            "jest.mock('./m', () => ({}));\njest[\"requireActual\"]('./m');\n",
+            "jest.mock('./m', () => ({}));\njest['unmock']('./m');\n",
+        ] {
+            let t = inputs(d.path(), src, true);
+            assert!(t.replaced.is_empty(), "{src}: {:?}", t.replaced);
+            assert_eq!(names(d.path(), t.loaded_real.clone()), ["m.ts"], "{src}");
+        }
+        let file = d.path().join("a.test.ts");
+        let mut out = TestInputs::default();
+        mock_inputs(
+            None,
+            "vitest",
+            &file,
+            &scan(
+                "import { m } from './m';\nvi.mock('./m', () => \
+                 ({}));\nvi['importActual']('./m');\n"
+                    .as_bytes(),
+                Dialect::TS,
+            ),
+            true,
+            &SimpleResolver {
+                extensions: vec!["ts".into()],
+            },
+            &mut out,
+        );
+        assert!(out.replaced.is_empty(), "{:?}", out.replaced);
+        assert_eq!(names(d.path(), out.loaded_real.clone()), ["m.ts"]);
+        // A computed key that is not a mock API is a hazard. The replacement does not
+        // hold.
+        let t = inputs(
+            d.path(),
+            "jest.mock('./m', () => ({}));\njest[name]('./m');\n",
+            true,
+        );
+        assert!(
+            !t.mock_hazards.is_empty(),
+            "unrecognized computed access must be a hazard, got {:?}",
+            t.mock_hazards
+        );
     }
 
     #[test]

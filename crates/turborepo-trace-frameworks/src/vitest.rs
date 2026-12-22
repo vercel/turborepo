@@ -28,7 +28,11 @@
 //!   `vi.importActual`, `vi.importMock`, `@vitest-environment`, default
 //!   snapshot paths.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_lang_js::{
@@ -163,13 +167,18 @@ impl Framework for Vitest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(w) = fsx::first_existing(d, WORKSPACE_NAMES) {
                 out.push(w);
             } else if let Some(c) = fsx::first_existing(d, CONFIG_NAMES) {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 
@@ -273,14 +282,118 @@ pub fn env_request(e: &str) -> Option<String> {
     })
 }
 
+/// Loads of one top-level [`load_config`], shared by the recursive project
+/// walk.
+struct LoadSession {
+    /// Configs whose expansion finished, including a cycle or a budget stop.
+    done: std::collections::HashMap<PathBuf, FrameworkInputs>,
+    loads: usize,
+    projects: usize,
+    exceeded: bool,
+}
+
+const MAX_VITEST_LOADS: usize = 8_192;
+const MAX_VITEST_PROJECTS: usize = 32_768;
+
+thread_local! {
+    static VITEST_LOAD: RefCell<Option<LoadSession>> = const { RefCell::new(None) };
+}
+
+fn budget_stop(path: &Path) -> FrameworkInputs {
+    FrameworkInputs {
+        framework: "vitest",
+        config_file: Some(path.to_path_buf()),
+        uncertainties: vec![FrameworkUncertainty {
+            kind: UncertaintyKind::PatternTooBroad,
+            file: path.to_path_buf(),
+            line: 0,
+            field: Some("projects".into()),
+            detail: "vitest project list exceeded the expansion budget".into(),
+        }],
+        ..FrameworkInputs::default()
+    }
+}
+
 /// Loads a vitest/vite config or workspace file.
 pub fn load_config(path: &Path) -> FrameworkInputs {
-    // A config that its own list of projects names (`projects: ['.']`, a glob that
-    // matches its directory) is, as that project, its options without the list.
-    match jsconfig::listing_projects(path, || load_with(path, true)) {
+    let top = VITEST_LOAD.with(|s| s.borrow().is_none());
+    if top {
+        VITEST_LOAD.with(|s| {
+            *s.borrow_mut() = Some(LoadSession {
+                done: std::collections::HashMap::new(),
+                loads: 0,
+                projects: 0,
+                exceeded: false,
+            });
+        });
+    }
+    let out = load_config_memo(path);
+    if top {
+        VITEST_LOAD.with(|s| *s.borrow_mut() = None);
+    }
+    out
+}
+
+fn load_config_memo(path: &Path) -> FrameworkInputs {
+    let key = fsx::realpath(path).unwrap_or_else(|| path.to_path_buf());
+    if let Some(hit) = VITEST_LOAD.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|session| session.done.get(&key).cloned())
+    }) {
+        return hit;
+    }
+    let exceeded = VITEST_LOAD.with(|s| {
+        s.borrow_mut().as_mut().is_some_and(|session| {
+            session.loads = session.loads.saturating_add(1);
+            session.exceeded || session.loads > MAX_VITEST_LOADS
+        })
+    });
+    if exceeded {
+        VITEST_LOAD.with(|s| {
+            if let Some(session) = s.borrow_mut().as_mut() {
+                session.exceeded = true;
+            }
+        });
+        let stop = budget_stop(&key);
+        VITEST_LOAD.with(|s| {
+            if let Some(session) = s.borrow_mut().as_mut() {
+                session.done.insert(key, stop.clone());
+            }
+        });
+        return stop;
+    }
+    let inputs = match jsconfig::listing_projects(path, || load_with(path, true)) {
         Some(inputs) => inputs,
         None => load_with(path, false),
+    };
+    let over = VITEST_LOAD.with(|s| {
+        s.borrow_mut().as_mut().is_some_and(|session| {
+            session.projects = session.projects.saturating_add(inputs.projects.len());
+            session.exceeded || session.projects > MAX_VITEST_PROJECTS
+        })
+    });
+    if over {
+        VITEST_LOAD.with(|s| {
+            if let Some(session) = s.borrow_mut().as_mut() {
+                session.exceeded = true;
+            }
+        });
+        let mut stop = budget_stop(&key);
+        stop.uncertainties.extend(inputs.uncertainties);
+        VITEST_LOAD.with(|s| {
+            if let Some(session) = s.borrow_mut().as_mut() {
+                session.done.insert(key, stop.clone());
+            }
+        });
+        return stop;
     }
+    VITEST_LOAD.with(|s| {
+        if let Some(session) = s.borrow_mut().as_mut() {
+            session.done.insert(key, inputs.clone());
+        }
+    });
+    inputs
 }
 
 /// [`load_config`]; `lists`: whether the config's list of projects is followed.
@@ -376,6 +489,8 @@ fn workspace_projects(
         }
     };
     let mut negated: Vec<String> = Vec::new();
+    let mut seen_refs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_ids: HashSet<(Option<PathBuf>, PathBuf)> = HashSet::new();
     for it in &items {
         if let Some(s) = it.as_str()
             && let Some(neg) = s.strip_prefix('!')
@@ -391,6 +506,9 @@ fn workspace_projects(
                     continue;
                 }
                 let abs = fsx::join(dir, s);
+                if !seen_refs.insert(abs.clone()) {
+                    continue;
+                }
                 let mut paths = if is_glob(s) {
                     // tinyglobby (fast-glob before it) follows links. (A link to a
                     // directory that the pattern itself names is a project for vitest 2
@@ -409,6 +527,16 @@ fn workspace_projects(
                         .any(|n| crate::pattern::glob_matches(n, &p.to_string_lossy()))
                 });
                 for p in paths {
+                    if VITEST_LOAD
+                        .with(|s| s.borrow().as_ref().is_some_and(|session| session.exceeded))
+                    {
+                        r.report(
+                            field,
+                            UncertaintyKind::PatternTooBroad,
+                            "vitest project list exceeded the expansion budget".into(),
+                        );
+                        return out;
+                    }
                     let cfg_path = if p.fx_is_dir() {
                         fsx::first_existing(&p, CONFIG_NAMES)
                     } else if p.fx_is_file() && is_config_like(&p) {
@@ -429,7 +557,7 @@ fn workspace_projects(
                     for pr in &mut projects {
                         add_parent_files(pr, loaded);
                     }
-                    out.extend(projects);
+                    push_projects(&mut out, projects, r.file.as_path(), &mut seen_ids);
                 }
             }
             ConfigVal::Obj(_) => {
@@ -477,17 +605,61 @@ fn workspace_projects(
                 }
                 combined.uncertainties.extend(extra.uncertainties);
                 let mut pr = Reader::new(cfg, r.file.clone(), r.src);
-                out.push(build_project(
-                    &mut pr,
-                    Some(&r.file.clone()),
-                    dir,
-                    &combined,
-                ));
+                push_projects(
+                    &mut out,
+                    vec![build_project(
+                        &mut pr,
+                        Some(r.file.as_path()),
+                        dir,
+                        &combined,
+                    )],
+                    r.file.as_path(),
+                    &mut seen_ids,
+                );
             }
             other => r.report_unknown(field, other),
         }
+        if VITEST_LOAD.with(|s| {
+            s.borrow_mut().as_mut().is_some_and(|session| {
+                session.projects = session.projects.max(out.len());
+                session.projects > MAX_VITEST_PROJECTS
+            })
+        }) {
+            r.report(
+                field,
+                UncertaintyKind::PatternTooBroad,
+                "vitest project list exceeded the expansion budget".into(),
+            );
+            VITEST_LOAD.with(|s| {
+                if let Some(session) = s.borrow_mut().as_mut() {
+                    session.exceeded = true;
+                }
+            });
+            break;
+        }
     }
     out
+}
+
+/// Drops a later project with the same config file and root. An inline project
+/// keeps the listing file as its config, so two inline projects in one file
+/// stay.
+fn push_projects(
+    out: &mut Vec<Project>,
+    projects: Vec<Project>,
+    listing: &Path,
+    seen: &mut HashSet<(Option<PathBuf>, PathBuf)>,
+) {
+    for pr in projects {
+        let inline = pr.config_file.as_deref() == Some(listing);
+        if !inline {
+            let id = (pr.config_file.clone(), pr.root_dir.clone());
+            if !seen.insert(id) {
+                continue;
+            }
+        }
+        out.push(pr);
+    }
 }
 
 fn is_config_like(p: &Path) -> bool {
@@ -866,5 +1038,48 @@ fn build_project(
         mocks,
         snapshots,
         uncertainties: unc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_project_references_are_one_project() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("vitest.config.ts"),
+            "export default { test: { name: 'child' } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: { projects: ['./pkg', './pkg', './pkg/vitest.config.ts'] } \
+             };\n",
+        )
+        .unwrap();
+        let inputs = load_config(&root.join("vitest.config.ts"));
+        let names: Vec<_> = inputs.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["child"]);
+        assert_eq!(
+            inputs
+                .projects
+                .iter()
+                .filter(|p| p.config_file.as_deref() == Some(pkg.join("vitest.config.ts").as_path()))
+                .count(),
+            1
+        );
+        assert!(
+            inputs
+                .uncertainties
+                .iter()
+                .all(|u| !u.detail.contains("budget")),
+            "{:?}",
+            inputs.uncertainties
+        );
     }
 }

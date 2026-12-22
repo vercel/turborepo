@@ -60,6 +60,10 @@ pub struct TargetDecl {
     pub path: Option<String>,
     /// `test = false` disables the libtest harness for unit tests.
     pub test: Option<bool>,
+    /// `doctest = false` disables the doctests of a library target.
+    pub doctest: Option<bool>,
+    /// `crate-type = […]` (lib only; empty means Cargo's default `lib`).
+    pub crate_type: Vec<String>,
     /// `proc-macro = true` (lib only).
     pub proc_macro: bool,
     /// `required-features`.
@@ -114,7 +118,8 @@ pub struct CrateTarget {
     pub name: String,
     /// The crate root file (absolute, normalized).
     pub root: PathBuf,
-    /// Whether `cargo test` builds a test harness for it.
+    /// Whether `cargo test` runs tests of it: a test harness or, for a
+    /// library, its doctests.
     pub tested: bool,
     /// Features it requires.
     pub required_features: Vec<String>,
@@ -378,6 +383,16 @@ impl Manifest {
         };
         if let Some(root) = lib_path {
             let decl = self.lib.clone().unwrap_or_else(empty_decl);
+            // Cargo runs doctests for a library whose crate type is `lib`,
+            // `rlib`, or `proc-macro` (the default for a plain library and for
+            // a proc-macro library). `cdylib`, `staticlib`, and `dylib` have
+            // no doctests.
+            let doctestable = decl.proc_macro
+                || decl.crate_type.is_empty()
+                || decl
+                    .crate_type
+                    .iter()
+                    .any(|k| k == "lib" || k == "rlib" || k == "proc-macro");
             out.push(CrateTarget {
                 kind: TargetKind::Lib,
                 name: decl
@@ -386,7 +401,9 @@ impl Manifest {
                     .unwrap_or_else(|| crate_name.clone())
                     .replace('-', "_"),
                 root,
-                tested: decl.test.unwrap_or(true),
+                // `test` and `doctest` both default to true for a library:
+                // either makes `cargo test` run tests from its crate root.
+                tested: decl.test.unwrap_or(true) || (decl.doctest.unwrap_or(true) && doctestable),
                 required_features: Vec::new(),
                 proc_macro: decl.proc_macro,
             });
@@ -499,6 +516,8 @@ fn empty_decl() -> TargetDecl {
         name: None,
         path: None,
         test: None,
+        doctest: None,
+        crate_type: Vec::new(),
         proc_macro: false,
         required_features: Vec::new(),
     }
@@ -509,6 +528,18 @@ fn target_decl(t: &Table) -> TargetDecl {
         name: t.get("name").and_then(Value::as_str).map(str::to_owned),
         path: t.get("path").and_then(Value::as_str).map(str::to_owned),
         test: t.get("test").and_then(Value::as_bool),
+        doctest: t.get("doctest").and_then(Value::as_bool),
+        crate_type: t
+            .get("crate-type")
+            .or_else(|| t.get("crate_type"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         proc_macro: t
             .get("proc-macro")
             .or_else(|| t.get("proc_macro"))
@@ -632,14 +663,45 @@ pub fn member_glob_matches(pat: &str, rel: &str) -> bool {
             .all(|(a, b)| seg_matches(a.as_bytes(), b.as_bytes()))
 }
 
-fn seg_matches(p: &[u8], s: &[u8]) -> bool {
-    match (p.first(), s.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => seg_matches(&p[1..], s) || (!s.is_empty() && seg_matches(p, &s[1..])),
-        (Some(b'?'), Some(_)) => seg_matches(&p[1..], &s[1..]),
-        (Some(a), Some(b)) if a == b => seg_matches(&p[1..], &s[1..]),
-        _ => false,
+/// Cells filled while matching one segment. Past this, the segment is treated
+/// as a match so a member is not dropped because matching stopped.
+const MAX_GLOB_CELLS: usize = 100_000;
+
+/// `*` / `?` match of one path segment. Dynamic programming, so a run of stars
+/// cannot backtrack exponentially. A segment that would exceed
+/// [`MAX_GLOB_CELLS`] matches: excluding it would hide a workspace member.
+fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
+    if pat.len().saturating_mul(text.len().saturating_add(1)) > MAX_GLOB_CELLS {
+        return true;
     }
+    let mut prev = vec![false; text.len() + 1];
+    let mut cur = vec![false; text.len() + 1];
+    prev[0] = true;
+    let mut work = 0usize;
+    for &pc in pat {
+        cur.fill(false);
+        if pc == b'*' {
+            cur[0] = prev[0];
+            for j in 1..=text.len() {
+                work += 1;
+                if work > MAX_GLOB_CELLS {
+                    return true;
+                }
+                cur[j] = prev[j] || cur[j - 1];
+            }
+        } else {
+            for j in 1..=text.len() {
+                work += 1;
+                if work > MAX_GLOB_CELLS {
+                    return true;
+                }
+                let ok = pc == b'?' || pc == text[j - 1];
+                cur[j] = ok && prev[j - 1];
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[text.len()]
 }
 
 #[cfg(test)]
@@ -729,6 +791,11 @@ shared = { path = "crates/shared", features = ["y"], default-features = false }
         assert!(member_glob_matches("a", "a"));
         assert!(member_glob_matches("./a/", "a"));
         assert!(member_glob_matches("lang-?s", "lang-js"));
+        assert!(!member_glob_matches("crates/*a*b", "crates/aaaaaaaa"));
+        let stars = "*a".repeat(12) + "b";
+        let name = "a".repeat(24);
+        assert!(!member_glob_matches(&stars, &name));
+        assert!(member_glob_matches(&stars, &format!("{name}b")));
     }
 
     #[test]

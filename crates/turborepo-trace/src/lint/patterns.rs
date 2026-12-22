@@ -277,12 +277,39 @@ pub fn above_root_note(root: &Path, rel: &str) -> Option<String> {
             } else {
                 format!("{rel} is left out of the {runner} file map at one of the two places")
             };
-            return Some(format!(
+            return Some(super::output::one_line(&format!(
                 "{what}: {why} ({}); which files are tests depends on where the repository is \
                  checked out",
                 at.display()
-            ));
+            )));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A configured pattern that contains a terminal control is escaped in the
+    /// explanation, the same way the readable lint report escapes controls.
+    #[test]
+    fn above_root_note_escapes_pattern_controls() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("src").join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let pat = format!("**/s[{}r]c/**/*.test.js", '\u{1b}');
+        let src = format!(
+            "module.exports = {{ testMatch: [{}] }};",
+            serde_json::to_string(&pat).unwrap()
+        );
+        std::fs::write(repo.join("jest.config.js"), src).unwrap();
+        std::fs::write(repo.join("a.test.js"), "").unwrap();
+        let note = above_root_note(&repo, "a.test.js").expect("location-dependent pattern");
+        assert!(!note.contains('\u{1b}'), "{note}");
+        assert!(
+            note.contains("\\u{1b}") || note.contains("\\u{1B}"),
+            "{note}"
+        );
+    }
 }

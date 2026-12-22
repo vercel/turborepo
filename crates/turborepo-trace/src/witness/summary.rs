@@ -262,7 +262,11 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
         writeln!(
             out,
             "  {:5}  {:5}  {} ({}): {}",
-            r.tests, r.also_selected, r.link, r.reason, r.construct
+            r.tests,
+            r.also_selected,
+            r.link,
+            r.reason,
+            output::show(&r.construct)
         )?;
         if let Some(c) = &r.code {
             writeln!(out, "                {c}")?;
@@ -282,7 +286,8 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
         writeln!(
             out,
             "                for example: turbo trace why {}{}",
-            r.example, changes
+            output::show(&r.example),
+            changes
         )?;
     }
     let rest = &s.constructs[shown..];

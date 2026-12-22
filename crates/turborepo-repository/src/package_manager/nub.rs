@@ -15,7 +15,7 @@
 //! delegate to it. That parsing happens once nub is detected via the field;
 //! the lockfile name is never itself a detection signal.
 
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES};
 
 use crate::package_manager::{PackageManager, bun, pnpm, yarn, yarn::YarnDetector};
 
@@ -40,7 +40,7 @@ pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> PackageMan
         PackageManager::Bun
     } else if let Some(lockfile_path) = native_lockfile_path(repo_root) {
         lockfile_path
-            .read()
+            .read_bounded(MAX_METADATA_FILE_BYTES)
             .map(|contents| pnpm::detect_from_lockfile_contents(&contents))
             .unwrap_or(PackageManager::Pnpm)
     } else if repo_root.join_component(pnpm::LOCKFILE).exists() {

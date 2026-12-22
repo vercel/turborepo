@@ -13,6 +13,12 @@ use serde_json::Value;
 
 use super::Platform;
 
+/// Longest template expansion this module builds. Each placeholder copies a
+/// whole manifest field, so a compact `package.json` that repeats a large one
+/// would otherwise expand into an arbitrarily large string. Real addon paths
+/// come nowhere near this: Linux `PATH_MAX` is 4096 bytes for a whole path.
+pub const MAX_PATTERN_BYTES: usize = 4096;
+
 /// The addon location derived from a `binary` config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModulePattern {
@@ -22,12 +28,28 @@ pub struct ModulePattern {
     pub unknown: Vec<String>,
 }
 
-/// Expands the `binary` config of package.json `pj` for `platform`. `None` if
-/// there is no `binary.module_name` or `binary.module_path`.
-pub fn module_pattern(pj: &Value, platform: &Platform) -> Option<ModulePattern> {
-    let binary = pj.get("binary")?;
-    let module_name = binary.get("module_name")?.as_str()?;
-    let module_path = binary.get("module_path")?.as_str()?;
+/// Why a `binary` config has no addon path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoPattern {
+    /// No `binary.module_name` or `binary.module_path` string.
+    Missing,
+    /// The expanded path would exceed [`MAX_PATTERN_BYTES`].
+    TooLarge,
+}
+
+/// Expands the `binary` config of package.json `pj` for `platform`.
+/// [`NoPattern`] if there is no usable `binary.module_name`/
+/// `binary.module_path`, or if expanding it would exceed [`MAX_PATTERN_BYTES`].
+pub fn module_pattern(pj: &Value, platform: &Platform) -> Result<ModulePattern, NoPattern> {
+    let binary = pj.get("binary").ok_or(NoPattern::Missing)?;
+    let module_name = binary
+        .get("module_name")
+        .and_then(Value::as_str)
+        .ok_or(NoPattern::Missing)?;
+    let module_path = binary
+        .get("module_path")
+        .and_then(Value::as_str)
+        .ok_or(NoPattern::Missing)?;
     let version = pj.get("version").and_then(Value::as_str).unwrap_or("");
     let (core, build) = version.split_once('+').unwrap_or((version, ""));
     let (core, prerelease) = core.split_once('-').unwrap_or((core, ""));
@@ -72,38 +94,48 @@ pub fn module_pattern(pj: &Value, platform: &Platform) -> Option<ModulePattern> 
     };
 
     let mut unknown = Vec::new();
-    let mut expand = |tpl: &str| -> String {
+    let mut expand = |tpl: &str| -> Option<String> {
         let mut out = String::new();
         let mut rest = tpl;
         while let Some(open) = rest.find('{') {
             let Some(close) = rest[open..].find('}') else {
                 break;
             };
-            out.push_str(&rest[..open]);
+            push_bounded(&mut out, &rest[..open])?;
             let key = &rest[open + 1..open + close];
             match lookup(key) {
-                Some(v) => out.push_str(&v),
+                Some(v) => push_bounded(&mut out, &v)?,
                 None => {
                     if !unknown.iter().any(|u| u == key) {
                         unknown.push(key.to_string());
                     }
-                    out.push('*');
+                    push_bounded(&mut out, "*")?;
                 }
             }
             rest = &rest[open + close + 1..];
         }
-        out.push_str(rest);
-        out
+        push_bounded(&mut out, rest)?;
+        Some(out)
     };
-    let dir = expand(module_path);
-    let file = expand(module_name);
+    let dir = expand(module_path).ok_or(NoPattern::TooLarge)?;
+    let file = expand(module_name).ok_or(NoPattern::TooLarge)?;
     let dir = dir.trim_start_matches("./").trim_end_matches('/');
     let pattern = if dir.is_empty() || dir == "." {
         format!("{file}.node")
     } else {
         format!("{dir}/{file}.node")
     };
-    Some(ModulePattern { pattern, unknown })
+    Ok(ModulePattern { pattern, unknown })
+}
+
+/// Appends `s` to `out`, or `None` once the result would exceed
+/// [`MAX_PATTERN_BYTES`].
+fn push_bounded(out: &mut String, s: &str) -> Option<()> {
+    if out.len().checked_add(s.len())? > MAX_PATTERN_BYTES {
+        return None;
+    }
+    out.push_str(s);
+    Some(())
 }
 
 #[cfg(test)]
@@ -144,6 +176,40 @@ mod tests {
             "lib/binding/Release/*-linux-glibc-x64/node_sqlite3.node"
         );
         assert_eq!(m.unknown, ["node_abi"]);
-        assert!(module_pattern(&serde_json::json!({"name": "x"}), &lx()).is_none());
+        assert_eq!(
+            module_pattern(&serde_json::json!({"name": "x"}), &lx()),
+            Err(NoPattern::Missing)
+        );
+    }
+
+    #[test]
+    fn repeated_placeholder_does_not_expand_past_the_budget() {
+        // One 4 KiB field copied 4096 times is 16 MiB of output from a compact
+        // manifest; the expansion stops at the budget instead of building it.
+        let pj = serde_json::json!({
+            "name": "x".repeat(MAX_PATTERN_BYTES),
+            "binary": {
+                "module_name": "addon",
+                "module_path": "{name}".repeat(MAX_PATTERN_BYTES),
+            }
+        });
+        let out = module_pattern(&pj, &lx());
+        assert!(matches!(out, Err(NoPattern::TooLarge)));
+    }
+
+    #[test]
+    fn long_but_plausible_template_expands() {
+        let pj = serde_json::json!({
+            "name": "@scope/a-package-with-a-long-name", "version": "1.2.3",
+            "binary": {
+                "module_name": "native_addon",
+                "module_path": "./lib/binding/{configuration}/{platform}-{arch}/{major}.{minor}.{patch}"
+            }
+        });
+        let m = module_pattern(&pj, &lx()).unwrap();
+        assert_eq!(
+            m.pattern,
+            "lib/binding/Release/linux-x64/1.2.3/native_addon.node"
+        );
     }
 }

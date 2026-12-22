@@ -20,7 +20,6 @@ turborepo-types (foundation layer)
 
 Key traits:
 - `EngineInfo` - Access to task definitions and dependencies
-- `RunOptsInfo` - Access to run options
 - `HashTrackerInfo` - Access to task hash information
 
 ## Notes

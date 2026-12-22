@@ -13,27 +13,31 @@ use turbopath::{
 };
 use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
-use turborepo_cache::{AsyncCache, CacheScmState, LazyScmState};
+use turborepo_cache::AsyncCache;
 use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
 use turborepo_process::ProcessManager;
 use turborepo_repository::{
+    bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     package_json,
+    repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
 use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{ScmStatePrefetch, observability};
-use turborepo_scm::SCM;
+use turborepo_scm::{GitState, LazyGitState, SCM};
 use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, TargetSelector, filter::ResolutionError,
 };
+use turborepo_secret::Credential;
 use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
+use turborepo_style::ColorConfig;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors,
@@ -41,10 +45,7 @@ use turborepo_telemetry::events::{
     generic::{DaemonInitStatus, GenericEventBuilder},
     repo::{RepoEventBuilder, RepoType},
 };
-use turborepo_types::{
-    Credential, FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode,
-};
-use turborepo_ui::ColorConfig;
+use turborepo_types::{FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode};
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 
@@ -114,6 +115,25 @@ fn resolved_single_package(requested: bool, graph: &PackageGraph) -> bool {
     graph.resolved_single_package(requested)
 }
 
+/// Resolve CLI selectors against the current inventory. Re-read the original
+/// requests on each lazy graph pass and preserve unknown packages for engine
+/// errors.
+fn requested_tasks<'a>(
+    graph: &'a PackageGraph,
+    requests: &'a [String],
+) -> impl Iterator<Item = TaskName<'a>> {
+    requests.iter().flat_map(|request| {
+        TaskName::from(request.as_str())
+            .resolve_packages(&|name| graph.resolve_package_selector(name))
+    })
+}
+
+fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet<TaskId<'static>> {
+    requested_tasks(graph, requests)
+        .filter_map(|task| task.task_id().map(TaskId::into_owned))
+        .collect()
+}
+
 fn build_repo_context(input: RepoContextInput) -> Arc<RepoContext> {
     Arc::new(RepoContext {
         repo_root: input.repo_root,
@@ -135,6 +155,8 @@ struct ExecutionContextInput<'a> {
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
     async_cache: AsyncCache,
+    scm_state: LazyGitState,
+    probe_env: &'a turborepo_repository::toolchain::ProbeEnv,
 }
 
 struct BuiltExecutionContext {
@@ -319,6 +341,12 @@ fn apply_configured_read_only(status: RemoteCacheStatus, remote_write: bool) -> 
 }
 
 fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatus {
+    use RemoteCacheUnavailableReason::AuthenticationFailed;
+
+    if err.is_auth_rejection() {
+        return RemoteCacheStatus::Unavailable(AuthenticationFailed);
+    }
+
     match &err {
         turborepo_api_client::Error::SavedVercelCredentialDestination => {
             RemoteCacheStatus::Unavailable(
@@ -330,12 +358,11 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
         }
         turborepo_api_client::Error::ReqwestError(e) => {
             if let Some(status) = e.status() {
-                if status == reqwest::StatusCode::UNAUTHORIZED
-                    || status == reqwest::StatusCode::FORBIDDEN
-                {
-                    return RemoteCacheStatus::Unavailable(
-                        RemoteCacheUnavailableReason::AuthenticationFailed,
-                    );
+                // A bare 401 is reported as an authentication failure here, but
+                // it is not a rejection: the cache turns a rejection into a
+                // permanent disable, which a missing header must not cause.
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return RemoteCacheStatus::Unavailable(AuthenticationFailed);
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     return RemoteCacheStatus::Unavailable(
@@ -349,12 +376,6 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
                 }
             }
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
-        }
-        turborepo_api_client::Error::InvalidToken { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::AuthenticationFailed)
-        }
-        turborepo_api_client::Error::ForbiddenToken { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::AuthenticationFailed)
         }
         turborepo_api_client::Error::CacheDisabled { status, .. } => {
             use turborepo_vercel_api::CachingStatus;
@@ -383,7 +404,7 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
 struct RunServicesInput<'a> {
     preflight_handle: Option<RemoteCachePreflight>,
     async_cache: AsyncCache,
-    scm_state: LazyScmState,
+    scm_state: LazyGitState,
     scm_state_task: Option<tokio::task::JoinHandle<Option<String>>>,
     scm: &'a SCM,
     repo_index: &'a PendingRepoIndex,
@@ -477,6 +498,9 @@ pub struct RunBuilder {
     // Narrows the inferred test tasks of the run to the tests a change can
     // affect.
     affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
+    /// The run's parsed repository files, shared by graph construction,
+    /// global hashing, and change detection.
+    repo_files: RepoFiles,
 }
 
 impl RunBuilder {
@@ -499,9 +523,10 @@ impl RunBuilder {
             color_config: ui,
             opts,
             version,
-            api_auth,
             managed_environment,
         } = input;
+
+        let api_auth = opts.api_auth.clone();
 
         Ok(Self {
             processes,
@@ -524,6 +549,7 @@ impl RunBuilder {
             shared_pkg_graph: None,
             managed_environment,
             affected_tests: None,
+            repo_files: RepoFiles::new(),
         })
     }
 
@@ -534,6 +560,12 @@ impl RunBuilder {
         affected_tests: Arc<dyn crate::affected_tests::AffectedTests>,
     ) -> Self {
         self.affected_tests = Some(affected_tests);
+        self
+    }
+
+    /// Share an invocation's parsed repository files with this run.
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files;
         self
     }
 
@@ -841,6 +873,7 @@ impl RunBuilder {
         pkg_dep_graph: &PackageGraph,
         scm: &SCM,
         root_turbo_json: &TurboJson,
+        repo_files: &RepoFiles,
     ) -> Result<FilteredPackages, Error> {
         let change_detector = scope::change_detector(
             &opts.scope_opts,
@@ -848,6 +881,7 @@ impl RunBuilder {
             pkg_dep_graph,
             scm,
             root_turbo_json,
+            repo_files,
         )?;
         Self::calculate_filtered_packages_with_change_detector(
             repo_root,
@@ -872,33 +906,13 @@ impl RunBuilder {
             change_detector,
         )
         .map_err(|err| match err {
-            // A filter that names a Rust crate or Python package is a likely
-            // mistake when the repository has a native workspace but the
-            // toolchain's package support is not enabled; point at the
-            // opt-in.
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !cargo_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::cargo::CARGO_TOML)
-                        .exists() =>
-            {
-                Error::PackageMayBeCargoCrate { name }
-            }
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !python_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::uv::PYPROJECT_TOML)
-                        .exists() =>
-            {
-                Error::PackageMayBePythonPackage { name }
-            }
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !go_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::go::GO_WORK)
-                        .exists() =>
-            {
-                Error::PackageMayBeGoModule { name }
+            // A filter that names a package an unenabled ecosystem would
+            // provide is a likely mistake when the repository defines that
+            // ecosystem's root; point at the opt-in.
+            ResolutionError::NoPackagesMatchedWithName(name) => {
+                disabled_ecosystem_error(repo_root, &opts.future_flags, &name).unwrap_or(
+                    Error::Scope(ResolutionError::NoPackagesMatchedWithName(name)),
+                )
             }
             err => Error::Scope(err),
         })?;
@@ -909,9 +923,9 @@ impl RunBuilder {
             FilterMode::ExplicitSelection => false,
         };
 
+        let task_names: Vec<_> = requested_tasks(pkg_dep_graph, &opts.run_opts.tasks).collect();
         if should_include_root_tasks {
-            for target in opts.run_opts.tasks.iter() {
-                let mut task_name = TaskName::from(target.as_str());
+            for mut task_name in task_names.iter().cloned() {
                 if !task_name.is_package_task() {
                     task_name = task_name.into_root_task()
                 }
@@ -931,12 +945,6 @@ impl RunBuilder {
         if matches!(filter_mode, FilterMode::AllPackages) {
             // When all tasks use package#task syntax, we can narrow the package
             // set to only the referenced packages rather than the entire monorepo.
-            let task_names: Vec<TaskName> = opts
-                .run_opts
-                .tasks
-                .iter()
-                .map(|t| TaskName::from(t.as_str()))
-                .collect();
             let all_package_qualified =
                 !task_names.is_empty() && task_names.iter().all(|t| t.is_package_task());
             if all_package_qualified {
@@ -953,12 +961,11 @@ impl RunBuilder {
         // Packages referenced by `pkg#task` CLI args are direct task graph
         // entry points regardless of --filter. Add them to filtered_pkgs so
         // the engine builder iterates their workspace.
-        for task_str in &opts.run_opts.tasks {
-            let task_name = TaskName::from(task_str.as_str());
+        for task_name in task_names {
             if let Some(pkg) = task_name.package() {
                 filtered_pkgs.entry(PackageName::from(pkg)).or_insert(
                     PackageInclusionReason::IncludedByFilter {
-                        filters: vec![task_str.clone()],
+                        filters: vec![task_name.to_string()],
                     },
                 );
             }
@@ -1031,7 +1038,11 @@ impl RunBuilder {
             .collect()
     }
 
-    async fn discover_repo(&self, telemetry: &CommandEventBuilder) -> Result<RepoDiscovery, Error> {
+    async fn discover_repo(
+        &self,
+        telemetry: &CommandEventBuilder,
+        probe_env: &turborepo_repository::toolchain::ProbeEnv,
+    ) -> Result<RepoDiscovery, Error> {
         // SCM detection, the tracked repo index, and untracked-file discovery
         // all run on one background task, overlapping package graph and
         // engine construction. The SCM handle is sent back as soon as it
@@ -1152,7 +1163,8 @@ impl RunBuilder {
         // package.json) has no JavaScript root manifest. A *missing* file is only
         // tolerated in those modes; a malformed one always fails, and a missing
         // one without native support keeps the original hard error.
-        let graph_features = RepositoryGraphFeatures::new(&self.opts.future_flags);
+        let graph_features =
+            RepositoryGraphFeatures::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
         // Revalidate at the CLI/config boundary; shim inference is a separate
         // process-scoped observation. Reuse this decision for graph construction.
         let (root_package_json, contributor_plan) = graph_features
@@ -1217,6 +1229,7 @@ impl RunBuilder {
             None => {
                 let builder =
                     PackageGraph::builder_optional(&self.repo_root, root_package_json.clone())
+                        .with_repo_files(self.repo_files.clone())
                         .with_single_package_mode(self.opts.run_opts.single_package)
                         .with_allow_no_package_manager(
                             self.opts.repo_opts.allow_no_package_manager,
@@ -1345,6 +1358,8 @@ impl RunBuilder {
             micro_frontend_configs,
             untracked_scan_scope_tx,
             async_cache,
+            scm_state,
+            probe_env,
         } = input;
         // Graph-dependent queries (dependency/dependent expansion, git
         // ranges), affectedness, watch reruns, whole-graph engines, and the
@@ -1383,10 +1398,14 @@ impl RunBuilder {
                 .clone()
         };
 
-        let env_at_execution_start = {
+        let mut env_at_execution_start = {
             let _span = tracing::info_span!("env_infer").entered();
             EnvironmentVariableMap::infer()
         };
+        if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+            apply_config_dirs_to_env(&mut env_at_execution_start, config_dirs);
+        }
+        apply_probe_env_to_env(&mut env_at_execution_start, probe_env);
 
         // When filterUsingTasks is active, --affected is handled by the
         // same task-level filter rather than a separate codepath.
@@ -1441,6 +1460,7 @@ impl RunBuilder {
                 async_cache.clone(),
                 scm,
                 task_access_enabled,
+                scm_state.clone(),
             );
             ta.restore_config().await;
             ta
@@ -1504,6 +1524,9 @@ impl RunBuilder {
                     scm,
                     root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
                     cache_dir: &cache_dir,
+                    scm_base: self.opts.scm_base(),
+                    scm_head: self.opts.scm_head(),
+                    probe_env,
                 },
                 &mut engine,
             );
@@ -1668,6 +1691,7 @@ impl RunBuilder {
                     &pkg_dep_graph,
                     scm,
                     root_turbo_json,
+                    &self.repo_files,
                 )?
             };
             filtered_pkgs = resolution;
@@ -1835,17 +1859,8 @@ impl RunBuilder {
             task_namespace_packages.iter(),
             filter_mode,
         );
-        let explicitly_requested_tasks: HashSet<_> = self
-            .opts
-            .run_opts
-            .tasks
-            .iter()
-            .filter_map(|task| {
-                TaskName::from(task.as_str())
-                    .task_id()
-                    .map(TaskId::into_owned)
-            })
-            .collect();
+        let explicitly_requested_tasks =
+            requested_package_tasks(pkg_dep_graph, &self.opts.run_opts.tasks);
         scoped_entrypoint_exclusions
             .retain(|task_id| !explicitly_requested_tasks.contains(task_id));
 
@@ -2009,6 +2024,7 @@ impl RunBuilder {
                         &pkg_dep_graph,
                         scm,
                         root_turbo_json,
+                        &self.repo_files,
                     )?;
                     let (packages, _) = scope::resolve_packages_with_change_detector(
                         &opts.scope_opts,
@@ -2038,12 +2054,14 @@ impl RunBuilder {
                         // Adding a tag must not opt --affected into task-input semantics.
                         let mut opts = self.opts.clone();
                         opts.scope_opts.filter_patterns.clear();
+                        opts.scope_opts.pkg_inference_root = None;
                         let (packages, _, _) = Self::calculate_filtered_packages(
                             &self.repo_root,
                             &opts,
                             &pkg_dep_graph,
                             scm,
                             root_turbo_json,
+                            &self.repo_files,
                         )?;
                         Some(engine.task_ids_for_packages(&packages.into_keys().collect()))
                     }
@@ -2070,17 +2088,7 @@ impl RunBuilder {
                     })
             };
 
-            let package_tasks: HashSet<_> = self
-                .opts
-                .run_opts
-                .tasks
-                .iter()
-                .filter_map(|task| {
-                    TaskName::from(task.as_str())
-                        .task_id()
-                        .map(TaskId::into_owned)
-                })
-                .collect();
+            let package_tasks = requested_package_tasks(&pkg_dep_graph, &self.opts.run_opts.tasks);
             engine = turborepo_task_filter::filter_engine_to_tasks_with_context(
                 engine,
                 &selectors,
@@ -2262,6 +2270,7 @@ impl RunBuilder {
             self.output_watcher.clone(),
             self.color_config,
             self.opts.run_opts.dry_run.is_some(),
+            scm_state.clone(),
         ));
 
         // futureFlags are hard gates: reject observability config when disabled.
@@ -2328,7 +2337,7 @@ impl RunBuilder {
                         .ok()
                         .flatten();
                     let state = if sha.is_some() || dirty_hash.is_some() {
-                        Some(CacheScmState { sha, dirty_hash })
+                        Some(GitState { sha, dirty_hash })
                     } else {
                         None
                     };
@@ -2363,10 +2372,13 @@ impl RunBuilder {
             TurboState::platform_name(),
         );
         let start_at = Local::now();
-        // Reject stale managed state before graph/probe work or HTTP activation.
-        if let Some(tools) = &self.managed_environment {
-            tools.revalidate().map_err(Error::ManagedTools)?;
-        }
+        // Reject stale managed state before graph/probe work or HTTP activation,
+        // and carry the freshly validated overrides onto each toolchain probe
+        // without mutating the process environment.
+        let probe_env = match &self.managed_environment {
+            Some(tools) => tools.probe_env().map_err(Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
 
         let RepoDiscovery {
             run_telemetry,
@@ -2379,7 +2391,7 @@ impl RunBuilder {
             micro_frontend_configs,
             repo_index,
             untracked_scan_scope_tx,
-        } = self.discover_repo(&telemetry).await?;
+        } = self.discover_repo(&telemetry, &probe_env).await?;
 
         // Graph construction may override stale inference or --single-package
         // when contributors supply additional execution scopes. Keep loader,
@@ -2429,7 +2441,7 @@ impl RunBuilder {
             })
             .unzip();
 
-        let scm_state = LazyScmState::new();
+        let scm_state = LazyGitState::new();
         // The SCM state is provenance for cache writes. Runs that execute no
         // tasks (dry and graph runs) never write, so skip the git subprocesses.
         let capture_scm_state = !self.skip_repo_index_and_scm_state && self.will_execute_tasks();
@@ -2450,7 +2462,6 @@ impl RunBuilder {
                 api_client.clone(),
                 self.api_auth.clone(),
                 analytics_sender,
-                scm_state.clone(),
             )?
         };
         // Apply a read-only status whenever the preflight resolves, without
@@ -2483,6 +2494,8 @@ impl RunBuilder {
                 micro_frontend_configs,
                 untracked_scan_scope_tx,
                 async_cache: async_cache.clone(),
+                scm_state: scm_state.clone(),
+                probe_env: &probe_env,
             })
             .await?;
 
@@ -2516,6 +2529,7 @@ impl RunBuilder {
         Ok((
             Run {
                 repo,
+                repo_files: self.repo_files.clone(),
                 execution: ExecutionContext {
                     start_at,
                     opts: Arc::new(self.opts),
@@ -2681,8 +2695,7 @@ impl RunBuilder {
     ) -> TaskEntrypointSelection {
         let mut selection = TaskEntrypointSelection::default();
 
-        for requested in &self.opts.run_opts.tasks {
-            let task = TaskName::from(requested.as_str());
+        for task in requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks) {
             if let Some(task_id) = task.task_id().map(TaskId::into_owned) {
                 if engine.task_definition(&task_id).is_some() {
                     selection.candidates.insert(task_id.clone());
@@ -2757,17 +2770,7 @@ impl RunBuilder {
         pkg_dep_graph: &PackageGraph,
         filter_mode: &FilterMode,
     ) -> RunEngine {
-        let package_tasks: HashSet<_> = self
-            .opts
-            .run_opts
-            .tasks
-            .iter()
-            .filter_map(|task| {
-                TaskName::from(task.as_str())
-                    .task_id()
-                    .map(TaskId::into_owned)
-            })
-            .collect();
+        let package_tasks = requested_package_tasks(pkg_dep_graph, &self.opts.run_opts.tasks);
         let mut exclusions = HashSet::new();
         for requested in &self.opts.run_opts.tasks {
             let task = TaskName::from(requested.as_str());
@@ -2831,10 +2834,8 @@ impl RunBuilder {
         turbo_json_loader: &impl turborepo_engine::TurboJsonLoader,
         environment: &EnvironmentVariableMap,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let tasks = self.opts.run_opts.tasks.iter().map(|task| {
-            // TODO: Pull span info from command
-            Spanned::new(TaskName::from(task.as_str()).into_owned())
-        });
+        let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)
+            .map(|task| Spanned::new(task.into_owned()));
         // Inverse of global_deps_for_hash: when globalConfiguration is on,
         // global deps are embedded in per-task inputs via prepend_global_inputs.
         let global_deps_for_task_inputs = if self.opts.future_flags.global_configuration {
@@ -2957,26 +2958,26 @@ fn glob_escapes_package(glob: &str) -> bool {
     glob.contains("$TURBO_ROOT$") || glob.split('/').any(|segment| segment == "..")
 }
 
-/// Whether experimental Cargo package support is enabled, via
-/// `futureFlags.experimentalCargoWorkspaces` in the root turbo.json. The
-/// future flag is the only switch: it is repo-level configuration, so every
-/// invoker sees the same package graph.
-pub(crate) fn cargo_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).cargo_enabled()
-}
-
-/// Whether experimental Python (uv) package support is enabled, via
-/// `futureFlags.experimentalPythonWorkspaces` in the root turbo.json. The
-/// future flag is the only switch: it is repo-level configuration, so every
-/// invoker sees the same package graph.
-pub(crate) fn python_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).python_enabled()
-}
-
-/// Whether experimental Go workspace package support is enabled, via
-/// `futureFlags.experimentalGoWorkspaces` in the root turbo.json.
-pub(crate) fn go_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).go_enabled()
+/// Point a filter that matched no package at an ecosystem whose root this
+/// repository defines but this run has not enabled. Which ecosystems exist,
+/// where their root lives, and how their opt-in reads all travel with each
+/// ecosystem's declaration.
+fn disabled_ecosystem_error(
+    repo_root: &AbsoluteSystemPath,
+    future_flags: &turborepo_turbo_json::FutureFlags,
+    name: &str,
+) -> Option<Error> {
+    let enabled = Registry::from_flags(future_flags);
+    ecosystem_descriptors()
+        .iter()
+        .find(|descriptor| {
+            !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
+        })
+        .and_then(EcosystemDescriptor::disabled_package_help)
+        .map(|help| Error::PackageInDisabledEcosystem {
+            name: name.to_owned(),
+            help,
+        })
 }
 
 fn origins_match(url1: &str, url2: &str) -> bool {
@@ -2993,6 +2994,28 @@ fn origins_match(url1: &str, url2: &str) -> bool {
 
 fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
+}
+
+fn apply_config_dirs_to_env(
+    env: &mut EnvironmentVariableMap,
+    config_dirs: &turborepo_dirs::ConfigDirs,
+) {
+    for (key, value) in config_dirs.env_pairs() {
+        #[cfg(windows)]
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        env.insert(key.to_owned(), value.to_owned());
+    }
+}
+
+fn apply_probe_env_to_env(
+    env: &mut EnvironmentVariableMap,
+    probe_env: &turborepo_repository::toolchain::ProbeEnv,
+) {
+    for (key, value) in probe_env.vars() {
+        #[cfg(windows)]
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        env.insert(key.to_owned(), value.to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -3400,10 +3423,7 @@ mod origins_match_tests {
         assert!(context.turbo_json_loader.load(&PackageName::Root).is_ok());
     }
 
-    #[tokio::test]
-    async fn repo_context_accepts_injected_mixed_toolchain_package_graph() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+    async fn mixed_graph(repo_root: &AbsoluteSystemPath, js_name: &str) -> Arc<PackageGraph> {
         let write = |relative: &[&str], contents: &str| {
             let path = repo_root.join_components(relative);
             std::fs::create_dir_all(path.parent().unwrap().as_std_path()).unwrap();
@@ -3438,24 +3458,79 @@ mod origins_match_tests {
         );
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
-        let package_graph =
-            PackageGraph::builder_optional(&repo_root, Some(PackageJson::default()))
-                .with_package_discovery(MockDiscovery)
-                .with_package_jsons(Some(HashMap::from([(
-                    js_package_path,
-                    PackageJson {
-                        name: Some(turborepo_errors::Spanned::new("web".to_string())),
-                        ..Default::default()
-                    },
-                )])))
-                .with_cargo()
-                .with_go()
-                .with_uv()
-                .build_lazy()
-                .await
-                .unwrap()
-                .into_parts()
-                .0;
+        PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(HashMap::from([(
+                js_package_path,
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new(js_name.to_string())),
+                    ..Default::default()
+                },
+            )])))
+            .with_bootstrap_registry(&Registry::new([
+                ToolchainId::RUST,
+                ToolchainId::GO,
+                ToolchainId::PYTHON,
+            ]))
+            .build_lazy()
+            .await
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    #[tokio::test]
+    async fn package_task_selectors_choose_canonical_workspaces_and_entrypoints() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        let graph = mixed_graph(&repo_root, "rust-app").await;
+        let mut builder = run_builder(&repo_root, &[]);
+        builder.opts.scope_opts.affected_range = None;
+        let scm = SCM::Manual(turborepo_scm::FileHashMode::ContentOnly);
+        let definitions = [
+            "javascript:rust-app",
+            "rust:rust-app",
+            "python-app",
+            "unknown",
+        ]
+        .map(|name| (TaskId::new(name, "test"), TaskDefinition::default()));
+        let engine = task_engine(&definitions, &[]);
+        for (selector, expected) in [
+            ("rust-app", &["javascript:rust-app", "rust:rust-app"][..]),
+            ("javascript:rust-app", &["javascript:rust-app"]),
+            ("rust:rust-app", &["rust:rust-app"]),
+            ("python:python-app", &["python-app"]),
+            ("unknown", &["unknown"]),
+        ] {
+            builder.opts.run_opts.tasks = vec![format!("{selector}#test")];
+            let (packages, _, _) = RunBuilder::calculate_filtered_packages(
+                &repo_root,
+                &builder.opts,
+                &graph,
+                &scm,
+                &TurboJson::default(),
+                &builder.repo_files,
+            )
+            .unwrap();
+            assert_eq!(
+                packages.into_keys().collect::<HashSet<_>>(),
+                expected.iter().copied().map(PackageName::from).collect(),
+                "{selector}"
+            );
+            let expected_ids: HashSet<_> = expected
+                .iter()
+                .map(|pkg| TaskId::new(pkg, "test").into_owned())
+                .collect();
+            let selection = builder.command_task_entrypoints(&engine, &graph, &HashSet::new());
+            assert_eq!(selection.selected, expected_ids, "{selector}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repo_context_accepts_injected_mixed_toolchain_package_graph() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        let package_graph = mixed_graph(&repo_root, "web").await;
         let context = injected_repo_context(&repo_root, package_graph);
 
         for package in ["web", "rust-app", "go-app", "python-app"] {
@@ -3527,7 +3602,6 @@ mod origins_match_tests {
                 color_config: ColorConfig::new(true),
                 opts: affected_opts(repo_root, filters),
                 version: "test",
-                api_auth: None,
                 managed_environment: None,
             },
             None,
@@ -3656,12 +3730,13 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageMayBeGoModule { ref name } if name == "api"
+            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
             .to_string();
         assert!(hint.contains("experimentalGoWorkspaces"), "{hint}");
+        assert!(hint.contains("a go.work file"), "{hint}");
     }
 
     #[test]
@@ -3697,12 +3772,13 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageMayBePythonPackage { ref name } if name == "py-app"
+            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")
             .to_string();
         assert!(hint.contains("experimentalPythonWorkspaces"), "{hint}");
+        assert!(hint.contains("a pyproject.toml"), "{hint}");
     }
 
     #[derive(Clone)]
@@ -3816,7 +3892,6 @@ mod origins_match_tests {
                 color_config: ColorConfig::new(true),
                 opts,
                 version: "test",
-                api_auth: None,
                 managed_environment: None,
             },
             None,
@@ -3962,6 +4037,13 @@ mod origins_match_tests {
     fn task_level_affected_filter_matches_root_inputs_without_globalizing_package_json() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        // A lockfile that parses keeps external resolution exact, so the root
+        // manifest is not a global-hash fallback.
+        std::fs::write(
+            repo_root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("lib-a", "placeholder")]);
         let builder = run_builder(&repo_root, &[]);
         let test_task = TaskId::new("lib-a", "test").into_owned();
@@ -4179,7 +4261,7 @@ mod remote_cache_status_tests {
     use std::{future::Future, sync::Mutex};
 
     use turborepo_run_opts::RemoteCacheDisabledReason;
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api::{CachingStatus, CachingStatusResponse};
 
     use super::{
@@ -4392,5 +4474,29 @@ mod remote_cache_status_tests {
             status,
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::UnexpectedServerError)
         ));
+    }
+
+    #[test]
+    fn apply_config_dirs_to_env_overwrites_relative_overrides() {
+        let mut env = turborepo_env::EnvironmentVariableMap::default();
+        env.insert("TURBO_CONFIG_DIR_PATH".into(), "./config".into());
+        env.insert("VERCEL_CONFIG_DIR_PATH".into(), "./vercel".into());
+        env.insert("UNRELATED".into(), "keep".into());
+
+        let dirs = turborepo_dirs::ConfigDirs::from_overrides(
+            Some("/repo/config".into()),
+            Some("/repo/vercel".into()),
+        );
+        super::apply_config_dirs_to_env(&mut env, &dirs);
+
+        assert_eq!(
+            env.get("TURBO_CONFIG_DIR_PATH").map(String::as_str),
+            Some("/repo/config")
+        );
+        assert_eq!(
+            env.get("VERCEL_CONFIG_DIR_PATH").map(String::as_str),
+            Some("/repo/vercel")
+        );
+        assert_eq!(env.get("UNRELATED").map(String::as_str), Some("keep"));
     }
 }

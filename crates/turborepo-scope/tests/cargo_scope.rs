@@ -8,7 +8,6 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
-    package_json::PackageJson,
     relationships::{DependencyKind, Relationship},
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -33,7 +32,6 @@ impl RepositoryContributor for ObservedCargoWorkspace {
             let package = |name: &str, relationships: Vec<Relationship>| {
                 DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson::default(),
                     self.0.join_components(&["crates", name, "Cargo.toml"]),
                 )
                 .with_native_relationships(relationships)
@@ -56,7 +54,6 @@ impl RepositoryContributor for ObservedCargoWorkspace {
                 ),
                 DiscoveredPackage::aggregate(
                     "rust-workspace".to_string(),
-                    PackageJson::default(),
                     self.0.join_component("Cargo.toml"),
                 )
                 .with_native_relationships(

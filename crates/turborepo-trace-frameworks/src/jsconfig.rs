@@ -14,7 +14,9 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use turborepo_trace_core::UncertaintyKind;
@@ -22,7 +24,7 @@ use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{
         ConfigHost, ConfigModule, ConfigNote, ConfigVal, FuncVal, FunctionInfo, ImportInfo,
-        NoteKind, eval_config, eval_export_call,
+        NoteKind, eval_config, eval_export_call, with_value_budget,
     },
 };
 
@@ -128,6 +130,11 @@ struct State {
     helper_loads: Vec<(String, Vec<PathBuf>)>,
     /// Calls of helper functions made so far ([`MAX_FACTORY_CALLS`]).
     factory_calls: u32,
+    /// Helper modules already evaluated, by canonical path.
+    modules: HashMap<PathBuf, Rc<ConfigModule>>,
+    /// Helpers read in this load ([`MAX_HELPER_READS`], [`MAX_HELPER_BYTES`]).
+    helper_reads: u32,
+    helper_bytes: usize,
     /// The repository root ([`repo_root`]) of the config, once asked for.
     root: Option<Option<PathBuf>>,
 }
@@ -170,6 +177,17 @@ impl ConfigHost for FsHost<'_> {
 
     fn factories(&mut self) -> bool {
         self.cx.follow_factories
+    }
+
+    fn module_id(&mut self, spec: &str) -> Option<String> {
+        let path = if crate::common::is_path_request(spec) {
+            resolve_local(&real(&fsx::join(&self.dir, spec)))?
+        } else if self.cx.follow_factories {
+            self.workspace_module(spec)?.ok()?
+        } else {
+            return None;
+        };
+        Some(module_key(&path).to_string_lossy().into_owned())
     }
 
     fn call_export(&mut self, spec: &str, export: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
@@ -235,13 +253,48 @@ impl FsHost<'_> {
     }
 
     fn load_helper(&mut self, file: PathBuf) -> Result<ConfigModule, String> {
+        let key = module_key(&file);
+        if let Some(hit) = self.cx.state.borrow().modules.get(&key).cloned() {
+            return Ok((*hit).clone());
+        }
         if self.depth_left == 0 {
             // Still an input: editing it affects the config.
             self.cx.state.borrow_mut().files.push(file);
             return Err("helper depth limit".into());
         }
+        if self.helper_over_budget() {
+            self.cx.state.borrow_mut().files.push(file);
+            return Err("helper evaluation budget".into());
+        }
         let src = fsx::read(&file).map_err(|e| format!("unreadable: {e}"))?;
-        Ok(eval_file(&file, &src, None, self.depth_left - 1, self.cx))
+        if self
+            .cx
+            .state
+            .borrow()
+            .helper_bytes
+            .saturating_add(src.len())
+            > MAX_HELPER_BYTES
+        {
+            self.cx.state.borrow_mut().files.push(file);
+            return Err("helper evaluation budget".into());
+        }
+        {
+            let mut st = self.cx.state.borrow_mut();
+            st.helper_reads += 1;
+            st.helper_bytes += src.len();
+        }
+        let m = eval_file(&file, &src, None, self.depth_left - 1, self.cx);
+        self.cx
+            .state
+            .borrow_mut()
+            .modules
+            .insert(key, Rc::new(m.clone()));
+        Ok(m)
+    }
+
+    fn helper_over_budget(&self) -> bool {
+        let st = self.cx.state.borrow();
+        st.helper_reads >= MAX_HELPER_READS || st.helper_bytes >= MAX_HELPER_BYTES
     }
 
     /// [`workspace_module`] of `spec` from this module's directory.
@@ -344,6 +397,13 @@ pub fn listing_projects<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
 /// How many calls of helper functions one [`load`] evaluates (each evaluates
 /// the helper module again); further calls are unknown.
 const MAX_FACTORY_CALLS: u32 = 64;
+/// Helper files one [`load`] evaluates, and the bytes read from them.
+const MAX_HELPER_READS: u32 = 64;
+const MAX_HELPER_BYTES: usize = 4 * 1024 * 1024;
+
+fn module_key(file: &Path) -> PathBuf {
+    fsx::normalize(&real(file))
+}
 
 /// Directories of build output whose source is conventionally in `src/`.
 const OUTPUT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
@@ -676,20 +736,32 @@ pub fn load(path: &Path, opts: LoadOptions<'_>) -> Loaded {
         top_depth: opts.helper_depth,
         ..State::default()
     });
-    let m = eval_file(
-        path,
-        &src,
-        opts.json_key,
-        opts.helper_depth,
-        Cx {
-            state: &state,
-            externals: opts.externals,
-            follow_factories: opts.follow_factories,
-        },
-    );
+    let (m, value_budget_hit) = with_value_budget(|| {
+        eval_file(
+            path,
+            &src,
+            opts.json_key,
+            opts.helper_depth,
+            Cx {
+                state: &state,
+                externals: opts.externals,
+                follow_factories: opts.follow_factories,
+            },
+        )
+    });
     let mut st = state.into_inner();
     st.escaped.sort_unstable();
     st.escaped.dedup();
+    if value_budget_hit && !st.notes.iter().any(|(_, n)| n.detail.contains("budget")) {
+        st.notes.push((
+            path.to_path_buf(),
+            ConfigNote {
+                line: 0,
+                kind: NoteKind::Truncated,
+                detail: "evaluated value budget".into(),
+            },
+        ));
+    }
     let mut out = Loaded {
         value: m.config(),
         files: dedup(st.files),
@@ -736,4 +808,45 @@ fn dedup(v: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two spellings of one helper keep the shared fields and stay under the
+    /// helper budget.
+    #[test]
+    fn repeated_helper_spellings_keep_the_value() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        std::fs::write(
+            dir.join("base.js"),
+            "module.exports = { testMatch: ['**/*.test.js'] };",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("jest.config.js"),
+            "const a = require('./base'); const b = require('./base.js'); module.exports = { \
+             ...a, ...b, displayName: 'n' };",
+        )
+        .unwrap();
+        let loaded = load(&dir.join("jest.config.js"), LoadOptions::default());
+        let v = loaded.value.expect("config");
+        assert_eq!(
+            v.field("displayName")
+                .and_then(|x| x.as_str().map(str::to_owned))
+                .as_deref(),
+            Some("n")
+        );
+        assert!(v.field("testMatch").is_some());
+        assert!(
+            loaded
+                .uncertainties
+                .iter()
+                .all(|u| !u.detail.contains("budget")),
+            "{:?}",
+            loaded.uncertainties
+        );
+    }
 }

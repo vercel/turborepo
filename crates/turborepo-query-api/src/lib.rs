@@ -101,6 +101,7 @@ pub trait QueryRun: Send + Sync + 'static {
     fn transitive_task_dependencies(&self, task_id: &QueryTaskId) -> Vec<QueryTaskId>;
     fn transitive_task_dependents(&self, task_id: &QueryTaskId) -> Vec<QueryTaskId>;
     fn collect_task_dependencies(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId>;
+    fn collect_task_dependents(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId>;
 
     fn calculate_affected_packages(
         &self,

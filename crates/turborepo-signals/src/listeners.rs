@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use futures::{Stream, stream};
 
 use crate::signals::Signal;

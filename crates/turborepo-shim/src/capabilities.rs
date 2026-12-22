@@ -26,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "bun",
     "clone-local",
     "go",
+    "host-tools",
     "node",
     "npm",
     "pnpm",
@@ -434,5 +435,27 @@ mod tests {
             Capabilities::parse(&vec![b'x'; MAX_RESPONSE_BYTES + 1]),
             Err(Error::TooLarge)
         );
+    }
+
+    #[test]
+    fn current_capabilities_advertise_host_tools_feature() {
+        assert!(FEATURES.contains(&"host-tools"));
+        let current = Capabilities::current("test");
+        let encoded = String::from_utf8(current.encode().unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        if let Some(target) = target() {
+            let features = json["experimentalSetup"]["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(features.contains(&"host-tools"));
+            let req = Requirement::new(EXPERIMENTAL_LOCK_SCHEMA, ["host-tools", "node"]);
+            assert_eq!(current.shortfall(&req), None);
+            let older = peer(target, r#""node","pnpm""#);
+            let shortfall = older.shortfall(&req).unwrap();
+            assert!(shortfall.contains("host-tools"), "{shortfall}");
+        }
     }
 }

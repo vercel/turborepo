@@ -14,10 +14,10 @@ rustls-tls = ["turborepo-api-client/rustls-tls"]
 anyhow = { workspace = true, features = ["backtrace"] }
 filetime = "0.2"
 futures = { workspace = true }
+http = "1.1.0"
 httpmock = { workspace = true }
 insta = { workspace = true }
 test-case = { workspace = true }
-turborepo-vercel-api = { workspace = true }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
@@ -50,7 +50,8 @@ turborepo-analytics = { workspace = true }
 turborepo-api-client = { workspace = true }
 turborepo-auth = { workspace = true }
 turborepo-log = { path = "../turborepo-log" }
-turborepo-types = { workspace = true }
+turborepo-secret = { workspace = true }
+turborepo-vercel-api = { workspace = true }
 zstd = { version = "0.13.3", default-features = false, features = ["zstdmt"] }
 
 [target.'cfg(windows)'.dependencies]

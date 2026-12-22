@@ -25,13 +25,47 @@ use std::process::ExitStatus;
 pub use local_turbo_state::turbo_version_has_shim;
 pub use parser::ShimArgs;
 pub use run::{
-    Error, GLOBAL_WARNING_ENV_VAR, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, ShimResult,
-    ShimRuntime, run, run_with_args,
+    Error, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, ShimResult, ShimRuntime, run,
+    run_with_args,
 };
 pub use turbo_state::TurboState;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_dirs::ConfigDirs;
 use turborepo_repository::inference::RepoState;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
+
+/// Startup state the shim hands to the CLI when it runs this binary in-process.
+///
+/// This replaces handing state down through the process environment: the
+/// config-directory overrides resolved once at startup, and the global-install
+/// warning the CLI re-emits after its logger is ready.
+#[derive(Debug, Clone, Default)]
+pub struct Handoff {
+    config_dirs: ConfigDirs,
+    global_warning: Option<String>,
+}
+
+impl Handoff {
+    /// Builds a handoff from the resolved config directories and an optional
+    /// global-install warning.
+    pub fn new(config_dirs: ConfigDirs, global_warning: Option<String>) -> Self {
+        Self {
+            config_dirs,
+            global_warning,
+        }
+    }
+
+    /// The config-directory overrides resolved at startup.
+    pub fn config_dirs(&self) -> &ConfigDirs {
+        &self.config_dirs
+    }
+
+    /// The global-install warning to re-emit once logging is initialized, if
+    /// the shim selected the globally installed turbo.
+    pub fn global_warning(&self) -> Option<&str> {
+        self.global_warning.as_deref()
+    }
+}
 
 /// Trait for running the turbo CLI when shim determines current binary should
 /// execute.
@@ -49,8 +83,13 @@ use turborepo_ui::ColorConfig;
 /// impl TurboRunner for TurboCliRunner {
 ///     type Error = cli::Error;
 ///     
-///     fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error> {
-///         cli::run(repo_state, ui)
+///     fn run(
+///         &self,
+///         handoff: &Handoff,
+///         repo_state: Option<RepoState>,
+///         ui: ColorConfig,
+///     ) -> Result<i32, Self::Error> {
+///         cli::run(handoff, repo_state, ui)
 ///     }
 /// }
 /// ```
@@ -77,17 +116,25 @@ pub trait TurboRunner: Send + Sync {
         Ok(None)
     }
 
-    /// Run the turbo CLI with the given repository state and UI configuration.
+    /// Run the turbo CLI with the startup handoff, repository state, and UI
+    /// configuration.
     ///
     /// # Arguments
     ///
+    /// * `handoff` - Startup state to pass in-process instead of through the
+    ///   process environment
     /// * `repo_state` - Optional repository state if inference succeeded
     /// * `ui` - Color configuration for terminal output
     ///
     /// # Returns
     ///
     /// The exit code from the CLI execution, or an error if execution failed.
-    fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error>;
+    fn run(
+        &self,
+        handoff: &Handoff,
+        repo_state: Option<RepoState>,
+        ui: ColorConfig,
+    ) -> Result<i32, Self::Error>;
 }
 
 /// Trait for handing an invocation off to another turbo, such as the

@@ -25,7 +25,7 @@
 //! packages by name; a duplicate gets `#<root>` appended.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -198,6 +198,12 @@ impl Workspace {
 /// (Turborepo's package graph) supplies the JavaScript members through this
 /// trait; [`DeclaredMembers`] reads them from the repository.
 pub trait WorkspaceMembers: Send + Sync + std::fmt::Debug {
+    /// Cargo task owners from the host's package graph, if available. Other
+    /// manifests still define package boundaries for source analysis.
+    fn cargo_members(&self) -> Option<&BTreeSet<String>> {
+        None
+    }
+
     /// The member directories, relative to `root` and `/`-separated, given the
     /// walked files (`files`, root-relative). Only directories whose
     /// `package.json` was walked become packages.
@@ -280,16 +286,25 @@ impl WorkspaceMembers for DeclaredMembers {
 
 /// A [`WorkspaceMembers`] list that the host gives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListedMembers(pub Vec<String>);
+pub struct ListedMembers {
+    /// JavaScript member directories.
+    pub js: Vec<String>,
+    /// Native Cargo task owners (repository-relative, `.` for the root).
+    pub cargo: Option<BTreeSet<String>>,
+}
 
 impl WorkspaceMembers for ListedMembers {
+    fn cargo_members(&self) -> Option<&BTreeSet<String>> {
+        self.cargo.as_ref()
+    }
+
     fn js_members(
         &self,
         _root: &Path,
         _files: &[String],
         _cache: &crate::smallfiles::SmallFiles,
     ) -> Vec<String> {
-        self.0.clone()
+        self.js.clone()
     }
 }
 
@@ -486,6 +501,30 @@ mod tests {
         let w = Workspace::discover(r, &names);
         assert_eq!(w.packages[0].name, "pypi:my-app");
         assert_eq!(w.packages[0].manifest.as_deref(), Some("pyproject.toml"));
+    }
+
+    #[test]
+    fn a_malformed_go_mod_names_the_directory_instead_of_panicking() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("svc")).unwrap();
+        std::fs::create_dir_all(r.join("ok")).unwrap();
+        // `é` is two bytes. A byte-wise skip after `\` used to panic the parse.
+        std::fs::write(r.join("svc/go.mod"), "module \"\\\u{00e9}\"\n").unwrap();
+        std::fs::write(
+            r.join("ok/go.mod"),
+            "module example.com/ok\nignore (\n\t./a\n\t./b\n)\n",
+        )
+        .unwrap();
+        let w = Workspace::discover(r, &["svc/go.mod".into(), "ok/go.mod".into()]);
+        let name = |root: &str| {
+            w.packages
+                .iter()
+                .find(|p| p.root == root)
+                .map(|p| p.name.as_str())
+        };
+        assert_eq!(name("svc"), Some("go:svc"));
+        assert_eq!(name("ok"), Some("go:example.com/ok"));
     }
 
     #[test]

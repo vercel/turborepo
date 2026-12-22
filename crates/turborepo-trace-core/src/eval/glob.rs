@@ -12,6 +12,36 @@ use crate::{
 /// a huge tree stays bounded.
 const VISIT_BUDGET_FACTOR: usize = 100;
 
+/// Suffix bytes past which the matcher is not built. Expansion reports
+/// truncation ([`UncertaintyKind::PatternTooBroad`] via [`resolve_pattern`]).
+pub const MAX_GLOB_SUFFIX_BYTES: usize = 4_096;
+/// Suffix tokens (literal bytes and wildcards) past which the matcher is not
+/// built.
+pub const MAX_GLOB_SUFFIX_TOKS: usize = 512;
+/// Matcher work allowed per unit of the directory-visit budget. Charged for
+/// initialization, state clearing, epsilon closure and per-byte transitions,
+/// not only for visited entries.
+const WORK_PER_VISIT: usize = 256;
+
+/// Shared expansion work. `left == 0` means stop.
+struct Work {
+    left: usize,
+}
+
+impl Work {
+    fn charge(&mut self, n: usize) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        if n > self.left {
+            self.left = 0;
+            return false;
+        }
+        self.left -= n;
+        true
+    }
+}
+
 /// Why a pattern was not expanded.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
@@ -60,28 +90,47 @@ impl Matcher {
         Matcher { toks }
     }
 
-    fn start(&self) -> Vec<bool> {
+    fn start(&self, work: &mut Work) -> Option<Vec<bool>> {
+        // Matcher initialization: one slot per token, plus the accept state.
+        if !work.charge(self.toks.len().saturating_add(1)) {
+            return None;
+        }
         let mut s = vec![false; self.toks.len() + 1];
         s[0] = true;
-        self.close(&mut s);
-        s
+        self.close(&mut s, work)?;
+        Some(s)
     }
 
     /// Epsilon closure: a star may match nothing.
-    fn close(&self, s: &mut [bool]) {
+    fn close(&self, s: &mut [bool], work: &mut Work) -> Option<()> {
         for i in 0..self.toks.len() {
+            if !work.charge(1) {
+                return None;
+            }
             if s[i] && self.toks[i] == Tok::Star {
                 s[i + 1] = true;
             }
         }
+        Some(())
     }
 
-    fn step(&self, s: &[bool], input: &[u8]) -> Vec<bool> {
+    fn step(&self, s: &[bool], input: &[u8], work: &mut Work) -> Option<Vec<bool>> {
+        // State clearing for the working copy.
+        if !work.charge(s.len()) {
+            return None;
+        }
         let mut cur = s.to_vec();
         let mut next = vec![false; cur.len()];
         for &b in input {
-            next.iter_mut().for_each(|x| *x = false);
+            if !work.charge(next.len()) {
+                return None;
+            }
+            next.fill(false);
             for i in 0..self.toks.len() {
+                // One transition check per token per input byte.
+                if !work.charge(1) {
+                    return None;
+                }
                 if !cur[i] {
                     continue;
                 }
@@ -91,13 +140,13 @@ impl Matcher {
                     Tok::Star => next[i] = true,
                 }
             }
-            self.close(&mut next);
+            self.close(&mut next, work)?;
             std::mem::swap(&mut cur, &mut next);
             if !cur.iter().any(|&x| x) {
                 break;
             }
         }
-        cur
+        Some(cur)
     }
 
     fn accepts(&self, s: &[bool]) -> bool {
@@ -196,18 +245,38 @@ pub fn expand_with(
         }
     }
 
+    let suffix_bytes = toks.iter().filter(|t| matches!(t, Tok::Byte(_))).count();
+    if toks.len() > MAX_GLOB_SUFFIX_TOKS || suffix_bytes > MAX_GLOB_SUFFIX_BYTES {
+        return Expansion::Matches {
+            pattern,
+            matches: Vec::new(),
+            truncated: true,
+        };
+    }
+
+    let visit = limit.saturating_mul(VISIT_BUDGET_FACTOR).max(1000);
+    let mut work = Work {
+        left: visit.saturating_mul(WORK_PER_VISIT).max(50_000),
+    };
     let m = Matcher::new(toks);
+    let Some(start) = m.start(&mut work) else {
+        return Expansion::Matches {
+            pattern,
+            matches: Vec::new(),
+            truncated: true,
+        };
+    };
     let mut walk = Walk {
         fs,
         m: &m,
         limit,
-        budget: limit.saturating_mul(VISIT_BUDGET_FACTOR).max(1000),
+        budget: visit,
+        work,
         matches: Vec::new(),
         truncated: false,
         skip_dirs: opts.skip_dirs,
         keep_file: opts.keep_file,
     };
-    let start = m.start();
     walk.dir(&root, &start);
     walk.matches
         .sort_unstable_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
@@ -223,6 +292,7 @@ struct Walk<'a> {
     m: &'a Matcher,
     limit: usize,
     budget: usize,
+    work: Work,
     matches: Vec<PathBuf>,
     truncated: bool,
     skip_dirs: &'a [&'a str],
@@ -245,7 +315,10 @@ impl Walk<'_> {
                 return;
             }
             self.budget -= 1;
-            let s = self.m.step(state, e.name().as_bytes());
+            let Some(s) = self.m.step(state, e.name().as_bytes(), &mut self.work) else {
+                self.truncated = true;
+                return;
+            };
             if !Matcher::alive(&s) {
                 continue;
             }
@@ -267,7 +340,10 @@ impl Walk<'_> {
                     {
                         continue;
                     }
-                    let s2 = self.m.step(&s, b"/");
+                    let Some(s2) = self.m.step(&s, b"/", &mut self.work) else {
+                        self.truncated = true;
+                        return;
+                    };
                     if Matcher::alive(&s2) {
                         self.dir(&path, &s2);
                     }
@@ -503,10 +579,43 @@ mod tests {
     #[test]
     fn matcher_basics() {
         let m = Matcher::new(vec![Tok::Byte(b'a'), Tok::Star, Tok::Byte(b'b')]);
-        let s = m.start();
-        assert!(m.accepts(&m.step(&s, b"ab")));
-        assert!(m.accepts(&m.step(&s, b"a/x/b")));
-        assert!(!m.accepts(&m.step(&s, b"a")));
-        assert!(!Matcher::alive(&m.step(&s, b"b")));
+        let mut work = Work {
+            left: usize::MAX / 4,
+        };
+        let s = m.start(&mut work).unwrap();
+        assert!(m.accepts(&m.step(&s, b"ab", &mut work).unwrap()));
+        assert!(m.accepts(&m.step(&s, b"a/x/b", &mut work).unwrap()));
+        assert!(!m.accepts(&m.step(&s, b"a", &mut work).unwrap()));
+        assert!(!Matcher::alive(&m.step(&s, b"b", &mut work).unwrap()));
+    }
+
+    #[test]
+    fn oversized_suffix_truncates_before_the_matcher() {
+        let c = DirCache::new();
+        let huge = "a".repeat(MAX_GLOB_SUFFIX_BYTES + 8);
+        let e = expand(
+            &[lit("./locales/"), lit(huge.as_str())],
+            Path::new("/tmp"),
+            &c,
+            1000,
+        );
+        let Expansion::Matches {
+            matches, truncated, ..
+        } = e
+        else {
+            panic!("expected a truncated expansion");
+        };
+        assert!(truncated);
+        assert!(matches.is_empty());
+        // A normal suffix still expands.
+        let t = tree();
+        let e = expand(
+            &[lit("./locales/"), wild(), lit(".json")],
+            t.path(),
+            &c,
+            1000,
+        );
+        assert!(!rel(t.path(), &e).0.is_empty());
+        assert!(!rel(t.path(), &e).1);
     }
 }

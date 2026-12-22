@@ -81,7 +81,9 @@ use turborepo_trace_core::names::{Anchored, EVERYTHING_BELOW, MAX_UPS, NameKind}
 
 use crate::lex::{Kind, Tok, string_value, tokenize};
 
-/// Most expressions followed per file.
+/// Most source bytes followed per file.
+const MAX_BYTES: usize = 4 << 20;
+/// Most declarations, seeds and expressions followed per file.
 const MAX_STEPS: u32 = 4096;
 /// Most values of one name.
 const MAX_VALUES: usize = 8;
@@ -509,14 +511,24 @@ impl<'s> Walk<'s> {
                 let name = self
                     .id(a)
                     .filter(|w| !keyword(w) && (b - a == 1 || !self.p(a + 1, b'.')));
-                let variadic = (a..b).any(|k| self.p(k, b'.') && self.p(k + 1, b'.'));
+                let variadic = (a + 1 < b && self.p(a, b'.') && self.p(a + 1, b'.'))
+                    || (a + 2 < b && self.p(a + 1, b'.') && self.p(a + 2, b'.'));
                 (name, variadic)
             })
             .collect()
     }
 
+    /// Charges one unit of work against the file-wide budget.
+    fn charge(&mut self) -> Step {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(Coarse);
+        }
+        Ok(())
+    }
+
     /// The function declarations of the file.
-    fn declarations(&mut self) {
+    fn declarations(&mut self) -> Step {
         let n = self.toks.len();
         let mut i = 0;
         while i < n {
@@ -549,6 +561,7 @@ impl<'s> Walk<'s> {
                 i += 1;
                 continue;
             }
+            self.charge()?;
             let params = self.params(j);
             j = self.mate[j] + 1;
             let mut results = Vec::new();
@@ -578,7 +591,7 @@ impl<'s> Walk<'s> {
                     body = Some((j, self.mate[j]));
                     break;
                 }
-                if self.starts(j) && j > i + 1 && !self.p(j - 1, b';') {
+                if self.starts(j) && j > i + 1 {
                     // A declaration without a body.
                     break;
                 }
@@ -589,7 +602,7 @@ impl<'s> Walk<'s> {
                 j += 1;
             }
             let Some(body) = body else {
-                i += 1;
+                i = j;
                 continue;
             };
             let mut declared: HashSet<&'s [u8]> = HashSet::new();
@@ -638,11 +651,7 @@ impl<'s> Walk<'s> {
             self.vals.push(HashMap::new());
             i = body.1 + 1;
         }
-    }
-
-    /// The function whose body holds the token `i`.
-    fn func_at(&self, i: usize) -> Option<usize> {
-        self.funcs.iter().position(|f| f.body.0 < i && i < f.body.1)
+        Ok(())
     }
 
     /// The name `name` of the function `f` also has the values `vals`.
@@ -962,6 +971,7 @@ impl<'s> Walk<'s> {
         if i > 0 && (self.p(i - 1, b'.') || self.word(i - 1, b"var")) {
             return Ok(());
         }
+        self.charge()?;
         if self.target(i)? {
             return Ok(());
         }
@@ -975,10 +985,6 @@ impl<'s> Walk<'s> {
             && self.field_name(i)
         {
             return Ok(());
-        }
-        self.steps += 1;
-        if self.steps > MAX_STEPS {
-            return Err(Coarse);
         }
         let (mut a, mut b) = (i, i + 1);
         let mut vals = vals;
@@ -1334,11 +1340,21 @@ impl<'s> Walk<'s> {
     /// in a function binds `file`. `false`: there is none.
     fn seeds(&mut self) -> Step<bool> {
         let mut any = false;
+        let mut func = 0;
         for i in 2..self.toks.len() {
             if !(self.word(i, b"Caller") && self.p(i - 1, b'.') && self.word(i - 2, b"runtime")) {
                 continue;
             }
-            let Some(f) = self.func_at(i) else {
+            self.charge()?;
+            while func < self.funcs.len() && self.funcs[func].body.1 <= i {
+                func += 1;
+            }
+            let Some(f) = self
+                .funcs
+                .get(func)
+                .filter(|f| f.body.0 < i && i < f.body.1)
+                .map(|_| func)
+            else {
                 return Err(Coarse);
             };
             let zero = self
@@ -1386,13 +1402,12 @@ impl<'s> Walk<'s> {
     }
 
     fn run(&mut self) -> Step {
-        self.declarations();
+        self.declarations()?;
         if !self.seeds()? {
             return Ok(());
         }
         for _ in 0..MAX_ROUNDS {
             self.changed = false;
-            self.steps = 0;
             for f in 0..self.funcs.len() {
                 if self.vals[f].is_empty() {
                     continue;
@@ -1414,6 +1429,9 @@ impl<'s> Walk<'s> {
 /// a use of it cannot be followed, and the file names everything below its
 /// location.
 pub fn follow(src: &[u8]) -> Option<Followed> {
+    if src.len() > MAX_BYTES {
+        return None;
+    }
     let mut w = Walk::new(src);
     w.run().ok()?;
     let line_of = |at: u32| {
@@ -1814,5 +1832,94 @@ mod tests {
                 let _ = follow(&without);
             }
         }
+    }
+
+    #[test]
+    fn many_functions_and_callers_stay_bounded_and_follow_in_order() {
+        use std::fmt::Write as _;
+
+        // Within budget: callers across sparse functions (including two in one
+        // function body) map to their enclosing functions in a single pass.
+        let mut sparse = String::from("package p\n");
+        let _ = writeln!(
+            sparse,
+            "func first() {{\n\t_, a, _, _ := runtime.Caller(0)\n\t_, b, _, _ := \
+             runtime.Caller(0)\n\tother.Use(filepath.Join(filepath.Dir(a), \
+             \"first-a\"))\n\tother.Use(filepath.Join(filepath.Dir(b), \"first-b\"))\n}}"
+        );
+        for i in 0..500 {
+            let _ = writeln!(sparse, "func padA{i}() {{}}");
+        }
+        let mid_line = 1 + sparse.bytes().filter(|&b| b == b'\n').count() as u32 + 2;
+        let _ = writeln!(
+            sparse,
+            "func middle() {{\n\t_, file, _, _ := \
+             runtime.Caller(0)\n\tother.Use(filepath.Join(filepath.Dir(file), \"mid\"))\n}}"
+        );
+        for i in 0..500 {
+            let _ = writeln!(sparse, "func padB{i}() {{}}");
+        }
+        let last_line = 1 + sparse.bytes().filter(|&b| b == b'\n').count() as u32 + 2;
+        let _ = writeln!(
+            sparse,
+            "func last() {{\n\t_, file, _, _ := \
+             runtime.Caller(0)\n\tother.Use(filepath.Join(filepath.Dir(file), \"last\"))\n}}"
+        );
+        assert_eq!(
+            entries(&sparse),
+            some(&[
+                (5, "first-a"),
+                (6, "first-b"),
+                (mid_line, "mid"),
+                (last_line, "last"),
+            ])
+        );
+
+        // A caller between two functions is outside any function body.
+        let between = "package p\nfunc before() {}\nvar _ = func() string {\n\t_, file, _, _ := \
+                       runtime.Caller(0)\n\treturn filepath.Dir(file)\n}()\nfunc after() {}\n";
+        assert_eq!(entries(between), None);
+
+        // Over the declaration and seeding budget: falls back to the coarse mark.
+        let mut many = String::from("package p\n");
+        for i in 0..20_000 {
+            let _ = writeln!(
+                many,
+                "func f{i}() {{ _, file, _, _ := runtime.Caller(0); _ = filepath.Dir(file) }}"
+            );
+        }
+        assert_eq!(entries(&many), None);
+        let n = crate::names::names(many.as_bytes(), false);
+        assert!(n.anchor.is_some());
+        assert!(n.anchored.is_empty());
+
+        // Over the byte cap: falls back before tokenizing.
+        let mut huge = String::from(
+            "package p\nfunc f() {\n\t_, file, _, _ := \
+             runtime.Caller(0)\n\tother.Use(filepath.Dir(file))\n}\n// ",
+        );
+        huge.extend(std::iter::repeat_n('a', MAX_BYTES));
+        assert_eq!(entries(&huge), None);
+    }
+
+    #[test]
+    fn bodyless_semicolon_declarations_and_nested_variadic_params() {
+        use std::fmt::Write as _;
+
+        let mut src = String::from("package p\n");
+        for i in 0..100 {
+            let _ = write!(src, "func ext{i}(); ");
+        }
+        let _ = writeln!(
+            src,
+            "func real() {{\n\t_, file, _, _ := \
+             runtime.Caller(0)\n\tother.Use(filepath.Join(filepath.Dir(file), \"ok\"))\n}}"
+        );
+        assert_eq!(entries(&src), some(&[(4, "ok")]));
+
+        let nested = "package p\nfunc caller() {\n\t_, file, _, _ := \
+                      runtime.Caller(0)\n\trun(filepath.Dir(file), nil)\n}\nfunc run(dir string, \
+                      cb func(...string)) {\n\tother.Use(filepath.Join(dir, \"nested\"))\n}\n";
+        assert_eq!(entries(nested), some(&[(7, "nested")]));
     }
 }

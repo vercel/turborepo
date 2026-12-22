@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 //! Native Windows x64 CPython: the verified build at uv's key directory, the
 //! batch launcher behind the Store's forwarder, and bytecode compilation.
+#![allow(clippy::disallowed_methods)]
 
 use std::{collections::BTreeMap, ffi::OsStr, io::Write, path::PathBuf};
 

@@ -35,11 +35,12 @@ use turborepo_repository::{
     package_json::PackageJson,
     package_manager::{PackageManager, npmrc::NpmRc},
     prune_knowledge::{PruneDomainId, PrunePlan},
+    repo_files::RepoFiles,
     task_contracts::PrunePackageMode,
 };
+use turborepo_style::{BOLD, ColorConfig};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_turbo_json::{FutureFlags, RawRootTurboJson, RawTurboJson};
-use turborepo_ui::{BOLD, ColorConfig};
 
 pub const DEFAULT_OUTPUT_DIR: &str = "out";
 
@@ -51,7 +52,7 @@ pub enum Error {
     #[error("I/O error while pruning: {0}")]
     Io(#[from] std::io::Error),
     #[error("File system error while pruning. The error from the operating system is: {0}")]
-    Fs(#[from] turborepo_fs::Error),
+    Fs(#[from] copy::Error),
     #[error("JSON error while pruning: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Path error while pruning: {0}")]
@@ -139,6 +140,7 @@ static ADDITIONAL_DIRECTORIES: LazyLock<Vec<(&'static RelativeUnixPath, Option<C
         ]
     });
 
+mod copy;
 mod javascript;
 mod managed_setup;
 mod tasks;
@@ -320,28 +322,26 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     let workspaces = selection.workspaces.clone();
     let workspace_paths = selection.javascript_paths;
     let docker = selection.docker;
-    let retained_workspace_names: HashSet<_> = workspaces
-        .iter()
-        .filter_map(|workspace| match workspace {
-            PackageName::Root => None,
-            PackageName::Other(name) => Some(name.as_str()),
-        })
-        .collect();
     let excluded_dev_workspaces = if prune.production
         && prune
             .package_graph
             .package_manager()
             .is_some_and(PackageManager::requires_dev_workspaces_on_install)
     {
+        // Decide membership by graph identity before translating to the names
+        // package.json uses. An omitted native namesake is not a JS exclusion.
+        let retained: HashSet<_> = workspaces.iter().collect();
         prune
             .package_graph
             .package_task_contexts()
-            .filter_map(|context| match context.package() {
-                PackageName::Root => None,
-                PackageName::Other(name) if !retained_workspace_names.contains(name.as_str()) => {
-                    Some(name.clone())
-                }
-                PackageName::Other(_) => None,
+            .filter(|context| {
+                context.is_package_json_scope() && !retained.contains(context.package())
+            })
+            .filter_map(|context| {
+                prune
+                    .package_graph
+                    .package_selectors(context.package())
+                    .map(|(name, _)| name.to_owned())
             })
             .collect()
     } else {
@@ -523,8 +523,9 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
         }
 
         if let Some(package_manager) = prune.package_graph.package_manager() {
+            let repo_files = RepoFiles::new();
             for workspace_config_path in
-                package_manager.workspace_configuration_paths(&prune.root)?
+                package_manager.workspace_configuration_paths(&prune.root, &repo_files)?
             {
                 if rendered_workspace_config_path == Some(workspace_config_path) {
                     continue;
@@ -730,7 +731,7 @@ fn copy_output_file(
 
     let metadata = from.symlink_metadata()?;
     if metadata.file_type().is_symlink() {
-        turborepo_fs::copy_file(from, dest)?;
+        copy::copy_file(from, dest)?;
         return Ok(());
     }
 
@@ -817,25 +818,25 @@ fn sync_prune_finalize_files(
             continue;
         }
 
-        if let Err(error) = turborepo_fs::copy_file(&source, destination) {
+        if let Err(error) = copy::copy_file(&source, destination) {
             warn!("unable to synchronize finalized prune file {path:?}: {error}");
         }
     }
 }
 
-struct Prune<'a> {
+struct Prune {
     package_graph: PackageGraph,
     root: AbsoluteSystemPathBuf,
     out_directory: AbsoluteSystemPathBuf,
     full_directory: AbsoluteSystemPathBuf,
     docker: bool,
     production: bool,
-    scope: &'a [String],
+    scope: Vec<PackageName>,
     use_gitignore: bool,
     uses_per_workspace_lockfiles: bool,
     /// The contents of the package directories being copied, resolved by a
     /// single walk of the repository. See [`Prune::plan_package_copies`].
-    copy_plan: OnceLock<turborepo_fs::CopyPlan>,
+    copy_plan: OnceLock<copy::CopyPlan>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -847,11 +848,25 @@ enum CopyDestination {
     All,
 }
 
-fn validate_prune_targets(package_graph: &PackageGraph, scope: &[String]) -> Result<(), Error> {
-    for target in scope {
-        let workspace = PackageName::Other(target.clone());
-        let Some(context) = package_graph.package_task_context(&workspace) else {
-            return Err(Error::MissingWorkspace(workspace));
+fn resolve_prune_targets(
+    package_graph: &PackageGraph,
+    scope: &[String],
+) -> Result<Vec<PackageName>, Error> {
+    let mut targets = Vec::new();
+    for selector in scope {
+        let matches = package_graph.resolve_package_selector(selector);
+        if matches.is_empty() {
+            return Err(Error::MissingWorkspace(PackageName::from(
+                selector.as_str(),
+            )));
+        }
+        targets.extend(matches);
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    for workspace in &targets {
+        let Some(context) = package_graph.package_task_context(workspace) else {
+            return Err(Error::MissingWorkspace(workspace.clone()));
         };
         // A package anchored at the repository root (e.g. the synthetic
         // Cargo workspace package) has no directory of its own; pruning it
@@ -859,7 +874,7 @@ fn validate_prune_targets(package_graph: &PackageGraph, scope: &[String]) -> Res
         if context.kind() == PackageTaskContextKind::Aggregate
             || context.directory().components().next().is_none()
         {
-            return Err(Error::PackageNotPruneable(target.clone()));
+            return Err(Error::PackageNotPruneable(workspace.to_string()));
         }
         let definition_path = package_graph
             .package_definition_path(context.package())
@@ -875,10 +890,10 @@ fn validate_prune_targets(package_graph: &PackageGraph, scope: &[String]) -> Res
                 .count()
         );
     }
-    Ok(())
+    Ok(targets)
 }
 
-impl<'a> Prune<'a> {
+impl Prune {
     fn package_context(&self, package: &PackageName) -> Result<PackageTaskContext<'_>, Error> {
         self.package_graph
             .package_task_context(package)
@@ -894,7 +909,7 @@ impl<'a> Prune<'a> {
             .ok_or_else(|| Error::MissingPackageDefinition(context.package().clone()))
     }
 
-    async fn new(input: &'a PruneInput, telemetry: CommandEventBuilder) -> Result<Self, Error> {
+    async fn new(input: &PruneInput, telemetry: CommandEventBuilder) -> Result<Self, Error> {
         telemetry.track_arg_usage(
             "dangerously-allow-missing-package-manager",
             input.allow_missing_package_manager,
@@ -926,7 +941,7 @@ impl<'a> Prune<'a> {
         trace!("production: {}", input.production);
         trace!("out directory: {}", &out_directory);
 
-        validate_prune_targets(&package_graph, &input.scope)?;
+        let scope = resolve_prune_targets(&package_graph, &input.scope)?;
 
         // A JavaScript project must have a lockfile to subgraph. A pure Cargo
         // workspace has no JavaScript package manager and no JS lockfile; its
@@ -959,7 +974,7 @@ impl<'a> Prune<'a> {
             full_directory,
             docker: input.docker,
             production: input.production,
-            scope: &input.scope,
+            scope,
             use_gitignore: input.use_gitignore,
             uses_per_workspace_lockfiles,
             copy_plan: OnceLock::new(),
@@ -984,7 +999,7 @@ impl<'a> Prune<'a> {
             .map(|context| self.root.resolve(context.directory()))
             .collect();
 
-        let plan = turborepo_fs::CopyPlan::new(
+        let plan = copy::CopyPlan::new(
             directories.iter().map(|directory| directory.as_ref()),
             self.use_gitignore,
             Some(&self.root),
@@ -996,9 +1011,9 @@ impl<'a> Prune<'a> {
 
     /// The planned copies, falling back to walking each source on demand for
     /// directories that were not known ahead of time.
-    fn copy_plan(&self) -> &turborepo_fs::CopyPlan {
+    fn copy_plan(&self) -> &copy::CopyPlan {
         self.copy_plan
-            .get_or_init(|| turborepo_fs::CopyPlan::unplanned(self.use_gitignore, Some(&self.root)))
+            .get_or_init(|| copy::CopyPlan::unplanned(self.use_gitignore, Some(&self.root)))
     }
 
     fn docker_directory(&self) -> AbsoluteSystemPathBuf {
@@ -1245,7 +1260,7 @@ impl<'a> Prune<'a> {
             let docker_package_dir = self.docker_directory().resolve(package_directory);
             docker_package_dir.ensure_dir()?;
             if let Some(manifest_name) = abs_manifest_path.file_name() {
-                turborepo_fs::copy_file(
+                copy::copy_file(
                     &abs_manifest_path,
                     docker_package_dir.join_component(manifest_name),
                 )?;
@@ -1316,7 +1331,7 @@ impl<'a> Prune<'a> {
                 docker_package_json.ensure_dir()?;
                 docker_package_json.create_with_contents(contents)?;
             } else {
-                turborepo_fs::copy_file(&package_json_path, docker_package_json)?;
+                copy::copy_file(&package_json_path, docker_package_json)?;
             }
             self.create_docker_bin_stubs(
                 &workspace_package_json,
@@ -1334,7 +1349,7 @@ impl<'a> Prune<'a> {
                 let lockfile_name = package_manager.lockfile_name();
                 let ws_lockfile = original_dir.join_component(lockfile_name);
                 if ws_lockfile.try_exists()? {
-                    turborepo_fs::copy_file(
+                    copy::copy_file(
                         &ws_lockfile,
                         docker_workspace_dir.join_component(lockfile_name),
                     )?;
@@ -1480,7 +1495,10 @@ impl<'a> Prune<'a> {
             .into_iter()
             .flatten()
             .filter_map(|dependency| match dependency {
-                PackageNode::Workspace(PackageName::Other(name)) => Some(name.clone()),
+                PackageNode::Workspace(package) => self
+                    .package_graph
+                    .package_selectors(package)
+                    .map(|(name, _)| name.to_owned()),
                 _ => None,
             })
             .collect()
@@ -1489,12 +1507,7 @@ impl<'a> Prune<'a> {
     fn internal_dependencies(&self, linked: &[PackageName]) -> Result<Vec<PackageName>, Error> {
         // Install-oriented package closure including required same-name peer
         // workspaces — from relationship knowledge, not PackageJson peer tables.
-        let seeds: Vec<PackageName> = self
-            .scope
-            .iter()
-            .map(|workspace| PackageName::Other(workspace.clone()))
-            .chain(linked.iter().cloned())
-            .collect();
+        let seeds: Vec<_> = self.scope.iter().chain(linked).cloned().collect();
         let mode = if self.production {
             turborepo_repository::package_graph::PruneDependencyMode::ProductionOnly
         } else {
@@ -1622,11 +1635,22 @@ impl<'a> Prune<'a> {
             return Ok(());
         };
 
-        let pruned_turbo_json = turbo_json.prune_tasks(workspaces);
+        // A retained package can have both a shared definition and a more
+        // specific toolchain override, regardless of its current graph ID.
+        let selectors = workspaces
+            .iter()
+            .filter_map(|identity| {
+                self.package_graph
+                    .package_selectors(&PackageName::from(identity.as_str()))
+                    .map(|(bare, qualified)| [bare.to_owned(), qualified])
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        let pruned_turbo_json = turbo_json.prune_tasks(&selectors);
         let new_turbo_path = self.full_directory.resolve(turbo_json_name);
         new_turbo_path.create_with_contents(serde_json::to_string_pretty(&pruned_turbo_json)?)?;
         if self.docker && managed_setup {
-            turborepo_fs::copy_file(
+            copy::copy_file(
                 new_turbo_path,
                 self.docker_directory().resolve(turbo_json_name),
             )?;
@@ -1662,17 +1686,16 @@ mod tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_errors::Spanned;
     use turborepo_repository::{
+        cargo,
         discovery::{DiscoveryResponse, PackageDiscovery},
+        go,
         native_tasks::{
             NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
         },
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::PackageManager,
-        prune_knowledge::{
-            CARGO_PRUNE_DOMAIN, GO_PRUNE_DOMAIN, PYTHON_PRUNE_DOMAIN, PruneDomain, PruneDomainId,
-            PrunePlan,
-        },
+        prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
         relationships::{DependencyKind, Relationship},
         task_contracts::{PrunePackageMode, ScopeTaskContract},
         toolchain::{
@@ -1680,12 +1703,13 @@ mod tests {
             DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
             WorkspaceRoot,
         },
+        uv,
     };
 
     use super::{
         ADDITIONAL_FILES, ColorConfig, CommandEventBuilder, Error, FutureFlags, Prune, PruneInput,
         PruneSelectionPlan, finalized_path_is_contained, plan_native_domains,
-        sync_prune_finalize_files, validate_prune_targets,
+        resolve_prune_targets, sync_prune_finalize_files,
     };
 
     struct MockDiscovery;
@@ -1845,14 +1869,12 @@ mod tests {
                     vec![
                         DiscoveredPackage::package(
                             Some("cargo-app".to_string()),
-                            PackageJson::default(),
                             self.root.join_components(&["crates", "app", "Cargo.toml"]),
                         )
                         .with_native_relationships(Vec::new())
                         .with_task_contract(native_contract()),
                         DiscoveredPackage::aggregate(
                             "cargo-workspace".to_string(),
-                            PackageJson::default(),
                             self.root.join_component("Cargo.toml"),
                         )
                         .with_native_relationships(vec![Relationship::internal(
@@ -1918,24 +1940,19 @@ mod tests {
                     .join_components(&manifest.split('/').collect::<Vec<_>>());
                 Ok(DiscoveredPackages::new(
                     vec![
-                        DiscoveredPackage::package(
-                            Some(member.into()),
-                            PackageJson::default(),
-                            member_path,
-                        )
-                        .with_native_relationships(Vec::new())
-                        .with_native_tasks(vec![NativeTask::command_task(
-                            "build",
-                            format!("{} build", self.toolchain),
-                            NativeCommandProgram::Tool(self.toolchain.as_str().into()),
-                            NativeCommandArguments::new(vec!["build".into()]),
-                            None,
-                            WorkingDirectoryPolicy::RepositoryRoot,
-                        )])
-                        .with_task_contract(contract()),
+                        DiscoveredPackage::package(Some(member.into()), member_path)
+                            .with_native_relationships(Vec::new())
+                            .with_native_tasks(vec![NativeTask::command_task(
+                                "build",
+                                format!("{} build", self.toolchain),
+                                NativeCommandProgram::Tool(self.toolchain.as_str().into()),
+                                NativeCommandArguments::new(vec!["build".into()]),
+                                None,
+                                WorkingDirectoryPolicy::RepositoryRoot,
+                            )])
+                            .with_task_contract(contract()),
                         DiscoveredPackage::aggregate(
                             aggregate.into(),
-                            PackageJson::default(),
                             self.root.join_component(root_manifest),
                         )
                         .with_native_relationships(vec![Relationship::internal(
@@ -1971,7 +1988,7 @@ mod tests {
         let native = || {
             Arc::new(NativePruneObservation {
                 root: root.clone(),
-                domain: CARGO_PRUNE_DOMAIN.clone(),
+                domain: cargo::PRUNE_DOMAIN.clone(),
             })
         };
         if include_javascript {
@@ -2001,12 +2018,12 @@ mod tests {
         }
     }
 
-    fn in_memory_prune<'a>(
+    fn in_memory_prune(
         root: &AbsoluteSystemPathBuf,
         package_graph: PackageGraph,
-        scope: &'a [String],
+        scope: Vec<PackageName>,
         docker: bool,
-    ) -> Prune<'a> {
+    ) -> Prune {
         let out_directory = root.join_component("out");
         Prune {
             package_graph,
@@ -2055,21 +2072,24 @@ mod tests {
 
         for docker in [false, true] {
             let graph = cargo_prune_graph(&root, false).await;
-            let scope = vec!["cargo-app".to_string()];
-            let prune = in_memory_prune(&root, graph, &scope, docker);
+            let scope = vec![PackageName::from("cargo-app")];
+            let prune = in_memory_prune(&root, graph, scope, docker);
             let workspaces = prune.internal_dependencies(&[]).unwrap();
             let selection =
                 PruneSelectionPlan::new(&prune.package_graph, workspaces, docker).unwrap();
 
             assert!(selection.javascript_workspaces.is_empty());
             assert!(selection.javascript_paths.is_empty());
-            assert_eq!(selection.native_domains[&CARGO_PRUNE_DOMAIN], ["cargo-app"]);
+            assert_eq!(
+                selection.native_domains[&cargo::PRUNE_DOMAIN],
+                ["cargo-app"]
+            );
             assert_eq!(selection.docker, docker);
 
             let native_plans =
                 plan_native_domains(&prune.package_graph, &selection.native_domains).unwrap();
             assert_eq!(native_plans.len(), 1);
-            assert_eq!(native_plans[0].0, CARGO_PRUNE_DOMAIN.clone());
+            assert_eq!(native_plans[0].0, cargo::PRUNE_DOMAIN.clone());
             assert_eq!(native_plans[0].1.copy_paths, ["cargo.lock"]);
             assert!(
                 !root.join_component("out").exists(),
@@ -2085,8 +2105,8 @@ mod tests {
 
         for docker in [false, true] {
             let graph = cargo_prune_graph(&root, true).await;
-            let scope = vec!["js-pkg".to_string()];
-            let prune = in_memory_prune(&root, graph, &scope, docker);
+            let scope = vec![PackageName::from("js-pkg")];
+            let prune = in_memory_prune(&root, graph, scope, docker);
             let workspaces = prune.internal_dependencies(&[]).unwrap();
             let selection =
                 PruneSelectionPlan::new(&prune.package_graph, workspaces, docker).unwrap();
@@ -2110,7 +2130,7 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         let graph = cargo_prune_graph(&root, false).await;
 
-        let error = validate_prune_targets(&graph, &["cargo-workspace".to_string()]).unwrap_err();
+        let error = resolve_prune_targets(&graph, &["cargo-workspace".to_string()]).unwrap_err();
 
         assert!(matches!(
             error,
@@ -2178,9 +2198,9 @@ mod tests {
     async fn prune_selection_plan_separates_js_native_and_docker_intent_in_memory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let domain = CARGO_PRUNE_DOMAIN.clone();
-        let go_domain = GO_PRUNE_DOMAIN.clone();
-        let python_domain = PYTHON_PRUNE_DOMAIN.clone();
+        let domain = cargo::PRUNE_DOMAIN.clone();
+        let go_domain = go::PRUNE_DOMAIN.clone();
+        let python_domain = uv::PRUNE_DOMAIN.clone();
         let graph = PackageGraph::builder(
             &root,
             PackageJson::from_value(json!({
@@ -2220,7 +2240,7 @@ mod tests {
         .await
         .unwrap();
         let scope = ["app", "cargo-app", "go-app", "py-app"]
-            .map(str::to_string)
+            .map(PackageName::from)
             .to_vec();
         let out = root.join_component("out");
         let prune = Prune {
@@ -2230,7 +2250,7 @@ mod tests {
             full_directory: out.clone(),
             docker: true,
             production: false,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
@@ -2359,23 +2379,23 @@ mod tests {
         .with_package_jsons(Some(manifests))
         .with_contributor(Arc::new(NativePruneObservation {
             root: root.clone(),
-            domain: CARGO_PRUNE_DOMAIN.clone(),
+            domain: cargo::PRUNE_DOMAIN.clone(),
         }))
         .with_contributor(Arc::new(OtherNativePruneObservation {
             root: root.clone(),
-            domain: GO_PRUNE_DOMAIN.clone(),
+            domain: go::PRUNE_DOMAIN.clone(),
             toolchain: ToolchainId::GO,
         }))
         .with_contributor(Arc::new(OtherNativePruneObservation {
             root: root.clone(),
-            domain: PYTHON_PRUNE_DOMAIN.clone(),
+            domain: uv::PRUNE_DOMAIN.clone(),
             toolchain: ToolchainId::PYTHON,
         }))
         .without_external_dependencies()
         .build()
         .await
         .unwrap();
-        let scope = vec!["web".to_string()];
+        let scope = vec![PackageName::from("web")];
         let output = root.join_component("out");
         let mut prune = Prune {
             package_graph: graph,
@@ -2384,7 +2404,7 @@ mod tests {
             full_directory: output.clone(),
             docker: true,
             production: false,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
@@ -2412,7 +2432,7 @@ mod tests {
         let input = PruneInput {
             repo_root: root.clone(),
             color_config: ColorConfig::new(true),
-            scope: scope.clone(),
+            scope: vec!["web".to_string()],
             docker: true,
             production: false,
             output_dir: "out".into(),
@@ -2446,12 +2466,12 @@ mod tests {
             plan.workspaces
                 .contains(&PackageName::from("cargo-workspace"))
         );
-        assert_eq!(plan.native_domains[&CARGO_PRUNE_DOMAIN], ["cargo-app"]);
-        assert_eq!(plan.native_domains[&GO_PRUNE_DOMAIN], ["go-app"]);
+        assert_eq!(plan.native_domains[&cargo::PRUNE_DOMAIN], ["cargo-app"]);
+        assert_eq!(plan.native_domains[&go::PRUNE_DOMAIN], ["go-app"]);
         let native_plans = plan_native_domains(&prune.package_graph, &plan.native_domains).unwrap();
         let cargo_plan = native_plans
             .iter()
-            .find(|(domain, _)| domain == &CARGO_PRUNE_DOMAIN.clone())
+            .find(|(domain, _)| domain == &cargo::PRUNE_DOMAIN.clone())
             .expect("the kept Cargo member produces a domain plan");
         assert_eq!(cargo_plan.1.copy_paths, ["cargo.lock"]);
 
@@ -2481,7 +2501,7 @@ mod tests {
             pruned_turbo_json["tasks"]["cargo-workspace#check"]["env"][0],
             "AGGREGATE_CHECK"
         );
-        assert_eq!(plan.native_domains[&PYTHON_PRUNE_DOMAIN], ["py-app"]);
+        assert_eq!(plan.native_domains[&uv::PRUNE_DOMAIN], ["py-app"]);
         let paths = plan.javascript_paths.into_iter().collect::<HashSet<_>>();
         assert_eq!(
             paths,
@@ -2536,7 +2556,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let scope = vec!["pkg-a".to_string()];
+        let scope = vec![PackageName::from("pkg-a")];
         let out_directory = root.join_component("out");
         let prune = Prune {
             package_graph,
@@ -2545,7 +2565,7 @@ mod tests {
             full_directory: out_directory,
             docker: false,
             production: false,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
@@ -2598,7 +2618,7 @@ mod tests {
         let json_directory = out_directory.join_component("json");
         full_directory.create_dir_all().unwrap();
         json_directory.create_dir_all().unwrap();
-        let scope = vec!["web".to_string()];
+        let scope = vec![PackageName::from("web")];
         let prune = Prune {
             package_graph,
             root: root.clone(),
@@ -2606,7 +2626,7 @@ mod tests {
             full_directory,
             docker: true,
             production: false,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
@@ -2736,7 +2756,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let scope = vec!["web".to_string()];
+        let scope = vec![PackageName::from("web")];
         let out_directory = root.join_component("out");
         let prune = Prune {
             package_graph,
@@ -2745,7 +2765,7 @@ mod tests {
             full_directory: out_directory,
             docker: false,
             production: true,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
@@ -2815,7 +2835,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let scope = vec!["pkg-b".to_string()];
+        let scope = vec![PackageName::from("pkg-b")];
         let out_directory = root.join_component("out");
         let prune = Prune {
             package_graph,
@@ -2824,7 +2844,7 @@ mod tests {
             full_directory: out_directory,
             docker: false,
             production: false,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),
@@ -2895,7 +2915,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let scope = vec!["pkg-b".to_string()];
+        let scope = vec![PackageName::from("pkg-b")];
         let out_directory = root.join_component("out");
         let prune = Prune {
             package_graph,
@@ -2904,7 +2924,7 @@ mod tests {
             full_directory: out_directory,
             docker: false,
             production: true,
-            scope: &scope,
+            scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
             copy_plan: OnceLock::new(),

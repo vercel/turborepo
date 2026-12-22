@@ -1,8 +1,8 @@
-import fs from "node:fs";
 import path from "node:path";
 import type { Schema } from "@turbo/types";
 import { findRootSync } from "@manypkg/find-root";
 import json5 from "json5";
+import { readRegularFile } from "./regular-file";
 
 const TURBO_CONFIG_FILES = ["turbo.json", "turbo.jsonc"] as const;
 
@@ -37,7 +37,7 @@ function searchUpForTurboConfig(cwd: string): string | null {
   while (dir !== fsRoot) {
     for (const filename of TURBO_CONFIG_FILES) {
       try {
-        const content = fs.readFileSync(path.join(dir, filename)).toString();
+        const content = readRegularFile(path.join(dir, filename)).toString();
         if (isRootTurboConfig(content)) {
           return dir;
         }

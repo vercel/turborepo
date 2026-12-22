@@ -12,7 +12,7 @@
 //! change the makefile itself (`$(eval …)`) are recorded in [`Exp::issues`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -30,6 +30,10 @@ const MAX_DEPTH: u32 = 48;
 const MAX_LEN: usize = 256 * 1024;
 /// Maximum total work (characters produced) per expander.
 const MAX_WORK: usize = 4 * 1024 * 1024;
+/// Directories a `$(wildcard)` walk may enter, independent of matches emitted.
+const MAX_GLOB_DIRS: usize = 2_048;
+/// Directory entries a `$(wildcard)` walk may consider.
+const MAX_GLOB_STEPS: usize = 20_000;
 
 /// An unknown value named `name` (sanitized to `[A-Za-z0-9_]`).
 pub fn unknown(name: &str) -> String {
@@ -267,10 +271,57 @@ impl<'a> Exp<'a> {
         }
     }
 
+    /// Whether an expansion *result* of `n` bytes is allowed. Input text is not
+    /// a result: use [`charge`] for argument copies.
+    fn room(&mut self, n: usize) -> bool {
+        if n > MAX_LEN || self.work.saturating_add(n) > MAX_WORK {
+            self.issue(UncertaintyKind::ParseIncomplete, "make expansion too long");
+            self.work = MAX_WORK.saturating_add(1);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Charges `n` bytes of argument or copied input text against the work
+    /// budget only. A long `$(words …)` list is input, not an output, so it is
+    /// not refused for exceeding [`MAX_LEN`].
+    fn charge(&mut self, n: usize) -> bool {
+        if self.work.saturating_add(n) > MAX_WORK {
+            self.issue(UncertaintyKind::ParseIncomplete, "make expansion too long");
+            self.work = MAX_WORK.saturating_add(1);
+            false
+        } else {
+            self.work += n;
+            true
+        }
+    }
+
+    /// Expands a function argument. A literal longer than one result is still
+    /// input: `$(words)` must count it. Nested `$` expansions stay results.
+    fn expand_arg(&mut self, s: &str) -> String {
+        if !s.contains('$') {
+            if !self.charge(s.len()) {
+                return unknown("long");
+            }
+            return s.to_string();
+        }
+        self.expand(s)
+    }
+
+    /// Copies `s` only when it fits. Literal text is charged before the copy.
+    fn copy_bounded(&mut self, s: &str) -> String {
+        if !self.room(s.len()) {
+            return unknown("long");
+        }
+        self.work += s.len();
+        s.to_string()
+    }
+
     /// Expands `s`.
     pub fn expand(&mut self, s: &str) -> String {
         if !s.contains('$') {
-            return s.to_string();
+            return self.copy_bounded(s);
         }
         if self.depth >= MAX_DEPTH || self.work > MAX_WORK {
             self.issue(UncertaintyKind::ParseIncomplete, "make expansion too deep");
@@ -283,7 +334,13 @@ impl<'a> Exp<'a> {
         while i < b.len() {
             if b[i] != b'$' {
                 let j = s[i..].find('$').map_or(b.len(), |k| i + k);
-                out.push_str(&s[i..j]);
+                let piece = &s[i..j];
+                if !self.room(piece.len()) {
+                    out.clear();
+                    out.push_str(&unknown("long"));
+                    break;
+                }
+                out.push_str(piece);
                 i = j;
                 continue;
             }
@@ -356,10 +413,8 @@ impl<'a> Exp<'a> {
             } else {
                 (format!("%{from}"), format!("%{to}"))
             };
-            return words(&val)
-                .map(|w| patsubst_word(&pf, &pt, w))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let parts: Vec<String> = words(&val).map(|w| patsubst_word(&pf, &pt, w)).collect();
+            return join_bounded(self, &parts);
         }
         let name = self.expand(inner);
         self.var(&name)
@@ -445,6 +500,23 @@ impl<'a> Exp<'a> {
     }
 
     fn function(&mut self, name: &str, args: &str) -> String {
+        // Every entry, including a direct built-in dispatch from `$(call)`, pays
+        // the shared depth and work budget. Argument text is charged before it
+        // is copied again.
+        if self.depth >= MAX_DEPTH {
+            self.issue(UncertaintyKind::ParseIncomplete, "make expansion too deep");
+            return unknown("deep");
+        }
+        if self.work > MAX_WORK || !self.charge(args.len()) {
+            return unknown("long");
+        }
+        self.depth += 1;
+        let out = self.function_inner(name, args);
+        self.depth -= 1;
+        out
+    }
+
+    fn function_inner(&mut self, name: &str, args: &str) -> String {
         let n = match name {
             "strip" | "words" | "firstword" | "lastword" | "dir" | "notdir" | "suffix"
             | "basename" | "wildcard" | "realpath" | "abspath" | "value" | "eval" | "origin"
@@ -457,23 +529,19 @@ impl<'a> Exp<'a> {
         };
         let raw = split_args(args, n);
         let arg = |e: &mut Self, i: usize| -> String {
-            raw.get(i).map(|a| e.expand(a)).unwrap_or_default()
+            raw.get(i).map(|a| e.expand_arg(a)).unwrap_or_default()
         };
         match name {
             "subst" => {
                 let (from, to, text) = (arg(self, 0), arg(self, 1), arg(self, 2));
-                if from.is_empty() {
-                    text
-                } else {
-                    text.replace(&from, &to)
-                }
+                subst_bounded(self, &from, &to, &text)
             }
             "patsubst" => {
                 let (p, r, text) = (arg(self, 0), arg(self, 1), arg(self, 2));
-                words(&text)
+                let parts: Vec<String> = words(&text)
                     .map(|w| patsubst_word(p.trim(), r.trim(), w))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                    .collect();
+                join_bounded(self, &parts)
             }
             "strip" => words(&arg(self, 0)).collect::<Vec<_>>().join(" "),
             "findstring" => {
@@ -559,20 +627,32 @@ impl<'a> Exp<'a> {
             }),
             "addsuffix" => {
                 let (s, t) = (arg(self, 0), arg(self, 1));
-                map_words(&t, |w| format!("{w}{s}"))
+                let nwords = words(&t).count();
+                let projected = t.len().saturating_add(nwords.saturating_mul(s.len()));
+                if !self.room(projected) {
+                    unknown("long")
+                } else {
+                    map_words(&t, |w| format!("{w}{s}"))
+                }
             }
             "addprefix" => {
                 let (p, t) = (arg(self, 0), arg(self, 1));
-                map_words(&t, |w| format!("{p}{w}"))
+                let nwords = words(&t).count();
+                let projected = t.len().saturating_add(nwords.saturating_mul(p.len()));
+                if !self.room(projected) {
+                    unknown("long")
+                } else {
+                    map_words(&t, |w| format!("{p}{w}"))
+                }
             }
             "join" => {
                 let (a, b) = (arg(self, 0), arg(self, 1));
                 let a: Vec<&str> = words(&a).collect();
                 let b: Vec<&str> = words(&b).collect();
-                (0..a.len().max(b.len()))
+                let parts: Vec<String> = (0..a.len().max(b.len()))
                     .map(|i| format!("{}{}", a.get(i).unwrap_or(&""), b.get(i).unwrap_or(&"")))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                    .collect();
+                join_bounded(self, &parts)
             }
             "wildcard" => {
                 let t = arg(self, 0);
@@ -702,6 +782,9 @@ impl<'a> Exp<'a> {
                     );
                 }
                 if FUNCS.contains(&fname.as_str()) {
+                    // Already-expanded arguments. Do not join them back into one
+                    // string and split them again: a chain of `$(call call, …)`
+                    // would retain every trailing list on the stack.
                     let rest: Vec<String> = (1..raw.len())
                         .map(|i| {
                             f.get(&i.to_string())
@@ -709,7 +792,7 @@ impl<'a> Exp<'a> {
                                 .unwrap_or_default()
                         })
                         .collect();
-                    return self.function(&fname, &rest.join(","));
+                    return self.call_builtin(&fname, &rest);
                 }
                 let def = self
                     .locals
@@ -788,6 +871,40 @@ impl<'a> Exp<'a> {
         }
     }
 
+    /// Direct built-in dispatch from `$(call)`. `args` are already expanded.
+    /// `call` keeps the tail as a slice instead of rebuilding it.
+    fn call_builtin(&mut self, name: &str, args: &[String]) -> String {
+        if self.depth >= MAX_DEPTH || self.work > MAX_WORK {
+            self.issue(UncertaintyKind::ParseIncomplete, "make expansion too deep");
+            return unknown("deep");
+        }
+        self.depth += 1;
+        let out = self.call_builtin_inner(name, args);
+        self.depth -= 1;
+        out
+    }
+
+    fn call_builtin_inner(&mut self, name: &str, args: &[String]) -> String {
+        if name == "call" {
+            let fname = args.first().map(|s| s.trim()).unwrap_or("");
+            let tail = args.get(1..).unwrap_or(&[]);
+            if FUNCS.contains(&fname) {
+                return self.call_builtin(fname, tail);
+            }
+            if !self.charge(tail.iter().fold(0usize, |n, a| n.saturating_add(a.len()))) {
+                return unknown("long");
+            }
+            return self.function("call", &tail.join(","));
+        }
+        let n = args
+            .iter()
+            .fold(0usize, |n, a| n.saturating_add(a.len().saturating_add(1)));
+        if !self.charge(n) {
+            return unknown("long");
+        }
+        self.function(name, &args.join(","))
+    }
+
     /// `$(wildcard …)`: existing paths matching each word, relative as written.
     pub fn wildcard(&mut self, text: &str) -> String {
         let mut out = Vec::new();
@@ -796,9 +913,15 @@ impl<'a> Exp<'a> {
                 out.push(w.to_string());
                 continue;
             }
-            let (results, glob) = wildcard_word(self.dir, w);
+            let (results, glob, limited) = wildcard_word(self.dir, w);
             if !self.globs.contains(&glob) {
                 self.globs.push(glob);
+            }
+            if limited {
+                self.issue(
+                    UncertaintyKind::ParseIncomplete,
+                    "make wildcard walk exceeded its budget",
+                );
             }
             out.extend(results);
         }
@@ -808,7 +931,7 @@ impl<'a> Exp<'a> {
 
 /// Expands one wildcard word relative to `dir`: the matches (as written:
 /// relative words stay relative) and the glob to watch.
-pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob) {
+pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
     let abs = w.starts_with('/');
     let (prefix, rest) = crate::glob::split_static_prefix(w);
     let base = fsx::join(dir, if prefix.is_empty() { "." } else { prefix });
@@ -834,11 +957,13 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob) {
                 dir: parent,
                 pattern: escape_glob(&name),
             },
+            false,
         );
     }
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let mut found = Vec::new();
-    walk_glob(&base, &segs, &mut found, 0);
+    let mut walk = GlobWalk::default();
+    walk_glob(&base, &segs, &mut found, 0, &mut walk);
     found.sort();
     let shown = found
         .into_iter()
@@ -860,7 +985,18 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob) {
             dir: base,
             pattern: rest.to_string(),
         },
+        walk.limited,
     )
+}
+
+#[derive(Default)]
+struct GlobWalk {
+    dirs: usize,
+    steps: usize,
+    /// Canonical directory plus the remaining pattern. An alias of a directory
+    /// already expanded for this pattern is not expanded again.
+    seen: HashSet<(PathBuf, String)>,
+    limited: bool,
 }
 
 fn escape_glob(s: &str) -> String {
@@ -892,13 +1028,27 @@ fn pathdiff(base: &Path, p: &Path) -> String {
     parts.join("/")
 }
 
-fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 32 || out.len() > 10_000 {
+fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, walk: &mut GlobWalk) {
+    if walk.limited {
+        return;
+    }
+    if depth > 32 {
+        walk.limited = true;
         return;
     }
     let Some((seg, rest)) = segs.split_first() else {
         return;
     };
+    let pattern = segs.join("/");
+    if !walk.seen.insert((fsx::dir_identity(dir), pattern)) {
+        return;
+    }
+    walk.dirs += 1;
+    walk.steps += 1;
+    if walk.dirs > MAX_GLOB_DIRS || walk.steps > MAX_GLOB_STEPS {
+        walk.limited = true;
+        return;
+    }
     if !crate::glob::is_glob(seg) {
         let p = dir.join(seg);
         if rest.is_empty() {
@@ -906,7 +1056,7 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize) {
                 out.push(p);
             }
         } else if fsx::is_dir(&p) {
-            walk_glob(&p, rest, out, depth + 1);
+            walk_glob(&p, rest, out, depth + 1, walk);
         }
         return;
     }
@@ -914,6 +1064,11 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize) {
         return;
     };
     for (p, is_dir) in entries {
+        walk.steps += 1;
+        if walk.steps > MAX_GLOB_STEPS {
+            walk.limited = true;
+            return;
+        }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.starts_with('.') && !seg.starts_with('.') {
             continue;
@@ -924,9 +1079,47 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize) {
         if rest.is_empty() {
             out.push(p);
         } else if is_dir {
-            walk_glob(&p, rest, out, depth + 1);
+            walk_glob(&p, rest, out, depth + 1, walk);
         }
     }
+}
+
+/// `$(subst)` that refuses before allocating a multiplied result.
+fn subst_bounded(exp: &mut Exp<'_>, from: &str, to: &str, text: &str) -> String {
+    if from.is_empty() {
+        return if exp.room(text.len()) {
+            text.to_string()
+        } else {
+            unknown("long")
+        };
+    }
+    let mut n = text.len();
+    let mut rest = text;
+    let mut scans = 0usize;
+    while let Some(i) = rest.find(from) {
+        scans += 1;
+        if scans > MAX_GLOB_STEPS {
+            exp.issue(UncertaintyKind::ParseIncomplete, "make expansion too long");
+            exp.work = MAX_WORK.saturating_add(1);
+            return unknown("long");
+        }
+        n = n.saturating_sub(from.len()).saturating_add(to.len());
+        rest = &rest[i + from.len()..];
+    }
+    if !exp.room(n) {
+        return unknown("long");
+    }
+    text.replace(from, to)
+}
+
+fn join_bounded(exp: &mut Exp<'_>, parts: &[String]) -> String {
+    let n = parts
+        .iter()
+        .fold(0usize, |n, p| n.saturating_add(p.len()).saturating_add(1));
+    if !exp.room(n) {
+        return unknown("long");
+    }
+    parts.join(" ")
 }
 
 /// Whitespace-separated words.
@@ -1124,5 +1317,86 @@ mod tests {
     fn args_split() {
         assert_eq!(split_args("a,b,c,d", 3), ["a", "b", "c,d"]);
         assert_eq!(split_args("$(x a,b),c", 2), ["$(x a,b)", "c"]);
+    }
+
+    #[test]
+    fn subst_stops_before_unbounded_result() {
+        let text = "a".repeat(400);
+        let to = "b".repeat(2_000);
+        let v = Vars::new();
+        let dir = PathBuf::from("/nonexistent-make-dir");
+        let mut e = Exp::new(&v, &dir);
+        let out = e.expand(&format!("$(subst a,{to},{text})"));
+        assert!(has_unknown(&out));
+        assert!(
+            e.issues
+                .iter()
+                .any(|(k, _)| *k == UncertaintyKind::ParseIncomplete)
+        );
+    }
+
+    #[test]
+    fn call_builtin_chain_stops() {
+        // A long chain of built-in `call` dispatches used to rebuild every
+        // trailing argument list and skip the depth budget.
+        let mut expr = "x".to_string();
+        for _ in 0..80 {
+            expr = format!("$(call call,{expr})");
+        }
+        let v = Vars::new();
+        let dir = PathBuf::from("/nonexistent-make-dir");
+        let mut e = Exp::new(&v, &dir);
+        let out = e.expand(&expr);
+        assert!(has_unknown(&out));
+        assert!(
+            e.issues
+                .iter()
+                .any(|(k, _)| *k == UncertaintyKind::ParseIncomplete)
+        );
+    }
+
+    #[test]
+    fn wildcard_alias_is_not_expanded_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.c"), b"int x;").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        // The temp directory itself may be reached through a link, as on macOS.
+        std::os::unix::fs::symlink(&root, &linked).unwrap();
+        let (matches, glob, limited) = wildcard_word(&linked, "*/*.c");
+        assert!(
+            !limited,
+            "one alias of a directory is within the walk budget"
+        );
+        assert!(glob.pattern.contains('*'));
+        assert_eq!(matches.iter().filter(|m| m.ends_with("a.c")).count(), 1);
+    }
+
+    #[test]
+    fn words_counts_argument_longer_than_one_result() {
+        // Argument text is work, not an output. `$(words)` of a string longer
+        // than one result must still count.
+        let text = "a".repeat(MAX_LEN + 64);
+        let out = ex(&[], &format!("$(words {text})"));
+        assert_eq!(out, "1");
+        assert!(!has_unknown(&out));
+    }
+
+    #[test]
+    fn literal_copy_is_charged() {
+        let v = Vars::new();
+        let dir = PathBuf::from("/nonexistent-make-dir");
+        let mut e = Exp::new(&v, &dir);
+        let big = "z".repeat(MAX_LEN + 8);
+        let out = e.expand(&big);
+        assert!(has_unknown(&out));
+        assert!(
+            e.work > MAX_WORK
+                || e.issues
+                    .iter()
+                    .any(|(k, _)| *k == UncertaintyKind::ParseIncomplete)
+        );
     }
 }

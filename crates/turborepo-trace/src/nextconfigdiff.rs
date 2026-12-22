@@ -418,12 +418,17 @@ fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
             let (true, Some(spec)) = (callee.name == "require", arg.value.as_str()) else {
                 continue;
             };
-            let unused = d.id.get_binding_identifiers().iter().all(|b| {
-                scoping
-                    .get_resolved_references(b.symbol_id())
-                    .next()
-                    .is_none()
-            });
+            // A default or a nested pattern runs against the required value
+            // (`const { a = f() } = require(x)`, `const { a: { b } } = require(x)`).
+            // That is a load-time use unless the pattern is a flat list of
+            // identifiers, which only reads properties.
+            let unused = pattern_independent(&d.id)
+                && d.id.get_binding_identifiers().iter().all(|b| {
+                    scoping
+                        .get_resolved_references(b.symbol_id())
+                        .next()
+                        .is_none()
+                });
             let slot = declared.entry(spec.to_owned()).or_insert((0, true));
             slot.0 += 1;
             slot.1 &= unused;
@@ -436,6 +441,30 @@ fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
             .map(|(spec, _)| spec)
             .collect(),
     )
+}
+
+/// A destructure whose evaluation does not depend on exported values beyond
+/// reading a flat list of properties: no defaults, no nesting, no computed
+/// keys, no rest.
+fn pattern_independent(p: &oxc_ast::ast::BindingPattern<'_>) -> bool {
+    use oxc_ast::ast::BindingPattern;
+    match p {
+        BindingPattern::BindingIdentifier(_) => true,
+        BindingPattern::AssignmentPattern(_) => false,
+        BindingPattern::ObjectPattern(o) => {
+            o.rest.is_none()
+                && o.properties.iter().all(|prop| {
+                    !prop.computed && matches!(prop.value, BindingPattern::BindingIdentifier(_))
+                })
+        }
+        BindingPattern::ArrayPattern(a) => {
+            a.rest.is_none()
+                && a.elements.iter().all(|el| {
+                    el.as_ref()
+                        .is_none_or(|p| matches!(p, BindingPattern::BindingIdentifier(_)))
+                })
+        }
+    }
 }
 
 fn is_js(path: &str) -> bool {
@@ -539,6 +568,155 @@ impl Direct {
     }
 }
 
+/// Names an ES module asks of another module at link time: named imports and
+/// named re-exports. A namespace import and a `require` of the whole module
+/// ask for no name.
+fn link_asks(
+    s: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
+) -> BTreeSet<(String, String)> {
+    use turborepo_trace_lang_js::extract::exports::{Names, ReExportKind};
+    let mut out = BTreeSet::new();
+    if !s.uses_all {
+        for u in &s.uses {
+            if u.type_only || u.namespace {
+                continue;
+            }
+            if let Names::Some(names) = &u.names {
+                out.extend(names.iter().map(|n| (u.spec.to_owned(), (*n).to_owned())));
+            }
+        }
+    }
+    for r in s.reexports.iter().filter(|r| !r.type_only) {
+        if let ReExportKind::Named(pairs) = &r.kind {
+            out.extend(
+                pairs
+                    .iter()
+                    .map(|(from, _)| (r.spec.to_owned(), (*from).to_owned())),
+            );
+        }
+    }
+    out
+}
+
+/// Whether two revisions of one module still link the same way. `false` when
+/// the export set or the names asked of other modules differ, or when either
+/// side does not fully describe them.
+fn linkage_same(
+    base: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
+    head: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
+) -> bool {
+    if !base.understood
+        || !head.understood
+        || base.exports_open
+        || head.exports_open
+        || base.uses_all
+        || head.uses_all
+    {
+        return false;
+    }
+    base.exports == head.exports && link_asks(base) == link_asks(head)
+}
+
+/// Whether every named import in the loaded closure is still exported by its
+/// target at the head revision. A target whose exports are not fully known, or
+/// a relative specifier that does not resolve, keeps the helper affected.
+fn closure_links(
+    engine: &Engine<'_, View<'_>>,
+    root: &Path,
+    files: &[NodeId],
+    changes: &[Change],
+    base: Option<&Git>,
+) -> bool {
+    let view = engine.graph();
+    let g = view.base();
+    let mut srcs = Vec::with_capacity(files.len());
+    for &f in files {
+        let path = g.path(f);
+        if !is_js(path) {
+            srcs.push(None);
+            continue;
+        }
+        let Ok(head) = std::fs::read_to_string(root.join(path)) else {
+            return false;
+        };
+        srcs.push(Some(head));
+    }
+    let shapes: Vec<_> = srcs
+        .iter()
+        .zip(files)
+        .map(|(src, f)| {
+            let path = g.path(*f);
+            src.as_deref()
+                .map(|s| scan_shape(s.as_bytes(), Dialect::from_path(Path::new(path))))
+        })
+        .collect();
+    for (i, shape) in shapes.iter().enumerate() {
+        let Some(shape) = shape else {
+            continue;
+        };
+        if !shape.understood || shape.uses_all {
+            return false;
+        }
+        let from = files[i];
+        for (spec, name) in link_asks(shape) {
+            let mut resolved = false;
+            for e in view.out_edges(from) {
+                if e.specifier != Some(spec.as_str())
+                    || e.flags().contains(RefFlags::TYPE_ONLY)
+                    || !matches!(
+                        e.kind(),
+                        RefKind::Import | RefKind::ReExport | RefKind::Require
+                    )
+                {
+                    continue;
+                }
+                resolved = true;
+                let Some(to) = e.to else {
+                    return false;
+                };
+                if g.is_external(to) {
+                    continue;
+                }
+                let Some(j) = files.iter().position(|n| *n == to) else {
+                    return false;
+                };
+                let Some(target) = &shapes[j] else {
+                    return false;
+                };
+                if target.exports_open
+                    || !target.understood
+                    || !target.exports.iter().any(|n| *n == name)
+                {
+                    return false;
+                }
+            }
+            if !resolved && spec.starts_with(['.', '/']) && !crate::loadcode::is_builtin(&spec) {
+                return false;
+            }
+        }
+    }
+    for (i, &f) in files.iter().enumerate() {
+        let path = g.path(f);
+        let Some(c) = changes.iter().find(|c| c.path == path) else {
+            continue;
+        };
+        if c.kind != ChangeKind::Modified {
+            return false;
+        }
+        let Some(old) = base.and_then(|b| b.show(path)) else {
+            return false;
+        };
+        let Some(head) = &shapes[i] else {
+            return false;
+        };
+        let old_shape = scan_shape(old.as_bytes(), Dialect::from_path(Path::new(path)));
+        if !linkage_same(&old_shape, head) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether the change can make the load of the inert files `files` differ
 /// (module docs, b): the file and the reason, or `None`.
 fn load_changed(
@@ -566,7 +744,10 @@ fn load_changed(
                     if crate::loadcode::same_load(path, &old, &new) {
                         return true;
                     }
-                    // Both revisions only define things and load the same modules.
+                    // Both revisions only define things and load the same modules,
+                    // and ESM linking still resolves: a renamed export or a new
+                    // named import breaks the load even when the specifier list
+                    // is unchanged.
                     let dialect = Dialect::from_path(Path::new(path));
                     let (b, h) = (
                         scan_shape(old.as_bytes(), dialect),
@@ -577,6 +758,8 @@ fn load_changed(
                         && b.side_effect_free
                         && h.side_effect_free
                         && b.executes == h.executes
+                        && linkage_same(&b, &h)
+                        && closure_links(engine, root, files, changes, base)
                 });
             if !same {
                 return Some((
@@ -1354,6 +1537,10 @@ mod tests {
             "const rules = await nextConfig['rewrites']();",
             "const { rewrites } = nextConfig;\nawait rewrites();",
             "const { rewrites: r } = nextConfig;\nawait r();",
+            "const key = 're' + 'writes';\nawait nextConfig[key]();",
+            "await nextConfig[`rewrites`]();",
+            "const invoke = (obj, name) => obj[name]();\ninvoke(nextConfig, 'x');",
+            "Reflect.get(nextConfig, 'x');",
         ] {
             let e = route_rules_only(P, &with(tail, "[1]"), &with(tail, "[2]")).unwrap_err();
             assert!(
@@ -1367,5 +1554,41 @@ mod tests {
             route_rules_only(P, &with(tail, "[1]"), &with(tail, "[2]")),
             Ok(vec!["rewrites"])
         );
+    }
+
+    #[test]
+    fn require_destructuring_defaults_stay_in_the_load() {
+        let unused = |code: &str| unused_imports("next.config.js", code).unwrap();
+        // A flat unused destructure is not a load-time use of the values.
+        assert!(unused("const { a, b } = require('./cfg.js');\n").contains("./cfg.js"));
+        // A default, a nested pattern, a computed key or a rest reads the export.
+        for code in [
+            "const { a = 1 } = require('./cfg.js');\n",
+            "const { a: { b } } = require('./cfg.js');\n",
+            "const { a: { b = fallback() } } = require('./cfg.js');\n",
+            "const [{ a } = []] = require('./cfg.js');\n",
+            "const { [key]: a } = require('./cfg.js');\n",
+            "const { a, ...rest } = require('./cfg.js');\n",
+        ] {
+            let u = unused(code);
+            assert!(!u.contains("./cfg.js"), "{code}: {u:?}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_export_is_not_the_same_link() {
+        let dialect = Dialect::from_path(Path::new("helper.mjs"));
+        let base = scan_shape(
+            b"export function routes() { return 1; }\nexport function extra() { return 2; }\n",
+            dialect,
+        );
+        let head = scan_shape(
+            b"export function routes() { return 1; }\nexport function other() { return 2; }\n",
+            dialect,
+        );
+        assert!(!linkage_same(&base, &head));
+        assert!(linkage_same(&base, &base));
+        let open = scan_shape(b"module.exports = { routes() { return 1; } };\n", dialect);
+        assert!(!linkage_same(&open, &open));
     }
 }

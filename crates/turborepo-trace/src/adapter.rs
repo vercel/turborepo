@@ -48,11 +48,12 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
 
 /// What the library needs of turbo's package graph, taken once so that the
 /// graph (and the rest of the run) can be dropped before the trace's heavy
-/// phase: the JavaScript workspace members and the package name of each
+/// phase: JavaScript and Cargo membership and the package name of each
 /// package directory.
 #[derive(Clone, Debug, Default)]
 pub struct Packages {
     members: Vec<String>,
+    cargo: BTreeSet<String>,
     names: BTreeMap<String, String>,
 }
 
@@ -60,21 +61,32 @@ impl Packages {
     /// The members and names of `graph`.
     pub fn new(graph: &PackageGraph) -> Packages {
         let mut names = BTreeMap::new();
+        let mut cargo = BTreeSet::new();
         for (name, dir) in graph.package_scope_directories() {
+            if graph.package_toolchain(&name)
+                == Some(&turborepo_repository::toolchain::ToolchainId::RUST)
+            {
+                let rel = dir.to_unix().to_string();
+                cargo.insert(if rel.is_empty() { ".".to_owned() } else { rel });
+            }
             names
                 .entry(dir.to_unix().to_string())
                 .or_insert_with(|| name.to_string());
         }
         Packages {
             members: js_member_dirs(graph),
+            cargo,
             names,
         }
     }
 }
 
-/// The JavaScript members of `packages` as the store's [`Members`].
+/// Workspace membership supplied by the host, including Cargo when loaded.
 pub(crate) fn members(packages: &Packages) -> Members {
-    Members(std::sync::Arc::new(ListedMembers(packages.members.clone())))
+    Members(std::sync::Arc::new(ListedMembers {
+        js: packages.members.clone(),
+        cargo: (!packages.cargo.is_empty()).then(|| packages.cargo.clone()),
+    }))
 }
 
 /// turbo's package name for a package directory (`.` or `""`: the root, `//`).

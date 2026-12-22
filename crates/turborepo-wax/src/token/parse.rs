@@ -28,6 +28,16 @@ type ErrorMode<'i> = nom::Err<ErrorStack<'i>>;
 
 pub const ROOT_SEPARATOR_EXPRESSION: &str = "/";
 
+/// Maximum nesting depth of a glob expression, counting the outermost
+/// expression as one level.
+///
+/// The parser descends into nested alternatives and repetitions recursively, so
+/// this bounds its recursion. Without it, an expression such as
+/// `{a,{a,{a,...}}}` nested a few hundred deep exhausts the stack of whichever
+/// thread builds the glob, such as the language server validating a
+/// `turbo.json`. Real globs nest only a few levels deep.
+pub(crate) const MAX_GLOB_DEPTH: usize = 32;
+
 #[derive(Clone, Debug)]
 pub struct ErrorEntry<'t> {
     fragment: Cow<'t, str>,
@@ -158,6 +168,9 @@ impl Diagnostic for ParseError<'_> {
 struct ParserState {
     flags: FlagState,
     subexpression: usize,
+    /// Nesting depth of the glob currently being parsed, counting the outermost
+    /// expression as one level.
+    depth: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -362,8 +375,8 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
     }
 
     fn repetition(input: Input) -> ParseResult<TokenKind<Annotation>> {
-        fn bounds(input: Input) -> ParseResult<(usize, Option<usize>)> {
-            type BoundResult<T> = Result<T, <usize as FromStr>::Err>;
+        fn bounds(input: Input) -> ParseResult<(u32, Option<u32>)> {
+            type BoundResult<T> = Result<T, <u32 as FromStr>::Err>;
 
             branch::alt((
                 sequence::preceded(
@@ -378,9 +391,9 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
                                     combinator::opt(character::digit1),
                                 ),
                                 |(lower, upper): (Input, Option<_>)| -> BoundResult<_> {
-                                    let lower = lower.parse::<usize>()?;
+                                    let lower = lower.parse::<u32>()?;
                                     let upper =
-                                        upper.map(|upper| upper.parse::<usize>()).transpose()?;
+                                        upper.map(|upper| upper.parse::<u32>()).transpose()?;
                                     Ok((lower, upper))
                                 },
                             ),
@@ -388,7 +401,7 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
                         error::context(
                             "converged",
                             combinator::map_res(character::digit1, |n: Input| -> BoundResult<_> {
-                                let n = n.parse::<usize>()?;
+                                let n = n.parse::<u32>()?;
                                 Ok((n, Some(n)))
                             }),
                         ),
@@ -496,9 +509,19 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
             combinator::map(pori::span(parser), |(span, kind)| Token::new(kind, span))
         }
 
-        move |mut input: Input<'i>| {
+        move |mut input: Input<'i>| -> ParseResult<'i, Vec<Token<'i, Annotation>>> {
+            let depth = input.state.depth;
+            if depth >= MAX_GLOB_DEPTH {
+                // A failure rather than an error, so that the enclosing
+                // alternatives do not backtrack into other branches: the input
+                // is too deeply nested however it is parsed.
+                return Err(ErrorMode::Failure(ErrorStack {
+                    errors: vec![(input, NomErrorKind::Context("nesting limit"))],
+                }));
+            }
             input.state.subexpression = input.location();
-            sequence::terminated(
+            input.state.depth = depth + 1;
+            let (mut input, tokens) = sequence::terminated(
                 multi::many1(branch::alt((
                     annotate(error::context(
                         "literal",
@@ -527,7 +550,9 @@ pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
                 ))),
                 terminator.clone(),
             )
-            .parse(input)
+            .parse(input)?;
+            input.state.depth = depth;
+            Ok((input, tokens))
         }
     }
 

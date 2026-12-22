@@ -6,6 +6,7 @@
 
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,
@@ -335,7 +336,13 @@ fn parser_never_panics() {
             let _ = a.closure_spec(i);
         }
         let _ = a.tasks(&ws);
-        let _ =
-            docker::ignore::Ignore::parse(&s).memberships(Path::new("/c"), Some("src"), &[], "x");
+        let mut budget = docker::ignore::MAX_MEMBERSHIP_BYTES;
+        let _ = docker::ignore::Ignore::parse(&s).memberships(
+            Path::new("/c"),
+            Some("src"),
+            &[],
+            "x",
+            &mut budget,
+        );
     }
 }

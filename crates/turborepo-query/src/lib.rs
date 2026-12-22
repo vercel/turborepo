@@ -690,39 +690,89 @@ impl ChangedTasks {
         &self,
         filter: Option<task::TaskPredicate>,
     ) -> Result<Array<task::RepositoryTask>, Error> {
+        expand_tasks(self.items.iter().map(|item| &item.task), filter)
+    }
+}
+
+fn expand_tasks<'a>(
+    mut roots: impl Iterator<Item = &'a task::RepositoryTask>,
+    filter: Option<task::TaskPredicate>,
+) -> Result<Array<task::RepositoryTask>, Error> {
+    let Some(first) = roots.next() else {
+        return Ok(Vec::new().into());
+    };
+    let run = first.package.run();
+    let mut ids: HashSet<_> = std::iter::once(first)
+        .chain(roots)
+        .map(task::RepositoryTask::task_id)
+        .collect();
+    ids.extend(run.collect_task_dependencies(&ids));
+    select_tasks(run, ids.into_iter().collect(), filter)
+}
+
+fn select_tasks(
+    run: &Arc<dyn QueryRun>,
+    mut ids: Vec<QueryTaskId>,
+    filter: Option<task::TaskPredicate>,
+) -> Result<Array<task::RepositoryTask>, Error> {
+    ids.sort_unstable();
+    let mut tasks = Vec::new();
+    for id in ids {
+        let task = task::RepositoryTask::new(&id, run)?;
+        if filter
+            .as_ref()
+            .is_none_or(|predicate| predicate.check(&task))
+        {
+            tasks.push(task);
+        }
+    }
+    Ok(tasks.into())
+}
+
+#[derive(SimpleObject)]
+#[graphql(complex)]
+struct TaskSelection {
+    items: Vec<task::RepositoryTask>,
+    length: usize,
+}
+
+#[ComplexObject]
+impl TaskSelection {
+    /// Include all prerequisites once, then apply the optional filter.
+    async fn with_dependencies(
+        &self,
+        filter: Option<task::TaskPredicate>,
+    ) -> Result<Array<task::RepositoryTask>, Error> {
+        expand_tasks(self.items.iter(), filter)
+    }
+
+    /// All dependency paths from the selected tasks to matching targets,
+    /// including both endpoints. Direct dependencies stay inside this
+    /// subgraph.
+    async fn paths_to(
+        &self,
+        filter: task::TaskPredicate,
+    ) -> Result<Array<task::RepositoryTask>, Error> {
         let Some(first) = self.items.first() else {
             return Ok(Vec::new().into());
         };
-        let run = first.task.package.run();
-        let mut task_ids: HashSet<_> = self
-            .items
+        let reachable = expand_tasks(self.items.iter(), None)?;
+        let mut ids: HashSet<_> = reachable
             .iter()
-            .map(|item| {
-                QueryTaskId::new(
-                    item.task.package.get_name().to_string(),
-                    item.task.name.clone(),
-                )
-            })
+            .filter(|task| filter.check(task))
+            .map(task::RepositoryTask::task_id)
             .collect();
-        task_ids.extend(run.collect_task_dependencies(&task_ids));
-        let mut tasks = task_ids
-            .into_iter()
-            .map(|task_id| task::RepositoryTask::new(&task_id, run))
-            .filter(|task| {
-                task.as_ref().map_or(true, |task| {
-                    filter
-                        .as_ref()
-                        .is_none_or(|predicate| predicate.check(task))
-                })
-            })
-            .collect::<Result<Array<_>, _>>()?;
-        tasks.sort_by(|a, b| {
-            a.package
-                .get_name()
-                .cmp(b.package.get_name())
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        Ok(tasks)
+        if ids.is_empty() {
+            return Ok(Vec::new().into());
+        }
+        ids.extend(first.package.run().collect_task_dependents(&ids));
+        let mut paths = reachable.items;
+        paths.retain(|task| ids.contains(&task.task_id()));
+        let path_ids = Arc::new(paths.iter().map(task::RepositoryTask::task_id).collect());
+        for task in &mut paths {
+            task.path_ids = Some(Arc::clone(&path_ids));
+        }
+        Ok(paths.into())
     }
 }
 
@@ -817,6 +867,16 @@ impl RepositoryQuery {
 
         packages.sort_by(|a, b| a.package.get_name().cmp(b.package.get_name()));
         Ok(packages)
+    }
+
+    /// Select resolved task graph nodes across all packages, including
+    /// scriptless tasks.
+    async fn tasks(&self, filter: Option<task::TaskPredicate>) -> Result<TaskSelection, Error> {
+        let tasks = select_tasks(&self.run, self.run.task_ids(), filter)?;
+        Ok(TaskSelection {
+            items: tasks.items,
+            length: tasks.length,
+        })
     }
 
     /// Gets a list of tasks that are affected by changes between two git refs.

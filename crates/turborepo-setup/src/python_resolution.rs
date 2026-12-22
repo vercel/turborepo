@@ -5,7 +5,6 @@
 //! runs the verified uv offline with configuration disabled and covers every
 //! platform and architecture, so the lock never depends on the host. Nothing
 //! is installed and no system Python is consulted.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -302,6 +301,7 @@ pub fn resolve(
 
 /// Run the locked uv's offline download listing with user and repository
 /// configuration disabled and private scratch state.
+#[allow(clippy::disallowed_methods)]
 pub fn list(uv: &Path) -> Result<Listing, Error> {
     let scratch = tempfile::tempdir()?;
     let mut command = Command::new(uv);

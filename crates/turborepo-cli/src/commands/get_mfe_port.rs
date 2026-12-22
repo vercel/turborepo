@@ -79,7 +79,7 @@ async fn get_port_for_current_package_at(
 mod tests {
     use tempfile::TempDir;
     use turborepo_run_opts::Opts;
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
 
     use super::*;
     use crate::config::TurborepoConfigBuilder;
@@ -113,7 +113,13 @@ mod tests {
         let config = TurborepoConfigBuilder::new(&repo_root).build().unwrap();
         let opts = Opts::new(&repo_root, &Default::default(), &Default::default(), config).unwrap();
 
-        CommandBase::from_opts(opts, repo_root, "test-version", ColorConfig::new(false))
+        CommandBase::from_opts(
+            opts,
+            repo_root,
+            "test-version",
+            ColorConfig::new(false),
+            crate::Env::capture(),
+        )
     }
 
     #[tokio::test]

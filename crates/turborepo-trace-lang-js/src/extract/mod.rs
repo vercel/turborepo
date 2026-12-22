@@ -223,8 +223,9 @@ pub struct Binding<'s> {
 pub struct Extraction<'s> {
     /// References, in source order.
     pub refs: Vec<RawRef<'s>>,
-    /// File-level diagnostics: at most one `ParseIncomplete`, plus one
-    /// `EvalLike` per `eval(...)` / `new Function(...)`.
+    /// File-level diagnostics: at most one `ParseIncomplete` per cause (the
+    /// first lexing problem, an exhausted declaration-lookahead budget), plus
+    /// one `EvalLike` per `eval(...)` / `new Function(...)`.
     pub diagnostics: Vec<Uncertainty>,
     /// Top-level bindings (empty unless [`ScanOptions::bindings`]).
     pub bindings: Vec<Binding<'s>>,
@@ -259,7 +260,7 @@ pub fn scan_named<'s>(
     // No trigger word: only module strings (deep pass) can be references.
     if !prefilter::may_contain_refs(src) && (dialect.dts || !deep::may_have_module_strings(src)) {
         // No reference, but possibly assignments of environment variables.
-        let facts = if env_facts_wanted(src, opts) {
+        let facts = if env_facts_wanted(src, opts, dialect) {
             crate::flow::evaluate(src, dialect, file_name, &[], true)
                 .map(|o| o.env)
                 .unwrap_or_default()
@@ -293,11 +294,11 @@ pub fn scan_named<'s>(
 /// Whether the value-flow pass should collect environment facts for `src`.
 /// `TURBO_TRACE_DEBUG_ENV=0` turns them off (for A/B measurements; graphs built
 /// either way are not interchangeable).
-fn env_facts_wanted(src: &[u8], opts: ScanOptions) -> bool {
+fn env_facts_wanted(src: &[u8], opts: ScanOptions, dialect: Dialect) -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var_os("ENV").is_none_or(|v| v != "0")
     });
-    opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src)
+    opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src, dialect)
 }
 
 /// One pass. Returns false if heuristic JSX failed (and `ex` must be
@@ -320,7 +321,7 @@ fn run<'s>(
             cur: 0,
         },
         bindings_on: opts.bindings,
-        env_facts: env_facts_wanted(src, opts),
+        env_facts: env_facts_wanted(src, opts, dialect),
         ex,
         file_name,
         consts: HashMap::new(),
@@ -332,6 +333,8 @@ fn run<'s>(
         type_region_end: 0,
         url_suppress_until: 0,
         sites: Vec::new(),
+        decl_budget: Some(src.len().saturating_mul(DECL_LOOKAHEAD_PER_BYTE)),
+        stat_uses: None,
     };
     r.run();
     if r.ts.lx.jsx_failed() {
@@ -481,6 +484,13 @@ const MAX_LOADERS: usize = 32;
 /// Maximum remembered top-level constants (and, separately, `let`/`var`
 /// values).
 const MAX_CONSTS: usize = 4096;
+/// Declaration lookahead a file may spend, in tokens per source byte. A
+/// declaration list is walked by [`Recognizer::on_decl`] once per
+/// `const`/`let`/`var` in it, and a malformed chain that keeps the walk going
+/// would be walked once per embedded keyword: `x = const y = z, x = const y =
+/// z, ...` costs Θ(n²) without a file-wide cap ([`Recognizer::decl_budget`]).
+/// Real files spend well under one token per byte.
+const DECL_LOOKAHEAD_PER_BYTE: usize = 4;
 
 /// The result of capturing the first argument of a call.
 struct ArgCapture {
@@ -529,6 +539,13 @@ struct Recognizer<'s, 'e> {
     url_suppress_until: u32,
     /// Evaluated sites, for the value-flow pass.
     sites: Vec<FlowSite>,
+    /// Declaration-lookahead tokens left, or `None` once the budget is spent
+    /// and the file reported incomplete (see [`DECL_LOOKAHEAD_PER_BYTE`]).
+    decl_budget: Option<usize>,
+    /// Which names ask only for the kind of a `stat` result, classified once
+    /// for the file by the first bound `stat` result it reaches
+    /// ([`statuse::Uses`]).
+    stat_uses: Option<statuse::Uses<'s>>,
 }
 
 impl<'s> Recognizer<'s, '_> {
@@ -869,6 +886,28 @@ impl<'s> Recognizer<'s, '_> {
             }
             if !text.is_empty() {
                 parts.push(turborepo_trace_core::Part::Lit(Cow::Owned(text)));
+            }
+            let suffix_bytes: usize = parts
+                .iter()
+                .map(|p| match p {
+                    turborepo_trace_core::Part::Lit(s) => s.len(),
+                    turborepo_trace_core::Part::Wild { .. } => 1,
+                })
+                .sum();
+            let suffix_toks = suffix_bytes;
+            if suffix_bytes > turborepo_trace_core::eval::MAX_GLOB_SUFFIX_BYTES
+                || suffix_toks > turborepo_trace_core::eval::MAX_GLOB_SUFFIX_TOKS
+            {
+                self.ex.refs.push(
+                    RawRef::new(RefKind::DynamicImport, Specifier::Unknown, span)
+                        .with_flags(flags)
+                        .with_uncertainty(Uncertainty::new(
+                            UncertaintyKind::PatternTooBroad,
+                            span,
+                            "import.meta.glob pattern exceeds the expansion budget",
+                        )),
+                );
+                continue;
             }
             let spec = if parts
                 .iter()
@@ -1250,12 +1289,10 @@ impl<'s> Recognizer<'s, '_> {
     fn on_module(&mut self, t: Token) {
         let p1 = self.ts.peek(1);
         if self.ts.peek(0).kind == TokKind::Dot && self.ts.peek(2).kind == TokKind::LParen {
-            match self.text(&p1) {
-                b"require" => {
-                    self.call(t, RefKind::Require, 2, RefFlags::empty(), None);
-                }
-                b"createRequire" => self.on_create_require(t, 2),
-                _ => {}
+            if crate::lexer::ident_eq(self.text(&p1), b"require") {
+                self.call(t, RefKind::Require, 2, RefFlags::empty(), None);
+            } else if crate::lexer::ident_eq(self.text(&p1), b"createRequire") {
+                self.on_create_require(t, 2);
             }
         }
     }
@@ -1495,7 +1532,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let at = (1..8).find(|&i| {
             let k = self.ts.peek(i);
-            self.text(&k) == b"createRequire"
+            crate::lexer::ident_eq(self.text(&k), b"createRequire")
         })?;
         Some(self.ts.peek(at + 1).kind == TokKind::LParen && self.names_this_file(at + 1))
     }
@@ -2218,7 +2255,7 @@ impl<'s> Recognizer<'s, '_> {
                 } else if !reasons.is_empty() {
                     uncertain(
                         UncertaintyKind::PartialSpecifier,
-                        &reasons.join(", "),
+                        &bounded_reason_list(&reasons),
                         Origin::Unknown,
                     )
                 } else {
@@ -2257,13 +2294,50 @@ impl<'s> Recognizer<'s, '_> {
 
     // ---- bindings ----
 
+    /// Spends `n` tokens of the file's declaration-lookahead budget (see
+    /// [`DECL_LOOKAHEAD_PER_BYTE`]). Returns false once it is gone, so the
+    /// caller stops walking declarations; the file is then reported as
+    /// incompletely parsed, because declarations past that point are not
+    /// tracked.
+    fn spend_decl_lookahead(&mut self, n: usize, at: &Token) -> bool {
+        let Some(left) = self.decl_budget else {
+            return false;
+        };
+        let Some(rest) = left.checked_sub(n) else {
+            // A charge that lands exactly on zero leaves the budget spent but
+            // unreported; the next one is the first to skip declarations, and
+            // it reports.
+            self.decl_budget = None;
+            self.ex.diagnostics.push(Uncertainty::new(
+                UncertaintyKind::ParseIncomplete,
+                at.span(),
+                "declaration lookahead budget exhausted; later declarations are not tracked"
+                    .to_owned(),
+            ));
+            return false;
+        };
+        self.decl_budget = Some(rest);
+        true
+    }
+
     /// `const|let|var <pattern> = require('x') | await import('x') [.name] [,
     /// ...]` at the top level. Only peeks; the main loop still sees every
-    /// token.
+    /// token, so the same chain can be walked more than once: the walk is
+    /// charged to the file's declaration-lookahead budget.
     fn on_decl(&mut self, decl: Token) {
         const MAX_PROPS: usize = 64;
         let mut i = 0;
+        let mut charged = 0;
         loop {
+            // `run` starts this walk again at every `const`/`let`/`var` it
+            // meets, including ones inside the chain being walked, so the
+            // file-wide budget is what keeps a malformed chain linear: charge
+            // the tokens since the last declarator, plus one for the
+            // declarator itself.
+            if !self.spend_decl_lookahead(i - charged + 1, &decl) {
+                return;
+            }
+            charged = i;
             let mut names: Vec<(Token, Option<Token>)> = Vec::new();
             let pat = self.ts.peek(i);
             let destructured = match pat.kind {
@@ -2548,9 +2622,16 @@ impl<'s> Recognizer<'s, '_> {
         // contents.
         if api::is_stat(e)
             && let Some(close) = cap.close
-            && statuse::kind_only(self.src, t.start as usize, self.ts.peek(close).end as usize)
         {
-            flags |= RefFlags::NAMES;
+            let end = self.ts.peek(close).end as usize;
+            let src = self.src;
+            // One classification shared by every `stat` in the file. Holding it
+            // reads nothing, because the file is classified the first time a
+            // bound result asks about a name.
+            let uses = self.stat_uses.get_or_insert_with(|| statuse::Uses::of(src));
+            if uses.kind_only(t.start as usize, end) {
+                flags |= RefFlags::NAMES;
+            }
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));
@@ -2777,8 +2858,26 @@ impl<'s> Recognizer<'s, '_> {
     /// An identifier registered as a dynamic trigger: a loader alias or a
     /// binding of a tracked module.
     fn on_dyn(&mut self, t: Token) {
-        let Some(name) = self.ident_str(&t) else {
-            return;
+        let raw = self.text(&t);
+        let mut buf = [0u8; 64];
+        let decoded;
+        let name = if raw.contains(&b'\\') {
+            let Some(n) = crate::lexer::write_decoded_ident(raw, &mut buf)
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            decoded = std::str::from_utf8(&buf[..n]).ok();
+            let Some(decoded) = decoded else {
+                return;
+            };
+            decoded
+        } else {
+            let Some(name) = std::str::from_utf8(raw).ok() else {
+                return;
+            };
+            name
         };
         if self.prev_byte(t.start) == Some(b'.') {
             return; // `obj.fs`
@@ -2806,13 +2905,13 @@ impl<'s> Recognizer<'s, '_> {
         let Some(b) = self.apis.iter().rev().find(|b| b.local == name) else {
             return;
         };
-        let (module, member) = (b.module.clone(), b.member.clone());
+        let (local, module, member) = (b.local, b.module.clone(), b.member.clone());
         let (chain, lp) = self.member_chain(0);
         if self.ts.peek(lp).kind != TokKind::LParen {
             return;
         }
         let b = ApiBinding {
-            local: name,
+            local,
             module,
             member,
             depth: 0,
@@ -3121,19 +3220,61 @@ fn merge_specs(specs: Vec<Value>) -> Specifier<'static> {
     Specifier::Alternatives(flat.iter().map(Value::to_specifier).collect())
 }
 
-/// The wildcard reasons of a specifier.
+/// Joins wildcard reasons without allocating an unbounded string. Nested
+/// alternatives are already capped by the collector's byte budget.
+fn bounded_reason_list(reasons: &[String]) -> String {
+    const LIMIT: usize = 512;
+    let mut out = String::new();
+    let mut bytes = 0usize;
+    for (i, r) in reasons.iter().enumerate() {
+        let add = r.len().saturating_add(if i == 0 { 0 } else { 2 });
+        if bytes.saturating_add(add) > LIMIT {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("...");
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(r);
+        bytes += add;
+    }
+    out
+}
+
+/// The wildcard reasons of a specifier. Stops once reason bytes, including
+/// nested alternatives, exceed the budget.
 fn spec_reasons(spec: &Specifier<'_>, out: &mut Vec<String>) {
-    match spec {
-        Specifier::Pattern(parts) => {
-            for p in parts {
-                if let turborepo_trace_core::Part::Wild { reason } = p {
-                    out.push(reason.to_string());
+    const LIMIT: usize = 4_096;
+    fn rec(spec: &Specifier<'_>, out: &mut Vec<String>, bytes: &mut usize) {
+        if *bytes > LIMIT {
+            return;
+        }
+        match spec {
+            Specifier::Pattern(parts) => {
+                for p in parts {
+                    if let turborepo_trace_core::Part::Wild { reason } = p {
+                        *bytes = bytes.saturating_add(reason.len());
+                        if *bytes > LIMIT {
+                            return;
+                        }
+                        out.push(reason.to_string());
+                    }
                 }
             }
+            Specifier::Alternatives(alts) => {
+                for a in alts {
+                    *bytes = bytes.saturating_add(1);
+                    rec(a, out, bytes);
+                }
+            }
+            Specifier::Literal(_) | Specifier::Unknown => {}
         }
-        Specifier::Alternatives(alts) => alts.iter().for_each(|a| spec_reasons(a, out)),
-        Specifier::Literal(_) | Specifier::Unknown => {}
     }
+    let mut bytes = 0;
+    rec(spec, out, &mut bytes);
 }
 
 /// `v` with the origin marks removed from its wildcard reasons.

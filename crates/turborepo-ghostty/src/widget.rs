@@ -1,6 +1,7 @@
 use libghostty_vt::{
     RenderState, Terminal,
-    render::{CellIterator, CursorViewport, CursorVisualStyle, RowIterator},
+    render::{CellIterator, CursorViewport, RowIterator},
+    terminal::CursorStyle as CursorVisualStyle,
 };
 use ratatui::{
     buffer::Buffer,
@@ -30,16 +31,16 @@ pub enum CursorStyle {
     Underline,
 }
 
-pub struct TerminalWidget<'a, 'alloc, 'cb> {
-    terminal: &'a mut Terminal<'alloc, 'cb>,
+pub struct TerminalWidget<'a, 'alloc> {
+    terminal: &'a mut Terminal<'alloc>,
     render_state: &'a mut RenderState<'alloc>,
     focused: bool,
     cursor: CursorState,
 }
 
-impl<'a, 'alloc, 'cb> TerminalWidget<'a, 'alloc, 'cb> {
+impl<'a, 'alloc> TerminalWidget<'a, 'alloc> {
     pub fn new(
-        terminal: &'a mut Terminal<'alloc, 'cb>,
+        terminal: &'a mut Terminal<'alloc>,
         render_state: &'a mut RenderState<'alloc>,
     ) -> Self {
         Self {
@@ -60,7 +61,7 @@ impl<'a, 'alloc, 'cb> TerminalWidget<'a, 'alloc, 'cb> {
     }
 }
 
-impl Widget for &mut TerminalWidget<'_, '_, '_> {
+impl Widget for &mut TerminalWidget<'_, '_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let Ok(snapshot) = self.render_state.update(self.terminal) else {
             return;

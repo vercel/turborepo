@@ -4,6 +4,8 @@ import { type PackageJson, resolveTurboConfigPath } from "@turbo/utils";
 import type { Schema } from "@turbo/types";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
+import { loadTurboJson } from "../utils/load-turbo-json";
+import { assertWritablePath } from "../utils/assert-writable-path";
 import type { Transformer, TransformerArgs } from "../types";
 
 // transformer details
@@ -39,12 +41,17 @@ export function transformer({
 
   // read files
   const rootPackageJson = fs.readJsonSync(rootPackageJsonPath) as PackageJson;
-  let rootTurboJson = null;
+  let rootTurboJson: Schema | null = null;
   if (existingConfigPath) {
     try {
-      rootTurboJson = fs.readJsonSync(turboConfigPath) as Schema;
+      rootTurboJson = loadTurboJson<Schema>(turboConfigPath);
     } catch (err) {
-      rootTurboJson = null;
+      // an existing config that cannot be read is not a missing config, and
+      // replacing it would discard whatever it holds
+      const message = err instanceof Error ? err.message : String(err);
+      return runner.abortTransform({
+        reason: `Could not read the config at ${turboConfigPath}: ${message}`
+      });
     }
   }
 
@@ -52,6 +59,21 @@ export function transformer({
   let transformedPackageJson = rootPackageJson;
   let transformedTurboConfig = rootTurboJson;
   if (!rootTurboJson && rootPackageJson.turbo) {
+    if (!isTurboConfig(rootPackageJson.turbo)) {
+      return runner.abortTransform({
+        reason: `The "turbo" key in ${rootPackageJsonPath} is not a configuration object. Fix or remove it, then run this transform again.`
+      });
+    }
+    if (!options.dryRun) {
+      try {
+        assertWritablePath(root, turboConfigPath);
+        assertWritablePath(root, rootPackageJsonPath);
+      } catch (err) {
+        return runner.abortTransform({
+          reason: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
     const { turbo: turboConfig, ...remainingPkgJson } = rootPackageJson;
     transformedTurboConfig = turboConfig;
     transformedPackageJson = remainingPkgJson;
@@ -67,6 +89,10 @@ export function transformer({
   });
 
   return runner.finish();
+}
+
+function isTurboConfig(value: unknown): value is Schema {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 const transformerMeta: Transformer = {

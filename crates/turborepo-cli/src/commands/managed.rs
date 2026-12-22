@@ -1,11 +1,11 @@
 //! Exact-root strict activation shared by `turbo run`, `turbo exec` and the
 //! commands that discover the repository. No provisioning, HTTP or ancestor
-//! inventory search. Only [`activate_probes`] changes the process
-//! environment, after selection.
+//! inventory search. Never mutates the process environment; callers pass
+//! freshly revalidated overrides onto each probe or task `Command`.
 
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -42,7 +42,8 @@ fn peer_requirement(snapshot: &ExecutionSnapshot) -> Requirement {
             .tools()
             .values()
             .map(|tool| tool.adapter.as_str())
-            .chain(snapshot.clone_local().then_some("clone-local")),
+            .chain(snapshot.clone_local().then_some("clone-local"))
+            .chain(snapshot.has_host_tools().then_some("host-tools")),
     )
 }
 
@@ -58,34 +59,14 @@ pub(crate) fn discovery_probes_tools(flags: &FutureFlags) -> bool {
             || flags.experimental_go_workspaces)
 }
 
+/// Selects managed tools for commands that discover the repository before any
+/// discovery runs, matching `turbo run`. Missing, stale or damaged setup fails
+/// with `turbo setup` guidance instead of probing tools from the host PATH.
 pub(crate) fn select_for_discovery(
     base: &crate::commands::CommandBase,
 ) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
     if discovery_probes_tools(&base.opts.future_flags) {
         select(base)
-    } else {
-        Ok(None)
-    }
-}
-
-pub(crate) fn activate(
-    base: &crate::commands::CommandBase,
-) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
-    let managed = select(base)?;
-    if let Some(tools) = &managed {
-        activate_probes(tools)?;
-    }
-    Ok(managed)
-}
-
-/// [`select_for_discovery`], activated for turbo's own probes before any
-/// discovery exactly like `turbo run`. Missing, stale or damaged setup fails
-/// with `turbo setup` guidance instead of probing tools from the host PATH.
-pub(crate) fn activate_for_discovery(
-    base: &crate::commands::CommandBase,
-) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
-    if discovery_probes_tools(&base.opts.future_flags) {
-        activate(base)
     } else {
         Ok(None)
     }
@@ -134,6 +115,7 @@ pub(crate) fn select_tools(
         base.opts.repo_opts.root_turbo_json_path.as_std_path(),
         true,
         None,
+        &base.env,
         context,
     )
     .map_err(turborepo_run::Error::ManagedTools)
@@ -157,9 +139,16 @@ impl ManagedTools {
         store: Option<&Path>,
         context: impl FnOnce() -> Result<ExecutionContext, String>,
     ) -> Result<Option<Arc<ManagedRun>>, String> {
-        Self::inspect_tools(root, config, enabled, store, context)?
-            .map(Self::into_run)
-            .transpose()
+        Self::inspect_tools(
+            root,
+            config,
+            enabled,
+            store,
+            &crate::Env::capture(),
+            context,
+        )?
+        .map(Self::into_run)
+        .transpose()
     }
 
     /// A root turbo.lock, or without one this clone's `turbo setup --no-lock`
@@ -171,6 +160,7 @@ impl ManagedTools {
         config: &Path,
         enabled: bool,
         store: Option<&Path>,
+        env: &crate::Env,
         context: impl FnOnce() -> Result<ExecutionContext, String>,
     ) -> Result<Option<Arc<Self>>, String> {
         // A lock alone must never change unconfigured-repository behavior.
@@ -205,7 +195,7 @@ impl ManagedTools {
                 "managed run requires a root turbo.json or turbo.jsonc; run turbo setup".into(),
             );
         }
-        let ci = turborepo_ci::is_ci();
+        let ci = env.ci();
         let explain = |e: authorization::Error| guidance(&e, ci, clone_local);
         let authorization = if clone_local {
             Authorization::inspect_clone_local(&canonical, store, context()?)
@@ -217,13 +207,20 @@ impl ManagedTools {
             Authorization::inspect(&canonical, store, context()?, ecosystems)
         }
         .map_err(explain)?;
+        let inherited_path = env.var_os("PATH").map(OsStr::to_os_string);
         let snapshot = authorization
-            .with_current(|plan, _| plan.snapshot().clone())
-            .map_err(explain)?;
+            .with_current(|plan, activation| {
+                // Validate that the managed PATH and runtime variables encode as
+                // UTF-8 at selection time so commands fail before initializing
+                // loggers, signals, or servers.
+                build_overrides(activation, inherited_path.as_deref())?;
+                Ok::<_, String>(plan.snapshot().clone())
+            })
+            .map_err(explain)??;
         Ok(Some(Arc::new(Self {
             authorization,
             snapshot,
-            inherited_path: std::env::var_os("PATH"),
+            inherited_path,
             ci,
             clone_local,
         })))
@@ -255,27 +252,32 @@ impl ManagedTools {
         &self,
         activation: &turborepo_tool_install::Activation,
     ) -> Result<EnvironmentVariableMap, String> {
-        let mut overrides = EnvironmentVariableMap::default();
-        let path = activation
-            .path(self.inherited_path.as_deref())
-            .map_err(|e| e.to_string())?;
-        overrides.insert(
-            "PATH".into(),
-            path.into_string().map_err(|_| {
-                "managed PATH is not UTF-8; run from a UTF-8 repository path".to_owned()
-            })?,
-        );
-        for (key, value) in activation.vars() {
-            overrides.insert(
-                key.clone(),
-                value
-                    .clone()
-                    .into_string()
-                    .map_err(|_| "managed runtime variable is not UTF-8".to_owned())?,
-            );
-        }
-        Ok(overrides)
+        build_overrides(activation, self.inherited_path.as_deref())
     }
+}
+
+fn build_overrides(
+    activation: &turborepo_tool_install::Activation,
+    inherited_path: Option<&OsStr>,
+) -> Result<EnvironmentVariableMap, String> {
+    let mut overrides = EnvironmentVariableMap::default();
+    let path = activation.path(inherited_path).map_err(|e| e.to_string())?;
+    overrides.insert(
+        "PATH".into(),
+        path.into_string().map_err(|_| {
+            "managed PATH is not UTF-8; run from a UTF-8 repository path".to_owned()
+        })?,
+    );
+    for (key, value) in activation.vars() {
+        overrides.insert(
+            key.clone(),
+            value
+                .clone()
+                .into_string()
+                .map_err(|_| "managed runtime variable is not UTF-8".to_owned())?,
+        );
+    }
+    Ok(overrides)
 }
 
 fn guidance(error: &authorization::Error, ci: bool, clone_local: bool) -> String {
@@ -296,30 +298,6 @@ fn ecosystems(root: &Path, config: &Path) -> Result<Ecosystems, String> {
     let flags = raw.future_flags.map(|f| *f.as_inner()).unwrap_or_default();
     let policy = SetupPolicy::from_raw(raw.setup.as_ref(), &flags).map_err(|e| e.to_string())?;
     Ok(effective::ecosystems(&flags, &policy))
-}
-
-/// turbo's own toolchain probes (`cargo metadata`, `rustc`, uv and `go env`)
-/// and the Cargo home read for config hashing all come from turbo's process
-/// environment, so apply the freshly validated managed PATH and runtime
-/// variables to it before the run builder discovers the repository. Tasks
-/// still receive the same overlay from each later revalidation, and every
-/// in-repository executable other than the managed bin stays untrusted.
-pub(crate) fn activate_probes(tools: &ManagedRun) -> Result<(), turborepo_run::Error> {
-    let overrides = tools
-        .revalidate()
-        .map_err(turborepo_run::Error::ManagedTools)?;
-    if let Some(bin) = overrides
-        .get("PATH")
-        .and_then(|path| std::env::split_paths(path).next())
-    {
-        turborepo_repository::uv::trust_managed_bin(bin);
-    }
-    for (key, value) in overrides.iter() {
-        // SAFETY: like the shim warning's removal in `run`, this happens once,
-        // before the run builder starts discovery threads or task processes.
-        unsafe { std::env::set_var(key, value) };
-    }
-    Ok(())
 }
 
 impl ManagedEnvironment for ManagedTools {
@@ -512,10 +490,52 @@ mod requirement_tests {
     }
 
     #[test]
+    fn requirements_include_host_tools_only_when_host_tools_are_active() {
+        use std::collections::BTreeMap;
+
+        use turborepo_setup::host_tools::{HostKind, HostToolRecord, HostTools};
+
+        let tool = |adapter: &str, version: &str| {
+            serde_json::json!({"adapter": adapter, "version": version,
+                "declarations": [{"file": "package.json", "field": adapter}],
+                "installation": {"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/tool.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{adapter:"bin/tool"}}}}}})
+        };
+        let lock = serde_json::json!({"schemaVersion": 0, "tools": {
+            "node": tool("node", "24.0.0"), "pnpm": tool("pnpm", "10.0.0")}});
+        let lock = Lock::parse(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        let context = ExecutionContext::new(
+            Platform::new(OperatingSystem::Linux, Architecture::X64),
+            Libc::Gnu { abi: "2.39".into() },
+            "x86_64-linux".into(),
+            ["baseline".into()].into(),
+        )
+        .unwrap();
+        let ids = ["node", "pnpm"].map(String::from).into();
+        let host = HostTools::from_map(BTreeMap::from([(
+            "node".into(),
+            HostToolRecord {
+                kind: HostKind::Host,
+                executable: "/usr/local/bin/node".into(),
+                version: "24.9.1".into(),
+                bundled_npm_version: None,
+                executables: BTreeMap::from([("node".into(), "/usr/local/bin/node".into())]),
+            },
+        )]))
+        .unwrap();
+        let snapshot = ExecutionSnapshot::select_with_host(&lock, context, &ids, &host).unwrap();
+        let requirement = super::peer_requirement(&snapshot);
+        let features: Vec<_> = requirement.features().collect();
+        assert_eq!(features, ["host-tools", "node", "pnpm"]);
+        if super::context().is_ok() {
+            assert_eq!(Capabilities::current("v").shortfall(&requirement), None);
+        }
+    }
+
+    #[test]
     fn every_selectable_adapter_and_mode_is_advertised_for_the_lock_schema() {
         assert_eq!(EXPERIMENTAL_LOCK_SCHEMA, SCHEMA_VERSION);
         assert!(ADAPTERS.contains(&additional::ADAPTER));
-        for name in ADAPTERS.iter().chain(&["clone-local"]) {
+        for name in ADAPTERS.iter().chain(&["clone-local", "host-tools"]) {
             assert!(FEATURES.contains(name), "{name} is not advertised");
         }
     }

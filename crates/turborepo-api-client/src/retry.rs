@@ -487,8 +487,8 @@ mod test {
         );
         let other_client =
             crate::APIClient::new_with_client(http, "http://localhost", None, None, "test", false);
-        let token = turborepo_types::Credential::from("one".to_string());
-        let other_token = turborepo_types::Credential::from("two".to_string());
+        let token = turborepo_secret::Credential::from("one".to_string());
+        let other_token = turborepo_secret::Credential::from("two".to_string());
         let limit = client.artifact_rate_limit(&token, Some("team"), None);
         assert!(std::sync::Arc::ptr_eq(
             &limit.0,
@@ -544,7 +544,7 @@ mod test {
             "test",
             true,
         );
-        let token = turborepo_types::Credential::from("token".to_string());
+        let token = turborepo_secret::Credential::from("token".to_string());
         let response = client
             .fetch_artifact("hash", &token, Some("team_one"), None)
             .await

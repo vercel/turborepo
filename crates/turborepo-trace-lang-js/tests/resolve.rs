@@ -47,7 +47,7 @@ struct Out {
 }
 
 impl Env {
-    fn new(case: &str) -> Self {
+    fn from_fixture(case: &str) -> Self {
         Self::with(case, TraceOptions::default(), JsResolveOptions::default())
     }
 
@@ -156,7 +156,7 @@ use RefKind::{DynamicImport, Import, ReExport, Require};
 
 #[test]
 fn resolver_relative_index_and_extensions() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     assert_eq!(e.targets("main.js", Require, "./src/rel"), ["src/rel.js"]);
     assert_eq!(
         e.targets("main.js", Require, "./src/rel.js"),
@@ -177,7 +177,7 @@ fn resolver_relative_index_and_extensions() {
 
 #[test]
 fn resolver_package_main_and_main_fields() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     assert_eq!(
         e.targets("main.js", Require, "pkg-main"),
         ["node_modules/pkg-main/lib/entry.js"]
@@ -204,7 +204,7 @@ fn resolver_package_main_and_main_fields() {
 
 #[test]
 fn resolver_exports_conditions_follow_the_module_system() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     // The `exports` target first, then the legacy `main` (nft without
     // `exportsOnly`).
     assert_eq!(
@@ -279,7 +279,7 @@ fn resolver_custom_conditions() {
 
 #[test]
 fn resolver_imports_self_reference_and_scoped() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     assert_eq!(
         e.targets("main.js", Require, "#internal/util"),
         ["src/internal/util.js"]
@@ -302,7 +302,7 @@ fn resolver_imports_self_reference_and_scoped() {
 
 #[test]
 fn resolver_builtins() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     for (spec, name) in [
         ("fs", "node:fs"),
         ("node:fs", "node:fs"),
@@ -321,7 +321,7 @@ fn resolver_builtins() {
 
 #[test]
 fn resolver_manifests() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     // The referencing file's scope first, then the package root, then the target's
     // scope.
     let out = e.resolve("esm.mjs", Import, "pkg-exports");
@@ -344,7 +344,7 @@ fn resolver_manifests() {
 
 #[test]
 fn resolver_failures_keep_specifier_and_file() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     for spec in ["does-not-exist", "./nope", "@scope/missing/sub"] {
         let out = e.resolve("main.js", Require, spec);
         assert_eq!(out.targets, ["unresolved"]);
@@ -363,7 +363,7 @@ fn resolver_failures_keep_specifier_and_file() {
 /// optional specifiers stay uncertain.
 #[test]
 fn optional_failures_are_not_uncertain() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     for spec in ["does-not-exist", "./nope", "@scope/missing/sub"] {
         let r = RawRef::new(Require, Specifier::literal(spec), Span::new(0, 1))
             .with_flags(RefFlags::OPTIONAL);
@@ -379,7 +379,7 @@ fn optional_failures_are_not_uncertain() {
 
 #[test]
 fn resolver_typescript() {
-    let e = Env::new("ts");
+    let e = Env::from_fixture("ts");
     assert_eq!(e.targets("src/main.ts", Import, "./a.js"), ["src/a.ts"]);
     assert_eq!(e.targets("src/main.ts", Import, "@lib/b"), ["src/lib/b.ts"]);
     assert_eq!(e.targets("src/main.ts", Import, "./side"), ["src/side.tsx"]);
@@ -434,7 +434,7 @@ fn resolver_typescript() {
 
 #[test]
 fn resolver_tsconfig_paths_for_js_files() {
-    let e = Env::new("tsconfig-js");
+    let e = Env::from_fixture("tsconfig-js");
     // Covered by `include` with `allowJs` (TypeScript's rules).
     for from in ["src/page.js", "src/esm.mjs", "src/main.ts"] {
         assert_eq!(
@@ -483,7 +483,7 @@ fn resolver_tsconfig_paths_for_js_files() {
 
 #[test]
 fn resolver_tsconfig_broken_references_degrade() {
-    let e = Env::new("tsconfig-broken");
+    let e = Env::from_fixture("tsconfig-broken");
     // The root config's `paths` and plain relative imports keep working.
     assert_eq!(e.targets("src/main.ts", Import, "@/util"), ["src/util.ts"]);
     assert_eq!(e.targets("src/main.ts", Import, "./rel"), ["src/rel.ts"]);
@@ -524,7 +524,7 @@ fn resolver_tsconfig_broken_references_degrade() {
 /// first-party path mappings.
 #[test]
 fn resolver_tsconfig_with_uninstalled_bases() {
-    let e = Env::new("tsconfig-missing-base");
+    let e = Env::from_fixture("tsconfig-missing-base");
     assert_eq!(e.targets("src/main.ts", Import, "@/util"), ["src/util.ts"]);
     assert_eq!(
         e.targets("src/main.ts", Import, "src/deep"),
@@ -1255,7 +1255,7 @@ fn resolver_externals_stop_workspace_packages() {
 
 #[test]
 fn resolver_pnpm_returns_link_paths_for_core_to_canonicalize() {
-    let e = Env::new("pnpm");
+    let e = Env::from_fixture("pnpm");
     let out = e.resolve("index.js", Require, "foo");
     assert_eq!(out.targets, ["node_modules/foo/index.js"]);
     assert_eq!(
@@ -1302,7 +1302,7 @@ fn resolver_externals_stop() {
 
 #[test]
 fn resolver_non_module_refs_and_specifier_forms() {
-    let e = Env::new("basic");
+    let e = Env::from_fixture("basic");
     // fs reads resolve as plain paths, without extension probing.
     assert_eq!(
         e.targets("main.js", RefKind::FsRead, "./data.json"),

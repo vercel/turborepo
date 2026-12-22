@@ -15,12 +15,15 @@
 //! importer information; use [`Lockfile::add_manifest_importers`] with the
 //! workspace `package.json` files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use crate::{
     Error, Result,
     model::{DepEdge, DepKind, LockedPackage, Lockfile, LockfileFormat, LockfileMeta, Target},
-    util::{split_descriptors, split_name_at},
+    util::{self, split_descriptors, split_name_at},
 };
 
 #[derive(Default)]
@@ -161,32 +164,42 @@ pub fn parse(src: &str) -> Result<Lockfile> {
             .or_default()
             .push(i);
     }
-    let mut ids = vec![String::new(); entries.len()];
+    let mut ids: Vec<Arc<str>> = vec![Arc::from(""); entries.len()];
+    let mut expanded = 0usize;
     for ((name, version), members) in &groups {
+        if name.len().saturating_add(version.len()) > util::MAX_IDENT_LEN {
+            return Err(syntax(1, "package identifier exceeds length limit"));
+        }
         let source = |i: usize| entries[i].integrity.or(entries[i].resolved).unwrap_or("");
         let distinct = members.iter().any(|&i| source(i) != source(members[0]));
         for &i in members {
-            ids[i] = if distinct {
-                format!("{name}@{version}#{}", source(i))
+            let id: Arc<str> = if distinct {
+                format!("{name}@{version}#{}", source(i)).into()
             } else {
-                format!("{name}@{version}")
+                format!("{name}@{version}").into()
             };
+            expanded = expanded.saturating_add(id.len());
+            ids[i] = id;
         }
     }
     let mut descriptors = BTreeMap::new();
     for (i, e) in entries.iter().enumerate() {
         for d in &e.descriptors {
-            descriptors.insert(d.clone(), ids[i].clone());
+            expanded = expanded.saturating_add(d.len());
+            if expanded > util::MAX_EXPANDED_BYTES {
+                return Err(syntax(1, "descriptor expansion budget exceeded"));
+            }
+            descriptors.insert(d.clone(), Arc::clone(&ids[i]));
         }
     }
     let mut packages = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
-        let mut pkg = LockedPackage::new(ids[i].clone(), names[i].clone(), e.version);
+        let mut pkg = LockedPackage::new(ids[i].as_ref(), names[i].clone(), e.version);
         pkg.integrity = e.integrity.map(str::to_string);
         pkg.resolution = e.resolved.map(str::to_string);
         for (name, range, kind) in &e.deps {
             let target = match descriptors.get(&format!("{name}@{range}")) {
-                Some(id) => Target::Package(id.clone()),
+                Some(id) => Target::Package(id.to_string()),
                 None => Target::Unresolved(range.clone()),
             };
             pkg.dependencies.push(DepEdge {
@@ -207,4 +220,38 @@ pub fn parse(src: &str) -> Result<Lockfile> {
     );
     lock.set_descriptors(descriptors);
     Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_only_lockfile_parses_empty() {
+        let lock = parse("# yarn lockfile v1\n# comment only\n").unwrap();
+        assert!(lock.packages().is_empty());
+        assert!(parse("").unwrap().packages().is_empty());
+    }
+
+    #[test]
+    fn descriptors_share_one_resolution() {
+        let src = r#"# yarn lockfile v1
+
+"a@^1", "a@~1.2":
+  version "1.2.3"
+  resolved "https://example.test/a.tgz"
+  integrity sha512-aaa
+"#;
+        let lock = parse(src).unwrap();
+        assert_eq!(lock.packages().len(), 1);
+        assert_eq!(
+            lock.resolve_descriptor("a", "^1")
+                .map(|p| p.version.as_str()),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            lock.resolve_descriptor("a", "~1.2").map(|p| p.id.as_str()),
+            Some("a@1.2.3")
+        );
+    }
 }

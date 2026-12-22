@@ -8,8 +8,8 @@
 //! parameter is a *hole*, and every operation with a hole among its operands is
 //! recorded as a node of an expression DAG instead of being evaluated:
 //!
-//! - a property or an element of a hole ([`Sym::Field`], [`Sym::Elem`],
-//!   [`Sym::AnyField`]);
+//! - a property, an element or an array read of a hole ([`Sym::Field`],
+//!   [`Sym::Elem`], [`Sym::AsArray`], [`Sym::AnyField`]);
 //! - `+` / template literals ([`Sym::Concat`]) and the path builtins
 //!   ([`Sym::Apply`]);
 //! - a call of a hole or of an imported binding ([`Sym::Call`]);
@@ -49,6 +49,122 @@ const MAX_NODES: usize = 20_000;
 /// How far back a new node is looked for among the existing ones.
 const RECENT: usize = 64;
 
+impl PartialEq for Sym<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut left = CMP_BUDGET;
+        eq_sym(self, other, &mut left)
+    }
+}
+
+fn charge(left: &mut u32, n: u32) -> bool {
+    if *left < n {
+        *left = 0;
+        false
+    } else {
+        *left -= n;
+        true
+    }
+}
+
+fn eq_sym(a: &Sym<'_>, b: &Sym<'_>, left: &mut u32) -> bool {
+    if !charge(left, 1) {
+        return false;
+    }
+    match (a, b) {
+        (
+            Sym::Param {
+                func: f1,
+                index: i1,
+            },
+            Sym::Param {
+                func: f2,
+                index: i2,
+            },
+        ) => f1 == f2 && i1 == i2,
+        (Sym::Field(a, na), Sym::Field(b, nb)) => a == b && na == nb,
+        (Sym::AsArray(a), Sym::AsArray(b))
+        | (Sym::Elem(a), Sym::Elem(b))
+        | (Sym::AnyField(a), Sym::AnyField(b)) => a == b,
+        (Sym::Concat(a, b), Sym::Concat(c, d)) => eq_op(a, c, left) && eq_op(b, d, left),
+        (Sym::Apply(fa, oa), Sym::Apply(fb, ob)) => {
+            fa == fb && oa.len() == ob.len() && oa.iter().zip(ob).all(|(x, y)| eq_op(x, y, left))
+        }
+        (Sym::Opaque(a), Sym::Opaque(b)) => a == b,
+        (Sym::Index { obj: a, key: ka }, Sym::Index { obj: b, key: kb }) => {
+            ka == kb && eq_v(a, b, left)
+        }
+        (
+            Sym::Call {
+                callee: ca,
+                args: aa,
+                rest: ra,
+            },
+            Sym::Call {
+                callee: cb,
+                args: ba,
+                rest: rb,
+            },
+        ) => {
+            ca == cb
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba).all(|(x, y)| eq_v(x, y, left))
+                && match (ra, rb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => eq_v(x, y, left),
+                    _ => false,
+                }
+        }
+        (Sym::Reach { base: a, steps: sa }, Sym::Reach { base: b, steps: sb }) => {
+            a == b && sa == sb
+        }
+        _ => false,
+    }
+}
+
+fn eq_op(a: &Op, b: &Op, left: &mut u32) -> bool {
+    if !charge(left, 1) {
+        return false;
+    }
+    match (a, b) {
+        (Op::Sym(x), Op::Sym(y)) => x == y,
+        (Op::Const(x), Op::Const(y)) => eq_js(x, y, left),
+        _ => false,
+    }
+}
+
+/// Container identity, not structure. Distinct objects that happen to look
+/// the same stay distinct; that only adds a node, which [`MAX_NODES`] caps.
+fn eq_v(a: &V<'_>, b: &V<'_>, left: &mut u32) -> bool {
+    if !charge(left, 1) {
+        return false;
+    }
+    match (a, b) {
+        (V::Object(x), V::Object(y)) => Rc::ptr_eq(x, y),
+        (V::Array(x), V::Array(y)) => Rc::ptr_eq(x, y),
+        (V::Alts(x), V::Alts(y)) => Rc::ptr_eq(x, y),
+        (V::Js(x), V::Js(y)) => eq_js(x, y, left),
+        (V::Void, V::Void) => true,
+        (V::Func(x), V::Func(y)) => x == y,
+        (V::Builtin(x), V::Builtin(y)) => x == y,
+        (V::Method(bx, nx), V::Method(by, ny)) => bx == by && nx == ny,
+        (V::Loader(x), V::Loader(y)) => x == y,
+        (V::Import(x), V::Import(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn eq_js(a: &JsVal, b: &JsVal, left: &mut u32) -> bool {
+    if !charge(left, 1) {
+        return false;
+    }
+    match (a, b) {
+        (JsVal::Arr(x), JsVal::Arr(y)) | (JsVal::Alts(x), JsVal::Alts(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| eq_js(p, q, left))
+        }
+        _ => a == b,
+    }
+}
+
 /// Where `node` is among the last [`RECENT`] of `nodes` (the last place, if
 /// several): the node a new one is taken to be. Only those are compared.
 /// Comparing a new node with every node of the file (to use a match among the
@@ -80,14 +196,25 @@ pub(crate) enum Callee {
     Import(Rc<ImportRef>),
 }
 
+/// Comparisons of one new node against the recent window. Exhaustion keeps
+/// the node distinct rather than walking a shared object DAG.
+const CMP_BUDGET: u32 = 1_024;
+
 /// A node of the expression DAG.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality is not structural for containers. A shared object DAG compared
+/// field-by-field is exponential; dedup uses container identity and a strict
+/// budget, and a spent budget means "not the same node".
+#[derive(Clone, Debug)]
 pub(crate) enum Sym<'a> {
     /// Parameter `index` of the function starting at byte `func`, as bound by
     /// callers the file cannot see.
     Param { func: u32, index: u32 },
     /// `base.name`.
     Field(u32, Box<str>),
+    /// `base` as the receiver of an array method (`xs.map(f)`: only an array
+    /// has such a method, and what it hands out are its elements).
+    AsArray(u32),
     /// Any element of `base`.
     Elem(u32),
     /// Any property of `base`.
@@ -120,20 +247,16 @@ pub(crate) enum Sym<'a> {
 pub(crate) enum ReachStep {
     /// `.name`.
     Field(Box<str>),
+    /// The receiver of an array method: an array is itself, a string or a plain
+    /// object nothing.
+    AsArray,
+    /// An element as an array method hands it out: only an array has any.
+    ArrayElem,
     /// Any element.
     Elem,
     /// Any property.
     Any,
 }
-
-/// The pseudo-property that stands for "as the receiver of an array method": an
-/// array is itself, a string or a plain object nothing.
-pub(crate) const AS_ARRAY: &str = "\u{0}array";
-
-/// The pseudo-property that stands for "an element, as an array method hands it
-/// out" (`AS_ARRAY` followed by an element read, as one step of a
-/// [`Sym::Reach`]).
-pub(crate) const ARRAY_ELEMENT: &str = "\u{0}array[]";
 
 /// The nodes of one file.
 #[derive(Default)]
@@ -289,6 +412,15 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
+    /// The unknown leaf `j` as the receiver of an array method
+    /// ([`Sym::AsArray`]).
+    fn derived_as_array(&mut self, j: &JsVal, span: Span) -> V<'a> {
+        match self.sym_step(j, Sym::AsArray, span) {
+            Some(v) => v,
+            None => self.derived(j, span),
+        }
+    }
+
     /// Any element of the unknown leaf `j`.
     pub(super) fn derived_elem(&mut self, j: &JsVal, span: Span) -> V<'a> {
         match self.sym_step(j, Sym::Elem, span) {
@@ -392,7 +524,7 @@ impl<'a> Engine<'a, '_> {
     }
 
     /// In symbolic mode, the nodes of `recv` as receivers of an array method
-    /// ([`AS_ARRAY`]).
+    /// ([`Sym::AsArray`]).
     pub(super) fn sym_as_array(&mut self, recv: V<'a>, span: Span) -> V<'a> {
         if self.sym.is_none() {
             return recv;
@@ -401,7 +533,7 @@ impl<'a> Engine<'a, '_> {
         let mut out = Vec::with_capacity(leaves.len());
         for l in leaves {
             out.push(match &l {
-                V::Js(j) if sym_of(j).is_some() => self.derived_member(j, AS_ARRAY, span),
+                V::Js(j) if sym_of(j).is_some() => self.derived_as_array(j, span),
                 _ => l,
             });
         }
@@ -424,12 +556,16 @@ impl<'a> Engine<'a, '_> {
                     add(ReachStep::Field(n.clone()));
                     id = *b;
                 }
+                Some(Sym::AsArray(b)) => {
+                    add(ReachStep::AsArray);
+                    id = *b;
+                }
                 Some(Sym::Elem(b)) => {
                     // An element handed out by an array method is one step: only an
                     // array has it.
                     match self.sym_node(*b) {
-                        Some(Sym::Field(bb, n)) if &**n == AS_ARRAY => {
-                            add(ReachStep::Field(ARRAY_ELEMENT.into()));
+                        Some(Sym::AsArray(bb)) => {
+                            add(ReachStep::ArrayElem);
                             id = *bb;
                         }
                         _ => {
@@ -676,7 +812,7 @@ impl<'a> Engine<'a, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RECENT, recent};
+    use super::{super::value::V, RECENT, Sym, recent};
 
     /// The node found is the one a search of every node finds, when that one is
     /// among the last `RECENT`; a match further back is none (a new node is
@@ -708,5 +844,39 @@ mod tests {
         nodes.extend(std::iter::repeat_n(1, RECENT));
         assert_eq!(recent(&nodes, &7), None);
         assert_eq!(recent(&nodes, &1), Some(nodes.len() - 1));
+    }
+
+    /// Repeated `obj[key]` on one shared object DAG dedups by container
+    /// identity. A second DAG of the same shape is a different node: structural
+    /// equality would walk the diamond exponentially.
+    #[test]
+    fn repeated_symbolic_indexing_uses_container_identity() {
+        fn diamond(depth: u32) -> V<'static> {
+            if depth == 0 {
+                return V::str("leaf");
+            }
+            let child = diamond(depth - 1);
+            V::object(vec![("a".into(), child.clone()), ("b".into(), child)], None)
+        }
+        let shared = diamond(16);
+        let node = Sym::Index {
+            obj: shared.clone(),
+            key: 3,
+        };
+        let again = Sym::Index {
+            obj: shared,
+            key: 3,
+        };
+        assert_eq!(node, again);
+        let other = Sym::Index {
+            obj: diamond(16),
+            key: 3,
+        };
+        assert_ne!(node, other);
+        let mut nodes = vec![node];
+        for _ in 0..32 {
+            assert_eq!(recent(&nodes, &again), Some(nodes.len() - 1));
+            nodes.push(again.clone());
+        }
     }
 }

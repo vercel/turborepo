@@ -10,7 +10,8 @@ use tar::Entry;
 use turbopath::AnchoredSystemPath;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 
-use crate::{CacheError, cache_archive::restore_directory::CachedDirTree};
+use super::Error;
+use crate::cache_archive::restore_directory::CachedDirTree;
 
 /// The outcome of restoring one regular file.
 pub enum RegularRestore {
@@ -26,7 +27,7 @@ pub fn restore_regular(
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<impl Read>,
     manifest: Option<&super::restore_manifest::RestoreManifest>,
-) -> Result<(AnchoredSystemPathBuf, RegularRestore), CacheError> {
+) -> Result<(AnchoredSystemPathBuf, RegularRestore), Error> {
     let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
     let resolved_path = anchor.resolve(&processed_name);
 
@@ -86,7 +87,7 @@ fn sanitized_mode(mode: u32) -> u32 {
 fn open_for_restore(
     path: &AbsoluteSystemPath,
     #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
-) -> Result<File, CacheError> {
+) -> Result<File, Error> {
     let mut open_options = OpenOptions::new();
     open_options.write(true).truncate(true).create(true);
 
@@ -118,7 +119,7 @@ fn open_for_restore(
 }
 
 #[cfg(not(any(unix, windows)))]
-fn remove_symlink(path: &AbsoluteSystemPath) -> Result<(), CacheError> {
+fn remove_symlink(path: &AbsoluteSystemPath) -> Result<(), Error> {
     #[cfg(not(windows))]
     {
         path.remove_file()?;
@@ -471,7 +472,7 @@ impl CachedDirTree {
         &mut self,
         anchor: &AbsoluteSystemPath,
         processed_name: &AnchoredSystemPath,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let parent = processed_name.as_path().parent();
         // Handles ./foo and foo
         let is_root_file = parent == Some(Path::new(".")) || parent == Some(Path::new(""));

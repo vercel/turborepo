@@ -296,22 +296,83 @@ pub fn may_mock(src: &[u8]) -> bool {
     // A byte of an identifier (any non-ASCII byte counts: the word is then no API
     // name).
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
-    [&b"mock"[..], b"Mock", b"Actual"].iter().any(|needle| {
-        memchr::memmem::find_iter(src, needle).any(|at| {
+    // A word longer than every API method cannot be one. The boundary walk stops
+    // there, so each match costs a constant amount and a run is examined once.
+    let max_name = MOCK_APIS
+        .iter()
+        .filter(|a| a.role != MockRole::Registry)
+        .map(|a| a.method.len())
+        .max()
+        .unwrap_or(0);
+    // Backstop if a later edit reintroduces a repeated walk. Past it, scan the
+    // file: skipping a mock would drop a real `requireActual`.
+    const MAX_VISITS: usize = 1_000_000;
+    let mut visits = 0usize;
+    for needle in [b"mock".as_slice(), b"Mock", b"Actual"] {
+        let mut from = 0usize;
+        while from < src.len() {
+            let Some(rel) = memchr::memmem::find(&src[from..], needle) else {
+                break;
+            };
+            visits += 1;
+            if visits > MAX_VISITS {
+                return true;
+            }
+            let at = from + rel;
+            let start_floor = at.saturating_sub(max_name);
             let mut start = at;
-            while start > 0 && ident(src[start - 1]) {
+            while start > start_floor && ident(src[start - 1]) {
                 start -= 1;
             }
+            let too_long_before = start > start_floor && start > 0 && ident(src[start - 1]);
             let mut end = at + needle.len();
-            while end < src.len() && ident(src[end]) {
-                end += 1;
+            let end_cap = (at + max_name).min(src.len());
+            if !too_long_before {
+                while end < end_cap && ident(src[end]) {
+                    end += 1;
+                }
             }
+            let too_long = too_long_before || (end < src.len() && ident(src[end]));
+            if too_long {
+                while end < src.len() && ident(src[end]) {
+                    end += 1;
+                }
+                from = end;
+                continue;
+            }
+            from = end;
             let word = &src[start..end];
-            MOCK_APIS
+            if MOCK_APIS
                 .iter()
                 .any(|a| a.role != MockRole::Registry && a.method.as_bytes() == word)
-        })
-    })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Matching `)` of each `(`, or `toks.len()` when unclosed. One pass; later
+/// scans do not search again.
+fn paren_closers(toks: &[Token]) -> Vec<usize> {
+    let mut close = vec![toks.len(); toks.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokKind::LParen => stack.push(i),
+            TokKind::RParen => {
+                while stack.last().is_some_and(|&o| toks[o].depth > t.depth) {
+                    stack.pop();
+                }
+                if stack.last().is_some_and(|&o| toks[o].depth == t.depth) {
+                    close[stack.pop().unwrap_or(i)] = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    close
 }
 
 /// The literal request at `toks[j]`: a string, a template without
@@ -334,6 +395,82 @@ fn literal_request(src: &[u8], toks: &[Token], j: usize) -> Option<(String, usiz
         return Some((lit(&toks[j + 2])?, j + 4));
     }
     None
+}
+
+/// A literal computed method (`obj['requireActual']`, `obj["importActual"]`).
+/// `Known` is a mock API called at `paren`. `Hazard` is a computed access on a
+/// runner object whose key is not a literal spelling of a mock API: the
+/// replacement must not be assumed to hold.
+enum Bracket<'a> {
+    Known {
+        api: &'a MockApi,
+        paren: usize,
+    },
+    /// A known method on a receiver this scan does not name
+    /// (`helper['requireActual']`).
+    Loose {
+        name: String,
+        paren: usize,
+    },
+    Hazard,
+    No,
+}
+
+/// `toks[i]` is an identifier. A following `[` is a computed property.
+fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
+    let mut j = i + 1;
+    if toks.get(j).is_some_and(|t| t.kind == TokKind::OptChain) {
+        j += 1;
+    }
+    if toks.get(j).is_none_or(|t| t.kind != TokKind::LBracket) {
+        return Bracket::No;
+    }
+    let key = toks.get(j + 1);
+    let close = toks.get(j + 2);
+    let Some(key) = key else {
+        return Bracket::No;
+    };
+    if close.is_none_or(|t| t.kind != TokKind::RBracket) {
+        return Bracket::Hazard;
+    }
+    let method = key
+        .literal_content(src)
+        .and_then(|raw| decode(raw, EscapeRules::JS).ok());
+    let Some(method) = method else {
+        // `jest[name]` and `jest[obj.method]` are not a known API.
+        return if is_runner(toks[i].text(src)) {
+            Bracket::Hazard
+        } else {
+            Bracket::No
+        };
+    };
+    let method = method.as_ref();
+    if let Some(api) = MOCK_APIS
+        .iter()
+        .find(|a| a.method == method && a.object.as_bytes() == toks[i].text(src))
+    {
+        return match call_paren(toks, j + 3) {
+            Some(paren) => Bracket::Known { api, paren },
+            None => Bracket::No,
+        };
+    }
+    if let Some(api) = MOCK_APIS.iter().find(|a| a.method == method) {
+        if let Some(paren) = call_paren(toks, j + 3) {
+            return Bracket::Loose {
+                name: api.method.to_owned(),
+                paren,
+            };
+        }
+        return Bracket::No;
+    }
+    if is_runner(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
+        return Bracket::Hazard;
+    }
+    Bracket::No
+}
+
+fn is_runner(name: &[u8]) -> bool {
+    matches!(name, b"jest" | b"vi" | b"vitest")
 }
 
 /// The index of the `(` that opens the arguments of a call whose callee ends at
@@ -373,7 +510,7 @@ fn call_paren(toks: &[Token], j: usize) -> Option<usize> {
 
 /// What follows the request of a replacing call: `toks[j]` is the token after
 /// the request.
-fn second_arg(src: &[u8], toks: &[Token], j: usize) -> MockArg {
+fn second_arg(src: &[u8], toks: &[Token], closers: &[usize], j: usize) -> MockArg {
     let Some(c) = toks.get(j) else {
         return MockArg::Other;
     };
@@ -411,11 +548,7 @@ fn second_arg(src: &[u8], toks: &[Token], j: usize) -> MockArg {
     if t.kind == TokKind::LParen {
         // `() =>` or `(a) =>`: an arrow function when the matching `)` is followed by
         // `=>`.
-        let depth = t.depth;
-        let mut c = k + 1;
-        while c < toks.len() && !(toks[c].kind == TokKind::RParen && toks[c].depth == depth) {
-            c += 1;
-        }
+        let c = closers.get(k).copied().unwrap_or(toks.len());
         if toks.get(c + 1).is_some_and(|a| a.kind == TokKind::Arrow) {
             return params(k).unwrap_or(MockArg::Other);
         }
@@ -496,10 +629,28 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
     };
     // Method tokens that are part of a call read below.
     let mut read = vec![false; toks.len()];
-    // The replacing calls read so far: the tokens of their arguments (open and
-    // closing parenthesis) and their request.
-    let mut replacing: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let closers = paren_closers(&toks);
+    // Replacing calls whose arguments still enclose the cursor. Completed calls
+    // are dropped as `i` passes their `)`, so a file of sequential mocks does
+    // not rescan every earlier interval.
+    let mut active: Vec<(usize, Option<String>)> = Vec::new();
+    // One charge per token plus the paren pass. A repeat would trip it; the
+    // loose `requireActual` keeps a replaced module from being cut.
+    let budget = toks.len().saturating_mul(8).saturating_add(1024);
+    let mut work = toks.len();
     for i in 0..toks.len() {
+        work += 1;
+        if work > budget {
+            out.loose.push(LooseUse {
+                name: "requireActual".to_owned(),
+                request: None,
+                line: 1,
+            });
+            return out;
+        }
+        while active.last().is_some_and(|(close, _)| i >= *close) {
+            active.pop();
+        }
         let t = toks[i];
         if t.kind != TokKind::Ident {
             continue;
@@ -507,6 +658,51 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
         let after_dot = i > 0 && matches!(toks[i - 1].kind, TokKind::Dot | TokKind::OptChain);
         let name = text(&t);
         if !after_dot {
+            match bracket_access(src, &toks, i) {
+                Bracket::Known { api, paren: lp } => {
+                    if api.role != MockRole::Registry {
+                        let (request, arg) = match literal_request(src, &toks, lp + 1) {
+                            Some((r, next)) => (Some(r), second_arg(src, &toks, &closers, next)),
+                            None if toks.get(lp + 1).is_some_and(|a| a.kind == TokKind::RParen) => {
+                                (None, MockArg::Bare)
+                            }
+                            None => (None, second_arg(src, &toks, &closers, lp + 2)),
+                        };
+                        let within = active.last().and_then(|(_, r)| r.clone());
+                        if matches!(api.role, MockRole::Replace | MockRole::ReplaceLate) {
+                            let close = closers.get(lp).copied().unwrap_or(toks.len());
+                            active.push((close, request.clone()));
+                        }
+                        out.calls.push(MockCall {
+                            api,
+                            request,
+                            line: line_of(&t),
+                            top_level: statement_start(&toks, i),
+                            arg,
+                            within,
+                        });
+                    }
+                    continue;
+                }
+                Bracket::Loose { name, paren: lp } => {
+                    let request = literal_request(src, &toks, lp + 1).map(|(r, _)| r);
+                    out.loose.push(LooseUse {
+                        name,
+                        request,
+                        line: line_of(&t),
+                    });
+                    continue;
+                }
+                Bracket::Hazard => {
+                    out.loose.push(LooseUse {
+                        name: "computed".to_owned(),
+                        request: None,
+                        line: line_of(&t),
+                    });
+                    continue;
+                }
+                Bracket::No => {}
+            }
             // `<object>.<method>(`.
             let (Some(d), Some(m)) = (toks.get(i + 1), toks.get(i + 2)) else {
                 continue;
@@ -523,29 +719,22 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                         continue;
                     }
                     let (request, arg) = match literal_request(src, &toks, lp + 1) {
-                        Some((r, next)) => (Some(r), second_arg(src, &toks, next)),
+                        Some((r, next)) => (Some(r), second_arg(src, &toks, &closers, next)),
                         None if toks.get(lp + 1).is_some_and(|a| a.kind == TokKind::RParen) => {
                             (None, MockArg::Bare)
                         }
                         None => {
                             // A computed request: the argument after it, if the request is
                             // one token.
-                            (None, second_arg(src, &toks, lp + 2))
+                            (None, second_arg(src, &toks, &closers, lp + 2))
                         }
                     };
-                    // The innermost replacing call this one stands in (they are read in
-                    // source order: an inner one comes later).
-                    let within = replacing
-                        .iter()
-                        .rev()
-                        .find(|(open, close, _)| *open < i && i < *close)
-                        .and_then(|(_, _, r)| r.clone());
+                    // The innermost replacing call this one stands in. `active` is that
+                    // stack: an inner call is pushed after this read.
+                    let within = active.last().and_then(|(_, r)| r.clone());
                     if matches!(api.role, MockRole::Replace | MockRole::ReplaceLate) {
-                        let depth = toks[lp].depth;
-                        let close = (lp + 1..toks.len())
-                            .find(|&c| toks[c].kind == TokKind::RParen && toks[c].depth == depth)
-                            .unwrap_or(toks.len());
-                        replacing.push((lp, close, request.clone()));
+                        let close = closers.get(lp).copied().unwrap_or(toks.len());
+                        active.push((close, request.clone()));
                     }
                     out.calls.push(MockCall {
                         api,
@@ -707,6 +896,42 @@ mod tests {
     }
 
     #[test]
+    fn bracket_access_of_a_real_module_is_a_call() {
+        let src = "import { a } from './a';\njest.mock('./a', () => ({ a: 1 \
+                   }));\njest['requireActual']('./a');\nvi[\"importActual\"]('./b');\njest['\
+                   unmock']('./c');\nhelper['requireActual']('./d');\njest[name]('./e');\n";
+        let s = scan(src.as_bytes(), Dialect::TS);
+        let got: Vec<(String, Option<String>)> = s
+            .calls
+            .iter()
+            .map(|c| (c.name(), c.request.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("jest.mock".to_owned(), Some("./a".to_owned())),
+                ("jest.requireActual".to_owned(), Some("./a".to_owned())),
+                ("vi.importActual".to_owned(), Some("./b".to_owned())),
+                ("jest.unmock".to_owned(), Some("./c".to_owned())),
+            ]
+        );
+        assert!(
+            s.loose
+                .iter()
+                .any(|l| l.name == "requireActual" && l.request.as_deref() == Some("./d")),
+            "{:?}",
+            s.loose
+        );
+        assert!(
+            s.loose
+                .iter()
+                .any(|l| l.name == "computed" && l.request.is_none()),
+            "{:?}",
+            s.loose
+        );
+    }
+
+    #[test]
     fn the_prefilter_knows_every_api() {
         // Calls that clear the registry are not reported.
         for a in MOCK_APIS.iter().filter(|a| a.role != MockRole::Registry) {
@@ -734,6 +959,29 @@ mod tests {
             assert_eq!(may_mock(src.as_bytes()), src.contains(".mock."), "{src}");
             assert!(scan(src.as_bytes(), Dialect::TS).is_empty(), "{src}");
         }
+    }
+
+    #[test]
+    fn many_sequential_mocks_keep_their_requests() {
+        let mut src = String::new();
+        for i in 0..48 {
+            src.push_str(&format!("jest.mock('./m{i}');\n"));
+        }
+        src.push_str("jest.mock('./last', () => jest.requireActual('./last'));\n");
+        let s = scan(src.as_bytes(), Dialect::JS);
+        // 48 sequential mocks, the last mock, and the `requireActual` inside it.
+        assert_eq!(s.calls.len(), 50, "{:?}", s.calls.len());
+        assert!(s.calls.iter().take(48).all(|c| c.within.is_none()));
+        assert_eq!(s.calls[47].request.as_deref(), Some("./m47"));
+        assert_eq!(s.calls[48].request.as_deref(), Some("./last"));
+        assert!(s.calls[48].within.is_none());
+        let actual = s
+            .calls
+            .iter()
+            .find(|c| c.api.method == "requireActual")
+            .expect("requireActual");
+        assert_eq!(actual.within.as_deref(), Some("./last"));
+        assert!(s.loose.is_empty());
     }
 
     #[test]

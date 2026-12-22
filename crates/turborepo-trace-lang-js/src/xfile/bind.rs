@@ -80,7 +80,7 @@ use turborepo_trace_core::{
 };
 
 pub use super::facts::REQUIRE;
-use super::facts::{ARRAY_ELEMENT, AS_ARRAY, FileFacts, RECEIVER, Read, Sink, Source, X};
+use super::facts::{FileFacts, Prop, RECEIVER, Read, Sink, Source, X};
 use crate::extract::{
     evaluator::{self, Anchor, Func, JsVal, Scope},
     origin::{self, Tag},
@@ -174,9 +174,17 @@ const MAX_HOPS: u32 = 12;
 const MAX_DEPTH: u32 = 24;
 /// Nested calls followed through return summaries.
 const MAX_FRAMES: usize = 4;
+/// Declarations of one module in one importing file that are followed one by
+/// one, counted with what each of them costs. A file declares a module once in
+/// all but generated input, and following that one declaration is what binding
+/// does anyway; declaring it many times over repeats the work once per
+/// declaration, which is what this bound is for. Past it the file is taken to
+/// do anything with the export (`Use::Opaque`), which keeps it a user of it and
+/// names no site.
+const MAX_IMPORT_USES: usize = 65_536;
 
 /// A module-loading edge into a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Importer {
     /// The file that loads the module.
     pub file: u32,
@@ -662,8 +670,8 @@ struct Binder<'w> {
     asked_exports: HashMap<u32, Vec<u32>>,
     /// Whether a function can change the object it is handed: `(file, function,
     /// position, property)`.
-    changes: HashMap<(u32, u32, u32, Option<String>), bool>,
-    changes_busy: Vec<(u32, u32, u32, Option<String>)>,
+    changes: HashMap<(u32, u32, u32, Option<Prop>), bool>,
+    changes_busy: Vec<(u32, u32, u32, Option<Prop>)>,
     /// [`Binder::cwd_modules`] by specifier.
     cwd_modules: HashMap<String, Rc<[u32]>>,
     steps: u32,
@@ -796,7 +804,7 @@ fn push(out: &mut Vals, a: Alt) {
 /// element.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Step {
-    Field(String),
+    Field(Prop),
     Any,
     Elem,
 }
@@ -1414,12 +1422,12 @@ impl Binder<'_> {
                 let tables = self.eval(file, table, here, d);
                 for k in self.eval(file, key, here, d) {
                     let name = match &k.v {
-                        Val::Js(JsVal::Str(Value::Str(s))) => Some(s.as_str()),
+                        Val::Js(JsVal::Str(Value::Str(s))) => Some(Prop::Name(s.clone())),
                         _ => None,
                     };
                     for t in &tables {
                         let mut sel = Vals::new();
-                        self.member(t, name, &mut sel);
+                        self.member(t, name.as_ref(), &mut sel);
                         // The key decides: its supplier owns the selection.
                         for mut a in sel {
                             if k.p.depth >= a.p.depth {
@@ -1526,7 +1534,7 @@ impl Binder<'_> {
                     if matches!(&a.v, Val::Js(_)) {
                         for s in steps {
                             match s {
-                                Read::Field(n) => self.member(&a, Some(n), &mut out),
+                                Read::Field(p) => self.member(&a, Some(p), &mut out),
                                 Read::Any => self.member(&a, None, &mut out),
                                 Read::Elem => self.elem(&a, &mut out),
                             }
@@ -1539,8 +1547,8 @@ impl Binder<'_> {
                     if let Val::Func(ff, _) = &a.v {
                         let writes = self.facts(*ff).map(|f| f.writes.clone());
                         let assigned = steps.iter().any(|s| match s {
-                            Read::Field(n) if n == AS_ARRAY || n == ARRAY_ELEMENT => false,
-                            Read::Field(n) => writes.as_ref().is_none_or(|w| w.hits(Some(n))),
+                            Read::Field(Prop::AsArray | Prop::ArrayElem) => false,
+                            Read::Field(p) => writes.as_ref().is_none_or(|w| w.hits(Some(p))),
                             Read::Any => true,
                             Read::Elem => false,
                         });
@@ -1559,7 +1567,7 @@ impl Binder<'_> {
                     let mut next = Vals::new();
                     for s in steps {
                         match s {
-                            Read::Field(n) => self.member(&a, Some(n), &mut next),
+                            Read::Field(p) => self.member(&a, Some(p), &mut next),
                             Read::Any => self.member(&a, None, &mut next),
                             Read::Elem => self.elem(&a, &mut next),
                         }
@@ -1578,7 +1586,7 @@ impl Binder<'_> {
                 // is called: the unknown belongs to whoever supplies that callee (the
                 // reading file itself for a function it imports).
                 for (callee, pos) in by {
-                    for p in self.changers(file, callee, *pos, prop.as_deref(), here, d) {
+                    for p in self.changers(file, callee, *pos, prop.as_ref(), here, d) {
                         push(
                             &mut out,
                             Alt {
@@ -1649,11 +1657,12 @@ impl Binder<'_> {
                     }
                 }
             }
-            (X::Object { props, open }, Step::Field(_) | Step::Any) if !matches!(step, Step::Field(n) if n == AS_ARRAY || n == ARRAY_ELEMENT) =>
+            (X::Object { props, open }, Step::Field(_) | Step::Any)
+                if !matches!(step, Step::Field(Prop::AsArray | Prop::ArrayElem)) =>
             {
                 let picked: Vec<&X> = match step {
                     // The last definition of a name is the one that counts.
-                    Step::Field(n) => props
+                    Step::Field(Prop::Name(n)) => props
                         .iter()
                         .rev()
                         .find(|(k, _)| k == n)
@@ -2071,7 +2080,7 @@ impl Binder<'_> {
         file: u32,
         callee: &X,
         pos: u32,
-        prop: Option<&str>,
+        prop: Option<&Prop>,
         here: Prov,
         depth: u32,
     ) -> bool {
@@ -2142,7 +2151,7 @@ impl Binder<'_> {
         file: u32,
         callee: &X,
         pos: u32,
-        prop: Option<&str>,
+        prop: Option<&Prop>,
         here: Prov,
         depth: u32,
     ) -> Vec<Prov> {
@@ -2185,8 +2194,8 @@ impl Binder<'_> {
     /// parameter `pos` ([`RECEIVER`]: as `this`), as far as a read of
     /// `prop` is concerned: its file assigns such a property somewhere, or
     /// it hands the object to a callee that can.
-    fn changes(&mut self, file: u32, id: u32, pos: u32, prop: Option<&str>) -> bool {
-        let key = (file, id, pos, prop.map(str::to_owned));
+    fn changes(&mut self, file: u32, id: u32, pos: u32, prop: Option<&Prop>) -> bool {
+        let key = (file, id, pos, prop.cloned());
         if let Some(b) = self.changes.get(&key) {
             return *b;
         }
@@ -2222,7 +2231,7 @@ impl Binder<'_> {
                 "bind changes: {} {} #{pos} read {:?}: arguments {} file writes {} this {}",
                 self.w.path(file),
                 f.name,
-                prop.map(|p| p.trim_start_matches('\0')),
+                prop.map(Prop::show),
                 f.uses_arguments,
                 facts.writes.hits(prop),
                 pos == RECEIVER && f.uses_this
@@ -2261,12 +2270,15 @@ impl Binder<'_> {
     }
 
     /// `a.name` (`None`: any property).
-    fn member(&self, a: &Alt, name: Option<&str>, out: &mut Vals) {
+    fn member(&self, a: &Alt, name: Option<&Prop>, out: &mut Vals) {
+        if let Some(Prop::Elem) = name {
+            return self.elem(a, out);
+        }
         // As the receiver of an array method: an array is itself; a string, a function
         // and an object without such a method have none (the call throws).
-        if name == Some(AS_ARRAY) || name == Some(ARRAY_ELEMENT) {
+        if let Some(prop @ (Prop::AsArray | Prop::ArrayElem)) = name {
             match &a.v {
-                Val::Array(_) if name == Some(ARRAY_ELEMENT) => self.elem(a, out),
+                Val::Array(_) if *prop == Prop::ArrayElem => self.elem(a, out),
                 Val::Array(_) => push(out, a.clone()),
                 Val::Js(j @ JsVal::Unknown(_)) => push(out, derived(j, "elements", a.p)),
                 Val::Object(o)
@@ -2306,13 +2318,13 @@ impl Binder<'_> {
             Val::Object(o) => {
                 let mut known = false;
                 match name {
-                    Some(n) => {
+                    Some(Prop::Name(n)) => {
                         if let Some((_, v)) = o.props.iter().rev().find(|(k, _)| k == n) {
                             v.iter().for_each(|x| push(out, x.clone()));
                             known = o.complete;
                         }
                     }
-                    None => {
+                    _ => {
                         for (_, v) in &o.props {
                             v.iter().for_each(|x| push(out, x.clone()));
                         }
@@ -2322,7 +2334,10 @@ impl Binder<'_> {
                     open.iter().for_each(|x| push(out, x.clone()));
                 }
             }
-            Val::Array(arr) => match name.map(str::parse::<usize>) {
+            Val::Array(arr) => match name.and_then(|p| match p {
+                Prop::Name(n) => Some(n.parse::<usize>()),
+                _ => None,
+            }) {
                 Some(Ok(i)) => {
                     for e in arr.elems.get(i).into_iter().chain(arr.rest.iter()) {
                         e.iter().for_each(|x| push(out, x.clone()));
@@ -2339,7 +2354,10 @@ impl Binder<'_> {
             // A property of a known string: its length or a character (a piece of it);
             // any other name is a method or nothing.
             Val::Js(JsVal::Str(Value::Str(_))) => {
-                if name.is_none_or(|n| n == "length" || n.parse::<usize>().is_ok()) {
+                if name.is_none_or(|p| match p {
+                    Prop::Name(n) => n == "length" || n.parse::<usize>().is_ok(),
+                    _ => false,
+                }) {
                     push(out, fragment(a.p));
                 }
             }
@@ -2565,61 +2583,89 @@ impl Binder<'_> {
         }
         let files: Vec<u32> = importers.iter().map(|i| i.file).collect();
         self.w.prefetch(&files);
-        for imp in importers {
-            let g = imp.file;
-            let (Some(at), Some(gf)) = (imp.at, self.facts(g)) else {
+        // The importers of one file are next to each other: a run of them is the
+        // declarations of one file. Following one declaration costs a pass over
+        // the file's import and re-export facts (it looks for the ones at its own
+        // offset) and a pass over its calls (any of them may be the one that uses
+        // the export through it), so a file that declares the same module many
+        // times over repeats both once per declaration. Past `MAX_IMPORT_USES`
+        // facts read the declarations are not followed one by one and the file is
+        // taken to do anything with the export (`Use::Opaque`): it stays a user of
+        // it, with no site named for it.
+        let mut run = 0;
+        while run < importers.len() {
+            let g = importers[run].file;
+            let end = importers[run..]
+                .iter()
+                .position(|i| i.file != g)
+                .map_or(importers.len(), |n| run + n);
+            let of_file = &importers[run..end];
+            run = end;
+            let Some(gf) = self.facts(g) else {
                 add(&mut out, Use::Opaque(g));
                 continue;
             };
-            let mut described = false;
-            for i in gf.imports.iter().filter(|i| i.at == at) {
-                described = true;
-                let escaped = i.escapes.iter().any(|p| {
-                    p == "*"
-                        || p == name
-                        || p.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
-                        || name
-                            .strip_prefix(p.as_str())
-                            .is_some_and(|r| r.starts_with('.'))
-                });
-                if escaped {
-                    add(&mut out, Use::Opaque(g));
-                }
-                for (ci, c) in gf.calls.iter().enumerate() {
-                    match calls_import(&c.callee, &i.spec, name) {
-                        Some(true) => add(&mut out, Use::Call(g, ci)),
-                        // `f.call(...)`, `f.bind(...)`, a method of the export.
-                        Some(false) => add(&mut out, Use::Opaque(g)),
-                        None => {}
-                    }
-                }
+            let declared = of_file.iter().filter(|i| i.at.is_some()).count();
+            let cost = gf.imports.len() + gf.reexports.len() + gf.calls.len();
+            if declared > 1 && declared.saturating_mul(cost.max(1)) > MAX_IMPORT_USES {
+                add(&mut out, Use::Opaque(g));
+                continue;
             }
-            for r in gf.reexports.iter().filter(|r| r.at == at) {
-                described = true;
-                let mut outer: Vec<&str> = r
-                    .names
-                    .iter()
-                    .filter(|(i, _)| i == name)
-                    .map(|(_, e)| e.as_str())
-                    .collect();
-                if r.star && name != "default" {
-                    outer.push(name);
-                }
-                if r.names.iter().any(|(i, _)| i == "*") || hops >= MAX_HOPS {
-                    // The namespace as an export, or a chain too long to follow.
+            for imp in of_file {
+                let Some(at) = imp.at else {
                     add(&mut out, Use::Opaque(g));
                     continue;
-                }
-                for o in outer {
-                    let o = o.to_owned();
-                    let more = self.users(g, &o, hops + 1);
-                    for u in more.iter() {
-                        add(&mut out, u.clone());
+                };
+                let mut described = false;
+                for i in gf.imports.iter().filter(|i| i.at == at) {
+                    described = true;
+                    let escaped = i.escapes.iter().any(|p| {
+                        p == "*"
+                            || p == name
+                            || p.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
+                            || name
+                                .strip_prefix(p.as_str())
+                                .is_some_and(|r| r.starts_with('.'))
+                    });
+                    if escaped {
+                        add(&mut out, Use::Opaque(g));
+                    }
+                    for (ci, c) in gf.calls.iter().enumerate() {
+                        match calls_import(&c.callee, &i.spec, name) {
+                            Some(true) => add(&mut out, Use::Call(g, ci)),
+                            // `f.call(...)`, `f.bind(...)`, a method of the export.
+                            Some(false) => add(&mut out, Use::Opaque(g)),
+                            None => {}
+                        }
                     }
                 }
-            }
-            if !described {
-                add(&mut out, Use::Opaque(g));
+                for r in gf.reexports.iter().filter(|r| r.at == at) {
+                    described = true;
+                    let mut outer: Vec<&str> = r
+                        .names
+                        .iter()
+                        .filter(|(i, _)| i == name)
+                        .map(|(_, e)| e.as_str())
+                        .collect();
+                    if r.star && name != "default" {
+                        outer.push(name);
+                    }
+                    if r.names.iter().any(|(i, _)| i == "*") || hops >= MAX_HOPS {
+                        // The namespace as an export, or a chain too long to follow.
+                        add(&mut out, Use::Opaque(g));
+                        continue;
+                    }
+                    for o in outer {
+                        let o = o.to_owned();
+                        let more = self.users(g, &o, hops + 1);
+                        for u in more.iter() {
+                            add(&mut out, u.clone());
+                        }
+                    }
+                }
+                if !described {
+                    add(&mut out, Use::Opaque(g));
+                }
             }
         }
         let out = Rc::new(out);

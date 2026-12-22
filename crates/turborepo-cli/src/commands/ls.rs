@@ -15,11 +15,11 @@ use serde::Serialize;
 use thiserror::Error;
 use turborepo_query::affected_query::escape_graphql_string;
 use turborepo_query_api::{QueryRun, QueryServer};
-use turborepo_repository::package_graph::PackageName;
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run::builder::RunBuilder;
 use turborepo_signals::{SignalHandler, listeners::get_signal};
+use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_ui::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 
 use crate::{cli, cli::OutputFormat, commands::CommandBase};
 
@@ -49,6 +49,21 @@ fn package_details_query(packages: &[String]) -> String {
     }
     query.push_str(" }");
     query
+}
+
+/// Map a user argument to graph identities. A bare name expands to every
+/// toolchain's package of that name, JavaScript not preferred; a qualified
+/// label selects one. Unknown arguments pass through unchanged so the
+/// existing not-found diagnostic reports them.
+fn resolve_package_arg(graph: &PackageGraph, arg: &str) -> Vec<String> {
+    let matches = graph.resolve_package_selector(arg);
+    if matches.is_empty() {
+        return vec![arg.to_string()];
+    }
+    matches
+        .iter()
+        .map(|package| package.as_str().to_string())
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -129,6 +144,10 @@ pub async fn run(
         .package_manager()
         .map(|pm| pm.name().to_string())
         .unwrap_or_default();
+    let packages: Vec<String> = packages
+        .iter()
+        .flat_map(|package| resolve_package_arg(run.pkg_dep_graph(), package))
+        .collect();
     let filtered_pkgs = run.filtered_pkgs().clone();
     let run: Arc<dyn QueryRun> = Arc::new(run);
 

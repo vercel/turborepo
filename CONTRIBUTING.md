@@ -30,7 +30,7 @@ You will need to have these dependencies installed on your machine to work on th
 - [Node.js](https://nodejs.org/en) v24
 - [pnpm](https://pnpm.io/) v12
 - [protoc](https://grpc.io/docs/protoc-installation/)
-- [Zig](https://ziglang.org/download/) 0.17.x — required to build `libghostty-vt` for the TUI (`libghostty-vt-sys`). The `zig` binary must be on your `PATH` when running `cargo build`.
+- [Prebuilt libghostty-vt](crates/turborepo-ghostty/README.md#build-requirements) for the terminal UI. Before building Rust code, set `GHOSTTY_DIR` in your shell with `export GHOSTTY_DIR="$(node scripts/setup-ghostty.mjs)"` (PowerShell: `$env:GHOSTTY_DIR = node scripts/setup-ghostty.mjs`).
 
 ### Optional dependencies
 
@@ -64,7 +64,7 @@ workspace member.
 
 ### Managed tools
 
-This repository commits `turbo.lock`, so `turbo run` uses the Node.js, pnpm, Rust, `uv`, `protoc`, `zig`, and `cargo-deny` versions that `turbo.lock` records. Install `turbo` globally, then run `turbo setup` at the root of the repository after you clone it. Run `turbo setup` again when `turbo.lock` changes.
+This repository commits `turbo.lock`, so `turbo run` uses the Node.js, pnpm, Rust, `uv`, `protoc`, and `cargo-deny` versions that `turbo.lock` records. Install `turbo` globally, then run `turbo setup` at the root of the repository after you clone it. Run `turbo setup` again when `turbo.lock` changes.
 
 Until you run `turbo setup`, `turbo run` exits with `managed setup validation failed`. The pre-push hook runs `turbo run format check:toml`, so `git push` fails the same way.
 
@@ -122,7 +122,7 @@ cargo test -p <module>
 - A single integration test file
 
   ```bash
-  cargo test -p turbo --test force_test
+  cargo test -p turbo --test cli -- watch_test
   ```
 
 ## Running Rust checks
@@ -245,7 +245,7 @@ devturbo run build --ui=tui --skip-infer 2> ~/tmp/logs.txt
 On Linux, the black-box Terminal UI tests run as part of the standard Rust suite. Run them directly with:
 
 ```bash
-cargo test --package turbo --test tui_test
+cargo test --package turbo --test cli -- tui_test
 ```
 
 Known TUI regressions are marked ignored. Reproduce them with `-- --ignored`.

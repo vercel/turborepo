@@ -1,6 +1,8 @@
 //! Bounded read-only effective marker identities. Handles stay open so
 //! replacing a referenced directory cannot pass via inode reuse. Never print
 //! input bytes.
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     collections::BTreeMap,
     fs,

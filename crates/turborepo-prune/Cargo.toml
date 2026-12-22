@@ -9,29 +9,32 @@ description = "Language-agnostic pruned monorepo orchestration for Turborepo"
 workspace = true
 
 [dependencies]
+fs-err = "2.9.0"
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+ignore = "0.4.24"
 miette = { workspace = true }
+rayon = "1"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-config = { path = "../turborepo-config" }
 turborepo-engine = { workspace = true }
-turborepo-fs = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-package-watcher = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup" }
 turborepo-stdio = { workspace = true }
+turborepo-style = { workspace = true }
 turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-turbo-json = { workspace = true }
-turborepo-ui = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 turborepo-errors = { workspace = true }

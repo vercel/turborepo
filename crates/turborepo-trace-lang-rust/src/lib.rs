@@ -80,12 +80,18 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&[], "include_bytes", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::FileDir),
+    ApiEntry::new(&["doc_comment"], "doctest", RefKind::Embed)
+        .style(CallStyle::Macro)
+        .base(BaseRule::FileDir),
     // Crate-root relative embeds.
     ApiEntry::new(&["include_dir"], "include_dir", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::PackageRoot),
     ApiEntry::new(&["sqlx"], "migrate", RefKind::Embed)
         .style(CallStyle::Macro)
+        .base(BaseRule::PackageRoot),
+    ApiEntry::new(&["pest_derive"], "grammar", RefKind::Embed)
+        .style(CallStyle::Attribute)
         .base(BaseRule::PackageRoot),
     ApiEntry::new(&["rust_embed"], "folder", RefKind::Embed)
         .style(CallStyle::Attribute)
@@ -101,10 +107,14 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&["fs"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_dir", RefKind::FsReadDir),
+    ApiEntry::new(&["fs"], "copy", RefKind::FsRead),
+    ApiEntry::new(&["fs"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["fs"], "metadata", RefKind::FsRead).flags(RefFlags::OPTIONAL),
     ApiEntry::new(&["fs_err"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs_err"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs_err"], "read_dir", RefKind::FsReadDir),
+    ApiEntry::new(&["fs_err"], "copy", RefKind::FsRead),
+    ApiEntry::new(&["fs_err"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["File"], "open", RefKind::FsRead),
     ApiEntry::new(&["File"], "open_buffered", RefKind::FsRead),
     // Build scripts: C sources and include directories compiled by the `cc` crate.
@@ -120,8 +130,10 @@ pub const APIS: &[ApiEntry] = &[
 /// language's `config_key`: a graph stored by an older model is not reused.
 /// (1: a crate's target directories are recorded for every file of the crate,
 /// also when the workspace's crate graph was the first to read the crate. 2:
-/// the toolchain file is an input of every file of a first-party crate.)
-const MODEL_VERSION: u32 = 2;
+/// the toolchain file is an input of every file of a first-party crate. 3:
+/// canonical parent lookups record ordinary directories as well as links.
+/// 4: module and embed resolution respects host-path confinement.)
+const MODEL_VERSION: u32 = 4;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.
@@ -137,7 +149,11 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// ([`names::names`]) and the test mark of its references
 /// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
 /// extracts every file again.
-const FACTS_VERSION: u32 = 1;
+/// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
+/// Version 11 scopes path bindings and recognizes fresh temporary directories.
+/// Version 12 decodes Rust unicode escapes in `#[path]` and does not treat an
+/// undecodable attribute as absent.
+const FACTS_VERSION: u32 = 12;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
@@ -237,8 +253,10 @@ impl Language for RustLanguage {
 pub struct BuildScriptInputs {
     /// The `rerun-if-changed` references (crate-root relative, build phase).
     pub rerun_if_changed: Vec<RawRef<'static>>,
-    /// Whether the script prints any `rerun-if-changed`. Without one, cargo
-    /// reruns it when any file in the package changes.
+    /// Whether the script prints a recognized `cargo:rerun-if-changed`. A
+    /// comment, an unrelated string, or an incomplete parse is not a
+    /// declaration: cargo still reruns the script when any file in the package
+    /// changes.
     pub declares_inputs: bool,
 }
 
@@ -261,9 +279,12 @@ pub fn build_script_inputs(src: &[u8], path: &Path, options: &TraceOptions) -> B
         })
         .map(|r| to_static(r.clone()))
         .collect();
+    // Only a printed directive counts. A comment or other string that merely
+    // contains the key must not disable cargo's whole-package fallback, and
+    // neither does a parse that did not finish.
+    let proved = !refs.is_empty() && sink.diagnostics().is_empty();
     BuildScriptInputs {
-        declares_inputs: !refs.is_empty()
-            || memchr::memmem::find(src, b"rerun-if-changed").is_some(),
+        declares_inputs: proved,
         rerun_if_changed: refs,
     }
 }
@@ -277,5 +298,34 @@ fn to_static(r: RawRef<'_>) -> RawRef<'static> {
         flags: r.flags,
         phase: r.phase,
         uncertainty: r.uncertainty,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(src: &str) -> BuildScriptInputs {
+        build_script_inputs(
+            src.as_bytes(),
+            Path::new("build.rs"),
+            &TraceOptions::default(),
+        )
+    }
+
+    #[test]
+    fn only_a_printed_directive_declares_inputs() {
+        let commented = inputs("// cargo:rerun-if-changed=src/x.c\nfn main() {}\n");
+        assert!(!commented.declares_inputs);
+        assert!(commented.rerun_if_changed.is_empty());
+        let unrelated = inputs(r#"fn main() { let s = "rerun-if-changed"; }"#);
+        assert!(!unrelated.declares_inputs);
+        assert!(unrelated.rerun_if_changed.is_empty());
+        let empty = inputs("fn main() {}\n");
+        assert!(!empty.declares_inputs);
+        assert!(empty.rerun_if_changed.is_empty());
+        let real = inputs(r#"fn main() { println!("cargo:rerun-if-changed=src/x.c"); }"#);
+        assert!(real.declares_inputs);
+        assert_eq!(real.rerun_if_changed.len(), 1);
     }
 }

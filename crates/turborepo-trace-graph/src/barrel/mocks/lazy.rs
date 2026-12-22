@@ -12,7 +12,7 @@
 //! by the store's derived layer for every registering file:
 //!
 //! ```text
-//! <module> → <mock>      <runner>:manual_mock <mock> registered by <file>
+//! <module> → <mock>      <runner>:manual_mock by:<file node>
 //! ```
 //!
 //! Everything that follows edges (the uncertainty step, names, queries, other
@@ -62,15 +62,52 @@ pub struct Unregistered {
     pub others: usize,
 }
 
-/// The mock and the registering file of a conditional edge's specifier
-/// (`<runner>:manual_mock <mock> registered by <file>`).
-pub fn parse(spec: &str) -> Option<(&str, &str)> {
+/// Who registered the manual mock of a conditional edge.
+///
+/// The module and the mock are the edge's endpoints. The registrant is a node
+/// id in the label (`<runner>:manual_mock by:<id>`), not a path spliced into
+/// the text. A legacy label (`<mock> registered by <file>`) is read only when
+/// ` registered by ` occurs once. More than once is ambiguous: a path can
+/// contain the separator, and the suffix can be a different file. That label
+/// is rejected, so the edge is not conditional and a test is not dropped on a
+/// mis-read registrant.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ManualBy<'a> {
+    /// Registrant node, as stored on edges this layer writes.
+    Node(NodeId),
+    /// Registrant path from an unambiguous legacy label.
+    Path(&'a str),
+}
+
+/// The registrant of a conditional edge's specifier.
+pub fn parse(spec: &str) -> Option<ManualBy<'_>> {
     let (fw, rest) = spec.split_once(':')?;
     if !matches!(fw, "jest" | "vitest") {
         return None;
     }
-    rest.strip_prefix("manual_mock ")?
-        .rsplit_once(" registered by ")
+    let rest = rest.strip_prefix("manual_mock ")?;
+    if let Some(id) = rest.strip_prefix("by:") {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some(ManualBy::Node(NodeId(id.parse().ok()?)));
+    }
+    // `src/registered by helper.ts` contains the separator without the leading
+    // space. More than one `registered by` is ambiguous: the suffix can be a
+    // different file. Reject it.
+    if rest.matches("registered by").count() != 1 {
+        return None;
+    }
+    let (_, file) = rest.split_once(" registered by ")?;
+    if file.is_empty() {
+        return None;
+    }
+    Some(ManualBy::Path(file))
+}
+
+/// Label of a conditional edge whose registrant is `file`.
+pub fn label(runner: &str, file: NodeId) -> String {
+    format!("{runner}:manual_mock by:{}", file.0)
 }
 
 /// Whether `n` is a jest or vitest test: it has an edge of the framework layer.
@@ -196,10 +233,14 @@ pub(crate) fn apply<G: GraphView>(
     pruned: &mut PruneReport,
 ) -> Option<Conditions> {
     let g = engine.graph();
-    // The registering file of a conditional edge.
+    // The registering file of a conditional edge. A node id in the label is the
+    // identity. A legacy path is used only when the label is unambiguous.
     let registrant = |spec: Option<&str>| {
-        spec.and_then(parse)
-            .and_then(|(_, file)| g.node_by_path(file))
+        spec.and_then(parse).and_then(|by| match by {
+            ManualBy::Node(id) if id.0 < g.node_count() => Some(id),
+            ManualBy::Path(file) => g.node_by_path(file),
+            ManualBy::Node(_) => None,
+        })
     };
     // 1. Conditional edges between two files the change reaches.
     let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();

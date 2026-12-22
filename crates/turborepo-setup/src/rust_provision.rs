@@ -1,4 +1,4 @@
-//! Locked Rust toolchain adapter. The repository's verified private rustup
+//! Locked Rust toolchain adapter. After setup verifies every archive, rustup
 //! installs the exact locked toolchain into fresh private homes; rustup's
 //! installed component set and manifest digests must then match the lock
 //! before the home is staged. No dependency fetch or task execution.
@@ -13,7 +13,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -21,7 +21,7 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use turborepo_tool_install::{
-    Export, Launch, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
+    Export, Launch, LaunchProgram, ManagedVar, SetupSession, Staging, Tool, TreeRef, VarValue,
 };
 
 use crate::{
@@ -38,7 +38,8 @@ const DIST: &str = "https://static.rust-lang.org/dist/";
 const PROXY: &str = "proxy/rustup.exe";
 const MAX_PROXY_BYTES: u64 = 64 * 1024 * 1024;
 /// Bump when this adapter stages different bytes for the same staging inputs.
-const STAGING_REVISION: u32 = 1;
+// Never reuse trees sealed before component verification moved ahead of rustup.
+const STAGING_REVISION: u32 = 2;
 
 /// What the private rustup installs and this adapter moves into the tree:
 /// the toolchain for `host` with `options` (profile, components, targets),
@@ -68,6 +69,8 @@ pub enum Error {
     Rustup(std::process::ExitStatus),
     #[error("the installed Rust toolchain does not match turbo.lock; nothing was published")]
     Mismatch,
+    #[error(transparent)]
+    Download(#[from] turborepo_download::Error),
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Rust toolchain staging I/O failed")]
@@ -225,7 +228,7 @@ impl RustPlan {
         let export = |path: &str| match &proxy_sha256 {
             Some(_) => Export::File(PROXY.to_owned()),
             None => Export::Launch(Launch {
-                program: TreeRef::new("rust", format!("{toolchain}/{path}")),
+                program: LaunchProgram::Tree(TreeRef::new("rust", format!("{toolchain}/{path}"))),
                 args: Vec::new(),
                 dyld_fallback: dyld_fallback.clone(),
             }),
@@ -271,11 +274,10 @@ impl RustPlan {
         format!("{}-{}", self.tool.version, self.host)
     }
 
-    /// Install with the given verified rustup into fresh private homes beside
-    /// the Store (same filesystem), downloading from the transport's origin,
-    /// then verify. Healthy identical trees are reused without running rustup.
+    /// Verify locked downloads before rustup installs into fresh private homes.
+    /// Healthy identical trees are reused without running rustup.
     /// Hold the Store guard through publication.
-    pub fn prepare(
+    pub async fn prepare(
         &self,
         store: &SetupSession<'_>,
         desired: &[Tool],
@@ -298,7 +300,8 @@ impl RustPlan {
         // store's filesystem.
         let scratch = store.scratch("rust-")?;
         let homes = PrivateHomes::create(scratch.path())?;
-        let mut command = homes.command(rustup, transport);
+        let downloaded_bytes = self.distribution(homes.cargo_home(), transport).await?;
+        let mut command = homes.command(rustup, transport)?;
         command
             .args([
                 "toolchain",
@@ -322,18 +325,93 @@ impl RustPlan {
             stage_proxy(rustup, homes.rustup_home(), sha256)?;
         }
         Ok(Some(PreparedRust {
+            downloaded_bytes,
             home: homes.rustup_home().to_owned(),
             _scratch: scratch,
             tool: self.tool.clone(),
         }))
     }
 
-    /// rustup verified every download against its manifest; bind that
-    /// manifest and the exact installed component set to the lock. rustup
-    /// downloads the first published copy of zstd, xz and gzip, so the
-    /// installed manifest's xz and gzip pins must both be the locked ones and
-    /// it must not publish zstd, which turbo.lock never pins. A mirror's
-    /// manifest therefore cannot substitute any downloaded bytes.
+    /// rustup runs the compiler during installation. Build its entire
+    /// distribution from the lock, including the manifest, before starting
+    /// the process.
+    async fn distribution(&self, root: &Path, transport: &RustupTransport) -> Result<u64, Error> {
+        use serde_json::json;
+
+        let channel = Channel::parse(&self.tool.version).ok_or(Error::InvalidLock)?;
+        let version = match channel {
+            Channel::Nightly(_) => "rust-nightly",
+            Channel::Beta(_) => "rust-beta",
+            _ => &self.tool.version,
+        };
+        let mut packages = json!({});
+        let mut components = Vec::new();
+        let mut profile = Vec::new();
+        let mut renames = BTreeMap::new();
+        let mut downloaded_bytes = 0;
+        let mut date = None;
+        for (name, part) in &self.parts {
+            let (package, target) = split(name, self.host);
+            let xz = &part.alternates[&AlternateFormat::TarXz];
+            let path = xz.url.strip_prefix(DIST).ok_or(Error::InvalidLock)?;
+            let (day, file) = path.split_once('/').ok_or(Error::InvalidLock)?;
+            if day.len() != 10
+                || !day.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                || !file
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || date.replace(day).is_some_and(|previous| previous != day)
+            {
+                return Err(Error::InvalidLock);
+            }
+            let dir = root.join("dist").join(day);
+            fs::create_dir_all(&dir)?;
+            let bytes = transport
+                .component(&format!("/dist/{path}"), &xz.sha256)
+                .await?;
+            downloaded_bytes += bytes.len() as u64;
+            fs::File::create_new(dir.join(file))?.write_all(&bytes)?;
+
+            let published = if file.ends_with(&format!("-{target}.tar.xz")) {
+                target
+            } else {
+                "*"
+            };
+            packages[package]["version"] = json!(version);
+            packages[package]["target"][published] = json!({
+                "available": true, "url": part.url, "hash": part.sha256,
+                "xz_url": xz.url, "xz_hash": xz.sha256,
+            });
+            components.push(json!({"pkg": package, "target": published}));
+            if target == self.host {
+                profile.push(package);
+            }
+            if let Some(short) = package.strip_suffix("-preview") {
+                renames.insert(short, json!({"to": package}));
+            }
+        }
+        packages["rust"] = json!({"version": version, "target": {(self.host): {
+            "available": true, "components": components,
+        }}});
+        let manifest = toml::to_string(&json!({
+            "manifest-version": "2", "date": date, "pkg": packages,
+            "profiles": {(self.profile.as_str()): profile}, "renames": renames,
+        }))
+        .map_err(|_| Error::InvalidLock)?;
+        let path = channel.manifest_path();
+        let path = path
+            .trim_start_matches('/')
+            .split('/')
+            .fold(root.to_owned(), |dir, part| dir.join(part));
+        fs::write(
+            path.with_extension("toml.sha256"),
+            format!("{:x}\n", Sha256::digest(&manifest)),
+        )?;
+        fs::write(path, manifest)?;
+        Ok(downloaded_bytes)
+    }
+
+    /// Check the resulting installation before staging it for the store.
     fn verify(&self, home: &Path) -> Result<(), Error> {
         // Split components: `/` is not a separator under a `\\?\` root.
         let toolchain = home.join("toolchains").join(self.toolchain());
@@ -433,12 +511,17 @@ fn stage_proxy(rustup: &Path, home: &Path, sha256: &str) -> Result<(), Error> {
 
 /// A verified private RUSTUP_HOME holding only the locked toolchain.
 pub struct PreparedRust {
+    downloaded_bytes: u64,
     home: PathBuf,
     _scratch: tempfile::TempDir,
     tool: Tool,
 }
 
 impl PreparedRust {
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.downloaded_bytes
+    }
+
     /// Staging callback for `SetupSession::ensure`: move the verified home into
     /// the empty staged tree, which becomes the toolchain's RUSTUP_HOME.
     pub fn stage(
@@ -458,6 +541,26 @@ impl PreparedRust {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn component_server(
+    plan: &RustPlan,
+    corrupt: bool,
+) -> crate::source_policy::test_support::LoopbackServer {
+    let routes = plan.parts.iter().map(|(name, part)| {
+        let url = &part.alternates[&AlternateFormat::TarXz].url;
+        let path = url.trim_start_matches(rustup::ORIGIN).to_owned();
+        let body = if corrupt && name == "rustc" {
+            b"wrong archive".to_vec()
+        } else {
+            // The Windows fixture rewrites Linux URLs but retains their digests.
+            url.replace("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
+                .into_bytes()
+        };
+        (path, body)
+    });
+    crate::source_policy::test_support::LoopbackServer::new(routes, |_| {}).unwrap()
 }
 
 #[cfg(all(test, unix))]

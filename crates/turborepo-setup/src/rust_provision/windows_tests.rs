@@ -94,11 +94,6 @@ fn rustup(dir: &Path, binaries: &str, components: &[&str], manifest: &str, statu
     path
 }
 
-fn official() -> RustupTransport {
-    let fixture = crate::source_policy::test_support::OwnedSetupFixture::new().unwrap();
-    RustupTransport::official(&fixture.policy().unwrap()).unwrap()
-}
-
 fn calls(dir: &Path) -> Vec<String> {
     fs::read_to_string(dir.join("log"))
         .unwrap_or_default()
@@ -107,8 +102,8 @@ fn calls(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn windows_toolchains_install_privately_and_export_rustup_proxies() {
+#[tokio::test]
+async fn windows_toolchains_install_privately_and_export_rustup_proxies() {
     let (repo, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let manifest = manifest("1.99.0", HOST);
     let binary = rustup(fixtures.path(), BINARIES, &COMPONENTS, &manifest, 0);
@@ -123,9 +118,11 @@ fn windows_toolchains_install_privately_and_export_rustup_proxies() {
     assert_eq!(plan.toolchain(), format!("1.99.0-{HOST}"));
     let desired = vec![tool.clone()];
     let store = TestStore::open(repo.path());
-    let transport = official();
+    let server = component_server(&plan, false);
+    let transport = RustupTransport::loopback_http_for_tests(server.origin()).unwrap();
     let prepared = plan
         .prepare(&store, &desired, &binary, &transport, IfNeeded)
+        .await
         .unwrap()
         .unwrap();
     let [call] = calls(fixtures.path()).try_into().unwrap();
@@ -136,10 +133,8 @@ fn windows_toolchains_install_privately_and_export_rustup_proxies() {
         "toolchain install 1.99.0 --no-self-update --profile minimal --component clippy --target \
          wasm32-unknown-unknown"
     );
-    assert_eq!(
-        (dist, update),
-        (rustup::ORIGIN, "https://static.rust-lang.org/rustup")
-    );
+    assert_eq!(dist, url::Url::from_file_path(cargo_home).unwrap().as_str());
+    assert_eq!(update, format!("{dist}/rustup"));
     // Both homes are fresh and private in the store's staging, in their
     // ordinary spelling.
     let staging = store.store().root().join("tmp");
@@ -185,20 +180,22 @@ fn windows_toolchains_install_privately_and_export_rustup_proxies() {
 
     assert!(
         plan.prepare(&store, &desired, &binary, &transport, IfNeeded)
+            .await
             .unwrap()
             .is_none()
     );
     assert_eq!(calls(fixtures.path()).len(), 1);
     assert!(
         plan.prepare(&store, &desired, &binary, &transport, Fresh)
+            .await
             .unwrap()
             .is_some()
     );
     assert_eq!(calls(fixtures.path()).len(), 2);
 }
 
-#[test]
-fn failed_mismatched_or_unverified_installs_publish_nothing() {
+#[tokio::test]
+async fn failed_mismatched_or_unverified_installs_publish_nothing() {
     let repo = tempfile::tempdir().unwrap();
     let store = TestStore::open(repo.path());
     let locked = manifest("1.99.0", HOST);
@@ -223,7 +220,11 @@ fn failed_mismatched_or_unverified_installs_publish_nothing() {
         let plan = RustPlan::from_lock(&lock(&bytes, &locked, true), Platform::WindowsX64);
         let plan = plan.unwrap();
         let desired = [plan.inventory_tool().clone()];
-        let result = plan.prepare(&store, &desired, &binary, &official(), IfNeeded);
+        let server = component_server(&plan, false);
+        let transport = RustupTransport::loopback_http_for_tests(server.origin()).unwrap();
+        let result = plan
+            .prepare(&store, &desired, &binary, &transport, IfNeeded)
+            .await;
         assert!(
             matches!(result, Err(Error::Rustup(_) | Error::Mismatch)),
             "{binaries} {components:?} {proxy}"
@@ -233,8 +234,8 @@ fn failed_mismatched_or_unverified_installs_publish_nothing() {
     assert!(store.current().unwrap().is_none());
 }
 
-#[test]
-fn windows_plans_bind_the_locked_rustup_and_never_install_arm64_or_unix() {
+#[tokio::test]
+async fn windows_plans_bind_the_locked_rustup_and_never_install_arm64_or_unix() {
     let x64 = manifest("1.99.0", HOST);
     let one = RustPlan::from_lock(&lock(b"one", &x64, true), Platform::WindowsX64).unwrap();
     let two = RustPlan::from_lock(&lock(b"two", &x64, true), Platform::WindowsX64).unwrap();
@@ -258,7 +259,11 @@ fn windows_plans_bind_the_locked_rustup_and_never_install_arm64_or_unix() {
     ] {
         let plan = RustPlan::from_lock(&lock(b"one", manifest, true), platform).unwrap();
         let desired = [plan.inventory_tool().clone()];
-        let result = plan.prepare(&store, &desired, &binary, &official(), IfNeeded);
+        let server = component_server(&plan, false);
+        let transport = RustupTransport::loopback_http_for_tests(server.origin()).unwrap();
+        let result = plan
+            .prepare(&store, &desired, &binary, &transport, IfNeeded)
+            .await;
         assert!(
             matches!(result, Err(Error::UnsupportedTarget)),
             "{platform:?}"

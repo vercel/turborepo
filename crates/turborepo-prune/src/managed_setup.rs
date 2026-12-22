@@ -210,7 +210,7 @@ impl ManagedSetup {
     /// workspaces, dependencies and patches; copying it here also preserves it
     /// when there is no JS renderer. Never rewrite lock resolution or
     /// integrity.
-    pub(super) fn copy(&self, prune: &Prune<'_>) -> Result<(), super::Error> {
+    pub(super) fn copy(&self, prune: &Prune) -> Result<(), super::Error> {
         let Some(bytes) = &self.lock_bytes else {
             return Ok(());
         };
@@ -224,7 +224,7 @@ impl ManagedSetup {
                 .create_with_contents(bytes)?;
             for (file, source) in &self.sources {
                 let target = destination.as_std_path().join(file);
-                turborepo_fs::copy_file(
+                super::copy::copy_file(
                     turbopath::AbsoluteSystemPathBuf::try_from(source.as_path())?,
                     turbopath::AbsoluteSystemPathBuf::try_from(target.as_path())?,
                 )?;

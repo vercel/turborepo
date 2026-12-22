@@ -86,6 +86,7 @@ fn installed_tools(f: &Fixture) -> std::sync::Arc<ManagedTools> {
         &root.join("turbo.json"),
         true,
         Some(f.owned.home()),
+        &crate::Env::capture(),
         managed::context,
     )
     .unwrap()
@@ -201,6 +202,7 @@ fn exec_after_lock_drift_fails_with_setup_guidance_and_runs_nothing() {
             &root.join("turbo.json"),
             true,
             Some(f.owned.home()),
+            &crate::Env::capture(),
             managed::context,
         );
         assert!(fresh.err().unwrap().contains("turbo setup"), "case {case}");

@@ -28,8 +28,7 @@ impl Workspace {
              '{}'\n{body}\n",
             self.log.display()
         );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_store::write_executable_script(&path, &script);
         path
     }
 

@@ -32,6 +32,7 @@ pub use error::Error;
 pub use schema::{TurborepoConfig, TurborepoDevelopment};
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+    MAX_CONFIG_FILE_BYTES,
 };
 
 /// Currently the default path for a package that provides a configuration.
@@ -96,6 +97,7 @@ impl TurborepoMfeConfig {
 
     /// Gets the custom config filename from environment variable if set.
     /// Returns None if not set, or Error if invalid.
+    #[allow(clippy::disallowed_methods)]
     fn get_custom_config_name() -> Result<Option<String>, Error> {
         match std::env::var(CUSTOM_CONFIG_ENV_VAR) {
             Ok(filename) if !filename.is_empty() => {
@@ -212,7 +214,7 @@ impl TurborepoMfeConfig {
             |filename: &str| -> Option<(Result<String, Error>, AbsoluteSystemPathBuf)> {
                 let path = dir.join_component(filename);
                 let contents = path
-                    .read_existing_to_string()
+                    .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
                     .transpose()?
                     .map_err(Error::from);
                 Some((contents, path))
@@ -368,7 +370,7 @@ impl Config {
             |filename: &str| -> Option<(Result<String, Error>, AbsoluteSystemPathBuf)> {
                 let path = dir.join_component(filename);
                 let contents = path
-                    .read_existing_to_string()
+                    .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
                     .transpose()?
                     .map_err(Error::from);
                 Some((contents, path))

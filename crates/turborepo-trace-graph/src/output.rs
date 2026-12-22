@@ -1,6 +1,32 @@
 //! Query output: `list`, `json`, `dot` and `tree`.
 
-use std::io::{self, Write};
+use std::{
+    fmt::Write as _,
+    io::{self, Write},
+};
+
+/// A repository-derived string for a terminal. Control characters are escaped
+/// so a path stays on its line. JSON output keeps the original string.
+pub fn show(s: &str) -> impl std::fmt::Display + '_ {
+    Show(s)
+}
+
+struct Show<'a>(&'a str);
+
+impl std::fmt::Display for Show<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for c in self.0.chars() {
+            if c.is_control() {
+                for e in c.escape_default() {
+                    f.write_char(e)?;
+                }
+            } else {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 use serde::Serialize;
 
@@ -86,7 +112,7 @@ fn sorted<G: GraphView>(g: &G, set: &NodeSet) -> Vec<NodeId> {
 pub fn write_list<G: GraphView>(g: &G, set: &NodeSet, w: &mut dyn Write) -> io::Result<()> {
     let mut out = io::BufWriter::new(w);
     for n in sorted(g, set) {
-        writeln!(out, "{}", g.path(n))?;
+        writeln!(out, "{}", show(g.path(n)))?;
     }
     out.flush()
 }
@@ -388,15 +414,15 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
     let first = e.witness.first().map(|&n| g.path(n));
     match (&e.cause, &e.uncertain) {
         (Some(Cause::Modified { path }), _) if first != Some(path.as_str()) => {
-            format!("modified {path} (read or probed) at")
+            format!("modified {} (read or probed) at", show(path))
         }
         (Some(Cause::Deleted { path }), _) if first != Some(path.as_str()) => {
-            format!("deleted {path} (read or probed) at")
+            format!("deleted {} (read or probed) at", show(path))
         }
         (Some(Cause::Modified { .. }), _) => "modified".to_owned(),
         (Some(Cause::Deleted { .. }), _) => "deleted".to_owned(),
         (Some(Cause::Probe { added, probe }), _) => {
-            format!("added {added} (probed {probe}) at")
+            format!("added {} (probed {}) at", show(added), show(probe))
         }
         (
             Some(Cause::Membership {
@@ -407,11 +433,21 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
             }),
             _,
         ) => {
-            format!("{} {path} (matches {dir}/{pattern}) at", kind.as_str())
+            format!(
+                "{} {} (matches {}/{}) at",
+                kind.as_str(),
+                show(path),
+                show(dir),
+                show(pattern)
+            )
         }
         (Some(Cause::Package { package }), _) => {
             let info = g.package_info(*package);
-            format!("package {}@{} changed at", info.name, info.version.as_str())
+            format!(
+                "package {}@{} changed at",
+                show(info.name),
+                show(info.version.as_str())
+            )
         }
         (
             Some(Cause::Scope {
@@ -423,9 +459,10 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
             _,
         ) => {
             format!(
-                "{} {path} (inside the scope {} of a covered uncertainty) at",
+                "{} {} (inside the scope {} of a covered uncertainty) at",
                 kind.as_str(),
-                join_scope(dir, pattern)
+                show(path),
+                show(&join_scope(dir, pattern))
             )
         }
         (
@@ -439,9 +476,12 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
             _,
         ) => {
             format!(
-                "changed {path}, named by {by} in {}:{line} (loaded with the read at \
-                 {site}:{site_line}, whose path is computed):",
-                first.unwrap_or_default()
+                "changed {}, named by {} in {}:{line} (loaded with the read at {}:{site_line}, \
+                 whose path is computed):",
+                show(path),
+                show(by),
+                show(first.unwrap_or_default()),
+                show(site)
             )
         }
         (None, Some(u)) => {
@@ -491,7 +531,7 @@ pub fn write_mount_assumption(
     }) else {
         return Ok(());
     };
-    let path = n.detail.strip_suffix(MOUNT_READ_NOTE).unwrap_or("").trim();
+    let path = show(n.detail.strip_suffix(MOUNT_READ_NOTE).unwrap_or("").trim());
     writeln!(
         w,
         "  assumed: a directory that is computed directly below a place the repository may be \
@@ -513,7 +553,7 @@ pub fn write_temp_assumption(
     }) else {
         return Ok(());
     };
-    let path = n.detail.strip_suffix(TEMP_READ_NOTE).unwrap_or("").trim();
+    let path = show(n.detail.strip_suffix(TEMP_READ_NOTE).unwrap_or("").trim());
     writeln!(
         w,
         "  assumed: a path below a temporary directory that the code writes out ({path}) names no \
@@ -534,7 +574,11 @@ pub fn elsewhere_steps<G: GraphView>(g: &G, witness: &[NodeId]) -> Vec<String> {
             .filter(|e| e.to == Some(target))
             .find_map(|e| e.specifier?.strip_prefix(ELSEWHERE_PREFIX));
         if let Some(reading) = reading {
-            out.push(format!("{} refers to {reading}", g.path(reader)));
+            out.push(format!(
+                "{} refers to {}",
+                show(g.path(reader)),
+                show(reading)
+            ));
         }
     }
     out
@@ -551,7 +595,11 @@ pub fn write_affected_explain<G: GraphView>(
 ) -> io::Result<()> {
     let mut w = io::BufWriter::new(w);
     for e in &report.entries {
-        let chain: Vec<&str> = e.witness.iter().map(|&n| g.path(n)).collect();
+        let chain: Vec<String> = e
+            .witness
+            .iter()
+            .map(|&n| show(g.path(n)).to_string())
+            .collect();
         let why = affected_why(g, e);
         let verdict = match e.verdict {
             crate::change::Verdict::Affected => "affected",
@@ -566,7 +614,7 @@ pub fn write_affected_explain<G: GraphView>(
         writeln!(
             w,
             "{verdict} {}: {why} {}{steps}",
-            g.path(e.entry),
+            show(g.path(e.entry)),
             chain.join(" → ")
         )?;
     }
@@ -594,17 +642,18 @@ pub fn write_uncertainty_notes<G: GraphView>(
 ) -> io::Result<()> {
     for n in notes.iter().take(max) {
         let at = if n.line > 0 {
-            format!("{}:{}", g.path(n.node), n.line)
+            format!("{}:{}", show(g.path(n.node)), n.line)
         } else {
-            g.path(n.node).to_owned()
+            show(g.path(n.node)).to_string()
         };
+        let detail = show(&n.detail);
         match (&n.scope, n.disposition) {
             (Some((dir, pattern)), _) => writeln!(
                 w,
                 "  covered {at} {} (scope {}): {}",
                 n.kind.as_str(),
-                join_scope(dir, pattern),
-                n.detail
+                show(&join_scope(dir, pattern)),
+                detail
             )?,
             // A Python record rests on an assumption about the environment: say it.
             (None, crate::change::Disposition::Probed) if g.lang(n.node) == Some("python") => {
@@ -615,34 +664,34 @@ pub fn write_uncertainty_notes<G: GraphView>(
                      above the file, from which its environment is assumed to be installed; \
                      --strict counts it): {}",
                     n.kind.as_str(),
-                    n.detail
+                    detail
                 )?
             }
             (None, crate::change::Disposition::Probed) => writeln!(
                 w,
                 "  covered {at} {} (by the paths its resolution probed): {}",
                 n.kind.as_str(),
-                n.detail
+                detail
             )?,
             (None, crate::change::Disposition::Named) => writeln!(
                 w,
                 "  covered {at} {} (bounded by the path-like strings of the code loaded with it): \
                  {}",
                 n.kind.as_str(),
-                n.detail
+                detail
             )?,
             (None, crate::change::Disposition::Declared) => writeln!(
                 w,
                 "  covered {at} {} (a load bounded by the declared packages: it selects this \
                  entry when the change affects a package the load can reach): {}",
                 n.kind.as_str(),
-                n.detail
+                detail
             )?,
             (None, _) => writeln!(
                 w,
                 "  ignored by default {at} {} (--strict counts it): {}",
                 n.kind.as_str(),
-                n.detail
+                detail
             )?,
         }
     }
@@ -677,7 +726,7 @@ pub fn write_names_assumption<G: GraphView>(
     let package = if root.is_empty() || root == "." {
         "the root package: the files outside every other package".to_owned()
     } else {
-        format!("{root}/")
+        format!("{}/", show(root))
     };
     writeln!(
         w,
@@ -726,7 +775,7 @@ pub fn write_loads_assumption<G: GraphView>(
     let package = if root.is_empty() || root == "." {
         "the root package".to_owned()
     } else {
-        format!("{root}/")
+        format!("{}/", show(root))
     };
     if opts.loads_step {
         writeln!(
@@ -748,7 +797,13 @@ pub fn write_loads_assumption<G: GraphView>(
 }
 
 fn dot_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    format!(
+        "\"{}\"",
+        show(s)
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
 }
 
 /// Graphviz digraph of the result nodes and the edges between them (one edge
@@ -858,7 +913,7 @@ pub fn write_tree<G: GraphView>(
         if printed.contains(root) {
             continue;
         }
-        writeln!(w, "{}", g.path(root))?;
+        writeln!(w, "{}", show(g.path(root)))?;
         printed.insert(root);
         on_stack.insert(root);
         // Stack frames: node, its children, next child index, line prefix.
@@ -877,11 +932,11 @@ pub fn write_tree<G: GraphView>(
             let branch = if last { "└── " } else { "├── " };
             let child_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
             if on_stack.contains(child) {
-                writeln!(w, "{prefix}{branch}{} (cycle)", g.path(child))?;
+                writeln!(w, "{prefix}{branch}{} (cycle)", show(g.path(child)))?;
             } else if printed.contains(child) {
-                writeln!(w, "{prefix}{branch}{} (*)", g.path(child))?;
+                writeln!(w, "{prefix}{branch}{} (*)", show(g.path(child)))?;
             } else {
-                writeln!(w, "{prefix}{branch}{}", g.path(child))?;
+                writeln!(w, "{prefix}{branch}{}", show(g.path(child)))?;
                 printed.insert(child);
                 on_stack.insert(child);
                 let k = children(child);

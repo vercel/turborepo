@@ -131,6 +131,8 @@ pub struct TaskEnvConfiguration {
 #[derive(Debug, Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSummaryTaskDefinition {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cargo_test_binaries: BTreeMap<String, Vec<String>>,
     outputs: Vec<String>,
     cache: bool,
     depends_on: Vec<String>,
@@ -375,6 +377,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             // instead (see the task factory).
             command: _,
             added_args: _,
+            cargo_test_binaries,
         } = value;
 
         let mut outputs = inclusions;
@@ -401,6 +404,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
         input_globs.sort();
 
         Self {
+            cargo_test_binaries,
             outputs,
             cache,
             depends_on,

@@ -168,11 +168,16 @@ pub fn is_next_app(dir: &Path) -> bool {
 /// Every Next app root under `root`.
 pub fn detect(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    crate::fsx::walk_dirs(root, &mut |d| {
+    let mut visit = |d: &Path| {
         if d.join("package.json").fx_is_file() && is_next_app(d) {
             out.push(d.to_path_buf());
         }
-    });
+    };
+    if !crate::fsx::walk_dirs(root, &mut visit) {
+        crate::fsx::walk_real_dirs(root, &mut visit);
+        out.sort();
+        out.dedup();
+    }
     out
 }
 
@@ -222,11 +227,14 @@ impl NextApp {
         .into_iter()
         .flatten()
         {
-            crate::fsx::walk_files(&root.join(d), &mut |p| {
+            let mut visit = |p: &Path| {
                 if p.extension().is_some_and(|e| e == "css") {
                     css.push(p.to_path_buf());
                 }
-            });
+            };
+            if !crate::fsx::walk_files(&root.join(d), &mut visit) {
+                crate::fsx::walk_real_files(&root.join(d), &mut visit);
+            }
         }
         css.sort();
         css.dedup();

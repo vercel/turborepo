@@ -639,7 +639,11 @@ fn analyze(
                     Target::New(n) => engine.site_new(n),
                     Target::Call(c) => engine.site_load(c),
                 }?;
-                let val = to_js(v);
+                let val = if engine.charge_out(v.retained_bytes()) {
+                    to_js(v)
+                } else {
+                    JsVal::Unknown(origin::mark(Tag::Unknown, "", "output budget"))
+                };
                 Some(SiteValue {
                     uses: engine.env.uses(&val),
                     val,

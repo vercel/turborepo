@@ -208,6 +208,7 @@ impl Shared {
                     flags: r.flags,
                     span: r.span,
                     spec: spec.clone(),
+                    request: None,
                     uncertainty: Some(u),
                 });
             }
@@ -220,6 +221,7 @@ impl Shared {
                     flags: r.flags,
                     span: r.span,
                     spec: spec.clone(),
+                    request: None,
                     uncertainty: uncertainty.clone(),
                 });
             }
@@ -233,6 +235,7 @@ impl Shared {
                         flags: RefFlags::empty(),
                         span: r.span,
                         spec: spec.clone(),
+                        request: None,
                         uncertainty: None,
                     });
                 }
@@ -261,6 +264,7 @@ impl Shared {
                     flags: r.flags | x.flags,
                     span: r.span,
                     spec: x.spec,
+                    request: None,
                     uncertainty: x.uncertainty,
                 });
             }
@@ -302,6 +306,7 @@ impl Shared {
                 flags: x.flags,
                 span: crate::Span::DUMMY,
                 spec: x.spec,
+                request: None,
                 uncertainty: x.uncertainty,
             });
         }

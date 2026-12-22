@@ -60,7 +60,6 @@ impl RepositoryContributor for LazyNativeContributor {
         Box::pin(async move {
             let package = DiscoveredPackage::package(
                 Some("native".to_string()),
-                PackageJson::default(),
                 root.join_components(&["native", "manifest"]),
             )
             .with_native_relationships(Vec::new())
@@ -116,15 +115,11 @@ impl RepositoryContributor for DeclaredDependencyContributor {
         Box::pin(async move {
             Ok(DiscoveredPackages::new(
                 vec![
-                    DiscoveredPackage::package(
-                        Some(self.name.to_string()),
-                        PackageJson::default(),
-                        self.manifest_path(),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        "native",
-                        DependencyKind::Production,
-                    )]),
+                    DiscoveredPackage::package(Some(self.name.to_string()), self.manifest_path())
+                        .with_native_relationships(vec![Relationship::internal(
+                            "native",
+                            DependencyKind::Production,
+                        )]),
                 ],
                 vec![WorkspaceRoot::new(
                     "declared-relationships",
@@ -209,13 +204,9 @@ impl RepositoryContributor for CountingNativeContributor {
                 None,
                 WorkingDirectoryPolicy::PackageDirectory,
             );
-            let package = DiscoveredPackage::package(
-                Some(package_name),
-                PackageJson::default(),
-                manifest_path,
-            )
-            .with_native_relationships(Vec::new())
-            .with_native_tasks(vec![task]);
+            let package = DiscoveredPackage::package(Some(package_name), manifest_path)
+                .with_native_relationships(Vec::new())
+                .with_native_tasks(vec![task]);
 
             Ok(DiscoveredPackages::new(
                 vec![package],

@@ -5,7 +5,7 @@
 use turborepo_tool_install::{SetupSession, Tool};
 
 pub use crate::registry_provision::{
-    Error, PreparedRegistry as PreparedYarn, RegistryTransport as YarnTransport,
+    Error, NodeBinding, PreparedRegistry as PreparedYarn, RegistryTransport as YarnTransport,
 };
 use crate::{
     lock::{Lock, Platform},
@@ -24,7 +24,17 @@ impl YarnPlan {
         node: &NodePlan,
         declaration: &Declaration,
     ) -> Result<Self, Error> {
-        RegistryPlan::from_declaration(lock, platform, node, declaration, Manager::Yarn).map(Self)
+        Self::from_declaration_with_node(lock, platform, NodeBinding::Managed(node), declaration)
+    }
+
+    pub fn from_declaration_with_node(
+        lock: &Lock,
+        platform: Platform,
+        node: NodeBinding<'_>,
+        declaration: &Declaration,
+    ) -> Result<Self, Error> {
+        RegistryPlan::from_declaration_with_node(lock, platform, node, declaration, Manager::Yarn)
+            .map(Self)
     }
 
     pub fn from_lock(
@@ -33,7 +43,16 @@ impl YarnPlan {
         node: &NodePlan,
         authored: Option<&CorepackIntegrity>,
     ) -> Result<Self, Error> {
-        RegistryPlan::from_lock(lock, platform, node, authored, Manager::Yarn).map(Self)
+        Self::from_lock_with_node(lock, platform, NodeBinding::Managed(node), authored)
+    }
+
+    pub fn from_lock_with_node(
+        lock: &Lock,
+        platform: Platform,
+        node: NodeBinding<'_>,
+        authored: Option<&CorepackIntegrity>,
+    ) -> Result<Self, Error> {
+        RegistryPlan::from_lock_with_node(lock, platform, node, authored, Manager::Yarn).map(Self)
     }
 
     pub fn inventory_tool(&self) -> &Tool {

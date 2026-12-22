@@ -2,7 +2,6 @@
 resolver = "3"
 
 members = [
-  "crates/libghostty-vt-sys",
   "crates/turbo-trace",
   "crates/turborepo*",
   "packages/turbo-repository/rust",
@@ -102,7 +101,6 @@ turborepo-env = { path = "crates/turborepo-env" }
 turborepo-errors = { path = "crates/turborepo-errors" }
 turborepo-fixed-map = { path = "crates/turborepo-fixed-map" }
 turborepo-frameworks = { path = "crates/turborepo-frameworks" }
-turborepo-fs = { path = "crates/turborepo-fs" }
 turborepo-gitignore = { path = "crates/turborepo-gitignore" }
 turborepo-hash = { path = "crates/turborepo-hash" }
 turborepo-lockfile-hash = { path = "crates/turborepo-lockfile-hash" }
@@ -125,18 +123,21 @@ turborepo-profile-md = { path = "crates/turborepo-profile-md" }
 turborepo-repository = { path = "crates/turborepo-repository" }
 turborepo-task-id = { path = "crates/turborepo-task-id" }
 turborepo-telemetry = { path = "crates/turborepo-telemetry" }
+turborepo-testkit = { path = "crates/turborepo-testkit" }
 turborepo-tracing = { path = "crates/turborepo-tracing" }
 turborepo-types = { path = "crates/turborepo-types" }
-turborepo-tls = { path = "crates/turborepo-tls" }
+turborepo-http = { path = "crates/turborepo-http" }
 turborepo-ui = { path = "crates/turborepo-ui" }
 turborepo-unescape = { path = "crates/turborepo-unescape" }
 turborepo-run-cache = { path = "crates/turborepo-run-cache" }
 turborepo-run-summary = { path = "crates/turborepo-run-summary" }
 turborepo-scm = { path = "crates/turborepo-scm" }
 turborepo-scope = { path = "crates/turborepo-scope" }
+turborepo-secret = { path = "crates/turborepo-secret" }
 turborepo-setup-catalog = { path = "crates/turborepo-setup-catalog" }
 turborepo-signals = { path = "crates/turborepo-signals" }
 turborepo-stdio = { path = "crates/turborepo-stdio" }
+turborepo-style = { path = "crates/turborepo-style" }
 turborepo-task-access = { path = "crates/turborepo-task-access" }
 turborepo-task-executor = { path = "crates/turborepo-task-executor" }
 turborepo-task-filter = { path = "crates/turborepo-task-filter" }
@@ -165,7 +166,7 @@ turborepo-trace-lockfile = { path = "crates/turborepo-trace-lockfile" }
 turborepo-trace-store = { path = "crates/turborepo-trace-store" }
 turborepo-trace-tasks = { path = "crates/turborepo-trace-tasks" }
 turborepo-trace-testkit = { path = "crates/turborepo-trace-testkit" }
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "3c7766d4e5d6ce93870ad666a14c0b5a0e957360" }
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640" }
 
 reqwest = { version = "0.12.28", default-features = false }
 hyper-rustls = { version = "0.27.7", default-features = false }
@@ -261,10 +262,3 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Schema generation
 schemars = "0.8.16"
 ts-rs = { version = "11.1.0", features = ["serde-compat"] }
-
-[patch.crates-io]
-# Keep the native Ghostty pin, bindings, and platform build patches together.
-libghostty-vt-sys = { path = "crates/libghostty-vt-sys" }
-
-[patch."https://github.com/uzaaft/libghostty-rs"]
-libghostty-vt-sys = { path = "crates/libghostty-vt-sys" }

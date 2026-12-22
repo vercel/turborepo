@@ -9,13 +9,7 @@ edition = { workspace = true }
 [lints]
 workspace = true
 
-[features]
-biome = ["dep:biome_deserialize", "dep:turborepo-unescape"]
-
 [dependencies]
-biome_deserialize = { workspace = true, optional = true }
-turborepo-unescape = { workspace = true, optional = true }
-
 camino = { workspace = true }
 dunce = { workspace = true }
 fs-err = "2.9.0"

@@ -82,6 +82,7 @@ use std::{
 };
 
 use serde_json::Value;
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{
     Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet, RefKind,
 };
@@ -509,7 +510,7 @@ pub fn effects(
         };
         let (Some(old), Some(new)) = (
             parse(base.show_config(&c.path)),
-            parse(std::fs::read_to_string(root.join(&c.path)).ok()),
+            parse(read_regular_file_bounded(root.join(&c.path), MAX_CONFIG_FILE_BYTES).ok()),
         ) else {
             whole(&mut fx, "one side does not parse".to_owned());
             continue;

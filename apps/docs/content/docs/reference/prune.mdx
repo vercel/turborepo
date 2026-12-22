@@ -18,6 +18,8 @@ Generate a partial monorepo for a target package. The output will be placed into
 turbo prune [package]
 ```
 
+If multiple toolchains have a package named `sdk`, `turbo prune sdk` keeps all of them and their dependencies. To keep only the Rust crate and its dependencies, use `turbo prune rust:sdk`. [Toolchain prefixes](/docs/reference/run#filtering-by-toolchain) also work for unique package names.
+
 ### Task dependencies
 
 By default, `turbo prune` follows package dependencies, not task dependencies. An explicit dependency such as `"dependsOn": ["mycrate#build:types"]` does not by itself retain `mycrate` in the pruned output.

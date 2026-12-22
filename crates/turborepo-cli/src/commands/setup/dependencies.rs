@@ -6,6 +6,7 @@
 //! dependencies are ready. `--offline` uses each manager's native offline
 //! mode, which fails on anything missing from its cache; a manager without one
 //! is refused before setup changes anything.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -679,9 +680,15 @@ impl Environment {
         store: &turborepo_tool_install::UserStore,
     ) -> Result<Self, Error> {
         let context = crate::commands::managed::context().map_err(Error::Host)?;
-        let plan = ActivationPlan::captured(sources, context)?;
         let trust = super::trust::TrustStore::new(store, root)?;
-        let activation = match trust.authorize(&plan) {
+        let host_tools = trust.recorded_host_tools()?;
+        if !host_tools.is_empty() {
+            host_tools
+                .verify_all()
+                .map_err(|error| Error::Host(error.to_string()))?;
+        }
+        let plan = ActivationPlan::captured_with_host(sources, context, &host_tools)?;
+        let activation = match trust.authorize_with_host(&plan, &host_tools) {
             Ok(Some(activation)) => activation,
             Ok(None) => return Err(Error::Untrusted),
             Err(error) => return Err(Error::Io(std::io::Error::other(error))),

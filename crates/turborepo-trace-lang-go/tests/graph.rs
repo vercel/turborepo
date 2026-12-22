@@ -150,3 +150,105 @@ fn vendored_identity_from_trace() {
     );
     assert!(trace.files().any(|f| f == root.join("vendor/modules.txt")));
 }
+
+#[test]
+fn byte_escaped_utf8_asset_outside_testdata_is_selected() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    let asset = root.join("assets").join("é.txt");
+    std::fs::write(&asset, "x").unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+        root.join("app_test.go"),
+        "package app\nimport \"os\"\nfunc TestA(t *testing.T) \
+         {\n\tos.ReadFile(\"assets/\\xc3\\xa9.txt\")\n\tos.ReadFile(\"assets/\\303\\251.txt\")\n}\\
+         \
+         n",
+    )
+    .unwrap();
+    let trace = tracer(root).trace(&[root.join("app_test.go")]).unwrap();
+    assert!(
+        trace.files().any(|f| f == asset),
+        "hex and octal escapes must name assets/é.txt, not a different path: {:?}",
+        trace.files().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn workspace_wildcard_target_is_in_the_test_closure() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::create_dir_all(root.join("forks/x")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::write(
+        root.join("go.work"),
+        "go 1.22\n\nuse ./app\n\nreplace example.com/x => ./forks/x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/go.mod"),
+        "module example.com/app\n\ngo 1.22\n\nrequire example.com/x v1.0.0\n\nreplace \
+         example.com/x v1.0.0 => ../other\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("forks/x/go.mod"), "module example.com/x\n").unwrap();
+    std::fs::write(root.join("forks/x/x.go"), "package x\n").unwrap();
+    std::fs::write(root.join("other/x.go"), "package x\n").unwrap();
+    std::fs::write(
+        root.join("app/app_test.go"),
+        "package app\nimport \"example.com/x\"\nfunc TestA(t *testing.T) {\n\t_ = x.V\n}\n",
+    )
+    .unwrap();
+    let trace = tracer(root).trace(&[root.join("app/app_test.go")]).unwrap();
+    let files: Vec<_> = trace.files().map(|p| p.to_path_buf()).collect();
+    assert!(
+        files.iter().any(|f| f == &root.join("forks/x/x.go")),
+        "workspace target must be selected, got {files:?}"
+    );
+    assert!(
+        files.iter().all(|f| f != &root.join("other/x.go")),
+        "module exact replace must not hide the workspace target: {files:?}"
+    );
+}
+
+#[test]
+fn package_members_are_listed_on_the_hub_only() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    std::fs::write(root.join("go.mod"), "module example.com/p\n\ngo 1.22\n").unwrap();
+    for name in ["a.go", "b.go", "c.go"] {
+        std::fs::write(root.join(name), "package p\n").unwrap();
+    }
+    for i in 0..64 {
+        std::fs::write(root.join(format!("extra{i}.go")), "package p\n").unwrap();
+    }
+    let tr = tracer(root);
+    let out = tr.analyze(vec![
+        AnalyzeInput {
+            path: root.join("a.go"),
+            cached: None,
+        },
+        AnalyzeInput {
+            path: root.join("b.go"),
+            cached: None,
+        },
+        AnalyzeInput {
+            path: root.join("c.go"),
+            cached: None,
+        },
+    ]);
+    let package_succs = |fa: &turborepo_trace_core::FileAnalysis| -> usize {
+        fa.edges
+            .iter()
+            .filter(|e| e.edge.kind == RefKind::Package && e.edge.spec.as_ref() == "package")
+            .map(|e| e.succ.len())
+            .sum()
+    };
+    // a.go is the hub: it lists the other 66 files. b.go and c.go point at the
+    // hub.
+    assert!(package_succs(&out[0]) == 66, "{:?}", out[0].edges);
+    assert_eq!(package_succs(&out[1]), 1, "{:?}", out[1].edges);
+    assert_eq!(package_succs(&out[2]), 1, "{:?}", out[2].edges);
+}

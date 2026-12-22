@@ -177,11 +177,16 @@ fn statement(src: &[u8], after: usize, bare: bool) -> Stmt<'_> {
                 if !(last == b"from" || (bare && !any)) {
                     return Stmt::Unreadable(j + 1);
                 }
+                // A string ends on its line, so the quote and the newline are found
+                // in one pass. Locating the newline first read the rest of the line
+                // once per specifier, and one line can hold every import of a file.
                 let rest = &src[j + 1..];
-                let line = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-                let Some(n) = memchr::memchr(b, &rest[..line]) else {
-                    return Stmt::Unreadable(j + 1 + line);
+                let Some(n) = memchr::memchr2(b, b'\n', rest) else {
+                    return Stmt::Unreadable(src.len());
                 };
+                if rest[n] == b'\n' {
+                    return Stmt::Unreadable(j + 1 + n);
+                }
                 return match std::str::from_utf8(&rest[..n]) {
                     Ok(s) if !s.is_empty() => Stmt::Module(s, j + 1 + n + 1),
                     _ => Stmt::Unreadable(j + 1 + n + 1),
@@ -302,6 +307,8 @@ pub fn scan<'s>(src: &'s [u8], out: &mut RefSink<'s>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     /// `kind spec` per reference, then `! <text of the span>` per diagnostic.
@@ -346,6 +353,18 @@ mod tests {
             ),
             ["import ./a.wgsl", "import ./b.wgsl", "import ./c.wgsl"]
         );
+    }
+
+    #[test]
+    fn many_imports_on_one_line() {
+        // A line can hold every import of a file.
+        let src: String = (0..100).map(|i| format!("import \"{i}.wgsl\";")).collect();
+        let mut sink = RefSink::new();
+        scan(src.as_bytes(), &mut sink);
+        let (refs, diags) = sink.into_parts();
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(refs.len(), 100);
+        assert_eq!(refs[99].spec.to_string(), "99.wgsl");
     }
 
     #[test]
@@ -456,6 +475,51 @@ mod tests {
             ["! export { a } from \"./a.wgsl"]
         );
         assert_eq!(refs("export { a }"), Vec::<String>::new());
+    }
+
+    /// Best of `n` timings of a scan.
+    fn best_of(src: &[u8], n: usize) -> Duration {
+        (0..n)
+            .map(|_| {
+                let t = Instant::now();
+                let mut sink = RefSink::new();
+                scan(std::hint::black_box(src), &mut sink);
+                std::hint::black_box(sink.into_parts());
+                t.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn scan_is_linear_on_one_line() {
+        // A statement costs the statement. Locating the end of the line before the
+        // closing quote read the rest of the line once per specifier, so `N`
+        // imports on one line cost `N²` bytes.
+        let units = [
+            "import \"a\";",
+            "import { a } from './a';",
+            "export * from './a';",
+        ];
+        for unit in units {
+            let mut n = 64;
+            let mut small = unit.repeat(n);
+            while best_of(small.as_bytes(), 3) < Duration::from_millis(2) && small.len() < 4 << 20 {
+                n *= 2;
+                small = unit.repeat(n);
+            }
+            let big = unit.repeat(8 * n);
+            let mut ratio = f64::INFINITY;
+            for _ in 0..8 {
+                let s = best_of(small.as_bytes(), 2).as_secs_f64().max(1e-9);
+                let b = best_of(big.as_bytes(), 1).as_secs_f64();
+                ratio = ratio.min(b / s);
+                if ratio <= 24.0 {
+                    break;
+                }
+            }
+            assert!(ratio <= 24.0, "super-linear on {unit:?}: ratio {ratio:.1}");
+        }
     }
 
     #[test]

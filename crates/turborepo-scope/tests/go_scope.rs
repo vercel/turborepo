@@ -46,7 +46,6 @@ impl RepositoryContributor for GoFixtureContributor {
             let package = |name: &str, directory: &str, relationships: Vec<Relationship>| {
                 DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson::default(),
                     self.root.join_components(
                         &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
                     ),
@@ -64,7 +63,6 @@ impl RepositoryContributor for GoFixtureContributor {
                 package("independent", "tools/independent", Vec::new()),
                 DiscoveredPackage::aggregate(
                     "go-workspace".to_string(),
-                    PackageJson::default(),
                     self.root.join_component("go.work"),
                 )
                 .with_native_relationships(

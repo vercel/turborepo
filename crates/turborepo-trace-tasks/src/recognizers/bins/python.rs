@@ -8,11 +8,14 @@
 //! `<project>/src/<a>/<b>.py`, `<project>/<a>/<b>.py`, or the package
 //! `__init__.py`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use turborepo_trace_frameworks::{
     fsx,
-    iniconf::{IniValue, toml_table},
+    iniconf::{IniValue, toml_table_limited},
 };
 
 use crate::{registry::RecognizeCx, spec::Command};
@@ -30,8 +33,24 @@ pub struct ConsoleScript {
     pub probe: PathBuf,
 }
 
+/// Workspace globs expanded for one lookup, and member pyprojects kept.
+const MAX_GLOBS: usize = 64;
+const MAX_MEMBERS: usize = 1024;
+/// Directory entries read while expanding those globs.
+const MAX_DIR_ENTRIES: usize = 4096;
+
+/// A console-script lookup that stopped because a pyproject or its workspace
+/// globs exceeded the trace budget. The caller falls back conservatively.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LookupLimited;
+
 /// The console script `name`, if a first-party pyproject declares it.
-pub fn find(name: &str, cmd: &Command, cx: &RecognizeCx<'_>) -> Option<ConsoleScript> {
+/// [`Err`] when a pyproject or workspace expansion exceeds the trace budget.
+pub fn find(
+    name: &str,
+    cmd: &Command,
+    cx: &RecognizeCx<'_>,
+) -> Result<Option<ConsoleScript>, LookupLimited> {
     let start: &Path = if cmd.cwd.starts_with(cx.repo_root) {
         &cmd.cwd
     } else {
@@ -47,25 +66,48 @@ pub fn find(name: &str, cmd: &Command, cx: &RecognizeCx<'_>) -> Option<ConsoleSc
             projects.push(p);
         }
     }
-    let mut members = Vec::new();
+    let mut members: Vec<PathBuf> = Vec::new();
+    let mut seen_members: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_globs: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    let mut dir_entries = 0usize;
     for p in &projects {
-        if let Ok(text) = fsx::read_to_string(p)
-            && let Some(t) = toml_table(&text, "tool.uv.workspace")
-        {
-            let dir = p.parent().unwrap_or(cx.repo_root);
-            for (k, v) in t {
-                if k == "members"
-                    && let IniValue::List(globs) = v
-                {
-                    for g in globs {
-                        members.extend(expand_one_level(dir, &g));
+        let Ok(text) = fsx::read_to_string(p) else {
+            continue;
+        };
+        let t = toml_table_limited(&text, "tool.uv.workspace").map_err(|_| LookupLimited)?;
+        let Some(t) = t else { continue };
+        let dir = p.parent().unwrap_or(cx.repo_root);
+        for (k, v) in t {
+            if k == "members"
+                && let IniValue::List(globs) = v
+            {
+                for g in globs {
+                    if seen_globs.len() >= MAX_GLOBS || dir_entries >= MAX_DIR_ENTRIES {
+                        return Err(LookupLimited);
+                    }
+                    if !seen_globs.insert((dir.to_path_buf(), g.clone())) {
+                        continue;
+                    }
+                    let found = expand_one_level(dir, &g);
+                    dir_entries += found.len();
+                    if dir_entries > MAX_DIR_ENTRIES {
+                        return Err(LookupLimited);
+                    }
+                    for m in found {
+                        if seen_members.insert(m.clone()) {
+                            members.push(m);
+                        }
+                        if members.len() > MAX_MEMBERS {
+                            return Err(LookupLimited);
+                        }
                     }
                 }
             }
         }
     }
+    let mut seen_projects: BTreeSet<PathBuf> = projects.iter().cloned().collect();
     for m in members {
-        if !projects.contains(&m) {
+        if seen_projects.insert(m.clone()) {
             projects.push(m);
         }
     }
@@ -73,12 +115,16 @@ pub fn find(name: &str, cmd: &Command, cx: &RecognizeCx<'_>) -> Option<ConsoleSc
         let Ok(text) = fsx::read_to_string(&p) else {
             continue;
         };
+        if text.len() > 1024 * 1024 {
+            return Err(LookupLimited);
+        }
         for table in [
             "project.scripts",
             "project.gui-scripts",
             "tool.poetry.scripts",
         ] {
-            let Some(entries) = toml_table(&text, table) else {
+            let entries = toml_table_limited(&text, table).map_err(|_| LookupLimited)?;
+            let Some(entries) = entries else {
                 continue;
             };
             for (k, v) in entries {
@@ -92,16 +138,16 @@ pub fn find(name: &str, cmd: &Command, cx: &RecognizeCx<'_>) -> Option<ConsoleSc
                     continue;
                 }
                 let (module_file, probe) = module_file(&dir, module);
-                return Some(ConsoleScript {
+                return Ok(Some(ConsoleScript {
                     pyproject: p.clone(),
                     target: target.clone(),
                     module_file,
                     probe,
-                });
+                }));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// `dir/<glob>` with `*` only in the last segment (`packages/*`), or a plain

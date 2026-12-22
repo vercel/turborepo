@@ -211,6 +211,7 @@ fn digest(parts: &[&str]) -> u64 {
 pub(crate) fn states(cx: &Cx, s: &ArchivedShard) -> States {
     let fs = cx.tracer.fs();
     let root = cx.pkg_root_abs(s.package.root.as_str());
+    let walkups_ok = crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice());
     let probes: Vec<u64> = s
         .probes
         .as_slice()
@@ -225,6 +226,9 @@ pub(crate) fn states(cx: &Cx, s: &ArchivedShard) -> States {
                     let mut h: Option<Xxh3> = None;
                     for (tag, expand) in PRESENCE {
                         paths.clear();
+                        if !walkups_ok {
+                            continue;
+                        }
                         expand(p, &mut paths);
                         for rel in &paths {
                             let a = abs(&root, rel);

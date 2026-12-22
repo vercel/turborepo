@@ -1,5 +1,5 @@
-import fs from "node:fs";
 import path from "node:path";
+import { readRegularFile } from "@turbo/utils";
 import { parse } from "dotenv";
 
 interface DotEnvConfig {
@@ -18,10 +18,9 @@ export function dotEnv(
   const outputSet = new Set<string>();
   for (const filePath of config.filePaths) {
     try {
-      const dotEnvFileContents = fs.readFileSync(
-        path.join(workspacePath, filePath),
-        "utf8"
-      );
+      const dotEnvFileContents = readRegularFile(
+        path.join(workspacePath, filePath)
+      ).toString("utf8");
       for (const envVarName of Object.keys(parse(dotEnvFileContents))) {
         outputSet.add(envVarName);
       }

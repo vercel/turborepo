@@ -277,17 +277,29 @@ pub fn resolve_unknown(
         Some(Found::ThirdParty { package, file }) => {
             third_party(name, &package, file.as_deref(), cmd, cx, &mut spec)
         }
-        None if explicit.is_none() => {
-            if let Some(cs) = python::find(name, cmd, cx) {
-                console_script(name, &cs, cmd, &mut spec)
-            } else if let Some(Found::ThirdParty { package, file }) =
-                npm::declared_dependency(name, cx)
-            {
-                third_party(name, &package, file.as_deref(), cmd, cx, &mut spec)
-            } else {
-                return None;
+        None if explicit.is_none() => match python::find(name, cmd, cx) {
+            Ok(Some(cs)) => console_script(name, &cs, cmd, &mut spec),
+            Err(python::LookupLimited) => {
+                cx.whole_package(&mut spec, "python project exceeds the static-trace budget");
+                spec.uncertain(
+                    UncertaintyKind::PatternTooBroad,
+                    "python project exceeds the static-trace budget",
+                );
+                Resolved {
+                    recognizer: ids::CONSOLE_SCRIPT,
+                    recognition: Recognition::Partial,
+                }
             }
-        }
+            Ok(None) => {
+                if let Some(Found::ThirdParty { package, file }) =
+                    npm::declared_dependency(name, cx)
+                {
+                    third_party(name, &package, file.as_deref(), cmd, cx, &mut spec)
+                } else {
+                    return None;
+                }
+            }
+        },
         None => return None,
     };
     out.merge(spec);

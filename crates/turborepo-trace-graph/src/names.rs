@@ -266,6 +266,8 @@ pub enum NamedBy<'a> {
     Everything,
 }
 
+const MAX_REST_WORK: usize = 65_536;
+
 /// Whether the segments below a shape fit its rest: some path spelled by the
 /// rest is `below` itself or one of its ancestors (a name stands for everything
 /// below it too).
@@ -275,43 +277,64 @@ pub enum NamedBy<'a> {
 /// `*text`, any number of segments and one that ends with the text; `*`, any
 /// number of segments (a hole is any text, with separators or empty). A literal
 /// element at the very end also fits the last segment without its extensions
-/// (`handlers/*/get` names `handlers/v1/get.ts`).
+/// (`handlers/*/get` names `handlers/v1/get.ts`). Inputs whose pattern and path
+/// product exceeds the work budget conservatively return `true`.
 pub fn rest_matches(rest: &str, below: &[&str]) -> bool {
-    let elems: Vec<&str> = rest.split('/').filter(|e| !e.is_empty()).collect();
-    fits(&elems, below, false)
-}
-
-/// `any`: any number of segments may be skipped first.
-fn fits(elems: &[&str], segs: &[&str], any: bool) -> bool {
-    let Some((&e, more)) = elems.split_first() else {
-        return true;
-    };
-    if e == "*" {
-        return fits(more, segs, true);
+    if below.is_empty() {
+        return rest.split('/').all(|e| e.is_empty() || e == "*");
     }
-    let last = more.is_empty();
-    let skips = if any { segs.len() } else { 0 };
-    for (i, seg) in segs.iter().enumerate().take(skips + 1) {
-        let after = &segs[i + 1..];
-        let ok = if let Some(text) = e.strip_suffix('*') {
-            seg.starts_with(text) && fits(more, after, true)
+    let elems: Vec<&str> = rest.split('/').filter(|e| !e.is_empty()).collect();
+    if elems.is_empty() {
+        return true;
+    }
+    let n = below.len();
+    if elems.len().saturating_mul(n) > MAX_REST_WORK {
+        return true;
+    }
+    let mut exact = vec![true; n + 1];
+    let mut with_skip = vec![true; n + 1];
+    let mut next_exact = vec![false; n + 1];
+    let mut next_with_skip = vec![false; n + 1];
+
+    for (idx, &e) in elems.iter().enumerate().rev() {
+        if e == "*" {
+            exact.copy_from_slice(&with_skip);
+            continue;
+        }
+        let last = idx + 1 == elems.len();
+        next_exact[n] = false;
+        next_with_skip[n] = false;
+        if let Some(text) = e.strip_suffix('*') {
+            for i in (0..n).rev() {
+                let matched = below[i].starts_with(text) && with_skip[i + 1];
+                next_exact[i] = matched;
+                next_with_skip[i] = matched || next_with_skip[i + 1];
+            }
         } else if let Some(text) = e.strip_prefix('*') {
-            // The hole in front may hold separators: checked at every segment.
-            return segs[i..]
-                .iter()
-                .enumerate()
-                .any(|(j, s)| s.ends_with(text) && fits(more, &segs[i + j + 1..], false));
+            for i in (0..n).rev() {
+                let matched = below[i].ends_with(text) && exact[i + 1];
+                let reach = matched || next_exact[i + 1];
+                next_exact[i] = reach;
+                next_with_skip[i] = reach;
+            }
         } else {
-            (*seg == e && fits(more, after, false))
-                || (last
-                    && after.is_empty()
-                    && seg.match_indices('.').any(|(k, _)| k > 0 && &seg[..k] == e))
-        };
-        if ok {
-            return true;
+            for i in (0..n).rev() {
+                let matched = (below[i] == e && exact[i + 1])
+                    || (last
+                        && i + 1 == n
+                        && below[i].strip_prefix(e).is_some_and(|r| r.starts_with('.')));
+                next_exact[i] = matched;
+                next_with_skip[i] = matched || next_with_skip[i + 1];
+            }
+        }
+        std::mem::swap(&mut exact, &mut next_exact);
+        std::mem::swap(&mut with_skip, &mut next_with_skip);
+        if !with_skip[0] {
+            return false;
         }
     }
-    false
+
+    exact[0]
 }
 
 /// A shape with a rest.
@@ -2813,6 +2836,112 @@ mod tests {
                 (2, "docs".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn rest_matching_does_not_backtrack_exponentially() {
+        let deep = vec!["a"; 50];
+        let mut with_tail = deep.clone();
+        with_tail.push("z");
+
+        let prefix_chain = format!("{}z", "a*/".repeat(30));
+        assert!(prefix_chain.len() <= 300);
+        assert!(!rest_matches(&prefix_chain, &deep));
+        assert!(rest_matches(&prefix_chain, &with_tail));
+
+        let mid_fail = format!("{}z/{}", "a*/".repeat(20), "a*/".repeat(10));
+        assert!(!rest_matches(&mid_fail, &deep));
+
+        let suffix_chain = format!("{}z", "*a/".repeat(30));
+        assert!(!rest_matches(&suffix_chain, &deep));
+        assert!(rest_matches(&suffix_chain, &with_tail));
+
+        let star_chain = format!("{}z", "*/a/".repeat(25));
+        assert!(!rest_matches(&star_chain, &deep));
+        assert!(rest_matches(&star_chain, &with_tail));
+
+        let huge_below = vec!["a"; 1024];
+        let huge_rest = format!("{}z", "a*/".repeat(80));
+        assert!(rest_matches(&huge_rest, &huge_below));
+    }
+
+    #[test]
+    fn rest_matches_agrees_with_recursive_definition() {
+        fn naive_fits(elems: &[&str], segs: &[&str], any: bool) -> bool {
+            let Some((&e, more)) = elems.split_first() else {
+                return true;
+            };
+            if e == "*" {
+                return naive_fits(more, segs, true);
+            }
+            let last = more.is_empty();
+            let skips = if any { segs.len() } else { 0 };
+            for (i, seg) in segs.iter().enumerate().take(skips + 1) {
+                let after = &segs[i + 1..];
+                let ok = if let Some(text) = e.strip_suffix('*') {
+                    seg.starts_with(text) && naive_fits(more, after, true)
+                } else if let Some(text) = e.strip_prefix('*') {
+                    return segs[i..].iter().enumerate().any(|(j, s)| {
+                        s.ends_with(text) && naive_fits(more, &segs[i + j + 1..], false)
+                    });
+                } else {
+                    (*seg == e && naive_fits(more, after, false))
+                        || (last
+                            && after.is_empty()
+                            && seg.match_indices('.').any(|(k, _)| k > 0 && &seg[..k] == e))
+                };
+                if ok {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let tokens = ["*", "a", "a*", "*a", "b", "**"];
+        let seg_alphabet = ["a", "ab", "ba", "a.ts", "b"];
+
+        let mut patterns = vec![Vec::new()];
+        for _ in 0..3 {
+            let prev = patterns.clone();
+            for p in prev {
+                if p.len() < 3 {
+                    for &t in &tokens {
+                        let mut next = p.clone();
+                        next.push(t);
+                        patterns.push(next);
+                    }
+                }
+            }
+        }
+        patterns.sort();
+        patterns.dedup();
+
+        let mut paths = vec![Vec::new()];
+        for _ in 0..4 {
+            let prev = paths.clone();
+            for p in prev {
+                if p.len() < 4 {
+                    for &s in &seg_alphabet {
+                        let mut next = p.clone();
+                        next.push(s);
+                        paths.push(next);
+                    }
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+
+        for elems in &patterns {
+            let rest = elems.join("/");
+            for segs in &paths {
+                assert_eq!(
+                    rest_matches(&rest, segs),
+                    naive_fits(elems, segs, false),
+                    "rest={rest:?} segs={segs:?}"
+                );
+            }
+        }
     }
 
     #[test]

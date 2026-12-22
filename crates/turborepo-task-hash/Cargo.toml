@@ -10,6 +10,7 @@ dashmap = { workspace = true }
 either = { workspace = true }
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 itertools = { workspace = true }
+petgraph = { workspace = true }
 rayon = "1.7.0"
 serde = { workspace = true, features = ["derive", "rc"] }
 thiserror = { workspace = true }
@@ -22,9 +23,7 @@ turborepo-env = { workspace = true }
 turborepo-frameworks = { workspace = true }
 turborepo-hash = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository" }
-turborepo-run-summary = { workspace = true }
 turborepo-scm = { workspace = true }
-turborepo-task-executor = { path = "../turborepo-task-executor" }
 turborepo-task-id = { workspace = true }
 turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-types = { workspace = true }
@@ -35,9 +34,6 @@ tokio = { workspace = true, features = ["time", "rt"] }
 dunce = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-util",
-] }
 
 [features]
 default = []

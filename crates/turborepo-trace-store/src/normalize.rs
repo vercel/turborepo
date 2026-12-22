@@ -534,10 +534,17 @@ fn probes(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<ProbeR
             .filter(|p| p.ancestors().take(3).any(|a| name_of(a) == MARKER))
             .collect()
     };
-    for name in names {
+    for name in names.into_iter().filter(|name| canonical_name(name)) {
         let mut levels: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for &p in &walkish {
-            if let Some((dir, suffix)) = walkup_level(p, name) {
+            // When the repository itself is named node_modules its parent
+            // is outside the walk. Keep that lookup as an ordinary probe.
+            if let Some((dir, suffix)) = walkup_level(p, name)
+                && dir.starts_with(cx.repo)
+                && suffix
+                    .as_deref()
+                    .is_none_or(|s| s.is_empty() || canonical_suffix(s))
+            {
                 let set = levels.entry(dir).or_default();
                 if let Some(s) = suffix.filter(|s| !s.is_empty()) {
                     set.insert(s);
@@ -661,7 +668,291 @@ fn configs(cx: &NormCx<'_>, reads: &[PathBuf], memo: &mut Located) -> Vec<String
         .collect()
 }
 
+/// Paths one shard's walk-up records may expand to, across every level and
+/// suffix of the probe, guard, and above expansions together.
+const WALKUP_MAX_PATHS: usize = 4_000_000;
+/// Bytes of those paths. High enough that a walk-up the normalizer records
+/// (a real directory, a handful of suffixes) fits, and low enough that a
+/// cached record cannot multiply a short file into an unbounded allocation.
+const WALKUP_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Levels an expansion will run without a package root. A real path cannot be
+/// this deep; the package-aware limit in [`walkup_ancestor_limit`] is tighter.
+const WALKUP_LEVEL_CAP: u32 = 100_000;
+
+/// A directory path as shards store one: `/`, empty (the package root), a
+/// relative path, or a run of `..` then a relative path. No `.`, no empty
+/// segment, no `..` after a real segment, no NUL.
+pub(crate) fn canonical_dir(dir: &str) -> bool {
+    if dir.is_empty() || dir == "/" {
+        return true;
+    }
+    if dir.contains('\0') || dir.contains('\\') {
+        return false;
+    }
+    let rest = match dir.strip_prefix('/') {
+        Some(rest) => {
+            if rest.is_empty() || rest.ends_with('/') {
+                return false;
+            }
+            rest
+        }
+        None => {
+            if dir.ends_with('/') {
+                return false;
+            }
+            dir
+        }
+    };
+    let mut dotdot = !dir.starts_with('/');
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            return false;
+        }
+        if seg == ".." {
+            if !dotdot {
+                return false;
+            }
+        } else if seg.contains('\0') {
+            return false;
+        } else {
+            dotdot = false;
+        }
+    }
+    true
+}
+
+fn canonical_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\0')
+        && !seg.contains('\\')
+}
+
+/// `name` as a walk-up stores it: one segment, or `@scope/name` segments.
+fn canonical_name(name: &str) -> bool {
+    !name.is_empty() && name.split('/').all(canonical_segment)
+}
+
+fn canonical_suffix(suffix: &str) -> bool {
+    !suffix.is_empty() && !suffix.contains('/') && !suffix.contains('\0') && !suffix.contains('\\')
+}
+
+/// How many ancestor levels a walk-up at `dir` can cover inside the repository,
+/// given the shard's package root (both in shard spelling). `None` when `dir`
+/// is not a canonical directory, or a relative `dir` leaves the repository.
+pub(crate) fn walkup_ancestor_limit(pkg_root: &str, dir: &str) -> Option<u32> {
+    if !canonical_dir(dir) {
+        return None;
+    }
+    if dir.starts_with('/') {
+        return Some(absolute_levels(dir));
+    }
+    if !canonical_dir(pkg_root) {
+        return None;
+    }
+    if pkg_root.starts_with('/') {
+        let joined = crate::paths::abs(Path::new(pkg_root), dir);
+        let text = joined.to_string_lossy();
+        return text.starts_with('/').then(|| absolute_levels(&text));
+    }
+    let resolved = crate::paths::join_repo(pkg_root, dir)?;
+    let comps = if resolved.is_empty() {
+        0
+    } else {
+        resolved.split('/').count()
+    };
+    Some((comps as u32).saturating_add(1))
+}
+
+fn absolute_levels(dir: &str) -> u32 {
+    let comps = dir.split('/').filter(|s| !s.is_empty()).count();
+    (comps as u32).saturating_add(1)
+}
+
+/// Running total of an expansion. Charging fails without changing the total
+/// when the next record would pass the budget.
+struct WalkBudget {
+    paths: usize,
+    bytes: usize,
+}
+
+impl WalkBudget {
+    fn new() -> Self {
+        Self {
+            paths: WALKUP_MAX_PATHS,
+            bytes: WALKUP_MAX_BYTES,
+        }
+    }
+
+    fn charge(&mut self, paths: usize, bytes: usize) -> bool {
+        if paths > self.paths || bytes > self.bytes {
+            return false;
+        }
+        self.paths -= paths;
+        self.bytes -= bytes;
+        true
+    }
+}
+
+/// Probe, guard, and above path counts and bytes of one walk-up, or `None`
+/// when the record is not canonical, `levels` exceeds `limit`, or the
+/// expansion passes the remaining budget. Does not allocate the paths.
+fn walkup_cost(
+    dir: &str,
+    levels: u32,
+    marker: &str,
+    name: &str,
+    suffixes: impl Iterator<Item = usize> + Clone,
+    limit: u32,
+) -> Option<(usize, usize)> {
+    if !canonical_dir(dir) || !canonical_segment(marker) || !canonical_name(name) || levels > limit
+    {
+        return None;
+    }
+    let scope = name.split_once('/').map(|(s, _)| s.len());
+    let mut suffix_bytes = 0usize;
+    let mut suffix_count = 0usize;
+    for len in suffixes {
+        suffix_bytes = suffix_bytes.saturating_add(len);
+        suffix_count = suffix_count.saturating_add(1);
+    }
+    let mut d = dir.to_owned();
+    let mut paths = 0usize;
+    let mut bytes = 0usize;
+    for _ in 0..levels {
+        let (probe_base, guard_base) = walkup_base_lens(&d, marker, name);
+        let probe_n = suffix_count.saturating_add(1);
+        paths = paths.saturating_add(probe_n);
+        bytes = bytes.saturating_add(
+            probe_n
+                .saturating_mul(probe_base)
+                .saturating_add(suffix_bytes),
+        );
+        let guard_n = 1 + usize::from(scope.is_some());
+        paths = paths.saturating_add(guard_n);
+        bytes = bytes.saturating_add(guard_n.saturating_mul(guard_base));
+        if let Some(scope_len) = scope {
+            bytes = bytes.saturating_add(scope_len.saturating_add(1));
+        }
+        if paths > WALKUP_MAX_PATHS || bytes > WALKUP_MAX_BYTES {
+            return None;
+        }
+        if !parent_rel_in_place(&mut d) {
+            break;
+        }
+    }
+    if d != "\0" {
+        let (above, _) = walkup_base_lens(&d, marker, name);
+        paths = paths.saturating_add(1);
+        bytes = bytes.saturating_add(above);
+    }
+    (paths <= WALKUP_MAX_PATHS && bytes <= WALKUP_MAX_BYTES).then_some((paths, bytes))
+}
+
+fn walkup_base_lens(d: &str, marker: &str, name: &str) -> (usize, usize) {
+    let prefix = if d.is_empty() {
+        0
+    } else if d == "/" {
+        1
+    } else {
+        d.len().saturating_add(1)
+    };
+    let guard = prefix.saturating_add(marker.len());
+    let probe = guard.saturating_add(1).saturating_add(name.len());
+    (probe, guard)
+}
+
+/// Parent of `d` in place ([`parent_rel`]). `false` when the next step would
+/// leave the filesystem root (`d` is then `"\0"`).
+fn parent_rel_in_place(d: &mut String) -> bool {
+    if d == "/" {
+        d.clear();
+        d.push('\0');
+        return false;
+    }
+    if d.is_empty() {
+        d.push_str("..");
+        return true;
+    }
+    if d == ".." || d.ends_with("/..") {
+        d.push_str("/..");
+        return true;
+    }
+    match d.rfind('/') {
+        Some(0) => d.truncate(1),
+        Some(i) => d.truncate(i),
+        None => d.clear(),
+    }
+    true
+}
+
+fn archived_suffix_lens(
+    suffixes: &rkyv::vec::ArchivedVec<rkyv::string::ArchivedString>,
+) -> Option<impl Iterator<Item = usize> + Clone + '_> {
+    if suffixes.iter().any(|s| !canonical_suffix(s.as_str())) {
+        return None;
+    }
+    Some(suffixes.iter().map(|s| s.len()))
+}
+
+/// Whether every walk-up in `probes` is a canonical record whose levels stay
+/// inside the repository of `pkg_root`, and whose expansions together stay
+/// inside [`WALKUP_MAX_PATHS`] and [`WALKUP_MAX_BYTES`]. A shard that fails is
+/// not expanded: the load is a cache miss and the package is traced again.
+pub(crate) fn walkups_ok(pkg_root: &str, probes: &[crate::shard::ArchivedProbeRec]) -> bool {
+    use crate::shard::ArchivedProbeRec as P;
+    let mut budget = WalkBudget::new();
+    for p in probes {
+        let P::WalkUp(w) = p else {
+            continue;
+        };
+        let Some(limit) = walkup_ancestor_limit(pkg_root, w.dir.as_str()) else {
+            return false;
+        };
+        let Some(suffixes) = archived_suffix_lens(&w.suffixes) else {
+            return false;
+        };
+        let Some((paths, bytes)) = walkup_cost(
+            w.dir.as_str(),
+            w.levels.to_native(),
+            w.marker.as_str(),
+            w.name.as_str(),
+            suffixes,
+            limit,
+        ) else {
+            return false;
+        };
+        if !budget.charge(paths, bytes) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether one walk-up may be expanded at all. Callers that have the package
+/// root use [`walkups_ok`] first and do not expand a shard that fails it.
+fn walkup_expandable(w: &crate::shard::ArchivedWalkUpRec) -> bool {
+    let Some(suffixes) = archived_suffix_lens(&w.suffixes) else {
+        return false;
+    };
+    walkup_cost(
+        w.dir.as_str(),
+        w.levels.to_native(),
+        w.marker.as_str(),
+        w.name.as_str(),
+        suffixes,
+        WALKUP_LEVEL_CAP,
+    )
+    .is_some()
+}
+
 /// Expands a probe record into package-relative (or absolute) paths.
+///
+/// A walk-up that is not canonical, or whose expansion would pass the budget,
+/// adds nothing: the caller keeps the paths it already had instead of a prefix
+/// of the record.
 pub fn expand_probe(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) {
     use crate::shard::ArchivedProbeRec as P;
     match p {
@@ -672,6 +963,9 @@ pub fn expand_probe(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) {
             }
         }
         P::WalkUp(w) => {
+            if !walkup_expandable(w) {
+                return;
+            }
             let (marker, name, suffixes) = (&w.marker, &w.name, &w.suffixes);
             let mut d = w.dir.to_string();
             for _ in 0..w.levels.to_native() {
@@ -710,6 +1004,9 @@ pub fn expand_guards(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) 
     let crate::shard::ArchivedProbeRec::WalkUp(w) = p else {
         return;
     };
+    if !walkup_expandable(w) {
+        return;
+    }
     let marker = w.marker.as_str();
     // As `walkup_level` reads a name: everything before the first `/` is its scope.
     let scope = w.name.split_once('/').map(|(s, _)| s);
@@ -814,6 +1111,9 @@ pub fn expand_above(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) {
     let crate::shard::ArchivedProbeRec::WalkUp(w) = p else {
         return;
     };
+    if !walkup_expandable(w) {
+        return;
+    }
     let (marker, name) = (w.marker.as_str(), w.name.as_str());
     let mut d = w.dir.to_string();
     for _ in 0..w.levels.to_native() {
@@ -1012,6 +1312,38 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_named_node_modules_does_not_add_a_level() {
+        let ids = Identities::new(vec![], None);
+        let root = Path::new("/r/node_modules");
+        let context = NormCx {
+            repo: root,
+            pkg_root: root,
+            ..cx(&ids)
+        };
+        let mut obs = Observations::default();
+        obs.packages.push("vitest".into());
+        for path in ["test/node_modules", "node_modules", "vitest"] {
+            obs.missing.push(root.join(path));
+        }
+        let mut tables = Tables::default();
+        tables.add(&context, &obs);
+        assert!(
+            tables
+                .probes
+                .iter()
+                .any(|p| matches!(p, ProbeRec::WalkUp(w) if w.dir == "test" && w.levels == 2)),
+            "{:?}",
+            tables.probes
+        );
+        assert!(
+            tables
+                .probes
+                .iter()
+                .any(|p| matches!(p, ProbeRec::Path(path) if path == "vitest"))
+        );
+    }
+
+    #[test]
     fn the_level_above_a_walk_up() {
         let above = |dir: &str, levels: u32| {
             let rec = vec![ProbeRec::WalkUp(WalkUpRec {
@@ -1115,5 +1447,71 @@ mod tests {
         assert_eq!(stem_split("src/é.js"), ("src/é", ".js"));
         assert_eq!(stem_split("é"), ("é", ""));
         assert_eq!(stem_split("src/"), ("src/", ""));
+    }
+
+    #[test]
+    fn parent_rel_in_place_matches_parent_rel() {
+        for start in ["src/a", "", "..", "../x", "/x/y", "/", "src/matchers"] {
+            let mut d = start.to_owned();
+            for _ in 0..6 {
+                let next = parent_rel(&d);
+                let stepped = parent_rel_in_place(&mut d);
+                if next == "\0" {
+                    assert!(!stepped);
+                    assert_eq!(d, "\0");
+                    break;
+                }
+                assert!(stepped);
+                assert_eq!(d, next);
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_up_inside_the_package_expands_and_a_deeper_one_does_not() {
+        let rec = |levels| {
+            vec![ProbeRec::WalkUp(WalkUpRec {
+                dir: "src".into(),
+                levels,
+                marker: "node_modules".into(),
+                name: "react".into(),
+                suffixes: vec![".js".into()],
+            })]
+        };
+        // Package `p`: `src` has three ancestors inside the repository (`src`, the
+        // package, the root).
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec(3)).unwrap();
+        let ok =
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+        assert!(walkups_ok("p", ok));
+        let mut paths = vec!["kept".into()];
+        expand_probe(&ok[0], &mut paths);
+        assert_eq!(paths[0], "kept");
+        assert!(paths.iter().any(|p| p == "src/node_modules/react.js"));
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rec(4)).unwrap();
+        let deep =
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+        assert!(!walkups_ok("p", deep));
+        let mut kept = vec!["kept".into()];
+        expand_probe(&deep[0], &mut kept);
+        // Over the package-aware limit, but under the expansion cap: the record
+        // still expands when a caller asks. The load rejects it first.
+        assert!(kept.len() > 1);
+        let bad = vec![ProbeRec::WalkUp(WalkUpRec {
+            dir: "src/../x".into(),
+            levels: 1,
+            marker: "node_modules".into(),
+            name: "react".into(),
+            suffixes: Vec::new(),
+        })];
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad).unwrap();
+        let bad =
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+        assert!(!walkups_ok("p", bad));
+        let mut kept = vec!["kept".into()];
+        expand_probe(&bad[0], &mut kept);
+        expand_guards(&bad[0], &mut kept);
+        expand_above(&bad[0], &mut kept);
+        assert_eq!(kept, ["kept"]);
     }
 }

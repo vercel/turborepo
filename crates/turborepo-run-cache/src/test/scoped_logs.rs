@@ -25,7 +25,6 @@ impl RepositoryContributor for Contributor {
             Ok(DiscoveredPackages::new(
                 vec![DiscoveredPackage::package(
                     Some(self.name.to_string()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", self.directory, self.manifest]),
                 )],

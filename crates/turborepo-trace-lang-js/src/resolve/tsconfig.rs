@@ -79,7 +79,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use dashmap::DashMap;
@@ -96,6 +99,18 @@ use super::{
 /// Config file names looked for in each directory, in order.
 pub(super) const CONFIG_NAMES: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 
+/// Coverage entries one discovery run may retain for project references.
+///
+/// A reference is charged the `files` / `include` / `exclude` entries of the
+/// config it names, once for each path it is listed at. A config can be named
+/// through any number of aliases (each a symbolic link of a few bytes) and each
+/// is a load of its own, so the product of the two is what a compact checkout
+/// would otherwise make the run hold. A solution-style config whose thousand
+/// references are configs of ten entries spends ten thousand of these, so the
+/// budget sits far above any repository that does not alias its one large
+/// config through thousands of names.
+const MAX_REFERENCE_COVERAGE: usize = 1 << 20;
+
 /// A loaded config with its compiled coverage rules.
 #[derive(Debug)]
 pub(super) struct Config {
@@ -103,7 +118,9 @@ pub(super) struct Config {
     /// The path it was found at: `<dir>/tsconfig.json`, or a reference as
     /// listed (normalized; a directory or a file).
     pub(super) path: PathBuf,
-    owner: Owner,
+    /// Shared with every other reference to the same config
+    /// ([`Tsconfigs::owner`]).
+    owner: Arc<Owner>,
 }
 
 /// What discovery chose for a file (see [`Tsconfigs::walk`]).
@@ -165,6 +182,30 @@ pub(super) struct Load {
     pub(super) observed: Arc<Observations>,
 }
 
+/// The `files` / `include` / `exclude` entries a load holds: what a reference
+/// to it costs the run ([`MAX_REFERENCE_COVERAGE`]).
+fn coverage(config: &Result<Arc<TsConfig>, ResolveError>) -> usize {
+    let Ok(c) = config else {
+        return 0;
+    };
+    [&c.files, &c.include, &c.exclude]
+        .into_iter()
+        .flatten()
+        .map(Vec::len)
+        .sum()
+}
+
+/// What became of a project reference's load
+/// ([`Tsconfigs::load_reference`]).
+enum Reference {
+    /// The load, retained for the rest of the run.
+    Load(Arc<Load>),
+    /// The load would put the run past what it may retain for references
+    /// ([`MAX_REFERENCE_COVERAGE`]): the caller skips the reference, and gets
+    /// what the load asked of the file system to record.
+    OverBudget(Arc<Observations>),
+}
+
 /// What a file records for one directory its discovery consults. It is a
 /// function of the directory's config and of which of its project references
 /// governs the file (none, when the config itself does, or a level further up),
@@ -186,6 +227,19 @@ pub(super) struct Tsconfigs {
     fallback: bool,
     /// By the path asked for (a config file, a project reference as listed).
     loads: DashMap<PathBuf, Arc<Load>>,
+    /// Coverage by the config it was compiled from: its path, whether it was
+    /// read as a `jsconfig.json`, and whether it lists references. A config
+    /// that several levels reference is compiled once ([`Tsconfigs::owner`]).
+    owners: DashMap<(PathBuf, bool, bool), Arc<Owner>>,
+    /// Coverage entries retained for project references so far, against
+    /// [`Tsconfigs::budget`].
+    spent: AtomicUsize,
+    /// What a run may retain for project references
+    /// ([`MAX_REFERENCE_COVERAGE`]); a test sets it lower.
+    budget: usize,
+    /// References this run could not afford, by the path they were listed at,
+    /// with what their load asked of the file system.
+    over_budget: DashMap<PathBuf, Arc<Observations>>,
     dirs: DashMap<PathBuf, Option<Arc<DirConfig>>>,
     files: DashMap<PathBuf, Option<Arc<TsConfig>>>,
     /// By directory and governing reference.
@@ -227,6 +281,10 @@ impl Tsconfigs {
             fs,
             fallback,
             loads: DashMap::new(),
+            owners: DashMap::new(),
+            spent: AtomicUsize::new(0),
+            budget: MAX_REFERENCE_COVERAGE,
+            over_budget: DashMap::new(),
             dirs: DashMap::new(),
             files: DashMap::new(),
             records: DashMap::new(),
@@ -255,18 +313,111 @@ impl Tsconfigs {
         if let Some(l) = self.loads.get(path) {
             return Arc::clone(&l);
         }
-        let loader = Oxc::new_with_file_system(self.fs.for_loader(), loader_options());
-        let (config, observed) = record::capture(|| loader.resolve_tsconfig(path));
-        let l = Arc::new(Load {
-            config,
-            observed: Arc::new(kept_directories(self.fs.cache(), observed)),
-        });
+        let l = self.parse(path);
         self.loads.insert(path.to_path_buf(), Arc::clone(&l));
         l
     }
 
+    /// One load of `path`, uncached: [`Tsconfigs::load`] keeps what it parses,
+    /// and a reference the run cannot afford is dropped once its observations
+    /// are taken ([`Tsconfigs::load_reference`]).
+    fn parse(&self, path: &Path) -> Arc<Load> {
+        let loader = Oxc::new_with_file_system(self.fs.for_loader(), loader_options());
+        let (config, observed) = record::capture(|| loader.resolve_tsconfig(path));
+        Arc::new(Load {
+            config,
+            observed: Arc::new(kept_directories(self.fs.cache(), observed)),
+        })
+    }
+
+    /// Loads the project reference `path` while the run can afford the coverage
+    /// it holds ([`MAX_REFERENCE_COVERAGE`]).
+    ///
+    /// A reference is charged the `files` / `include` / `exclude` entries of
+    /// the config it names. One config can be named through any number of
+    /// aliases, each a symbolic link of a few bytes, and each is a load of its
+    /// own (the config's entries are relative to the directory it was found
+    /// in), so without the budget a compact checkout multiplies the aliases by
+    /// the entries of the config they name. A reference that does not fit is
+    /// not retained: the caller skips it as it skips one that does not load.
+    fn load_reference(&self, path: &Path) -> Reference {
+        if let Some(l) = self.loads.get(path) {
+            return Reference::Load(Arc::clone(&l));
+        }
+        if let Some(o) = self.over_budget.get(path) {
+            return Reference::OverBudget(Arc::clone(&o));
+        }
+        let l = self.parse(path);
+        match self.loads.entry(path.to_path_buf()) {
+            dashmap::mapref::entry::Entry::Occupied(e) => Reference::Load(Arc::clone(e.get())),
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                if let Some(o) = self.over_budget.get(path) {
+                    return Reference::OverBudget(Arc::clone(&o));
+                }
+                if self.afford(coverage(&l.config)) {
+                    e.insert(Arc::clone(&l));
+                    Reference::Load(l)
+                } else {
+                    drop(e);
+                    let observed = Arc::clone(&l.observed);
+                    let entry = self
+                        .over_budget
+                        .entry(path.to_path_buf())
+                        .or_insert_with(|| Arc::clone(&observed));
+                    Reference::OverBudget(Arc::clone(entry.value()))
+                }
+            }
+        }
+    }
+
+    /// Whether this run can retain `entries` more coverage entries for
+    /// references ([`Tsconfigs::budget`]), charging them if so.
+    fn afford(&self, entries: usize) -> bool {
+        let mut spent = self.spent.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = spent.checked_add(entries) else {
+                return false;
+            };
+            if next > self.budget {
+                return false;
+            }
+            match self.spent.compare_exchange_weak(
+                spent,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => spent = current,
+            }
+        }
+    }
+
+    /// The coverage rules of the config loaded from `path`, compiled the first
+    /// time and shared after: every reference to one config covers files by the
+    /// same copy. `jsconfig` and `has_refs` are how the caller read the config
+    /// (they decide `allowJs` and whether it is solution-style).
+    fn owner(
+        &self,
+        path: &Path,
+        config: &Arc<TsConfig>,
+        jsconfig: bool,
+        has_refs: bool,
+    ) -> Arc<Owner> {
+        let key = (path.to_path_buf(), jsconfig, has_refs);
+        if let Some(o) = self.owners.get(&key) {
+            return Arc::clone(&o);
+        }
+        let o = Arc::new(Owner::new(config, jsconfig, has_refs));
+        self.owners.insert(key, Arc::clone(&o));
+        o
+    }
+
     pub(super) fn clear(&self) {
         self.loads.clear();
+        self.owners.clear();
+        self.over_budget.clear();
+        self.spent.store(0, Ordering::Relaxed);
         self.dirs.clear();
         self.files.clear();
         self.records.clear();
@@ -435,12 +586,11 @@ impl Tsconfigs {
         };
         let own = self.load(&path);
         let config = match &own.config {
-            Ok(c) => Some(Config::new(
-                Arc::clone(c),
-                path.clone(),
-                js,
-                !ref_paths.is_empty(),
-            )),
+            Ok(c) => Some(Config {
+                owner: self.owner(&path, c, js, !ref_paths.is_empty()),
+                config: Arc::clone(c),
+                path: path.clone(),
+            }),
             Err(e) => {
                 failed(e);
                 errors.push(format!("not loaded, its `paths` are ignored: {e}"));
@@ -449,10 +599,28 @@ impl Tsconfigs {
         };
         let mut refs = Vec::new();
         let mut ref_observed = Vec::with_capacity(ref_paths.len());
+        let mut afforded = true;
         for r in &ref_paths {
-            let l = self.load(r);
+            let l = match self.load_reference(r) {
+                Reference::Load(l) => l,
+                Reference::OverBudget(observed) => {
+                    afforded = false;
+                    errors.push(format!(
+                        "skipped project reference {}: its coverage does not fit the {} entries \
+                         discovery keeps for references",
+                        r.display(),
+                        self.budget,
+                    ));
+                    ref_observed.push(observed);
+                    continue;
+                }
+            };
             match &l.config {
-                Ok(c) => refs.push(Config::new(Arc::clone(c), r.clone(), false, false)),
+                Ok(c) => refs.push(Config {
+                    owner: self.owner(r, c, false, false),
+                    config: Arc::clone(c),
+                    path: r.clone(),
+                }),
                 Err(e) => {
                     failed(e);
                     errors.push(format!("skipped project reference {}: {e}", r.display()));
@@ -460,6 +628,9 @@ impl Tsconfigs {
             }
             ref_observed.push(Arc::clone(&l.observed));
         }
+        // A reference dropped for its size is not a config that is not there, so the
+        // failure says nothing about what a file's chain would need to see change.
+        only_missing &= afforded;
         Some(DirConfig {
             path,
             config,
@@ -731,19 +902,6 @@ impl DirConfig {
     }
 }
 
-impl Config {
-    /// `has_refs`: the file lists project references (oxc drops them when
-    /// loading).
-    fn new(config: Arc<TsConfig>, path: PathBuf, jsconfig: bool, has_refs: bool) -> Self {
-        let owner = Owner::new(&config, jsconfig, has_refs);
-        Config {
-            config,
-            path,
-            owner,
-        }
-    }
-}
-
 /// TypeScript's `files` / `include` / `exclude` coverage, precompiled.
 #[derive(Debug)]
 struct Owner {
@@ -882,6 +1040,97 @@ mod tests {
 
     fn covers(o: &Owner, p: &str) -> bool {
         o.covers(Path::new(p), p)
+    }
+
+    /// A temporary tree as a repository root is given (its links resolved: the
+    /// temporary directory lies behind one on macOS).
+    fn root(dir: &tempfile::TempDir) -> PathBuf {
+        turborepo_trace_core::fs::normalize(&std::fs::canonicalize(dir.path()).unwrap())
+    }
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, contents).unwrap();
+    }
+
+    fn discovery(cache: &Arc<DirCache>) -> Tsconfigs {
+        Tsconfigs::new(CachedFs::new_shared(Arc::clone(cache)), true)
+    }
+
+    /// The `files` / `include` / `exclude` entries the references of `dc` hold.
+    fn retained(dc: &DirConfig) -> usize {
+        let size = |o: &Owner| {
+            o.files.as_ref().map_or(0, Vec::len)
+                + o.include.as_ref().map_or(0, Vec::len)
+                + o.exclude.as_ref().map_or(0, Vec::len)
+        };
+        dc.refs.iter().map(|c| size(&c.owner)).sum()
+    }
+
+    /// Two levels that reference one config share the coverage the first
+    /// compiled, instead of each holding the same lists again.
+    #[test]
+    fn references_to_one_config_share_its_coverage() {
+        let d = tempfile::tempdir().unwrap();
+        let r = root(&d);
+        write(&r, "package.json", "{}");
+        write(&r, "shared/tsconfig.json", r#"{"files":["a.ts","b.ts"]}"#);
+        let refs = r#"{"references":[{"path":"../shared/tsconfig.json"}]}"#;
+        write(&r, "a/tsconfig.json", refs);
+        write(&r, "b/tsconfig.json", refs);
+        let cache = Arc::new(DirCache::new());
+        let tsconfigs = discovery(&cache);
+        let a = tsconfigs.dir_config(&cache, &r.join("a")).unwrap();
+        let b = tsconfigs.dir_config(&cache, &r.join("b")).unwrap();
+        assert_eq!(a.refs.len(), 1);
+        assert_eq!(b.refs.len(), 1);
+        assert!(Arc::ptr_eq(&a.refs[0].config, &b.refs[0].config));
+        assert!(Arc::ptr_eq(&a.refs[0].owner, &b.refs[0].owner));
+        assert!(covers(
+            &a.refs[0].owner,
+            &r.join("shared/a.ts").to_string_lossy()
+        ));
+    }
+
+    /// A checkout can name one coverage-heavy config through many aliases (one
+    /// symbolic link each). The run keeps the coverage it can afford and skips
+    /// the rest, instead of holding the config's entries once per alias.
+    #[test]
+    fn reference_aliases_stop_at_the_coverage_the_run_affords() {
+        let d = tempfile::tempdir().unwrap();
+        let r = root(&d);
+        write(&r, "package.json", "{}");
+        write(&r, "coverage.json", r#"{"files":["a.ts","b.ts","c.ts"]}"#);
+        let aliases = 8;
+        for i in 0..aliases {
+            turborepo_trace_core::os::symlink("coverage.json", r.join(format!("alias{i}.json")))
+                .unwrap();
+        }
+        let refs: Vec<String> = (0..aliases)
+            .map(|i| format!(r#"{{"path":"./alias{i}.json"}}"#))
+            .collect();
+        write(
+            &r,
+            "tsconfig.json",
+            &format!(r#"{{"references":[{}]}}"#, refs.join(",")),
+        );
+        let cache = Arc::new(DirCache::new());
+        let mut tsconfigs = discovery(&cache);
+        // Three aliases' worth of the three entries of `coverage.json`.
+        tsconfigs.budget = 9;
+        let dc = tsconfigs.dir_config(&cache, &r).unwrap();
+        assert_eq!(dc.refs.len(), 3, "{:?}", dc.errors);
+        assert_eq!(retained(&dc), 9);
+        assert_eq!(dc.errors.len(), aliases - 3, "{:?}", dc.errors);
+        assert!(
+            dc.errors
+                .iter()
+                .all(|e| e.contains("skipped project reference"))
+        );
+        // The aliases that fit still cover the files of the config.
+        let a = r.join("a.ts").to_string_lossy().into_owned();
+        assert!(dc.refs.iter().all(|c| c.owner.covers(Path::new(&a), &a)));
     }
 
     #[test]

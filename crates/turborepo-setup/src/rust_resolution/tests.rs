@@ -389,3 +389,50 @@ mod lock_updates {
         }
     }
 }
+
+#[test]
+fn a_profile_listing_one_package_again_resolves_to_the_same_tool() {
+    let manifest = fixture("1.99.0", "2026-10-01");
+    let repeated = manifest.replace(
+        "default = [\"rustc\", \"cargo\", \"rust-std\", \"clippy-preview\"]",
+        &format!(
+            "default = [\"rustc\", \"cargo\", \"rust-std\", \"clippy-preview\"{}]",
+            ", \"rustc\"".repeat(20_000)
+        ),
+    );
+    let request = toolchain("channel = \"stable\"\n");
+    assert_eq!(
+        resolve(&request, repeated.as_bytes()).unwrap(),
+        resolve(&request, manifest.as_bytes()).unwrap()
+    );
+}
+
+#[test]
+fn a_mirror_manifest_cannot_amplify_repeats_into_url_copies() {
+    // Every repeat of a profile member used to copy that package's tarball URLs
+    // for each host before the duplicate was replaced, so a manifest near the
+    // size limit reached terabytes of copying. Refused here, before resolution.
+    let manifest = fixture("1.99.0", "2026-10-01")
+        .replace(
+            "minimal = [\"rustc\", \"cargo\", \"rust-std\", \"rust-mingw\"]",
+            &format!(
+                "minimal = [\"rustc\", \"cargo\", \"rust-std\", \"rust-mingw\"{}]",
+                ", \"rustc\"".repeat(60_000)
+            ),
+        )
+        .replace(
+            "https://static.rust-lang.org/dist/2026-10-01/rustc-",
+            &format!(
+                "https://static.rust-lang.org/dist/2026-10-01/{}/rustc-",
+                "x".repeat(300_000)
+            ),
+        );
+    assert!(manifest.len() < rust_metadata::MAX_MANIFEST_BYTES);
+    assert!(matches!(
+        resolve(
+            &toolchain("channel = \"stable\"\nprofile = \"minimal\"\n"),
+            manifest.as_bytes()
+        ),
+        Err(Error::Unavailable(package)) if package == "rustc"
+    ));
+}

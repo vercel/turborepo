@@ -1,4 +1,4 @@
-use std::{env, ffi::OsString, fmt, io::Write, str::FromStr};
+use std::{ffi::OsString, fmt, io::Write, str::FromStr};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
@@ -16,7 +16,7 @@ use turborepo_types::{
 use usage::{Args as UsageArgs, Cli, Subcommands, ValueEnum};
 
 use super::{exit_with_heap_profile, observability};
-use crate::{commands::prune, get_version};
+use crate::{commands::prune, get_version, invocation::Invocation};
 const SUPPORTED_GRAPH_FILE_EXTENSIONS: [&str; 8] =
     ["svg", "png", "jpg", "pdf", "json", "html", "mermaid", "dot"];
 
@@ -572,42 +572,49 @@ pub enum TelemetryCommand {
 
 #[derive(Debug, Error, Diagnostic)]
 #[error("the argument '{flag}' cannot be used multiple times")]
-struct DuplicateArgument {
+pub(super) struct DuplicateArgument {
     flag: String,
     #[source_code]
-    args: String,
+    snippet: String,
     #[label("first flag declared here")]
     first: SourceSpan,
     #[label("but second flag declared here")]
     second: SourceSpan,
 }
 
-fn duplicate_argument(os_args: &[OsString], error_text: &str) -> Option<DuplicateArgument> {
+pub(super) fn duplicate_argument(
+    os_args: &[OsString],
+    error_text: &str,
+) -> Option<DuplicateArgument> {
     let prefix = "error: the argument '";
     let suffix = "' cannot be used multiple times";
     let flag = error_text.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    let mut args = String::new();
+    let mut snippet = String::new();
     let mut spans = Vec::new();
 
+    // The rendered snippet holds the duplicated flag names and nothing else.
+    // This error gets pasted into shared logs, so a `--token` or header value,
+    // or anything after `--`, must not appear in it.
     for arg in os_args.iter().skip(1) {
-        if !args.is_empty() {
-            args.push(' ');
-        }
-        let start = args.len();
         let arg = arg.to_string_lossy();
-        args.push_str(&arg);
-        if arg == flag
+        let is_flag = arg == flag
             || arg
                 .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('='))
-        {
-            spans.push((start, arg.len()).into());
+                .is_some_and(|rest| rest.starts_with('='));
+        if !is_flag {
+            continue;
         }
+        if !snippet.is_empty() {
+            snippet.push(' ');
+        }
+        let start = snippet.len();
+        snippet.push_str(flag);
+        spans.push((start, flag.len()).into());
     }
 
     Some(DuplicateArgument {
         flag: flag.into(),
-        args,
+        snippet,
         first: *spans.first()?,
         second: *spans.get(1)?,
     })
@@ -651,29 +658,6 @@ pub(super) fn unwrap_flag_help(help: &str) -> String {
 }
 
 impl Args {
-    /// Route setup before validating its tail or inferring a repository.
-    pub(crate) fn is_setup_command(words: &[OsString]) -> bool {
-        Self::selects_command(words, "setup")
-    }
-
-    /// The shell hook always runs in the invoking (global) binary.
-    pub(crate) fn is_hook_command(words: &[OsString]) -> bool {
-        Self::selects_command(words, "hook")
-    }
-
-    /// The command grammar, not a word scan, consumes global values and
-    /// distinguishes commands from task names and `--` tails.
-    fn selects_command(words: &[OsString], name: &str) -> bool {
-        let argv: Vec<_> = words.iter().skip(1).map(OsString::as_os_str).collect();
-        let mut parser = usage::Parser::new(Self::command(), &argv);
-        while let Some(Ok(event)) = parser.next_event() {
-            if let usage::Event::Command(command) = event {
-                return command.name == name;
-            }
-        }
-        false
-    }
-
     /// With the `turbo trace` gate off, `turbo trace ...` is what it was before
     /// the command existed: `turbo run trace ...`, a task named trace. Run
     /// flags may come first (`turbo --filter web trace`, `turbo --no-daemon
@@ -842,7 +826,8 @@ impl Args {
     pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, String> {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
-        let is_exec = Self::selects_command(&words, "exec");
+        let invocation = Invocation::scan(&words);
+        let is_exec = invocation.is_command("exec");
         let config_flags = [
             "--cache",
             "--cache-dir",
@@ -858,7 +843,7 @@ impl Args {
         ];
         let trailing_config = !is_exec
             && words.last().is_some_and(|word| word == "config")
-            && !Self::is_setup_command(&words)
+            && !invocation.is_command("setup")
             && words[1..words.len() - 1].iter().any(|word| {
                 word.to_str().is_some_and(|word| {
                     let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
@@ -966,10 +951,6 @@ impl Args {
             execution_args.single_package = is_single_package;
         }
 
-        if env::var("TEST_RUN").is_ok() {
-            args.test_run = true;
-        }
-
         Ok(args)
     }
 
@@ -1018,7 +999,7 @@ impl Args {
             .position(|word| word == "--")
             .unwrap_or(words.len());
         if words[..before_tail].iter().any(|word| word == "--verbose")
-            && !Self::is_setup_command(words)
+            && !Invocation::scan(words).is_command("setup")
         {
             return Err(
                 "error: The --verbose flag is not supported. Please use --verbosity instead.\n if \
@@ -1185,7 +1166,7 @@ impl Args {
         }
     }
 
-    pub(super) fn remove_single_package(
+    pub(crate) fn remove_single_package(
         args: Vec<OsString>,
     ) -> (bool, impl Iterator<Item = OsString>) {
         // We always pass --single-package in from the shim.
@@ -1223,14 +1204,14 @@ impl Args {
 /// Controls for repository provisioning, deliberately separate from task args.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
 pub struct SetupArgs {
-    /// Report the proposed setup without writing or installing
+    /// Report setup without changing the repository or installing tools
     #[usage(long, conflicts = "check")]
     pub plan: bool,
     /// Re-hash installed tools without writing, resolving, or downloading.
     /// Lists dependency steps but does not check them
     #[usage(long, conflicts("force", "update_lock", "no_lock"))]
     pub check: bool,
-    /// Reinstall selected versions without refreshing resolution
+    /// Re-verify locked tools and reinstall missing or damaged trees
     #[usage(long)]
     pub force: bool,
     /// Require an existing, current turbo.lock (the default in CI)
@@ -1448,9 +1429,12 @@ pub enum Command {
     /// Windows, setup skips the link when the user cannot create symbolic
     /// links. 'turbo exec --print-env' prints the same environment.
     ///
-    /// In CI, cache the directory that TURBO_TOOL_STORE names, keyed on
-    /// turbo.lock. Setup trusts the tools in a restored store. 'turbo setup
-    /// --check' re-hashes them.
+    /// In CI, cache only the tool store's trees directory, keyed on turbo.lock.
+    /// Use a trusted cache: each tree includes its own integrity seal. On
+    /// Windows, run 'turbo setup --tools-only --plan --frozen' before restoring
+    /// trees so they inherit the store's private permissions. After restoring,
+    /// 'turbo setup --tools-only --force' re-hashes trees and rebuilds missing
+    /// environments and links.
     Setup {
         #[usage(flatten)]
         setup_args: SetupArgs,

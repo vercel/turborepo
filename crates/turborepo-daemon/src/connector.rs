@@ -196,6 +196,20 @@ impl DaemonConnector {
         repo_root: &AbsoluteSystemPath,
         custom_turbo_json_path: &Option<AbsoluteSystemPathBuf>,
     ) -> tokio::process::Command {
+        Self::daemon_command_with_config_dirs(
+            binary_path,
+            repo_root,
+            custom_turbo_json_path,
+            turborepo_dirs::ConfigDirs::installed(),
+        )
+    }
+
+    fn daemon_command_with_config_dirs(
+        binary_path: impl AsRef<OsStr>,
+        repo_root: &AbsoluteSystemPath,
+        custom_turbo_json_path: &Option<AbsoluteSystemPathBuf>,
+        config_dirs: Option<&turborepo_dirs::ConfigDirs>,
+    ) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(binary_path);
         command
             .current_dir(repo_root.as_std_path())
@@ -204,6 +218,12 @@ impl DaemonConnector {
 
         if let Some(path) = custom_turbo_json_path {
             command.arg("--turbo-json-path").arg(path.as_str());
+        }
+
+        if let Some(config_dirs) = config_dirs {
+            for (key, value) in config_dirs.env_pairs() {
+                command.env(key, value);
+            }
         }
 
         command
@@ -805,5 +825,30 @@ mod test {
             shutdown_rx.await.is_ok(),
             "shutdown should have been received"
         )
+    }
+
+    #[test]
+    fn daemon_command_exports_resolved_config_dirs() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+        let config_dirs = turborepo_dirs::ConfigDirs::from_overrides(
+            Some("/repo/packages/app/config".to_owned()),
+            Some("/repo/packages/app/vercel".to_owned()),
+        );
+        let command = DaemonConnector::daemon_command_with_config_dirs(
+            "turbo",
+            &repo_root,
+            &None,
+            Some(&config_dirs),
+        );
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("TURBO_CONFIG_DIR_PATH"),
+            Some(OsStr::new("/repo/packages/app/config"))
+        )));
+        assert!(envs.contains(&(
+            OsStr::new("VERCEL_CONFIG_DIR_PATH"),
+            Some(OsStr::new("/repo/packages/app/vercel"))
+        )));
     }
 }

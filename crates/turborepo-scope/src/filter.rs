@@ -49,15 +49,12 @@ impl PackageInference {
 
         // Keep every package at the most specific directory containing cwd.
         // Different toolchains may contribute distinct identities at the same path.
-        let mut best_match: Option<(Vec<String>, AnchoredSystemPathBuf)> = None;
+        let mut best_match: Option<(Vec<PackageName>, AnchoredSystemPathBuf)> = None;
 
         for (graph_name, package_path) in pkg_graph.package_scope_directories() {
             if !pkg_graph.is_real_package(&graph_name) {
                 continue;
             }
-            let PackageName::Other(package_name) = graph_name else {
-                continue;
-            };
             let pkg_path = turbo_root.resolve(package_path);
 
             // Check if the inference path is inside this package (pkg_path is a prefix of
@@ -75,16 +72,25 @@ impl PackageInference {
                 };
 
                 if is_better_match {
-                    best_match = Some((vec![package_name], package_path.to_owned()));
+                    best_match = Some((vec![graph_name], package_path.to_owned()));
                 } else if let Some((names, directory)) = &mut best_match
                     && &**directory == package_path
                 {
-                    names.push(package_name);
+                    names.push(graph_name);
                 }
             }
         }
 
-        if let Some((mut package_names, directory_root)) = best_match {
+        if let Some((packages, directory_root)) = best_match {
+            // Inference selects identities, not every package sharing a bare name.
+            let mut package_names = packages
+                .iter()
+                .filter_map(|package| {
+                    pkg_graph
+                        .package_selectors(package)
+                        .map(|(_, qualified)| qualified)
+                })
+                .collect::<Vec<_>>();
             // Selector expansion must not depend on contributor discovery order.
             package_names.sort();
             return Self {
@@ -234,12 +240,20 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         });
 
         if let Some(affected_sel) = affected_selector {
+            let affected_pkgs = self.filter_graph(vec![affected_sel])?;
+
             if selectors.is_empty() {
-                let packages = self.get_filtered_packages(vec![affected_sel])?;
+                if self.inference.is_none() {
+                    return Ok((affected_pkgs, mode));
+                }
+
+                let inferred_pkgs = self.get_filtered_packages(vec![])?;
+                let packages = affected_pkgs
+                    .into_iter()
+                    .filter(|(name, _)| inferred_pkgs.contains_key(name))
+                    .collect();
                 return Ok((packages, mode));
             }
-
-            let affected_pkgs = self.get_filtered_packages(vec![affected_sel])?;
 
             // Explicit include/exclude ordering that mirrors task_filter.rs:
             //   (filter_includes ∩ affected) - filter_excludes
@@ -616,7 +630,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
 
         // if we have a filter, use it to filter the entry packages
         let filtered_entry_packages = if !selector.name_pattern.is_empty() {
-            match_package_names(&selector.name_pattern, &self.all_packages(), entry_packages)?
+            self.match_package_names(&selector.name_pattern, entry_packages)?
         } else {
             entry_packages
         };
@@ -770,9 +784,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     .collect();
                 selector_valid = true;
             }
-            let all_packages = self.all_packages();
-            entry_packages =
-                match_package_names(&selector.name_pattern, &all_packages, entry_packages)?;
+            entry_packages = self.match_package_names(&selector.name_pattern, entry_packages)?;
         }
 
         // if neither a name pattern, parent dir, or from ref is provided, then
@@ -811,34 +823,28 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             .chain(self.pkg_graph.aggregate_scope_names())
             .map(|name| PackageName::Other(name.to_string()))
     }
-}
 
-/// match the provided name pattern against the provided set of packages
-/// and return the set of packages that match the pattern
-///
-/// the pattern is normalized, replacing `\*` with `.*`
-fn match_package_names(
-    name_pattern: &str,
-    all_packages: &HashSet<PackageName>,
-    mut packages: HashMap<PackageName, PackageInclusionReason>,
-) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-    let matcher = SimpleGlob::new(name_pattern)?;
-    let matched_packages = all_packages
-        .iter()
-        .filter(|e| matcher.is_match(e.as_ref()))
-        .cloned()
-        .collect::<HashSet<_>>();
-
-    // If the pattern was an exact name and it matched no packages, then error
-    if matcher.is_exact() && matched_packages.is_empty() {
-        return Err(ResolutionError::NoPackagesMatchedWithName(
-            name_pattern.to_owned(),
-        ));
+    fn match_package_names(
+        &self,
+        name_pattern: &str,
+        mut packages: HashMap<PackageName, PackageInclusionReason>,
+    ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
+        let matcher = SimpleGlob::new(name_pattern)?;
+        // Validate against the whole graph, not just the directory/Git range.
+        if matcher.is_exact()
+            && self
+                .pkg_graph
+                .resolve_package_selector(name_pattern)
+                .is_empty()
+        {
+            return Err(ResolutionError::NoPackagesMatchedWithName(
+                name_pattern.to_owned(),
+            ));
+        }
+        let matches = matcher.package_matcher(self.pkg_graph);
+        packages.retain(|package, _| matches(package));
+        Ok(packages)
     }
-
-    packages.retain(|pkg, _| matched_packages.contains(pkg));
-
-    Ok(packages)
 }
 
 /// Errors that can occur during scope resolution.
@@ -969,7 +975,6 @@ mod test {
                 Ok(DiscoveredPackages::new(
                     vec![DiscoveredPackage::aggregate(
                         "cargo-workspace".to_string(),
-                        PackageJson::default(),
                         self.definition_path.clone(),
                     )],
                     vec![WorkspaceRoot::new("cargo", root)],
@@ -1977,7 +1982,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some("consumer".to_string()),
-                            PackageJson::default(),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
                         .with_native_relationships(consumer_relationships),
@@ -1992,7 +1996,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some(name.to_string()),
-                            PackageJson::default(),
                             root.join_components(&["apps", "shared", manifest]),
                         )
                         .with_native_relationships(vec![
@@ -2009,6 +2012,67 @@ mod test {
         }
         let graph = builder.build().await.unwrap();
         (tempdir, root, graph)
+    }
+
+    #[tokio::test]
+    async fn package_filters_match_bare_and_toolchain_qualified_names() {
+        let (_tempdir, root, graph) = make_colocated_graph(&[
+            (ToolchainId::RUST, "child", "Cargo.toml"),
+            (ToolchainId::GO, "child", "go.mod"),
+            (ToolchainId::PYTHON, "unique", "pyproject.toml"),
+        ])
+        .await;
+        let resolver = FilterResolver::new_with_change_detector(
+            &graph,
+            &root,
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        for (pattern, expected) in [
+            ("child", &["javascript:child", "rust:child", "go:child"][..]),
+            ("chi*", &["javascript:child", "rust:child", "go:child"]),
+            ("rust:child", &["rust:child"]),
+            ("go:*", &["go:child"]),
+            ("python:unique", &["unique"]),
+            ("python:*", &["unique"]),
+            ("javascript:child", &["javascript:child"]),
+            ("javascript:@repo/js", &["@repo/js"]),
+            (
+                "javascript:*",
+                &[
+                    "apps",
+                    "javascript:child",
+                    "@repo/js",
+                    "unrelated",
+                    "native-dep",
+                ],
+            ),
+            ("rust*", &[]),
+        ] {
+            let (selected, _) = resolver.resolve(&None, &[pattern.to_string()]).unwrap();
+            assert_eq!(
+                selected.into_keys().collect::<HashSet<_>>(),
+                expected.iter().copied().map(PackageName::from).collect(),
+                "{pattern}"
+            );
+        }
+
+        let inference = PackageInference::calculate(
+            &root,
+            &AnchoredSystemPathBuf::from_raw("apps/shared/child").unwrap(),
+            &graph,
+        );
+        let inferred = FilterResolver::new_with_change_detector(
+            &graph,
+            &root,
+            Some(inference),
+            TestChangeDetector::new(&[]),
+        );
+        let (selected, _) = inferred.resolve(&None, &[]).unwrap();
+        assert_eq!(
+            selected.into_keys().collect::<Vec<_>>(),
+            [PackageName::from("javascript:child")]
+        );
     }
 
     #[tokio::test]
@@ -2195,10 +2259,7 @@ mod test {
         );
 
         let (selected, _) = resolver
-            .resolve(
-                &Some((Some("main".to_string()), None)),
-                &["!@repo/js".to_string()],
-            )
+            .resolve(&None, &["...[main]".to_string(), "!@repo/js".to_string()])
             .unwrap();
         assert_eq!(
             selected.into_keys().collect::<HashSet<_>>(),
@@ -2294,7 +2355,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["backend".to_string()],
+            vec!["javascript:backend".to_string()],
             "Expected to infer 'backend' package"
         );
         assert_eq!(
@@ -2308,7 +2369,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["backend".to_string()],
+            vec!["javascript:backend".to_string()],
             "Expected to infer 'backend' package from subdirectory"
         );
         assert_eq!(
@@ -2335,7 +2396,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["ui".to_string()],
+            vec!["javascript:ui".to_string()],
             "Expected to infer the deepest package 'ui'"
         );
         assert_eq!(
@@ -2349,7 +2410,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["web".to_string()],
+            vec!["javascript:web".to_string()],
             "Expected to infer 'web' package"
         );
         assert_eq!(
@@ -2822,6 +2883,128 @@ mod test {
                 PackageName::from("project-5"),
                 PackageName::from("project-0"),
             ])
+        );
+    }
+
+    fn resolve_affected_with_inference(
+        inference_path: &str,
+        patterns: &[&str],
+        changed: &[(&str, Option<&str>, &[&str])],
+    ) -> HashMap<PackageName, PackageInclusionReason> {
+        let (_tempdir, base_resolver) = make_project(
+            &[
+                ("packages/project-0", "packages/project-1"),
+                ("packages/project-0", "project-5"),
+            ],
+            &["project-3"],
+            None,
+            TestChangeDetector::new(changed),
+        );
+        let inference = PackageInference::calculate(
+            base_resolver.turbo_root,
+            &AnchoredSystemPathBuf::from_raw(inference_path).unwrap(),
+            base_resolver.pkg_graph,
+        );
+        let resolver = FilterResolver::new_with_change_detector(
+            base_resolver.pkg_graph,
+            base_resolver.turbo_root,
+            Some(inference),
+            TestChangeDetector::new(changed),
+        );
+        let affected = Some((Some("main".to_string()), None));
+        let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
+        let (pkgs, _) = resolver.resolve(&affected, &patterns).unwrap();
+        pkgs
+    }
+
+    #[test]
+    fn affected_from_dependent_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &[],
+            &[("main", None, &["project-5"])],
+        );
+        assert_eq!(
+            pkgs.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-0")])
+        );
+        assert_eq!(
+            pkgs.get(&PackageName::from("project-0")),
+            Some(&PackageInclusionReason::DependencyChanged {
+                dependency: PackageName::from("project-5"),
+            })
+        );
+    }
+
+    #[test]
+    fn affected_from_non_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages",
+            &[],
+            &[("main", None, &["project-5", "project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-0")])
+        );
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &["project-3"],
+            &[("main", None, &["project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-3")])
+        );
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_non_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages",
+            &["project-3"],
+            &[("main", None, &["project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-3")])
+        );
+    }
+
+    #[test]
+    fn affected_with_exclude_filter_from_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &["!project-0"],
+            &[("main", None, &["project-5"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-5")])
+        );
+    }
+
+    #[test]
+    fn affected_from_unaffected_package_subdirectory_is_empty() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &[],
+            &[("main", None, &["project-3"])],
+        );
+        assert!(pkgs.is_empty(), "expected empty, got {pkgs:?}");
+    }
+
+    #[test]
+    fn affected_from_changed_dependency_package_subdirectory_stays_scoped() {
+        let pkgs =
+            resolve_affected_with_inference("project-5", &[], &[("main", None, &["project-5"])]);
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-5")])
         );
     }
 }

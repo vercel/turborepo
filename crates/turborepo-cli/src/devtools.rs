@@ -14,16 +14,20 @@ use turborepo_devtools::{
 use turborepo_engine::{EngineBuilder, TaskNode as EngineTaskNode};
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
-use turborepo_repository::package_graph::{PackageGraph, PackageGraphBuilder, PackageName};
+use turborepo_repository::{
+    package_graph::{PackageGraph, PackageGraphBuilder, PackageName},
+    toolchain::ProbeEnv,
+};
 use turborepo_run::engine_loader::EngineTurboJsonLoader;
 use turborepo_run_opts::Opts;
+use turborepo_style::ColorConfig;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::TurboJsonReader;
-use turborepo_ui::ColorConfig;
 
 use crate::{
     Args,
     commands::{CommandBase, managed},
+    env::Env,
 };
 
 /// Task graph builder that uses the proper `EngineBuilder` logic.
@@ -34,36 +38,37 @@ use crate::{
 pub struct ProperTaskGraphBuilder {
     repo_root: AbsoluteSystemPathBuf,
     args: Args,
+    env: Env,
     /// The identity of the managed tools activated for turbo's probes.
     managed: Option<String>,
 }
 
 impl ProperTaskGraphBuilder {
     /// Create a new proper task graph builder
-    pub fn new(repo_root: AbsoluteSystemPathBuf, args: Args) -> Self {
+    pub fn new(repo_root: AbsoluteSystemPathBuf, args: Args, env: Env) -> Self {
         Self {
             repo_root,
             args,
+            env,
             managed: None,
         }
     }
 
-    /// Activates managed tools for turbo's own probes before the first build,
+    /// Selects managed tools for turbo's own probes before the first build,
     /// like `turbo run`. Invalid configuration is left to that build.
     pub fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
         let Ok(opts) = self.resolve_opts() else {
             return Ok(());
         };
-        let managed = managed::activate_for_discovery(&self.base(opts))?;
+        let managed = managed::select_for_discovery(&self.base(opts))?;
         self.managed = managed.map(|tools| tools.snapshot().fingerprint().to_owned());
         Ok(())
     }
 
     /// Reselects managed tools for every build like a new command, so drift
-    /// fails with `turbo setup` guidance instead of probing other tools. The
-    /// probes were activated once at startup, so a different selection needs
-    /// a restart.
-    fn reselect_managed(&self, opts: &Opts) -> Result<(), TaskGraphError> {
+    /// fails with `turbo setup` guidance instead of probing other tools. A
+    /// different selection still asks for a restart, matching `turbo watch`.
+    fn reselect_managed(&self, opts: &Opts) -> Result<ProbeEnv, TaskGraphError> {
         let current = managed::select_for_discovery(&self.base(opts.clone()))
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         if current.as_ref().map(|tools| tools.snapshot().fingerprint()) != self.managed.as_deref() {
@@ -73,7 +78,10 @@ impl ProperTaskGraphBuilder {
                     .into(),
             ));
         }
-        Ok(())
+        match current {
+            Some(tools) => tools.probe_env().map_err(TaskGraphError::BuildError),
+            None => Ok(ProbeEnv::default()),
+        }
     }
 
     fn base(&self, opts: Opts) -> CommandBase {
@@ -82,11 +90,12 @@ impl ProperTaskGraphBuilder {
             self.repo_root.clone(),
             crate::get_version(),
             ColorConfig::new(true),
+            self.env.clone(),
         )
     }
 
     fn resolve_opts(&self) -> Result<Opts, TaskGraphError> {
-        let config = CommandBase::load_config(&self.repo_root, &self.args)
+        let config = CommandBase::load_config(&self.repo_root, &self.args, &self.env)
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         let root_turbo_json_path = config
             .root_turbo_json_path(&self.repo_root)
@@ -103,8 +112,12 @@ impl ProperTaskGraphBuilder {
     }
 
     /// Build the package graph for the repository
-    async fn build_package_graph(&self, opts: &Opts) -> Result<PackageGraph, TaskGraphError> {
-        let features = RepositoryGraphFeatures::new(&opts.future_flags);
+    async fn build_package_graph(
+        &self,
+        opts: &Opts,
+        probe_env: ProbeEnv,
+    ) -> Result<PackageGraph, TaskGraphError> {
+        let features = RepositoryGraphFeatures::new(&opts.future_flags).with_probe_env(probe_env);
         let root_package_json = features
             .load_root_package_json(&self.repo_root)
             .map_err(|e| TaskGraphError::BuildError(format!("Failed to load package.json: {e}")))?;
@@ -265,8 +278,8 @@ impl ProperTaskGraphBuilder {
 
     async fn build_graph_data(&self) -> Result<GraphData, TaskGraphError> {
         let opts = self.resolve_opts()?;
-        self.reselect_managed(&opts)?;
-        let pkg_graph = self.build_package_graph(&opts).await?;
+        let probe_env = self.reselect_managed(&opts)?;
+        let pkg_graph = self.build_package_graph(&opts, probe_env).await?;
         let package_graph = package_graph_to_data(&pkg_graph);
         let task_graph = self.build_engine_task_graph(&pkg_graph, &opts)?;
         Ok(GraphData {
@@ -292,7 +305,7 @@ mod tests {
     use turborepo_devtools::RepositoryGraphBuilder;
 
     use super::ProperTaskGraphBuilder;
-    use crate::Args;
+    use crate::{Args, Env};
 
     fn setup_cargo(root: &AbsoluteSystemPathBuf) {
         root.join_components(&["crates", "rust-app", "src"])
@@ -327,7 +340,7 @@ mod tests {
                 .collect(),
         )
         .expect("parse devtools arguments");
-        ProperTaskGraphBuilder::new(root.clone(), args)
+        ProperTaskGraphBuilder::new(root.clone(), args, Env::capture())
     }
 
     fn builder_with_config(
@@ -341,7 +354,7 @@ mod tests {
             OsString::from("--no-open"),
         ])
         .expect("parse devtools arguments");
-        ProperTaskGraphBuilder::new(root.clone(), args)
+        ProperTaskGraphBuilder::new(root.clone(), args, Env::capture())
     }
 
     fn setup_javascript(root: &AbsoluteSystemPathBuf) {

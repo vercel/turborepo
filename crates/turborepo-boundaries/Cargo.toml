@@ -8,12 +8,10 @@ license = "MIT"
 workspace = true
 
 [dependencies]
-biome_deserialize = { workspace = true }
-biome_deserialize_macros = { workspace = true }
 biome_diagnostics = { workspace = true }
 camino = "1.1.4"
 globwalk = { path = "../turborepo-globwalk" }
-ignore = "0.4.24"
+ignore = "0.4.32"
 indicatif = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 oxc_allocator = { workspace = true }
@@ -22,11 +20,8 @@ oxc_parser = { workspace = true }
 oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
 rayon = "1"
-schemars = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-ts-rs = { workspace = true }
 turbo-trace = { workspace = true }
 turbopath = { workspace = true }
 turborepo-errors = { workspace = true }
@@ -35,7 +30,8 @@ turborepo-log = { workspace = true }
 turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository" }
 turborepo-stdio = { workspace = true }
-turborepo-ui = { workspace = true }
+turborepo-style = { workspace = true }
+turborepo-turbo-json = { workspace = true }
 unrs_resolver = { workspace = true }
 
 [dev-dependencies]

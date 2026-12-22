@@ -14,7 +14,7 @@ use std::{
 
 use turborepo_trace_tasks::{
     Options, discover,
-    registry::{RecognizeCx, registry},
+    registry::{Budget, RecognizeCx, registry},
     shell,
     sources::Workspace,
     spec::TaskSpec,
@@ -60,6 +60,8 @@ fn family(name: &str) -> String {
             env: &env,
             task_name: None,
             scripts: &scripts,
+            depth: 0,
+            budget: &Budget::default(),
         };
         let mut recs = Vec::new();
         for c in &parsed.commands {

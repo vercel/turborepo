@@ -5,7 +5,7 @@ use crate::{
     change::{AffectedOptions, ChangeKind, ChangeSet, Policy, Verdict},
     mem::{EdgeSpec, GraphBuilder, MemGraph},
     view::Span,
-    vocab::RefKind,
+    vocab::{RefFlags, RefKind},
 };
 
 #[derive(Default)]
@@ -663,6 +663,19 @@ fn only_transpiling_test_runners_prune() {
     assert!(run(&g, &ids, &src, "a.ts", Some(&["y"]), &[]).0.is_empty());
     let (g, ids, src) = ts_jest("{ \"globals\": { \"ts-jest\": { \"isolatedModules\": true } } }");
     assert!(run(&g, &ids, &src, "a.ts", Some(&["y"]), &[]).0.is_empty());
+    // Commented options are not effective. An unrelated setting is not either.
+    // ts-jest type-checks, so the unused export still selects the test.
+    for cfg in [
+        "// isolatedModules: true\n// diagnostics: false\nmodule.exports = { preset: 'ts-jest' }",
+        "module.exports = { note: 'isolatedModules: true', other: { diagnostics: false } }",
+    ] {
+        let (g, ids, src) = ts_jest(cfg);
+        assert_eq!(
+            run(&g, &ids, &src, "a.ts", Some(&["y"]), &[]).0,
+            ["t.test.ts"],
+            "{cfg}"
+        );
+    }
 
     // Unknown transforms may type-check.
     let mut fx = barrel_fixture(Some(&["x"]));
@@ -812,8 +825,81 @@ fn helpers() {
     assert_eq!(package_of("@swc/jest/x"), "@swc/jest");
     assert_eq!(package_of("babel-jest"), "babel-jest");
     assert_eq!(package_of("ts-jest/legacy"), "ts-jest");
-    assert!(diagnostics_off("{ 'diagnostics' : false }"));
-    assert!(!diagnostics_off("{ diagnostics: { warnOnly: true } }"));
-    assert!(is_type_test("src/a.test-d.ts"));
-    assert!(!is_type_test("src/a.test.ts"));
+    assert_eq!(
+        super::ts_jest_options(
+            "module.exports = { globals: { 'ts-jest': { diagnostics: false } } }"
+        ),
+        Some((false, true))
+    );
+    assert_eq!(
+        super::ts_jest_options(
+            "module.exports = { globals: { 'ts-jest': { diagnostics: { warnOnly: true } } } }"
+        ),
+        Some((false, false))
+    );
+    assert_eq!(
+        super::ts_jest_options("// diagnostics: false\nmodule.exports = { preset: 'ts-jest' }"),
+        Some((false, false))
+    );
+    assert_eq!(
+        super::vitest_typechecks(
+            "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { \
+             include: ['src/**/*.test.ts'] } });\n"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        super::vitest_typechecks(
+            "export default defineConfig({ test: { typecheck: { enabled: true } } });\n"
+        ),
+        Some(true)
+    );
+    assert!(super::is_type_test("src/a.test-d.ts"));
+    assert!(!super::is_type_test("src/a.test.ts"));
+}
+
+#[test]
+fn a_typescript_jest_config_keeps_a_local_type_import() {
+    // babel-jest transpiles the test. jest.config.ts is loaded by another loader
+    // and imports a local type. That edge is not erased with the test's imports.
+    let mut fx = Fx::new();
+    fx.import("t.test.ts", "lib.ts", Some(&["x"]));
+    let cfg = fx.node("jest.config.ts");
+    let types = fx.node("cfg-types.ts");
+    fx.b.add_edge(
+        cfg,
+        EdgeSpec::new(Some(types), RefKind::Import)
+            .specifier("./cfg-types.ts")
+            .flags(RefFlags::TYPE_ONLY),
+    );
+    fx.edge(
+        "t.test.ts",
+        "jest.config.ts",
+        RefKind::Require,
+        "jest:config jest.config.ts",
+        0,
+    );
+    fx.src.texts.insert(
+        "jest.config.ts".into(),
+        "import type { C } from './cfg-types';\nexport default {};\n".into(),
+    );
+    let (g, ids, src) = fx.build();
+    let engine = Engine::new(&g);
+    let mut entries = NodeSet::new(g.node_count());
+    entries.insert(ids["t.test.ts"]);
+    let mut cs = ChangeSet::new();
+    cs.push(ChangeKind::Modified, "cfg-types.ts");
+    let mut barrels = Barrels::new(Vec::new(), &src);
+    barrels.runtime_entries = true;
+    let (r, _) = engine.affected_with(
+        &cs,
+        &entries,
+        &AffectedOptions::default().policy(Policy::Ignore),
+        Some(&barrels),
+    );
+    let aff: Vec<&str> = r
+        .with_verdict(Verdict::Affected)
+        .map(|e| g.path(e.entry))
+        .collect();
+    assert_eq!(aff, ["t.test.ts"]);
 }

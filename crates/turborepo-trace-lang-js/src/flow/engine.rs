@@ -1,6 +1,10 @@
 //! The abstract evaluator: expressions, bindings, calls.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{AstNodes, NodeId, Scoping, SymbolId};
@@ -13,7 +17,7 @@ use super::{
     value::{ArrV, Builtin, FnRef, ImportRef, MAX_ITEMS, ObjV, Trust, V, join},
 };
 use crate::extract::{
-    evaluator::{self, Anchor, Func, JsVal, Obj, Scope},
+    evaluator::{self, Anchor, Func, JsVal, MAX_STR, Obj, Scope},
     origin::{self, Tag},
 };
 
@@ -33,6 +37,11 @@ const MAX_CALL_SITES: usize = 64;
 const MAX_COMBOS: usize = 64;
 /// Passes over a binding whose definition refers to itself.
 const MAX_PASSES: usize = 3;
+/// Whole-file mutation-fact and reference-scan budget. Exhaustion falls back
+/// to "anything may be written" / "not a literal binding".
+const FACT_BUDGET: u32 = 1_000_000;
+/// Bytes of flow output (memoized values and site results) one file may retain.
+const FILE_OUT_BYTES: usize = 8 << 20;
 
 /// A binding being evaluated.
 struct Busy<'a> {
@@ -121,6 +130,7 @@ pub(crate) struct Engine<'a, 's> {
     no_consts: HashMap<&'a str, (JsVal, bool)>,
     site_steps: u32,
     file_steps: u32,
+    total_steps: u64,
     depth: u32,
     memo: HashMap<SymbolId, V<'a>>,
     busy: Vec<Busy<'a>>,
@@ -144,6 +154,12 @@ pub(crate) struct Engine<'a, 's> {
     pub(super) env: super::env::EnvState,
     /// Symbolic mode ([`super::sym`]): the expression nodes of the file.
     pub(super) sym: Option<SymState<'a>>,
+    /// [`Engine::literal_binding`], once per symbol.
+    pub(super) literal_eligible: RefCell<HashMap<SymbolId, bool>>,
+    /// Remaining whole-file fact and reference-scan work.
+    fact_left: Cell<u32>,
+    /// Remaining bytes that may be cloned into memoized values or site results.
+    out_left: Cell<usize>,
     /// What the tests around a use say about a binding ([`super::guard`]).
     pub(super) guards: super::guard::Guards<'a>,
 }
@@ -163,6 +179,7 @@ impl<'a, 's> Engine<'a, 's> {
             no_consts: HashMap::new(),
             site_steps: 0,
             file_steps: FILE_STEPS,
+            total_steps: 0,
             depth: 0,
             memo: HashMap::new(),
             busy: Vec::new(),
@@ -179,7 +196,33 @@ impl<'a, 's> Engine<'a, 's> {
             env: super::env::EnvState::default(),
             sym: None,
             guards: super::guard::Guards::default(),
+            literal_eligible: RefCell::new(HashMap::new()),
+            fact_left: Cell::new(FACT_BUDGET),
+            out_left: Cell::new(FILE_OUT_BYTES),
         }
+    }
+
+    /// Charges whole-file mutation-fact or reference-scan work.
+    pub(super) fn charge_facts(&self, n: u32) -> bool {
+        let left = self.fact_left.get();
+        if left < n {
+            self.fact_left.set(0);
+            return false;
+        }
+        self.fact_left.set(left - n);
+        true
+    }
+
+    /// Charges bytes before a clone into the memo or a site result. `false`
+    /// means the caller must keep an unknown instead of the value.
+    pub(super) fn charge_out(&self, n: usize) -> bool {
+        let left = self.out_left.get();
+        if n > left {
+            self.out_left.set(0);
+            return false;
+        }
+        self.out_left.set(left - n);
+        true
     }
 
     // ---- sites ----
@@ -203,6 +246,7 @@ impl<'a, 's> Engine<'a, 's> {
     pub(super) fn end(&mut self, budget: u32) {
         let used = budget.saturating_sub(self.site_steps);
         self.file_steps = self.file_steps.saturating_sub(used);
+        self.total_steps = self.total_steps.saturating_add(used as u64);
     }
 
     /// The value of the expression `e` of a site.
@@ -309,6 +353,12 @@ impl<'a, 's> Engine<'a, 's> {
     /// Evaluation steps used so far (of the file budget).
     pub(super) fn steps_used(&self) -> u32 {
         FILE_STEPS - self.file_steps
+    }
+
+    /// Total evaluation steps spent across all sites in this file, including
+    /// sites evaluated after `file_steps` reached zero.
+    pub(super) fn total_steps(&self) -> u64 {
+        self.total_steps
     }
 
     // ---- helpers ----
@@ -1196,7 +1246,12 @@ impl<'a, 's> Engine<'a, 's> {
         // Memoize unless the value depends on an outer binding still being evaluated or
         // on the parameters of an inlined call.
         if low >= k && !used && self.site_steps > 0 {
-            self.memo.insert(sym, v.clone());
+            if self.charge_out(v.retained_bytes()) {
+                self.memo.insert(sym, v.clone());
+            } else {
+                let name = origin::clean(self.scoping.symbol_name(sym));
+                v = V::unknown(Tag::Unknown, "", &name);
+            }
         }
         self.lowest_hit = if low < k {
             outer_low.min(low)
@@ -2718,11 +2773,20 @@ impl<'a, 's> Engine<'a, 's> {
                         V::Js(JsVal::Str(Value::Str(from))),
                         V::Js(JsVal::Str(Value::Str(to))),
                         // `$&`, `$1`, `$$` in the replacement are patterns.
-                    ) if !from.is_empty() && !to.contains('$') => V::str(if name == "replace" {
-                        s.replacen(&from, &to, 1)
-                    } else {
-                        s.replace(&from, &to)
-                    }),
+                    ) if !from.is_empty() && !to.contains('$') => {
+                        if replacement_fits(&s, &from, &to, name == "replaceAll") {
+                            V::str(if name == "replace" {
+                                s.replacen(&from, &to, 1)
+                            } else {
+                                s.replace(&from, &to)
+                            })
+                        } else {
+                            // A chain of replacements grows the string at every step
+                            // (`'a'.replaceAll('a', 'aa')` doubles it), and a step is one
+                            // eval: the result is unknown once it passes [`MAX_STR`].
+                            self.derived(&j, span)
+                        }
+                    }
                     _ => self.derived(&j, span),
                 }
             }
@@ -3203,6 +3267,27 @@ fn always_truthy(v: &V<'_>) -> bool {
         V::Object(_) | V::Array(_) | V::Func(_) => true,
         _ => false,
     })
+}
+
+/// Whether the string `s` stays within [`MAX_STR`] once `replace` (`all`:
+/// `replaceAll`) rewrites its `from` occurrences by `to`. Decided before
+/// anything is allocated, so that an expansion that would not fit never
+/// happens.
+fn replacement_fits(s: &str, from: &str, to: &str, all: bool) -> bool {
+    let hits = match all {
+        true => s.matches(from).count(),
+        false => usize::from(s.contains(from)),
+    };
+    let Some(gone) = hits.checked_mul(from.len()) else {
+        return false;
+    };
+    let Some(added) = hits.checked_mul(to.len()) else {
+        return false;
+    };
+    s.len()
+        .checked_sub(gone)
+        .and_then(|n| n.checked_add(added))
+        .is_some_and(|n| n <= MAX_STR)
 }
 
 /// What `String.prototype.trim` removes: ECMAScript white space and line

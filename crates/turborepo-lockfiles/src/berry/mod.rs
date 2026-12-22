@@ -15,7 +15,7 @@ use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use semver::Version;
 use serde::{
     Deserialize, Serialize,
@@ -62,6 +62,8 @@ pub enum Error {
 
 // We depend on BTree iteration being sorted for correct serialization
 type Map<K, V> = std::collections::BTreeMap<K, V>;
+
+type SharedLocator = Arc<Locator<'static>>;
 
 type CatalogMap = Map<String, Map<String, String>>;
 // See the `overrides` field of `BerryLockfile` for why overrides are grouped
@@ -126,14 +128,17 @@ impl<'de> Deserialize<'de> for BerryResolutionMap {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                let capacity = map.size_hint().unwrap_or(0);
+                let mut entries: Vec<(String, String)> = Vec::with_capacity(capacity);
+                // Selectors come from a manifest, so a scan of the entries already seen
+                // is quadratic in their count. Index them instead.
+                let mut indices: HashMap<String, usize> = HashMap::with_capacity(capacity);
                 while let Some((key, value)) = map.next_entry::<String, String>()? {
-                    if let Some((_, existing)) = entries
-                        .iter_mut()
-                        .find(|(existing_key, _)| existing_key == &key)
-                    {
-                        *existing = value;
+                    if let Some(&index) = indices.get(&key) {
+                        // A repeated selector keeps its first position and last value.
+                        entries[index].1 = value;
                     } else {
+                        indices.insert(key.clone(), entries.len());
                         entries.push((key, value));
                     }
                 }
@@ -149,7 +154,7 @@ impl<'de> Deserialize<'de> for BerryResolutionMap {
 pub struct BerryLockfile {
     // Lockfile metadata only: packages are moved into `locator_package`.
     data: LockfileData,
-    resolutions: Map<Descriptor<'static>, Locator<'static>>,
+    resolutions: Map<Descriptor<'static>, SharedLocator>,
     // Descriptors whose reference carries a `::` params section, keyed by the
     // same descriptor with the params dropped. Yarn appends them to `link:`,
     // `portal:`, `file:` and patched resolutions while a manifest declares
@@ -161,12 +166,13 @@ pub struct BerryLockfile {
     // dependency lookup without changing the lockfile descriptor we serialize.
     // Unlike `without_params`, this resolves a stripped range that is shared by
     // several parents, since the declaring package identifies the entry.
-    link_resolutions: HashMap<(Descriptor<'static>, Locator<'static>), Descriptor<'static>>,
+    // Grouped by parent locator so merged entries hash and store the parent once.
+    link_resolutions: HashMap<SharedLocator, HashMap<Descriptor<'static>, Descriptor<'static>>>,
     // A mapping from descriptors without protocols to a range with a protocol
     resolver: DescriptorResolver,
-    locator_package: Map<Locator<'static>, BerryPackage>,
+    locator_package: Map<SharedLocator, BerryPackage>,
     // Map of regular locators to patch locators that apply to them
-    patches: Map<Locator<'static>, Locator<'static>>,
+    patches: Map<SharedLocator, SharedLocator>,
     // Descriptors that come from package extensions.
     extensions: HashSet<Descriptor<'static>>,
     // Project-defined package extensions and the descriptors they inject.
@@ -183,7 +189,7 @@ pub struct BerryLockfile {
     // match. `Arc` makes the per-`subgraph` clone a refcount bump.
     overrides: Arc<OverridesByName>,
     // Map from workspace paths to package locators
-    workspace_path_to_locator: HashMap<String, Locator<'static>>,
+    workspace_path_to_locator: HashMap<String, SharedLocator>,
     // Yarn 4+ catalog support
     catalogs: Arc<CatalogMap>,
 }
@@ -286,27 +292,48 @@ impl BerryLockfile {
         let mut locator_package = Map::new();
         let mut descriptor_locator = Map::new();
         let mut without_params = Map::new();
-        let mut link_resolutions = HashMap::new();
+        let mut link_resolutions: HashMap<
+            SharedLocator,
+            HashMap<Descriptor<'static>, Descriptor<'static>>,
+        > = HashMap::new();
         let mut resolver = DescriptorResolver::default();
         let mut workspace_path_to_locator = HashMap::new();
+        let mut interned_locators: FxHashSet<SharedLocator> = FxHashSet::default();
+        let mut intern_locator = |locator: Locator<'static>| -> SharedLocator {
+            if let Some(existing) = interned_locators.get(&locator) {
+                Arc::clone(existing)
+            } else {
+                let shared = Arc::new(locator);
+                interned_locators.insert(Arc::clone(&shared));
+                shared
+            }
+        };
         // Packages move into `locator_package`, the only place they are read
         // after construction; `data` keeps just the metadata. `lockfile()`
         // rebuilds the on-disk package map from `locator_package` for encoding.
         let LockfileData { metadata, packages } = lockfile;
         for (key, package) in packages {
-            let locator = Locator::try_from(package.resolution.as_str())?.as_owned();
-            let link_parent = link_parent_locator(&locator);
+            let locator =
+                intern_locator(Locator::try_from(package.resolution.as_str())?.as_owned());
+            let link_parent = link_parent_locator(&locator).map(&mut intern_locator);
 
             if locator.patch_file().is_some() {
                 let original_locator = locator
                     .patched_locator()
-                    .ok_or_else(|| Error::PatchMissingOriginalLocator(locator.clone()))?;
-                patches.insert(original_locator.as_owned(), locator.clone());
+                    .ok_or_else(|| Error::PatchMissingOriginalLocator(locator.as_ref().clone()))?;
+                patches.insert(
+                    intern_locator(original_locator.as_owned()),
+                    Arc::clone(&locator),
+                );
             }
 
             if let Some(path) = locator.reference.strip_prefix("workspace:") {
-                workspace_path_to_locator.insert(path.to_string(), locator.clone());
+                workspace_path_to_locator.insert(path.to_string(), Arc::clone(&locator));
             }
+
+            let mut parent_links = link_parent
+                .as_ref()
+                .map(|parent| link_resolutions.entry(Arc::clone(parent)).or_default());
 
             for descriptor in Descriptor::from_lockfile_key(&key) {
                 let descriptor = descriptor?;
@@ -325,12 +352,13 @@ impl BerryLockfile {
                         .and_modify(|entry| *entry = None)
                         .or_insert_with(|| Some(descriptor.clone()));
                 }
-                if let (Some(parent), Some(alias)) =
-                    (link_parent.as_ref(), link_descriptor_alias(&descriptor))
-                {
-                    link_resolutions.insert((alias, parent.clone()), descriptor.clone());
+                if let (Some(links), Some(alias)) = (
+                    parent_links.as_deref_mut(),
+                    link_descriptor_alias(&descriptor),
+                ) {
+                    links.insert(alias, descriptor.clone());
                 }
-                descriptor_locator.insert(descriptor, locator.clone());
+                descriptor_locator.insert(descriptor, Arc::clone(&locator));
             }
 
             locator_package.insert(locator, package);
@@ -369,7 +397,7 @@ impl BerryLockfile {
     fn populate_extensions(&mut self) -> Result<(), Error> {
         // Only membership matters (the survivors feed the unordered
         // `extensions` set), so a fast hash is safe here.
-        let mut possible_extensions: rustc_hash::FxHashSet<_> = self
+        let mut possible_extensions: FxHashSet<_> = self
             .resolutions
             .keys()
             .filter(|descriptor| matches!(descriptor.protocol(), Some("npm")))
@@ -435,7 +463,7 @@ impl BerryLockfile {
     fn lockfile_entry(
         &self,
         descriptor: &Descriptor<'static>,
-    ) -> Option<(&Descriptor<'static>, &Locator<'static>)> {
+    ) -> Option<(&Descriptor<'static>, &SharedLocator)> {
         if let Some(entry) = self.resolutions.get_key_value(descriptor) {
             return Some(entry);
         }
@@ -449,13 +477,16 @@ impl BerryLockfile {
         &'a self,
         descriptor: &Descriptor<'static>,
         parent: &Locator,
-    ) -> Option<(&'a Descriptor<'static>, &'a Locator<'static>)> {
+    ) -> Option<(&'a Descriptor<'static>, &'a SharedLocator)> {
         if let Some(entry) = self.resolutions.get_key_value(descriptor) {
             return Some(entry);
         }
 
         if let Some(alias) = link_descriptor_alias(descriptor)
-            && let Some(scoped) = self.link_resolutions.get(&(alias, parent.as_owned()))
+            && let Some(scoped) = self
+                .link_resolutions
+                .get(parent)
+                .and_then(|links| links.get(&alias))
             && let Some(entry) = self.resolutions.get_key_value(scoped)
         {
             return Some(entry);
@@ -467,14 +498,14 @@ impl BerryLockfile {
     fn add_extension_descriptor(
         &self,
         descriptor: &Descriptor<'static>,
-        resolutions: &mut Map<Descriptor<'static>, Locator<'static>>,
+        resolutions: &mut Map<Descriptor<'static>, SharedLocator>,
     ) -> Result<(), Error> {
         let (descriptor, locator) = self
             .lockfile_entry(descriptor)
             .ok_or_else(|| Error::MissingLocator(descriptor.to_owned()))?;
-        resolutions.insert(descriptor.clone(), locator.clone());
+        resolutions.insert(descriptor.clone(), Arc::clone(locator));
 
-        let mut queue = vec![locator.clone()];
+        let mut queue = vec![Arc::clone(locator)];
         while let Some(locator) = queue.pop() {
             if let Some(package) = self.locator_package.get(&locator) {
                 for (name, range) in package.dependencies.iter().flatten() {
@@ -483,8 +514,8 @@ impl BerryLockfile {
                             self.lockfile_entry_from(&dependency, &locator)
                         && !resolutions.contains_key(dependency)
                     {
-                        resolutions.insert(dependency.clone(), dependency_locator.clone());
-                        queue.push(dependency_locator.clone());
+                        resolutions.insert(dependency.clone(), Arc::clone(dependency_locator));
+                        queue.push(Arc::clone(dependency_locator));
                     }
                 }
             }
@@ -493,16 +524,31 @@ impl BerryLockfile {
         Ok(())
     }
 
-    // Helper function for inverting the resolution map
-    fn locator_to_descriptors(&self) -> HashMap<&Locator<'static>, HashSet<&Descriptor<'static>>> {
-        let mut reverse_lookup: HashMap<&Locator, HashSet<&Descriptor>> =
-            HashMap::with_capacity(self.locator_package.len());
+    // Helper function for inverting the resolution map.
+    // Groups by shared `Arc` pointer first so merged entries with many
+    // descriptors hash a long locator once per allocation rather than once
+    // per descriptor, then merges by value so equal locators always collapse.
+    fn locator_to_descriptors(&self) -> HashMap<&Locator<'static>, Vec<&Descriptor<'static>>> {
+        let mut by_ptr: FxHashMap<
+            *const Locator<'static>,
+            (&Locator<'static>, Vec<&Descriptor<'static>>),
+        > = FxHashMap::with_capacity_and_hasher(self.locator_package.len(), Default::default());
 
         for (descriptor, locator) in &self.resolutions {
+            by_ptr
+                .entry(Arc::as_ptr(locator))
+                .or_insert_with(|| (locator.as_ref(), Vec::new()))
+                .1
+                .push(descriptor);
+        }
+
+        let mut reverse_lookup: HashMap<&Locator<'static>, Vec<&Descriptor<'static>>> =
+            HashMap::with_capacity(by_ptr.len());
+        for (_, (locator, descriptors)) in by_ptr {
             reverse_lookup
                 .entry(locator)
                 .or_default()
-                .insert(descriptor);
+                .extend(descriptors);
         }
 
         reverse_lookup
@@ -568,46 +614,50 @@ impl BerryLockfile {
                     let (descriptor, dep_locator) = self
                         .lockfile_entry_from(&dependency, locator)
                         .ok_or_else(|| Error::MissingLocator(dependency.clone().into_owned()))?;
-                    resolutions.insert(descriptor.clone(), dep_locator.clone());
+                    resolutions.insert(descriptor.clone(), Arc::clone(dep_locator));
                 }
 
                 // Included workspaces will always have their locator listed as a descriptor.
                 // All other descriptors should show up in the other workspace package
                 // dependencies.
-                resolutions.insert(Descriptor::from(locator.clone()), locator.clone());
+                resolutions.insert(
+                    Descriptor::from(locator.as_ref().clone()),
+                    Arc::clone(locator),
+                );
             }
         }
 
         for key in packages {
-            let locator = Locator::try_from(key.as_str())?;
+            let locator = Locator::try_from(key.as_str())?.as_owned();
 
-            let package = self
+            let (shared_locator, package) = self
                 .locator_package
-                .get(&locator)
-                .cloned()
-                .ok_or_else(|| Error::MissingPackageForLocator(locator.as_owned()))?;
+                .get_key_value(&locator)
+                .ok_or(Error::MissingPackageForLocator(locator))?;
 
             for (name, range) in package.dependencies.iter().flatten() {
-                let dependency = self.resolve_dependency(&locator, name, range.as_ref())?;
+                let dependency = self.resolve_dependency(shared_locator, name, range.as_ref())?;
                 let (descriptor, dep_locator) = self
-                    .lockfile_entry_from(&dependency, &locator)
+                    .lockfile_entry_from(&dependency, shared_locator)
                     .ok_or_else(|| Error::MissingLocator(dependency.clone().into_owned()))?;
-                resolutions.insert(descriptor.clone(), dep_locator.clone());
+                resolutions.insert(descriptor.clone(), Arc::clone(dep_locator));
             }
 
             // If the package has an associated patch we include it in the subgraph
-            if let Some(patch_locator) = self.patches.get(&locator) {
-                patches.insert(locator.as_owned(), patch_locator.clone());
+            if let Some(patch_locator) = self.patches.get(shared_locator) {
+                patches.insert(Arc::clone(shared_locator), Arc::clone(patch_locator));
             }
 
             // Yarn 4 allows workspaces to depend directly on patched dependencies instead
             // of using resolutions. This results in the patched dependency appearing in the
             // closure instead of the original.
-            if locator.patch_file().is_some()
-                && let Some((original, _)) =
-                    self.patches.iter().find(|(_, patch)| patch == &&locator)
+            if shared_locator.patch_file().is_some()
+                && let Some((original, _)) = self
+                    .patches
+                    .iter()
+                    .find(|(_, patch)| *patch == shared_locator)
             {
-                patches.insert(original.as_owned(), locator.as_owned());
+                patches.insert(Arc::clone(original), Arc::clone(shared_locator));
                 // We include the patched dependency resolution
                 let Locator { ident, reference } = original.as_owned();
                 resolutions.insert(
@@ -615,15 +665,15 @@ impl BerryLockfile {
                         ident,
                         range: reference,
                     },
-                    original.as_owned(),
+                    Arc::clone(original),
                 );
             }
         }
 
         for patch in patches.values() {
             let patch_descriptors = reverse_lookup
-                .get(patch)
-                .ok_or_else(|| Error::MissingDescriptorsForPatchLocator(patch.clone()))?;
+                .get(patch.as_ref())
+                .ok_or_else(|| Error::MissingDescriptorsForPatchLocator(patch.as_ref().clone()))?;
 
             // For each patch descriptor we extract the primary descriptor that each patch
             // descriptor targets and check if that descriptor is present in the
@@ -632,7 +682,7 @@ impl BerryLockfile {
                 let version = patch_descriptor.primary_version().ok_or_else(|| {
                     Error::InvalidPatchDescriptor {
                         descriptor: Box::new((*patch_descriptor).clone()),
-                        locator: Box::new(patch.clone()),
+                        locator: Box::new(patch.as_ref().clone()),
                     }
                 })?;
                 let primary_descriptor = Descriptor {
@@ -641,7 +691,7 @@ impl BerryLockfile {
                 };
 
                 if resolutions.contains_key(&primary_descriptor) {
-                    resolutions.insert((*patch_descriptor).clone(), patch.clone());
+                    resolutions.insert((*patch_descriptor).clone(), Arc::clone(patch));
                 }
             }
         }
@@ -659,16 +709,17 @@ impl BerryLockfile {
             let mut reachable_locators = Vec::new();
             for key in packages {
                 if let Ok(package_locator) = Locator::try_from(key.as_str())
-                    && let Some(package) = self.locator_package.get(&package_locator)
+                    && let Some((shared_locator, package)) =
+                        self.locator_package.get_key_value(&package_locator)
                 {
-                    reachable_locators.push(package_locator.clone());
-                    package_names.insert(package_locator.ident.to_string());
+                    reachable_locators.push(shared_locator.as_ref());
+                    package_names.insert(shared_locator.ident.to_string());
                     for (name, _) in package.dependencies.iter().flatten() {
                         dependency_names.insert(name.as_str());
                     }
                     for (name, range) in package.peer_dependencies.iter().flatten() {
                         peer_descriptors.insert(self.resolve_dependency(
-                            &package_locator,
+                            shared_locator,
                             name,
                             range,
                         )?);
@@ -682,7 +733,7 @@ impl BerryLockfile {
                     .chain(iter::once("."))
                     .any(|path| package_locator.is_workspace_path(path))
                 {
-                    reachable_locators.push(package_locator.clone());
+                    reachable_locators.push(package_locator.as_ref());
                     for (name, _) in package.dependencies.iter().flatten() {
                         dependency_names.insert(name.as_str());
                     }
@@ -709,7 +760,7 @@ impl BerryLockfile {
                         locator.ident == selector.ident
                             && self
                                 .locator_package
-                                .get(locator)
+                                .get(*locator)
                                 .and_then(|package| {
                                     node_semver::Version::parse(&package.version).ok()
                                 })
@@ -837,23 +888,31 @@ impl BerryLockfile {
     /// Every locator [`BerryLockfile::locator_for_workspace_path`] can return
     /// for some workspace path (possibly with repeats).
     fn workspace_locators(&self) -> impl Iterator<Item = &Locator<'static>> {
-        self.workspace_path_to_locator.values().chain(
-            self.locator_package
-                .keys()
-                .filter(|locator| locator.reference.starts_with("workspace:")),
-        )
+        self.workspace_path_to_locator
+            .values()
+            .map(Arc::as_ref)
+            .chain(
+                self.locator_package
+                    .keys()
+                    .map(Arc::as_ref)
+                    .filter(|locator| locator.reference.starts_with("workspace:")),
+            )
     }
 
     fn locator_for_workspace_path(&self, workspace_path: &str) -> Option<&Locator<'_>> {
         self.workspace_path_to_locator
             .get(workspace_path)
+            .map(Arc::as_ref)
             .or_else(|| {
                 // This is an inefficient fallback we use in case our old logic was catching
                 // edge cases that the eager approach misses.
-                self.locator_package.keys().find(|locator| {
-                    locator.reference.starts_with("workspace:")
-                        && locator.reference.ends_with(workspace_path)
-                })
+                self.locator_package
+                    .keys()
+                    .map(Arc::as_ref)
+                    .find(|locator| {
+                        locator.reference.starts_with("workspace:")
+                            && locator.reference.ends_with(workspace_path)
+                    })
             })
     }
 }
@@ -2028,6 +2087,188 @@ mod test {
         assert_eq!(
             all_catalogs.get("react18").and_then(|c| c.get("react")),
             Some(&"^18.2.0".to_string())
+        );
+    }
+
+    #[test]
+    fn test_merged_descriptors_share_locator_allocation() {
+        let descriptor_count = 1_024;
+        let key = (0..descriptor_count)
+            .map(|i| format!("pkg@npm:^1.0.{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long_ref = "x".repeat(64 * 1024);
+        let expected_key = format!("pkg@npm:1.0.0-{long_ref}");
+        let yaml = format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  dependencies:
+    pkg: "npm:^1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"{key}":
+  version: 1.0.0
+  resolution: "{expected_key}"
+  languageName: node
+  linkType: hard
+"#
+        );
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), None).unwrap();
+
+        let (package_locator, _) = lockfile
+            .locator_package
+            .get_key_value(&Locator::try_from(expected_key.as_str()).unwrap())
+            .expect("merged package locator must be present");
+
+        let mut shared_count = 0usize;
+        for locator in lockfile.resolutions.values() {
+            if locator.as_ref() == package_locator.as_ref() {
+                assert!(
+                    Arc::ptr_eq(locator, package_locator),
+                    "merged descriptors must share one locator allocation"
+                );
+                shared_count += 1;
+            }
+        }
+        assert_eq!(shared_count, descriptor_count);
+
+        let resolved = lockfile
+            .resolve_package(".", "pkg", "npm:^1.0.0")
+            .unwrap()
+            .expect("merged descriptor must resolve");
+        assert_eq!(resolved.key, expected_key);
+        assert_eq!(resolved.version, "1.0.0");
+
+        let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
+        assert!(encoded.contains("pkg@npm:^1.0.0"));
+        assert!(encoded.contains(&format!("pkg@npm:^1.0.{}", descriptor_count - 1)));
+    }
+
+    #[test]
+    fn test_merged_link_descriptors_share_parent_locator() {
+        let descriptor_count = 64;
+        let key = (0..descriptor_count)
+            .map(|i| format!("local-lib@link:./vendor/dir{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long_path = "a".repeat(16 * 1024);
+        let parent_key = format!("a@workspace:packages/{long_path}");
+        let resolution =
+            format!("local-lib@link:./vendor/dir0::locator=a%40workspace%3Apackages%2F{long_path}");
+        let yaml = format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"{parent_key}":
+  version: 0.0.0-use.local
+  resolution: "{parent_key}"
+  dependencies:
+    local-lib: "link:./vendor/dir63"
+  languageName: unknown
+  linkType: soft
+
+"{key}":
+  version: 0.0.0-use.local
+  resolution: "{resolution}"
+  languageName: node
+  linkType: soft
+"#
+        );
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), None).unwrap();
+
+        let (workspace_locator, _) = lockfile
+            .locator_package
+            .get_key_value(&Locator::try_from(parent_key.as_str()).unwrap())
+            .expect("workspace locator must be present");
+
+        assert_eq!(lockfile.link_resolutions.len(), 1);
+        let (stored_parent, aliases) = lockfile.link_resolutions.iter().next().unwrap();
+        assert!(
+            Arc::ptr_eq(stored_parent, workspace_locator),
+            "link parent locator must share the interned workspace locator"
+        );
+        assert_eq!(aliases.len(), descriptor_count);
+
+        let workspace_path = format!("packages/{long_path}");
+        let resolved = lockfile
+            .resolve_package(&workspace_path, "local-lib", "link:./vendor/dir63")
+            .unwrap()
+            .expect("merged link descriptor must resolve");
+        assert_eq!(resolved.key, resolution);
+
+        let pruned = lockfile.subgraph(&[workspace_path], &[]).unwrap();
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        assert!(encoded.contains("local-lib@link:./vendor/dir63"));
+    }
+
+    #[test]
+    fn test_duplicate_resolution_keeps_first_position_and_last_value() {
+        let manifest: BerryManifest = serde_json::from_str(
+            r#"{"resolutions":{"child":"1.0.0","root/child":"2.0.0","child":"3.0.0"}}"#,
+        )
+        .unwrap();
+
+        let resolutions = manifest
+            .resolutions
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            resolutions,
+            [
+                ("child".to_string(), "3.0.0".to_string()),
+                ("root/child".to_string(), "2.0.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_many_distinct_resolutions_are_retained_in_order() {
+        // Selectors are contributor-controlled, and deduplicating them by scanning
+        // the entries already read is quadratic in their count. Reading this many
+        // unused selectors took 44s before the entries were indexed and 0.2s
+        // after, so the bound below leaves room for a slow machine while still
+        // failing a return to the scan.
+        const COUNT: usize = 100_000;
+        let selectors = (0..COUNT)
+            .map(|index| format!(r#""package-{index}":"{index}.0.0""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"resolutions":{{{selectors}}}}}"#);
+
+        let started = std::time::Instant::now();
+        let manifest: BerryManifest = serde_json::from_str(&json).unwrap();
+        let elapsed = started.elapsed();
+
+        let resolutions = manifest
+            .resolutions
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(resolutions.len(), COUNT);
+        assert_eq!(
+            resolutions[0],
+            ("package-0".to_string(), "0.0.0".to_string())
+        );
+        assert_eq!(
+            resolutions[COUNT - 1],
+            (
+                format!("package-{}", COUNT - 1),
+                format!("{}.0.0", COUNT - 1),
+            )
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "reading {COUNT} distinct resolutions took {elapsed:?}"
         );
     }
 }

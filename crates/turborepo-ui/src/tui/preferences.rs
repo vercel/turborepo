@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use tracing::debug;
-use turbopath::AbsoluteSystemPathBuf;
+use turbopath::{AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
 const TUI_PREFERENCES_PATH_COMPONENTS: &[&str] = &[".turbo", "preferences", "tui.json"];
 
@@ -21,7 +21,7 @@ impl PreferenceLoader {
     pub fn new(repo_root: &AbsoluteSystemPathBuf) -> Self {
         let file_path = repo_root.join_components(TUI_PREFERENCES_PATH_COMPONENTS);
         let contents = file_path
-            .read_existing_to_string()
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
             .map_err(|e| debug!("error reading preferences: {e}"))
             .ok()
             .flatten();

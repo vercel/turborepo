@@ -4,19 +4,19 @@ services:
     volumes:
       - ./otel-collector.yml:/etc/otelcol-contrib/config.yaml
     ports:
-      - 1888:1888 # pprof extension
-      - 8888:8888 # Prometheus metrics exposed by the Collector
-      - 8889:8889 # Prometheus exporter metrics
-      - 13133:13133 # health_check extension
-      - 4317:4317 # OTLP gRPC receiver
-      - 55679:55679 # zpages extension
+      - "127.0.0.1:1888:1888" # pprof extension
+      - "127.0.0.1:8888:8888" # Prometheus metrics exposed by the Collector
+      - "127.0.0.1:8889:8889" # Prometheus exporter metrics
+      - "127.0.0.1:13133:13133" # health_check extension
+      - "127.0.0.1:4317:4317" # OTLP gRPC receiver
+      - "127.0.0.1:55679:55679" # zpages extension
 
   prometheus:
     image: prom/prometheus:v3.16.0
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     depends_on: [otel-collector]
 
   grafana:
@@ -29,5 +29,5 @@ services:
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_UID=turborepo-runs
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     depends_on: [prometheus]

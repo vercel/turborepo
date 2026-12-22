@@ -23,7 +23,6 @@
 #![allow(unused_features, reason = "impl_trait_in_assoc_type is actually used")]
 #![feature(impl_trait_in_assoc_type)]
 #![deny(clippy::all)]
-
 mod bump_timeout;
 mod bump_timeout_layer;
 mod client;
@@ -35,7 +34,7 @@ mod package_changes_watcher;
 mod package_discovery;
 mod server;
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 pub use client::{DaemonClient, DaemonError};
 pub use connector::{DaemonConnector, DaemonConnectorError};
@@ -47,41 +46,10 @@ pub use package_changes_watcher::RediscoveringPackageChangesWatcher;
 pub use package_discovery::DaemonPackageDiscovery;
 pub use server::{CloseReason, FileWatching, TurboGrpcService};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, PathError};
-use turborepo_repository::package_graph::{PackageName, RepositoryDiscoverySnapshot};
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum RepositoryDiscoveryError {
-    #[error("repository discovery unavailable")]
-    Unavailable,
-    #[error("repository discovery failed: {0}")]
-    InvalidState(String),
-}
-
-/// Trait for watching package changes and publishing the repository discovery
-/// generation used to classify them.
-pub trait PackageChangesWatcher: Send + Sync {
-    /// Get a receiver for package change events.
-    fn package_changes(
-        &self,
-    ) -> impl std::future::Future<Output = broadcast::Receiver<PackageChangeEvent>> + Send;
-
-    /// Return the latest completed repository discovery generation without
-    /// waiting for initialization.
-    fn repository_discovery(
-        &self,
-    ) -> impl std::future::Future<
-        Output = Option<Result<Arc<RepositoryDiscoverySnapshot>, RepositoryDiscoveryError>>,
-    > + Send;
-
-    /// Wait for the first repository discovery generation.
-    fn repository_discovery_blocking(
-        &self,
-    ) -> impl std::future::Future<
-        Output = Result<Arc<RepositoryDiscoverySnapshot>, RepositoryDiscoveryError>,
-    > + Send;
-}
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
+pub use turborepo_filewatch::{
+    PackageChangeEvent, PackageChangesWatcher, RepositoryDiscoveryError,
+};
 
 /// Arguments passed to a PackageChangesWatcher factory
 pub struct PackageChangesWatcherArgs {
@@ -93,23 +61,6 @@ pub struct PackageChangesWatcherArgs {
     pub hash_watcher: std::sync::Arc<turborepo_filewatch::hash_watcher::HashWatcher>,
     pub custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
     pub allow_no_package_manager: bool,
-}
-
-/// Events that indicate package changes in the repository.
-#[derive(Clone, Debug)]
-pub enum PackageChangeEvent {
-    /// A specific package has changed.
-    ///
-    /// `changed_files` contains the repo-relative paths that triggered this
-    /// event. Shared via `Arc` so broadcast clones are cheap. When file-level
-    /// information is unavailable (e.g. daemon gRPC), this will be an empty
-    /// set.
-    Package {
-        name: PackageName,
-        changed_files: Arc<HashSet<AnchoredSystemPathBuf>>,
-    },
-    /// All packages need to be rediscovered
-    Rediscover,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +114,7 @@ fn daemon_file_root_from_temp_dir(
 }
 
 #[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
 fn daemon_file_root(repo_hash: &str) -> Result<AbsoluteSystemPathBuf, PathError> {
     let root = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)

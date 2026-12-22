@@ -61,7 +61,7 @@ pub mod unix {
         }
     }
 
-    pub fn process_exists(pid: i32) -> bool {
+    fn process_exists(pid: i32) -> bool {
         let exists = matches!(
             signal::kill(Pid::from_raw(pid), None),
             Ok(()) | Err(Errno::EPERM)

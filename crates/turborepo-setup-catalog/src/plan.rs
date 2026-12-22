@@ -64,6 +64,30 @@ pub enum Unavailable {
     NotExecutable(String),
     #[error("its download is not an executable for this platform")]
     NotAProgram,
+    #[error("its install names more than turbo setup plans for one platform")]
+    ArtifactTooLarge,
+}
+
+/// The registry text one diagnostic keeps. A plan keeps a diagnostic for every
+/// release name and platform it tries, so the same text would be kept hundreds
+/// of times: a registry is any file of the repository, so its text is cut
+/// before it is placed in more than one cell.
+const MAX_DIAGNOSTIC_BYTES: usize = 512;
+/// The registry text one planned artifact keeps: its URL and the executables it
+/// installs. A plan keeps an artifact per release name and platform.
+const MAX_ARTIFACT_TEXT_BYTES: usize = 8 * 1024;
+
+/// `text` as a diagnostic keeps it: trimmed, and cut to `MAX_DIAGNOSTIC_BYTES`.
+fn diagnostic(text: &str) -> String {
+    let text = text.trim();
+    if text.len() <= MAX_DIAGNOSTIC_BYTES {
+        return text.to_owned();
+    }
+    let end = (0..=MAX_DIAGNOSTIC_BYTES)
+        .rev()
+        .find(|end| text.is_char_boundary(*end))
+        .unwrap_or(0);
+    format!("{}…", &text[..end])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,12 +181,13 @@ fn artifact(
         arch,
         libc,
     } = *target;
-    let unusable = |error: &dyn std::fmt::Display| Unavailable::Recipe(error.to_string());
+    let unusable =
+        |error: &dyn std::fmt::Display| Unavailable::Recipe(diagnostic(&error.to_string()));
     let package = recipe
         .clone()
         .with_version_libc(&[release, version], os, arch, libc);
     if let Some(message) = &package.error_message {
-        return Err(Unavailable::Message(message.trim().to_owned()));
+        return Err(Unavailable::Message(diagnostic(message)));
     }
     if package.no_asset == Some(true) {
         return Err(Unavailable::NoAsset);
@@ -185,7 +210,7 @@ fn artifact(
             )
         }
         AquaPackageType::Http => package.url(release, os, arch).map_err(|e| unusable(&e))?,
-        kind => return Err(Unavailable::Kind(kind.to_string())),
+        kind => return Err(Unavailable::Kind(diagnostic(&kind.to_string()))),
     };
     let format = match package
         .format(release, os, arch)
@@ -196,7 +221,7 @@ fn artifact(
         "tar.gz" | "tgz" => ArtifactFormat::TarGz,
         "tar.xz" | "txz" => ArtifactFormat::TarXz,
         "tar" => ArtifactFormat::Tar,
-        other => return Err(Unavailable::Format(other.to_owned())),
+        other => return Err(Unavailable::Format(diagnostic(other))),
     };
     let windows = os == "windows";
     // Without `files`, a package installs one command named after itself:
@@ -247,9 +272,17 @@ fn artifact(
         }
     }
     if let Some(reason) = derived_artifact_violation(platform, &url, format, &executables) {
-        return Err(Unavailable::Recipe(reason));
+        return Err(Unavailable::Recipe(diagnostic(&reason)));
     }
     lock::validate_source(&url).map_err(|e| unusable(&e))?;
+    let kept = url.len()
+        + executables
+            .iter()
+            .map(|(name, path)| name.len() + path.len())
+            .sum::<usize>();
+    if kept > MAX_ARTIFACT_TEXT_BYTES {
+        return Err(Unavailable::ArtifactTooLarge);
+    }
     Ok(PlannedArtifact {
         url,
         format,

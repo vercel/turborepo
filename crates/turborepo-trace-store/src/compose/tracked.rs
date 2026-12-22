@@ -238,11 +238,15 @@ impl Tracked {
             return false;
         };
         let root = a.package.root.as_str();
+        let walkups_ok = crate::normalize::walkups_ok(root, a.probes.as_slice());
         let mut scratch = Vec::new();
         let mut any = false;
         for r in file.refs.iter() {
             let looks = r.probes.iter().any(|pi| {
                 scratch.clear();
+                if !walkups_ok {
+                    return false;
+                }
                 expand_probe(&a.probes[pi.to_native() as usize], &mut scratch);
                 scratch
                     .iter()

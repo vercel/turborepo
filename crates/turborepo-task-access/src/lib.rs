@@ -13,7 +13,7 @@ use turborepo_errors::Spanned;
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_repository::native_tasks::ScopeNativeTasks;
 use turborepo_run_cache::ConfigCache;
-use turborepo_scm::SCM;
+use turborepo_scm::{LazyGitState, SCM};
 use turborepo_task_executor::TaskAccessProvider;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{Pipeline, RawTaskDefinition, RawTurboJson, TASK_ACCESS_CONFIG_PATH};
@@ -229,6 +229,7 @@ impl TaskAccess {
         cache: AsyncCache,
         scm: &SCM,
         enabled: bool,
+        scm_state: LazyGitState,
     ) -> Self {
         let root = repo_root.clone();
         let trace_by_task = Arc::new(Mutex::new(HashMap::<String, TaskAccessTraceFile>::new()));
@@ -257,6 +258,7 @@ impl TaskAccess {
                     root.clone(),
                     &TASK_ACCESS_CONFIG_PATH,
                     cache.clone(),
+                    scm_state.clone(),
                 );
 
                 config_cache = Some(c_cache);

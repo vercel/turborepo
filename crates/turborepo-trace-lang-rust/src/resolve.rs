@@ -11,8 +11,8 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    Base, DirCache, EnvRoot, Externals, ExtraEdge, FileId, PackageIdentity, Phase, RawRef, RefKind,
-    Resolution, ResolveCx, Resolver, Specifier, Target, Uncertainty, UncertaintyKind,
+    Base, DirCache, EnvRoot, Externals, ExtraEdge, FileId, PackageIdentity, Part, Phase, RawRef,
+    RefKind, Resolution, ResolveCx, Resolver, Specifier, Target, Uncertainty, UncertaintyKind,
     fs::{FileKind, normalize},
     resolve_path::{
         MissingAsset,
@@ -22,7 +22,7 @@ use turborepo_trace_core::{
 
 use crate::{
     ASSET_RULES,
-    extract::{CRATE_ROOT, MOD, MOD_PATH, OUT_DIR, TEMPLATES},
+    extract::{CRATE_ROOT, MOD, MOD_PATH, OUT_DIR, PEST_GRAMMAR, TEMPLATES},
     manifest::TargetKind,
     project::{CargoProject, Package},
 };
@@ -107,6 +107,9 @@ impl RustResolver {
             let base = base_for(mod_rs);
             if by_path {
                 let p = normalize(&base.join(leaf));
+                if cx.names_host_path(&base, leaf) || cx.is_host_path(&p) {
+                    return None;
+                }
                 return cx.fs.is_file(&p).then_some(p);
             }
             let a = base.join(format!("{leaf}.rs"));
@@ -153,6 +156,60 @@ impl RustResolver {
     /// anchor such as the crate root), through the shared asset rules with
     /// an explicit base directory.
     fn resolve_file(&self, r: &RawRef<'_>, base: &Path, cx: &ResolveCx<'_>) -> Resolution {
+        // A lexical normalization would turn `alias/../file` into `file`
+        // beside the link instead of beside its destination.
+        let prefix = match &r.spec {
+            Specifier::Literal(s) => Some(s.as_ref()),
+            Specifier::Pattern(parts) => match parts.first() {
+                Some(Part::Lit(s)) => s.rsplit_once('/').map(|(dir, _)| dir),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(s) = prefix
+            && s.contains("/..")
+            && !cx.names_host_path(base, s)
+        {
+            let mut dir = base.to_owned();
+            let mut linked = false;
+            for component in Path::new(s).components() {
+                if component == std::path::Component::ParentDir {
+                    // The parent step discards this path. Its destination is
+                    // still a cache input, even before it becomes a symlink.
+                    turborepo_trace_core::record::link(&dir);
+                    let real = cx.fs.canonicalize(&dir);
+                    for (link, _) in &real.links {
+                        turborepo_trace_core::record::link(link);
+                        linked = true;
+                    }
+                    dir = real.path;
+                    dir.pop();
+                    if cx.is_host_path(&dir) {
+                        return computed_specifier(r, &r.spec);
+                    }
+                } else {
+                    dir.push(component);
+                }
+            }
+            if linked {
+                let Ok(rel) = dir.strip_prefix(&cx.options.base) else {
+                    return computed_specifier(r, &r.spec);
+                };
+                if let Specifier::Pattern(parts) = &r.spec {
+                    let mut parts = parts.clone();
+                    if let Part::Lit(first) = &mut parts[0] {
+                        *first = format!(".{}", &first[s.len()..]).into();
+                    }
+                    return self.resolve_spec(r, &Specifier::Pattern(parts), &dir, cx);
+                }
+                return self.resolve_spec(
+                    r,
+                    &Specifier::literal(turborepo_trace_core::fs::graph_path(rel)),
+                    &cx.options.base,
+                    cx,
+                );
+            }
+        }
         self.resolve_spec(r, &r.spec, base, cx)
     }
 
@@ -170,6 +227,9 @@ impl RustResolver {
         match spec {
             Specifier::Literal(s) => {
                 let path = normalize(&base.join(s.as_ref()));
+                if cx.names_host_path(base, s) || cx.is_host_path(&path) {
+                    return ASSET_RULES.resolve_path_in(r, s, base, cx);
+                }
                 let dir_kinds = matches!(r.kind, RefKind::Embed | RefKind::FsReadDir)
                     || r.phase == turborepo_trace_core::Phase::Build;
                 match cx.fs.stat(&path).map(|s| s.kind) {
@@ -279,6 +339,23 @@ impl RustResolver {
                 Some(root) => self.resolve_file(r, &root, cx),
                 None => no_crate(r),
             },
+            Base::Language(PEST_GRAMMAR) => {
+                let Some(root) = self.crate_dir(cx) else {
+                    return no_crate(r);
+                };
+                // Resolve the preferred path first so a new file there invalidates
+                // a cached lookup that previously used the legacy src/ fallback.
+                let primary = self.resolve_file(r, &root, cx);
+                if primary
+                    .uncertainty
+                    .as_ref()
+                    .is_some_and(|u| u.kind == UncertaintyKind::UnresolvedSpecifier)
+                {
+                    self.resolve_file(r, &root.join("src"), cx)
+                } else {
+                    primary
+                }
+            }
             Base::Language(TEMPLATES) => self.templates(r, cx),
             Base::Language(OUT_DIR) => {
                 Resolution::unresolved(r.uncertainty.clone().unwrap_or_else(|| {

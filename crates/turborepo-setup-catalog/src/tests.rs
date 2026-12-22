@@ -872,6 +872,20 @@ fn a_package_has_at_most_32_version_prefixes() {
 }
 
 #[test]
+fn a_version_prefix_is_a_release_name_prefix() {
+    let prefixed = |prefix: &str| {
+        tool(&format!(
+            "    url: https://e.test/tool\n    version_prefix: {prefix}\n"
+        ))
+    };
+    assert_eq!(
+        limit(&prefixed(&"p".repeat(129))),
+        Limit::VersionPrefixTooLong
+    );
+    assert_eq!(planned(&prefixed(&"p".repeat(128))).releases.len(), 4);
+}
+
+#[test]
 fn the_bundled_registry_is_within_the_limits_that_loading_checks() {
     let yaml = String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap();
     assert!(yaml.len() > 1 << 20, "{}", yaml.len());

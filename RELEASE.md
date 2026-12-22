@@ -4,14 +4,14 @@
 
 ### Automated Canary Releases
 
-Canary releases run on an hourly schedule via the [Release workflow][1]:
+The hourly schedule in the [Release workflow][1] is disabled. To publish a canary, [run the workflow manually](#manual-releases-stablecustom) with the `prerelease` increment.
 
-1. Runs every hour via cron, skipping if no relevant files in `crates/` or `packages/` changed since the last canary tag
+When the schedule is enabled, a canary run:
+
+1. Fires every hour via cron, skipping if no relevant files in `crates/` or `packages/` changed since the last canary tag
 2. Skips if the latest commit is a release PR merge (to avoid releasing the version bump itself)
 3. Publishes to npm with the `canary` tag
 4. Opens and merges a PR to return the version bump to `main` after required checks pass
-
-No manual intervention required for canary releases.
 
 ### Manual Releases (Stable/Custom)
 
@@ -73,13 +73,13 @@ The process is orchestrated through one GitHub Actions workflow:
 
 ### Automated Canary Releases
 
-The canary release system runs on an hourly cron schedule, publishing a new canary version if relevant files have changed since the last release.
+The `schedule` trigger (`0 * * * *`) is commented out in `.github/workflows/turborepo-release.yml`. The diagram below describes what happens if you enable it.
 
 #### How It Works
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ Hourly cron fires                                            │
+│ Cron trigger (currently disabled)                            │
 └──────────────────────┬──────────────────────────────────────┘
                        │
                        ▼
@@ -168,7 +168,7 @@ See: `packages/turbo-releaser/src/release-state.ts`
 
 #### Version Synchronization
 
-Once the version is calculated, the `@turbo/releaser` `prepare-stage` command updates every published package by running `pnpm version`. It also updates the Turborepo skill version and versioned schema URLs.
+Once the version is calculated, the `@turbo/releaser` `prepare-stage` command updates every published package by running `pnpm version`. It leaves `skills/turborepo/SKILL.md` (the guidance file for AI coding agents) unchanged, because that file has no version field.
 
 Additionally, the `packages/turbo/bump-version.js` postversion hook updates the `optionalDependencies` in `packages/turbo/package.json` to reference the correct versions of platform-specific packages.
 
@@ -195,7 +195,7 @@ The release workflow consists of 7 sequential and parallel stages:
 ┌──────────────────────┐  ┌──────────────────────┐
 │ Stage 2:             │  │ Stage 3:             │
 │ Rust Smoke Test      │  │ JS Smoke Test        │
-│ - cargo groups test  │  │ - turbo run test     │
+│ (disabled)           │  │ - turbo run test     │
 └──────────┬───────────┘  └──────────┬───────────┘
            │                         │
            └────────────┬────────────┘
@@ -231,7 +231,7 @@ The release workflow consists of 7 sequential and parallel stages:
 
 #### Stage 1: Version & Stage Commit
 
-**Job**: `stage` (runs on `ubuntu-latest`)
+**Job**: `stage` (runs on `ubuntu-24.04`)
 
 **Steps**:
 
@@ -241,7 +241,6 @@ The release workflow consists of 7 sequential and parallel stages:
 4. Execute `turboreleaser prepare-stage`, which:
    - Verifies `version.txt` was updated
    - Updates all published packages with the new version
-   - Updates the Turborepo skill version and schema URLs
    - Creates staging branch: `staging-$(VERSION)` (e.g., `staging-2.6.2`)
 5. Delete the staging branches that stopped releases left for this version and for any version skipped to reach it
 6. Create the staging commit through `scripts/create-github-api-commit.mjs`
@@ -256,17 +255,15 @@ If the API commit is created but verification does not complete, the helper leav
 
 See: `packages/turbo-releaser/src/stage.ts` and `scripts/create-github-api-commit.mjs`
 
-#### Stage 2: Rust Smoke Test
+#### Stage 2: Rust Smoke Test (Currently Disabled)
 
-**Job**: `rust-smoke-test` (depends on `stage`)
+The workflow comments out `rust-smoke-test` because of flaky tests. `npm-publish` does not wait for this job.
 
-**Steps**:
+When re-enabled, it would:
 
 1. Checkout the staged commit
 2. Setup Turborepo environment (Rust toolchain only, skips Node.js setup)
 3. Run: `cargo test --workspace`
-
-This runs all Rust unit tests to ensure the code builds and tests pass before publishing.
 
 #### Stage 3: JavaScript Package Tests
 
@@ -277,7 +274,7 @@ This runs all Rust unit tests to ensure the code builds and tests pass before pu
 1. Checkout the staged commit
 2. Setup Node.js and install project dependencies
 3. Install global Turbo from npm (using `ci-tag-override` if provided)
-4. Run: `turbo run check-types test --filter="./packages/*" --color`
+4. Run: `turbo run check-types test --filter="./packages/*" --filter="!@turbo/repository" --color`
 
 This runs TypeScript type checking and all Jest/Vitest tests for JavaScript packages.
 
@@ -289,13 +286,13 @@ This runs TypeScript type checking and all Jest/Vitest tests for JavaScript pack
 
 **Build Targets**:
 
-| Platform    | Target Triple                | Runner                 | Binary Name |
-| ----------- | ---------------------------- | ---------------------- | ----------- |
-| macOS x64   | `x86_64-apple-darwin`        | `macos-13`             | `turbo`     |
-| macOS ARM64 | `aarch64-apple-darwin`       | `macos-latest` (ARM64) | `turbo`     |
-| Linux x64   | `x86_64-unknown-linux-musl`  | `ubuntu-latest`        | `turbo`     |
-| Linux ARM64 | `aarch64-unknown-linux-musl` | `ubuntu-latest`        | `turbo`     |
-| Windows x64 | `x86_64-pc-windows-msvc`     | `windows-latest`       | `turbo.exe` |
+| Platform    | Target Triple                | Runner            | Binary Name |
+| ----------- | ---------------------------- | ----------------- | ----------- |
+| macOS x64   | `x86_64-apple-darwin`        | `macos-15-xlarge` | `turbo`     |
+| macOS ARM64 | `aarch64-apple-darwin`       | `macos-15-xlarge` | `turbo`     |
+| Linux x64   | `x86_64-unknown-linux-musl`  | `ubuntu-24.04`    | `turbo`     |
+| Linux ARM64 | `aarch64-unknown-linux-musl` | `ubuntu-24.04`    | `turbo`     |
+| Windows x64 | `x86_64-pc-windows-msvc`     | `windows-2022`    | `turbo.exe` |
 
 **Note**: Windows ARM64 (`aarch64-pc-windows-msvc`) is not currently built but the wrapper supports it for future compatibility.
 
@@ -412,7 +409,7 @@ This stage creates a versioned subdomain alias for the documentation site, makin
 
 #### Stage 7: Release PR
 
-For stable, custom, and canary releases, the release workflow uses its ephemeral `GITHUB_TOKEN` to create a PR as `github-actions[bot]` with the title `chore: Release Turborepo <version>`. After validating the exact generated manifest, skill, and version changes, it approves only the held release review, Turborepo test, and JavaScript package test workflows for the pinned staging head. Those workflows validate the generated file set but skip their test matrices for release PRs. The release workflow waits for their required summary checks, revalidates the PR metadata and immutable SHAs, and squash-merges the pinned head.
+For stable, custom, and canary releases, the release workflow uses its ephemeral `GITHUB_TOKEN` to create a PR as `github-actions[bot]` with the title `chore: Release Turborepo <version>`. After validating the exact generated manifest and version changes, it approves only the held release review, Turborepo test, and JavaScript package test workflows for the pinned staging head. Those workflows validate the generated file set but skip their test matrices for release PRs. The release workflow waits for their required summary checks, revalidates the PR metadata and immutable SHAs, and squash-merges the pinned head.
 
 Re-running this job continues with the PR an earlier attempt opened.
 
@@ -599,7 +596,7 @@ This is because the Rust binary is never published to crates.io; it's only publi
 
 ### Best Practices
 
-1. **Let canary releases happen automatically**: The hourly cron handles canary releases. No need to manually trigger `prerelease` for normal development.
+1. **Start canary releases manually**: Select `prerelease` in the release workflow while the hourly schedule is disabled.
 
 2. **Use manual releases for stable versions**: When ready to promote to stable, manually trigger the release workflow with `patch`, `minor`, or `major`.
 
@@ -707,7 +704,7 @@ If a canary release contains a critical bug:
    npm deprecate turbo@2.6.1-canary.5 "Critical bug in task scheduling, use 2.6.1-canary.6 or later"
    ```
 
-2. **Cut a fix release**: Merge the fix to main; the next hourly canary run will pick it up automatically
+2. **Cut a fix release**: Merge the fix to main; the next canary run will pick it up automatically
 
 3. **Unpublish (last resort, time-limited)**:
    - npm allows unpublish within 72 hours for packages with few downloads

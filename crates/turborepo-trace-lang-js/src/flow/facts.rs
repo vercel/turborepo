@@ -18,7 +18,7 @@
 //! not recognized as a direct call is an escape, a value that cannot be
 //! evaluated is unknown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
@@ -40,8 +40,8 @@ use crate::{
     },
     lexer::Dialect,
     xfile::facts::{
-        Call, Callable, ELEMENT, Export, FileFacts, FnFact, Handoff, Import, RECEIVER, ReExport,
-        Read, Sink, Source, Table, Writes, X,
+        Call, Callable, Export, FileFacts, FnFact, Handoff, Import, Prop, RECEIVER, ReExport, Read,
+        Sink, Source, Table, Writes, X,
     },
 };
 
@@ -75,6 +75,9 @@ const MAX_FNS: usize = 2_000;
 const MAX_X: usize = 4_000;
 /// Nodes of a callee named next to a read ([`X::Changed`]).
 const MAX_CALLEE_X: usize = 24;
+/// Distinct calls a value is handed to before it counts as handed to unknown
+/// code: more than this is not worth tracking in full.
+const MAX_HANDOFFS: usize = 16;
 /// Nodes of the value of `module.exports` (a route table is one big literal).
 const MAX_EXPORT_X: usize = 60_000;
 
@@ -149,6 +152,7 @@ fn analyze(
             calls_overflow: false,
             taints: HashMap::new(),
             taint_unknown: HashSet::new(),
+            handoff_index: None,
             callee_memo: HashMap::new(),
             callee_busy: Vec::new(),
             exported: false,
@@ -227,10 +231,14 @@ struct Cx<'a, 's> {
     /// The file has more calls than are recorded.
     calls_overflow: bool,
     /// Nodes handed to a recorded call: `(index into pending, argument
-    /// position)`.
+    /// position)`, at most [`MAX_HANDOFFS`] entries; more moves the node to
+    /// [`Cx::taint_unknown`].
     taints: HashMap<u32, Vec<(usize, u32)>>,
     /// Nodes handed to code that is not described.
     taint_unknown: HashSet<u32>,
+    /// Handoffs gathered from [`Cx::taints`] and [`Cx::taint_unknown`], by the
+    /// function of the parameter ([`Cx::handoffs`]).
+    handoff_index: Option<HashMap<u32, Vec<RawHandoff>>>,
     /// The callees of pending calls as expressions.
     callee_memo: HashMap<usize, X>,
     callee_busy: Vec<usize>,
@@ -241,8 +249,20 @@ struct Cx<'a, 's> {
 }
 
 /// A parameter with the pending calls it is handed to (index, argument
-/// position) and whether it is also handed to code that is not described.
+/// position) and whether it is also handed to code that is not described, or
+/// to more calls than are tracked.
 type RawHandoff = (u32, Vec<(usize, u32)>, bool);
+
+/// The slot of the parameter `param` in `raw`, adding it when missing.
+fn raw_slot(raw: &mut Vec<RawHandoff>, param: u32) -> usize {
+    match raw.iter().position(|r| r.0 == param) {
+        Some(i) => i,
+        None => {
+            raw.push((param, Vec::new(), false));
+            raw.len() - 1
+        }
+    }
+}
 
 /// What a pending call calls.
 enum PCallee<'a> {
@@ -489,11 +509,10 @@ impl<'a> Cx<'a, '_> {
     // ---- values ----
 
     /// What can have changed the object the node `base` stands for before a
-    /// read of `prop` (`None`: an element, any property) through it: a
-    /// write of the file itself (unknown), or a callee the object, or one
-    /// it was reached through, is handed to ([`X::Changed`]: the callee's
-    /// facts decide).
-    fn changed(&mut self, base: u32, prop: Option<&str>, depth: u32) -> Option<X> {
+    /// read of `prop` (`None`: any property or element) through it: a write of
+    /// the file itself (unknown), or a callee the object, or one it was reached
+    /// through, is handed to ([`X::Changed`]: the callee's facts decide).
+    fn changed(&mut self, base: u32, prop: Option<&Prop>, depth: u32) -> Option<X> {
         if self.out.writes.hits(prop) {
             return Some(unknown("written elsewhere in the file"));
         }
@@ -509,22 +528,25 @@ impl<'a> Cx<'a, '_> {
             }
             if let Some(l) = self.taints.get(&id) {
                 for b in l {
-                    if !by.contains(b) {
-                        by.push(*b);
+                    if by.contains(b) {
+                        continue;
                     }
+                    if by.len() >= MAX_HANDOFFS {
+                        return handed();
+                    }
+                    by.push(*b);
                 }
             }
             match self.eng.sym_node(id) {
-                Some(Sym::Field(b, _) | Sym::Elem(b) | Sym::AnyField(b)) => id = *b,
+                Some(Sym::Field(b, _) | Sym::AsArray(b) | Sym::Elem(b) | Sym::AnyField(b)) => {
+                    id = *b
+                }
                 Some(Sym::Reach { base, .. }) => id = *base,
                 _ => break,
             }
         }
         if by.is_empty() {
             return None;
-        }
-        if by.len() > 16 {
-            return handed();
         }
         let by: Vec<(X, u32)> = by
             .into_iter()
@@ -540,7 +562,7 @@ impl<'a> Cx<'a, '_> {
         }
         Some(X::Changed {
             by,
-            prop: prop.map(str::to_owned),
+            prop: prop.cloned(),
         })
     }
 
@@ -623,7 +645,7 @@ impl<'a> Cx<'a, '_> {
 
     /// `read` (a property or element of the node `base`) with what can have
     /// changed it.
-    fn read_x(&mut self, base: u32, prop: Option<&str>, read: X, depth: u32) -> X {
+    fn read_x(&mut self, base: u32, prop: Option<&Prop>, read: X, depth: u32) -> X {
         match self.changed(base, prop, depth) {
             Some(c) => X::Alts(vec![read, c]),
             None => read,
@@ -655,12 +677,17 @@ impl<'a> Cx<'a, '_> {
         let x = match node {
             Sym::Param { func, index } => X::Param { func, index },
             Sym::Field(b, n) => {
-                let x = X::Field(Box::new(self.node_x(b, d)), n.to_string());
-                self.read_x(b, Some(&n), x, d)
+                let prop = Prop::Name(n.to_string());
+                let x = X::Field(Box::new(self.node_x(b, d)), prop.clone());
+                self.read_x(b, Some(&prop), x, d)
+            }
+            Sym::AsArray(b) => {
+                let x = X::Field(Box::new(self.node_x(b, d)), Prop::AsArray);
+                self.read_x(b, Some(&Prop::AsArray), x, d)
             }
             Sym::Elem(b) => {
                 let x = X::Elem(Box::new(self.node_x(b, d)));
-                self.read_x(b, Some(ELEMENT), x, d)
+                self.read_x(b, Some(&Prop::Elem), x, d)
             }
             Sym::AnyField(b) => {
                 let x = X::AnyField(Box::new(self.node_x(b, d)));
@@ -672,7 +699,9 @@ impl<'a> Cx<'a, '_> {
                     steps: steps
                         .into_iter()
                         .map(|s| match s {
-                            ReachStep::Field(n) => Read::Field(n.to_string()),
+                            ReachStep::Field(n) => Read::Field(Prop::Name(n.to_string())),
+                            ReachStep::AsArray => Read::Field(Prop::AsArray),
+                            ReachStep::ArrayElem => Read::Field(Prop::ArrayElem),
                             ReachStep::Elem => Read::Elem,
                             ReachStep::Any => Read::Any,
                         })
@@ -680,12 +709,12 @@ impl<'a> Cx<'a, '_> {
                 };
                 // Each of the reads on the way can see something that was changed.
                 let mut alts = vec![x];
-                let kinds: Vec<Option<String>> = match &alts[0] {
+                let kinds: Vec<Option<Prop>> = match &alts[0] {
                     X::Reach { steps, .. } => steps
                         .iter()
                         .map(|s| match s {
-                            Read::Field(n) => Some(n.clone()),
-                            Read::Elem => Some(ELEMENT.to_owned()),
+                            Read::Field(p) => Some(p.clone()),
+                            Read::Elem => Some(Prop::Elem),
                             Read::Any => None,
                         })
                         .collect(),
@@ -705,7 +734,7 @@ impl<'a> Cx<'a, '_> {
                 }
                 for k in kinds {
                     for n in &family {
-                        if let Some(c) = self.changed(*n, k.as_deref(), d)
+                        if let Some(c) = self.changed(*n, k.as_ref(), d)
                             && !alts.contains(&c)
                         {
                             alts.push(c);
@@ -2067,15 +2096,27 @@ impl<'a> Cx<'a, '_> {
     }
 
     fn taint_node(&mut self, id: u32, by: Option<(usize, u32)>) {
-        match by {
-            Some(b) => {
-                let l = self.taints.entry(id).or_default();
-                if !l.contains(&b) {
-                    l.push(b);
-                }
+        let Some(b) = by else {
+            self.taint_unknown.insert(id);
+            return;
+        };
+        if self.taint_unknown.contains(&id) {
+            return;
+        }
+        match self.taints.entry(id) {
+            Entry::Vacant(e) => {
+                e.insert(vec![b]);
             }
-            None => {
-                self.taint_unknown.insert(id);
+            Entry::Occupied(mut e) => {
+                if e.get().contains(&b) {
+                    return;
+                }
+                if e.get().len() >= MAX_HANDOFFS {
+                    e.remove();
+                    self.taint_unknown.insert(id);
+                    return;
+                }
+                e.get_mut().push(b);
             }
         }
     }
@@ -2547,7 +2588,7 @@ impl<'a> Cx<'a, '_> {
         for _ in 0..64 {
             match self.eng.sym_node(id)? {
                 Sym::Param { func, index } => return Some((*func, *index)),
-                Sym::Field(b, _) | Sym::Elem(b) | Sym::AnyField(b) => id = *b,
+                Sym::Field(b, _) | Sym::AsArray(b) | Sym::Elem(b) | Sym::AnyField(b) => id = *b,
                 Sym::Reach { base, .. } => id = *base,
                 _ => return None,
             }
@@ -2558,52 +2599,24 @@ impl<'a> Cx<'a, '_> {
     /// What the function `func` hands its parameters, or objects reached
     /// through them, to.
     fn handoffs(&mut self, func: u32) -> Vec<Handoff> {
-        let mut raw: Vec<RawHandoff> = Vec::new();
-        let slot = |raw: &mut Vec<RawHandoff>, param: u32| -> usize {
-            match raw.iter().position(|r| r.0 == param) {
-                Some(i) => i,
-                None => {
-                    raw.push((param, Vec::new(), false));
-                    raw.len() - 1
-                }
-            }
-        };
-        let mut ids: Vec<u32> = self.taints.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            if let Some((f, index)) = self.root_param(id)
-                && f == func
-            {
-                let i = slot(&mut raw, index);
-                for b in self.taints.get(&id).into_iter().flatten() {
-                    if !raw[i].1.contains(b) {
-                        raw[i].1.push(*b);
-                    }
-                }
-            }
+        if self.handoff_index.is_none() {
+            let index = self.gather_handoffs();
+            self.handoff_index = Some(index);
         }
-        let mut unknown: Vec<u32> = self.taint_unknown.iter().copied().collect();
-        unknown.sort_unstable();
-        for id in unknown {
-            if let Some((f, index)) = self.root_param(id)
-                && f == func
-            {
-                let i = slot(&mut raw, index);
-                raw[i].2 = true;
-            }
-        }
+        let mut raw = self
+            .handoff_index
+            .as_ref()
+            .and_then(|index| index.get(&func).cloned())
+            .unwrap_or_default();
         raw.sort_by_key(|r| r.0);
         let mut out = Vec::new();
         for (param, by, unknown) in raw {
-            let mut many = by.len() > 16;
             self.room = MAX_X;
-            let mut to: Vec<(X, u32)> = if many {
-                Vec::new()
-            } else {
-                by.into_iter()
-                    .map(|(i, pos)| (self.pending_callee(i, 0), pos))
-                    .collect()
-            };
+            let mut to: Vec<(X, u32)> = by
+                .into_iter()
+                .map(|(i, pos)| (self.pending_callee(i, 0), pos))
+                .collect();
+            let mut many = false;
             if to
                 .iter()
                 .any(|(c, _)| matches!(c, X::Const(JsVal::Unknown(_))) || size(c) > MAX_CALLEE_X)
@@ -2616,6 +2629,46 @@ impl<'a> Cx<'a, '_> {
                 to,
                 unknown: unknown || many || self.calls_overflow,
             });
+        }
+        out
+    }
+
+    /// Every tainted node's handoffs, grouped by the function of the parameter
+    /// it is read from. [`Cx::taints`] and [`Cx::taint_unknown`] are final once
+    /// [`Cx::eval_calls`] has run.
+    fn gather_handoffs(&self) -> HashMap<u32, Vec<RawHandoff>> {
+        let mut out: HashMap<u32, Vec<RawHandoff>> = HashMap::new();
+        let mut ids: Vec<u32> = self.taints.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some((func, index)) = self.root_param(id) else {
+                continue;
+            };
+            let raw = out.entry(func).or_default();
+            let i = raw_slot(raw, index);
+            if raw[i].2 {
+                continue;
+            }
+            for b in self.taints.get(&id).into_iter().flatten() {
+                if raw[i].1.contains(b) {
+                    continue;
+                }
+                if raw[i].1.len() >= MAX_HANDOFFS {
+                    raw[i].1.clear();
+                    raw[i].2 = true;
+                    break;
+                }
+                raw[i].1.push(*b);
+            }
+        }
+        let mut unknown: Vec<u32> = self.taint_unknown.iter().copied().collect();
+        unknown.sort_unstable();
+        for id in unknown {
+            if let Some((func, index)) = self.root_param(id) {
+                let raw = out.entry(func).or_default();
+                let i = raw_slot(raw, index);
+                raw[i].2 = true;
+            }
         }
         out
     }

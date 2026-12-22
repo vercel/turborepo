@@ -339,6 +339,7 @@ impl ResolvedConfigurationOptions for EnvVars {
             future_flags: None,
             experimental_observability,
             log_file,
+            vercel_dpop_login_detected: None,
         };
 
         Ok(output)
