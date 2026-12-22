@@ -66,7 +66,7 @@ static EV_SETS: LazyLock<[ByteSet; 4]> = LazyLock::new(|| {
 fn is_event(b: u8, ts: bool, jsx: bool) -> bool {
     matches!(
         b,
-        b'\'' | b'"' | b'`' | b'/' | b'{' | b'}' | b'(' | b')' | b'[' | b']' | b'?' | b':'
+        b'\'' | b'"' | b'`' | b'/' | b'\\' | b'{' | b'}' | b'(' | b')' | b'[' | b']' | b'?' | b':'
     ) || b >= 0x80
         || (ts && b == b'!')
         || (jsx && b == b'<')
@@ -85,6 +85,15 @@ fn is_id(b: u8) -> bool {
 #[inline(always)]
 fn is_ws(b: u8) -> bool {
     class(b) & SK_WS != 0
+}
+
+/// Whether the word at `w` is a property (`a.function`, `a . function`).
+fn after_dot(src: &[u8], w: usize) -> bool {
+    let mut i = w;
+    while i > 0 && is_ws(src[i - 1]) {
+        i -= 1;
+    }
+    i > 0 && src[i - 1] == b'.'
 }
 
 /// Whether the identifier-byte run ending at `i` (inclusive, not extending
@@ -223,7 +232,14 @@ impl Lexer<'_> {
     fn build_skim_filter(&mut self, mask: u64, top_mask: u64) {
         let mut f = [0u16; 256];
         let mut second = [false; 256];
-        let words = (mask | top_mask | (1 << Kw::Case as u8) | (1 << Kw::Default as u8)) & !1;
+        // `function` is always a candidate so a following `await` / `yield` knows
+        // whether it is a keyword, even when the mask does not stop on it.
+        let words = (mask
+            | top_mask
+            | (1 << Kw::Case as u8)
+            | (1 << Kw::Default as u8)
+            | (1 << Kw::Function as u8))
+            & !1;
         for k in 1..64u8 {
             if words & (1u64 << k) == 0 {
                 continue;
@@ -435,7 +451,15 @@ impl Lexer<'_> {
                 return Step::Exact;
             }
         }
+        if src[w..e].contains(&b'\\') {
+            // Escaped identifier: the full lexer decodes it before classification.
+            return Step::Exact;
+        }
         let kw0 = keyword(&src[w..e]);
+        if kw0 == Kw::Function && !after_dot(src, w) {
+            // The body `{` consumes this even when `function` is not a trigger.
+            self.arm_function(w, e);
+        }
         // A keyword after `.` is a plain identifier, so it may still be a dynamic
         // trigger.
         let maybe = self.dyn_hit(w, e)
@@ -464,6 +488,9 @@ impl Lexer<'_> {
             return Step::Next;
         }
         self.apply_lst(l);
+        if kw == Kw::Function {
+            self.arm_function(w, e);
+        }
         self.pos = e;
         let flags = if kw != Kw::None {
             self.keyword_flags(kw)
@@ -511,6 +538,12 @@ impl Lexer<'_> {
                 };
                 self.pos = p + 1;
                 self.push(kind);
+                if kind == CtxKind::ParenCond
+                    && (self.last_kw == Kw::For
+                        || (self.last_kw == Kw::Await && self.prev_kw == Kw::For))
+                {
+                    self.arm_for_head();
+                }
                 self.commit(TokKind::LParen, Kw::None);
             }
             b')' => {
@@ -648,7 +681,9 @@ impl Lexer<'_> {
         } else {
             (self.op_run_last(q, e)?, Kw::None)
         };
-        if tok.1 == Kw::Await {
+        // Contextual keywords (`of`, `await`, `yield`) and the function-body
+        // state they depend on are decided by the full lexer, token by token.
+        if matches!(tok.1, Kw::Await | Kw::Of | Kw::Yield | Kw::Function) {
             return None;
         }
         Some(Lst { tok: Some(tok), nl })
@@ -659,6 +694,9 @@ impl Lexer<'_> {
     #[inline(always)]
     fn word_tok(&self, q: usize, s: usize, e: usize) -> Option<(TokKind, Kw)> {
         let src = self.src;
+        if src[s..e].contains(&b'\\') {
+            return None;
+        }
         let kw0 = keyword(&src[s..e]);
         if kw0 == Kw::None {
             // A plain identifier, a private name (`#x`) or the tail of a number (`1.x`):

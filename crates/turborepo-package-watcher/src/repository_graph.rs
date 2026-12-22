@@ -14,7 +14,7 @@ use turborepo_repository::{
     },
     package_graph::{self, PackageGraphBuilder},
     package_json::PackageJson,
-    toolchain::ToolchainId,
+    toolchain::{ProbeEnv, ToolchainId},
 };
 
 #[derive(Clone, Default)]
@@ -23,6 +23,7 @@ pub struct RepositoryGraphFeatures {
     // Compatibility for load_root_package_json -> configure callers. Explicit
     // run/watch paths move the observation directly instead. Each load revalidates.
     loaded_plans: Arc<Mutex<HashMap<AbsoluteSystemPathBuf, ContributorPlan>>>,
+    probe_env: ProbeEnv,
 }
 
 impl std::fmt::Debug for RepositoryGraphFeatures {
@@ -38,29 +39,31 @@ impl std::fmt::Debug for RepositoryGraphFeatures {
 
 impl RepositoryGraphFeatures {
     pub fn new(future_flags: &turborepo_turbo_json::FutureFlags) -> Self {
-        let Ok(serde_json::Value::Object(flags)) = serde_json::to_value(future_flags) else {
-            unreachable!("FutureFlags serializes to a JSON object");
-        };
         Self {
-            registry: Registry::from_flags(&flags),
+            registry: Registry::from_flags(future_flags),
             loaded_plans: Default::default(),
+            probe_env: ProbeEnv::default(),
         }
     }
 
-    pub fn cargo_enabled(&self) -> bool {
-        self.registry
-            .enabled_ids()
-            .any(|id| id == ToolchainId::RUST)
+    pub fn with_probe_env(mut self, probe_env: ProbeEnv) -> Self {
+        self.probe_env = probe_env;
+        self
     }
 
-    pub fn python_enabled(&self) -> bool {
-        self.registry
-            .enabled_ids()
-            .any(|id| id == ToolchainId::PYTHON)
+    pub fn probe_env(&self) -> &ProbeEnv {
+        &self.probe_env
     }
 
-    pub fn go_enabled(&self) -> bool {
-        self.registry.enabled_ids().any(|id| id == ToolchainId::GO)
+    /// Rebuilds the feature set for `future_flags` while preserving the
+    /// managed-tool probe environment across watch reloads.
+    pub fn with_future_flags(&self, future_flags: &turborepo_turbo_json::FutureFlags) -> Self {
+        Self::new(future_flags).with_probe_env(self.probe_env.clone())
+    }
+
+    /// Whether the ecosystem with this id is switched on by these flags.
+    pub fn is_enabled(&self, id: &ToolchainId) -> bool {
+        self.registry.is_enabled(id)
     }
 
     /// Load the JavaScript root, validating every enabled native root as well.
@@ -112,13 +115,16 @@ impl RepositoryGraphFeatures {
         builder: PackageGraphBuilder<'a, T>,
         plan: &ContributorPlan,
     ) -> PackageGraphBuilder<'a, T> {
-        builder.with_bootstrap_plan(plan)
+        builder
+            .with_probe_env(self.probe_env.clone())
+            .with_bootstrap_plan(plan)
     }
 
     pub fn configure<'a, T>(
         &self,
         builder: PackageGraphBuilder<'a, T>,
     ) -> PackageGraphBuilder<'a, T> {
+        let builder = builder.with_probe_env(self.probe_env.clone());
         let plans = self
             .loaded_plans
             .lock()
@@ -235,9 +241,45 @@ mod tests {
     #[test]
     fn typed_flags_enable_registry_ids() {
         let disabled = RepositoryGraphFeatures::default();
-        assert!(!disabled.cargo_enabled() && !disabled.python_enabled() && !disabled.go_enabled());
+        assert!(
+            !disabled.is_enabled(&ToolchainId::RUST)
+                && !disabled.is_enabled(&ToolchainId::PYTHON)
+                && !disabled.is_enabled(&ToolchainId::GO)
+        );
         let enabled = all_native_features();
-        assert!(enabled.cargo_enabled() && enabled.python_enabled() && enabled.go_enabled());
+        assert!(enabled.is_enabled(&ToolchainId::RUST));
+        assert!(enabled.is_enabled(&ToolchainId::PYTHON));
+        assert!(enabled.is_enabled(&ToolchainId::GO));
+    }
+
+    /// A descriptor's declared flag is the only link between `turbo.json` and
+    /// an ecosystem, and a field renamed in `FutureFlags` turns that ecosystem
+    /// off with no error. Every declaration must name a live flag.
+    #[test]
+    fn every_descriptor_flag_is_a_live_future_flag() {
+        let defaults = serde_json::to_value(FutureFlags::default()).unwrap();
+        let defaults = defaults
+            .as_object()
+            .expect("FutureFlags serializes to an object");
+        for descriptor in turborepo_repository::bootstrap::ecosystem_descriptors() {
+            let flag = descriptor
+                .future_flag()
+                .expect("a built-in descriptor declares a flag");
+            assert!(
+                defaults.contains_key(flag),
+                "{flag} is not a FutureFlags field"
+            );
+            let flags = [(flag.to_owned(), serde_json::Value::Bool(true))]
+                .into_iter()
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(
+                turborepo_repository::bootstrap::Registry::from_flags(&flags)
+                    .enabled_ids()
+                    .collect::<Vec<_>>(),
+                [descriptor.id()],
+                "{flag} must enable exactly its own ecosystem"
+            );
+        }
     }
 
     #[test]
@@ -367,5 +409,45 @@ mod tests {
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
+    }
+
+    #[test]
+    fn with_future_flags_preserves_probe_env() {
+        let managed_bin = std::path::Path::new(if cfg!(windows) {
+            r"C:\managed\bin"
+        } else {
+            "/managed/bin"
+        });
+        let other_bin = std::path::Path::new(if cfg!(windows) {
+            r"C:\Windows\System32"
+        } else {
+            "/usr/bin"
+        });
+        let path = std::env::join_paths([managed_bin, other_bin])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let probe_env = ProbeEnv::from_managed_overrides([
+            ("PATH".to_string(), path),
+            ("CARGO_HOME".to_string(), "/managed/cargo".to_string()),
+        ]);
+        let initial = RepositoryGraphFeatures::new(&FutureFlags {
+            experimental_cargo_workspaces: true,
+            ..FutureFlags::default()
+        })
+        .with_probe_env(probe_env);
+
+        let reloaded = initial.with_future_flags(&FutureFlags {
+            experimental_go_workspaces: true,
+            ..FutureFlags::default()
+        });
+
+        assert!(!reloaded.is_enabled(&ToolchainId::RUST));
+        assert!(reloaded.is_enabled(&ToolchainId::GO));
+        assert_eq!(
+            reloaded.probe_env().get("CARGO_HOME"),
+            Some("/managed/cargo")
+        );
+        assert_eq!(reloaded.probe_env().trusted_bin(), Some(managed_bin));
     }
 }

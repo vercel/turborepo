@@ -208,6 +208,14 @@
 //! Set / WeakMap / WeakSet` of nothing or of an array literal are never
 //! load-time code.
 //!
+//! The conditions of one statement are followed `FUEL` levels deep and, across
+//! all the statements of a module, for a bounded amount of work (`Budget`): a
+//! DAG of builders that each call the previous one many times multiplies the
+//! checks of a single statement at every level, and a file can be written to be
+//! exactly that. Past the budget the walk stops and every condition it had left
+//! does not hold, which counts the statement as load-time code: the file is
+//! then affected as a whole, never narrowed wrongly.
+//!
 //! The split is what makes export-level reasoning sound. A changed value can
 //! reach a test in two ways only: through a chain of static references from
 //! code the test runs (tracked as tainted exports), or because some module used
@@ -531,6 +539,34 @@ impl Oracle for Alone {
 /// How many steps of a chain, calls of a function or hops between modules are
 /// followed.
 const FUEL: u8 = 8;
+
+/// How many checks of conditional evaluation one question may spend. `FUEL`
+/// bounds the depth of the walk; this bounds its size. A compact DAG of
+/// builders that call each other multiplies the checks of one statement by a
+/// large factor per level, and a file must not stall the analysis that way.
+const WORK_BUDGET: u32 = 20_000;
+
+/// The checks of conditional evaluation one question has left.
+struct Budget {
+    left: u32,
+}
+
+impl Budget {
+    fn new() -> Budget {
+        Budget { left: WORK_BUDGET }
+    }
+
+    /// Takes one check; `false` once the budget is spent. The caller then
+    /// answers on the safe side: the condition does not hold, so the
+    /// statement counts as load-time code and the file as a whole.
+    fn step(&mut self) -> bool {
+        let Some(left) = self.left.checked_sub(1) else {
+            return false;
+        };
+        self.left = left;
+        true
+    }
+}
 
 /// What defines an export name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1378,11 +1414,10 @@ impl Eval<'_> {
             | Expression::StringLiteral(_) => true,
             Expression::TemplateLiteral(t) => t.expressions.iter().all(|x| self.prim(x)),
             Expression::Identifier(id) => {
-                if matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity") {
-                    return true;
-                }
+                // `undefined`, `NaN` and `Infinity` are primitives as globals; a
+                // binding that shadows one may hold anything.
                 let Some(s) = self.symbol(id) else {
-                    return false;
+                    return matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity");
                 };
                 if self.prims.contains(&s) {
                     return true;
@@ -2790,7 +2825,17 @@ impl Module {
     /// Whether `c` holds. `tainted`: bindings that carry a change (a condition
     /// on one of them does not hold: what changed may no longer build a
     /// value the same way).
-    fn holds(&self, c: &Cond, tainted: Option<&[bool]>, oracle: &dyn Oracle, fuel: u8) -> bool {
+    fn holds(
+        &self,
+        c: &Cond,
+        tainted: Option<&[bool]>,
+        oracle: &dyn Oracle,
+        fuel: u8,
+        budget: &mut Budget,
+    ) -> bool {
+        if !budget.step() {
+            return false;
+        }
         let changed = |b: u32| tainted.is_some_and(|t| t[b as usize]);
         match c {
             Cond::Prim { binding } => {
@@ -2809,7 +2854,9 @@ impl Module {
             } => {
                 !changed(*root)
                     && match &self.bindings[*root as usize].import {
-                        None => self.local_builds(*root, steps, *literal_args, oracle, fuel),
+                        None => {
+                            self.local_builds(*root, steps, *literal_args, oracle, fuel, budget)
+                        }
                         Some(i) => match arg {
                             None => oracle.builds(Self::callee(i), steps, *literal_args),
                             Some(props) => {
@@ -2848,6 +2895,7 @@ impl Module {
         literal_args: bool,
         oracle: &dyn Oracle,
         fuel: u8,
+        budget: &mut Budget,
     ) -> bool {
         if fuel == 0 {
             return false;
@@ -2862,7 +2910,9 @@ impl Module {
                 steps.len() <= usize::from(*depth)
                     && steps.iter().all(|s| *s == Step::Call)
                     && (!spreads || literal_args)
-                    && needs.iter().all(|n| self.holds(n, None, oracle, fuel - 1))
+                    && needs
+                        .iter()
+                        .all(|n| self.holds(n, None, oracle, fuel - 1, budget))
             }
             // The chain goes on from the value an import's chain made.
             Some(Pure::Alias { root, steps: first })
@@ -2884,6 +2934,7 @@ impl Module {
                     None,
                     oracle,
                     fuel - 1,
+                    budget,
                 )
             }
         }
@@ -2932,6 +2983,7 @@ impl Module {
         literal_args: bool,
         oracle: &dyn Oracle,
     ) -> bool {
+        let mut budget = Budget::new();
         match self.exports.get(name) {
             Some(Export::Binding(b)) => self.holds(
                 &Cond::Builds {
@@ -2943,6 +2995,7 @@ impl Module {
                 None,
                 oracle,
                 FUEL,
+                &mut budget,
             ),
             _ => false,
         }
@@ -2967,13 +3020,17 @@ impl Module {
     /// is part of an import cycle; a chain then counts as load-time code
     /// (what it calls may not be initialized).
     fn load_time(&self, oracle: &dyn Oracle, cyclic: bool) -> Vec<bool> {
+        let mut budget = Budget::new();
         self.stmts
             .iter()
             .map(|s| {
                 s.evaluated.as_ref().is_some_and(|e| {
                     cyclic
                         || e.unless.is_empty()
-                        || !e.unless.iter().all(|c| self.holds(c, None, oracle, FUEL))
+                        || !e
+                            .unless
+                            .iter()
+                            .all(|c| self.holds(c, None, oracle, FUEL, &mut budget))
                 })
             })
             .collect()
@@ -3004,6 +3061,20 @@ impl Module {
             })
             .collect();
         self.taint_members(&asked, &BTreeMap::new(), oracle)
+    }
+
+    /// For each top-level binding, the `(stmt_index, ref_index)` value
+    /// references to it across the module.
+    fn binding_refs(&self) -> Vec<Vec<(u32, u32)>> {
+        let mut deps: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.bindings.len()];
+        for (i, s) in self.stmts.iter().enumerate() {
+            for (r_idx, r) in s.refs.iter().enumerate() {
+                if r.value {
+                    deps[r.binding as usize].push((i as u32, r_idx as u32));
+                }
+            }
+        }
+        deps
     }
 
     /// [`Module::taint`] with member-level changes: `members` maps a changed
@@ -3071,24 +3142,34 @@ impl Module {
                 (Some(changed), Some(used)) => used.iter().any(|m| changed.contains(m)),
                 _ => true,
             };
+        let deps = self.binding_refs();
         let mut stmt_tainted = vec![false; self.stmts.len()];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (i, s) in self.stmts.iter().enumerate() {
-                if stmt_tainted[i]
-                    || !s
-                        .refs
-                        .iter()
-                        .any(|r| r.value && tainted[r.binding as usize] && reads(r, &only))
+        let mut worklist: Vec<u32> = Vec::new();
+        for (b, &is_tainted) in tainted.iter().enumerate() {
+            if !is_tainted {
+                continue;
+            }
+            for &(stmt_i, ref_i) in &deps[b] {
+                if !stmt_tainted[stmt_i as usize]
+                    && reads(&self.stmts[stmt_i as usize].refs[ref_i as usize], &only)
                 {
-                    continue;
+                    stmt_tainted[stmt_i as usize] = true;
+                    worklist.push(stmt_i);
                 }
-                stmt_tainted[i] = true;
-                changed = true;
-                for &b in &s.declares {
-                    if self.bindings[b as usize].import.is_none() {
-                        tainted[b as usize] = true;
+            }
+        }
+        let mut cursor = 0;
+        while cursor < worklist.len() {
+            let i = worklist[cursor] as usize;
+            cursor += 1;
+            for &b in &self.stmts[i].declares {
+                if self.bindings[b as usize].import.is_none() && !tainted[b as usize] {
+                    tainted[b as usize] = true;
+                    for &(next_stmt, _) in &deps[b as usize] {
+                        if !stmt_tainted[next_stmt as usize] {
+                            stmt_tainted[next_stmt as usize] = true;
+                            worklist.push(next_stmt);
+                        }
                     }
                 }
             }
@@ -3096,6 +3177,7 @@ impl Module {
         // A chain that only builds a value is not load-time code, unless its root is
         // what changed.
         let mut pure_calls = 0;
+        let mut budget = Budget::new();
         let mut evaluation = relinked
             .then(|| "an import of a name that was added, removed or redeclared".to_owned());
         for (s, _) in self.stmts.iter().zip(&stmt_tainted).filter(|(_, t)| **t) {
@@ -3113,7 +3195,7 @@ impl Module {
             if !e.unless.is_empty()
                 && e.unless
                     .iter()
-                    .all(|c| self.holds(c, Some(&tainted), oracle, FUEL))
+                    .all(|c| self.holds(c, Some(&tainted), oracle, FUEL, &mut budget))
             {
                 pure_calls += 1;
             } else if evaluation.is_none() {
@@ -3427,6 +3509,23 @@ mod tests {
         assert_eq!(ch(base, &head), Changed::default());
     }
 
+    /// A local that shadows `undefined`, `NaN` or `Infinity` can run code when
+    /// it is coerced, so changing it is a load-time change of the module
+    /// even when no export reads it.
+    #[test]
+    fn a_shadowed_primitive_global_is_load_time_code() {
+        let base =
+            "const NaN = { valueOf: () => 1 };\nconst zoomed = -NaN;\nexport const name = 'x';\n";
+        let head = base.replace("() => 1", "() => 2");
+        let c = ch(base, &head);
+        assert!(c.evaluation);
+        assert_eq!(
+            c.load_time.as_deref(),
+            Some("a declaration that load-time code uses changed")
+        );
+        assert!(c.exports.is_empty());
+    }
+
     #[test]
     fn what_counts_as_evaluated() {
         let ev = |src: &str| {
@@ -3445,6 +3544,7 @@ mod tests {
             "const cond = 1, other = null;\nexport const v = cond ? 1 : 2, w = other || null, n = \
              !other, t = typeof other;",
             "export const t = typeof window, u = typeof window === 'undefined' ? 1 : 2;",
+            "export const a = -NaN, b = `t${Infinity}`, c = +undefined;",
             "class Base {}\nfunction Old() {}\nexport class A extends Base {}\nexport class B \
              extends Old {}\nexport class E extends Error {}\nexport class N extends null {}",
             "declare const g: number;\nexport abstract class A {}\nexport interface I {}",
@@ -3466,6 +3566,18 @@ mod tests {
             (
                 "export const a = o + 1;",
                 "an operator on a non-primitive value",
+            ),
+            (
+                "const NaN = { valueOf() { return 1; } };\nexport const a = -NaN;",
+                "an operator on a non-primitive value",
+            ),
+            (
+                "const undefined = { valueOf() { return 1; } };\nexport const a = +undefined;",
+                "an operator on a non-primitive value",
+            ),
+            (
+                "const NaN = { toString() { return 'x'; } };\nexport const a = `${NaN}`;",
+                "a template literal over non-primitive values",
             ),
             ("export class K { static x = f(); }", "a call of f"),
             ("@d class K {}\nexport { K };", "a decorator"),
@@ -3788,6 +3900,43 @@ mod tests {
             "import { reg, handler } from './f';\nexport const GET = reg.items[0](handler);\n";
         let t = taint_with(src, "import {", &["handler"], &two).expect("taint");
         assert_eq!(t.evaluation.as_deref(), Some("a call of reg.items[0]"));
+    }
+
+    /// Builders `b0` to `b{levels}`, each calling the one before it `calls`
+    /// times, and an export that calls the last one.
+    fn builder_dag(levels: usize, calls: usize) -> String {
+        let mut src = String::from("function b0() { return 1; }\n");
+        for i in 1..=levels {
+            src.push_str(&format!("function b{i}() {{\n"));
+            for c in 0..calls {
+                src.push_str(&format!("  const c{c} = b{}();\n", i - 1));
+            }
+            src.push_str("  return 1;\n}\n");
+        }
+        src.push_str(&format!("export const out = b{levels}();\n"));
+        src
+    }
+
+    #[test]
+    fn a_builder_dag_is_checked_within_a_budget() {
+        // Every builder calls the one before it twenty times: the checks of the
+        // one statement that calls the last builder multiply by twenty per
+        // level, so six levels are millions of them, all below `FUEL`. A file
+        // may be written to be exactly this, and the budget stops the walk and
+        // answers on the safe side: the call counts as load-time code.
+        let dag = builder_dag(6, 20);
+        let head = format!("{dag}export const changed = 1;\n");
+        let base = "export const changed = 1;\n";
+        let c = ch(base, &head);
+        assert!(c.evaluation, "{c:?}");
+        assert_eq!(
+            c.load_time.as_deref(),
+            Some("a call of b6 is new or changed")
+        );
+        // Within the budget the walk is followed, and the call only builds a value.
+        let dag = builder_dag(6, 1);
+        let head = format!("{dag}export const changed = 1;\n");
+        assert!(!ch(base, &head).evaluation);
     }
 
     #[test]
@@ -4442,5 +4591,25 @@ mod tests {
             .err(),
             Some("`import =`")
         );
+    }
+
+    #[test]
+    fn taint_follows_reverse_ordered_chain_linearly() {
+        use std::fmt::Write as _;
+
+        let mut src = String::from("import { x } from './a';\nexport const unrelated = 1;\n");
+        let chain = 2000;
+        for c in 0..chain {
+            if c == 0 {
+                let _ = writeln!(src, "export function c0() {{ return c1(); }}");
+            } else if c + 1 < chain {
+                let _ = writeln!(src, "function c{c}() {{ return c{}(); }}", c + 1);
+            } else {
+                let _ = writeln!(src, "function c{c}() {{ return x; }}");
+            }
+        }
+        let t = taint(&src, "import", &["x"]).expect("taint");
+        assert_eq!(t.exports, vec!["c0".to_owned()]);
+        assert_eq!(t.evaluation, None);
     }
 }

@@ -325,3 +325,63 @@ fn known_alternatives_stay_next_to_the_bound() {
     assert!(out.contains("./handlers/*"), "{out}");
     assert!(!out.contains("computed_specifier"), "{out}");
 }
+
+/// Loads after a long prefix of empty statements do not rescan the prefix for
+/// every load: the enclosing statement is found by bisection, the leaving
+/// `if`s are collected once per list, and every scanned guard is charged to the
+/// evaluation budget.
+#[test]
+fn many_loads_after_a_long_statement_prefix_stay_linear() {
+    const PREFIX: usize = 1_000_000;
+    const LOADS: usize = 4_000;
+    let mut src = String::from(
+        "export function load(name: string) {\n  if (!name.startsWith('./handlers/')) throw new \
+         Error('x');\n",
+    );
+    for _ in 0..PREFIX {
+        src.push(';');
+    }
+    for _ in 0..LOADS {
+        src.push_str("require(name);");
+    }
+    src.push_str("}\n");
+    let t = std::time::Instant::now();
+    let out = show(&src);
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    let bounded = "require dir:./handlers/* !partial_specifier/unknown";
+    assert_eq!(out.lines().count(), LOADS);
+    assert!(
+        out.lines().all(|l| l == bounded),
+        "{}",
+        out.lines().next().unwrap_or_default()
+    );
+}
+
+/// A long run of leaving `if`s before many loads charges each scanned guard to
+/// the evaluation budget instead of copying the cached prefix for every load.
+#[test]
+fn many_exit_guards_before_loads_stay_linear() {
+    const GUARDS: usize = 200_000;
+    const LOADS: usize = 4_000;
+    let mut src = String::from(
+        "export function load(name: string, a: any) {\n  if (!name.startsWith('./handlers/')) \
+         throw new Error('x');\n",
+    );
+    for _ in 0..GUARDS {
+        src.push_str("if(a)return;");
+    }
+    for _ in 0..LOADS {
+        src.push_str("require(name);");
+    }
+    src.push_str("}\n");
+    let t = std::time::Instant::now();
+    let out = show(&src);
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    // The budget runs out inside the run of guards, so the loads stay open.
+    assert_eq!(out.lines().count(), LOADS);
+    assert!(
+        out.lines().all(|l| l == OPEN),
+        "{}",
+        out.lines().next().unwrap_or_default()
+    );
+}

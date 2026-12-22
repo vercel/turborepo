@@ -5,14 +5,11 @@
 //
 //   node scripts/partition-rust-tests.mjs --shard 1/3
 //
-// On macOS and Linux, asks `turbo run test --filter=turborepo-crates --dry=json`
-// which crates the change can affect (using Turborepo's built-in `turbo trace`
-// narrowing on the inferred Cargo workspace test task). On Windows, where
-// `turbo trace` is not supported yet, runs every workspace crate except the
-// Unix-only `turborepo-trace*` crates.
+// Ask the inferred Cargo workspace test task which crates the change can
+// affect. Windows still omits the Unix-only trace suites after selection.
 //
-// Prints `-p <crate> ...` for `turborepo-crates#test:shard`, or `skip` when
-// the shard has no selected crate.
+// Prints one argument list per Cargo invocation for `turborepo-crates#test:shard`,
+// or `skip` when the shard has no selected crate.
 
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -27,8 +24,8 @@ const UNIX_ONLY = /^turborepo-trace/;
 
 // Relative test-execution weights (seconds measured on macOS CI) so shards
 // balance heavy crates instead of putting all slow crates on one runner.
-// Shard 1 always gets `turbo` (highest weight) so `Save Cargo target` caches
-// the full dependency graph.
+// When selected, `turbo` has the highest weight, so shard 1 seeds the
+// Cargo library cache with the CLI dependency graph.
 const CRATE_WEIGHTS = new Map([
   ["turbo", 190],
   ["turborepo-trace-lang-js", 150],
@@ -52,11 +49,19 @@ const DEFAULT_WEIGHT = 2;
 
 // Extracts the crates that `turborepo-crates#test` will run from
 // `turbo run test --filter=turborepo-crates --dry=json`.
-export function cratesFromDryRun(dryRun, allCrates) {
-  const task = (dryRun.tasks ?? []).find(
+function workspaceTask(dryRun) {
+  return (dryRun.tasks ?? []).find(
     (item) => item.taskId === "turborepo-crates#test"
   );
-  if (!task || !task.command || task.command === "<NONEXISTENT>") {
+}
+
+export function cratesFromDryRun(dryRun, allCrates) {
+  const task = workspaceTask(dryRun);
+  if (
+    !task?.command ||
+    task.command === "<NONEXISTENT>" ||
+    task.command === "<OPT OUT>"
+  ) {
     return [];
   }
   const tokens = task.command.split(/\s+/);
@@ -96,16 +101,43 @@ export function partitionCrates(crates, shard, total) {
   return buckets[shard - 1].sort();
 }
 
-export function cargoShardArgs({ crates, shard, total, windows }) {
+export function cargoShardArgs({ crates, shard, total, windows, binaries }) {
   const runnable = windows
     ? crates.filter((name) => !UNIX_ONLY.test(name))
     : crates;
   const assigned =
-    shard === undefined ? [...runnable].sort() : partitionCrates(runnable, shard, total);
+    shard === undefined
+      ? [...runnable].sort()
+      : partitionCrates(runnable, shard, total);
   if (assigned.length === 0) {
     return SKIP;
   }
-  return assigned.flatMap((name) => ["-p", name]).join(" ");
+  // Cargo applies --test to every package in an invocation. Keep full crates
+  // separate so they still run unit tests, examples, and doctests.
+  const full = [];
+  const filtered = [];
+  for (const crate of assigned) {
+    const names = binaries?.[crate];
+    if (!Array.isArray(names) || !names.length || !names.every(isTargetName)) {
+      full.push("-p", crate);
+      continue;
+    }
+    // A target name in one package may also exist in another. Do not
+    // select the other package's binary by combining their filters.
+    const args = ["-p", crate];
+    for (const name of [...new Set(names)].sort()) args.push("--test", name);
+    filtered.push(args);
+  }
+  return [full, ...filtered]
+    .filter((args) => args.length)
+    .map((args) => args.join(" "))
+    .join("\n");
+}
+
+// The workflow passes space-separated arguments. Keep unfamiliar names at
+// package granularity rather than splitting them or treating them as globs.
+function isTargetName(name) {
+  return typeof name === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/.test(name);
 }
 
 export function parseShard(argv) {
@@ -123,6 +155,13 @@ export function parseShard(argv) {
     throw new Error(`--shard index ${shard} exceeds total ${total}`);
   }
   return { shard, total };
+}
+
+export function selectionFromDryRun(dryRun, allCrates) {
+  return {
+    crates: cratesFromDryRun(dryRun, allCrates),
+    binaries: workspaceTask(dryRun)?.resolvedTaskDefinition?.cargoTestBinaries
+  };
 }
 
 function main() {
@@ -145,27 +184,26 @@ function main() {
     .map((pkg) => pkg.name)
     .sort();
 
-  let selected = allCrates;
-  if (!windows) {
-    try {
-      const dryRun = turbo([
-        "run",
-        "test",
-        "--filter=turborepo-crates",
-        "--dry=json"
-      ]);
-      selected = cratesFromDryRun(dryRun, allCrates);
-    } catch (error) {
-      console.error(
-        `::warning::Falling back to all crates (${error.message})`
-      );
-    }
+  let selected = { crates: allCrates };
+  try {
+    const dryRun = turbo([
+      "run",
+      "test",
+      "--filter=turborepo-crates",
+      "--dry=json"
+    ]);
+    selected = selectionFromDryRun(dryRun, allCrates);
+  } catch (error) {
+    console.error(`::warning::Falling back to all crates (${error.message})`);
   }
 
-  const args = cargoShardArgs({ crates: selected, shard, total, windows });
-  const count = args === SKIP ? 0 : args.split(" ").length / 2;
+  const args = cargoShardArgs({ ...selected, shard, total, windows });
+  const flags = args.split(/\s+/);
+  const count = flags.filter((arg) => arg === "-p").length;
+  const tests = flags.filter((arg) => arg === "--test").length;
   console.error(
-    `Selected ${selected.length} of ${allCrates.length} crates; shard ${shard ?? 1}/${total} runs ${count}.`
+    `Selected ${selected.crates.length} of ${allCrates.length} crates; shard ${shard ?? 1}/${total} runs ${count}.` +
+      (tests ? ` Filtered by ${tests} integration target names.` : "")
   );
   console.log(args);
 }

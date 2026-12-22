@@ -49,11 +49,15 @@ pub mod eval;
 pub mod parse;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Observations, UncertaintyKind};
 use turborepo_trace_frameworks::fsx;
 
 use self::{
@@ -83,6 +87,13 @@ pub const MAKEFILE_NAMES: &[&str] = &["GNUmakefile", "makefile", "Makefile"];
 const MAX_DEPTH: usize = 8;
 /// Maximum number of targets per makefile.
 const MAX_TARGETS: usize = 5_000;
+/// Pattern-rule candidates and recursive attempts in one makefile.
+const MAX_IMPLICIT_WORK: usize = 8_192;
+/// Expanded recipe bytes charged across every target of one makefile.
+const MAX_RECIPE_BYTES: usize = 1024 * 1024;
+/// Owned probe-path bytes copied into task specs. The paths themselves live in
+/// one [`Observations`] set; this only bounds the compatibility copies.
+const MAX_PROBE_COPY_BYTES: usize = 64 * 1024;
 
 /// The makefile GNU make would read in `dir`.
 pub fn find_makefile(dir: &Path) -> Option<PathBuf> {
@@ -92,8 +103,8 @@ pub fn find_makefile(dir: &Path) -> Option<PathBuf> {
 /// One recipe of a target, with what its automatic variables refer to.
 #[derive(Clone, Debug, Default)]
 pub struct Recipe {
-    /// Raw lines.
-    pub lines: Vec<String>,
+    /// Raw lines, shared by every target of the rule that contributed them.
+    pub lines: Arc<Vec<String>>,
     /// `$*`.
     pub stem: String,
     /// The first prerequisite of the rule that provided the recipe (`$<`), if
@@ -129,6 +140,13 @@ pub struct Analysis {
     pub db: Db,
     /// Targets by name.
     pub targets: BTreeMap<String, Target>,
+    /// Recipe bytes already expanded for this makefile.
+    recipe_work: Arc<AtomicUsize>,
+    /// Makefile and missing-include paths, owned once and referenced by every
+    /// task.
+    probes: Arc<Observations>,
+    /// Bytes of those paths copied into task specs.
+    probe_copy: Arc<AtomicUsize>,
 }
 
 /// A pattern rule usable for implicit targets.
@@ -137,7 +155,7 @@ struct PatternRule {
     targets: Vec<String>,
     prereqs: Vec<String>,
     order_only: Vec<String>,
-    recipe: Vec<String>,
+    recipe: Arc<Vec<String>>,
     issues: Vec<Issue>,
 }
 
@@ -171,6 +189,7 @@ pub fn analyze(makefile: &Path) -> Analysis {
 pub fn resolve(db: Db) -> Analysis {
     let mut targets: BTreeMap<String, Target> = BTreeMap::new();
     for r in db.rules.iter().filter(|r| !r.pattern) {
+        let shared_recipe = Arc::new(r.recipe.clone());
         for t in &r.targets {
             if parse::is_special_target(t) || t.is_empty() {
                 continue;
@@ -195,7 +214,7 @@ pub fn resolve(db: Db) -> Analysis {
             }
             if !r.recipe.is_empty() {
                 let rec = Recipe {
-                    lines: r.recipe.clone(),
+                    lines: Arc::clone(&shared_recipe),
                     stem: r.stem.clone().unwrap_or_else(|| explicit_stem(&db, t)),
                     first: r.prereqs.first().cloned(),
                 };
@@ -208,7 +227,14 @@ pub fn resolve(db: Db) -> Analysis {
             }
         }
     }
-    let mut a = Analysis { db, targets };
+    let probes = Arc::new(probe_observations(&db));
+    let mut a = Analysis {
+        db,
+        targets,
+        recipe_work: Arc::new(AtomicUsize::new(0)),
+        probes,
+        probe_copy: Arc::new(AtomicUsize::new(0)),
+    };
     let rules = a.pattern_rules();
     let mentions: BTreeSet<String> = a
         .targets
@@ -220,13 +246,18 @@ pub fn resolve(db: Db) -> Analysis {
         })
         .collect();
     // Explicit targets without a recipe get one from a pattern rule.
+    let mut implicit_budget = ImplicitBudget {
+        work: 0,
+        failed: HashMap::new(),
+        incomplete: false,
+    };
     let names: Vec<String> = a.targets.keys().cloned().collect();
     for n in &names {
         let t = &a.targets[n];
         if !t.recipes.is_empty() || t.phony {
             continue;
         }
-        if let Some(m) = a.implicit(&rules, &mentions, n, 0) {
+        if let Some(m) = a.implicit(&rules, &mentions, n, 0, &mut implicit_budget) {
             let t = a.targets.get_mut(n).expect("target");
             extend_dedup(&mut t.prereqs, &m.prereqs);
             extend_dedup(&mut t.order_only, &m.order_only);
@@ -249,7 +280,7 @@ pub fn resolve(db: Db) -> Analysis {
         if a.targets.contains_key(&p) || a.db.phony.contains(&p) {
             continue;
         }
-        if let Some(m) = a.implicit(&rules, &mentions, &p, 0) {
+        if let Some(m) = a.implicit(&rules, &mentions, &p, 0, &mut implicit_budget) {
             queue.extend(m.prereqs.iter().chain(&m.order_only).cloned());
             a.targets.insert(
                 p.clone(),
@@ -265,6 +296,15 @@ pub fn resolve(db: Db) -> Analysis {
                 },
             );
         }
+    }
+    if implicit_budget.incomplete {
+        push_issue(
+            &mut a.db.issues,
+            (
+                UncertaintyKind::ParseIncomplete,
+                "make implicit-rule search exceeded its budget".into(),
+            ),
+        );
     }
     a
 }
@@ -288,6 +328,21 @@ fn extend_dedup(v: &mut Vec<String>, add: &[String]) {
     }
 }
 
+fn same_pattern(a: &PatternRule, b: &PatternRule) -> bool {
+    a.targets == b.targets
+        && a.prereqs == b.prereqs
+        && a.order_only == b.order_only
+        && *a.recipe == *b.recipe
+}
+
+/// Work shared by every implicit-rule search in one makefile.
+struct ImplicitBudget {
+    work: usize,
+    /// Failed lookups, keyed by file and remaining depth.
+    failed: HashMap<(String, usize), ()>,
+    incomplete: bool,
+}
+
 /// A pattern rule applied to one file.
 struct Implicit {
     prereqs: Vec<String>,
@@ -309,13 +364,17 @@ impl Analysis {
                 }
                 continue;
             }
-            out.push(PatternRule {
+            let rule = PatternRule {
                 targets: r.targets.clone(),
                 prereqs: r.prereqs.clone(),
                 order_only: r.order_only.clone(),
-                recipe: r.recipe.clone(),
+                recipe: Arc::new(r.recipe.clone()),
                 issues: r.issues.clone(),
-            });
+            };
+            if out.iter().any(|e: &PatternRule| same_pattern(e, &rule)) {
+                continue;
+            }
+            out.push(rule);
         }
         let no_builtins = self.db.vars.get("MAKEFLAGS").is_some_and(|v| {
             eval::words(&v.value).any(|w| {
@@ -332,7 +391,7 @@ impl Analysis {
                     targets: vec![t.to_string()],
                     prereqs: vec![p.to_string()],
                     order_only: Vec::new(),
-                    recipe: vec![recipe.to_string()],
+                    recipe: Arc::new(vec![recipe.to_string()]),
                     issues: Vec::new(),
                 });
             }
@@ -349,12 +408,25 @@ impl Analysis {
         mentions: &BTreeSet<String>,
         file: &str,
         depth: usize,
+        budget: &mut ImplicitBudget,
     ) -> Option<Implicit> {
         if file.contains('%') || file.is_empty() || depth > 2 || has_unknown(file) {
             return None;
         }
+        if budget.failed.contains_key(&(file.to_string(), depth)) {
+            return None;
+        }
+        if budget.incomplete {
+            return None;
+        }
         for r in rules {
             for tp in &r.targets {
+                budget.work += 1;
+                if budget.work > MAX_IMPLICIT_WORK {
+                    budget.incomplete = true;
+                    budget.failed.insert((file.to_string(), depth), ());
+                    return None;
+                }
                 // Match-anything rules only for direct targets.
                 if tp == "%" && depth > 0 {
                     continue;
@@ -379,7 +451,9 @@ impl Analysis {
                     mentions.contains(p)
                         || self.targets.contains_key(p)
                         || fsx::exists(&fsx::join(&self.db.dir, p))
-                        || self.implicit(rules, mentions, p, depth + 1).is_some()
+                        || self
+                            .implicit(rules, mentions, p, depth + 1, budget)
+                            .is_some()
                 });
                 if !ok {
                     continue;
@@ -396,6 +470,7 @@ impl Analysis {
                 });
             }
         }
+        budget.failed.insert((file.to_string(), depth), ());
         None
     }
 
@@ -406,7 +481,13 @@ impl Analysis {
         }
         let rules = self.pattern_rules();
         let mentions = BTreeSet::new();
-        self.implicit(&rules, &mentions, target, 0).is_some()
+        let mut budget = ImplicitBudget {
+            work: 0,
+            failed: HashMap::new(),
+            incomplete: false,
+        };
+        self.implicit(&rules, &mentions, target, 0, &mut budget)
+            .is_some()
     }
 
     /// Variables exported to recipes whose value is known.
@@ -464,8 +545,40 @@ impl Analysis {
             set("%", String::new());
             e.push_locals(auto);
             let mut cmds = Vec::new();
-            for raw in &r.lines {
+            for raw in r.lines.iter() {
+                let charged = self.recipe_work.load(Ordering::Relaxed);
+                let next = charged.saturating_add(raw.len());
+                if next > MAX_RECIPE_BYTES {
+                    push_issue(
+                        &mut issues,
+                        (
+                            UncertaintyKind::ParseIncomplete,
+                            "make recipe expansion exceeded its budget".into(),
+                        ),
+                    );
+                    self.recipe_work
+                        .store(MAX_RECIPE_BYTES + 1, Ordering::Relaxed);
+                    break;
+                }
+                self.recipe_work.store(next, Ordering::Relaxed);
                 let x = e.expand(raw);
+                let grown = self
+                    .recipe_work
+                    .load(Ordering::Relaxed)
+                    .saturating_add(x.len());
+                if grown > MAX_RECIPE_BYTES {
+                    push_issue(
+                        &mut issues,
+                        (
+                            UncertaintyKind::ParseIncomplete,
+                            "make recipe expansion exceeded its budget".into(),
+                        ),
+                    );
+                    self.recipe_work
+                        .store(MAX_RECIPE_BYTES + 1, Ordering::Relaxed);
+                    break;
+                }
+                self.recipe_work.store(grown, Ordering::Relaxed);
                 for piece in split_recipe(&x) {
                     let p = strip_recipe_prefixes(&piece);
                     if !p.trim().is_empty() {
@@ -543,9 +656,20 @@ impl Analysis {
         let dir = &self.db.dir;
         let rel = ws.rel(dir);
         let mut d = DiscoveredTask::new(TaskId::make(rel.clone(), name), name, dir.clone());
-        d.files = self.db.files.clone();
-        for m in &self.db.missing {
-            d.spec.config(m.clone());
+        if !self.probes.is_empty() {
+            d.decided_by.key.push(Arc::clone(&self.probes));
+        }
+        if self.admit_probe_copy() {
+            d.files = self.db.files.clone();
+            for m in &self.db.missing {
+                d.spec.config(m.clone());
+            }
+        } else {
+            d.spec.uncertain(
+                UncertaintyKind::ParseIncomplete,
+                "make probe copy budget exceeded",
+            );
+            d.spec.membership(dir.clone(), "**", "make probes shared");
         }
         for (p, order_only) in t
             .prereqs
@@ -602,6 +726,34 @@ impl Analysis {
         }
         Some(d)
     }
+
+    /// Whether this task may own a copy of the shared probe paths.
+    fn admit_probe_copy(&self) -> bool {
+        let n = self
+            .probes
+            .reads
+            .iter()
+            .chain(&self.probes.missing)
+            .map(|p| p.as_os_str().len())
+            .sum::<usize>();
+        if n == 0 {
+            return true;
+        }
+        let prev = self.probe_copy.fetch_add(n, Ordering::Relaxed);
+        if prev.saturating_add(n) > MAX_PROBE_COPY_BYTES {
+            self.probe_copy.fetch_sub(n, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
+    }
+}
+
+fn probe_observations(db: &Db) -> Observations {
+    let mut o = Observations::default();
+    o.reads.extend(db.files.iter().cloned());
+    o.missing.extend(db.missing.iter().cloned());
+    o
 }
 
 /// Matches a target pattern: (stem for `$*`, directory part, stem without the
@@ -701,7 +853,7 @@ impl TaskSource for MakeSource {
     }
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
-        let found = find_quietly(
+        let (found, walk_incomplete) = find_quietly_status(
             cx,
             MAX_DEPTH,
             &|n| MAKEFILE_NAMES.contains(&n),
@@ -730,11 +882,37 @@ impl TaskSource for MakeSource {
             turborepo_trace_core::record::pause_listings(|| {
                 let a = analyze(mk);
                 for name in a.targets.keys() {
-                    if let Some(t) = a.task(cx.workspace, name) {
+                    if let Some(mut t) = a.task(cx.workspace, name) {
+                        if walk_incomplete {
+                            t.spec.uncertain(
+                                UncertaintyKind::ParseIncomplete,
+                                "make discovery walk incomplete",
+                            );
+                            t.spec.membership(
+                                cx.package.dir.clone(),
+                                "**",
+                                "make discovery incomplete",
+                            );
+                        }
                         out.push(t);
                     }
                 }
             });
+        }
+        if walk_incomplete && out.is_empty() {
+            let rel = cx.workspace.rel(&cx.package.dir);
+            let mut t = DiscoveredTask::new(
+                crate::spec::TaskId::make(rel, ".discovery"),
+                ".discovery",
+                cx.package.dir.clone(),
+            );
+            t.spec.uncertain(
+                UncertaintyKind::ParseIncomplete,
+                "make discovery walk incomplete",
+            );
+            t.spec
+                .membership(cx.package.dir.clone(), "**", "make discovery incomplete");
+            out.push(t);
         }
         out
     }
@@ -752,6 +930,15 @@ pub(crate) fn find_quietly(
     pred: &dyn Fn(&str) -> bool,
     listing: &str,
 ) -> Vec<PathBuf> {
+    find_quietly_status(cx, max_depth, pred, listing).0
+}
+
+fn find_quietly_status(
+    cx: &SourceCx<'_>,
+    max_depth: usize,
+    pred: &dyn Fn(&str) -> bool,
+    listing: &str,
+) -> (Vec<PathBuf>, bool) {
     use std::sync::{Arc, OnceLock};
 
     use turborepo_trace_core::record;
@@ -784,7 +971,8 @@ pub(crate) fn find_quietly(
         (block.len(), h.finish())
     };
     type Key = (PathBuf, PathBuf, usize, (usize, u64));
-    static M: OnceLock<crate::recognizers::bins::RecMemo<Key, Arc<Vec<PathBuf>>>> = OnceLock::new();
+    type Walked = Arc<(Vec<PathBuf>, bool)>;
+    static M: OnceLock<crate::recognizers::bins::RecMemo<Key, Walked>> = OnceLock::new();
     let all = M
         .get_or_init(crate::recognizers::bins::RecMemo::new)
         .get_or(
@@ -796,17 +984,18 @@ pub(crate) fn find_quietly(
             ),
             || {
                 Arc::new(record::pause_listings(|| {
-                    cx.find_files(max_depth, &|_| true)
+                    cx.find_files_capped(max_depth, &|_| true)
                 }))
             },
         );
     let found = all
+        .0
         .iter()
         .filter(|p| pred(p.file_name().and_then(|n| n.to_str()).unwrap_or("")))
         .cloned()
         .collect();
     record::listing(&cx.package.dir, listing);
-    found
+    (found, all.1)
 }
 
 /// `make [-C dir] [-f file] [targets]`, `gmake`, `$(MAKE)`: a dep on
@@ -1074,5 +1263,116 @@ mod tests {
     fn recipe_split_and_prefix() {
         assert_eq!(strip_recipe_prefixes("  @-+ echo"), "echo");
         assert_eq!(split_recipe("a\\\nb\nc"), ["a\\\nb", "c"]);
+    }
+
+    #[test]
+    fn multi_target_recipe_is_shared() {
+        let body = "echo shared-recipe";
+        let a = an(&format!("a b c:\n\t{body}\n"));
+        let p0 = Arc::as_ptr(&a.targets["a"].recipes[0].lines);
+        let p1 = Arc::as_ptr(&a.targets["b"].recipes[0].lines);
+        let p2 = Arc::as_ptr(&a.targets["c"].recipes[0].lines);
+        assert_eq!(p0, p1);
+        assert_eq!(p1, p2);
+        assert_eq!(a.recipe_lines(&a.targets["a"]).0, ["echo shared-recipe"]);
+        assert_eq!(a.recipe_lines(&a.targets["c"]).0, ["echo shared-recipe"]);
+    }
+
+    #[test]
+    fn recipe_budget_stops_across_targets() {
+        let line = "x".repeat(80_000);
+        let mut src = String::new();
+        let n = (MAX_RECIPE_BYTES / line.len()) + 3;
+        let names: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+        src.push_str(&names.join(" "));
+        src.push_str(":\n\t");
+        src.push_str(&line);
+        src.push('\n');
+        let a = an(&src);
+        let mut incomplete =
+            a.db.issues
+                .iter()
+                .any(|(k, m)| *k == UncertaintyKind::ParseIncomplete && m.contains("recipe"));
+        for name in &names {
+            let (_, issues, _) = a.recipe_lines(&a.targets[name]);
+            incomplete |= issues
+                .iter()
+                .any(|(k, m)| *k == UncertaintyKind::ParseIncomplete && m.contains("recipe"));
+        }
+        assert!(incomplete);
+    }
+
+    #[test]
+    fn shared_probes_are_one_set_until_the_copy_budget() {
+        let mut src = String::new();
+        for i in 0..30 {
+            src.push_str(&format!(
+                "include missing-{i}-abcdefghijklmnopqrstuvwxyz.mk\n"
+            ));
+        }
+        for i in 0..80 {
+            src.push_str(&format!("t{i}:\n\ttrue\n"));
+        }
+        let a = an(&src);
+        let ws = Workspace::from_roots(Path::new("/nonexistent-mk"), ["."]);
+        // Discovery asks for every target. The budget is charged per ask.
+        let built: Vec<_> = (0..80)
+            .filter_map(|i| a.task(&ws, &format!("t{i}")))
+            .collect();
+        let first = &built[0];
+        let last = built.last().expect("t79");
+        assert!(
+            !first.decided_by.key.is_empty(),
+            "probes are referenced, not only copied"
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &first.decided_by.key[0],
+            &last.decided_by.key[0]
+        ));
+        assert!(!first.files.is_empty());
+        assert!(
+            last.files.is_empty(),
+            "later tasks must not own another copy of the probe paths"
+        );
+        assert!(last.spec.uncertainties.iter().any(|u| {
+            u.kind == UncertaintyKind::ParseIncomplete && u.detail.contains("probe copy")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_does_not_expand_directory_aliases() {
+        let root = std::env::temp_dir().join(format!("make-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real/Makefile"), b"all:\n\ttrue\n").unwrap();
+        for i in 0..8 {
+            std::os::unix::fs::symlink(root.join("real"), root.join(format!("alias{i}"))).unwrap();
+        }
+        let ws = Workspace::from_roots(&root, ["."]);
+        let cx = crate::sources::SourceCx {
+            workspace: &ws,
+            package: &ws.packages[0],
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n == "Makefile");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!incomplete);
+        assert_eq!(
+            files.len(),
+            1,
+            "directory aliases must not each contribute a makefile"
+        );
+    }
+
+    #[test]
+    fn implicit_search_budget_is_shared() {
+        let mut src = String::from("all: missing.o\n");
+        for i in 0..MAX_IMPLICIT_WORK + 32 {
+            src.push_str(&format!("%.o: %.c{i}\n\ttrue\n"));
+        }
+        let a = an(&src);
+        assert!(a.db.issues.iter().any(|(k, m)| {
+            *k == UncertaintyKind::ParseIncomplete && m.contains("implicit-rule")
+        }));
     }
 }

@@ -62,6 +62,16 @@ pub(super) fn rust_routes(installer: &str, path: &str, stable: &str) -> Vec<(Str
     for version in ["1.99.0", "1.100.0"] {
         let path = format!("/dist/channel-rust-{version}.toml");
         routes.push((path, manifest(version).into_bytes()));
+        for package in ["cargo", "rust-std", "rustc", "rust-src"] {
+            let suffix = if package == "rust-src" {
+                String::new()
+            } else {
+                format!("-{}", triple())
+            };
+            let path = format!("/dist/2026-10-01/{package}-{version}{suffix}.tar.xz");
+            let bytes = format!("https://static.rust-lang.org{path}").into_bytes();
+            routes.push((path, bytes));
+        }
     }
     let digest = format!("{:x}\n", Sha256::digest(installer)).into_bytes();
     for (arch, os) in ["x86_64", "aarch64"].into_iter().flat_map(|arch| {
@@ -162,7 +172,7 @@ cp "OUTSIDE/manifest-$3.toml" "$tc/lib/rustlib/multirust-channel-manifest.toml"
         } else {
             self.installer.as_str()
         };
-        LoopbackServer::new([(self.path.clone(), body.as_bytes().to_vec())], |_| {}).unwrap()
+        LoopbackServer::new(rust_routes(body, &self.path, "1.99.0"), |_| {}).unwrap()
     }
     fn resolver(&self, stable: &str) -> LoopbackServer {
         LoopbackServer::new(rust_routes(&self.installer, &self.path, stable), |_| {}).unwrap()
@@ -225,7 +235,7 @@ fn locked_rust_setup_is_private_atomic_repeatable_and_reinstallable() {
     let upstream = repo.upstream(false);
     for flags in [FROZEN, &["--tools-only", "--no-frozen"]] {
         assert_eq!(repo.run(&upstream, flags).unwrap(), 0);
-        assert_eq!(upstream.hits(), 1);
+        assert_eq!(upstream.hits(), 4);
     }
     let current = Installed::open(&repo.owned).current().unwrap().unwrap();
     let mut shims: Vec<_> = fs::read_dir(&current.bin)
@@ -398,7 +408,7 @@ fn rust_readiness_checks_are_read_only_and_detect_damage() {
     let manifest = repo.manifest();
     assert_eq!(repo.run(&upstream, CHECK).unwrap(), 0);
     // No download, rustup run, Cargo home or inventory change.
-    assert_eq!((upstream.hits(), repo.calls().len()), (1, 1));
+    assert_eq!((upstream.hits(), repo.calls().len()), (4, 1));
     assert_eq!(repo.manifest(), manifest);
     assert!(!repo.cargo_home().exists());
 
@@ -432,7 +442,8 @@ fn local_setup_creates_targets_and_refreshes_rust_selections() {
     let edited = TOOLCHAIN.replace("minimal\"", "minimal\"\ncomponents = [\"rust-src\"]");
     fs::write(&file, &edited).unwrap();
     assert_eq!(repo.run(&newer, local).unwrap(), 0);
-    assert_eq!(newer.requests(), ["/dist/channel-rust-1.99.0.toml"]);
+    assert_eq!(newer.requests()[0], "/dist/channel-rust-1.99.0.toml");
+    assert_eq!(newer.hits(), 5);
     assert_eq!(repo.locked("rust").version, "1.99.0");
     assert_eq!(repo.locked("rust").options["components"], ["rust-src"]);
     assert_eq!(repo.locked("rustup"), rustup);

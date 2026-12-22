@@ -1,7 +1,7 @@
 use libghostty_vt::style::{self, Underline};
 use ratatui::style::{Color, Modifier, Style};
 
-pub fn rgb_color(c: style::RgbColor) -> Color {
+pub fn rgb_color(c: libghostty_vt::color::Rgb) -> Color {
     Color::Rgb(c.r, c.g, c.b)
 }
 

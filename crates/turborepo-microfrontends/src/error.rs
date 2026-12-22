@@ -1,4 +1,4 @@
-use turborepo_errors::ParseDiagnostic;
+use turborepo_errors::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic};
 
 use crate::SUPPORTED_VERSIONS;
 
@@ -33,10 +33,18 @@ pub enum Error {
 impl Error {
     /// Constructs an error message from multiple biome diagnostic errors
     pub fn biome_error(errors: Vec<biome_diagnostics::Error>) -> Self {
-        let error_messages = errors
+        let truncated = errors.len() > MAX_PARSE_DIAGNOSTICS;
+        let mut error_messages = errors
             .into_iter()
+            .take(MAX_PARSE_DIAGNOSTICS)
             .map(|err| ParseDiagnostic::from(err.as_ref()).to_string())
             .collect::<Vec<_>>();
+        if truncated {
+            error_messages.push(format!(
+                "Additional errors omitted (showing first {}).",
+                error_messages.len()
+            ));
+        }
         Self::JsonParse(error_messages.join("\n"))
     }
 }

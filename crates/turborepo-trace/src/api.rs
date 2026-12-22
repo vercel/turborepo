@@ -316,6 +316,12 @@ fn command(repo: &Repo<'_>, req: &AffectedRequest) -> AffectedCmd {
             req.tests.clone()
         },
         strict: req.strict,
+        ..repo_command(repo)
+    }
+}
+
+fn repo_command(repo: &Repo<'_>) -> AffectedCmd {
+    AffectedCmd {
         loc: GraphLoc {
             root: Some(repo.root.as_std_path().to_path_buf()),
             graph: None,
@@ -328,12 +334,13 @@ fn command(repo: &Repo<'_>, req: &AffectedRequest) -> AffectedCmd {
 
 /// The selection document of `cmd` (`--format selection --mode enforce`).
 /// The document is handed over in process, not written and parsed again.
-fn selection(mut cmd: AffectedCmd) -> Result<Document, Error> {
+fn selection(mut cmd: AffectedCmd, cargo: Option<&cargo::TestPlan>) -> Result<Document, Error> {
     cmd.format = AffectedFormat::Selection;
     cmd.mode = Some(Mode::Enforce);
     let sink = crate::affected::SelectionSink::default();
     let host = crate::affected::Host {
         sink: Some(sink.clone()),
+        cargo,
     };
     let mut out = std::io::sink();
     crate::commands::finish(crate::affected::cmd_affected_for(
@@ -382,91 +389,40 @@ pub fn prefetch_requests(
 /// Selects the tests a change affects.
 #[tracing::instrument(skip_all)]
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {
-    match select(repo, req, false)? {
-        Selection::Tests(tests) => Ok(tests),
-        Selection::Unknown(why) => everything(repo, req, &why),
-    }
-}
-
-/// [`affected`] for a caller that narrows what it runs to the selection, and
-/// runs everything without one. `None`: there is nothing to narrow with.
-/// That is without a change (a checkout of the base itself with a clean
-/// working tree), and when the changes cannot be read. [`affected`] lists
-/// every test then, which takes the graph; this does not build it.
-#[tracing::instrument(skip_all)]
-pub fn affected_by_changes(
-    repo: &Repo<'_>,
-    req: &AffectedRequest,
-) -> Result<Option<AffectedTests>, Error> {
-    match select(repo, req, true)? {
-        Selection::Tests(tests) => Ok(Some(tests)),
-        Selection::Unknown(why) => {
-            tracing::debug!("no selection: {why}");
-            Ok(None)
-        }
-    }
-}
-
-/// What [`select`] found.
-enum Selection {
-    Tests(AffectedTests),
-    /// No selection could be made, for this reason.
-    Unknown(String),
-}
-
-/// The selection of `req`. With `needs_change`, no change is a reason for no
-/// selection; else it selects no test.
-fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<Selection, Error> {
     supported()?;
     check_tests(req)?;
     check_refs(req)?;
     host_defaults();
     if let Some(why) = unsupported_config(repo) {
-        return Ok(Selection::Unknown(why));
+        return everything(repo, req, &why);
     }
     let mut cmd = command(repo, req);
-    let changed = match &req.changes {
+    match &req.changes {
         Changes::Files(files) => {
             cmd.changed = files
                 .iter()
                 .map(|f| abs(repo, f).to_string_lossy().into_owned())
                 .collect();
-            files.len()
         }
         Changes::Scm { base, head } => {
-            match scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
-                Ok(changed) => changed,
-                Err(e) => {
-                    return Ok(Selection::Unknown(format!(
-                        "the changes cannot be read: {e}"
-                    )));
-                }
+            if let Err(e) = scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
+                return everything(repo, req, &format!("the changes cannot be read: {e}"));
             }
         }
-    };
-    if needs_change && changed == 0 {
-        return Ok(Selection::Unknown("there is no change".to_owned()));
     }
-    let doc = selection(cmd)?;
-    if doc.run == Run::All {
-        if doc.packages.is_empty() {
-            // The selection failed open. When it was the diff, every test is listed; any
-            // other failure (a bad request, a graph that cannot be built) is an
-            // error.
-            if doc.reason.code == "diff-unreadable" {
-                return Ok(Selection::Unknown(doc.reason.detail));
-            }
-            return Err(Error::Failed(doc.reason.detail));
+    let doc = selection(cmd, None)?;
+    if doc.run == Run::All && doc.packages.is_empty() {
+        if doc.reason.code == "diff-unreadable" {
+            return everything(repo, req, &doc.reason.detail);
         }
-        return Ok(Selection::Tests(report(
-            repo,
-            req,
-            &doc,
-            Some(&doc.reason.detail),
-        )));
+        return Err(Error::Failed(doc.reason.detail));
     }
-    Ok(Selection::Tests(report(repo, req, &doc, None)))
+    let all = (doc.run == Run::All).then_some(doc.reason.detail.as_str());
+    Ok(report(repo, req, &doc, all))
 }
+
+pub(crate) mod cargo;
+pub use cargo::{CargoTests, affected_cargo_packages};
 
 /// Every test, each with `AllTestsChanged { description }`.
 fn everything(
@@ -479,7 +435,7 @@ fn everything(
         base: None,
         list: ChangeList::default(),
     }) as Arc<dyn ChangeSource>);
-    let doc = selection(cmd)?;
+    let doc = selection(cmd, None)?;
     if doc.run == Run::All && doc.packages.is_empty() {
         return Err(Error::Failed(format!(
             "{description}; the tests cannot be listed either: {}",

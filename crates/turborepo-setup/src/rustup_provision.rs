@@ -20,6 +20,7 @@ use crate::{
 };
 
 const PART: &str = "rustup-init";
+const MAX_COMPONENT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
 /// Bump when this adapter stages different bytes for the same staging inputs.
 const STAGING_REVISION: u32 = 1;
@@ -52,7 +53,7 @@ pub enum Error {
 pub struct RustupTransport {
     client: DownloadClient,
     // Mirror and test transports change only the origin; lock provenance
-    // remains official. The private rustup downloads from the same origin.
+    // remains official.
     origin: String,
     /// Fixture-only stand-in runner and its leading arguments.
     #[cfg(any(test, feature = "test-support"))]
@@ -74,9 +75,8 @@ impl RustupTransport {
         Ok(Self::new(client, ORIGIN.into()))
     }
 
-    /// Send the official rustup and `dist` paths to a validated mirror base,
-    /// which also becomes the private rustup's `RUSTUP_DIST_SERVER`. No
-    /// redirect leaves its origin.
+    /// Send the official rustup and `dist` paths to a validated mirror base.
+    /// No redirect leaves its origin.
     pub fn mirrored(
         _policy: &crate::source_policy::ToolDownloadPolicy,
         mirror: &crate::mirror::Mirror,
@@ -103,6 +103,22 @@ impl RustupTransport {
     ) -> Self {
         self.runner = Some((program.into(), args.into_iter().map(Into::into).collect()));
         self
+    }
+
+    pub(crate) async fn component(
+        &self,
+        path: &str,
+        sha256: &str,
+    ) -> Result<Vec<u8>, turborepo_download::Error> {
+        let bytes = self
+            .client
+            .download_verified(
+                &format!("{}{path}", self.origin),
+                ExpectedSha256::from_hex(sha256)?,
+                Limits::new(MAX_COMPONENT_BYTES, Duration::from_secs(300))?,
+            )
+            .await?;
+        Ok(bytes.into_bytes())
     }
 
     pub(crate) async fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>, Error> {
@@ -362,13 +378,14 @@ impl PrivateHomes {
         &self.cargo
     }
 
-    /// A rustup invocation confined to these homes and the transport's
-    /// distribution, official or mirrored: caller home, toolchain and mirror
-    /// overrides are replaced, rustup never auto-installs or self-updates, and
-    /// PATH is left untouched. rustup checks every component against the
-    /// channel manifest; callers bind its `.tar.gz` entries to `turbo.lock`.
-    pub fn command(&self, rustup: &Path, transport: &RustupTransport) -> Command {
-        let origin = &transport.origin;
+    /// rustup must only see the private distribution, never a network origin.
+    pub(crate) fn command(
+        &self,
+        rustup: &Path,
+        transport: &RustupTransport,
+    ) -> io::Result<Command> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = transport;
         // Under a canonical `\\?\` store, rustup's image and homes get the
         // ordinary spelling unless only the verbatim one is exact.
         #[cfg(windows)]
@@ -389,15 +406,28 @@ impl PrivateHomes {
         };
         #[cfg(not(any(test, feature = "test-support")))]
         let mut command = Command::new(rustup);
+        let origin = url::Url::from_file_path(homes[1]).map_err(|_| io::ErrorKind::InvalidInput)?;
+        command.env_clear();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "forward only process search paths to private rustup"
+        )]
+        for key in ["PATH", "SystemRoot"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         command
+            .env("TEMP", homes[1])
+            .env("TMP", homes[1])
+            .env("TMPDIR", homes[1])
+            .env("HOME", homes[1])
             .env("RUSTUP_HOME", homes[0])
             .env("CARGO_HOME", homes[1])
-            .env("RUSTUP_DIST_SERVER", origin)
+            .env("RUSTUP_DIST_SERVER", origin.as_str())
             .env("RUSTUP_UPDATE_ROOT", format!("{origin}/rustup"))
-            .env("RUSTUP_AUTO_INSTALL", "0")
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .env_remove("RUSTUP_DIST_ROOT");
-        command
+            .env("RUSTUP_AUTO_INSTALL", "0");
+        Ok(command)
     }
 }
 

@@ -7,6 +7,7 @@ use turborepo_repository::{
     bootstrap::{BootstrapError, BootstrapWorkspace, Registry},
     package_json::PackageJson,
     package_manager::PackageManager,
+    repo_files::RepoFiles,
 };
 use turborepo_turbo_json::{FutureFlags, RawTurboJson, SetupPolicy};
 
@@ -94,6 +95,7 @@ fn infer(
     config: Option<&AbsoluteSystemPath>,
 ) -> Result<SetupRoot, Error> {
     let cwd = cwd.to_realpath()?;
+    let repo_files = RepoFiles::new();
     let directories: Vec<_> = cwd
         .ancestors()
         .scan(false, |stopped, dir| {
@@ -185,7 +187,7 @@ fn infer(
                     });
                 }
             }
-            check_nested_markers(dir, &path, &registry, &root_workspaces)?;
+            check_nested_markers(dir, &path, &registry, &root_workspaces, &repo_files)?;
         }
     }
     Ok(SetupRoot {
@@ -225,6 +227,7 @@ fn check_nested_markers(
     root: &AbsoluteSystemPath,
     registry: &Registry,
     root_workspaces: &[BootstrapWorkspace],
+    repo_files: &RepoFiles,
 ) -> Result<(), Error> {
     let nested = |name| Error::Nested {
         marker: dir.join_component(name),
@@ -261,9 +264,9 @@ fn check_nested_markers(
             None
         };
         let js_owned = if let Some(manager) = manager {
-            let source = manager.workspace_glob_source(root);
+            let source = manager.workspace_glob_source(root, repo_files);
             let globs = manager
-                .get_workspace_globs(root)
+                .get_workspace_globs(root, repo_files)
                 .map_err(|e| marker_error(&source, e))?;
             globs.target_is_workspace(root, dir)?
         } else {

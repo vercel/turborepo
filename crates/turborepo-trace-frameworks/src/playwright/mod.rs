@@ -19,7 +19,10 @@ pub mod recorded;
 pub mod selection;
 pub mod visits;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use turborepo_trace_core::{UncertaintyKind, eval::Value};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
@@ -50,6 +53,34 @@ pub const CONFIG_NAMES: &[&str] = &[
 /// Playwright's default `testMatch`.
 pub const DEFAULT_TEST_MATCH: &str = "**/*.@(spec|test).?(c|m)[jt]s?(x)";
 
+/// Projects materialized from one config. Past this, the rest is an
+/// uncertainty.
+const MAX_PROJECTS: usize = 256;
+/// Pattern text copied into those projects.
+const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Bytes of pattern text. Used to stop project inheritance before it copies
+/// the same patterns once per project without bound.
+fn pattern_bytes_of(ps: &[TestPattern]) -> usize {
+    ps.iter()
+        .map(|p| match p {
+            TestPattern::Glob(s) => s.len(),
+            TestPattern::Regex(r) => r.source().len(),
+        })
+        .sum()
+}
+
+/// Whether another project fits the count and byte budgets. Sets `over` when it
+/// does not, so later projects are not allocated.
+fn admit_project(over: &mut bool, expanded: &mut usize, n: usize, cost: usize) -> bool {
+    if *over || n >= MAX_PROJECTS || expanded.saturating_add(cost) > MAX_PATTERN_BYTES {
+        *over = true;
+        return false;
+    }
+    *expanded += cost;
+    true
+}
+
 /// The Playwright adapter.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Playwright;
@@ -75,11 +106,16 @@ impl Framework for Playwright {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(c) = fsx::first_existing(d, CONFIG_NAMES) {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 
@@ -293,85 +329,163 @@ pub fn load_config(config: &Path) -> (FrameworkInputs, BaseUrls) {
     // config writes it for whoever keeps the project to check whether the place
     // of the checkout decides something ([`crate::location`]). Directories
     // called `node_modules` are skipped below `testDir` only.
-    let mk = |name: String,
-              (td, td_plain): (PathBuf, bool),
-              inc: Vec<TestPattern>,
-              exc: Vec<TestPattern>| {
-        let repo = fsx::base().unwrap_or_else(|| PathBuf::from("/"));
-        let repo_s = repo.to_string_lossy().into_owned();
+    //
+    // Inherited patterns and the discovery spec are built once and shared.
+    // Projects past the count or byte budget are not allocated; the uncertainty
+    // is the conservative result.
+    let global = Arc::new(global);
+    let repo = fsx::base().unwrap_or_else(|| PathBuf::from("/"));
+    let repo_s = repo.to_string_lossy().into_owned();
+    // Read once. Each project's patterns decide whether they name the checkout;
+    // inherited projects reuse the spec built from the base patterns.
+    let config_names_repo = repo_s.len() > 1
+        && global
+            .config_files
+            .iter()
+            .any(|f| fsx::read_to_string(f).is_ok_and(|src| src.contains(repo_s.as_str())));
+    let names_repo = |ps: &[TestPattern]| {
+        ps.iter().any(|p| match p {
+            TestPattern::Glob(s) => s.contains(repo_s.as_str()),
+            TestPattern::Regex(r) => r.source().contains(repo_s.as_str()),
+        })
+    };
+    let spec_for = |td: &Path, td_plain: bool, inc: &[TestPattern], exc: &[TestPattern]| {
         let written = |ps: &[TestPattern]| -> Vec<PatternSpec> {
             ps.iter().map(PatternSpec::plain).collect()
         };
-        let named = repo_s.len() > 1
-            && written(&inc)
-                .iter()
-                .chain(&written(&exc))
-                .any(|p| p.text.contains(repo_s.as_str()));
-        let spells_root = named
-            && global
-                .config_files
-                .iter()
-                .any(|f| fsx::read_to_string(f).is_ok_and(|src| src.contains(repo_s.as_str())));
-        let spec = crate::location::shared(DiscoverySpec::of(Written {
+        let spells_root = config_names_repo && (names_repo(inc) || names_repo(exc));
+        crate::location::shared(DiscoverySpec::of(Written {
             repo: &repo,
-            root_dir: &td,
+            root_dir: td,
             root_dir_plain: td_plain,
-            roots: vec![(td.clone(), td_plain)],
-            include: written(&inc),
-            exclude: written(&exc),
+            roots: vec![(td.to_path_buf(), td_plain)],
+            include: written(inc),
+            exclude: written(exc),
             unmapped: Vec::new(),
             extensions: Vec::new(),
             absolute: false,
             spells_root,
-        }));
-        Project {
+        }))
+    };
+    let base_spec = spec_for(&test_dir, test_dir_plain, &base_match, &base_ignore);
+    let base_patterns = Arc::new((base_match, base_ignore));
+    let mut expanded = 0usize;
+    let mut over = false;
+    let push_project = |inputs: &mut FrameworkInputs,
+                        expanded: &mut usize,
+                        over: &mut bool,
+                        name: String,
+                        td: (PathBuf, bool),
+                        inc: &Vec<TestPattern>,
+                        exc: &Vec<TestPattern>,
+                        spec: Option<Arc<crate::location::DiscoverySpec>>,
+                        unc: Vec<FrameworkUncertainty>|
+     -> bool {
+        let cost = pattern_bytes_of(inc) + pattern_bytes_of(exc);
+        if !admit_project(over, expanded, inputs.projects.len(), cost) {
+            return false;
+        }
+        let (td, _td_plain) = td;
+        inputs.projects.push(Project {
             name,
             config_file: Some(config.to_path_buf()),
             root_dir: td.clone(),
-            global: global.clone(),
+            global: (*global).clone(),
             discovery: TestDiscovery {
                 roots: vec![td],
-                include: inc,
-                exclude: exc,
+                include: inc.clone(),
+                exclude: exc.clone(),
                 glob_base: None,
                 extensions: Vec::new(),
                 absolute: false,
                 choice: None,
                 spec,
             },
+            uncertainties: unc,
             ..Project::default()
-        }
+        });
+        true
     };
     if projects.is_empty() {
-        inputs.projects.push(mk(
+        inputs.projects.clear();
+        base_urls.0.clear();
+        expanded = 0;
+        push_project(
+            &mut inputs,
+            &mut expanded,
+            &mut over,
             "default".into(),
             (test_dir.clone(), test_dir_plain),
-            base_match.clone(),
-            base_ignore.clone(),
-        ));
+            &base_patterns.0,
+            &base_patterns.1,
+            base_spec.clone(),
+            Vec::new(),
+        );
         base_urls.0.push(("default".into(), base_url.clone()));
     }
     for (i, p) in projects.iter().enumerate() {
+        if over || inputs.projects.len() >= MAX_PROJECTS {
+            over = true;
+            break;
+        }
         let mut pr = Reader::new(p.clone(), config.to_path_buf(), &loaded.src);
         let name = pr.string("name").unwrap_or_else(|| format!("project-{i}"));
-        let td = match pr.string("testDir") {
+        let test_dir_field = pr.string("testDir");
+        let inherits_dir = test_dir_field.is_none();
+        let td = match test_dir_field {
             Some(s) => (fsx::join(&dir, &s), plain(&s)),
             None => (test_dir.clone(), test_dir_plain),
         };
-        let inc = test_match(&mut pr, &base_match);
-        let exc = {
-            let v = pr.get("testIgnore");
-            patterns(&mut pr, "testIgnore", v)
-        }
-        .unwrap_or_else(|| base_ignore.clone());
+        let inherits_match = pr.get("testMatch").is_none();
+        let inherits_ignore = pr.get("testIgnore").is_none();
+        let (inc, exc, spec) = if inherits_dir && inherits_match && inherits_ignore {
+            (
+                base_patterns.0.clone(),
+                base_patterns.1.clone(),
+                base_spec.clone(),
+            )
+        } else {
+            let inc = if inherits_match {
+                base_patterns.0.clone()
+            } else {
+                test_match(&mut pr, &base_patterns.0)
+            };
+            let ignore = pr.get("testIgnore");
+            let exc = if inherits_ignore {
+                base_patterns.1.clone()
+            } else {
+                patterns(&mut pr, "testIgnore", ignore).unwrap_or_else(|| base_patterns.1.clone())
+            };
+            let spec = spec_for(&td.0, td.1, &inc, &exc);
+            (inc, exc, spec)
+        };
         let bu = pr
             .get("use.baseURL")
             .and_then(|v| v.as_str().map(String::from))
             .or_else(|| base_url.clone());
-        let mut proj = mk(name.clone(), td, inc, exc);
-        proj.uncertainties = pr.unc;
-        inputs.projects.push(proj);
-        base_urls.0.push((name, bu));
+        let kept = push_project(
+            &mut inputs,
+            &mut expanded,
+            &mut over,
+            name.clone(),
+            td,
+            &inc,
+            &exc,
+            spec,
+            pr.unc,
+        );
+        if kept {
+            base_urls.0.push((name, bu));
+        }
+    }
+    if over {
+        inputs.uncertainties.push(FrameworkUncertainty {
+            kind: UncertaintyKind::PatternTooBroad,
+            file: config.to_path_buf(),
+            line: 0,
+            field: Some("projects".into()),
+            detail: "playwright projects exceed the inheritance budget".into(),
+        });
     }
     inputs.uncertainties.extend(r.unc);
     (inputs, base_urls)
@@ -401,4 +515,53 @@ pub fn discover_specs(inputs: &FrameworkInputs) -> Vec<PathBuf> {
     out.sort();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PROJECTS, admit_project, load_config};
+
+    #[test]
+    fn project_cap_stops_before_the_next_project() {
+        let mut over = false;
+        let mut expanded = 0usize;
+        for i in 0..MAX_PROJECTS {
+            assert!(admit_project(&mut over, &mut expanded, i, 1));
+        }
+        assert!(!admit_project(&mut over, &mut expanded, MAX_PROJECTS, 1));
+        assert!(over);
+        assert!(!admit_project(&mut over, &mut expanded, 0, 1));
+    }
+
+    #[test]
+    fn a_config_with_more_projects_than_the_cap_keeps_the_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut body = String::from("module.exports = { projects: [\n");
+        for i in 0..(MAX_PROJECTS + 40) {
+            body.push_str(&format!("{{ name: 'p{i}' }},\n"));
+        }
+        body.push_str("] };\n");
+        let path = dir.join("playwright.config.js");
+        std::fs::write(&path, body).expect("config");
+        let (inputs, urls) = load_config(&path);
+        assert_eq!(inputs.projects.len(), MAX_PROJECTS);
+        assert_eq!(urls.0.len(), MAX_PROJECTS);
+        assert!(
+            inputs
+                .uncertainties
+                .iter()
+                .any(|u| u.detail.contains("inheritance budget")),
+            "{:?}",
+            inputs.uncertainties
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

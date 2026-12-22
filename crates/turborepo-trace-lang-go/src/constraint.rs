@@ -71,16 +71,67 @@ impl BuildContext {
 }
 
 /// A build-constraint expression.
+///
+/// `&&` and `||` chains are flat lists, so a long line evaluates and drops
+/// without a recursive tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     /// A tag.
     Tag(String),
     /// `!x`.
     Not(Box<Expr>),
-    /// `x && y`.
-    And(Box<Expr>, Box<Expr>),
-    /// `x || y`.
-    Or(Box<Expr>, Box<Expr>),
+    /// `x && y && ...`, at least two operands.
+    And(Vec<Expr>),
+    /// `x || y || ...`, at least two operands.
+    Or(Vec<Expr>),
+}
+
+/// Nodes one expression may contain. Past this, parsing fails and the file is
+/// kept ([`HeaderConstraints::matches`]).
+const MAX_EXPR_NODES: usize = 8_192;
+
+fn and_expr(a: Expr, b: Expr) -> Expr {
+    match (a, b) {
+        (Expr::And(mut xs), Expr::And(ys)) => {
+            xs.extend(ys);
+            Expr::And(xs)
+        }
+        (Expr::And(mut xs), b) => {
+            xs.push(b);
+            Expr::And(xs)
+        }
+        (a, Expr::And(mut ys)) => {
+            ys.insert(0, a);
+            Expr::And(ys)
+        }
+        (a, b) => Expr::And(vec![a, b]),
+    }
+}
+
+fn expr_nodes(x: &Expr) -> usize {
+    match x {
+        Expr::Tag(_) => 1,
+        Expr::Not(inner) => 1 + expr_nodes(inner),
+        Expr::And(xs) | Expr::Or(xs) => 1 + xs.iter().map(expr_nodes).sum::<usize>(),
+    }
+}
+
+fn or_expr(a: Expr, b: Expr) -> Expr {
+    match (a, b) {
+        (Expr::Or(mut xs), Expr::Or(ys)) => {
+            xs.extend(ys);
+            Expr::Or(xs)
+        }
+        (Expr::Or(mut xs), b) => {
+            xs.push(b);
+            Expr::Or(xs)
+        }
+        (a, Expr::Or(mut ys)) => {
+            ys.insert(0, a);
+            Expr::Or(ys)
+        }
+        (a, b) => Expr::Or(vec![a, b]),
+    }
 }
 
 impl Expr {
@@ -89,8 +140,8 @@ impl Expr {
         match self {
             Expr::Tag(t) => tag(t),
             Expr::Not(x) => !x.eval(tag),
-            Expr::And(a, b) => a.eval(tag) && b.eval(tag),
-            Expr::Or(a, b) => a.eval(tag) || b.eval(tag),
+            Expr::And(xs) => xs.iter().all(|x| x.eval(tag)),
+            Expr::Or(xs) => xs.iter().any(|x| x.eval(tag)),
         }
     }
 
@@ -118,6 +169,7 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl Parser<'_> {
@@ -125,6 +177,14 @@ impl Parser<'_> {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\r') {
             self.i += 1;
         }
+    }
+
+    fn charge(&mut self) -> Result<(), SyntaxError> {
+        self.nodes += 1;
+        if self.nodes > MAX_EXPR_NODES {
+            return Err(SyntaxError("expression is too large".into()));
+        }
+        Ok(())
     }
 
     fn eat(&mut self, tok: &[u8]) -> bool {
@@ -140,7 +200,8 @@ impl Parser<'_> {
     fn or(&mut self) -> Result<Expr, SyntaxError> {
         let mut x = self.and()?;
         while self.eat(b"||") {
-            x = Expr::Or(Box::new(x), Box::new(self.and()?));
+            self.charge()?;
+            x = or_expr(x, self.and()?);
         }
         Ok(x)
     }
@@ -148,7 +209,8 @@ impl Parser<'_> {
     fn and(&mut self) -> Result<Expr, SyntaxError> {
         let mut x = self.not()?;
         while self.eat(b"&&") {
-            x = Expr::And(Box::new(x), Box::new(self.not()?));
+            self.charge()?;
+            x = and_expr(x, self.not()?);
         }
         Ok(x)
     }
@@ -159,6 +221,7 @@ impl Parser<'_> {
             return Err(SyntaxError("expression nests too deeply".into()));
         }
         let r = if self.eat(b"!") {
+            self.charge()?;
             self.not().map(|x| Expr::Not(Box::new(x)))
         } else {
             self.atom()
@@ -189,6 +252,7 @@ impl Parser<'_> {
                 format!("unexpected {:?}", self.s[self.i] as char)
             }));
         }
+        self.charge()?;
         Ok(Expr::Tag(
             String::from_utf8_lossy(&self.s[start..self.i]).into_owned(),
         ))
@@ -201,6 +265,7 @@ pub fn parse_expr(s: &str) -> Result<Expr, SyntaxError> {
         s: s.as_bytes(),
         i: 0,
         depth: 0,
+        nodes: 0,
     };
     let x = p.or()?;
     p.ws();
@@ -216,6 +281,15 @@ pub fn parse_expr(s: &str) -> Result<Expr, SyntaxError> {
 /// Parses one `// +build` line's arguments: space-separated options (OR) of
 /// comma-separated terms (AND), each `tag` or `!tag`.
 pub fn parse_plus_build(args: &str) -> Result<Expr, SyntaxError> {
+    let mut nodes = 0usize;
+    let mut charge = || {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES {
+            Err(SyntaxError("expression is too large".into()))
+        } else {
+            Ok(())
+        }
+    };
     let mut or: Option<Expr> = None;
     for opt in args.split_ascii_whitespace() {
         let mut and: Option<Expr> = None;
@@ -232,19 +306,21 @@ pub fn parse_plus_build(args: &str) -> Result<Expr, SyntaxError> {
             {
                 return Err(SyntaxError(format!("bad +build term {term:?}")));
             }
+            charge()?;
             let mut x = Expr::Tag(tag.to_owned());
             if neg {
+                charge()?;
                 x = Expr::Not(Box::new(x));
             }
             and = Some(match and {
                 None => x,
-                Some(a) => Expr::And(Box::new(a), Box::new(x)),
+                Some(a) => and_expr(a, x),
             });
         }
         if let Some(a) = and {
             or = Some(match or {
                 None => a,
-                Some(o) => Expr::Or(Box::new(o), Box::new(a)),
+                Some(o) => or_expr(o, a),
             });
         }
     }
@@ -277,11 +353,16 @@ impl HeaderConstraints {
             return parse_expr(s).map(Some);
         }
         let mut all: Option<Expr> = None;
+        let mut nodes = 0usize;
         for l in &self.plus_build {
             let x = parse_plus_build(l)?;
+            nodes = nodes.saturating_add(expr_nodes(&x));
+            if nodes > MAX_EXPR_NODES {
+                return Err(SyntaxError("expression is too large".into()));
+            }
             all = Some(match all {
                 None => x,
-                Some(a) => Expr::And(Box::new(a), Box::new(x)),
+                Some(a) => and_expr(a, x),
             });
         }
         Ok(all)
@@ -454,6 +535,18 @@ mod tests {
         assert!(!x.matches(&cx("linux/arm64")));
         assert!(parse_plus_build("").is_err());
         assert!(parse_plus_build("!!a").is_err());
+        let chain = "linux && ".repeat(2_000) + "amd64";
+        assert!(parse_expr(&chain).unwrap().matches(&cx("linux/amd64")));
+        assert!(!parse_expr(&chain).unwrap().matches(&cx("linux/arm64")));
+        let legacy = "linux,".repeat(2_000) + "amd64";
+        let legacy = parse_plus_build(&legacy).unwrap();
+        assert!(legacy.matches(&cx("linux/amd64")));
+        assert!(!legacy.matches(&cx("darwin/amd64")));
+        let huge = "linux && ".repeat(20_000) + "linux";
+        assert!(parse_expr(&huge).is_err());
+        let header = format!("// +build {}\n\npackage p\n", "linux ".repeat(2_000));
+        let h = header_constraints(header.as_bytes());
+        assert!(h.matches(&cx("linux/amd64")));
     }
 
     #[test]

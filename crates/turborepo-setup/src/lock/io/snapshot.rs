@@ -185,6 +185,18 @@ impl Snapshot {
         read_python(&self.inputs)
     }
 
+    /// `pyproject.toml`'s `[project] requires-python` from captured bytes,
+    /// even when `.python-version` took precedence; None when Python is
+    /// disabled or `requires-python` is absent.
+    pub fn python_requires_python(&self) -> Result<Option<PythonRequirement>, StorageError> {
+        if !self.ecosystems.python {
+            return Ok(None);
+        }
+        Ok(PythonRequirement::read_requires_python_with(|file, _| {
+            captured(&self.inputs, file)
+        })?)
+    }
+
     /// Exact `setup.additionalTools` lock entries: projected from the captured
     /// root configuration, reused from the captured lock for catalog
     /// declarations it records, or supplied to `with_catalog_tools`.

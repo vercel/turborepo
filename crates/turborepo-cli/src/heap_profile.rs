@@ -7,6 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use turbopath::write_regular_file_replacing;
 
 static HEAP_PROFILER: Mutex<Option<HeapProfiler>> = Mutex::new(None);
 
@@ -159,11 +160,11 @@ fn write_summaries(raw_path: &Path, totals: HeapTotals) -> Result<(), Box<dyn Er
     let profile: DhatProfile = serde_json::from_str(&std::fs::read_to_string(raw_path)?)?;
     let summary = build_summary(raw_path, totals, profile);
 
-    std::fs::write(
+    write_regular_file_replacing(
         summary_path(raw_path, "summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
-    std::fs::write(
+    write_regular_file_replacing(
         summary_path(raw_path, "summary.txt"),
         summary_text(&summary),
     )?;
@@ -344,12 +345,56 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_bytes;
+    use super::{HeapTotals, format_bytes, write_summaries};
 
     #[test]
     fn formats_bytes() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1024), "1.00 KiB");
         assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
+    }
+
+    fn totals() -> HeapTotals {
+        HeapTotals {
+            total_allocations: 1,
+            total_allocated_bytes: 1024,
+            live_allocations_at_end: 1,
+            live_bytes_at_end: 512,
+            peak_live_allocations: 1,
+            peak_live_bytes: 512,
+        }
+    }
+
+    // A checkout commits the companion name as a link to a host file, beside a
+    // regular profile. The summary replaces the link and the host file keeps
+    // its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn writes_a_summary_over_a_link_without_touching_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("heap.json");
+        std::fs::write(
+            &raw_path,
+            r#"{"cmd":"turbo run build","pid":1,"te":0,"pps":[],"ftbl":[]}"#,
+        )
+        .unwrap();
+        let host_file = dir.path().join("host.txt");
+        std::fs::write(&host_file, "do not overwrite\n").unwrap();
+        let companion = dir.path().join("heap.json.summary.txt");
+        std::os::unix::fs::symlink(&host_file, &companion).unwrap();
+
+        write_summaries(&raw_path, totals()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&host_file).unwrap(),
+            "do not overwrite\n"
+        );
+        assert!(!companion.symlink_metadata().unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&companion)
+                .unwrap()
+                .starts_with("Turbo Heap Allocation Summary")
+        );
+        assert!(dir.path().join("heap.json.summary.json").is_file());
     }
 }

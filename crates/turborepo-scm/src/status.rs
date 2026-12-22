@@ -22,7 +22,9 @@ impl GitRepo {
         pkg_prefix: &RelativeUnixPathBuf,
         hashes: &mut GitHashes,
     ) -> Result<Vec<RelativeUnixPathBuf>, Error> {
-        let mut git = crate::git_command(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command_in(root_path)
             .args([
                 "status",
                 "--untracked-files",
@@ -31,7 +33,6 @@ impl GitRepo {
                 "--",
                 ".",
             ])
-            .current_dir(root_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;

@@ -28,6 +28,7 @@
 //! `noxfile.py` is a config and a Python entry.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
@@ -54,6 +55,114 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 
 /// An unknown substitution: an unknown shell variable, so the word is computed.
 const UNKNOWN: &str = "${__TOX_UNKNOWN}";
+
+/// A substitution or scan that stopped because its budget was spent.
+const TRUNC: &str = "${__TOX_TRUNCATED}";
+
+/// Bytes one substituted value may grow to.
+const MAX_SUBST_VALUE: usize = 1 << 20;
+
+/// Bytes of substituted text one environment may retain.
+const MAX_SUBST_TOTAL: usize = 4 << 20;
+
+/// Substitution steps and input bytes one environment may scan.
+const MAX_SUBST_WORK: usize = 2 << 20;
+
+/// Bytes of one continued Python expression or decorator.
+const MAX_PY_BYTES: usize = 1 << 20;
+
+/// Characters one Python scan may feed.
+const MAX_PY_WORK: usize = 2 << 20;
+
+/// Bracket and quote state for a Python expression read a line at a time.
+///
+/// [`paren_depth`] rescans the whole string. Continuation loops that called it
+/// on the growing expression were quadratic. This feeds each line once.
+#[derive(Debug)]
+pub(crate) struct PyCont {
+    depth: i32,
+    quote: Option<char>,
+    bytes: usize,
+    work: usize,
+    over: bool,
+}
+
+impl PyCont {
+    pub(crate) fn new() -> Self {
+        Self {
+            depth: 0,
+            quote: None,
+            bytes: 0,
+            work: 0,
+            over: false,
+        }
+    }
+
+    /// Feeds `s` into the same bracket and quote rules as [`paren_depth`].
+    /// `false` once the byte or work budget is spent. State stops moving then.
+    pub(crate) fn feed(&mut self, s: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        for c in s.chars() {
+            if self.work >= MAX_PY_WORK || self.bytes >= MAX_PY_BYTES {
+                self.over = true;
+                return false;
+            }
+            self.work += 1;
+            self.bytes += c.len_utf8();
+            match self.quote {
+                Some(x) if c == x => self.quote = None,
+                Some(_) => {}
+                None => match c {
+                    '\'' | '"' => self.quote = Some(c),
+                    '(' | '[' | '{' => self.depth += 1,
+                    ')' | ']' | '}' => self.depth -= 1,
+                    _ => {}
+                },
+            }
+        }
+        true
+    }
+
+    pub(crate) fn depth(&self) -> i32 {
+        self.depth
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.over
+    }
+}
+
+struct SubstBudget {
+    bytes: usize,
+    work: usize,
+    over: bool,
+}
+
+impl SubstBudget {
+    fn new() -> Self {
+        Self {
+            bytes: MAX_SUBST_TOTAL,
+            work: MAX_SUBST_WORK,
+            over: false,
+        }
+    }
+
+    /// Charges `n` bytes and one step. `false` when the per-value cap, the
+    /// cumulative cap, or the work cap would be exceeded. The caller must not
+    /// clone or append the value after `false`.
+    fn charge(&mut self, n: usize) -> bool {
+        if self.over || self.work == 0 || n > MAX_SUBST_VALUE || self.bytes < n {
+            self.over = true;
+            self.bytes = 0;
+            return false;
+        }
+        self.work -= 1;
+        self.bytes -= n;
+        true
+    }
+}
 
 /// A parsed INI file: sections in order, each with keys in order (values with
 /// continuation lines joined by `\n`).
@@ -156,6 +265,8 @@ struct EnvCfg {
     setenv: Vec<(String, String)>,
     passenv: Vec<String>,
     skip_install: bool,
+    /// A substitution or env-list expansion exceeded its budget.
+    truncated: bool,
 }
 
 struct IniCx<'a> {
@@ -163,6 +274,7 @@ struct IniCx<'a> {
     dir: &'a Path,
     env: &'a str,
     setenv: BTreeMap<String, String>,
+    budget: &'a RefCell<SubstBudget>,
 }
 
 impl IniCx<'_> {
@@ -183,10 +295,23 @@ impl IniCx<'_> {
     }
 
     fn subst(&self, s: &str, depth: usize) -> String {
-        let mut out = String::with_capacity(s.len());
+        if !self
+            .budget
+            .borrow_mut()
+            .charge(s.len().min(MAX_SUBST_VALUE))
+            && s.len() > MAX_SUBST_VALUE
+        {
+            return TRUNC.into();
+        }
+        if self.budget.borrow().over && s.len() > MAX_SUBST_VALUE {
+            return TRUNC.into();
+        }
+        let mut out = String::new();
         let mut rest = s;
         while let Some(i) = rest.find('{') {
-            out.push_str(&rest[..i]);
+            if !self.push_piece(&mut out, &rest[..i]) {
+                return TRUNC.into();
+            }
             let after = &rest[i + 1..];
             // Nested braces (`{env:A:{env:B}}`) are rare: take up to the matching `}`.
             let mut d = 0;
@@ -203,14 +328,38 @@ impl IniCx<'_> {
                 }
             }
             let Some(j) = end else {
-                out.push_str(&rest[i..]);
+                if !self.push_piece(&mut out, &rest[i..]) {
+                    return TRUNC.into();
+                }
                 return out;
             };
-            out.push_str(&self.eval(&after[..j], depth));
+            let piece = self.eval(&after[..j], depth);
+            if piece.contains(TRUNC) || !self.push_piece(&mut out, &piece) {
+                return TRUNC.into();
+            }
             rest = &after[j + 1..];
         }
-        out.push_str(rest);
+        if !self.push_piece(&mut out, rest) {
+            return TRUNC.into();
+        }
         out
+    }
+
+    /// Appends `piece` only when the per-value and cumulative budgets still
+    /// hold.
+    fn push_piece(&self, out: &mut String, piece: &str) -> bool {
+        if piece.is_empty() {
+            return !self.budget.borrow().over;
+        }
+        let next = out.len().saturating_add(piece.len());
+        let mut b = self.budget.borrow_mut();
+        if b.over || next > MAX_SUBST_VALUE || !b.charge(piece.len()) {
+            b.over = true;
+            return false;
+        }
+        drop(b);
+        out.push_str(piece);
+        true
     }
 
     fn eval(&self, e: &str, depth: usize) -> String {
@@ -237,10 +386,18 @@ impl IniCx<'_> {
                 Some((v, d)) => (v, Some(d)),
                 None => (rest, None),
             };
-            return match (self.setenv.get(var), def) {
-                (Some(v), _) => v.clone(),
-                (None, Some(d)) => self.subst(d, depth + 1),
-                (None, None) => UNKNOWN.into(),
+            return match self.setenv.get(var) {
+                Some(v) => {
+                    if !self.budget.borrow_mut().charge(v.len()) {
+                        TRUNC.into()
+                    } else {
+                        v.clone()
+                    }
+                }
+                None => match def {
+                    Some(d) => self.subst(d, depth + 1),
+                    None => UNKNOWN.into(),
+                },
             };
         }
         if let Some(rest) = e.strip_prefix('[')
@@ -249,6 +406,9 @@ impl IniCx<'_> {
         {
             let sec = if sec.is_empty() { "testenv" } else { sec };
             if let Some(v) = ini_get(self.ini, sec, key) {
+                if !self.budget.borrow_mut().charge(v.len()) {
+                    return TRUNC.into();
+                }
                 return self.subst(v, depth + 1);
             }
         }
@@ -260,10 +420,19 @@ impl IniCx<'_> {
         for l in factor_filter(&self.get("setenv").unwrap_or_default(), self.env) {
             if let Some((k, v)) = l.split_once('=') {
                 let v = self.subst(v.trim(), 0);
+                if v.contains(TRUNC) || self.budget.borrow().over {
+                    cfg.truncated = true;
+                    continue;
+                }
                 self.setenv.insert(k.trim().to_string(), v.clone());
                 cfg.setenv.push((k.trim().to_string(), v));
             } else if let Some(f) = l.strip_prefix("file|") {
-                cfg.setenv.push(("file|".into(), self.subst(f, 0)));
+                let v = self.subst(f, 0);
+                if v.contains(TRUNC) || self.budget.borrow().over {
+                    cfg.truncated = true;
+                    continue;
+                }
+                cfg.setenv.push(("file|".into(), v));
             }
         }
         for key in ["commands_pre", "commands", "commands_post"] {
@@ -282,19 +451,31 @@ impl IniCx<'_> {
             for l in joined {
                 let l = l.trim_start_matches(['-', '!']).trim();
                 if !l.is_empty() {
-                    cfg.commands.push(self.subst(l, 0));
+                    let l = self.subst(l, 0);
+                    if l.contains(TRUNC) || self.budget.borrow().over {
+                        cfg.truncated = true;
+                    }
+                    cfg.commands.push(l);
                 }
             }
         }
         for l in factor_filter(&self.get("deps").unwrap_or_default(), self.env) {
             if !l.is_empty() {
-                cfg.deps.push(self.subst(&l, 0));
+                let l = self.subst(&l, 0);
+                if l.contains(TRUNC) || self.budget.borrow().over {
+                    cfg.truncated = true;
+                }
+                cfg.deps.push(l);
             }
         }
-        cfg.changedir = self
+        let changedir = self
             .get("changedir")
             .or_else(|| self.get("change_dir"))
             .map(|c| self.subst(&c, 0));
+        if changedir.as_deref().is_some_and(|c| c.contains(TRUNC)) || self.budget.borrow().over {
+            cfg.truncated = true;
+        }
+        cfg.changedir = changedir;
         for l in factor_filter(&self.get("passenv").unwrap_or_default(), self.env) {
             cfg.passenv.extend(
                 l.split([',', ' '])
@@ -330,16 +511,31 @@ fn env_sections(ini: &Ini, env: &str) -> Vec<String> {
 
 /// Expands `py{38,39}-{a,b}` and splits `a, b` / newline lists.
 fn expand_env_names(s: &str) -> Vec<String> {
+    expand_env_names_limited(s).0
+}
+
+/// Expands env names. On a brace-budget miss the raw part is kept (so the
+/// section is not dropped) and the flag is set. A partial alternative list is
+/// not returned: that would silently drop names.
+fn expand_env_names_limited(s: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     for part in split_env_list(s) {
-        for e in crate::glob::expand_braces(&part) {
+        let exp = crate::glob::expand_braces_limited(&part);
+        let alts = if exp.truncated {
+            truncated = true;
+            vec![part]
+        } else {
+            exp.alts
+        };
+        for e in alts {
             let e = e.trim().to_string();
             if !e.is_empty() && !out.contains(&e) {
                 out.push(e);
             }
         }
     }
-    out
+    (out, truncated)
 }
 
 /// Splits on commas and newlines outside braces.
@@ -372,19 +568,26 @@ fn split_env_list(s: &str) -> Vec<String> {
 struct ToxConfig {
     file: PathBuf,
     envs: Vec<(String, EnvCfg)>,
+    /// An env list or a substitution exceeded its budget.
+    truncated: bool,
 }
 
 fn ini_config(file: PathBuf, src: &str, dir: &Path) -> ToxConfig {
     let ini = parse_ini(src);
     let mut names: Vec<String> = Vec::new();
+    let mut truncated = false;
     for key in ["envlist", "env_list"] {
         if let Some(v) = ini_get(&ini, "tox", key) {
-            names.extend(expand_env_names(v));
+            let (n, over) = expand_env_names_limited(v);
+            truncated |= over;
+            names.extend(n);
         }
     }
     for (s, _) in &ini {
         if let Some(n) = s.strip_prefix("testenv:") {
-            names.extend(expand_env_names(n));
+            let (n, over) = expand_env_names_limited(n);
+            truncated |= over;
+            names.extend(n);
         }
     }
     let mut seen = Vec::new();
@@ -396,17 +599,27 @@ fn ini_config(file: PathBuf, src: &str, dir: &Path) -> ToxConfig {
     let envs = names
         .into_iter()
         .map(|n| {
-            let cfg = IniCx {
+            let budget = RefCell::new(SubstBudget::new());
+            let cx = IniCx {
                 ini: &ini,
                 dir,
                 env: &n,
                 setenv: BTreeMap::new(),
+                budget: &budget,
+            };
+            let mut cfg = cx.cfg();
+            if budget.borrow().over {
+                cfg.truncated = true;
             }
-            .cfg();
+            truncated |= cfg.truncated;
             (n, cfg)
         })
         .collect();
-    ToxConfig { file, envs }
+    ToxConfig {
+        file,
+        envs,
+        truncated,
+    }
 }
 
 /// Quotes one argument for a command line.
@@ -444,15 +657,21 @@ fn toml_config(file: PathBuf, t: &toml::Table, dir: &Path) -> ToxConfig {
             own.and_then(|o| o.get(k))
                 .or_else(|| base.and_then(|b| b.get(k)))
         };
+        let budget = RefCell::new(SubstBudget::new());
         let sub = |s: &str| {
             let ini = Ini::new();
-            IniCx {
+            let v = IniCx {
                 ini: &ini,
                 dir,
                 env: &n,
                 setenv: BTreeMap::new(),
+                budget: &budget,
             }
-            .subst(s, 0)
+            .subst(s, 0);
+            if v.contains(TRUNC) {
+                budget.borrow_mut().over = true;
+            }
+            v
         };
         let mut cfg = EnvCfg::default();
         for key in ["commands_pre", "commands", "commands_post"] {
@@ -483,9 +702,9 @@ fn toml_config(file: PathBuf, t: &toml::Table, dir: &Path) -> ToxConfig {
         }
         if let Some(a) = get("deps").and_then(|v| v.as_array()) {
             cfg.deps
-                .extend(a.iter().filter_map(|v| v.as_str()).map(sub));
+                .extend(a.iter().filter_map(|v| v.as_str()).map(&sub));
         }
-        cfg.changedir = get("change_dir").and_then(|v| v.as_str()).map(sub);
+        cfg.changedir = get("change_dir").and_then(|v| v.as_str()).map(&sub);
         if let Some(o) = get("set_env").and_then(|v| v.as_table()) {
             for (k, v) in o {
                 if let Some(s) = v.as_str() {
@@ -499,9 +718,17 @@ fn toml_config(file: PathBuf, t: &toml::Table, dir: &Path) -> ToxConfig {
         }
         cfg.skip_install = get("skip_install").and_then(|v| v.as_bool()) == Some(true)
             || get("package").and_then(|v| v.as_str()) == Some("skip");
+        if budget.borrow().over {
+            cfg.truncated = true;
+        }
         envs.push((n, cfg));
     }
-    ToxConfig { file, envs }
+    let truncated = envs.iter().any(|(_, c)| c.truncated);
+    ToxConfig {
+        file,
+        envs,
+        truncated,
+    }
 }
 
 /// The tox configuration of `dir`: `tox.ini`, else `tox.toml`, else
@@ -558,10 +785,18 @@ impl TaskSource for Tox {
             t.files.push(cfg.file.clone());
             t.lines = e.commands.clone();
             t.spec.tool("pypi", "tox");
+            if cfg.truncated || e.truncated {
+                t.spec.uncertain(
+                    UncertaintyKind::PatternTooBroad,
+                    "tox env list or substitution exceeded its budget",
+                );
+                t.spec
+                    .membership(dir.clone(), "**", "tox configuration expansion truncated");
+            }
             for (k, v) in &e.setenv {
                 if k == "file|" {
                     t.spec.input(fsx::join(dir, v));
-                } else if !v.contains(UNKNOWN) {
+                } else if !v.contains(UNKNOWN) && !v.contains(TRUNC) {
                     t.env.insert(k.clone(), v.clone());
                 }
             }
@@ -726,31 +961,63 @@ pub struct NoxCall {
 
 /// Scans a noxfile for sessions. Never panics.
 pub fn scan_noxfile(src: &str) -> Vec<NoxSession> {
+    scan_noxfile_inner(src).0
+}
+
+/// [`scan_noxfile`] plus whether the scan stopped early. A stopped scan is not
+/// a complete session list. The caller reports that as uncertainty.
+pub fn scan_noxfile_inner(src: &str) -> (Vec<NoxSession>, bool) {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
+    let mut file = PyCont::new();
     let mut i = 0;
     while i < lines.len() {
+        if !file.feed(lines[i]) {
+            return (out, true);
+        }
         let t = lines[i].trim();
         if !(t.starts_with("@nox.session") || t.starts_with("@session")) {
             i += 1;
             continue;
         }
-        // The decorator, possibly spanning lines.
+        // The decorator, possibly spanning lines. Quote and bracket depth advance
+        // with each line. The accumulated string is not rescanned.
+        let mut cont = PyCont::new();
+        if !cont.feed(t) {
+            return (out, true);
+        }
         let mut deco = t.to_string();
         i += 1;
-        while paren_depth(&deco) > 0 && i < lines.len() {
+        while cont.depth() > 0 && i < lines.len() {
+            let line = lines[i];
+            if !file.feed(line)
+                || !cont.feed("\n")
+                || !cont.feed(line)
+                || deco.len() >= MAX_PY_BYTES
+            {
+                return (out, true);
+            }
             deco.push('\n');
-            deco.push_str(lines[i]);
+            deco.push_str(line);
             i += 1;
+        }
+        if cont.over() {
+            return (out, true);
         }
         // Further decorators, then `def name(`.
         while i < lines.len() && !lines[i].trim_start().starts_with("def ") {
+            if !file.feed(lines[i]) {
+                return (out, true);
+            }
             if !lines[i].trim_start().starts_with('@') && !lines[i].trim().is_empty() {
                 break;
             }
             i += 1;
         }
         let Some(def) = lines.get(i) else { break };
+        if !file.feed(def) {
+            return (out, true);
+        }
         let indent = def.len() - def.trim_start().len();
         let Some(fname) = def
             .trim_start()
@@ -764,6 +1031,10 @@ pub fn scan_noxfile(src: &str) -> Vec<NoxSession> {
         let mut body = String::new();
         while i < lines.len() {
             let l = lines[i];
+            if !file.feed(l) || body.len() >= MAX_PY_BYTES {
+                out.push(scan_body(&name, &body));
+                return (out, true);
+            }
             let lt = l.trim();
             let ind = l.len() - l.trim_start().len();
             if !lt.is_empty() && !lt.starts_with('#') && ind <= indent {
@@ -775,25 +1046,7 @@ pub fn scan_noxfile(src: &str) -> Vec<NoxSession> {
         }
         out.push(scan_body(&name, &body));
     }
-    out
-}
-
-pub(crate) fn paren_depth(s: &str) -> i32 {
-    let mut d = 0;
-    let mut q: Option<char> = None;
-    for c in s.chars() {
-        match q {
-            Some(x) if c == x => q = None,
-            Some(_) => {}
-            None => match c {
-                '\'' | '"' => q = Some(c),
-                '(' | '[' | '{' => d += 1,
-                ')' | ']' | '}' => d -= 1,
-                _ => {}
-            },
-        }
-    }
-    d
+    (out, file.over())
 }
 
 /// `name="x"` in a decorator.
@@ -1050,11 +1303,20 @@ impl TaskSource for Nox {
         let rel = repo_rel(&cx.workspace.root, dir);
         let id = |n: &str| TaskId::other("nox", format!("{rel}:{n}"));
         let mut out = Vec::new();
-        for s in scan_noxfile(&src) {
+        let (sessions, incomplete) = scan_noxfile_inner(&src);
+        for s in sessions {
             let mut base = DiscoveredTask::new(id(&s.name), s.name.clone(), dir.clone());
             base.files.push(file.clone());
             base.spec.entry(file.clone(), EntryLang::Python);
             base.spec.tool("pypi", "nox");
+            if incomplete {
+                base.spec.uncertain(
+                    UncertaintyKind::ParseIncomplete,
+                    "noxfile decorator scan exceeded its budget",
+                );
+                base.spec
+                    .membership(dir.clone(), "**", "noxfile scan truncated");
+            }
             for h in &s.helper_calls {
                 base.spec.uncertain(
                     UncertaintyKind::UnknownCommand,
@@ -1108,6 +1370,19 @@ impl TaskSource for Nox {
             }
             out.push(base);
             out.extend(runs);
+        }
+        if incomplete && out.is_empty() {
+            let mut base = DiscoveredTask::new(id("session"), "session", dir.clone());
+            base.files.push(file.clone());
+            base.spec.entry(file, EntryLang::Python);
+            base.spec.tool("pypi", "nox");
+            base.spec.uncertain(
+                UncertaintyKind::ParseIncomplete,
+                "noxfile decorator scan exceeded its budget",
+            );
+            base.spec
+                .membership(dir.clone(), "**", "noxfile scan truncated");
+            out.push(base);
         }
         crate::sources::gha::script::sanitize_lines(&mut out);
         out
@@ -1208,6 +1483,30 @@ mod tests {
         assert_eq!(py39.commands[0], "python -c 2");
         assert_eq!(cfg.envs[4].1.commands, ["ruff check /r/src"]);
         assert_eq!(py38.deps, ["-rrequirements.txt", "pytest"]);
+    }
+
+    #[test]
+    fn setenv_substitutes_an_earlier_value() {
+        let src = "[tox]\nenvlist = py\n\n[testenv]\nsetenv =\n    A = one\n    B = \
+                   {env:A}-two\ncommands = echo {env:B}\n";
+        let cfg = ini_config(PathBuf::from("/r/tox.ini"), src, Path::new("/r"));
+        assert!(!cfg.truncated);
+        assert_eq!(cfg.envs[0].1.setenv[1], ("B".into(), "one-two".into()));
+        assert_eq!(cfg.envs[0].1.commands, ["echo one-two"]);
+    }
+
+    #[test]
+    fn multiline_decorator_keeps_the_session_name() {
+        let src = "@nox.session(\n    name=\"lint\",\n)\ndef check(session):\n    \
+                   session.run(\"ruff\", \"check\")\n";
+        let (s, incomplete) = scan_noxfile_inner(src);
+        assert!(!incomplete);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, "lint");
+        assert_eq!(
+            s[0].calls[0].args,
+            [Some("ruff".into()), Some("check".into())]
+        );
     }
 
     #[test]

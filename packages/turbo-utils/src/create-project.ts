@@ -3,6 +3,7 @@ import retry from "async-retry";
 import picocolors from "picocolors";
 import fs from "fs-extra";
 import * as logger from "./logger";
+import { readRegularFile } from "./regular-file";
 import {
   downloadAndExtractExample,
   downloadAndExtractRepo,
@@ -190,8 +191,10 @@ export async function createProject({
     if (hasPackageJson) {
       let packageJsonContent;
       try {
-        packageJsonContent = fs.readJsonSync(
-          rootPackageJsonPath
+        packageJsonContent = JSON.parse(
+          readRegularFile(rootPackageJsonPath)
+            .toString("utf8")
+            .replace(/^\uFEFF/, "")
         ) as PackageJson;
       } catch {
         // ignore

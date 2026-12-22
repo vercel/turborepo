@@ -314,6 +314,23 @@ mod test {
     }
 
     #[test]
+    fn test_many_unknown_keys_report_omission_notice() {
+        let entries: String = (0..60)
+            .map(|i| format!(r#""unknown{i}": 1"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = format!("{{{entries}}}");
+        let Err(error) = ConfigV1::from_str(&input, "microfrontends.json") else {
+            panic!("expected parse error");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("Additional errors omitted (showing first 50)."),
+            "expected omission notice: {message}"
+        );
+    }
+
+    #[test]
     fn test_root_config_parse() {
         let input = r#"{
         "version": "1",

@@ -3,9 +3,9 @@
 //! Released Linux `turbo` binaries are statically linked against musl, so the
 //! compiled target says nothing about the host. Detection reads the ELF
 //! interpreter of `/bin/sh`, then for glibc the release banner in the
-//! `libc.so.6` beside that loader, and for musl the release string the loader
-//! (musl's whole `libc.so`) embeds. It never executes anything, and every read
-//! is bounded.
+//! `libc.so.6` beside that loader or in a system library directory, and for
+//! musl the release string the loader (musl's whole `libc.so`) embeds. It never
+//! executes anything, and every read is bounded.
 
 use std::{
     fmt, fs,
@@ -30,6 +30,7 @@ pub enum Libc {
 pub struct LibcError {
     path: PathBuf,
     reason: &'static str,
+    cause: Option<(io::ErrorKind, String)>,
 }
 
 impl LibcError {
@@ -37,7 +38,19 @@ impl LibcError {
         Self {
             path: path.to_owned(),
             reason,
+            cause: None,
         }
+    }
+
+    fn io(path: &Path, reason: &'static str, error: io::Error) -> Self {
+        Self {
+            cause: Some((error.kind(), error.to_string())),
+            ..Self::new(path, reason)
+        }
+    }
+
+    fn is_not_found(&self) -> bool {
+        matches!(self.cause, Some((io::ErrorKind::NotFound, _)))
     }
 
     /// The system file that could not be classified.
@@ -48,7 +61,11 @@ impl LibcError {
 
 impl fmt::Display for LibcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.path.display(), self.reason)
+        write!(f, "{}: {}", self.path.display(), self.reason)?;
+        if let Some((_, cause)) = &self.cause {
+            write!(f, ": {cause}")?;
+        }
+        Ok(())
     }
 }
 
@@ -96,7 +113,7 @@ fn linked_glibc() -> Option<Libc> {
 
 /// Classify the C library under `root` for binaries of `arch`.
 fn detect(root: &Path, arch: Architecture) -> Result<Libc, LibcError> {
-    let (machine, glibc_loader, musl_arch) = match arch {
+    let (machine, glibc_loader, arch_name) = match arch {
         Architecture::X64 => (62, "ld-linux-x86-64.so.2", "x86_64"),
         Architecture::Arm64 => (183, "ld-linux-aarch64.so.1", "aarch64"),
         Architecture::Unknown => return Err(LibcError::new(root, "unsupported architecture")),
@@ -108,28 +125,54 @@ fn detect(root: &Path, arch: Architecture) -> Result<Libc, LibcError> {
         .strip_prefix("/")
         .map_err(|_| LibcError::new(&shell, "relative ELF interpreter"))?;
     let name = relative.file_name().and_then(|name| name.to_str());
-    let musl = name == Some(format!("ld-musl-{musl_arch}.so.1").as_str());
+    let musl = name == Some(format!("ld-musl-{arch_name}.so.1").as_str());
     if !musl && name != Some(glibc_loader) {
         return Err(LibcError::new(&shell, "unrecognized ELF interpreter"));
     }
-    let loader = root.join(relative);
-    let loader = fs::canonicalize(&loader)
-        .map_err(|_| LibcError::new(&loader, "cannot resolve the C library loader"))?;
+    let original = root.join(relative);
+    let loader = fs::canonicalize(&original)
+        .map_err(|e| LibcError::io(&original, "cannot resolve the C library loader", e))?;
     if musl {
-        let version = musl_version(&read(&loader, MAX_LIBC_BYTES, false)?, musl_arch)
+        let version = musl_version(&read(&loader, MAX_LIBC_BYTES, false)?, arch_name)
             .ok_or_else(|| LibcError::new(&loader, "no musl release version"))?;
         return Ok(Libc::Musl { version });
     }
-    let libc = loader.with_file_name("libc.so.6");
-    let version = glibc_version(&read(&libc, MAX_LIBC_BYTES, false)?)
-        .ok_or_else(|| LibcError::new(&libc, "no glibc release version"))?;
+    let sibling = loader.with_file_name("libc.so.6");
+    let missing = match read_glibc(&sibling) {
+        Err(error) if error.is_not_found() => error,
+        result => return result,
+    };
+
+    // The interpreter may be a symlink into a different directory from libc.
+    // Only search system paths, never LD_LIBRARY_PATH or the working directory.
+    for path in [
+        original.with_file_name("libc.so.6"),
+        root.join(format!("lib/{arch_name}-linux-gnu/libc.so.6")),
+        root.join(format!("usr/lib/{arch_name}-linux-gnu/libc.so.6")),
+        root.join("lib64/libc.so.6"),
+        root.join("usr/lib64/libc.so.6"),
+    ] {
+        if path == sibling {
+            continue;
+        }
+        match read_glibc(&path) {
+            Err(error) if error.is_not_found() => continue,
+            result => return result,
+        }
+    }
+    Err(missing)
+}
+
+fn read_glibc(path: &Path) -> Result<Libc, LibcError> {
+    let version = glibc_version(&read(path, MAX_LIBC_BYTES, false)?)
+        .ok_or_else(|| LibcError::new(path, "no glibc release version"))?;
     Ok(Libc::Glibc { version })
 }
 
 /// Read a regular file. `prefix` reads at most `limit` bytes; otherwise a
 /// larger file is rejected.
 fn read(path: &Path, limit: u64, prefix: bool) -> Result<Vec<u8>, LibcError> {
-    let failed = |_: io::Error| LibcError::new(path, "cannot read");
+    let failed = |e| LibcError::io(path, "cannot read", e);
     if !fs::metadata(path).map_err(failed)?.is_file() {
         return Err(LibcError::new(path, "not a regular file"));
     }
@@ -326,6 +369,64 @@ mod tests {
             ("lib/libc.so.6", banner),
         ]);
         assert_eq!(detect(root.path(), Architecture::Arm64), Ok(glibc("2.31")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glibc_can_live_beside_the_loader_symlink() {
+        let shell = elf(X64, Some("/lib64/ld-linux-x86-64.so.2"));
+        let root = host(&[
+            ("bin/sh", &shell),
+            ("usr/lib/ld.so", b"loader"),
+            ("lib64/libc.so.6", UBUNTU),
+        ]);
+        std::os::unix::fs::symlink(
+            "../usr/lib/ld.so",
+            root.path().join("lib64/ld-linux-x86-64.so.2"),
+        )
+        .unwrap();
+        assert_eq!(
+            detect(root.path(), Architecture::X64),
+            Ok(Libc::Glibc {
+                version: "2.39".into()
+            })
+        );
+    }
+
+    #[test]
+    fn split_glibc_layouts_only_fall_back_for_missing_files() {
+        let shell = elf(ARM64, Some("/lib/ld-linux-aarch64.so.1"));
+        for path in ["usr/lib64/libc.so.6", "usr/lib/aarch64-linux-gnu/libc.so.6"] {
+            let root = host(&[
+                ("bin/sh", &shell),
+                ("lib/ld-linux-aarch64.so.1", b"loader"),
+                (path, UBUNTU),
+            ]);
+            assert_eq!(
+                detect(root.path(), Architecture::Arm64),
+                Ok(Libc::Glibc {
+                    version: "2.39".into()
+                })
+            );
+            fs::write(root.path().join("lib/libc.so.6"), b"invalid").unwrap();
+            assert_eq!(
+                rejected(&root, Architecture::Arm64),
+                "no glibc release version"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_libc_reports_the_path_and_os_error() {
+        let shell = elf(X64, Some("/lib64/ld-linux-x86-64.so.2"));
+        let root = host(&[
+            ("bin/sh", &shell),
+            ("lib64/ld-linux-x86-64.so.2", b"loader"),
+        ]);
+        let error = detect(root.path(), Architecture::X64).unwrap_err();
+        assert!(error.path().ends_with("lib64/libc.so.6"));
+        let cause = fs::metadata(error.path()).unwrap_err();
+        assert!(error.to_string().contains(&cause.to_string()));
     }
 
     /// A musl loader's strings: the usage banner, unrelated text, a GCC note

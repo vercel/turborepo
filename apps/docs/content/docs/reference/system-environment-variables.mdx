@@ -348,6 +348,18 @@ System environment variables are always overridden by flag values provided direc
         <code>base...head</code>
       </td>
     </tr>
+    <tr id="turbo_setup_host_tools">
+      <td>
+        <code>TURBO_SETUP_HOST_TOOLS</code>
+      </td>
+      <td>
+        Lists runtimes that <code>turbo setup</code> prefers to reuse from{" "}
+        <code>PATH</code>. Separate names with commas, for example{" "}
+        <code>node,python,go,rust</code>. If a runtime is missing or incompatible,
+        Turbo provisions the version the repository requires. Run setup again if a
+        runtime that Turbo reused changes.
+      </td>
+    </tr>
     <tr id="turbo_team">
       <td>
         <code>TURBO_TEAM</code>

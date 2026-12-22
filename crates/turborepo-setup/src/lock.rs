@@ -22,6 +22,9 @@ pub use io::{
 
 pub const SCHEMA_VERSION: u32 = 0;
 pub const MAX_LOCK_BYTES: usize = 1024 * 1024;
+/// An artifact or alternate URL. rustup's channel manifests publish URLs of
+/// about 110 bytes, so every real one fits with room to spare.
+pub const MAX_SOURCE_BYTES: usize = 4096;
 const MAX_TOOLS: usize = 64;
 const MAX_PARTS: usize = 64;
 const MAX_DECLARATIONS: usize = 64;
@@ -450,7 +453,7 @@ pub fn validate_source(source: &str) -> Result<(), Error> {
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
         .unwrap_or_default();
-    if source.len() > 4096 || authority.is_empty() || authority.contains('@') {
+    if source.len() > MAX_SOURCE_BYTES || authority.is_empty() || authority.contains('@') {
         return Err(Error::Invalid("invalid or credential-bearing artifact URL"));
     }
     let url = Url::parse(source).map_err(|_| Error::Invalid("invalid artifact URL"))?;

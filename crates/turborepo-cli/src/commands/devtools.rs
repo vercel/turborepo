@@ -31,6 +31,7 @@ pub async fn run(
     args: Args,
     port: u16,
     no_open: bool,
+    env: &crate::Env,
 ) -> Result<(), cli::Error> {
     // Find available port
     let port = find_available_port(port);
@@ -39,9 +40,9 @@ pub async fn run(
     // This ensures the devtools shows the same task graph as `turbo run`
     // Only snapshot an explicit path. Default turbo.json/turbo.jsonc selection
     // remains refreshable through the normal filename watches.
-    let config = resolve_configuration_from_args(&repo_root, &args)?;
+    let config = resolve_configuration_from_args(&repo_root, &args, env)?;
     let watcher_paths = config.root_turbo_json_path.into_iter().collect();
-    let mut task_graph_builder = ProperTaskGraphBuilder::new(repo_root.clone(), args);
+    let mut task_graph_builder = ProperTaskGraphBuilder::new(repo_root.clone(), args, env.clone());
     task_graph_builder.activate_managed()?;
 
     // Create server with the task graph builder

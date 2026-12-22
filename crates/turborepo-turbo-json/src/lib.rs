@@ -17,13 +17,13 @@
 use std::{collections::HashSet, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
-use turborepo_boundaries::BoundariesConfig;
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_types::EnvMode;
 use turborepo_unescape::UnescapedString;
 
+mod boundaries;
 pub mod error;
 mod extend;
 pub mod future_flags;
@@ -34,6 +34,7 @@ pub mod raw;
 pub mod setup;
 pub mod validator;
 
+pub use boundaries::{BoundariesConfig, Permissions, Rule, RulesMap};
 pub use error::{Error, InvalidEnvPrefixError, ParseError, UnnecessaryPackageTaskSyntaxError};
 pub use future_flags::FutureFlags;
 pub use loader::{
@@ -49,7 +50,7 @@ pub use processed::{
 pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
     RawObservabilityOtelMetrics, RawPackageTurboJson, RawRemoteCacheOptions, RawRootTurboJson,
-    RawTaskDefinition, RawTurboJson,
+    RawTaskDefinition, RawTurboJson, RootConfig,
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
@@ -455,7 +456,6 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
     use turbopath::RelativeUnixPath;
-    use turborepo_boundaries::BoundariesConfig;
     use turborepo_errors::json::deserialize_from_json_str;
     use turborepo_task_id::TaskName;
     use turborepo_types::{OutputLogsMode, TaskOutputs, UIMode};

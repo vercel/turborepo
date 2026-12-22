@@ -10,7 +10,10 @@
 //! | `prisma-env` | `env("X")` names in `datasource` blocks, as env inputs |
 //! | `prisma-format` | the schema files as outputs (`prisma format`, `prisma db pull`) |
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
@@ -24,14 +27,17 @@ use crate::{
 
 /// `prisma-schema`.
 pub fn scan_schema(_cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec) {
-    schema_files(&t.path(), Some(out));
+    let walk = schema_files(&t.path(), Some(out));
+    note_truncated(out, &t.path(), walk.truncated);
 }
 
 /// `prisma-generators`.
 pub fn scan_generators(cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec) {
     let main = t.path();
+    let walk = schema_files(&main, None);
+    note_truncated(out, &main, walk.truncated);
     let mut any = false;
-    for f in schema_files(&main, None) {
+    for f in walk.files {
         let Ok(text) = fsx::read_to_string(&f) else {
             continue;
         };
@@ -54,7 +60,9 @@ pub fn scan_generators(cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec)
 
 /// `prisma-env`.
 pub fn scan_env(_cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec) {
-    for f in schema_files(&t.path(), None) {
+    let walk = schema_files(&t.path(), None);
+    note_truncated(out, &t.path(), walk.truncated);
+    for f in walk.files {
         let Ok(text) = fsx::read_to_string(&f) else {
             continue;
         };
@@ -70,18 +78,48 @@ pub fn scan_env(_cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec) {
 
 /// `prisma-format`.
 pub fn scan_format(_cx: &RecognizeCx<'_>, t: &Target<'_>, out: &mut TaskSpec) {
-    for f in schema_files(&t.path(), None) {
+    let walk = schema_files(&t.path(), None);
+    note_truncated(out, &t.path(), walk.truncated);
+    for f in walk.files {
         out.output(f);
     }
 }
 
+/// Directories listed under one schema folder, independent of matching files.
+const MAX_SCHEMA_DIRS: usize = 1024;
+/// Entries examined under one schema folder.
+const MAX_SCHEMA_ENTRIES: usize = 8192;
+const MAX_SCHEMA_DEPTH: usize = 8;
+
+struct SchemaWalk {
+    files: Vec<PathBuf>,
+    truncated: bool,
+}
+
+fn note_truncated(out: &mut TaskSpec, main: &Path, truncated: bool) {
+    if !truncated {
+        return;
+    }
+    let dir = if fsx::is_dir(main) {
+        main.to_path_buf()
+    } else {
+        dir_of(main)
+    };
+    unknown(
+        out,
+        &dir,
+        UncertaintyKind::PatternTooBroad,
+        "prisma schema walk stopped early",
+    );
+}
+
 /// The schema files of the main schema location `main`; with `out`, also adds
 /// the schema inputs (the file, and a `**/*.prisma` membership for a folder).
-fn schema_files(main: &Path, mut out: Option<&mut TaskSpec>) -> Vec<PathBuf> {
+fn schema_files(main: &Path, mut out: Option<&mut TaskSpec>) -> SchemaWalk {
     let mut files = Vec::new();
     if fsx::is_dir(main) {
-        folder(main, out, &mut files);
-        return files;
+        let truncated = folder(main, out.as_deref_mut(), &mut files);
+        return SchemaWalk { files, truncated };
     }
     if let Some(o) = out.as_deref_mut() {
         o.input(main.to_path_buf());
@@ -89,35 +127,68 @@ fn schema_files(main: &Path, mut out: Option<&mut TaskSpec>) -> Vec<PathBuf> {
     let text = fsx::read_to_string(main).unwrap_or_default();
     let dir = dir_of(main);
     if dir.file_name().is_some_and(|n| n == "schema") || text.contains("prismaSchemaFolder") {
-        folder(&dir, out, &mut files);
+        let truncated = folder(&dir, out, &mut files);
         if !files.iter().any(|f| f == main) {
             files.push(main.to_path_buf());
         }
+        SchemaWalk { files, truncated }
     } else {
         files.push(main.to_path_buf());
+        SchemaWalk {
+            files,
+            truncated: false,
+        }
     }
-    files
 }
 
 /// Every `*.prisma` file below `dir` (except in `migrations`), and the
-/// membership.
-fn folder(dir: &Path, out: Option<&mut TaskSpec>, files: &mut Vec<PathBuf>) {
+/// membership. Each canonical directory is listed once. `true` when the walk
+/// stopped before the tree was finished; the membership stays.
+fn folder(dir: &Path, out: Option<&mut TaskSpec>, files: &mut Vec<PathBuf>) -> bool {
     if let Some(o) = out {
         o.membership(dir.to_path_buf(), "**/*.prisma", "prisma schema folder");
     }
-    let mut stack = vec![(dir.to_path_buf(), 0)];
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = HashSet::new();
+    let mut listed = 0usize;
+    let mut examined = 0usize;
+    let mut truncated = false;
     while let Some((d, depth)) = stack.pop() {
+        let id = fsx::realpath(&d).unwrap_or_else(|| fsx::normalize(&d));
+        if !seen.insert(id) {
+            continue;
+        }
+        listed += 1;
+        if listed > MAX_SCHEMA_DIRS {
+            truncated = true;
+            break;
+        }
         for (p, is_dir) in fsx::read_dir(&d).unwrap_or_default() {
+            examined += 1;
+            if examined > MAX_SCHEMA_ENTRIES {
+                truncated = true;
+                break;
+            }
             if is_dir {
-                if depth < 8 && p.file_name().is_some_and(|n| n != "migrations") {
-                    stack.push((p, depth + 1));
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name == "migrations" {
+                    continue;
                 }
+                if depth + 1 >= MAX_SCHEMA_DEPTH {
+                    truncated = true;
+                    continue;
+                }
+                stack.push((p, depth + 1));
             } else if p.extension().is_some_and(|e| e == "prisma") {
                 files.push(p);
             }
         }
+        if truncated {
+            break;
+        }
     }
     files.sort();
+    truncated
 }
 
 fn generator(cx: &RecognizeCx<'_>, dir: &Path, b: &Block, out: &mut TaskSpec) {
@@ -276,7 +347,10 @@ fn env_name(v: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use turborepo_trace_frameworks::fsx;
+
+    use super::{schema_files, *};
+    use crate::spec::TaskSpec;
 
     #[test]
     fn parses_blocks() {
@@ -299,5 +373,36 @@ model User { id Int @id }
             string_value(b[1].get("output").unwrap()),
             Some("../src/generated/client")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_folder_lists_each_file_once_through_a_directory_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "tt-prisma-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.prisma"), "model A { id Int @id }\n").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let mut out = TaskSpec::default();
+        let files = fsx::with_fs(&fs, || {
+            let walk = schema_files(&root, Some(&mut out));
+            assert!(!walk.truncated);
+            walk.files
+        });
+        assert_eq!(files, vec![root.join("a.prisma")]);
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == root && m.pattern == "**/*.prisma")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

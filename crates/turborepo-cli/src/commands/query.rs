@@ -1,4 +1,4 @@
-use std::{env, fs, io::Write as IoWrite, sync::Arc};
+use std::{fs, io::Write as IoWrite, sync::Arc};
 
 use camino::Utf8Path;
 use miette::{Diagnostic, Report, SourceSpan};
@@ -13,7 +13,7 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
-    cli::{self, QuerySubcommand},
+    cli::{self, AffectedArgs, QuerySubcommand},
     commands::{CommandBase, ls},
 };
 
@@ -138,6 +138,28 @@ async fn execute_query_and_write(
     Ok((0, result.result_json))
 }
 
+/// The affected query for `args`; `--base`/`--head` override the refs the
+/// configuration resolved.
+fn affected_query_input(
+    args: &AffectedArgs,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> AffectedQueryInput {
+    AffectedQueryInput {
+        selector: if args.packages.is_some() && args.tasks.is_none() {
+            AffectedQuerySelector::Packages
+        } else {
+            AffectedQuerySelector::Tasks
+        },
+        base: args.base.clone(),
+        head: args.head.clone(),
+        scm_base: scm_base.map(str::to_owned),
+        scm_head: scm_head.map(str::to_owned),
+        package_filters: args.packages.clone().unwrap_or_default(),
+        task_filters: args.tasks.clone().unwrap_or_default(),
+    }
+}
+
 pub async fn run(
     base: CommandBase,
     telemetry: CommandEventBuilder,
@@ -174,19 +196,7 @@ pub async fn run(
     if let Some(subcommand) = subcommand {
         match &subcommand {
             QuerySubcommand::Affected(args) => {
-                let input = AffectedQueryInput {
-                    selector: if args.packages.is_some() && args.tasks.is_none() {
-                        AffectedQuerySelector::Packages
-                    } else {
-                        AffectedQuerySelector::Tasks
-                    },
-                    base: args.base.clone(),
-                    head: args.head.clone(),
-                    scm_base: env::var("TURBO_SCM_BASE").ok(),
-                    scm_head: env::var("TURBO_SCM_HEAD").ok(),
-                    package_filters: args.packages.clone().unwrap_or_default(),
-                    task_filters: args.tasks.clone().unwrap_or_default(),
-                };
+                let input = affected_query_input(args, base.opts.scm_base(), base.opts.scm_head());
                 let query = build_affected_query(&input);
                 let (exit_code, result_json) =
                     execute_query_and_print(run, query_server, &query, None, version).await?;
@@ -252,6 +262,44 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    use super::AffectedArgs;
+
+    fn args(base: Option<&str>, head: Option<&str>) -> AffectedArgs {
+        AffectedArgs {
+            packages: None,
+            tasks: None,
+            base: base.map(str::to_owned),
+            head: head.map(str::to_owned),
+            exit_code: false,
+        }
+    }
+
+    #[test]
+    fn affected_query_uses_resolved_refs_without_flags() {
+        let input = super::affected_query_input(&args(None, None), Some("main"), Some("HEAD"));
+
+        assert_eq!(
+            super::build_affected_query(&input),
+            "{ affectedTasks(base: \"main\", head: \"HEAD\") { items { name fullName package { \
+             name } reason { __typename } } length } }"
+        );
+    }
+
+    #[test]
+    fn affected_query_flags_override_resolved_refs() {
+        let input = super::affected_query_input(
+            &args(Some("origin/main"), Some("feature")),
+            Some("main"),
+            Some("HEAD"),
+        );
+
+        assert_eq!(
+            super::build_affected_query(&input),
+            "{ affectedTasks(base: \"origin/main\", head: \"feature\") { items { name fullName \
+             package { name } reason { __typename } } length } }"
+        );
+    }
+
     #[test]
     fn spliced_version_key_matches_reserialized_output() {
         let responses = [
@@ -341,6 +389,13 @@ mod tests {
         }
 
         fn collect_task_dependencies(
+            &self,
+            _tasks: &std::collections::HashSet<turborepo_query_api::QueryTaskId>,
+        ) -> std::collections::HashSet<turborepo_query_api::QueryTaskId> {
+            Default::default()
+        }
+
+        fn collect_task_dependents(
             &self,
             _tasks: &std::collections::HashSet<turborepo_query_api::QueryTaskId>,
         ) -> std::collections::HashSet<turborepo_query_api::QueryTaskId> {

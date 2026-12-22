@@ -394,6 +394,7 @@ pub fn observe(
         .iter()
         .map(|d| d.target.clone())
         .collect();
+    let mut computed_recorded = false;
     for target in deps {
         let (package, name) = match &target {
             TaskRef::Local { name } | TaskRef::Upstream { name } | TaskRef::All { name } => {
@@ -419,12 +420,17 @@ pub fn observe(
         }
         if computed(&name) {
             // Which task runs is decided at run time: a test task if the command says so,
-            // else only for a task that is otherwise known to run tests.
-            let reason = format!("`{}` runs a computed task", rep.text.trim());
-            if rep.text.contains("test") {
-                out.runs_unknown(reason);
-            } else {
-                out.runs_computed(reason);
+            // else only for a task that is otherwise known to run tests. One command has
+            // one classification, so record it once instead of copying its text per
+            // computed reference.
+            if !computed_recorded {
+                computed_recorded = true;
+                let reason = format!("`{}` runs a computed task", rep.text.trim());
+                if rep.text.contains("test") {
+                    out.runs_unknown(reason);
+                } else {
+                    out.runs_computed(reason);
+                }
             }
             continue;
         }
@@ -494,15 +500,21 @@ pub fn observe(
         }
     }
     // 4. Commands that mapped nothing and that the recognizers can't see
-    // through.
-    if out.runs.len() != m.runs {
+    // through. A computed task reference leaves literal launch words in the
+    // command text to scan.
+    let only_computed = out.runs.len() > m.runs
+        && out.runs[m.runs..]
+            .iter()
+            .all(|r| matches!(r, TestRun::Computed { .. }));
+    if out.runs.len() != m.runs && !only_computed {
         return;
     }
     if rep.recognition == Recognition::Unknown && wrapped_runs(cmd, cx, out) {
         return;
     }
     let opaque = matches!(rep.recognition, Recognition::Unknown | Recognition::Partial)
-        || recognizer == "docker";
+        || recognizer == "docker"
+        || only_computed;
     if opaque {
         scan_text(
             &rep.text,

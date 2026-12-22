@@ -14,7 +14,7 @@ use std::{
 };
 
 use turborepo_repository::toolchain::ToolchainId;
-use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, GREY, YELLOW};
+use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, GREY, YELLOW};
 
 use super::provision::LockAction;
 
@@ -125,6 +125,7 @@ impl ToolReport {
                         | ToolOutcome::Verified
                         | ToolOutcome::ReusedTrusted
                         | ToolOutcome::Reverified
+                        | ToolOutcome::Host
                 )
             })
             .count()
@@ -142,6 +143,8 @@ pub(super) struct ToolRow {
 pub(super) enum ToolOutcome {
     Installed,
     Reused,
+    /// Validated host-provided runtime (`TURBO_SETUP_HOST_TOOLS`).
+    Host,
     /// `--force` re-hashed a healthy installed tree.
     Verified,
     /// Offline trusted repeat.
@@ -163,6 +166,7 @@ enum Change {
     Installed,
     Verified,
     Reused,
+    Host,
     Removed,
 }
 
@@ -175,6 +179,7 @@ impl Change {
             Self::Installed => "Installed",
             Self::Verified => "Verified",
             Self::Reused => "Reused",
+            Self::Host => "Host",
             Self::Removed => "Removed",
         }
     }
@@ -294,6 +299,7 @@ fn tool_lines(report: &ToolReport) -> BTreeMap<Change, Vec<String>> {
                 match row.outcome {
                     ToolOutcome::Installed => Change::Installed,
                     ToolOutcome::Verified | ToolOutcome::Reverified => Change::Verified,
+                    ToolOutcome::Host => Change::Host,
                     ToolOutcome::Reused
                     | ToolOutcome::ReusedTrusted
                     | ToolOutcome::BundledWithNode => Change::Reused,
@@ -664,7 +670,7 @@ impl Console {
     /// Interactive.
     pub fn spinner(&self, message: &str) -> Spinner {
         Spinner(self.spinner.then(|| {
-            let spinner = turborepo_ui::start_spinner(message);
+            let spinner = turborepo_style::start_spinner(&self.style.color, message);
             let (messages, suspends) = (spinner.clone(), spinner.clone());
             ActiveSpinner {
                 clear: Box::new(move || spinner.finish_and_clear()),

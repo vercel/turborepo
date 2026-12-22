@@ -5,39 +5,84 @@
 
 use std::sync::{Arc, Mutex};
 
-use console::StyledObject;
-use turborepo_engine::{TaskError, TaskErrorCollectorWrapper, TaskWarningCollectorWrapper};
+use turborepo_engine::{TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::ProcessManager;
 use turborepo_run_cache::TaskCache;
 use turborepo_task_access::TaskAccess;
-use turborepo_task_executor::{DryRunExecutor, TaskExecutor};
-use turborepo_task_hash::TaskHashTracker;
+use turborepo_task_executor::{
+    DryRunExecutor, TaskErrorCollector, TaskExecutor, TaskWarningCollector,
+};
 use turborepo_task_id::TaskId;
 
 use super::{
     Visitor,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::{Engine, TaskGraphRunOpts};
+use crate::Engine;
+
+/// The task errors a run collected, shared with the executors it creates.
+/// Collecting them is part of running a task, so the wrappers live here rather
+/// than with the graph types they hold.
+#[derive(Clone)]
+pub struct TaskErrorCollectorWrapper(pub Arc<Mutex<Vec<TaskError>>>);
+
+impl TaskErrorCollectorWrapper {
+    pub fn from_arc(arc: Arc<Mutex<Vec<TaskError>>>) -> Self {
+        Self(arc)
+    }
+}
+
+impl TaskErrorCollector for TaskErrorCollectorWrapper {
+    fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(TaskError::from_spawn(task_id, error));
+    }
+
+    fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(TaskError::from_execution(task_id, command, exit_code));
+    }
+}
+
+/// The task warnings a run collected, shared with the executors it creates.
+#[derive(Clone)]
+pub struct TaskWarningCollectorWrapper(pub Arc<Mutex<Vec<TaskWarning>>>);
+
+impl TaskWarningCollectorWrapper {
+    pub fn from_arc(arc: Arc<Mutex<Vec<TaskWarning>>>) -> Self {
+        Self(arc)
+    }
+}
+
+impl TaskWarningCollector for TaskWarningCollectorWrapper {
+    fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
+        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(warning);
+        }
+    }
+}
 
 /// Type alias for the concrete TaskExecutor used by task graph execution.
-pub type ExecContext = TaskExecutor<
-    TaskHashTracker,
-    TaskErrorCollectorWrapper,
-    TaskWarningCollectorWrapper,
-    TaskAccess,
->;
+pub type ExecContext =
+    TaskExecutor<TaskErrorCollectorWrapper, TaskWarningCollectorWrapper, TaskAccess>;
 
 /// Type alias for the concrete DryRunExecutor used by task graph execution.
-pub type DryRunExecContext = DryRunExecutor<TaskHashTracker>;
+pub type DryRunExecContext = DryRunExecutor;
 
 /// Factory for creating task execution contexts.
 ///
 /// This struct wraps the visitor and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub struct ExecContextFactory<'a, R: TaskGraphRunOpts> {
-    visitor: &'a Visitor<'a, R>,
+pub struct ExecContextFactory<'a> {
+    visitor: &'a Visitor<'a>,
     errors: Arc<Mutex<Vec<TaskError>>>,
     manager: ProcessManager,
     #[allow(dead_code)]
@@ -45,9 +90,9 @@ pub struct ExecContextFactory<'a, R: TaskGraphRunOpts> {
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
+impl<'a> ExecContextFactory<'a> {
     pub fn new(
-        visitor: &'a Visitor<'a, R>,
+        visitor: &'a Visitor<'a>,
         errors: Arc<Mutex<Vec<TaskError>>>,
         manager: ProcessManager,
         engine: &'a Arc<Engine>,
@@ -72,7 +117,7 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             .collect();
         let pkg_graph_provider = ToolchainCommandProvider::new(
             &visitor.repo.pkg_dep_graph,
-            visitor.run_opts.task_args(),
+            visitor.exec.task_args(),
             visitor.micro_frontends_configs,
             command_overrides,
         )
@@ -135,8 +180,6 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             return Ok(None);
         };
 
-        let pretty_prefix = self.prefix_with_color(&task_id);
-
         Ok(Some(TaskExecutor {
             task_id,
             task_id_for_display,
@@ -146,13 +189,8 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             manager: self.manager.clone(),
             managed_environment: self.visitor.managed_environment.clone(),
             takes_input,
-            continue_on_error: self.visitor.run_opts.continue_on_error(),
-            ui_mode: self.visitor.run_opts.ui_mode(),
-            color_config: self.visitor.repo.color_config,
-            is_github_actions: self.visitor.run_opts.is_github_actions(),
-            pretty_prefix,
+            continue_on_error: self.visitor.exec.continue_on_error,
             task_cache,
-            hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
             errors: TaskErrorCollectorWrapper::from_arc(self.errors.clone()),
             warnings: TaskWarningCollectorWrapper::from_arc(self.visitor.warnings.clone()),
             task_access,
@@ -168,16 +206,7 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
         DryRunExecutor {
             task_id,
             task_cache,
-            hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
         }
-    }
-
-    /// Get a colored prefix for the task.
-    fn prefix_with_color(&self, task_id: &TaskId) -> StyledObject<String> {
-        let task_id_string = &task_id.to_string();
-        self.visitor
-            .color_cache
-            .prefix_with_color(task_id_string, &self.visitor.prefix(task_id))
     }
 
     /// Add turbo-specific env vars to the task environment.
@@ -191,7 +220,7 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
         execution_env.insert("TURBO_HASH".to_owned(), task_hash.to_owned());
 
         // Allow downstream tools to detect if the task is being ran with TUI
-        if self.visitor.run_opts.ui_mode().use_tui() {
+        if self.visitor.exec.ui_mode.use_tui() {
             execution_env.insert("TURBO_IS_TUI".to_owned(), "true".to_owned());
         }
 

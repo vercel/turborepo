@@ -15,7 +15,10 @@ use oxc_span::SourceType;
 use thiserror::Error;
 use tokio::task::JoinSet;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, PathError,
+    read_regular_file_bounded,
+};
 use unrs_resolver::{
     EnforceExtension, Resolution, ResolveError, ResolveOptions, Resolver, TsconfigOptions,
     TsconfigReferences,
@@ -183,6 +186,86 @@ pub fn parse_file(
     };
 
     Ok((imports, ast_json))
+}
+
+/// The file [`Tracer::trace`] follows for one import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedImport {
+    /// The file the trace follows.
+    File(AbsoluteSystemPathBuf),
+    /// A Node builtin module: there is nothing to follow.
+    Builtin,
+    /// Nothing resolves.
+    Unresolved,
+}
+
+/// What one import of a file resolves to, as [`Tracer::trace`] follows it.
+enum TracedImport {
+    /// The file the trace follows.
+    File(AbsoluteSystemPathBuf),
+    /// A Node builtin module: there is nothing to follow.
+    Builtin,
+    /// Nothing resolves. The error is the one `trace` reports for the
+    /// specifier as written.
+    Unresolved(ResolveError),
+    /// The specifier resolved to a path that is not valid UTF-8.
+    InvalidPath(Arc<PathError>),
+}
+
+/// Resolves `import` the way [`Tracer::trace`] does: through `resolve`, then,
+/// for a specifier that is not relative and does not resolve, through
+/// `@types/<import>`, and then through the specifier without its extension.
+fn resolve_traced_import(
+    resolve: &dyn Fn(&str) -> Result<Resolution, ResolveError>,
+    import: &str,
+) -> TracedImport {
+    let to_path = |resolved: Resolution| match resolved.into_path_buf().try_into().map_err(Arc::new)
+    {
+        Ok(path) => TracedImport::File(path),
+        Err(err) => TracedImport::InvalidPath(err),
+    };
+    // A fallback that resolves to a path that is not UTF-8 is not a fallback:
+    // the import is left unresolved, as it was before the fallbacks existed.
+    let fallback = |specifier: &str| -> Option<TracedImport> {
+        resolve(specifier)
+            .ok()
+            .and_then(|resolved| resolved.into_path_buf().try_into().ok())
+            .map(TracedImport::File)
+    };
+
+    match resolve(import) {
+        Ok(resolved) => {
+            debug!("resolved {:?}", resolved);
+            to_path(resolved)
+        }
+        Err(err @ ResolveError::Builtin { .. }) => {
+            debug!("built in: {:?}", err);
+            TracedImport::Builtin
+        }
+        Err(err) => {
+            if !import.starts_with('.') {
+                let type_package = format!("@types/{import}");
+                debug!("trying to resolve type import: {type_package}");
+                if let Some(resolved) = fallback(&type_package) {
+                    debug!("resolved type import succeeded");
+                    return resolved;
+                }
+            }
+
+            let without_extension = Utf8Path::new(import).with_extension("");
+            debug!(
+                "trying to resolve extensionless import: {}",
+                without_extension
+            );
+            if let Some(resolved) = fallback(without_extension.as_str()) {
+                debug!("resolved extensionless import succeeded");
+                return resolved;
+            }
+
+            debug!("failed to resolve: {:?}", err);
+            TracedImport::Unresolved(err)
+        }
+    }
 }
 
 /// Memoizes resolver inference per source directory for the duration of a
@@ -359,7 +442,16 @@ impl Tracer {
         import_type: ImportTraceType,
         include_ast: bool,
     ) -> Option<(Vec<AbsoluteSystemPathBuf>, SeenFile)> {
-        let Ok(file_content) = tokio::fs::read_to_string(&file_path).await else {
+        // Every candidate the reverse trace enumerates is read here, so the read
+        // runs off the async runtime and refuses anything the open did not land
+        // on as a regular file: a committed link to a host stream cannot hang the
+        // trace or fill memory.
+        let candidate = file_path.to_owned();
+        let Ok(Ok(file_content)) = tokio::task::spawn_blocking(move || {
+            read_regular_file_bounded(&candidate, MAX_METADATA_FILE_BYTES)
+        })
+        .await
+        else {
             errors.push(TraceError::FileNotFound(file_path.to_owned()));
             return None;
         };
@@ -389,53 +481,12 @@ impl Tracer {
                 errors.push(TraceError::RootFile(file_path.to_owned()));
                 continue;
             };
-            match resolver.resolve(file_dir, import) {
-                Ok(resolved) => {
-                    debug!("resolved {:?}", resolved);
-                    match resolved.into_path_buf().try_into().map_err(Arc::new) {
-                        Ok(path) => files.push(path),
-                        Err(err) => {
-                            errors.push(TraceError::PathError(err));
-                            continue;
-                        }
-                    }
-                }
-                Err(err @ ResolveError::Builtin { .. }) => {
-                    debug!("built in: {:?}", err);
-                }
-                Err(err) => {
-                    if !import.starts_with(".") {
-                        let type_package = format!("@types/{import}");
-                        debug!("trying to resolve type import: {type_package}");
-                        let resolved_type_import = resolver
-                            .resolve(file_dir, type_package.as_str())
-                            .ok()
-                            .and_then(|resolved| resolved.into_path_buf().try_into().ok());
-
-                        if let Some(resolved_type_import) = resolved_type_import {
-                            debug!("resolved type import succeeded");
-                            files.push(resolved_type_import);
-                            continue;
-                        }
-                    }
-
-                    let without_extension = Utf8Path::new(import).with_extension("");
-                    debug!(
-                        "trying to resolve extensionless import: {}",
-                        without_extension
-                    );
-                    let resolved_extensionless_import = resolver
-                        .resolve(file_dir, without_extension.as_str())
-                        .ok()
-                        .and_then(|resolved| resolved.into_path_buf().try_into().ok());
-
-                    if let Some(resolved_extensionless_import) = resolved_extensionless_import {
-                        debug!("resolved extensionless import succeeded");
-                        files.push(resolved_extensionless_import);
-                        continue;
-                    }
-
-                    debug!("failed to resolve: {:?}", err);
+            match resolve_traced_import(&|specifier| resolver.resolve(file_dir, specifier), import)
+            {
+                TracedImport::File(path) => files.push(path),
+                TracedImport::Builtin => {}
+                TracedImport::InvalidPath(err) => errors.push(TraceError::PathError(err)),
+                TracedImport::Unresolved(err) => {
                     let start = span.start as usize;
                     let end = span.end as usize;
 
@@ -584,6 +635,42 @@ impl Tracer {
         }
 
         Resolver::new(options)
+    }
+
+    /// The resolver [`Tracer::trace`] resolves the imports of `file_path`
+    /// with: `base` with the nearest `tsconfig.json` and `node_modules` above
+    /// the file applied, or `base` when there is neither.
+    pub fn infer_resolver(file_path: &AbsoluteSystemPath, base: &Resolver) -> Resolver {
+        Self::infer_resolver_with_ts_config(file_path, base).unwrap_or_else(|| {
+            // A resolver shares its cache rather than implementing `Clone`.
+            base.clone_with_options(base.options().clone())
+        })
+    }
+
+    /// What [`Tracer::trace`] follows for `specifier`, written in a file in
+    /// `file_dir`: `resolver`'s answer, else `@types/<specifier>` for a
+    /// specifier that is not relative, else the specifier without its
+    /// extension. A Node builtin and a specifier that reaches no file are
+    /// [`ResolvedImport::Builtin`] and [`ResolvedImport::Unresolved`].
+    ///
+    /// `resolver` is the resolver the trace uses for that file
+    /// ([`Tracer::infer_resolver`]).
+    pub fn resolve_import(
+        resolver: &Resolver,
+        file_dir: &AbsoluteSystemPath,
+        specifier: &str,
+    ) -> ResolvedImport {
+        match resolve_traced_import(
+            &|specifier| resolver.resolve(file_dir, specifier),
+            specifier,
+        ) {
+            TracedImport::File(path) => ResolvedImport::File(path),
+            TracedImport::Builtin => ResolvedImport::Builtin,
+            // A path that is not UTF-8 cannot be followed either.
+            TracedImport::Unresolved(_) | TracedImport::InvalidPath(_) => {
+                ResolvedImport::Unresolved
+            }
+        }
     }
 
     pub async fn trace(mut self, max_depth: Option<usize>) -> TraceResult {

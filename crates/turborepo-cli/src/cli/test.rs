@@ -7,10 +7,13 @@ use pretty_assertions::assert_eq;
 use turborepo_run_opts::{ExecutionSelector, RunSelector};
 use turborepo_types::{ContinueMode, DryRunMode, LogOrder, LogPrefix, OutputLogsMode};
 
-use crate::cli::{
-    ContinueModeArg, DryRunModeArg, EnvModeArg, ExecutionArgs, GenerateCommand,
-    GeneratorCustomArgs, GraphOutput, LogOrderArg, LogPrefixArg, NonEmptyPath, OutputLogsModeArg,
-    PrintEnv, RunArgs, should_maintain_agent_guidance,
+use crate::{
+    cli::{
+        ContinueModeArg, DryRunModeArg, EnvModeArg, ExecutionArgs, GenerateCommand,
+        GeneratorCustomArgs, GraphOutput, LogOrderArg, LogPrefixArg, NonEmptyPath,
+        OutputLogsModeArg, PrintEnv, RunArgs, should_maintain_agent_guidance,
+    },
+    invocation::Invocation,
 };
 
 fn parse_args<I, S>(args: I) -> Result<Args, String>
@@ -452,30 +455,6 @@ fn setup_rejects_tasks_selectors_subcommands_and_exec_syntax() {
     assert!(parse_args(["turbo", "run", "build", "--update-lock"]).is_err());
 }
 
-#[test]
-fn setup_global_classification_uses_the_command_grammar() {
-    for (words, expected) in [
-        (vec!["setup"], true),
-        (vec!["setup", "--help"], true),
-        (vec!["setup", "--unknown"], true),
-        (vec!["--cwd", "repo", "setup", "--offline"], true),
-        (vec!["--token", "setup", "setup"], true),
-        (vec!["--root-turbo-json=setup", "setup"], true),
-        (vec!["run", "setup"], false),
-        (vec!["build", "--", "setup"], false),
-        (vec!["--token", "setup", "run", "build"], false),
-        (vec!["--cwd", "setup", "bin"], false),
-        (vec!["--root-turbo-json", "setup", "bin"], false),
-    ] {
-        let words: Vec<_> = ["turbo"]
-            .into_iter()
-            .chain(words)
-            .map(OsString::from)
-            .collect();
-        assert_eq!(Args::is_setup_command(&words), expected, "{words:?}");
-    }
-}
-
 fn exec(command: &[&str]) -> Option<Command> {
     Some(Command::Exec {
         print_env: None,
@@ -685,7 +664,7 @@ fn exec_is_a_command_distinct_from_tasks_and_aliases() {
         .into_iter()
         .map(OsString::from)
         .collect();
-    assert!(!Args::is_setup_command(&words));
+    assert!(!Invocation::scan(&words).is_global_command());
 }
 
 #[test]
@@ -2919,4 +2898,50 @@ fn test_query_schema_still_works() {
             schema: true,
         })
     );
+}
+
+#[test]
+fn duplicate_flag_diagnostic_renders_only_the_duplicated_flag_names() {
+    let argv: Vec<OsString> = [
+        "turbo",
+        "run",
+        "build",
+        "--token=inline-token-value",
+        "--experimental-otel-header",
+        "authorization=Bearer header-token-value",
+        "--concurrency",
+        "first-concurrency-value",
+        "--concurrency=second-concurrency-value",
+        "--",
+        "--forwarded-token-value",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
+    let error = super::args::duplicate_argument(
+        &argv,
+        "error: the argument '--concurrency' cannot be used multiple times",
+    )
+    .expect("argv repeats --concurrency");
+    let rendered = format!("{:?}", miette::Report::new(error));
+
+    assert!(
+        rendered.contains("--concurrency --concurrency"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("first flag declared here"), "{rendered}");
+    assert!(
+        rendered.contains("but second flag declared here"),
+        "{rendered}"
+    );
+    for value in [
+        "inline-token-value",
+        "header-token-value",
+        "first-concurrency-value",
+        "second-concurrency-value",
+        "forwarded-token-value",
+    ] {
+        assert!(!rendered.contains(value), "{value} leaked into {rendered}");
+    }
 }

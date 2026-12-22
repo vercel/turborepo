@@ -746,6 +746,9 @@ pub struct DiscoveryMatcher<'a> {
     d: &'a TestDiscovery,
     include: Vec<CompiledPattern>,
     exclude: Vec<CompiledPattern>,
+    /// Representative filenames that include patterns can match, for judging
+    /// whether a regex exclusion can reach files below a directory.
+    probes: Vec<String>,
     /// The repository root ([`DiscoveryMatcher::rooted`]).
     repo: Option<PathBuf>,
 }
@@ -757,6 +760,7 @@ impl TestDiscovery {
             d: self,
             include: self.include.iter().map(CompiledPattern::new).collect(),
             exclude: self.exclude.iter().map(CompiledPattern::new).collect(),
+            probes: include_probes(self),
             repo: None,
         }
     }
@@ -767,15 +771,308 @@ impl TestDiscovery {
         let m = self.matcher();
         let mut out = Vec::new();
         for r in &self.roots {
-            crate::fsx::walk_files(r, &mut |p| {
+            let mut visit = |p: &Path| {
                 if m.is_test(p) {
                     out.push(p.to_path_buf());
                 }
-            });
+            };
+            if !crate::fsx::walk_files(r, &mut visit) {
+                let states = FilterStates::new(&m);
+                // One fallback per include alternative preserves distinct
+                // include states instead of collapsing them to a max rank.
+                for index in 0..self.include.len() {
+                    let alternatives: Vec<Option<String>> = match &self.include[index] {
+                        TestPattern::Glob(glob) => {
+                            let (expanded, truncated) =
+                                crate::pattern::expand_braces_capped(glob.as_str());
+                            if truncated {
+                                // Dropped alternatives can still match; use the raw
+                                // pattern's full automaton instead of only the kept ones.
+                                vec![None]
+                            } else {
+                                expanded.into_iter().map(Some).collect()
+                            }
+                        }
+                        TestPattern::Regex(_) => vec![None],
+                    };
+                    for alt in alternatives {
+                        crate::fsx::walk_files_dedup(
+                            r,
+                            &mut |d| m.excludes_below(d),
+                            &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
+                            &mut visit,
+                        );
+                    }
+                }
+            }
         }
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Whether any file below the roots is a test, using the same bounded walk
+    /// and include-aware recovery as [`TestDiscovery::enumerate`].
+    pub(crate) fn any_test(&self) -> bool {
+        let m = self.matcher();
+        for r in &self.roots {
+            let found = std::cell::Cell::new(false);
+            let mut visit = |p: &Path| {
+                if m.is_test(p) {
+                    found.set(true);
+                }
+            };
+            if !crate::fsx::walk_files(r, &mut visit) {
+                let states = FilterStates::new(&m);
+                for index in 0..self.include.len() {
+                    let alternatives: Vec<Option<String>> = match &self.include[index] {
+                        TestPattern::Glob(glob) => {
+                            let (expanded, truncated) =
+                                crate::pattern::expand_braces_capped(glob.as_str());
+                            if truncated {
+                                // Dropped alternatives can still match; use the raw
+                                // pattern's full automaton instead of only the kept ones.
+                                vec![None]
+                            } else {
+                                expanded.into_iter().map(Some).collect()
+                            }
+                        }
+                        TestPattern::Regex(_) => vec![None],
+                    };
+                    for alt in alternatives {
+                        crate::fsx::walk_files_dedup(
+                            r,
+                            &mut |d| m.excludes_below(d),
+                            &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
+                            &mut visit,
+                        );
+                        if found.get() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if found.get() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn include_probes(d: &TestDiscovery) -> Vec<String> {
+    let mut out = Vec::new();
+    for pat in &d.include {
+        if let TestPattern::Glob(glob) = pat {
+            for alt in crate::pattern::expand_braces(glob.as_str()) {
+                let seg = alt.rsplit('/').next().unwrap_or(&alt);
+                if let Some(sample) = glob_segment_sample(seg) {
+                    out.push(sample);
+                }
+            }
+        }
+    }
+    for ext in &d.extensions {
+        out.push(format!("x.{ext}"));
+    }
+    out.push("x".to_string());
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn glob_segment_sample(segment: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => out.push('x'),
+            '[' => {
+                let mut class: Vec<char> = Vec::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        closed = true;
+                        break;
+                    }
+                    class.push(c);
+                }
+                if !closed {
+                    return None;
+                }
+                let pick = class
+                    .iter()
+                    .copied()
+                    .find(|c| *c != '!' && *c != '^' && *c != '-' && *c != ']')
+                    .unwrap_or('x');
+                out.push(pick);
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '(' | ')' | '|' | '{' | '}' | '!' | '+' | '@' => return None,
+            _ => out.push(c),
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A pattern's full-matcher filter state for distinguishing and ranking
+/// recovery routes.
+enum FilterPattern {
+    Glob(Box<GlobFilter>),
+    Regex(Box<RegexFilterState>),
+}
+
+struct GlobFilter {
+    raw: crate::pattern::GlobMatcher,
+    alternatives: Vec<(String, crate::pattern::GlobMatcher)>,
+}
+
+struct RegexFilterState {
+    dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
+}
+
+impl RegexFilterState {
+    fn new(r: &JsRegex) -> Self {
+        use regex_automata::dfa::{StartKind, dense};
+        let text = crate::pattern::regex_automaton_text(r);
+        let dfa = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .start_kind(StartKind::Unanchored)
+                    .dfa_size_limit(Some(1 << 20))
+                    .determinize_size_limit(Some(1 << 20)),
+            )
+            .build(&text)
+            .ok();
+        Self { dfa }
+    }
+
+    /// The automaton state after reading `subject`, which determines how the
+    /// regex matches every descendant path. `[1]` means the regex already
+    /// matched a substring of `subject` (so every descendant matches); `[0,
+    /// id]` is a DFA state; a regex no automaton can build records the
+    /// subject itself so its routes are never merged.
+    fn state(&self, subject: &str) -> Vec<u64> {
+        use regex_automata::dfa::Automaton;
+        let Some(dfa) = &self.dfa else {
+            return subject_state(subject);
+        };
+        let input = regex_automata::Input::new(subject.as_bytes());
+        let Ok(mut sid) = dfa.start_state_forward(&input) else {
+            return subject_state(subject);
+        };
+        for &b in subject.as_bytes() {
+            sid = dfa.next_state(sid, b);
+            if dfa.is_quit_state(sid) {
+                return subject_state(subject);
+            }
+            if dfa.is_match_state(sid) {
+                return vec![1];
+            }
+        }
+        vec![0, u64::from(sid.as_u32())]
+    }
+}
+
+fn subject_state(subject: &str) -> Vec<u64> {
+    let mut out = vec![2];
+    for chunk in subject.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (8 * i);
+        }
+        out.push(word);
+    }
+    out
+}
+
+impl FilterPattern {
+    fn include(p: &TestPattern) -> Self {
+        match p {
+            TestPattern::Glob(glob) => {
+                let (expanded, truncated) = crate::pattern::expand_braces_capped(glob);
+                FilterPattern::Glob(Box::new(GlobFilter {
+                    raw: crate::pattern::GlobMatcher::new(glob),
+                    alternatives: if truncated {
+                        Vec::new()
+                    } else {
+                        expanded
+                            .into_iter()
+                            .map(|alt| {
+                                let matcher = crate::pattern::GlobMatcher::new(&alt);
+                                (alt, matcher)
+                            })
+                            .collect()
+                    },
+                }))
+            }
+            TestPattern::Regex(re) => FilterPattern::Regex(Box::new(RegexFilterState::new(re))),
+        }
+    }
+
+    fn exclude(p: &TestPattern) -> Self {
+        match p {
+            TestPattern::Glob(glob) => FilterPattern::Glob(Box::new(GlobFilter {
+                raw: crate::pattern::GlobMatcher::new(glob),
+                alternatives: Vec::new(),
+            })),
+            TestPattern::Regex(re) => FilterPattern::Regex(Box::new(RegexFilterState::new(re))),
+        }
+    }
+
+    /// Rank a glob filter with its full matcher semantics; regex filters are
+    /// ranked by the caller.
+    fn rank(&self, alt: Option<&str>, subject: &str) -> Option<usize> {
+        match self {
+            FilterPattern::Glob(glob) => match alt {
+                Some(alt) => glob
+                    .alternatives
+                    .iter()
+                    .find(|(candidate, _)| candidate == alt)
+                    .map_or_else(
+                        || glob.raw.rank(subject),
+                        |(_, matcher)| matcher.rank(subject),
+                    ),
+                None => glob.raw.rank(subject),
+            },
+            FilterPattern::Regex(_) => None,
+        }
+    }
+
+    fn state(&self, subject: &str) -> Vec<u64> {
+        match self {
+            FilterPattern::Glob(glob) => glob.raw.state(subject),
+            FilterPattern::Regex(re) => re.state(subject),
+        }
+    }
+}
+
+/// The per-pattern filter states of one discovery, built only for a recovery
+/// walk.
+struct FilterStates {
+    include: Vec<FilterPattern>,
+    exclude: Vec<FilterPattern>,
+}
+
+impl FilterStates {
+    fn new(m: &DiscoveryMatcher<'_>) -> Self {
+        Self {
+            include: m.d.include.iter().map(FilterPattern::include).collect(),
+            exclude: m.d.exclude.iter().map(FilterPattern::exclude).collect(),
+        }
+    }
+}
+
+/// The spelling of `path` a compiled pattern matches: relative to the glob
+/// base for globs with a base, absolute otherwise.
+fn pattern_subject<'a>(p: &CompiledPattern, abs: &'a str, rel: &'a Option<String>) -> &'a str {
+    match (p.is_glob(), rel) {
+        (true, Some(r)) => r.as_str(),
+        _ => abs,
     }
 }
 
@@ -799,7 +1096,88 @@ impl DiscoveryMatcher<'_> {
     /// `path` (absolute) as text and the path from the glob base on, when the
     /// file can be a test of this project at all: it is below a root, not
     /// in an installed package, and has one of the extensions.
-    fn candidate(&self, path: &Path) -> Option<(String, Option<String>)> {
+    /// Whether a file below `dir` is excluded by a universal suffix pattern
+    /// (`.../**`) that rejects all of its descendants, so a fallback walk can
+    /// safely prune it.
+    fn excludes_below(&self, dir: &Path) -> bool {
+        let probe = dir.join(match self.d.extensions.first() {
+            Some(ext) => format!("x.{ext}"),
+            None => "x".to_string(),
+        });
+        let Some((abs, rel)) = self.candidate(&probe) else {
+            return false;
+        };
+        self.d
+            .exclude
+            .iter()
+            .zip(&self.exclude)
+            .any(|(raw, p)| match raw {
+                TestPattern::Glob(s) if s == "**" || s.ends_with("/**") => {
+                    match (p.is_glob(), &rel) {
+                        (true, Some(r)) => p.matches(r),
+                        _ => p.matches(&abs),
+                    }
+                }
+                _ => false,
+            })
+    }
+
+    fn include_route_filter(
+        &self,
+        index: usize,
+        alt: Option<&str>,
+        states: &FilterStates,
+        dir: &Path,
+    ) -> Option<crate::fsx::RouteFilter> {
+        let Some((abs, rel)) = self.subject(dir) else {
+            return Some(crate::fsx::RouteFilter::rank_only(0));
+        };
+        let (raw, p) = self.d.include.get(index).zip(self.include.get(index))?;
+        let include_subject = pattern_subject(p, &abs, &rel);
+        let include_filter = states.include.get(index)?;
+        let rank = match raw {
+            TestPattern::Glob(_) => include_filter.rank(alt, include_subject)?,
+            TestPattern::Regex(re) => regex_prefix_rank(re.source(), re.flags(), include_subject)?,
+        };
+        const RANK_SCALE: usize = 1024;
+        let mut penalty = 0usize;
+        for (i, (raw, p)) in self.d.exclude.iter().zip(&self.exclude).enumerate() {
+            let subject = pattern_subject(p, &abs, &rel);
+            match raw {
+                TestPattern::Glob(_) => {
+                    if let Some(progress) =
+                        states.exclude.get(i).and_then(|e| e.rank(None, subject))
+                    {
+                        penalty = penalty.max(progress.min(RANK_SCALE - 1));
+                    }
+                }
+                TestPattern::Regex(_) => {
+                    if self
+                        .probes
+                        .iter()
+                        .any(|probe| p.matches(&format!("{subject}/{probe}")))
+                    {
+                        penalty = RANK_SCALE - 1;
+                    }
+                }
+            }
+        }
+        let rank = rank.saturating_mul(RANK_SCALE) + (RANK_SCALE - 1 - penalty);
+
+        let mut state = Vec::new();
+        let mut push = |part: Vec<u64>| {
+            state.push(part.len() as u64);
+            state.extend(part);
+        };
+        push(include_filter.state(include_subject));
+        for (i, p) in self.exclude.iter().enumerate() {
+            let subject = pattern_subject(p, &abs, &rel);
+            push(states.exclude.get(i)?.state(subject));
+        }
+        Some(crate::fsx::RouteFilter::new(rank, state))
+    }
+
+    fn subject(&self, path: &Path) -> Option<(String, Option<String>)> {
         if !self.d.roots.iter().any(|r| path.starts_with(r)) {
             return None;
         }
@@ -810,7 +1188,11 @@ impl DiscoveryMatcher<'_> {
         let raw = path.as_os_str().as_bytes();
         let cut = self.local_offset(path).min(raw.len());
         let above = String::from_utf8_lossy(&raw[..cut]);
-        let abs = format!("{above}{}", String::from_utf8_lossy(&raw[cut..]));
+        let abs = turborepo_trace_core::fs::graph_path(Path::new(&format!(
+            "{above}{}",
+            String::from_utf8_lossy(&raw[cut..])
+        )))
+        .into_owned();
         // An installed package: for jest by the whole path (its file map leaves out a
         // checkout below a `node_modules` directory), for every other runner by the
         // part of the path that is the repository's.
@@ -818,18 +1200,23 @@ impl DiscoveryMatcher<'_> {
         if abs[from..].contains("/node_modules/") {
             return None;
         }
+        let rel = self
+            .d
+            .glob_base
+            .as_ref()
+            .and_then(|b| path.strip_prefix(b).ok())
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned());
+        Some((abs, rel))
+    }
+
+    fn candidate(&self, path: &Path) -> Option<(String, Option<String>)> {
+        let (abs, rel) = self.subject(path)?;
         if !self.d.extensions.is_empty() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             if !self.d.extensions.iter().any(|e| e == ext) {
                 return None;
             }
         }
-        let rel = self
-            .d
-            .glob_base
-            .as_ref()
-            .and_then(|b| path.strip_prefix(b).ok())
-            .map(|r| r.to_string_lossy().into_owned());
         Some((abs, rel))
     }
 
@@ -860,18 +1247,347 @@ impl DiscoveryMatcher<'_> {
         if !self.d.roots.iter().any(|r| path.starts_with(r)) {
             return false;
         }
-        let abs = path.to_string_lossy();
+        let abs = turborepo_trace_core::fs::graph_path(path);
         let rel = self
             .d
             .glob_base
             .as_ref()
             .and_then(|b| path.strip_prefix(b).ok())
-            .map(|r| r.to_string_lossy().into_owned());
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned());
         self.exclude.iter().any(|p| match (p.is_glob(), &rel) {
             (true, Some(r)) => p.matches(r),
             _ => p.matches(&abs),
         })
     }
+}
+
+/// Longest literal path prefix of a regex, used to rank fallback directory
+/// routes when the include is a regex rather than a glob.
+/// Ranks a directory prefix using the regex's literal leading path segments;
+/// case-insensitive patterns compare lowercase segments.
+fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
+    regex_alternatives(source)
+        .into_iter()
+        .filter_map(|alt| regex_alternative_rank(alt, flags, subject))
+        .max()
+}
+
+fn regex_alternative_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
+    let prefix = regex_literal_segments(source);
+    if prefix.segments.is_empty() {
+        return Some(0);
+    }
+    let mut literals = prefix.segments;
+    if prefix.partial_tail
+        && let Some(last) = literals.last_mut()
+    {
+        last.push('*');
+    }
+    let lower_subject;
+    let subject = if flags.contains('i') {
+        for literal in &mut literals {
+            *literal = literal.to_lowercase();
+        }
+        lower_subject = subject.to_lowercase();
+        lower_subject.as_str()
+    } else {
+        subject
+    };
+    let mut body = literals.join("/");
+    if prefix.anchored && prefix.leading_separator {
+        body.insert(0, '/');
+    }
+    let pattern = if prefix.anchored {
+        format!("{body}/**")
+    } else {
+        format!("**/{body}/**")
+    };
+    crate::pattern::prefix_rank(&pattern, subject).or_else(|| (!prefix.anchored).then_some(0))
+}
+
+/// Splits `source` at top-level `|` alternatives, keeping groups, character
+/// classes and escapes intact.
+fn regex_alternatives(source: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (i, c) in source.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth = depth.saturating_sub(1),
+            '|' if !in_class && depth == 0 => {
+                out.push(&source[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&source[start..]);
+    out
+}
+
+struct RegexLiteralPrefix {
+    anchored: bool,
+    leading_separator: bool,
+    segments: Vec<String>,
+    partial_tail: bool,
+}
+
+struct PrefixBuilder {
+    segments: Vec<String>,
+    current: String,
+    leading: Option<bool>,
+    ended_with_separator: bool,
+}
+
+impl PrefixBuilder {
+    fn literal(&mut self, c: char) {
+        if self.leading.is_none() {
+            self.leading = Some(false);
+        }
+        push_glob_literal(&mut self.current, c);
+        self.ended_with_separator = false;
+    }
+
+    fn wildcard(&mut self) {
+        if self.leading.is_none() {
+            self.leading = Some(false);
+        }
+        self.current.push('*');
+        self.ended_with_separator = false;
+    }
+
+    fn separator(&mut self) {
+        if self.leading.is_none() {
+            self.leading = Some(true);
+        }
+        if !self.current.is_empty() {
+            self.segments.push(std::mem::take(&mut self.current));
+        }
+        self.ended_with_separator = true;
+    }
+
+    fn optional_separator(&mut self) {
+        if !self.current.is_empty() {
+            self.segments.push(std::mem::take(&mut self.current));
+        }
+    }
+}
+
+fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
+    let mut source = source;
+    let anchored = if let Some(rest) = source.strip_prefix('^') {
+        source = rest;
+        true
+    } else {
+        false
+    };
+    let end_anchored = if let Some(rest) = source.strip_suffix('$') {
+        source = rest;
+        true
+    } else {
+        false
+    };
+    let mut builder = PrefixBuilder {
+        segments: Vec::new(),
+        current: String::new(),
+        leading: None,
+        ended_with_separator: false,
+    };
+    let mut stopped = false;
+    let mut optional_tail = false;
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let Some(next) = chars.next() else {
+                stopped = true;
+                break;
+            };
+            match next {
+                '/' => {
+                    if separator_optional(&mut chars) {
+                        builder.optional_separator();
+                        stopped = true;
+                        optional_tail = true;
+                        break;
+                    }
+                    builder.separator();
+                }
+                'x' | 'u' => {
+                    let digits = if next == 'x' { 2 } else { 4 };
+                    if consume_regex_escape_hex(&mut chars, digits) == Some(u32::from('/')) {
+                        if separator_optional(&mut chars) {
+                            builder.optional_separator();
+                            stopped = true;
+                            optional_tail = true;
+                            break;
+                        }
+                        builder.separator();
+                    } else {
+                        builder.wildcard();
+                    }
+                }
+                'p' | 'P' => {
+                    if chars.peek() == Some(&'{') {
+                        consume_until(&mut chars, '}');
+                    } else {
+                        chars.next();
+                    }
+                    builder.wildcard();
+                }
+                'c' | 'k' => {
+                    match chars.peek() {
+                        Some('{') => consume_until(&mut chars, '}'),
+                        Some('<') => consume_until(&mut chars, '>'),
+                        _ => {
+                            chars.next();
+                        }
+                    }
+                    builder.wildcard();
+                }
+                _ if next.is_ascii_alphanumeric() => {
+                    if next.is_ascii_digit() {
+                        while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            chars.next();
+                        }
+                    }
+                    builder.wildcard();
+                }
+                _ => builder.literal(next),
+            }
+            continue;
+        }
+        if c == '/' {
+            if separator_optional(&mut chars) {
+                builder.optional_separator();
+                stopped = true;
+                optional_tail = true;
+                break;
+            }
+            builder.separator();
+            continue;
+        }
+        if matches!(
+            c,
+            '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
+        ) {
+            stopped = true;
+            break;
+        }
+        builder.literal(c);
+    }
+    if !stopped && !builder.current.is_empty() {
+        builder.segments.push(std::mem::take(&mut builder.current));
+    }
+    let partial_tail =
+        optional_tail || (!stopped && !end_anchored && !builder.ended_with_separator);
+    RegexLiteralPrefix {
+        anchored,
+        leading_separator: builder.leading.unwrap_or(false),
+        segments: builder.segments,
+        partial_tail,
+    }
+}
+
+/// Consumes the rest of a `\x`/`\u` escape: either a `{...}` group or up to
+/// `digits` hexadecimal digits, returning its code point when valid.
+fn consume_regex_escape_hex(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+) -> Option<u32> {
+    if chars.peek() == Some(&'{') {
+        chars.next();
+        let mut value = 0u32;
+        let mut count = 0usize;
+        let mut valid = true;
+        for c in chars.by_ref() {
+            if c == '}' {
+                return (count > 0 && valid).then_some(value);
+            }
+            match c.to_digit(16) {
+                Some(d) if valid => match value.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                    Some(v) => {
+                        value = v;
+                        count += 1;
+                    }
+                    None => valid = false,
+                },
+                _ => valid = false,
+            }
+        }
+        None
+    } else {
+        let mut value = 0u32;
+        let mut count = 0usize;
+        for _ in 0..digits {
+            let Some(&c) = chars.peek() else {
+                break;
+            };
+            let Some(d) = c.to_digit(16) else {
+                break;
+            };
+            chars.next();
+            value = value.checked_mul(16)?.checked_add(d)?;
+            count += 1;
+        }
+        (count > 0).then_some(value)
+    }
+}
+
+fn consume_until(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, close: char) {
+    for c in chars.by_ref() {
+        if c == close {
+            break;
+        }
+    }
+}
+
+/// Whether the characters after a separator quantifier make that separator
+/// optional (`?`, `*`, or `{0,...}`).
+fn separator_optional(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    match chars.peek() {
+        Some('?') | Some('*') => true,
+        Some('{') => {
+            let mut look = chars.clone();
+            look.next();
+            let mut digits = String::new();
+            while let Some(&c) = look.peek() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    look.next();
+                } else {
+                    break;
+                }
+            }
+            if digits.is_empty() {
+                return false;
+            }
+            let zero = digits.chars().all(|c| c == '0');
+            zero && matches!(look.peek(), Some('}') | Some(','))
+        }
+        _ => false,
+    }
+}
+
+/// Appends a regex-literal character to a glob pattern with any glob syntax
+/// escaped, so the recovery matcher treats it literally.
+fn push_glob_literal(out: &mut String, c: char) {
+    if matches!(
+        c,
+        '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')' | '+' | '@' | '!' | '|'
+    ) {
+        out.push('\\');
+    }
+    out.push(c);
 }
 
 #[cfg(test)]
@@ -908,6 +1624,1043 @@ mod tests {
     /// directory name that is not UTF-8, above the root or inside, is
     /// replaced on each side of it (the lossy text is longer than the path,
     /// and the offset fell into one of its characters).
+    #[test]
+    fn enumerate_keeps_the_third_filtered_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Glob("**/third/*".into()),
+                TestPattern::Glob("**/a/**".into()),
+                TestPattern::Glob("**/b/a0/**".into()),
+                TestPattern::Glob("**/b/a1/**".into()),
+                TestPattern::Glob("**/b/a2/**".into()),
+                TestPattern::Glob("**/b/a3/**".into()),
+                TestPattern::Glob("**/b/a4/**".into()),
+                TestPattern::Glob("**/b/a5/**".into()),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| { p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts") }),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_an_include_only_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/b/third/**/*.test.ts".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_third_alias_with_file_level_exclusions() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let mut exclude = vec![
+            TestPattern::Glob("**/third/*".into()),
+            TestPattern::Glob("**/a/**".into()),
+        ];
+        for i in 0..6 {
+            exclude.push(TestPattern::Glob(format!("**/b/a{i}/**/*.test.ts")));
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_third_alias_with_brace_include() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob(
+                "{unused,src/b/third}/**/*.test.ts".into(),
+            )],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_preserves_distinct_include_states_across_aliases() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        std::fs::write(root.join("d5/bar.test.js"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into(), "js".into()],
+            include: vec![
+                TestPattern::Glob("**/b/third/**/*.test.ts".into()),
+                TestPattern::Glob("**/a/third/**/*.test.js".into()),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/a/third/next/next/next/next/next/bar.test.js")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_regex_include_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(
+                r"b/third/.*\.test\.ts$",
+                "",
+            ))],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_third_alias_with_regex_exclusion() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let mut exclude = vec![
+            TestPattern::Glob("**/third/*".into()),
+            TestPattern::Regex(JsRegex::new("/a/", "")),
+        ];
+        for i in 0..6 {
+            exclude.push(TestPattern::Glob(format!("**/b/a{i}/**")));
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_preserves_brace_alternative_states() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into(), "js".into()],
+            include: vec![TestPattern::Glob(
+                "**/{a/third/**/*.test.js,b/third/**/*.test.ts}".into(),
+            )],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_ignore_case_regex_include_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(
+                r"b/THIRD/.*\.test\.ts$",
+                "i",
+            ))],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_third_alias_with_file_regex_exclusions() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Regex(JsRegex::new("/a/", "")),
+                TestPattern::Regex(JsRegex::new(r"a[0-5]/.*\.test\.ts$", "")),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// A filename-specific regex exclusion can match one alias route's files
+    /// and not another's even when the directory rank is the same. Recovery
+    /// must not let the excluded route memoize the shared canonical directory
+    /// for the accepted route.
+    #[test]
+    fn enumerate_keeps_third_alias_with_filename_regex_exclusions() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Regex(JsRegex::new("/a/", "")),
+                TestPattern::Regex(JsRegex::new(r"a[0-5]/.*foo\.test\.ts$", "")),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// An extglob whose alternatives span path segments must be matched with
+    /// the full glob semantics during recovery, not split at `/`.
+    #[test]
+    fn enumerate_keeps_extglob_include_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob(
+                "src/@(a/third|b/third)/**/*.test.ts".into(),
+            )],
+            exclude: vec![TestPattern::Glob("**/a/**".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// A replay route stopped at a link cycle must be reported incomplete so
+    /// filter-aware recovery can walk deeper spellings through the loop.
+    #[test]
+    fn enumerate_and_any_test_recover_loop_spellings_after_cycle_pruned_replay() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(src.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("loop/loop/loop/loop/*.test.ts".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// Recovery deduplication must preserve remaining depth: a deeper route
+    /// to the same real directory and filter state must not suppress a later
+    /// shallower route that can reach descendants beyond `MAX_DEPTH`.
+    #[test]
+    fn enumerate_and_any_test_preserve_remaining_depth_in_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let target = root.join("target");
+        let mut deep = target.clone();
+        for _ in 0..10 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("foo.test.ts"), "test").unwrap();
+        let mut chain = src.clone();
+        for _ in 0..55 {
+            chain = chain.join("a");
+        }
+        std::fs::create_dir_all(&chain).unwrap();
+        turborepo_trace_core::os::symlink(&target, chain.join("to_t")).unwrap();
+        turborepo_trace_core::os::symlink(&target, src.join("z")).unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(src.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("loop/loop/loop/loop/**/*.test.ts".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        let mut expected = src.join("loop/loop/loop/loop/z");
+        for _ in 0..10 {
+            expected = expected.join("d");
+        }
+        expected.push("foo.test.ts");
+        assert!(tests.iter().any(|p| p == &expected), "{tests:?}");
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// A hexadecimal regex escape must be consumed as one escape, not split
+    /// into `x` plus literal digits, when deriving a recovery prefix.
+    #[test]
+    fn enumerate_keeps_hex_escape_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let third = src.join("third");
+        std::fs::create_dir_all(third.join("next")).unwrap();
+        std::fs::write(third.join("next/foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let pattern = format!(
+            "^{}/src/loop/loop/loop/loop/\\x74hird/",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// Brace alternatives dropped by the expansion cap must remain eligible
+    /// during recovery by falling back to the raw pattern's full matcher.
+    #[test]
+    fn enumerate_and_any_test_keep_dropped_brace_alternatives_in_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(src.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob(
+                "{a,b,c,d,loop}/{a,b,c,d,loop}/{a,b,c,d,loop}/{a,b,c,d,loop}/*.test.ts".into(),
+            )],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// An optional escaped separator must not become a mandatory path segment
+    /// in the recovery prefix.
+    #[test]
+    fn enumerate_and_any_test_keep_optional_separator_in_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let loopthird = src.join("loopthird");
+        std::fs::create_dir_all(loopthird.join("next")).unwrap();
+        std::fs::write(loopthird.join("next/foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let pattern = format!(
+            "^{}/loop/loop/loop/loop/loop\\/?third/",
+            regex_escape(src.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/loopthird/next/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// A hex escape encoding `/` must keep splitting recovery segments rather
+    /// than becoming a wildcard that prunes the real directory.
+    #[test]
+    fn enumerate_keeps_escaped_separator_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let third = src.join("third");
+        std::fs::create_dir_all(third.join("next")).unwrap();
+        std::fs::write(third.join("next/foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let pattern = format!(
+            "^{}/loop/loop/loop/loop\\x2fthird/",
+            regex_escape(src.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    #[test]
+    fn regex_prefix_rank_preserves_escaped_separators() {
+        let expected = regex_prefix_rank("^/r/src/loop/third/", "", "/r/src/loop/third");
+        assert!(expected.is_some());
+        for pattern in [
+            r"^/r/src/loop\x2fthird/",
+            r"^/r/src/loop\x2Fthird/",
+            r"^/r/src/loop\u002fthird/",
+            r"^/r/src/loop\u{2f}third/",
+            r"^/r/src/loop\/third/",
+        ] {
+            assert_eq!(
+                regex_prefix_rank(pattern, "", "/r/src/loop/third"),
+                expected,
+                "{pattern}"
+            );
+        }
+        assert!(regex_prefix_rank(r"^/r/src/loop/\x74hird/", "", "/r/src/loop/third").is_some());
+        for pattern in [
+            r"^/r/src/loop\/?third/",
+            r"^/r/src/loop\x2f?third/",
+            r"^/r/src/loop\u002f{0,1}third/",
+        ] {
+            assert!(
+                regex_prefix_rank(pattern, "", "/r/src/loopthird").is_some(),
+                "{pattern}"
+            );
+            assert!(
+                regex_prefix_rank(pattern, "", "/r/src/loop/third").is_some(),
+                "{pattern}"
+            );
+        }
+    }
+
+    /// A regex literal directory containing glob metacharacters must keep
+    /// being matched literally after recovery turns its literal segments into
+    /// a glob.
+    #[test]
+    fn enumerate_keeps_literal_bracket_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third[case]"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let pattern = format!(
+            "^{}/src/b/third\\[case\\]/",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third[case]/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn any_test_uses_include_aware_alias_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/custom.custom.ts"), "test").unwrap();
+        std::fs::write(root.join("src/control.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/b/third/**/*.custom.ts".into())],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    fn regex_escape(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-') {
+                out.push(c);
+            } else {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn enumerate_keeps_anchored_regex_partial_segment_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let pattern = format!(
+            "^{}/src/b/thir",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_semantic_regex_escape_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let pattern = format!(
+            r"^{}/src/b/thir\w/.*\.test\.ts$",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// An anchored regex include with top-level alternatives must not treat
+    /// only the first alternative's literal prefix as mandatory: the second
+    /// alternative can match the accepted route even when the first cannot.
+    #[test]
+    fn enumerate_keeps_anchored_regex_alternative_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let escaped = regex_escape(root.to_string_lossy().as_ref());
+        let pattern = format!("^{escaped}/unused/|^{escaped}/src/b/third/");
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_third_alias_with_deep_glob_file_exclusion() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Glob("**/a/**".into()),
+                TestPattern::Glob("**/b/a[0-5]/next/next/next/next/next/*.test.ts".into()),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
     #[test]
     fn a_name_that_is_not_utf8_is_matched_like_any_other() {
         use std::ffi::OsStr;

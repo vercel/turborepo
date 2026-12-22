@@ -16,8 +16,9 @@ use turborepo_repository::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
     },
     package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
-    package_json::PackageJson,
+    package_json::{DependencyKind, PackageJson},
     package_manager::PackageManager,
+    relationships::Relationship,
     toolchain::{
         DerivedInputSafety, DerivedOutputs, DerivedTaskIO, DiscoverPackageScopesFuture,
         DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
@@ -148,7 +149,6 @@ impl RepositoryContributor for AggregateContributor {
                 vec![
                     DiscoveredPackage::aggregate(
                         "cargo-workspace".to_owned(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Cargo.toml"),
                     )
                     .with_native_tasks(vec![
@@ -158,7 +158,6 @@ impl RepositoryContributor for AggregateContributor {
                     ]),
                     DiscoveredPackage::aggregate(
                         "other-workspace".to_owned(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Other.toml"),
                     )
                     .with_native_tasks(vec![
@@ -217,21 +216,19 @@ impl RepositoryContributor for StubIOContributor {
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
         Box::pin(async move {
             let package =
-                |name: &str, dependencies: &[(&str, &str)]| {
+                |name: &str, dependencies: &[&str]| {
                     DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson {
-                        name: Some(Spanned::new(name.to_string())),
-                        dependencies: Some(
-                            dependencies
-                                .iter()
-                                .map(|(name, version)| (name.to_string(), version.to_string()))
-                                .collect(),
-                        ),
-                        ..Default::default()
-                    },
                     self.repo_root
                         .join_components(&["packages", name, "stub.json"]),
+                )
+                .with_native_relationships(
+                    dependencies
+                        .iter()
+                        .map(|dependency| {
+                            Relationship::internal(*dependency, DependencyKind::Production)
+                        })
+                        .collect(),
                 )
                 .with_task_contract(
                     turborepo_repository::task_contracts::ScopeTaskContract::derived(
@@ -260,10 +257,7 @@ impl RepositoryContributor for StubIOContributor {
                 )
                 };
             Ok(DiscoveredPackages::new(
-                vec![
-                    package("app", &[("lib", "workspace:*")]),
-                    package("lib", &[]),
-                ],
+                vec![package("app", &["lib"]), package("lib", &[])],
                 vec![WorkspaceRoot::new("stub-io", self.repo_root.clone())],
             ))
         })

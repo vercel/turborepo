@@ -240,7 +240,13 @@ fn parse_depth(toks: &[Tok], src: &[u8], i: &mut usize, end: usize, depth: usize
     let Some(t) = toks.get(*i).filter(|_| *i < end) else {
         return Pred::Invalid;
     };
-    if !matches!(t.kind, TokKind::Ident | TokKind::RawIdent) || depth > MAX_DEPTH {
+    // A rejected predicate is one balanced unit. Skipping only its first token
+    // lets the rest be read as operands of the enclosing `all`/`any`/`not`.
+    if depth > MAX_DEPTH {
+        skip_predicate_unit(toks, i, end);
+        return Pred::Invalid;
+    }
+    if !matches!(t.kind, TokKind::Ident | TokKind::RawIdent) {
         *i += 1;
         return Pred::Invalid;
     }
@@ -293,6 +299,50 @@ fn parse_depth(toks: &[Tok], src: &[u8], i: &mut usize, end: usize, depth: usize
             }
         }
         _ => Pred::Leaf(name, None),
+    }
+}
+
+/// Skips one predicate (`ident`, `ident = "…"`, or `name(...)`) without parsing
+/// it. Parentheses are balanced so a rejected subtree cannot close an outer
+/// combinator early.
+fn skip_predicate_unit(toks: &[Tok], i: &mut usize, end: usize) {
+    let Some(t) = toks.get(*i).filter(|_| *i < end) else {
+        return;
+    };
+    if !matches!(t.kind, TokKind::Ident | TokKind::RawIdent) {
+        *i += 1;
+        return;
+    }
+    *i += 1;
+    let Some(next) = toks.get(*i).filter(|_| *i < end) else {
+        return;
+    };
+    if next.is_punct(b'=') {
+        *i += 1;
+        if *i < end {
+            *i += 1;
+        }
+        return;
+    }
+    if !next.is_punct(b'(') {
+        return;
+    }
+    let mut depth = 0usize;
+    while *i < end {
+        let Some(t) = toks.get(*i) else {
+            break;
+        };
+        *i += 1;
+        match t.kind {
+            TokKind::Punct(b'(') => depth += 1,
+            TokKind::Punct(b')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -432,6 +482,21 @@ mod tests {
         }
         let deep = format!("{}unix{}", "not(".repeat(100), ")".repeat(100));
         assert_eq!(ev(&deep, &l), Tri::Unknown);
+    }
+
+    #[test]
+    fn nested_true_predicates_stay_true_and_depth_exhaustion_is_not_false() {
+        let l = linux();
+        let nested = format!("{}unix{}", "all(".repeat(20), ")".repeat(20));
+        assert_eq!(ev(&nested, &l), Tri::True);
+        // A rejected inner `all(...)` must not leak `windows` into the enclosing
+        // `all`, which would drop a module that the predicate does not falsify.
+        let leaked = format!(
+            "{}all(unix, not(all(feature) windows)){}",
+            "all(".repeat(31),
+            ")".repeat(31)
+        );
+        assert_ne!(ev(&leaked, &l), Tri::False);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use semver::{Version, VersionReq};
 
 use super::{
     BunLockfile, BunLockfileData, Error, Map, PackageEntry, PackageIdent, PackageIndex,
-    PackageInfo, PackageKey, data::WorkspaceEntry, types::split_ident,
+    PackageInfo, PackageKey, data::WorkspaceEntry, parse, types::split_ident,
 };
 
 /// The entries of `packages` whose keys start with `prefix`, in key order.
@@ -528,16 +528,6 @@ impl BunLockfile {
         // Strategy: Recompute which packages are reachable from workspace dependencies
         // using the pruned packages. Packages not reachable are orphans.
 
-        // Build key_to_entry for closure computation
-        let mut temp_key_to_entry: HashMap<String, String> = HashMap::new();
-        for (path, entry) in &pruned_data.packages {
-            // Take first occurrence for duplicate idents (shouldn't happen after
-            // de-aliasing)
-            temp_key_to_entry
-                .entry(entry.ident.clone())
-                .or_insert(path.clone());
-        }
-
         // Create temporary lockfile for recomputation
         let temp_data = BunLockfileData {
             lockfile_version: pruned_data.lockfile_version,
@@ -553,7 +543,6 @@ impl BunLockfile {
         let temp_index = PackageIndex::new(&temp_data.packages);
         let temp_lockfile = BunLockfile {
             data: temp_data,
-            key_to_entry: temp_key_to_entry,
             index: temp_index,
         };
 
@@ -585,20 +574,24 @@ impl BunLockfile {
         // Recompute transitive closure
         match crate::all_transitive_closures(&temp_lockfile, workspace_deps, true) {
             Ok(recomputed_closures) => {
-                let reachable_idents: HashSet<String> = recomputed_closures
+                let mut reachable_idents: HashSet<String> = HashSet::new();
+                // Also keep track of reachable lockfile keys for nested package
+                // detection: every installation of a reachable ident can be the
+                // parent of a nested entry.
+                let mut reachable_lockfile_keys: HashSet<String> = HashSet::new();
+                for package in recomputed_closures
                     .values()
-                    .flat_map(|closure| closure.iter().map(|p| p.key.clone()))
-                    .collect();
-
-                // Also keep track of reachable lockfile keys for nested package detection
-                let reachable_lockfile_keys: HashSet<String> = recomputed_closures
-                    .values()
-                    .flat_map(|closure| {
-                        closure
+                    .flat_map(|closure| closure.iter())
+                {
+                    reachable_idents.insert(package.key.clone());
+                    reachable_lockfile_keys.extend(
+                        temp_lockfile
+                            .index
+                            .keys_for_ident(&package.key)
                             .iter()
-                            .filter_map(|p| temp_lockfile.key_to_entry.get(&p.key).cloned())
-                    })
-                    .collect();
+                            .map(|key| key.to_string()),
+                    );
+                }
 
                 let pruned_workspace_names: HashSet<String> = pruned_data
                     .workspaces
@@ -674,13 +667,20 @@ impl BunLockfile {
                 .or_insert_with(|| PackageKey::parse(key).parent())
                 .clone()
         };
-        // The package name of a non-workspace ident, `None` for workspaces.
-        let mut non_workspace_name = |ident: &str| -> Option<String> {
+        // The top-level package name of a non-workspace ident, or `None` for
+        // workspaces and malformed names that are not valid top-level keys.
+        let mut promotable_name = |ident: &str| -> Option<String> {
             ident_names
                 .entry(ident.to_string())
                 .or_insert_with(|| {
                     let ident = PackageIdent::parse(ident);
-                    (!ident.is_workspace()).then(|| ident.name().to_string())
+                    if ident.is_workspace() {
+                        return None;
+                    }
+                    let name = ident.name();
+                    PackageKey::parse(name)
+                        .is_top_level()
+                        .then(|| name.to_string())
                 })
                 .clone()
         };
@@ -691,7 +691,7 @@ impl BunLockfile {
         let mut top_level_pkg_names: HashMap<String, usize> = HashMap::new();
         for (key, entry) in &pruned_data.packages {
             if parent_of(key).is_none()
-                && let Some(name) = non_workspace_name(&entry.ident)
+                && let Some(name) = promotable_name(&entry.ident)
             {
                 *top_level_pkg_names.entry(name).or_default() += 1;
             }
@@ -717,10 +717,10 @@ impl BunLockfile {
                     continue;
                 }
 
-                let Some(pkg_name) = non_workspace_name(&entry.ident) else {
+                let Some(pkg_name) = promotable_name(&entry.ident) else {
                     continue;
                 };
-                if patched_pkg_names.contains(&pkg_name) {
+                if pkg_name == *key || patched_pkg_names.contains(&pkg_name) {
                     continue;
                 }
                 if !top_level_pkg_names.contains_key(&pkg_name) {
@@ -749,15 +749,15 @@ impl BunLockfile {
             for (old, new) in renames {
                 if let Some(entry) = pruned_data.packages.remove(&old) {
                     if parent_of(&old).is_none()
-                        && let Some(name) = non_workspace_name(&entry.ident)
+                        && let Some(name) = promotable_name(&entry.ident)
                     {
                         remove_top_level_name(&mut top_level_pkg_names, &name);
                     }
                     let new_is_top_level = parent_of(&new).is_none();
-                    let added_name = non_workspace_name(&entry.ident);
+                    let added_name = promotable_name(&entry.ident);
                     if let Some(replaced) = pruned_data.packages.insert(new, entry)
                         && new_is_top_level
-                        && let Some(name) = non_workspace_name(&replaced.ident)
+                        && let Some(name) = promotable_name(&replaced.ident)
                     {
                         remove_top_level_name(&mut top_level_pkg_names, &name);
                     }
@@ -817,7 +817,10 @@ impl BunLockfile {
                 }
                 let ident = PackageIdent::parse(&entry.ident);
                 let pkg_name = ident.name();
-                if key != pkg_name && !top_level_pkg_names.contains(pkg_name) {
+                if key != pkg_name
+                    && PackageKey::parse(pkg_name).is_top_level()
+                    && !top_level_pkg_names.contains(pkg_name)
+                {
                     renames.push((key.clone(), pkg_name.to_string()));
                 }
             }
@@ -965,32 +968,12 @@ impl BunLockfile {
 
         self.preserve_patched_dependencies(&mut pruned_data);
 
-        // Rebuild key_to_entry HashMap for the pruned lockfile
-        let mut key_to_entry: HashMap<String, String> =
-            HashMap::with_capacity(pruned_data.packages.len());
-        for (path, entry) in pruned_data.packages.iter() {
-            if let Some(prev_path) = key_to_entry.insert(entry.ident.clone(), path.clone()) {
-                let Some(prev_entry) = pruned_data.packages.get(&prev_path) else {
-                    continue;
-                };
-
-                // Verify checksums match for duplicate idents
-                if prev_entry.checksum != entry.checksum {
-                    return Err(Error::MismatchedShas {
-                        ident: entry.ident.clone(),
-                        sha1: prev_entry.checksum.clone().unwrap_or_default(),
-                        sha2: entry.checksum.clone().unwrap_or_default(),
-                    });
-                }
-            }
-        }
-
-        // Build package index for pruned data
+        // Rebuild the package index for the pruned lockfile
+        parse::validate_ident_checksums(&pruned_data.packages)?;
         let index = PackageIndex::new(&pruned_data.packages);
 
         Ok(BunLockfile {
             data: pruned_data,
-            key_to_entry,
             index,
         })
     }

@@ -2,7 +2,7 @@
 //! of parsed expressions.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -72,6 +72,7 @@ pub struct Engine<'g, G: GraphView> {
     fwd: OnceLock<Adjacency>,
     rev: OnceLock<Adjacency>,
     probes: OnceLock<ProbeIndex<'g>>,
+    package_roots: OnceLock<HashSet<&'g str>>,
     members: OnceLock<MembershipIndex<'g>>,
     inputs: OnceLock<InputIndex<'g>>,
     uncertain: OnceLock<Vec<NodeId>>,
@@ -98,6 +99,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             fwd: OnceLock::new(),
             rev: OnceLock::new(),
             probes: OnceLock::new(),
+            package_roots: OnceLock::new(),
             members: OnceLock::new(),
             inputs: OnceLock::new(),
             uncertain: OnceLock::new(),
@@ -616,7 +618,16 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// Calls `f(node, dir, pattern)` for every membership matched by adding or
     /// deleting `path`. Invalid patterns match everything below their
     /// directory (conservative).
+    ///
+    /// An own-files hub (`#members:… (own files)`) records one recursive
+    /// matcher. A path inside a package nested below that membership's
+    /// directory is not a member, whether or not the directory still exists.
     pub fn match_memberships(&self, path: &str, f: &mut dyn FnMut(NodeId, &str, &str)) {
+        let mut emit = |n: NodeId, d: &str, pat: &str| {
+            if !Self::own_files_hub(self.g.path(n)) || !self.inside_nested_package(d, path) {
+                f(n, d, pat);
+            }
+        };
         if self.g.has_lookups() {
             let mut globs: HashMap<String, Option<Glob>> = HashMap::new();
             for (dir, rest) in crate::index::dir_splits(path) {
@@ -636,13 +647,37 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         }
                     };
                     if hit {
-                        f(n, d, pat);
+                        emit(n, d, pat);
                     }
                 });
             }
         } else {
-            self.membership_index().matches(path, f);
+            self.membership_index().matches(path, emit);
         }
+    }
+
+    /// Whether `path` is an own-files membership hub.
+    ///
+    /// The shard stores `#members:… (own files)`. The composed node path is
+    /// that id with the leading `#` removed (`members:… (own files)`), or
+    /// the same name under a package directory.
+    fn own_files_hub(path: &str) -> bool {
+        path.ends_with(" (own files)")
+            && path.split('/').any(|part| {
+                part.strip_prefix('#')
+                    .unwrap_or(part)
+                    .starts_with("members:")
+            })
+    }
+
+    fn inside_nested_package(&self, dir: &str, path: &str) -> bool {
+        let roots = self.package_roots.get_or_init(|| {
+            (0..self.g.package_count())
+                .map(|i| self.g.package_info(PackageId(i)).root)
+                .collect()
+        });
+        crate::index::dir_splits(path)
+            .any(|(ancestor, _)| ancestor.len() > dir.len() && roots.contains(ancestor))
     }
 
     /// Calls `f(node)` for every node with `path` as an input.
@@ -1710,3 +1745,59 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 const _: () = assert!(std::mem::size_of::<EdgeAttr>() == 2);
+
+#[cfg(test)]
+mod tests {
+    use super::Engine;
+    use crate::view::GraphView;
+
+    #[test]
+    fn own_files_membership_keeps_a_removed_directory_and_skips_nested_packages() {
+        let mut b = crate::MemGraph::builder();
+        b.package("root", None, "");
+        b.package("web", None, "apps/web");
+        b.package("nested", None, "apps/web/nested");
+        let web = b.file("apps/web/#members:apps/web/** (own files)");
+        b.membership(web, "apps/web", "**");
+        let own = b.file("#members:** (own files)");
+        b.membership(own, "", "**");
+        // The composed graph renders the hub without the leading `#`.
+        let rendered = b.file("members:** (own files)");
+        b.membership(rendered, "", "**");
+        let plain = b.file("#members:**");
+        b.membership(plain, "", "**");
+        let g = b.build().expect("graph");
+        let engine = Engine::new(&g);
+        let hits = |path: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            engine.match_memberships(path, &mut |n, _, _| {
+                out.push(GraphView::path(&g, n).to_owned());
+            });
+            out.sort();
+            out
+        };
+        // The directory is gone from the walk; the recursive matcher still covers it.
+        assert_eq!(
+            hits("scripts/only.js"),
+            [
+                "#members:**",
+                "#members:** (own files)",
+                "members:** (own files)"
+            ]
+        );
+        // A nested workspace package is not an own file. A plain `**` still matches.
+        assert_eq!(
+            hits("apps/web/src/index.ts"),
+            ["#members:**", "apps/web/#members:apps/web/** (own files)"]
+        );
+        assert_eq!(hits("apps/web/nested/index.ts"), ["#members:**"]);
+        assert_eq!(
+            hits("apps-web/x.js"),
+            [
+                "#members:**",
+                "#members:** (own files)",
+                "members:** (own files)"
+            ]
+        );
+    }
+}

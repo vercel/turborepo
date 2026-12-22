@@ -47,21 +47,30 @@ use std::{
 };
 
 use serde::Deserialize;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
+};
 
 use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
-        ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        PackageResolution, ResolutionCompleteness,
+        ExternalPackageIdentity, ExternalResolutionChanges, ExternalResolutionData,
+        ExternalResolutionDomain, ExternalResolutionDomainId, PackageResolution,
+        PackageResolutionChange, ResolutionCompleteness, compare_resolution_data,
     },
-    package_json::{DependencyKind, PackageJson},
-    prune_knowledge::{PruneDomain, PrunePlan},
+    package_graph::{ChangedPackagesError, ROOT_PKG_NAME},
+    package_json::DependencyKind,
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::Relationship,
+    resolution_diff::{ResolutionDiff, ResolutionDiffContext},
+    task_contracts::{
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+    },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
-        ToolchainId, WorkspaceRoot,
+        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
+        RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 
@@ -70,6 +79,13 @@ pub const CARGO_TOML: &str = "Cargo.toml";
 
 /// The conventional file name for a Cargo lockfile.
 pub const CARGO_LOCK: &str = "Cargo.lock";
+
+/// External resolution domain for Cargo lockfile and compiler-identity data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("cargo");
+
+/// Native prune domain for Cargo workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("cargo");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -252,8 +268,10 @@ fn parse_rustc_identity(stdout: &[u8]) -> Result<turborepo_lockfiles::Package, E
 
 fn rustc_info(
     repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
 ) -> Result<(turborepo_lockfiles::Package, String), Error> {
-    let output = std::process::Command::new("rustc")
+    let output = probe_env
+        .command("rustc", repo_root.as_std_path())
         .arg("-vV")
         .current_dir(repo_root.as_std_path())
         .output()
@@ -267,8 +285,12 @@ fn rustc_info(
     parse_rustc_info(&output.stdout)
 }
 
-fn rustc_supported_targets(repo_root: &AbsoluteSystemPath) -> HashSet<String> {
-    std::process::Command::new("rustc")
+fn rustc_supported_targets(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> HashSet<String> {
+    probe_env
+        .command("rustc", repo_root.as_std_path())
         .args(["--print", "target-list"])
         .current_dir(repo_root.as_std_path())
         .output()
@@ -302,7 +324,7 @@ fn external_closures_from_lockfile(
 /// always keyed by sources Turborepo can hash, watch, and prune.
 pub fn validate_lockfile(repo_root: &AbsoluteSystemPath) -> Result<(), Error> {
     require_lockfile(repo_root)?;
-    let metadata = locked_metadata(repo_root)?;
+    let metadata = locked_metadata(repo_root, &ProbeEnv::default())?;
     validate_resolved_local_packages(repo_root, &metadata)
 }
 
@@ -310,9 +332,13 @@ fn require_lockfile(repo_root: &AbsoluteSystemPath) -> Result<(), Error> {
     read_lockfile(repo_root).map(drop)
 }
 
-fn locked_metadata(repo_root: &AbsoluteSystemPath) -> Result<Metadata, Error> {
+fn locked_metadata(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<Metadata, Error> {
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
-    let output = std::process::Command::new("cargo")
+    let output = probe_env
+        .command("cargo", repo_root.as_std_path())
         .args([
             "metadata",
             "--format-version",
@@ -850,10 +876,18 @@ struct CargoWorkspaceDetails {
     repository_config_untracked: bool,
     external_config_present: bool,
     manifest_alters_profile_dirs: bool,
+    /// Whether internal crate dependencies come from Cargo's resolved package
+    /// graph. Declared manifest paths omit a registry dependency that a local
+    /// `[patch]` or `[replace]` redirects to a workspace member, so without
+    /// the resolved graph the dependency closure is not complete.
+    internal_relationships_resolved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoTaskContract {
+    /// Only the aggregate runs `cargo test --workspace`. Package IDs are
+    /// opaque: join them to the unit graph, never parse them as URLs.
+    pub(crate) members: Option<Arc<HashMap<String, String>>>,
     repo_root: AbsoluteSystemPathBuf,
     package: CargoPackageDetails,
     workspace: Option<CargoWorkspaceDetails>,
@@ -866,23 +900,46 @@ impl CargoTaskContract {
         workspace: Option<CargoWorkspaceDetails>,
     ) -> Self {
         Self {
+            members: None,
             repo_root,
             package,
             workspace,
         }
     }
 
+    /// Package IDs and names from `cargo metadata` for a Cargo workspace
+    /// aggregate.
+    pub fn workspace_members(&self) -> Option<&HashMap<String, String>> {
+        self.members.as_deref()
+    }
+
+    pub(crate) fn into_scope_contract(self) -> ScopeTaskContract {
+        ScopeTaskContract::dynamic(
+            ToolchainId::RUST,
+            Some(TaskEnvironmentRequirement::new(
+                TaskEnvironmentDomain::new("cargo-task-io"),
+                TASK_IO_ENV_VARS.to_vec(),
+            )),
+            Arc::new(self),
+        )
+        .with_command_map_key(ToolchainId::RUST.into_command_map_key())
+        .with_entrypoint_domain(TaskEntrypointDomain::new("cargo"))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
+    }
+}
+
+impl TaskContract for CargoTaskContract {
     /// Classifies Cargo package sources for dependent derived-input closures.
     /// Workspace aggregates have no package source directory to include.
-    pub(crate) fn dependency_source_inputs(&self) -> crate::task_contracts::DependencySourceInputs {
+    fn dependency_source_inputs(&self) -> DependencySourceInputs {
         if self.package.kind == CargoPackageKind::Workspace {
-            crate::task_contracts::DependencySourceInputs::Exclude
+            DependencySourceInputs::Exclude
         } else {
-            crate::task_contracts::DependencySourceInputs::Include
+            DependencySourceInputs::Include
         }
     }
 
-    pub(crate) fn derived_task_io(
+    fn derived_task_io(
         &self,
         package: &crate::package_graph::PackageTaskContext<'_>,
         task: &str,
@@ -950,6 +1007,15 @@ impl CargoTaskContract {
                         .to_string(),
                 );
             }
+        } else if let Some(workspace) = &self.workspace
+            && !workspace.internal_relationships_resolved
+        {
+            io.input_safety = toolchain::DerivedInputSafety::Untracked;
+            io.cache_reason = Some(
+                "Cargo's resolved package graph is unavailable, so local crate dependencies \
+                 cannot be verified"
+                    .to_string(),
+            );
         }
 
         let dependency_globs = || {
@@ -1373,6 +1439,7 @@ struct CargoPruneKnowledge {
     lockfile: Result<String, String>,
     root_manifest: String,
     package_directories: HashMap<String, String>,
+    probe_env: ProbeEnv,
 }
 
 impl CargoPruneKnowledge {
@@ -1380,6 +1447,7 @@ impl CargoPruneKnowledge {
         repo_root: &AbsoluteSystemPath,
         crates: &[CargoCrate],
         lockfile: Result<String, String>,
+        probe_env: ProbeEnv,
     ) -> Result<Self, Error> {
         let root_manifest = repo_root
             .join_component(CARGO_TOML)
@@ -1394,10 +1462,11 @@ impl CargoPruneKnowledge {
             })
             .collect();
         Ok(Self {
-            domain: crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             lockfile,
             root_manifest,
             package_directories,
+            probe_env,
         })
     }
 }
@@ -1457,7 +1526,7 @@ impl PruneDomain for CargoPruneKnowledge {
     }
 
     fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
-        finalize_cargo_prune(pruned_root)
+        finalize_cargo_prune(pruned_root, &self.probe_env)
     }
 }
 
@@ -1467,6 +1536,7 @@ impl PruneDomain for CargoPruneKnowledge {
 pub(crate) struct CargoContributor {
     repo_root: AbsoluteSystemPathBuf,
     resolve_external_dependencies: bool,
+    probe_env: ProbeEnv,
     /// The locked `cargo metadata` attempt started by
     /// [`RepositoryContributor::prefetch_packages`], consumed by the next
     /// [`RepositoryContributor::discover_packages`].
@@ -1490,20 +1560,23 @@ enum LockedProbe {
 
 impl CargoContributor {
     pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Self::new_with_external_dependencies(repo_root, true)
+        Self::new_with_options(repo_root, true, ProbeEnv::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_without_external_dependencies(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Self::new_with_external_dependencies(repo_root, false)
+        Self::new_with_options(repo_root, false, ProbeEnv::default())
     }
 
-    fn new_with_external_dependencies(
+    pub(crate) fn new_with_options(
         repo_root: AbsoluteSystemPathBuf,
         resolve_external_dependencies: bool,
+        probe_env: ProbeEnv,
     ) -> Arc<Self> {
         Arc::new(Self {
             repo_root,
             resolve_external_dependencies,
+            probe_env,
             prefetched: std::sync::Mutex::new(None),
         })
     }
@@ -1527,9 +1600,9 @@ impl CargoContributor {
 
 /// Let Cargo remove feature-dead entries after the reachability-based lockfile
 /// projection. Failure is non-fatal: the superset lock remains buildable.
-fn finalize_cargo_prune(pruned_root: &AbsoluteSystemPath) -> Vec<String> {
+fn finalize_cargo_prune(pruned_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> Vec<String> {
     let sync = |offline: bool| {
-        let mut cmd = std::process::Command::new("cargo");
+        let mut cmd = probe_env.command("cargo", pruned_root.as_std_path());
         cmd.args(["metadata", "--format-version", "1"]);
         if offline {
             cmd.arg("--offline");
@@ -1589,14 +1662,14 @@ impl ContributorMetadata {
     }
 }
 
-fn probe_locked_metadata(repo_root: &AbsoluteSystemPath) -> LockedProbe {
+fn probe_locked_metadata(repo_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> LockedProbe {
     if !repo_root.join_component(CARGO_TOML).exists() {
         return LockedProbe::NoManifest;
     }
     match read_lockfile(repo_root) {
         Ok(lockfile) => LockedProbe::Ran {
             lockfile,
-            metadata: locked_metadata(repo_root),
+            metadata: locked_metadata(repo_root, probe_env),
         },
         Err(error) => LockedProbe::LockfileUnavailable(error),
     }
@@ -1605,11 +1678,15 @@ fn probe_locked_metadata(repo_root: &AbsoluteSystemPath) -> LockedProbe {
 fn discover_contributor_workspace(
     repo_root: &AbsoluteSystemPath,
     probe: LockedProbe,
+    probe_env: &ProbeEnv,
 ) -> Result<(DiscoveredWorkspace, ContributorMetadata), Error> {
     match probe {
-        LockedProbe::NoManifest => Ok((discover_crates(repo_root)?, ContributorMetadata::Absent)),
+        LockedProbe::NoManifest => Ok((
+            discover_crates_with_env(repo_root, probe_env)?,
+            ContributorMetadata::Absent,
+        )),
         LockedProbe::LockfileUnavailable(error) => Ok((
-            discover_crates(repo_root)?,
+            discover_crates_with_env(repo_root, probe_env)?,
             ContributorMetadata::Unresolved(error),
         )),
         LockedProbe::Ran {
@@ -1626,7 +1703,7 @@ fn discover_contributor_workspace(
             metadata: Err(error),
             ..
         } => Ok((
-            discover_crates(repo_root)?,
+            discover_crates_with_env(repo_root, probe_env)?,
             ContributorMetadata::Unresolved(error),
         )),
     }
@@ -1778,6 +1855,95 @@ fn static_package_dependencies(
         .collect()
 }
 
+/// Cargo's comparison of a changed `Cargo.lock` against the resolution this
+/// generation was built from.
+#[derive(Debug)]
+pub struct CargoResolutionDiff;
+
+impl ResolutionDiff for CargoResolutionDiff {
+    fn domain(&self) -> &ExternalResolutionDomainId {
+        &RESOLUTION_DOMAIN
+    }
+
+    fn resolution_file(&self) -> &str {
+        CARGO_LOCK
+    }
+
+    /// The compiler identity is left out of both sides: rustc detection
+    /// supplies it rather than `Cargo.lock`, so it cannot differ between two
+    /// lockfiles.
+    fn changed_packages(
+        &self,
+        context: &ResolutionDiffContext<'_>,
+        previous_contents: &[u8],
+    ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+        let previous = std::str::from_utf8(previous_contents)
+            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
+        let current = context
+            .root()
+            .join_component(CARGO_LOCK)
+            .read_to_string()
+            .map_err(crate::package_manager::Error::Io)?;
+        let domain = context
+            .domain()
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        // A domain resolved without the lockfile has no closures to compare
+        // against.
+        if !matches!(
+            domain.data(),
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                ..
+            }
+        ) {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        }
+        let (crates, aggregates): (Vec<String>, Vec<String>) = domain
+            .members()
+            .iter()
+            .cloned()
+            .partition(|member| !context.is_aggregate(member));
+
+        fn to_identities<'a>(
+            packages: impl IntoIterator<Item = &'a turborepo_lockfiles::Package>,
+        ) -> Vec<ExternalPackageIdentity> {
+            packages
+                .into_iter()
+                .map(|package| {
+                    ExternalPackageIdentity::new(package.key.clone(), package.version.clone())
+                })
+                .collect()
+        }
+        let resolve = |contents: &str| -> Result<ExternalResolutionData, ChangedPackagesError> {
+            let closures = turborepo_lockfiles::cargo_external_closures(contents, &crates)?;
+            let workspace_identities = to_identities(closures.values().flatten());
+            let mut packages = closures
+                .iter()
+                .map(|(name, closure)| PackageResolution::new(name.clone(), to_identities(closure)))
+                .chain(aggregates.iter().map(|name| {
+                    PackageResolution::new(name.clone(), workspace_identities.iter().cloned())
+                }))
+                .collect::<Vec<_>>();
+            packages.sort_by(|a, b| a.package().cmp(b.package()));
+            Ok(ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                packages,
+            })
+        };
+        let changes = compare_resolution_data(
+            &resolve(&current)?,
+            &resolve(previous)?,
+            false,
+            ROOT_PKG_NAME,
+        )
+        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+        let ExternalResolutionChanges::Packages(changes) = changes else {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        };
+        Ok(changes)
+    }
+}
+
 impl RepositoryContributor for CargoContributor {
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
@@ -1808,12 +1974,13 @@ impl RepositoryContributor for CargoContributor {
             return;
         }
         let repo_root = self.repo_root.clone();
+        let probe_env = self.probe_env.clone();
         // Failing to spawn leaves the slot empty; discovery then runs inline.
         *slot = std::thread::Builder::new()
             .name("cargo-metadata-prefetch".to_string())
             .spawn(move || {
                 let _span = tracing::info_span!("cargo_metadata_prefetch").entered();
-                probe_locked_metadata(&repo_root)
+                probe_locked_metadata(&repo_root, &probe_env)
             })
             .ok();
     }
@@ -1829,11 +1996,11 @@ impl RepositoryContributor for CargoContributor {
                         Some(prefetched) => prefetched
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                        None => probe_locked_metadata(&self.repo_root),
+                        None => probe_locked_metadata(&self.repo_root, &self.probe_env),
                     };
-                    discover_contributor_workspace(&self.repo_root, probe)
+                    discover_contributor_workspace(&self.repo_root, probe, &self.probe_env)
                 } else {
-                    discover_crates(&self.repo_root)
+                    discover_crates_with_env(&self.repo_root, &self.probe_env)
                         .map(|workspace| (workspace, ContributorMetadata::Absent))
                 }
             })
@@ -1846,6 +2013,7 @@ impl RepositoryContributor for CargoContributor {
                 .into_iter()
                 .collect();
             let target_directory = workspace.target_directory.clone();
+            let internal_relationships_resolved = workspace.internal_relationships_resolved;
             let crates = workspace.crates;
 
             if crates.is_empty() {
@@ -1905,12 +2073,17 @@ impl RepositoryContributor for CargoContributor {
                     )
                 }
             };
-            let prune_domain =
-                CargoPruneKnowledge::discover(&self.repo_root, &crates, lockfile.clone())
-                    .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+            let prune_domain = CargoPruneKnowledge::discover(
+                &self.repo_root,
+                &crates,
+                lockfile.clone(),
+                self.probe_env.clone(),
+            )
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
 
-            let compiler_identity =
-                turborepo_rayon_compat::block_in_place(|| rustc_info(&self.repo_root));
+            let compiler_identity = turborepo_rayon_compat::block_in_place(|| {
+                rustc_info(&self.repo_root, &self.probe_env)
+            });
             if let Err(reason) = &compiler_identity {
                 tracing::warn!(
                     "Cargo task caching is disabled because Turborepo could not identify the Rust \
@@ -1924,7 +2097,7 @@ impl RepositoryContributor for CargoContributor {
                 .as_ref()
                 .map(|(_, host_target)| host_target.clone());
             let mut supported_targets = if compiler_identified {
-                rustc_supported_targets(&self.repo_root)
+                rustc_supported_targets(&self.repo_root, &self.probe_env)
             } else {
                 HashSet::new()
             };
@@ -1932,7 +2105,7 @@ impl RepositoryContributor for CargoContributor {
                 supported_targets.insert(host_target.clone());
             }
             let workspace_contract_details = target_directory.map(|target_directory| {
-                let startup_environment = CargoHomeEnvironment::current();
+                let startup_environment = CargoHomeEnvironment::from_probe_env(&self.probe_env);
                 let config = cargo_config_influence(&self.repo_root, &startup_environment);
                 CargoWorkspaceDetails {
                     target_directory,
@@ -1943,6 +2116,7 @@ impl RepositoryContributor for CargoContributor {
                     repository_config_untracked: config.repository_config_untracked,
                     external_config_present: config.external_present,
                     manifest_alters_profile_dirs: manifest_alters_profile_dirs(&self.repo_root),
+                    internal_relationships_resolved,
                 }
             });
             let resolution_identities = ResolutionIdentities::new(&closures.packages, rustc);
@@ -1994,14 +2168,11 @@ impl RepositoryContributor for CargoContributor {
                 packages.push(
                     DiscoveredPackage::package(
                         Some(cargo_crate.name.clone()),
-                        PackageJson::default(),
                         cargo_crate.manifest_path,
                     )
                     .with_native_relationships(relationships)
                     .with_native_tasks(native_tasks)
-                    .with_task_contract(
-                        crate::task_contracts::ScopeTaskContract::cargo(task_contract),
-                    ),
+                    .with_task_contract(task_contract.into_scope_contract()),
                 );
             }
 
@@ -2017,11 +2188,12 @@ impl RepositoryContributor for CargoContributor {
                 };
                 let workspace_native_tasks =
                     native_tasks_for_package(&workspace_package_details, &workspace_name);
-                let task_contract = CargoTaskContract::new(
+                let mut task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     workspace_package_details.clone(),
                     workspace_contract_details.clone(),
                 );
+                task_contract.members = Some(Arc::new(workspace.member_ids));
                 crate_names.sort();
                 let relationships = crate_names
                     .into_iter()
@@ -2033,14 +2205,11 @@ impl RepositoryContributor for CargoContributor {
                 packages.push(
                     DiscoveredPackage::aggregate(
                         workspace_name,
-                        PackageJson::default(),
                         self.repo_root.join_component(CARGO_TOML),
                     )
                     .with_native_relationships(relationships)
                     .with_native_tasks(workspace_native_tasks)
-                    .with_task_contract(
-                        crate::task_contracts::ScopeTaskContract::cargo(task_contract),
-                    ),
+                    .with_task_contract(task_contract.into_scope_contract()),
                 );
             }
 
@@ -2049,7 +2218,7 @@ impl RepositoryContributor for CargoContributor {
                 .map(|resolution| resolution.package().to_string())
                 .collect::<Vec<_>>();
             let resolution = ExternalResolutionDomain::new(
-                crate::external_resolution::CARGO_RESOLUTION_DOMAIN.clone(),
+                RESOLUTION_DOMAIN.clone(),
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 members,
@@ -2169,6 +2338,10 @@ impl CargoCrate {
 /// user-declared workspace name.
 #[derive(Debug)]
 pub struct DiscoveredWorkspace {
+    member_ids: HashMap<String, String>,
+    /// Whether internal crate relationships were read from Cargo's resolved
+    /// package graph rather than from declared manifest paths.
+    pub(crate) internal_relationships_resolved: bool,
     /// The workspace's name from `[workspace.metadata] name`, validated
     /// against the crate set when present. Not required at this layer —
     /// it only becomes mandatory when the workspace package is actually
@@ -2285,13 +2458,13 @@ struct CargoHomeEnvironment {
 }
 
 impl CargoHomeEnvironment {
-    fn current() -> Self {
+    fn from_probe_env(probe_env: &ProbeEnv) -> Self {
         // `var_os` preserves non-UTF-8 values and follows Windows' case-insensitive
-        // lookup.
+        // lookup, while letting managed activation override `CARGO_HOME`.
         Self {
-            cargo_home: std::env::var_os("CARGO_HOME"),
-            user_profile: std::env::var_os("USERPROFILE"),
-            home: std::env::var_os("HOME"),
+            cargo_home: probe_env.var_os("CARGO_HOME"),
+            user_profile: probe_env.var_os("USERPROFILE"),
+            home: probe_env.var_os("HOME"),
         }
     }
 }
@@ -2372,7 +2545,7 @@ fn static_manifest_document(
     manifest_path: &AbsoluteSystemPath,
 ) -> Result<toml_edit::DocumentMut, Error> {
     let contents = manifest_path
-        .read_to_string()
+        .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(Error::WorkspaceFileRead)?;
     contents
         .parse()
@@ -2614,6 +2787,8 @@ fn discover_crates_from_manifests(
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
+            member_ids: HashMap::new(),
+            internal_relationships_resolved: false,
             name: None,
             crates: Vec::new(),
             has_packages: false,
@@ -2690,6 +2865,7 @@ fn discover_crates_from_manifests(
         // inventory.
         target_directory: repo_root.join_component(TARGET_DIR).to_string(),
         metadata: static_workspace_metadata(&root_document),
+        resolve: None,
     };
     workspace_from_metadata(repo_root, &metadata)
 }
@@ -2707,9 +2883,18 @@ fn discover_crates_from_manifests(
 /// are invalid, are skipped with a warning. A `[package]` in the root manifest
 /// is modeled as a normal Cargo package anchored at the repository root.
 pub fn discover_crates(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorkspace, Error> {
+    discover_crates_with_env(repo_root, &ProbeEnv::default())
+}
+
+fn discover_crates_with_env(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<DiscoveredWorkspace, Error> {
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
+            member_ids: HashMap::new(),
+            internal_relationships_resolved: false,
             name: None,
             crates: Vec::new(),
             has_packages: false,
@@ -2717,7 +2902,8 @@ pub fn discover_crates(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorks
         });
     }
 
-    let output = std::process::Command::new("cargo")
+    let output = probe_env
+        .command("cargo", repo_root.as_std_path())
         .args([
             "metadata",
             "--format-version",
@@ -2746,13 +2932,19 @@ fn workspace_from_metadata(
     let has_packages = !metadata.workspace_members.is_empty();
     let name = workspace_name(metadata)?;
     let target_directory = metadata_path(&metadata.target_directory);
-    let packages = metadata
+    let packages: Vec<_> = metadata
         .packages
         .iter()
         .filter(|package| metadata.workspace_members.contains(&package.id))
         .cloned()
         .collect();
-    let crates = connect_crates(parse_members(repo_root, packages));
+    let member_ids = packages
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    let (parsed, internal_relationships_resolved) =
+        parse_members(repo_root, packages, metadata.resolve.as_ref());
+    let crates = connect_crates(parsed);
 
     if let Some(name) = &name
         && let Some(collision) = crates.iter().find(|c| &c.name == name)
@@ -2768,6 +2960,8 @@ fn workspace_from_metadata(
     }
 
     Ok(DiscoveredWorkspace {
+        member_ids,
+        internal_relationships_resolved,
         name,
         crates,
         has_packages,
@@ -2807,7 +3001,7 @@ fn workspace_name(metadata: &Metadata) -> Result<Option<String>, Error> {
 }
 
 /// A workspace member parsed from `cargo metadata`, before dependency edges
-/// are resolved to crate names.
+/// are deduplicated and ordered.
 struct ParsedCrate {
     name: String,
     manifest_path: AbsoluteSystemPathBuf,
@@ -2816,9 +3010,10 @@ struct ParsedCrate {
     manifest_alters_output_layout: bool,
 }
 
-/// A path dependency resolved to the directory Cargo reports for it.
+/// A dependency on another workspace member, resolved to that member's crate
+/// name.
 struct ResolvedDep {
-    dir: AbsoluteSystemPathBuf,
+    target: String,
     kind: DependencyKind,
 }
 
@@ -2865,8 +3060,9 @@ fn manifest_alters_output_layout(manifest_path: &AbsoluteSystemPath) -> bool {
 fn parse_members(
     repo_root: &AbsoluteSystemPath,
     packages: Vec<MetadataPackage>,
-) -> Vec<ParsedCrate> {
-    let mut parsed = Vec::new();
+    resolve: Option<&MetadataResolve>,
+) -> (Vec<ParsedCrate>, bool) {
+    let mut members = Vec::new();
     for package in packages {
         let Some(manifest_path) = metadata_path(&package.manifest_path) else {
             tracing::warn!(
@@ -2882,7 +3078,7 @@ fn parse_members(
                 package.name
             );
             continue;
-        }
+        };
         if !is_valid_crate_name(&package.name) {
             tracing::warn!(
                 "skipping Cargo manifest {manifest_path}: invalid crate name {:?}",
@@ -2890,70 +3086,158 @@ fn parse_members(
             );
             continue;
         }
+        members.push((package, manifest_path));
+    }
 
-        // A target's `kind` distinguishes real bins from tests/benches/
-        // build scripts (which share the `bin` crate-type). A single lib
-        // target can carry multiple flavors (`crate-type = ["lib",
-        // "cdylib", "staticlib"]`), so each flavor becomes its own
-        // deliverable.
-        let deliverables: Vec<Deliverable> = package
-            .targets
+    // Cargo's resolved graph names dependency targets by package ID. A
+    // registry dependency redirected to a workspace member by a local
+    // `[patch]` or `[replace]` has no declared `path`, so only the resolved
+    // graph relates the two crates. Manifest-only discovery has no resolved
+    // graph and falls back to declared path dependencies.
+    let name_by_id: HashMap<&str, &str> = members
+        .iter()
+        .map(|(package, _)| (package.id.as_str(), package.name.as_str()))
+        .collect();
+    let name_by_dir: HashMap<&AbsoluteSystemPath, &str> = members
+        .iter()
+        .filter_map(|(package, manifest_path)| {
+            Some((manifest_path.parent()?, package.name.as_str()))
+        })
+        .collect();
+    let nodes_by_id: Option<HashMap<&str, &MetadataResolveNode>> = resolve.map(|resolve| {
+        resolve
+            .nodes
             .iter()
-            .flat_map(|target| {
-                target.kind.iter().filter_map(|kind| {
-                    let kind = match kind.as_str() {
-                        "bin" => DeliverableKind::Bin,
-                        "cdylib" => DeliverableKind::Cdylib,
-                        "staticlib" => DeliverableKind::Staticlib,
-                        _ => return None,
-                    };
-                    Some(Deliverable {
-                        name: target.name.clone(),
-                        kind,
+            .map(|node| (node.id.as_str(), node))
+            .collect()
+    });
+
+    let mut relationships_resolved = resolve.is_some();
+    let parsed = members
+        .iter()
+        .map(|(package, manifest_path)| {
+            // A target's `kind` distinguishes real bins from tests/benches/
+            // build scripts (which share the `bin` crate-type). A single lib
+            // target can carry multiple flavors (`crate-type = ["lib",
+            // "cdylib", "staticlib"]`), so each flavor becomes its own
+            // deliverable.
+            let deliverables: Vec<Deliverable> = package
+                .targets
+                .iter()
+                .flat_map(|target| {
+                    target.kind.iter().filter_map(|kind| {
+                        let kind = match kind.as_str() {
+                            "bin" => DeliverableKind::Bin,
+                            "cdylib" => DeliverableKind::Cdylib,
+                            "staticlib" => DeliverableKind::Staticlib,
+                            _ => return None,
+                        };
+                        Some(Deliverable {
+                            name: target.name.clone(),
+                            kind,
+                        })
                     })
                 })
-            })
-            .collect();
+                .collect();
 
-        let dependencies = package
-            .dependencies
-            .into_iter()
-            .filter_map(|dep| {
-                let path = dep.path?;
-                let dir = metadata_path(&path)?;
-                Some(ResolvedDep {
-                    dir,
-                    kind: if dep.kind.as_deref() == Some("dev") {
-                        DependencyKind::Development
-                    } else if dep.optional {
-                        DependencyKind::Optional
-                    } else {
-                        DependencyKind::Production
-                    },
-                })
-            })
-            .collect();
+            let resolved_node = nodes_by_id
+                .as_ref()
+                .and_then(|nodes| nodes.get(package.id.as_str()).copied());
+            let dependencies = match resolved_node {
+                Some(node) => resolved_dependencies(node, &package.name, &name_by_id),
+                None => {
+                    relationships_resolved = false;
+                    declared_dependencies(&package.dependencies, &name_by_dir)
+                }
+            };
 
-        let manifest_alters_output_layout = manifest_alters_output_layout(&manifest_path);
-        parsed.push(ParsedCrate {
-            name: package.name,
-            manifest_path,
-            dependencies,
-            deliverables,
-            manifest_alters_output_layout,
-        });
-    }
-    parsed
+            let manifest_alters_output_layout = manifest_alters_output_layout(manifest_path);
+            ParsedCrate {
+                name: package.name.clone(),
+                manifest_path: manifest_path.clone(),
+                dependencies,
+                deliverables,
+                manifest_alters_output_layout,
+            }
+        })
+        .collect();
+    (parsed, relationships_resolved)
 }
 
-/// Resolve dependency edges to crate names by manifest directory. Development
+/// Internal dependency edges from Cargo's resolved package graph. Edges to
+/// packages outside the workspace are external dependencies, hashed through
+/// the crate's lockfile closure instead.
+fn resolved_dependencies(
+    node: &MetadataResolveNode,
+    member: &str,
+    name_by_id: &HashMap<&str, &str>,
+) -> Vec<ResolvedDep> {
+    let mut dependencies = Vec::new();
+    for dep in &node.deps {
+        let Some(target) = name_by_id.get(dep.pkg.as_str()).copied() else {
+            continue;
+        };
+        if target == member {
+            continue;
+        }
+        if dep.dep_kinds.is_empty() {
+            dependencies.push(ResolvedDep {
+                target: target.to_string(),
+                kind: DependencyKind::Production,
+            });
+            continue;
+        }
+        for dep_kind in &dep.dep_kinds {
+            dependencies.push(ResolvedDep {
+                target: target.to_string(),
+                kind: if dep_kind.kind.as_deref() == Some("dev") {
+                    DependencyKind::Development
+                } else {
+                    // Build and optional dependencies participate like normal
+                    // ones; Cargo only resolves optional dependencies that
+                    // the resolved feature set activates.
+                    DependencyKind::Production
+                },
+            });
+        }
+    }
+    dependencies
+}
+
+/// Internal dependency edges from declared manifest paths, for discovery
+/// without a resolved package graph.
+fn declared_dependencies(
+    declared: &[MetadataDependency],
+    name_by_dir: &HashMap<&AbsoluteSystemPath, &str>,
+) -> Vec<ResolvedDep> {
+    declared
+        .iter()
+        .filter_map(|dep| {
+            let path = dep.path.as_deref()?;
+            let dir = metadata_path(path)?;
+            let target = name_by_dir.get(&*dir)?;
+            Some(ResolvedDep {
+                target: (*target).to_string(),
+                kind: if dep.kind.as_deref() == Some("dev") {
+                    DependencyKind::Development
+                } else if dep.optional {
+                    DependencyKind::Optional
+                } else {
+                    DependencyKind::Production
+                },
+            })
+        })
+        .collect()
+}
+
+/// Order workspace relationships and break dev-dependency cycles. Development
 /// edges that would form a cycle remain compilation inputs but do not order
 /// tasks, since Cargo permits dev-dependency cycles while the task graph is a
 /// DAG.
 fn connect_crates(parsed: Vec<ParsedCrate>) -> Vec<CargoCrate> {
-    let dir_to_name: HashMap<&AbsoluteSystemPath, &str> = parsed
+    let member_names: HashSet<&str> = parsed
         .iter()
-        .filter_map(|c| Some((c.manifest_path.parent()?, c.name.as_str())))
+        .map(|parsed_crate| parsed_crate.name.as_str())
         .collect();
 
     let mut adjacency: HashMap<&str, BTreeSet<&str>> = HashMap::new();
@@ -2964,8 +3248,8 @@ fn connect_crates(parsed: Vec<ParsedCrate>) -> Vec<CargoCrate> {
         adjacency.entry(from).or_default();
         relationships.entry(from.to_string()).or_default();
         for dep in &parsed_crate.dependencies {
-            let Some(&to) = dir_to_name.get(&*dep.dir) else {
-                // Path dependency on a non-member (e.g. outside the repo).
+            let Some(to) = member_names.get(dep.target.as_str()).copied() else {
+                // A dependency on a local crate outside the workspace.
                 continue;
             };
             if to == from {
@@ -3058,6 +3342,42 @@ struct Metadata {
     /// user-declared workspace name.
     #[serde(default)]
     metadata: serde_json::Value,
+    /// Cargo's resolved package graph. Absent for `cargo metadata --no-deps`
+    /// and for the manifest-only inventory.
+    #[serde(default)]
+    resolve: Option<MetadataResolve>,
+}
+
+/// Cargo's resolved package graph: one node per resolved package, whose edges
+/// are the packages Cargo actually builds with, including registry
+/// dependencies redirected to workspace members by a local patch.
+#[derive(Debug, Deserialize)]
+struct MetadataResolve {
+    #[serde(default)]
+    nodes: Vec<MetadataResolveNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataResolveNode {
+    id: String,
+    /// Resolved dependencies with their dependency kinds. Cargo also emits
+    /// `dependencies`, the same targets without kinds; only `deps` is read.
+    #[serde(default)]
+    deps: Vec<MetadataResolveDep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataResolveDep {
+    /// Package ID of the resolved dependency.
+    pkg: String,
+    #[serde(default)]
+    dep_kinds: Vec<MetadataResolveDependencyKind>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataResolveDependencyKind {
+    /// `null` for normal deps, `"dev"` or `"build"` otherwise.
+    kind: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -3123,6 +3443,7 @@ mod test {
             ]),
             target_directory: root.join_component("target").to_string(),
             metadata: serde_json::json!({ "name": "workspace" }),
+            resolve: None,
         };
 
         let workspace = workspace_from_metadata(&root, &metadata).unwrap();
@@ -3142,7 +3463,7 @@ mod test {
             dependencies: dependencies
                 .into_iter()
                 .map(|(target, kind)| ResolvedDep {
-                    dir: root.join_components(&["crates", target]),
+                    target: target.to_string(),
                     kind,
                 })
                 .collect(),
@@ -3176,6 +3497,264 @@ mod test {
             relation("test-util"),
             &vec![Relationship::internal("lib", DependencyKind::Production)]
         );
+    }
+
+    /// A registry dependency redirected to a workspace member by a local
+    /// `[patch]` has no declared `path`: only Cargo's resolved graph relates
+    /// the two crates.
+    #[test]
+    fn resolved_graph_relates_a_registry_dependency_patched_to_a_member() {
+        let (_temp, root) = tempdir_root();
+        let app_id = "path+file:///repo/crates/app#0.1.0".to_string();
+        let lib_id = "path+file:///repo/crates/lib#0.1.0".to_string();
+        let metadata = Metadata {
+            packages: vec![
+                MetadataPackage {
+                    id: app_id.clone(),
+                    name: "app".to_string(),
+                    source: None,
+                    manifest_path: root
+                        .join_components(&["crates", "app", CARGO_TOML])
+                        .to_string(),
+                    dependencies: vec![MetadataDependency {
+                        path: None,
+                        kind: None,
+                        optional: false,
+                    }],
+                    targets: Vec::new(),
+                },
+                MetadataPackage {
+                    id: lib_id.clone(),
+                    name: "lib".to_string(),
+                    source: None,
+                    manifest_path: root
+                        .join_components(&["crates", "lib", CARGO_TOML])
+                        .to_string(),
+                    dependencies: Vec::new(),
+                    targets: Vec::new(),
+                },
+            ],
+            workspace_members: HashSet::from([app_id.clone(), lib_id.clone()]),
+            target_directory: root.join_component("target").to_string(),
+            metadata: serde_json::json!({ "name": "workspace" }),
+            resolve: Some(MetadataResolve {
+                nodes: vec![
+                    MetadataResolveNode {
+                        id: app_id,
+                        deps: vec![MetadataResolveDep {
+                            pkg: lib_id.clone(),
+                            dep_kinds: vec![MetadataResolveDependencyKind { kind: None }],
+                        }],
+                    },
+                    MetadataResolveNode {
+                        id: lib_id,
+                        deps: Vec::new(),
+                    },
+                ],
+            }),
+        };
+
+        let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+        assert!(
+            workspace.internal_relationships_resolved,
+            "a resolved graph establishes local relationships"
+        );
+        let app = workspace
+            .crates
+            .iter()
+            .find(|cargo_crate| cargo_crate.name == "app")
+            .unwrap();
+        assert_eq!(
+            app.relationships,
+            vec![Relationship::internal("lib", DependencyKind::Production)]
+        );
+    }
+
+    /// Resolved edges keep their dependency kinds and drop packages outside
+    /// the workspace, which the lockfile closure hashes instead.
+    #[test]
+    fn resolved_graph_preserves_dependency_kinds_and_skips_external_packages() {
+        let (_temp, root) = tempdir_root();
+        let app_id = "path+file:///repo/crates/app#0.1.0".to_string();
+        let lib_id = "path+file:///repo/crates/lib#0.1.0".to_string();
+        let test_util_id = "path+file:///repo/crates/test-util#0.1.0".to_string();
+        let registry_id = "registry+https://github.com/rust-lang/crates.io-index#registry@1.0.0";
+        let member = |id: &str, name: &str| MetadataPackage {
+            id: id.to_string(),
+            name: name.to_string(),
+            source: None,
+            manifest_path: root
+                .join_components(&["crates", name, CARGO_TOML])
+                .to_string(),
+            dependencies: Vec::new(),
+            targets: Vec::new(),
+        };
+        let metadata = Metadata {
+            packages: vec![
+                member(&app_id, "app"),
+                member(&lib_id, "lib"),
+                member(&test_util_id, "test-util"),
+                MetadataPackage {
+                    id: registry_id.to_string(),
+                    name: "registry".to_string(),
+                    source: Some(
+                        "registry+https://github.com/rust-lang/crates.io-index".to_string(),
+                    ),
+                    manifest_path: "/registry/registry-1.0.0/Cargo.toml".to_string(),
+                    dependencies: Vec::new(),
+                    targets: Vec::new(),
+                },
+            ],
+            workspace_members: HashSet::from([
+                app_id.clone(),
+                lib_id.clone(),
+                test_util_id.clone(),
+            ]),
+            target_directory: root.join_component("target").to_string(),
+            metadata: serde_json::json!({ "name": "workspace" }),
+            resolve: Some(MetadataResolve {
+                nodes: vec![
+                    MetadataResolveNode {
+                        id: app_id,
+                        deps: vec![
+                            MetadataResolveDep {
+                                pkg: lib_id.clone(),
+                                dep_kinds: vec![MetadataResolveDependencyKind { kind: None }],
+                            },
+                            MetadataResolveDep {
+                                pkg: test_util_id.clone(),
+                                dep_kinds: vec![MetadataResolveDependencyKind {
+                                    kind: Some("dev".to_string()),
+                                }],
+                            },
+                            MetadataResolveDep {
+                                pkg: registry_id.to_string(),
+                                dep_kinds: vec![MetadataResolveDependencyKind { kind: None }],
+                            },
+                        ],
+                    },
+                    MetadataResolveNode {
+                        id: lib_id,
+                        deps: Vec::new(),
+                    },
+                    MetadataResolveNode {
+                        id: test_util_id,
+                        deps: Vec::new(),
+                    },
+                ],
+            }),
+        };
+
+        let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+        let app = workspace
+            .crates
+            .iter()
+            .find(|cargo_crate| cargo_crate.name == "app")
+            .unwrap();
+        assert_eq!(
+            app.relationships,
+            vec![
+                Relationship::internal("lib", DependencyKind::Production),
+                Relationship::internal("test-util", DependencyKind::Development),
+            ]
+        );
+    }
+
+    /// Without a resolved graph, manifest-only discovery keeps declared path
+    /// dependencies and reports the relationships as unresolved.
+    #[test]
+    fn unresolved_metadata_falls_back_to_declared_paths() {
+        let (_temp, root) = tempdir_root();
+        let app_manifest = root.join_components(&["crates", "app", CARGO_TOML]);
+        let lib_manifest = root.join_components(&["crates", "lib", CARGO_TOML]);
+        let metadata = Metadata {
+            packages: vec![
+                MetadataPackage {
+                    id: "path+file:///repo/crates/app#0.1.0".to_string(),
+                    name: "app".to_string(),
+                    source: None,
+                    manifest_path: app_manifest.to_string(),
+                    dependencies: vec![MetadataDependency {
+                        path: Some(root.join_components(&["crates", "lib"]).to_string()),
+                        kind: None,
+                        optional: false,
+                    }],
+                    targets: Vec::new(),
+                },
+                MetadataPackage {
+                    id: "path+file:///repo/crates/lib#0.1.0".to_string(),
+                    name: "lib".to_string(),
+                    source: None,
+                    manifest_path: lib_manifest.to_string(),
+                    dependencies: Vec::new(),
+                    targets: Vec::new(),
+                },
+            ],
+            workspace_members: HashSet::from([
+                "path+file:///repo/crates/app#0.1.0".to_string(),
+                "path+file:///repo/crates/lib#0.1.0".to_string(),
+            ]),
+            target_directory: root.join_component("target").to_string(),
+            metadata: serde_json::json!({ "name": "workspace" }),
+            resolve: None,
+        };
+
+        let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+        assert!(!workspace.internal_relationships_resolved);
+        let app = workspace
+            .crates
+            .iter()
+            .find(|cargo_crate| cargo_crate.name == "app")
+            .unwrap();
+        assert_eq!(
+            app.relationships,
+            vec![Relationship::internal("lib", DependencyKind::Production)]
+        );
+    }
+
+    /// A member missing from the resolved graph leaves local relationships
+    /// unverified even when a graph was reported.
+    #[test]
+    fn member_missing_from_resolved_graph_is_unresolved() {
+        let (_temp, root) = tempdir_root();
+        let app_id = "path+file:///repo/crates/app#0.1.0".to_string();
+        let lib_id = "path+file:///repo/crates/lib#0.1.0".to_string();
+        let metadata = Metadata {
+            packages: vec![
+                MetadataPackage {
+                    id: app_id.clone(),
+                    name: "app".to_string(),
+                    source: None,
+                    manifest_path: root
+                        .join_components(&["crates", "app", CARGO_TOML])
+                        .to_string(),
+                    dependencies: Vec::new(),
+                    targets: Vec::new(),
+                },
+                MetadataPackage {
+                    id: lib_id.clone(),
+                    name: "lib".to_string(),
+                    source: None,
+                    manifest_path: root
+                        .join_components(&["crates", "lib", CARGO_TOML])
+                        .to_string(),
+                    dependencies: Vec::new(),
+                    targets: Vec::new(),
+                },
+            ],
+            workspace_members: HashSet::from([app_id.clone(), lib_id.clone()]),
+            target_directory: root.join_component("target").to_string(),
+            metadata: serde_json::json!({ "name": "workspace" }),
+            resolve: Some(MetadataResolve {
+                nodes: vec![MetadataResolveNode {
+                    id: app_id,
+                    deps: Vec::new(),
+                }],
+            }),
+        };
+
+        let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+        assert!(!workspace.internal_relationships_resolved);
     }
 
     #[test]
@@ -3492,6 +4071,7 @@ dependencies = ["lib-a"]
             repository_config_untracked: false,
             external_config_present: false,
             manifest_alters_profile_dirs: false,
+            internal_relationships_resolved: true,
         }
     }
 
@@ -4092,6 +4672,29 @@ dependencies = ["lib-a"]
         ));
     }
 
+    /// Without Cargo's resolved package graph, a registry dependency patched
+    /// to a local member cannot be discovered, so automatic caching must not
+    /// assume the dependency closure is complete.
+    #[test]
+    fn test_unresolved_internal_relationships_disable_automatic_caching() {
+        let (_tmp, root) = tempdir_root();
+        let mut workspace = output_test_workspace(&root);
+        workspace.internal_relationships_resolved = false;
+        let io = derived_build_io(&root, workspace, &toolchain::TaskIOEnvironment::default());
+        assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Untracked);
+        assert_eq!(
+            io.cache_reason.as_deref(),
+            Some(
+                "Cargo's resolved package graph is unavailable, so local crate dependencies \
+                 cannot be verified"
+            )
+        );
+        assert_eq!(
+            io.outputs,
+            toolchain::DerivedOutputs::Resolved(vec!["../../target/debug/app".to_string()])
+        );
+    }
+
     #[test]
     fn test_manifest_layout_controls_are_detected() {
         let (_tmp, root) = tempdir_root();
@@ -4329,6 +4932,32 @@ dependencies = ["lib-a"]
         assert!(!influence.repository_alters_output_layout);
         assert!(influence.repository_config_untracked);
         assert_untracked_repository_config_io(&repo, &influence);
+    }
+
+    #[test]
+    fn test_cargo_home_reads_managed_probe_env_before_process_env() {
+        let (_tmp, root) = tempdir_root();
+        let repo = root.join_component("repo");
+        let managed_cargo_home = root.join_component("managed-cargo");
+        std::fs::create_dir_all(repo.as_std_path()).unwrap();
+        std::fs::create_dir_all(managed_cargo_home.as_std_path()).unwrap();
+
+        let probe_env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_string(),
+            managed_cargo_home.to_string(),
+        )]);
+        let startup = CargoHomeEnvironment::from_probe_env(&probe_env);
+        assert_eq!(
+            startup.cargo_home.as_deref(),
+            Some(managed_cargo_home.as_std_path().as_os_str())
+        );
+        assert!(!cargo_config_influence(&repo, &startup).external_present);
+
+        managed_cargo_home
+            .join_component("config.toml")
+            .create_with_contents("[net]\nretry = 2\n")
+            .unwrap();
+        assert!(cargo_config_influence(&repo, &startup).external_present);
     }
 
     #[cfg(unix)]
@@ -4763,7 +5392,7 @@ release: 1.96.0-nightly\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_cargo_toolchain_emits_native_relationships_without_dependency_descriptors() {
+    async fn test_cargo_toolchain_emits_native_relationships() {
         let (_tmp, root) = tempdir_root();
         write_fixture_workspace(&root);
 
@@ -4839,11 +5468,9 @@ release: 1.96.0-nightly\n",
         assert_eq!(names, vec!["app", "fixture-ws", "lib-a", "lib-a-test-util"]);
 
         let app = &packages[0];
-        assert!(app.descriptor.dependencies.is_none());
-        assert!(app.descriptor.dev_dependencies.is_none());
         assert_eq!(
-            app.native_relationships.as_deref(),
-            Some(&[Relationship::internal("lib-a", DependencyKind::Production)][..])
+            app.native_relationships,
+            [Relationship::internal("lib-a", DependencyKind::Production)]
         );
         assert_eq!(
             app.manifest_path,
@@ -4854,8 +5481,7 @@ release: 1.96.0-nightly\n",
         // and depends on every crate.
         let workspace = &packages[1];
         assert_eq!(workspace.manifest_path, root.join_component(CARGO_TOML));
-        assert!(workspace.descriptor.dependencies.is_none());
-        let workspace_relationships = workspace.native_relationships.as_ref().unwrap();
+        let workspace_relationships = &workspace.native_relationships;
         assert_eq!(workspace_relationships.len(), 3);
         assert_eq!(
             workspace_relationships,
@@ -4865,6 +5491,78 @@ release: 1.96.0-nightly\n",
                 Relationship::internal("lib-a-test-util", DependencyKind::Production),
             ]
         );
+    }
+
+    /// A registry dependency redirected to a workspace member by a local
+    /// `[patch]` is not declared with a `path`; discovery must still relate
+    /// the crates so the member's sources are consumer cache inputs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cargo_toolchain_relates_patched_registry_dependency_to_member() {
+        let (_tmp, root) = tempdir_root();
+        write(
+            &root,
+            &["Cargo.toml"],
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\n \
+             name = \"fixture-ws\"\n\n[patch.crates-io]\nlib-a = { path = \"crates/lib-a\" }\n",
+        );
+        write(
+            &root,
+            &["crates", "app", "Cargo.toml"],
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dependencies]\n lib-a = \"0.1.0\"\n",
+        );
+        write(
+            &root,
+            &["crates", "app", "src", "main.rs"],
+            "fn main() {}\n",
+        );
+        write(
+            &root,
+            &["crates", "lib-a", "Cargo.toml"],
+            "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, &["crates", "lib-a", "src", "lib.rs"], "");
+        write(
+            &root,
+            &[CARGO_LOCK],
+            r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "lib-a",
+]
+
+[[package]]
+name = "lib-a"
+version = "0.1.0"
+"#,
+        );
+
+        let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
+            .discover_packages()
+            .await
+            .unwrap()
+            .into_parts();
+        let app = packages
+            .into_iter()
+            .map(DiscoveredPackage::into_parts)
+            .find(|package| package.name.as_deref() == Some("app"))
+            .unwrap();
+        assert_eq!(
+            app.native_relationships,
+            [Relationship::internal("lib-a", DependencyKind::Production)]
+        );
+        let ExternalResolutionData::Resolved { completeness, .. } = resolutions[0].data() else {
+            panic!("a patched workspace resolves through the lockfile");
+        };
+        assert_eq!(completeness, &ResolutionCompleteness::Complete);
+
+        // `--no-deps` discovery has no resolved graph and cannot see the
+        // patch, which is why its relationships are reported as unresolved.
+        let workspace = discover_crates(&root).unwrap();
+        assert!(!workspace.internal_relationships_resolved);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5513,7 +6211,7 @@ release: 1.96.0-nightly\n",
         let toolchain::DerivedOutputs::Resolved(outputs) = &io.outputs else {
             panic!("Cargo host outputs must remain resolved");
         };
-        let (_, host_target) = rustc_info(&root).unwrap();
+        let (_, host_target) = rustc_info(&root, &ProbeEnv::default()).unwrap();
         let platform = target_platform(&host_target).unwrap();
         let basename = deliverable_basename(
             &Deliverable {

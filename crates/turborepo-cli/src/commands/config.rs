@@ -36,8 +36,12 @@ struct ConfigOutput<'a> {
     concurrency: Option<&'a str>,
 }
 
-pub async fn run(repo_root: AbsoluteSystemPathBuf, args: Args) -> Result<(), cli::Error> {
-    let config = resolve_configuration_from_args(&repo_root, &args)?;
+pub async fn run(
+    repo_root: AbsoluteSystemPathBuf,
+    args: Args,
+    env: &crate::Env,
+) -> Result<(), cli::Error> {
+    let config = resolve_configuration_from_args(&repo_root, &args, env)?;
     let root_turbo_json_path = config.root_turbo_json_path(&repo_root)?;
     let future_flags = RawTurboJson::read(&repo_root, &root_turbo_json_path, true)?
         .and_then(|raw| raw.future_flags.map(|flags| flags.into_inner()))

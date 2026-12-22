@@ -15,25 +15,22 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[cfg(feature = "rustls-tls")]
-use std::{io::Cursor, path::Path};
 
 pub use reqwest::Response;
 use reqwest::{Body, Method, RequestBuilder, StatusCode};
-#[cfg(feature = "rustls-tls")]
-use rustls_pemfile::{self, Item};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use turborepo_ci::{Vendor, is_ci};
-use turborepo_types::Credential;
+use turborepo_http::{Certificates, ClientConfig, Redirects};
+use turborepo_secret::Credential;
 use turborepo_vercel_api::{
-    APIError, CachingStatus, CachingStatusResponse, PreflightResponse, Team, TeamsResponse, User,
-    UserResponse, VerificationResponse, VerifiedSsoUser,
+    APIError, ArtifactHeaders, CachingStatus, CachingStatusResponse, PreflightResponse, Team,
+    TeamsResponse, User, UserResponse, VerificationResponse, VerifiedSsoUser,
     token::{ResponseTokenMetadata, Scope},
 };
 use url::Url;
 
-pub use crate::error::{Error, Result};
+pub use crate::error::{Error, Rejection, Result, is_auth_rejection_status};
 
 pub mod analytics;
 mod error;
@@ -43,8 +40,6 @@ pub mod telemetry;
 pub use bytes::Bytes;
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
-#[cfg(feature = "rustls-tls")]
-use turborepo_tls as tls;
 
 /// Reusable transports for generic requests and destination-restricted
 /// credentials.
@@ -118,6 +113,28 @@ fn allows_authorization_header(allowed_headers: &str) -> bool {
             .any(|header| header.trim().eq_ignore_ascii_case("authorization"))
 }
 
+/// Which Vercel API family a bearer credential belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A Vercel App (OAuth/OIDC) token, prefixed with `vca_`.
+    VercelApp,
+    /// A legacy Vercel or third-party token.
+    Legacy,
+}
+
+impl TokenKind {
+    const VERCEL_APP_PREFIX: &'static str = "vca_";
+
+    /// Classifies a credential into its Vercel API token family.
+    pub fn classify(token: &Credential) -> Self {
+        if token.expose().starts_with(Self::VERCEL_APP_PREFIX) {
+            Self::VercelApp
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
 fn response_error(response: Response, status: StatusCode) -> Error {
     match response.error_for_status() {
         Ok(response) => Error::UnknownStatus {
@@ -127,6 +144,35 @@ fn response_error(response: Response, status: StatusCode) -> Error {
         },
         Err(err) => err.into(),
     }
+}
+
+async fn legacy_token_rejection_error(
+    response: Response,
+    status: StatusCode,
+    url: String,
+) -> Error {
+    #[derive(Deserialize)]
+    struct ErrorResponse {
+        error: ErrorDetails,
+    }
+    #[derive(Deserialize)]
+    struct ErrorDetails {
+        message: String,
+        #[serde(rename = "invalidToken", default)]
+        invalid_token: bool,
+    }
+
+    if let Ok(body) = response.json::<ErrorResponse>().await
+        && body.error.invalid_token
+    {
+        return Error::InvalidToken {
+            status: status.as_u16(),
+            url,
+            message: body.error.message,
+        };
+    }
+
+    Error::ForbiddenToken { url }
 }
 
 pub trait Client {
@@ -250,11 +296,10 @@ pub fn is_linked(api_auth: &Option<APIAuth>) -> bool {
 impl Client for APIClient {
     #[tracing::instrument(skip_all)]
     async fn get_user(&self, token: &Credential) -> Result<UserResponse> {
-        if token.expose().starts_with("vca_") {
-            return self.get_vercel_app_user(token).await;
+        match TokenKind::classify(token) {
+            TokenKind::VercelApp => self.get_vercel_app_user(token).await,
+            TokenKind::Legacy => self.get_legacy_user(token).await,
         }
-
-        self.get_legacy_user(token).await
     }
 
     #[tracing::instrument(skip_all)]
@@ -292,7 +337,7 @@ impl Client for APIClient {
         if is_ci()
             && let Some(vendor_constant) = Vendor::get_constant()
         {
-            request_builder = request_builder.header("x-artifact-client-ci", vendor_constant);
+            request_builder = request_builder.header(ArtifactHeaders::CLIENT_CI, vendor_constant);
         }
 
         request_builder
@@ -504,13 +549,16 @@ impl CacheClient for APIClient {
         Self::add_team_params_to_url(&mut request_url, team_id, team_slug);
 
         if self.use_preflight {
+            let preflight_headers = format!(
+                "Authorization, Content-Type, User-Agent, {}",
+                ArtifactHeaders::METADATA.join(", ")
+            );
             let preflight_response = self
                 .do_preflight_with_rate_limit(
                     token,
                     request_url.clone(),
                     "PUT",
-                    "Authorization, Content-Type, User-Agent, x-artifact-duration, \
-                     x-artifact-tag, x-artifact-sha, x-artifact-dirty-hash",
+                    &preflight_headers,
                     Some(self.artifact_rate_limit(token, team_id, team_slug)),
                 )
                 .await?;
@@ -524,7 +572,7 @@ impl CacheClient for APIClient {
         let mut request_builder = self
             .upload_request(Method::PUT, request_url, allow_auth.then_some(token))?
             .header("Content-Type", "application/octet-stream")
-            .header("x-artifact-duration", duration.to_string())
+            .header(ArtifactHeaders::DURATION_MS, duration.to_string())
             .header("User-Agent", self.user_agent.clone())
             .header("Content-Length", body_length)
             .body(stream);
@@ -536,15 +584,15 @@ impl CacheClient for APIClient {
         request_builder = Self::add_ci_header(request_builder);
 
         if let Some(tag) = tag {
-            request_builder = request_builder.header("x-artifact-tag", tag);
+            request_builder = request_builder.header(ArtifactHeaders::TAG, tag);
         }
 
         if let Some(sha) = sha {
-            request_builder = request_builder.header("x-artifact-sha", sha);
+            request_builder = request_builder.header(ArtifactHeaders::SHA, sha);
         }
 
         if let Some(dirty_hash) = dirty_hash {
-            request_builder = request_builder.header("x-artifact-dirty-hash", dirty_hash);
+            request_builder = request_builder.header(ArtifactHeaders::DIRTY_HASH, dirty_hash);
         }
 
         let response = retry::make_rate_limited_request(
@@ -621,122 +669,18 @@ struct UserinfoResponse {
 impl TokenClient for APIClient {
     #[tracing::instrument(skip_all)]
     async fn get_metadata(&self, token: &Credential) -> Result<ResponseTokenMetadata> {
-        if token.expose().starts_with("vca_") {
-            return self.get_vercel_app_token_metadata(token).await;
-        }
-
-        let endpoint = "/v5/user/tokens/current";
-        let url = self.make_url(endpoint)?;
-        let request_builder = self
-            .credential_request(Method::GET, url, token)?
-            .header("User-Agent", self.user_agent.clone())
-            .bearer_auth(token.expose())
-            .header("Content-Type", "application/json");
-
-        #[derive(Deserialize, Debug)]
-        struct Response {
-            #[serde(rename = "token")]
-            metadata: ResponseTokenMetadata,
-        }
-        #[derive(Deserialize, Debug)]
-        struct ErrorResponse {
-            error: ErrorDetails,
-        }
-        #[derive(Deserialize, Debug)]
-        struct ErrorDetails {
-            message: String,
-            #[serde(rename = "invalidToken", default)]
-            invalid_token: bool,
-        }
-
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout).await?;
-        let response = response.into_response();
-        let status = response.status();
-        // Give a better error message for invalid tokens. This endpoint returns the
-        // following statuses:
-        // 200: OK
-        // 400: Bad Request
-        // 403: Forbidden
-        // 404: Not Found
-        match status {
-            StatusCode::OK => Ok(response.json::<Response>().await?.metadata),
-            // If we're forbidden, check to see if the token is invalid. If so, give back a nice
-            // error message.
-            StatusCode::FORBIDDEN => {
-                let body = response.json::<ErrorResponse>().await?;
-                if body.error.invalid_token {
-                    return Err(Error::InvalidToken {
-                        status: status.as_u16(),
-                        // Call make_url again since url is moved.
-                        url: self.make_url(endpoint)?.to_string(),
-                        message: body.error.message,
-                    });
-                }
-                Err(Error::ForbiddenToken {
-                    url: self.make_url(endpoint)?.to_string(),
-                })
-            }
-            _ => Err(response_error(response, status)),
+        match TokenKind::classify(token) {
+            TokenKind::VercelApp => self.get_vercel_app_token_metadata(token).await,
+            TokenKind::Legacy => self.get_legacy_token_metadata(token).await,
         }
     }
 
     /// Invalidates the given token on the server.
     #[tracing::instrument(skip_all)]
     async fn delete_token(&self, token: &Credential) -> Result<()> {
-        if token.expose().starts_with("vca_") {
-            return self.delete_vercel_app_token(token).await;
-        }
-
-        let endpoint = "/v3/user/tokens/current";
-        let url = self.make_url(endpoint)?;
-        let request_builder = self
-            .credential_request(Method::DELETE, url, token)?
-            .header("User-Agent", self.user_agent.clone())
-            .bearer_auth(token.expose())
-            .header("Content-Type", "application/json");
-
-        #[derive(Deserialize, Debug)]
-        struct ErrorResponse {
-            error: ErrorDetails,
-        }
-        #[derive(Deserialize, Debug)]
-        struct ErrorDetails {
-            message: String,
-            #[serde(rename = "invalidToken", default)]
-            invalid_token: bool,
-        }
-
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
-        let status = response.status();
-        // Give a better error message for invalid tokens. This endpoint returns the
-        // following statuses:
-        // 200: OK
-        // 400: Bad Request
-        // 403: Forbidden
-        // 404: Not Found
-        match status {
-            StatusCode::OK => Ok(()),
-            // If we're forbidden, check to see if the token is invalid. If so, give back a nice
-            // error message.
-            StatusCode::FORBIDDEN => {
-                let body = response.json::<ErrorResponse>().await?;
-                if body.error.invalid_token {
-                    return Err(Error::InvalidToken {
-                        status: status.as_u16(),
-                        // Call make_url again since url is moved.
-                        url: self.make_url(endpoint)?.to_string(),
-                        message: body.error.message,
-                    });
-                }
-                Err(Error::ForbiddenToken {
-                    url: self.make_url(endpoint)?.to_string(),
-                })
-            }
-            _ => Err(response_error(response, status)),
+        match TokenKind::classify(token) {
+            TokenKind::VercelApp => self.delete_vercel_app_token(token).await,
+            TokenKind::Legacy => self.delete_legacy_token(token).await,
         }
     }
 }
@@ -794,167 +738,45 @@ impl APIClient {
         }
     }
 
-    /// Builds a shared HTTP client with optional connect timeout. This is
-    /// the single TLS initialization point — all consumers should share the
+    /// Builds a shared HTTP client that trusts the platform certificate
+    /// store, with an optional connect timeout. All consumers should share the
     /// resulting client.
     #[tracing::instrument(skip_all)]
     pub fn build_http_client(connect_timeout: Option<Duration>) -> Result<HttpClient> {
-        Self::build_http_client_with_native_roots(connect_timeout, true)
+        Self::build_http_client_with(Certificates::Platform, connect_timeout)
     }
 
-    /// Builds an HTTP client using only the bundled Mozilla CA bundle
-    /// (webpki-roots). This is instant (~0ms) because no system Keychain
-    /// access is needed. Sufficient for all standard HTTPS connections.
+    /// Builds an HTTP client that trusts the bundled Mozilla CA bundle
+    /// (webpki-roots) and the roots named by `SSL_CERT_FILE` and
+    /// `SSL_CERT_DIR`, without reading the system store. This is instant
+    /// (~0ms) because no system Keychain access is needed. Sufficient for all
+    /// standard HTTPS connections.
     #[tracing::instrument(skip_all)]
     pub fn build_http_client_webpki_only(connect_timeout: Option<Duration>) -> Result<HttpClient> {
-        Self::build_http_client_with_native_roots(connect_timeout, false)
+        Self::build_http_client_with(Certificates::Bundled, connect_timeout)
     }
 
-    fn build_http_client_with_native_roots(
+    /// Builds the pair of transports every request goes through: one that
+    /// follows redirects, and one that refuses them for saved Vercel
+    /// credentials.
+    fn build_http_client_with(
+        certificates: Certificates,
         connect_timeout: Option<Duration>,
-        #[allow(unused_variables)] native_roots: bool,
     ) -> Result<HttpClient> {
-        // Make sure rustls can verify P-521 certificate chains before we build
-        // any client. ring (rustls' default provider) cannot, which breaks
-        // remote caches sitting behind P-521 issuers. See `turborepo-tls`.
-        #[cfg(feature = "rustls-tls")]
-        tls::ensure_crypto_provider();
-
-        let build = |#[allow(unused_variables)] use_native: bool, redirects: bool| {
-            let mut builder = reqwest::Client::builder();
-            if !redirects {
-                builder = builder.redirect(reqwest::redirect::Policy::none());
+        let transport = |redirects| {
+            ClientConfig {
+                certificates,
+                redirects,
+                connect_timeout,
+                ..ClientConfig::default()
             }
-            #[cfg(feature = "rustls-tls")]
-            {
-                builder = builder
-                    .tls_built_in_webpki_certs(true)
-                    .tls_built_in_native_certs(use_native);
-                // When native certs are disabled (webpki-only fast path),
-                // manually load certificates from SSL_CERT_FILE / SSL_CERT_DIR
-                // so that custom CAs (e.g. corporate proxies, self-hosted
-                // caches) work even before the full native client is ready.
-                // This is pure file I/O — no macOS Keychain — so it stays fast.
-                if !use_native {
-                    builder = Self::add_env_certificates(builder);
-                }
-            }
-            if let Some(dur) = connect_timeout {
-                builder = builder.connect_timeout(dur);
-            }
-            builder.build()
+            .build()
+            .map_err(Error::TlsError)
         };
-
-        let build_pair = |use_native| {
-            Ok(HttpClient {
-                normal: build(use_native, true)?,
-                no_redirect: build(use_native, false)?,
-            })
-        };
-        match build_pair(native_roots) {
-            Ok(client) => Ok(client),
-            Err(e) if native_roots => {
-                // The system certificate store may be inaccessible (e.g.
-                // "Access is denied" on locked-down Windows machines).
-                // Fall back to the bundled Mozilla CA bundle which doesn't
-                // require any OS-level access.
-                tracing::warn!(
-                    "System certificate store is unavailable ({e}), using bundled certificates"
-                );
-                build_pair(false).map_err(Error::TlsError)
-            }
-            Err(e) => Err(Error::TlsError(e)),
-        }
-    }
-
-    /// Loads root certificates from `SSL_CERT_FILE` and `SSL_CERT_DIR`
-    /// environment variables into the given client builder.
-    #[cfg(feature = "rustls-tls")]
-    fn add_env_certificates(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        if let Ok(cert_file) = env::var("SSL_CERT_FILE") {
-            match std::fs::read(&cert_file) {
-                Ok(pem) if !pem.is_empty() => {
-                    builder =
-                        Self::append_certificates_from_bytes(builder, &pem, Path::new(&cert_file));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!("Failed to read SSL_CERT_FILE ({cert_file}): {e}");
-                }
-            }
-        }
-
-        if let Ok(cert_dir) = env::var("SSL_CERT_DIR")
-            && let Ok(entries) = std::fs::read_dir(&cert_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && let Ok(pem) = std::fs::read(&path)
-                    && !pem.is_empty()
-                {
-                    builder = Self::append_certificates_from_bytes(builder, &pem, path.as_path());
-                }
-            }
-        }
-
-        builder
-    }
-
-    #[cfg(feature = "rustls-tls")]
-    fn append_certificates_from_bytes(
-        mut builder: reqwest::ClientBuilder,
-        bytes: &[u8],
-        source: &Path,
-    ) -> reqwest::ClientBuilder {
-        let mut cursor = Cursor::new(bytes);
-        let mut added_any = false;
-        let mut saw_item = false;
-        for item in rustls_pemfile::read_all(&mut cursor) {
-            saw_item = true;
-            match item {
-                Ok(Item::X509Certificate(cert_der)) => {
-                    match reqwest::Certificate::from_der(&cert_der) {
-                        Ok(cert) => {
-                            builder = builder.add_root_certificate(cert);
-                            added_any = true;
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to parse DER certificate from {}: {e}",
-                                source.display()
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!(
-                        "Failed to parse certificates from {}: {e}",
-                        source.display()
-                    );
-                }
-            }
-        }
-
-        if added_any {
-            return builder;
-        }
-
-        if let Ok(cert) = reqwest::Certificate::from_pem(bytes) {
-            return builder.add_root_certificate(cert);
-        }
-
-        if let Ok(cert) = reqwest::Certificate::from_der(bytes) {
-            return builder.add_root_certificate(cert);
-        }
-
-        if saw_item {
-            tracing::debug!("No X509 certificates found in {}", source.display());
-        } else {
-            tracing::debug!("No certificates found in {}", source.display());
-        }
-        builder
+        Ok(HttpClient {
+            normal: transport(Redirects::Follow)?,
+            no_redirect: transport(Redirects::Refuse)?,
+        })
     }
 
     fn artifact_rate_limit(
@@ -1153,7 +975,7 @@ impl APIClient {
         }
 
         if let Some(constant) = turborepo_ci::Vendor::get_constant() {
-            request_builder = request_builder.header("x-artifact-client-ci", constant);
+            request_builder = request_builder.header(ArtifactHeaders::CLIENT_CI, constant);
         }
 
         Ok(request_builder)
@@ -1201,12 +1023,10 @@ impl APIClient {
         request_builder
     }
 
-    /// Introspects a Vercel App token (prefixed "vca_") using the RFC 7662
-    /// endpoint.
-    async fn get_vercel_app_token_metadata(
+    async fn introspect_vercel_app_token(
         &self,
         token: &Credential,
-    ) -> Result<ResponseTokenMetadata> {
+    ) -> Result<VercelAppTokenIntrospectionResponse> {
         let url = self.make_url("/login/oauth/token/introspect")?;
         let request_builder = self
             .credential_request(Method::POST, url, token)?
@@ -1219,7 +1039,16 @@ impl APIClient {
                 .into_response()
                 .error_for_status()?;
 
-        let resp: VercelAppTokenIntrospectionResponse = response.json().await?;
+        Ok(response.json().await?)
+    }
+
+    /// Introspects a [`TokenKind::VercelApp`] token using the RFC 7662
+    /// endpoint.
+    async fn get_vercel_app_token_metadata(
+        &self,
+        token: &Credential,
+    ) -> Result<ResponseTokenMetadata> {
+        let resp = self.introspect_vercel_app_token(token).await?;
 
         if !resp.active {
             return Err(Error::InvalidToken {
@@ -1247,7 +1076,39 @@ impl APIClient {
         })
     }
 
-    /// Fetches user info for a Vercel App token (prefixed `vca_`) using the
+    async fn get_legacy_token_metadata(&self, token: &Credential) -> Result<ResponseTokenMetadata> {
+        #[derive(Deserialize)]
+        struct Response {
+            #[serde(rename = "token")]
+            metadata: ResponseTokenMetadata,
+        }
+
+        let endpoint = "/v5/user/tokens/current";
+        let url = self.make_url(endpoint)?;
+        let request_builder = self
+            .credential_request(Method::GET, url, token)?
+            .header("User-Agent", self.user_agent.clone())
+            .bearer_auth(token.expose())
+            .header("Content-Type", "application/json");
+
+        let response =
+            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
+                .await?
+                .into_response();
+        let status = response.status();
+        match status {
+            StatusCode::OK => Ok(response.json::<Response>().await?.metadata),
+            status if is_auth_rejection_status(status) => Err(legacy_token_rejection_error(
+                response,
+                status,
+                self.make_url(endpoint)?.to_string(),
+            )
+            .await),
+            _ => Err(response_error(response, status)),
+        }
+    }
+
+    /// Fetches user info for a [`TokenKind::VercelApp`] token using the
     /// OpenID Connect userinfo endpoint.
     async fn get_vercel_app_user(&self, token: &Credential) -> Result<UserResponse> {
         let url = self.make_url("/login/oauth/userinfo")?;
@@ -1303,10 +1164,21 @@ impl APIClient {
         Ok(response.json().await?)
     }
 
-    /// Revokes a Vercel App token (prefixed "vca_") using the RFC 7009
-    /// endpoint. Introspects the token first to discover the correct client_id.
+    /// Revokes a [`TokenKind::VercelApp`] token using the RFC 7009 endpoint.
+    /// Introspects the token first to discover the correct `client_id`.
     async fn delete_vercel_app_token(&self, token: &Credential) -> Result<()> {
-        let client_id = self.introspect_client_id(token).await?;
+        let client_id = self
+            .introspect_vercel_app_token(token)
+            .await?
+            .client_id
+            .ok_or_else(|| Error::InvalidToken {
+                status: 200,
+                url: self
+                    .make_url("/login/oauth/token/introspect")
+                    .map(|u| u.to_string())
+                    .unwrap_or_default(),
+                message: "token is not active".to_string(),
+            })?;
 
         let url = self.make_url("/login/oauth/token/revoke")?;
         let request_builder = self
@@ -1326,29 +1198,30 @@ impl APIClient {
         Ok(())
     }
 
-    /// Introspects a token to discover its client_id.
-    async fn introspect_client_id(&self, token: &Credential) -> Result<String> {
-        let url = self.make_url("/login/oauth/token/introspect")?;
+    async fn delete_legacy_token(&self, token: &Credential) -> Result<()> {
+        let endpoint = "/v3/user/tokens/current";
+        let url = self.make_url(endpoint)?;
         let request_builder = self
-            .credential_request(Method::POST, url, token)?
+            .credential_request(Method::DELETE, url, token)?
             .header("User-Agent", self.user_agent.clone())
-            .form(&[("token", token.expose())]);
+            .bearer_auth(token.expose())
+            .header("Content-Type", "application/json");
 
         let response =
             retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
                 .await?
-                .into_response()
-                .error_for_status()?;
-
-        let resp: VercelAppTokenIntrospectionResponse = response.json().await?;
-        resp.client_id.ok_or_else(|| Error::InvalidToken {
-            status: 200,
-            url: self
-                .make_url("/login/oauth/token/introspect")
-                .map(|u| u.to_string())
-                .unwrap_or_default(),
-            message: "token is not active".to_string(),
-        })
+                .into_response();
+        let status = response.status();
+        match status {
+            StatusCode::OK => Ok(()),
+            status if is_auth_rejection_status(status) => Err(legacy_token_rejection_error(
+                response,
+                status,
+                self.make_url(endpoint)?.to_string(),
+            )
+            .await),
+            _ => Err(response_error(response, status)),
+        }
     }
 }
 
@@ -1437,7 +1310,7 @@ mod test {
 
     use crate::{
         APIAuth, APIClient, AnonAPIClient, CacheClient, CachingStatus, Client, Credential, Error,
-        TokenClient, telemetry::TelemetryClient,
+        Rejection, TokenClient, TokenKind, telemetry::TelemetryClient,
     };
 
     #[tokio::test]
@@ -1776,6 +1649,42 @@ mod test {
         assert_eq!(response.status(), StatusCode::OK);
         destination.assert_calls_async(1).await;
         redirect.assert_calls_async(6).await;
+        Ok(())
+    }
+
+    /// Both public constructors differ only in the roots they trust. One
+    /// factory builds every transport, so neither can drift on redirects.
+    #[tokio::test]
+    async fn both_client_constructors_get_the_same_redirect_policies() -> anyhow::Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let destination = server
+            .mock_async(|when, then| {
+                when.path("/redirected");
+                then.status(200);
+            })
+            .await;
+        let redirect = server
+            .mock_async(|when, then| {
+                when.path("/source");
+                then.status(307)
+                    .header("location", server.url("/redirected"));
+            })
+            .await;
+        for transport in [
+            APIClient::build_http_client(None)?,
+            APIClient::build_http_client_webpki_only(None)?,
+        ] {
+            let response = transport.normal.get(server.url("/source")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = transport
+                .no_redirect
+                .get(server.url("/source"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        }
+        redirect.assert_calls_async(4).await;
+        destination.assert_calls_async(2).await;
         Ok(())
     }
 
@@ -2357,6 +2266,112 @@ mod test {
     }
 
     #[tokio::test]
+    async fn upload_sends_artifact_metadata_under_literal_wire_names() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let upload = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/wire-names")
+                    .header("x-artifact-duration", "456")
+                    .header("x-artifact-tag", "tag-value")
+                    .header("x-artifact-sha", "head-sha")
+                    .header("x-artifact-dirty-hash", "dirty-sha");
+                then.status(202);
+            })
+            .await;
+        let client = APIClient::new(server.base_url(), None, None, "2.0.0", false)?;
+
+        client
+            .put_artifact(
+                "wire-names",
+                tokio_stream::iter([Ok(Bytes::from_static(b"artifact"))]),
+                8,
+                456,
+                Some("tag-value"),
+                &Credential::generic("token".into()),
+                None,
+                None,
+                Some("head-sha"),
+                Some("dirty-sha"),
+            )
+            .await?;
+
+        upload.assert_calls_async(1).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_preflight_asks_for_the_literal_header_list() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let preflight = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::OPTIONS)
+                    .path("/v8/artifacts/preflight-list")
+                    .header(
+                        "access-control-request-headers",
+                        "Authorization, Content-Type, User-Agent, x-artifact-duration, \
+                         x-artifact-tag, x-artifact-sha, x-artifact-dirty-hash",
+                    );
+                then.status(200)
+                    .header("Location", server.url("/v8/artifacts/preflight-list"));
+            })
+            .await;
+        let upload = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/preflight-list");
+                then.status(202);
+            })
+            .await;
+        let client = APIClient::new(server.base_url(), None, None, "2.0.0", true)?;
+
+        client
+            .put_artifact(
+                "preflight-list",
+                tokio_stream::iter([Ok(Bytes::from_static(b"artifact"))]),
+                8,
+                456,
+                None,
+                &Credential::generic("token".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+
+        preflight.assert_calls_async(1).await;
+        upload.assert_calls_async(1).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mock_server_refuses_an_upload_that_misses_the_duration_header() -> Result<()> {
+        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
+        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
+
+        let response = reqwest::Client::new()
+            .put(format!(
+                "http://localhost:{port}/v8/artifacts/missing-duration"
+            ))
+            .header("x-artifact-duration-v2", "456")
+            .header("content-length", "0")
+            .send()
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.text().await?,
+            "x-artifact-duration header is missing"
+        );
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_api_client_with_upload_timeout() -> Result<()> {
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -2564,6 +2579,342 @@ mod test {
         assert!(result.is_ok());
 
         handle.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn token_kind_classifies_vercel_app_and_legacy_tokens() {
+        for value in ["vca_test_token", "vca_"] {
+            assert_eq!(
+                TokenKind::classify(&Credential::generic(value.into())),
+                TokenKind::VercelApp,
+                "{value}"
+            );
+            assert_eq!(
+                TokenKind::classify(&Credential::saved_vercel(value.into())),
+                TokenKind::VercelApp,
+                "{value}"
+            );
+        }
+
+        for value in [
+            "",
+            "vca",
+            "VCA_test_token",
+            " vca_test_token",
+            "vcp_legacy_token",
+            "legacy-token",
+            "prefix_vca_inner",
+        ] {
+            assert_eq!(
+                TokenKind::classify(&Credential::generic(value.into())),
+                TokenKind::Legacy,
+                "{value}"
+            );
+            assert_eq!(
+                TokenKind::classify(&Credential::saved_vercel(value.into())),
+                TokenKind::Legacy,
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn token_kind_routes_each_endpoint_to_one_api_family() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let oauth_userinfo = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/login/oauth/userinfo")
+                    .header("authorization", "Bearer vca_test");
+                then.status(200).json_body(serde_json::json!({
+                    "sub": "oauth-user",
+                    "email": "oauth@example.com",
+                    "preferred_username": "oauthuser",
+                }));
+            })
+            .await;
+        let oauth_introspect = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .path("/login/oauth/token/introspect")
+                    .body("token=vca_test");
+                then.status(200).json_body(serde_json::json!({
+                    "active": true,
+                    "scope": "openid",
+                    "exp": 1700000000u64,
+                    "iat": 1690000000u64,
+                    "client_id": "cl_test",
+                }));
+            })
+            .await;
+        let oauth_revoke = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .path("/login/oauth/token/revoke")
+                    .body("token=vca_test&client_id=cl_test");
+                then.status(200);
+            })
+            .await;
+        let legacy_user = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v2/user")
+                    .header("authorization", "Bearer legacy_test");
+                then.status(200).json_body(serde_json::json!({
+                    "user": {
+                        "id": "legacy-user",
+                        "username": "legacyuser",
+                        "email": "legacy@example.com",
+                    }
+                }));
+            })
+            .await;
+        let legacy_metadata = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v5/user/tokens/current")
+                    .header("authorization", "Bearer legacy_test");
+                then.status(200).json_body(serde_json::json!({
+                    "token": {
+                        "scopes": [],
+                        "activeAt": 1690000000000u64,
+                    }
+                }));
+            })
+            .await;
+        let legacy_delete = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::DELETE)
+                    .path("/v3/user/tokens/current")
+                    .header("authorization", "Bearer legacy_test");
+                then.status(200);
+            })
+            .await;
+
+        let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+
+        let vca_token = Credential::generic("vca_test".into());
+        assert_eq!(client.get_user(&vca_token).await?.user.id, "oauth-user");
+        assert_eq!(
+            client.get_metadata(&vca_token).await?.client_id.as_deref(),
+            Some("cl_test")
+        );
+        client.delete_token(&vca_token).await?;
+
+        oauth_userinfo.assert_calls_async(1).await;
+        oauth_introspect.assert_calls_async(2).await;
+        oauth_revoke.assert_calls_async(1).await;
+        legacy_user.assert_calls_async(0).await;
+        legacy_metadata.assert_calls_async(0).await;
+        legacy_delete.assert_calls_async(0).await;
+
+        let legacy_token = Credential::generic("legacy_test".into());
+        assert_eq!(client.get_user(&legacy_token).await?.user.id, "legacy-user");
+        assert_eq!(
+            client.get_metadata(&legacy_token).await?.active_at,
+            1690000000000
+        );
+        client.delete_token(&legacy_token).await?;
+
+        oauth_userinfo.assert_calls_async(1).await;
+        oauth_introspect.assert_calls_async(2).await;
+        oauth_revoke.assert_calls_async(1).await;
+        legacy_user.assert_calls_async(1).await;
+        legacy_metadata.assert_calls_async(1).await;
+        legacy_delete.assert_calls_async(1).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_token_endpoints_classify_bare_403_as_auth_rejection() -> Result<()> {
+        for body in ["", "Forbidden"] {
+            let server = httpmock::MockServer::start_async().await;
+            let metadata_mock = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path("/v5/user/tokens/current");
+                    then.status(403).body(body);
+                })
+                .await;
+            let delete_mock = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::DELETE)
+                        .path("/v3/user/tokens/current");
+                    then.status(403).body(body);
+                })
+                .await;
+
+            let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+            let token = Credential::generic("legacy_test".into());
+
+            let metadata_err = client.get_metadata(&token).await.unwrap_err();
+            assert!(
+                matches!(metadata_err, Error::ForbiddenToken { .. }),
+                "{metadata_err:?}"
+            );
+            assert_eq!(metadata_err.classify(), Rejection::Auth);
+            assert!(metadata_err.is_auth_rejection());
+            assert!(!metadata_err.is_outage());
+
+            let delete_err = client.delete_token(&token).await.unwrap_err();
+            assert!(
+                matches!(delete_err, Error::ForbiddenToken { .. }),
+                "{delete_err:?}"
+            );
+            assert_eq!(delete_err.classify(), Rejection::Auth);
+            assert!(delete_err.is_auth_rejection());
+            assert!(!delete_err.is_outage());
+
+            metadata_mock.assert_calls_async(1).await;
+            delete_mock.assert_calls_async(1).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_token_endpoints_preserve_structured_403_errors() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v5/user/tokens/current")
+                    .header("authorization", "Bearer invalid_legacy");
+                then.status(403).json_body(serde_json::json!({
+                    "error": { "message": "token revoked", "invalidToken": true }
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::DELETE)
+                    .path("/v3/user/tokens/current")
+                    .header("authorization", "Bearer invalid_legacy");
+                then.status(403).json_body(serde_json::json!({
+                    "error": { "message": "token revoked", "invalidToken": true }
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v5/user/tokens/current")
+                    .header("authorization", "Bearer forbidden_legacy");
+                then.status(403).json_body(serde_json::json!({
+                    "error": { "message": "not permitted", "invalidToken": false }
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::DELETE)
+                    .path("/v3/user/tokens/current")
+                    .header("authorization", "Bearer forbidden_legacy");
+                then.status(403).json_body(serde_json::json!({
+                    "error": { "message": "not permitted", "invalidToken": false }
+                }));
+            })
+            .await;
+
+        let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+
+        let invalid = Credential::generic("invalid_legacy".into());
+        for err in [
+            client.get_metadata(&invalid).await.unwrap_err(),
+            client.delete_token(&invalid).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    &err,
+                    Error::InvalidToken { status: 403, message, .. } if message == "token revoked"
+                ),
+                "{err:?}"
+            );
+            assert_eq!(err.classify(), Rejection::Auth);
+        }
+
+        let forbidden = Credential::generic("forbidden_legacy".into());
+        for err in [
+            client.get_metadata(&forbidden).await.unwrap_err(),
+            client.delete_token(&forbidden).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::ForbiddenToken { .. }), "{err:?}");
+            assert_eq!(err.classify(), Rejection::Auth);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_endpoints_classify_failures_consistently_across_token_kinds() -> Result<()> {
+        for (status, expected) in [
+            (StatusCode::FORBIDDEN, Rejection::Auth),
+            (StatusCode::UNAUTHORIZED, Rejection::Other),
+            (StatusCode::NOT_IMPLEMENTED, Rejection::Outage),
+        ] {
+            let server = httpmock::MockServer::start_async().await;
+            let status_u16 = status.as_u16();
+            server
+                .mock_async(|when, then| {
+                    when.any_request();
+                    then.status(status_u16);
+                })
+                .await;
+            let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+
+            for raw in ["vca_test", "legacy_test"] {
+                let token = Credential::generic(raw.into());
+                for err in [
+                    client.get_user(&token).await.unwrap_err(),
+                    client.get_metadata(&token).await.unwrap_err(),
+                    client.delete_token(&token).await.unwrap_err(),
+                ] {
+                    assert_eq!(
+                        err.classify(),
+                        expected,
+                        "token={raw} status={status} err={err:?}"
+                    );
+                }
+            }
+        }
+
+        let server = httpmock::MockServer::start_async().await;
+        let introspect = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .path("/login/oauth/token/introspect");
+                then.status(200)
+                    .json_body(serde_json::json!({ "active": false }));
+            })
+            .await;
+        let revoke = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .path("/login/oauth/token/revoke");
+                then.status(200);
+            })
+            .await;
+        let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+        let token = Credential::generic("vca_inactive".into());
+
+        let metadata_err = client.get_metadata(&token).await.unwrap_err();
+        assert!(
+            matches!(metadata_err, Error::InvalidToken { status: 200, .. }),
+            "{metadata_err:?}"
+        );
+        assert_eq!(metadata_err.classify(), Rejection::Auth);
+
+        let delete_err = client.delete_token(&token).await.unwrap_err();
+        assert!(
+            matches!(delete_err, Error::InvalidToken { status: 200, .. }),
+            "{delete_err:?}"
+        );
+        assert_eq!(delete_err.classify(), Rejection::Auth);
+
+        introspect.assert_calls_async(2).await;
+        revoke.assert_calls_async(0).await;
+
         Ok(())
     }
 }

@@ -13,8 +13,9 @@ use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_lockfiles::{Package as ResolvedPackage, PackageSource as CorePackageSource};
 use turborepo_repository::{
     change_mapper::{
-        ChangeMapper, DefaultPackageChangeMapper, DefaultPackageChangeMapperWithLockfile,
-        LockfileContents, PackageChangeMapper, PackageChanges,
+        ChangeMapper, ChangedResolutionFile, DefaultPackageChangeMapper,
+        DefaultPackageChangeMapperWithLockfile, LockfileContents, PackageChangeMapper,
+        PackageChanges,
     },
     package_graph::{
         JavascriptExternalResolution, PackageGraph, PackageName, PackageNode, WorkspacePackage,
@@ -479,31 +480,37 @@ impl Workspace {
         workspace_root: &AbsoluteSystemPath,
         from_commit: &str,
     ) -> LockfileContents {
-        let Some(lockfile_path) =
-            graph
-                .change_knowledge()
-                .resolution_paths()
-                .iter()
-                .find_map(|path| {
-                    let path = AnchoredSystemPath::new(path).ok()?;
-                    changed_files.contains(path).then_some(path)
-                })
-        else {
+        // Every changed resolution file contributes. A semantically unchanged
+        // JavaScript lockfile must not hide a native lockfile change.
+        let changed: Vec<AnchoredSystemPathBuf> = graph
+            .change_knowledge()
+            .resolution_paths()
+            .iter()
+            .filter_map(|path| {
+                let path = AnchoredSystemPath::new(path).ok()?;
+                changed_files.contains(path).then_some(path.to_owned())
+            })
+            .collect();
+        if changed.is_empty() {
             return LockfileContents::Unchanged;
-        };
+        }
 
         let git = SCM::new(workspace_root);
-        let anchored_path = workspace_root.resolve(lockfile_path);
-        match git.previous_content(Some(from_commit), &anchored_path) {
-            Ok(previous_contents) => LockfileContents::Changed {
-                path: lockfile_path.to_owned(),
-                previous_contents,
-            },
-            Err(e) => {
-                debug!("{e}");
-                LockfileContents::UnknownChange
+        let mut files = Vec::with_capacity(changed.len());
+        for path in changed {
+            let anchored_path = workspace_root.resolve(&path);
+            match git.previous_content(Some(from_commit), &anchored_path) {
+                Ok(previous_contents) => files.push(ChangedResolutionFile {
+                    path,
+                    previous_contents,
+                }),
+                Err(e) => {
+                    debug!("{e}");
+                    return LockfileContents::UnknownChange;
+                }
             }
         }
+        LockfileContents::Changed(files)
     }
 
     /// Given a set of "changed" files, returns a set of packages that are

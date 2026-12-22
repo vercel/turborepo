@@ -4,11 +4,13 @@ mod debouncer;
 pub mod event;
 mod handle;
 mod input;
+mod keymap;
 mod log_panel;
 mod pane;
 pub mod panic_handler;
 mod popup;
 mod preferences;
+mod run;
 pub mod scroll;
 mod search;
 mod size;
@@ -16,14 +18,16 @@ mod spinner;
 mod table;
 mod task;
 mod term_output;
+mod update;
+mod view;
 
-pub use app::{run_app, spawn_run_app, terminal_big_enough};
 use clipboard::copy_to_clipboard;
 use debouncer::Debouncer;
 use event::{Event, TaskResult};
 pub use handle::{AppReceiver, TuiSender};
 use input::InputOptions;
 pub use pane::TerminalPane;
+pub use run::{run_app, spawn_run_app, terminal_big_enough};
 use size::SizeInfo;
 pub use table::TaskTable;
 pub use term_output::TerminalOutput;
@@ -50,4 +54,6 @@ pub enum Error {
     ThreadSpawn(std::io::Error),
     #[error("TUI thread exited unexpectedly")]
     ThreadJoin,
+    #[error("Terminal screen is already owned by another TUI instance")]
+    ScreenAlreadyOwned,
 }

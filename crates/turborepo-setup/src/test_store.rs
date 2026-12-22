@@ -12,6 +12,37 @@ use std::{
 
 use turborepo_tool_install::{Error, Reuse, Selection, SetupSession, Tool, UserStore};
 
+/// Writes an executable Unix script in a child process so the test binary never
+/// opens the script inode `O_WRONLY`. Under parallel `cargo test` on Linux,
+/// opening a script for writing in-process lets a sibling thread's `fork()`
+/// inherit the writable fd briefly and cause transient `ETXTBSY` on `execve`.
+#[cfg(unix)]
+pub(crate) fn write_executable_script(path: &Path, contents: &str) {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "failed to write executable script {}",
+        path.display()
+    );
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Unchanged,

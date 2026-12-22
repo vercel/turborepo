@@ -1,7 +1,12 @@
 //! Immutable, generation-owned knowledge used to plan and finalize native
 //! prune output.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt::Debug,
+    sync::Arc,
+};
 
 use turbopath::AbsoluteSystemPath;
 
@@ -9,8 +14,16 @@ use turbopath::AbsoluteSystemPath;
 pub struct PruneDomainId(Cow<'static, str>);
 
 impl PruneDomainId {
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Cow::Borrowed(value))
+    }
+
     pub fn new(value: impl Into<Cow<'static, str>>) -> Self {
         Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -19,12 +32,6 @@ impl std::fmt::Display for PruneDomainId {
         formatter.write_str(&self.0)
     }
 }
-
-pub const CARGO_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("cargo"));
-
-pub const GO_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("go"));
-
-pub const PYTHON_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("python"));
 
 /// A toolchain's contribution to a pruned repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +68,55 @@ pub trait PruneDomain: Debug + Send + Sync {
     fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
         let _ = pruned_root;
         Vec::new()
+    }
+}
+
+/// Prune implementations consume native lockfile names, but callers select and
+/// copy packages using graph identities.
+#[derive(Debug)]
+struct QualifiedDomain {
+    inner: Arc<dyn PruneDomain>,
+    identities: HashMap<String, String>,
+    native_names: HashMap<String, String>,
+}
+
+pub(crate) fn qualified_domain(
+    inner: Arc<dyn PruneDomain>,
+    identities: &HashMap<String, String>,
+) -> Arc<dyn PruneDomain> {
+    Arc::new(QualifiedDomain {
+        inner,
+        identities: identities.clone(),
+        native_names: identities
+            .iter()
+            .map(|(name, id)| (id.clone(), name.clone()))
+            .collect(),
+    })
+}
+
+impl PruneDomain for QualifiedDomain {
+    fn id(&self) -> &PruneDomainId {
+        self.inner.id()
+    }
+
+    fn plan(&self, kept_packages: &[String]) -> Result<Option<PrunePlan>, Error> {
+        let native = kept_packages
+            .iter()
+            .map(|id| self.native_names.get(id).unwrap_or(id).clone())
+            .collect::<Vec<_>>();
+        let mut plan = self.inner.plan(&native)?;
+        if let Some(plan) = &mut plan {
+            for name in &mut plan.extra_packages {
+                if let Some(id) = self.identities.get(name) {
+                    name.clone_from(id);
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
+        self.inner.finalize(pruned_root)
     }
 }
 
@@ -154,5 +210,15 @@ mod tests {
         assert!(
             matches!(missing, Err(Error::MissingDomain(id)) if id == PruneDomainId::new("missing"))
         );
+    }
+
+    #[test]
+    fn ecosystem_prune_domain_constants_are_stable_and_distinct() {
+        assert_eq!(crate::cargo::PRUNE_DOMAIN.as_str(), "cargo");
+        assert_eq!(crate::go::PRUNE_DOMAIN.as_str(), "go");
+        assert_eq!(crate::uv::PRUNE_DOMAIN.as_str(), "python");
+        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::go::PRUNE_DOMAIN);
+        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
+        assert_ne!(crate::go::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
     }
 }

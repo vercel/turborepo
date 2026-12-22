@@ -310,6 +310,7 @@ fn facts_survive_the_cache_format() {
         (WRAPPED, "get-key.ts"),
         (WRAP, "wrap.ts"),
         (ROUTES, "start-service.ts"),
+        (ARRAY_READS, "pick.ts"),
     ] {
         let f = file_facts(src.as_bytes(), Path::new(name)).expect(name);
         let bytes = encode(&f);
@@ -702,6 +703,47 @@ fn a_module_path_parameter_is_bound_to_its_callers() {
     assert!(b.contains("closed framework/generate.ts record"), "{b}");
     assert!(
         b.contains("dep framework/generate.test.ts:0 require open param"),
+        "{b}"
+    );
+}
+
+/// An array method over a parameter: the receiver it needs and the elements it
+/// hands out are reads of their own, not property names.
+const ARRAY_READS: &str = r#"export function pick(o: { list: string[] }) {
+  let found;
+  o.list.map((x: string) => {
+    found = x;
+  });
+  return found;
+}
+"#;
+
+/// A helper that loads the module a property of its options names. The key
+/// reads like the tracer's name for an array read, and is a property like any
+/// other.
+const MARKED: &str = r#"export function loadConfig(options: { configPath: string }) {
+  return require(options['\u0000array']);
+}
+"#;
+
+#[test]
+fn a_property_named_like_the_array_marker_is_a_property() {
+    let r = Repo::new(&[
+        ("framework/load.ts", MARKED),
+        (
+            "framework/load.test.ts",
+            "import { join } from 'path';\nimport { loadConfig } from './load';\nconst configPath \
+             = join(__dirname, 'fixtures/routes.ts');\nloadConfig({ '\\u0000array': configPath \
+             });\n",
+        ),
+    ]);
+    let b = r.bound(&["framework/load.ts"], LOADS);
+    println!("{b}");
+    assert!(
+        b.contains(
+            "dep framework/load.test.ts:4 require path framework/fixtures/routes.ts <- \
+             framework/load.ts:2"
+        ),
         "{b}"
     );
 }
@@ -1725,6 +1767,46 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
     );
 }
 
+/// A chain of helpers that passes repeated copies of its parameter to
+/// `path.join`: the text doubles at every hop, and the budgets that bound a
+/// binding count operations, not bytes.
+#[test]
+fn a_path_join_chain_does_not_grow_a_string_without_bound() {
+    let hops = 12;
+    let mut files: Vec<(String, String)> = vec![(
+        "lib/sink.ts".to_owned(),
+        "export function load(p: string) {\n  return require(p);\n}\n".to_owned(),
+    )];
+    for i in 1..=hops {
+        let (from, name) = if i == 1 {
+            ("./sink".to_owned(), "load".to_owned())
+        } else {
+            (format!("./dup{}", i - 1), format!("dup{}", i - 1))
+        };
+        files.push((
+            format!("lib/dup{i}.ts"),
+            format!(
+                "import path from 'path';\nimport {{ {name} as next }} from '{from}';\nexport \
+                 function dup{i}(p: string) {{\n  return next(path.join(p, p));\n}}\n"
+            ),
+        ));
+    }
+    files.push((
+        "lib/t.test.ts".to_owned(),
+        format!("import {{ dup{hops} }} from './dup{hops}';\ndup{hops}('./mods/a');\n"),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let out = Repo::new(&refs).bound(&["lib/sink.ts"], LOADS);
+    println!("{out}");
+    // Longer than a path: what the sink loads is unknown, not a spec that grows by
+    // a factor of two at every hop.
+    assert!(out.contains("dep lib/t.test.ts:2 require open"), "{out}");
+    assert!(out.len() < 4_096, "{}", out.len());
+}
+
 /// An array method hands the elements of its receiver, and what they hold, to
 /// its callback: a callback the caller supplies can change them before the
 /// helper reads them.
@@ -1809,4 +1891,65 @@ fn an_array_method_hands_its_elements_to_a_callback() {
             "{walk}"
         );
     }
+}
+
+/// More than 16 distinct handoffs of a parameter turn its handoffs and the
+/// reads through it unknown, rather than listing all of them.
+#[test]
+fn handoffs_past_the_cap_are_unknown() {
+    let build = |n: usize| {
+        let mut src = String::from("import { h } from './m';\nexport function f(p: any) {\n");
+        for _ in 0..n {
+            src.push_str("  h(p);\n");
+        }
+        src.push_str("  return p.a;\n}\n");
+        facts(&src, "handoffs.ts")
+    };
+    let at_cap = build(16);
+    assert!(
+        at_cap.contains("fn f: named returns f#0.a | changed .a(import(./m#h)@0"),
+        "{at_cap}"
+    );
+    assert!(at_cap.contains("hands #0 to [import(./m#h)@0"), "{at_cap}");
+    assert!(!at_cap.contains("and unknown code"), "{at_cap}");
+    let over = build(17);
+    assert!(
+        over.contains("fn f: named returns f#0.a | ?unknown"),
+        "{over}"
+    );
+    assert!(over.contains("hands #0 to [] and unknown code"), "{over}");
+}
+
+/// A parameter handed to many imported calls and read through many distinct
+/// properties stays linear: the handoff set saturates instead of being rebuilt
+/// for every property read.
+#[test]
+fn many_handoffs_and_property_reads_stay_linear() {
+    const N: usize = 3_000;
+    let mut src = String::from("import { h } from './m';\nexport function f(p: any) {\n");
+    for _ in 0..N {
+        src.push_str("  h(p);\n");
+    }
+    for i in 0..N {
+        src.push_str(&format!("  h(p.a{i});\n"));
+    }
+    src.push_str("  return p;\n}\n");
+    let t = std::time::Instant::now();
+    let f = facts(&src, "handoffs.ts");
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    assert!(
+        f.contains("fn f: named returns f#0 hands #0 to [] and unknown code"),
+        "{}",
+        &f[..f.len().min(500)]
+    );
+    assert!(
+        f.contains("import(./m#h)(f#0.a0 | ?unknown)"),
+        "{}",
+        &f[..f.len().min(500)]
+    );
+    assert!(
+        f.contains(&format!("import(./m#h)(f#0.a{} | ?unknown)", N - 1)),
+        "{}",
+        &f[..f.len().min(500)]
+    );
 }

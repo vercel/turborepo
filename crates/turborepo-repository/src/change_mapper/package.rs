@@ -438,13 +438,11 @@ mod tests {
                         vec![
                             DiscoveredPackage::package(
                                 Some(self.id.to_string()),
-                                PackageJson::default(),
                                 self.root
                                     .join_components(&["packages", "shared", &self.manifest]),
                             ),
                             DiscoveredPackage::package(
                                 Some(format!("child-{}", self.id)),
-                                PackageJson::default(),
                                 self.root.join_components(&[
                                     "packages",
                                     "shared",

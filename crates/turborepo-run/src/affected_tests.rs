@@ -21,6 +21,7 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_repository::{
     native_tasks::NativeCommandProgram,
     package_graph::{PackageGraph, PackageName},
+    toolchain::ProbeEnv,
 };
 use turborepo_scm::SCM;
 use turborepo_task_id::TaskId;
@@ -37,6 +38,12 @@ pub struct AffectedTestsContext<'a> {
     pub root_turbo_json: &'a AbsoluteSystemPath,
     /// The local cache directory of the run.
     pub cache_dir: &'a AbsoluteSystemPath,
+    /// The base ref configuration resolved, when set.
+    pub scm_base: Option<&'a str>,
+    /// The head ref configuration resolved, when set.
+    pub scm_head: Option<&'a str>,
+    /// Managed-tool overrides for any toolchain subprocesses selection spawns.
+    pub probe_env: &'a ProbeEnv,
 }
 
 /// A task of the run whose command a toolchain inferred.
@@ -52,6 +59,11 @@ pub struct InferredCommand<'a> {
 pub enum Narrowed {
     /// These arguments are added to the task's command, after its own.
     Args(Vec<String>),
+    /// Integration targets for shards that can use a narrower command.
+    Cargo {
+        args: Vec<String>,
+        binaries: std::collections::BTreeMap<String, Vec<String>>,
+    },
     /// No test of the task is selected: it does not run.
     Skip,
 }
@@ -127,6 +139,10 @@ fn narrow_definition(definition: &mut TaskDefinition, narrowed: Narrowed) {
     }
     match narrowed {
         Narrowed::Args(args) => definition.added_args = args,
+        Narrowed::Cargo { args, binaries } => {
+            definition.added_args = args;
+            definition.cargo_test_binaries = binaries;
+        }
         Narrowed::Skip => definition.command = Some(TaskCommandOverride::OptOut),
     }
 }

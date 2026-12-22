@@ -354,18 +354,57 @@ pub fn to_patterns(tpls: &[Tpl], prefix: Option<&str>) -> (Vec<UrlPat>, Vec<Stri
     (urls, unresolved)
 }
 
+/// How deep function-valued URL arguments are expanded, and how many expansions
+/// one [`arg_value`] call may make. Past either limit the argument is an
+/// unresolved URL, not another recursive step.
+const MAX_ARG_DEPTH: u32 = 32;
+const MAX_ARG_WORK: u32 = 256;
+const ARG_BUDGET_REASON: &str = "function-valued URL argument exceeded the static scan budget";
+
+fn unresolved_url_arg() -> Vec<Tpl> {
+    vec![vec![Piece::wild(ARG_BUDGET_REASON)]]
+}
+
+fn budget_unresolved(tpls: &[Tpl]) -> bool {
+    tpls.iter()
+        .flatten()
+        .any(|p| matches!(p, Piece::Wild { reason, .. } if reason == ARG_BUDGET_REASON))
+}
+
 pub(crate) fn arg_value(
     ev: &Eval<'_, '_>,
     f: &Rc<JsFile>,
     range: (usize, usize),
     field: Option<&str>,
 ) -> Vec<Tpl> {
+    let mut work = 0u32;
+    arg_value_limited(ev, f, range, field, 0, &mut work)
+}
+
+fn arg_value_limited(
+    ev: &Eval<'_, '_>,
+    f: &Rc<JsFile>,
+    range: (usize, usize),
+    field: Option<&str>,
+    depth: u32,
+    work: &mut u32,
+) -> Vec<Tpl> {
+    *work += 1;
+    if depth > MAX_ARG_DEPTH || *work > MAX_ARG_WORK {
+        return unresolved_url_arg();
+    }
     let (a, b) = range;
-    // A function argument (SWR infinite `getKey`): its results.
+    // A function argument (SWR infinite `getKey`): its results. Nested function
+    // values share this call's depth and work budget. Exceeding it keeps an
+    // unresolved URL instead of walking further.
     if let Some(rs) = f.function_results(a, b) {
         let mut v = Vec::new();
         for (x, y) in rs {
-            v.extend(arg_value(ev, f, (x, y), field));
+            let part = arg_value_limited(ev, f, (x, y), field, depth + 1, work);
+            if budget_unresolved(&part) || *work > MAX_ARG_WORK {
+                return unresolved_url_arg();
+            }
+            v.extend(part);
         }
         return v;
     }
@@ -740,4 +779,53 @@ fn memchr_lt(src: &[u8], from: usize) -> Option<usize> {
         .iter()
         .position(|&b| b == b'<')
         .map(|p| from + p)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::path::Path;
+
+    use turborepo_trace_lang_js::lexer::TokKind;
+
+    use super::*;
+    use crate::common::SimpleResolver;
+
+    fn fetch_arg(code: &str) -> Vec<Tpl> {
+        let resolver = SimpleResolver::default();
+        let files = Files::new(&resolver);
+        let f = files.insert(JsFile::parse(
+            Path::new("/app/x.tsx"),
+            code.as_bytes().to_vec(),
+        ));
+        let k = (0..f.toks.len())
+            .find(|&k| f.text(k) == "fetch" && f.kind(k + 1) == TokKind::LParen)
+            .expect("fetch call");
+        let c = f.closer(k + 1).expect("closer");
+        arg_value(&Eval::new(&files), &f, (k + 2, c), None)
+    }
+
+    #[test]
+    fn a_shallow_function_url_stays_known() {
+        let v = fetch_arg("fetch(() => '/api/ok');\n");
+        assert!(
+            v.iter().any(|t| {
+                t.iter()
+                    .any(|p| matches!(p, Piece::Lit(s) if s.contains("api/ok")))
+            }),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn a_deep_function_url_stays_unresolved() {
+        let mut code = String::from("fetch(");
+        for _ in 0..MAX_ARG_DEPTH + 2 {
+            code.push_str("() => ");
+        }
+        code.push_str("'/api/ok');\n");
+        let v = fetch_arg(&code);
+        assert!(budget_unresolved(&v), "{v:?}");
+        assert_eq!(v.len(), 1, "{v:?}");
+    }
 }

@@ -159,14 +159,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-channel"
-version = "1.8.0"
+name = "async-compression"
+version = "0.4.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf46fee83e5ccffc220104713af3292ff9bc7c64c7de289f66dae8e38d826833"
+checksum = "0c31224bd2c09447484a1143f2fc1d871eb405789859c8e5470a3e7f95f40a18"
 dependencies = [
- "concurrent-queue",
- "event-listener 2.5.3",
- "futures-core",
+ "compression-codecs",
+ "compression-core",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -281,7 +282,7 @@ version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "290f7f2596bd5b78a9fec8088ccd89180d7f9f55b94b0576823bbbdc72ee8311"
 dependencies = [
- "event-listener 5.4.1",
+ "event-listener",
  "event-listener-strategy",
  "pin-project-lite",
 ]
@@ -293,7 +294,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1ac0219111eb7bb7cb76d4cf2cb50c598e7ae549091d3616f9e95442c18486f"
 dependencies = [
  "async-lock",
- "event-listener 5.4.1",
+ "event-listener",
 ]
 
 [[package]]
@@ -503,26 +504,6 @@ checksum = "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195"
 dependencies = [
  "outref",
  "vsimd",
-]
-
-[[package]]
-name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags 2.13.0",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "log",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 2.1.3",
- "shlex",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -961,15 +942,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom 7.1.3",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1020,17 +992,6 @@ checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
 dependencies = [
  "chrono",
  "phf 0.12.1",
-]
-
-[[package]]
-name = "clang-sys"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
-dependencies = [
- "glob",
- "libc",
- "libloading 0.8.1",
 ]
 
 [[package]]
@@ -1109,6 +1070,23 @@ dependencies = [
  "static_assertions",
  "zmij 1.0.23",
 ]
+
+[[package]]
+name = "compression-codecs"
+version = "0.4.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367"
+dependencies = [
+ "compression-core",
+ "flate2",
+ "memchr",
+]
+
+[[package]]
+name = "compression-core"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ebdda89edc534bf8d5dd2857562633b6495557e5846552ade994b99ed13c36a"
 
 [[package]]
 name = "concurrent-queue"
@@ -1932,12 +1910,6 @@ dependencies = [
 
 [[package]]
 name = "event-listener"
-version = "2.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0206175f82b8d6bf6652ff7d71a1e27fd2e4efde587fd368662814d6ec1d9ce0"
-
-[[package]]
-name = "event-listener"
 version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13b66accf52311f30a0db42147dadea9850cb48cd070028831ae5f5d4b856ab"
@@ -1953,7 +1925,7 @@ version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
- "event-listener 5.4.1",
+ "event-listener",
  "pin-project-lite",
 ]
 
@@ -2686,25 +2658,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "globwatch"
-version = "0.1.0"
-dependencies = [
- "futures",
- "itertools 0.14.0",
- "merge-streams",
- "notify",
- "stop-token",
- "test-case",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "turbopath",
- "unicode-segmentation",
-]
-
-[[package]]
 name = "go-parse-duration"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,7 +2960,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.10",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3576,7 +3529,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libghostty-vt"
 version = "0.2.1"
-source = "git+https://github.com/uzaaft/libghostty-rs?rev=3c7766d4e5d6ce93870ad666a14c0b5a0e957360#3c7766d4e5d6ce93870ad666a14c0b5a0e957360"
+source = "git+https://github.com/uzaaft/libghostty-rs?rev=675952476a348431c333f1c9013e18cfe5e0c640#675952476a348431c333f1c9013e18cfe5e0c640"
 dependencies = [
  "bitflags 2.13.0",
  "int-enum",
@@ -3586,21 +3539,9 @@ dependencies = [
 [[package]]
 name = "libghostty-vt-sys"
 version = "0.2.1"
+source = "git+https://github.com/uzaaft/libghostty-rs?rev=675952476a348431c333f1c9013e18cfe5e0c640#675952476a348431c333f1c9013e18cfe5e0c640"
 dependencies = [
- "bindgen",
- "heck",
- "libc",
  "pkg-config",
-]
-
-[[package]]
-name = "libloading"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c571b676ddfc9a8c12f1f3d3085a7b163966a8fd8098a90640953ce5f6170161"
-dependencies = [
- "cfg-if",
- "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -3819,16 +3760,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "merge-streams"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f84f6452969abd246e7ac1fe4fe75906c76e8ec88d898df9aef37e0f3b6a7c2"
-dependencies = [
- "futures-core",
- "pin-project",
-]
-
-[[package]]
 name = "miette"
 version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4041,7 +3972,7 @@ version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85fbf1fa9f1babfe396d74bbbf52b3643770243e8f5b0b46715d4caf7f0dfc9a"
 dependencies = [
- "libloading 0.9.0",
+ "libloading",
 ]
 
 [[package]]
@@ -5146,6 +5077,7 @@ dependencies = [
  "rand 0.9.3",
  "tempfile",
  "thiserror 2.0.18",
+ "turbopath",
  "windows-sys 0.45.0",
 ]
 
@@ -6006,7 +5938,6 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -6041,7 +5972,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots 1.0.10",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -6187,7 +6118,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c665f33d38cea657d9614f766881e4d510e0eda4239891eea56b4cadcf01801b"
 dependencies = [
  "aws-lc-rs",
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -6845,18 +6775,6 @@ name = "static_assertions_next"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7beae5182595e9a8b683fa98c4317f956c9a2dec3b9716990d20023cc60c766"
-
-[[package]]
-name = "stop-token"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af91f480ee899ab2d9f8435bfdfc14d08a5754bd9d3fef1f1a1c23336aad6c8b"
-dependencies = [
- "async-channel",
- "cfg-if",
- "futures-core",
- "pin-project-lite",
-]
 
 [[package]]
 name = "str_indices"
@@ -7658,13 +7576,18 @@ version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e6559d53cc268e5031cd8429d05415bc4cb4aefc4aa5d6cc35fbf5b924a1f8"
 dependencies = [
+ "async-compression",
  "bitflags 2.13.0",
  "bytes",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "iri-string",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower 0.5.2",
  "tower-layer",
  "tower-service",
@@ -7879,6 +7802,7 @@ dependencies = [
  "flate2",
  "httpmock",
  "insta",
+ "libc",
  "libghostty-vt",
  "miette",
  "mimalloc",
@@ -7901,6 +7825,7 @@ dependencies = [
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-testkit",
  "turborepo-tool-install",
  "turborepo-trace-tasks",
  "which",
@@ -7930,6 +7855,8 @@ dependencies = [
  "tracing-subscriber",
  "turbopath",
  "turborepo-stdio",
+ "turborepo-trace-core",
+ "turborepo-trace-lang-js",
  "unrs_resolver",
  "usage-rs",
 ]
@@ -7939,10 +7866,14 @@ name = "turbo-updater"
 version = "0.1.0"
 dependencies = [
  "console 0.16.2",
+ "httpmock",
  "reqwest",
  "semver 1.0.23",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
+ "tokio",
+ "turborepo-http",
  "turborepo-repository",
  "turborepo-stdio",
  "update-informer",
@@ -7953,7 +7884,6 @@ name = "turbopath"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "biome_deserialize",
  "camino",
  "dunce",
  "fs-err",
@@ -7965,7 +7895,6 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
- "turborepo-unescape",
  "wax",
  "windows-sys 0.59.0",
 ]
@@ -7982,7 +7911,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turborepo-api-client",
- "turborepo-types",
+ "turborepo-secret",
  "turborepo-vercel-api",
  "uuid",
 ]
@@ -7999,7 +7928,6 @@ dependencies = [
  "insta",
  "reqwest",
  "rustc_version_runtime",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.8",
@@ -8009,8 +7937,8 @@ dependencies = [
  "tracing",
  "turborepo-ai-agents",
  "turborepo-ci",
- "turborepo-tls",
- "turborepo-types",
+ "turborepo-http",
+ "turborepo-secret",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "url",
@@ -8053,10 +7981,12 @@ dependencies = [
  "turborepo-ai-agents",
  "turborepo-api-client",
  "turborepo-dirs",
+ "turborepo-http",
  "turborepo-json-rewrite",
+ "turborepo-secret",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-types",
- "turborepo-ui",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "url",
@@ -8067,8 +7997,6 @@ dependencies = [
 name = "turborepo-boundaries"
 version = "0.1.0"
 dependencies = [
- "biome_deserialize",
- "biome_deserialize_macros",
  "biome_diagnostics",
  "camino",
  "dunce",
@@ -8082,13 +8010,10 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "rayon",
- "schemars",
- "serde",
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
  "tracing",
- "ts-rs",
  "turbo-trace",
  "turbopath",
  "turborepo-errors",
@@ -8097,7 +8022,8 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-stdio",
- "turborepo-ui",
+ "turborepo-style",
+ "turborepo-turbo-json",
  "unrs_resolver",
 ]
 
@@ -8112,6 +8038,7 @@ dependencies = [
  "filetime",
  "futures",
  "hmac",
+ "http",
  "httpmock",
  "insta",
  "libc",
@@ -8136,7 +8063,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-auth",
  "turborepo-log",
- "turborepo-types",
+ "turborepo-secret",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "windows-sys 0.59.0",
@@ -8166,6 +8093,7 @@ dependencies = [
  "flate2",
  "futures",
  "go-parse-duration",
+ "http",
  "humantime",
  "insta",
  "itertools 0.14.0",
@@ -8206,6 +8134,7 @@ dependencies = [
  "turborepo-download",
  "turborepo-engine",
  "turborepo-gitignore",
+ "turborepo-http",
  "turborepo-json-rewrite",
  "turborepo-log",
  "turborepo-microfrontends",
@@ -8222,11 +8151,13 @@ dependencies = [
  "turborepo-run",
  "turborepo-run-context",
  "turborepo-run-opts",
+ "turborepo-secret",
  "turborepo-setup",
  "turborepo-setup-catalog",
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tool-install",
@@ -8266,6 +8197,7 @@ dependencies = [
  "turborepo-otel",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-secret",
  "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8311,6 +8243,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "turbopath",
+ "turborepo-dirs",
  "turborepo-filewatch",
  "turborepo-repository",
  "turborepo-scm",
@@ -8343,6 +8276,7 @@ dependencies = [
 name = "turborepo-dirs"
 version = "0.1.0"
 dependencies = [
+ "camino",
  "dirs-next",
  "thiserror 2.0.18",
  "turbopath",
@@ -8360,7 +8294,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
- "turborepo-tls",
+ "turborepo-http",
  "url",
 ]
 
@@ -8391,7 +8325,6 @@ dependencies = [
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-stdio",
- "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8411,7 +8344,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "turborepo-ci",
- "turborepo-ui",
+ "turborepo-style",
 ]
 
 [[package]]
@@ -8470,19 +8403,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "turborepo-fs"
-version = "0.1.0"
-dependencies = [
- "fs-err",
- "ignore",
- "rayon",
- "tempfile",
- "test-case",
- "thiserror 2.0.18",
- "turbopath",
-]
-
-[[package]]
 name = "turborepo-ghostty"
 version = "0.1.0"
 dependencies = [
@@ -8523,10 +8443,21 @@ dependencies = [
  "serde_json",
  "test-case",
  "turbopath",
- "turborepo-lockfile-hash",
- "turborepo-lockfiles",
  "turborepo-types",
  "xxhash-rust",
+]
+
+[[package]]
+name = "turborepo-http"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-webpki",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -8651,7 +8582,6 @@ dependencies = [
  "turborepo-microfrontends",
  "turborepo-rayon-compat",
  "turborepo-repository",
- "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-unescape",
@@ -8714,7 +8644,8 @@ dependencies = [
  "tonic",
  "tracing",
  "turborepo-api-client",
- "turborepo-types",
+ "turborepo-http",
+ "turborepo-secret",
 ]
 
 [[package]]
@@ -8737,7 +8668,6 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-config",
- "turborepo-daemon",
  "turborepo-filewatch",
  "turborepo-microfrontends-config",
  "turborepo-repository",
@@ -8764,6 +8694,7 @@ dependencies = [
  "portable-pty",
  "shared_child",
  "sysinfo",
+ "tempfile",
  "test-case",
  "tokio",
  "tracing",
@@ -8788,11 +8719,15 @@ dependencies = [
 name = "turborepo-prune"
 version = "0.1.0"
 dependencies = [
+ "fs-err",
  "globwalk",
+ "ignore",
  "libc",
  "miette",
+ "rayon",
  "serde_json",
  "tempfile",
+ "test-case",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -8800,16 +8735,15 @@ dependencies = [
  "turborepo-config",
  "turborepo-engine",
  "turborepo-errors",
- "turborepo-fs",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-package-watcher",
  "turborepo-repository",
  "turborepo-setup",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-telemetry",
  "turborepo-turbo-json",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -8839,10 +8773,10 @@ dependencies = [
  "turborepo-scm",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
- "turborepo-ui",
  "webbrowser",
 ]
 
@@ -8906,6 +8840,7 @@ dependencies = [
  "turborepo-lockfiles",
  "turborepo-package-manager",
  "turborepo-rayon-compat",
+ "turborepo-task-id",
  "wax",
  "which",
  "xxhash-rust",
@@ -8922,7 +8857,6 @@ dependencies = [
  "human_format",
  "itertools 0.14.0",
  "miette",
- "petgraph 0.8.3",
  "pretty_assertions",
  "rayon",
  "reqwest",
@@ -8941,6 +8875,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-daemon",
+ "turborepo-dirs",
  "turborepo-engine",
  "turborepo-env",
  "turborepo-errors",
@@ -8960,10 +8895,12 @@ dependencies = [
  "turborepo-run-summary",
  "turborepo-scm",
  "turborepo-scope",
+ "turborepo-secret",
  "turborepo-setup",
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-access",
  "turborepo-task-filter",
  "turborepo-task-graph",
@@ -8995,6 +8932,7 @@ dependencies = [
  "turborepo-log",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
@@ -9010,8 +8948,8 @@ dependencies = [
  "turborepo-microfrontends-config",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-style",
  "turborepo-turbo-json",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -9034,8 +8972,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-log",
- "turborepo-task-executor",
- "turborepo-task-graph",
+ "turborepo-secret",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -9069,10 +9006,11 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-secret",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-task-id",
  "turborepo-types",
- "turborepo-ui",
  "url",
 ]
 
@@ -9109,13 +9047,13 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "turbopath",
  "turborepo-ci",
  "turborepo-hash",
  "turborepo-log",
  "turborepo-stdio",
- "turborepo-telemetry",
  "wax",
  "which",
 ]
@@ -9143,6 +9081,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-secret"
+version = "0.1.0"
+dependencies = [
+ "secrecy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "turborepo-setup"
 version = "0.1.0"
 dependencies = [
@@ -9166,6 +9113,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
+ "turbopath",
  "turborepo-archive",
  "turborepo-download",
  "turborepo-package-manager",
@@ -9175,6 +9123,7 @@ dependencies = [
  "turborepo-turbo-json",
  "turborepo-types",
  "url",
+ "which",
 ]
 
 [[package]]
@@ -9221,10 +9170,11 @@ dependencies = [
  "tracing",
  "turbo-updater",
  "turbopath",
+ "turborepo-dirs",
  "turborepo-platform",
  "turborepo-process",
  "turborepo-repository",
- "turborepo-ui",
+ "turborepo-style",
  "which",
 ]
 
@@ -9241,6 +9191,17 @@ dependencies = [
 [[package]]
 name = "turborepo-stdio"
 version = "0.1.0"
+
+[[package]]
+name = "turborepo-style"
+version = "0.1.0"
+dependencies = [
+ "console 0.16.2",
+ "dialoguer",
+ "indicatif",
+ "turborepo-ci",
+ "turborepo-stdio",
+]
 
 [[package]]
 name = "turborepo-task-access"
@@ -9270,7 +9231,6 @@ name = "turborepo-task-executor"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "console 0.16.2",
  "serde",
  "shell-words",
  "tempfile",
@@ -9282,6 +9242,8 @@ dependencies = [
  "turborepo-env",
  "turborepo-errors",
  "turborepo-log",
+ "turborepo-microfrontends",
+ "turborepo-microfrontends-config",
  "turborepo-process",
  "turborepo-repository",
  "turborepo-run-cache",
@@ -9315,15 +9277,12 @@ dependencies = [
 name = "turborepo-task-graph"
 version = "0.1.0"
 dependencies = [
- "console 0.16.2",
  "convert_case 0.6.0",
  "futures",
  "insta",
  "itertools 0.14.0",
  "miette",
- "petgraph 0.8.3",
  "pretty_assertions",
- "rayon",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -9363,6 +9322,7 @@ dependencies = [
  "either",
  "globwalk",
  "itertools 0.14.0",
+ "petgraph 0.8.3",
  "rayon",
  "serde",
  "serde_json",
@@ -9377,9 +9337,7 @@ dependencies = [
  "turborepo-frameworks",
  "turborepo-hash",
  "turborepo-repository",
- "turborepo-run-summary",
  "turborepo-scm",
- "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
@@ -9391,10 +9349,10 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
+ "serde_json",
  "test-case",
  "thiserror 2.0.18",
  "ts-rs",
- "turborepo-repository",
 ]
 
 [[package]]
@@ -9417,18 +9375,20 @@ dependencies = [
  "turborepo-ci",
  "turborepo-dirs",
  "turborepo-stdio",
- "turborepo-ui",
+ "turborepo-style",
  "turborepo-vercel-api",
  "url",
  "uuid",
 ]
 
 [[package]]
-name = "turborepo-tls"
+name = "turborepo-testkit"
 version = "0.1.0"
 dependencies = [
- "rustls",
- "rustls-webpki",
+ "anyhow",
+ "serde_json",
+ "tempfile",
+ "which",
 ]
 
 [[package]]
@@ -9467,6 +9427,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha1",
  "tempfile",
  "thiserror 2.0.18",
@@ -9583,6 +9544,7 @@ dependencies = [
  "oxc_resolver 11.24.3",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "serde_json",
  "smallvec",
  "tempfile",
@@ -9631,11 +9593,13 @@ dependencies = [
  "rayon",
  "rkyv",
  "rustc-hash 2.1.3",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "toml",
+ "turbopath",
  "turborepo-stdio",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
@@ -9658,7 +9622,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "tempfile",
  "toml",
+ "turbopath",
  "turborepo-trace-core",
  "turborepo-trace-frameworks",
  "turborepo-trace-lang-js",
@@ -9688,7 +9654,7 @@ dependencies = [
  "tracing-chrome",
  "tracing-subscriber",
  "turborepo-stdio",
- "turborepo-ui",
+ "turborepo-style",
 ]
 
 [[package]]
@@ -9715,7 +9681,6 @@ dependencies = [
  "tracing",
  "ts-rs",
  "turbopath",
- "turborepo-boundaries",
  "turborepo-errors",
  "turborepo-fixed-map",
  "turborepo-repository",
@@ -9733,13 +9698,13 @@ dependencies = [
  "biome_deserialize_macros",
  "globwalk",
  "schemars",
- "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.8",
  "ts-rs",
  "turbopath",
  "turborepo-errors",
+ "turborepo-secret",
  "turborepo-task-id",
  "wax",
 ]
@@ -9754,9 +9719,7 @@ dependencies = [
  "clipboard-win",
  "console 0.16.2",
  "crossterm 0.29.0",
- "dialoguer",
  "futures",
- "indicatif",
  "nix 0.26.2",
  "ratatui",
  "serde",
@@ -9771,6 +9734,7 @@ dependencies = [
  "turborepo-ghostty",
  "turborepo-log",
  "turborepo-stdio",
+ "turborepo-style",
  "turborepo-types",
  "which",
  "windows-sys 0.59.0",
@@ -9796,7 +9760,7 @@ dependencies = [
  "serde",
  "serde_json",
  "test-case",
- "turborepo-types",
+ "turborepo-secret",
  "url",
 ]
 
@@ -9827,7 +9791,6 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-config",
- "turborepo-daemon",
  "turborepo-engine",
  "turborepo-filewatch",
  "turborepo-log",
@@ -9841,6 +9804,7 @@ dependencies = [
  "turborepo-scope",
  "turborepo-shim",
  "turborepo-signals",
+ "turborepo-style",
  "turborepo-task-filter",
  "turborepo-task-id",
  "turborepo-telemetry",
@@ -9996,30 +9960,9 @@ version = "1.1.0"
 source = "git+https://github.com/nicholaslyang/update-informer.git#7a78e90e62479e022bae77ada824c9df53036f96"
 dependencies = [
  "directories",
- "reqwest",
  "semver 1.0.23",
  "serde",
  "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "ureq"
-version = "2.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74fc6b57825be3373f7054754755f03ac3a8f5d70015ccad699ba2029956f4a"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "log",
- "native-tls",
- "once_cell",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -10378,15 +10321,6 @@ dependencies = [
  "raw-window-handle",
  "url",
  "web-sys",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.10",
 ]
 
 [[package]]

@@ -55,6 +55,20 @@ pub enum NextFormatError {
     MissingResolution { key: String },
     #[error("Two snapshots of the pnpm v13 lockfile restore to the same key {key}")]
     DuplicateKey { key: String },
+    #[error(
+        "The pnpm v13 lockfile expands the peers nothing binds below its snapshots to {spent} \
+         entries, past the {limit} a document its size can hold"
+    )]
+    UnboundPeerExpansion { spent: usize, limit: usize },
+    #[error(
+        "The pnpm v13 lockfile expands the shared dependencies of {package} into {spent} snapshot \
+         entries, past the {limit} a document its size can hold"
+    )]
+    SnapshotInheritanceExpansion {
+        package: String,
+        spent: usize,
+        limit: usize,
+    },
     #[error("Pruning retained {key}, which no snapshot of the pnpm v13 lockfile restores to")]
     UnknownRetainedKey { key: String },
     #[error("Unable to write the pruned pnpm v13 lockfile: {detail}")]

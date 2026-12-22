@@ -26,8 +26,7 @@ pub enum Error {
 }
 
 /// Serializes `(key, version)` pairs in the supplied order.
-/// Repository callers provide lexicographic `(key, version)` ordering;
-/// compatibility wrappers intentionally preserve their supplied order.
+/// Repository callers provide lexicographic `(key, version)` ordering.
 pub fn canonical_builder<'a>(
     packages: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
 ) -> Result<Builder<HeapAllocator>, Error> {
@@ -55,7 +54,7 @@ pub fn canonical_builder<'a>(
 
 /// Returns the byte-compatible xxHash64 fingerprint as 16 lowercase hex chars.
 /// Input order is preserved. Repository callers provide lexicographic
-/// `(key, version)` ordering; compatibility wrappers preserve supplied order.
+/// `(key, version)` ordering.
 pub fn hash<'a>(
     packages: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
 ) -> Result<String, Error> {
@@ -93,5 +92,28 @@ mod tests {
 
         let multiple = [("key", "version"), ("zey", "version")];
         assert_eq!(hash(multiple.into_iter()).unwrap(), "6c0185544234b6dc");
+    }
+
+    #[test]
+    fn pins_an_empty_version() {
+        let one = [("key", "")];
+        assert_eq!(hash(one.into_iter()).unwrap(), "bde280722f61644a");
+    }
+
+    #[test]
+    fn preserves_the_supplied_order() {
+        let reversed = [("zey", "version"), ("key", "version")];
+        assert_eq!(hash(reversed.into_iter()).unwrap(), "26a67c9beeb0d16f");
+    }
+
+    #[test]
+    fn pins_a_long_package_list() {
+        let packages: Vec<(String, String)> = (0..100)
+            .map(|i| (format!("key{i}"), format!("version{i}")))
+            .collect();
+        let pairs = packages
+            .iter()
+            .map(|(key, version)| (key.as_str(), version.as_str()));
+        assert_eq!(hash(pairs).unwrap(), "4fd770c37194168e");
     }
 }

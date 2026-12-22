@@ -10,16 +10,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rayon::prelude::*;
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_lockfiles::{Lockfile, Package};
 
-use super::{
-    PackageName,
-    dep_splitter::{DependencySplitter, WorkspaceNameIndex, WorkspacePathIndex},
-};
+use super::dep_splitter::classify_manifests;
 use crate::{
-    package_json::{DependencyKind, PackageJson},
+    external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
+    package_json::PackageJson,
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -46,8 +45,9 @@ pub fn external_packages(
     package_manager: &PackageManager,
     root_package_json: &PackageJson,
     lockfile: &dyn Lockfile,
+    repo_files: &RepoFiles,
 ) -> Result<Vec<Package>, Error> {
-    let workspace_paths = match package_manager.get_package_jsons(repo_root) {
+    let workspace_paths = match package_manager.get_package_jsons(repo_root, repo_files) {
         Ok(paths) => paths.collect::<Vec<_>>(),
         // No configured workspaces is not an error: only the root manifest
         // contributes declarations.
@@ -58,67 +58,63 @@ pub fn external_packages(
         .into_par_iter()
         .map(|path| {
             let package_json = PackageJson::load(&path)?;
-            let directory = repo_root.anchor(path.parent().unwrap_or(repo_root))?;
-            Ok((directory, package_json))
+            let manifest_path = AnchoredSystemPathBuf::relative_path_between(repo_root, &path);
+            Ok((manifest_path, package_json))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    manifests.push((AnchoredSystemPathBuf::default(), root_package_json.clone()));
-
-    // Name-keyed manifests for `workspace:` alias resolution. Nameless
-    // manifests can't be depended on by name but still declare externals.
-    let workspaces: HashMap<PackageName, PackageJson> = manifests
-        .iter()
-        .filter_map(|(directory, package_json)| {
-            let name = if directory.as_str().is_empty() {
-                PackageName::Root
-            } else {
-                PackageName::Other(package_json.name.as_ref()?.as_inner().clone())
-            };
-            Some((name, package_json.clone()))
-        })
-        .collect();
-    let path_index = WorkspacePathIndex::from_directories(manifests.iter().filter_map(
-        |(directory, package_json)| {
-            let name = if directory.as_str().is_empty() {
-                PackageName::Root
-            } else {
-                PackageName::Other(package_json.name.as_ref()?.as_inner().clone())
-            };
-            Some((directory.as_ref(), name))
-        },
+    // The root manifest is supplied separately and is the only root package.
+    // A workspace glob that matches the repository root must not add a second
+    // entry under its own name.
+    manifests.retain(|(manifest_path, _)| {
+        manifest_path
+            .parent()
+            .is_some_and(|directory| !directory.as_str().is_empty())
+    });
+    manifests.push((
+        AnchoredSystemPathBuf::from_raw("package.json")?,
+        root_package_json.clone(),
     ));
-    let link_workspace_packages = package_manager.link_workspace_packages(repo_root);
-    let catalogs = package_manager.read_catalogs(repo_root);
-    // Built once so alias dependency lookups borrow workspace entries instead
-    // of allocating an owned `PackageName` per dependency query.
-    let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
+    let relative_paths: Vec<&AnchoredSystemPath> = manifests
+        .iter()
+        .map(|(manifest_path, _)| manifest_path.as_ref())
+        .collect();
+    let inputs: Vec<(&AnchoredSystemPath, &PackageJson)> = relative_paths
+        .iter()
+        .zip(manifests.iter())
+        .map(|(manifest_path, (_, package_json))| (*manifest_path, package_json))
+        .collect();
+    let link_workspace_packages = package_manager.link_workspace_packages(repo_root, repo_files);
+    let catalogs = package_manager.read_catalogs(repo_root, repo_files);
+    let classified = classify_manifests(
+        repo_root,
+        &inputs,
+        Some(root_package_json),
+        link_workspace_packages,
+        catalogs.as_ref(),
+    );
 
     let external_dependencies: HashMap<String, BTreeMap<String, String>> = manifests
         .iter()
-        .map(|(directory, package_json)| {
-            let workspace_dir = repo_root.resolve(directory);
-            let splitter = DependencySplitter::new(
-                repo_root,
-                &workspace_dir,
-                &workspaces,
-                link_workspace_packages,
-                &path_index,
-                &name_index,
-                catalogs.as_ref(),
-            );
-            // First declaration of a name wins, before the internal/external
-            // split, matching `javascript::external_dependencies`.
-            let mut seen = HashSet::new();
-            let mut dependencies = BTreeMap::new();
-            for (name, specifier, kind) in package_json.dependencies_with_kind() {
-                if !seen.insert(name.as_str())
-                    || matches!(kind, DependencyKind::Peer { .. })
-                    || splitter.is_internal(name, specifier).is_some()
-                {
-                    continue;
-                }
-                dependencies.insert(name.clone(), specifier.clone());
-            }
+        .zip(classified)
+        .map(|((manifest_path, _), relationships)| {
+            let directory = manifest_path
+                .parent()
+                .map(AnchoredSystemPath::to_owned)
+                .unwrap_or_default();
+            let dependencies = external_declarations(
+                relationships
+                    .iter()
+                    .map(DeclaredDependency::from_relationship),
+                PeerDeclarations::Drop,
+            )
+            .into_iter()
+            .map(|declaration| {
+                (
+                    declaration.declaration_name.to_owned(),
+                    declaration.specifier.to_owned(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
             (directory.to_unix().to_string(), dependencies)
         })
         .collect();
@@ -142,9 +138,80 @@ pub fn external_packages(
 #[cfg(test)]
 mod tests {
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_lockfiles::VltLockfile;
+    use turborepo_lockfiles::{NpmLockfile, VltLockfile};
 
     use super::*;
+
+    #[test]
+    fn optional_override_keeps_the_installed_external_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
+
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "root", "workspaces": ["packages/*"]}"#)
+            .unwrap();
+        // npm installs the optional override, not the workspace declaration it
+        // shadows, so `lib` here is the registry package the lockfile pins.
+        let app_dir = repo_root.join_components(&["packages", "app"]);
+        app_dir.create_dir_all().unwrap();
+        app_dir
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{
+                    "name": "app",
+                    "version": "1.0.0",
+                    "dependencies": { "lib": "workspace:*" },
+                    "optionalDependencies": { "lib": "npm:external-lib@^1.0.0" }
+                }"#,
+            )
+            .unwrap();
+        let lib_dir = repo_root.join_components(&["packages", "lib"]);
+        lib_dir.create_dir_all().unwrap();
+        lib_dir
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "lib", "version": "1.0.0"}"#)
+            .unwrap();
+
+        let lockfile = NpmLockfile::load(
+            br#"{
+                "name": "root",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] },
+                    "node_modules/app": { "resolved": "packages/app", "link": true },
+                    "packages/app": { "name": "app", "version": "1.0.0" },
+                    "packages/lib": { "name": "lib", "version": "1.0.0" },
+                    "node_modules/lib": {
+                        "name": "external-lib",
+                        "version": "1.2.0",
+                        "resolved": "https://registry.npmjs.org/external-lib/-/external-lib-1.2.0.tgz",
+                        "dependencies": { "transitive": "^1.0.0" }
+                    },
+                    "node_modules/transitive": {
+                        "version": "1.0.0",
+                        "resolved": "https://registry.npmjs.org/transitive/-/transitive-1.0.0.tgz"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let root_package_json =
+            PackageJson::load(&repo_root.join_component("package.json")).unwrap();
+        let packages = external_packages(
+            &repo_root,
+            &PackageManager::Npm,
+            &root_package_json,
+            &lockfile,
+            &RepoFiles::new(),
+        )
+        .unwrap();
+        let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();
+        assert_eq!(keys, vec!["node_modules/lib", "node_modules/transitive"]);
+    }
 
     #[test]
     fn vlt_catalog_default_stays_distinct_from_unnamed_catalog() {
@@ -211,6 +278,7 @@ mod tests {
             &PackageManager::Vlt,
             &root_package_json,
             &lockfile,
+            &RepoFiles::new(),
         )
         .unwrap();
         let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();

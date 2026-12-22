@@ -4,7 +4,6 @@
 //! - Env var containing current branch
 //! - Env var containing current user
 //! - Any vendor specific behavior for producing well formatted logs
-
 mod vendor_behavior;
 mod vendors;
 
@@ -33,15 +32,19 @@ const CI_ENV_VARS: &[&str] = [
 ]
 .as_slice();
 
+#[allow(clippy::disallowed_methods)]
 pub fn is_ci() -> bool {
-    *IS_CI.get_or_init(|| {
-        // We purposefully don't do `is_err()` because the Go version
-        // returns false for both an unset env variable
-        // and an env variable set to the empty string.
-        CI_ENV_VARS
-            .iter()
-            .any(|env_var| !env::var(env_var).unwrap_or_default().is_empty())
-    })
+    *IS_CI.get_or_init(|| is_ci_in(|name| env::var(name).ok()))
+}
+
+/// Whether `lookup` reports a non-empty value for any CI variable.
+///
+/// We purposefully don't distinguish unset from empty: the Go version returns
+/// false for both.
+pub fn is_ci_in(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    CI_ENV_VARS
+        .iter()
+        .any(|env_var| lookup(env_var).is_some_and(|value| !value.is_empty()))
 }
 
 impl Vendor {
@@ -51,6 +54,7 @@ impl Vendor {
     }
 
     /// Gets user from CI environment variables
+    #[allow(clippy::disallowed_methods)]
     pub fn get_user() -> Option<String> {
         let vendor = Vendor::infer();
 
@@ -59,6 +63,7 @@ impl Vendor {
             .and_then(|v| env::var(v).ok())
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn infer_inner() -> Option<&'static Vendor> {
         for env in get_vendors() {
             if let Some(eval_env) = &env.eval_env {
@@ -125,6 +130,25 @@ mod tests {
     }
 
     #[test]
+    fn is_ci_in_counts_only_a_non_empty_variable() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+
+        assert!(!is_ci_in(lookup(&[])));
+        assert!(!is_ci_in(lookup(&[("CI", "")])));
+        assert!(!is_ci_in(lookup(&[("UNRELATED", "1")])));
+        assert!(is_ci_in(lookup(&[("CI", "1")])));
+        assert!(is_ci_in(lookup(&[("BUILD_ID", "123")])));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
     fn test_info() {
         // This is purposefully *not* using test_case
         // because we don't want to run these tests in parallel

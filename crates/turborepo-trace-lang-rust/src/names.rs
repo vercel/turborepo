@@ -266,8 +266,8 @@ const TEXT_TESTS: &[&str] = &[
     "ne",
 ];
 
-/// How often the functions that hold the path are looked at before every
-/// call is taken to hand it on ([`Scan::hands_on`]).
+/// Passes over local assignments before every call is taken to hand the
+/// path on ([`Scan::hands_on`]).
 const HANDED_LOOKS: u8 = 3;
 
 /// Words that are no name of a value.
@@ -581,16 +581,43 @@ impl<'a> Scan<'a> {
                         && self.punct(open + 4, b'(')
                         && self.ident(open + 5) == Some("test")))
         };
-        let whole = all
-            || (0..n).any(|i| {
-                self.punct(i, b'#')
-                    && self.punct(i + 1, b'!')
-                    && self.punct(i + 2, b'[')
-                    && cfg_test(i + 2)
-            });
-        let mut out = vec![whole; n];
-        if whole {
+        // `#![cfg(test)]` at file level covers the crate root. The same attribute
+        // inside `mod name { ... }` covers that module only.
+        let mut opens: Vec<usize> = Vec::new();
+        let mut file_level = all;
+        let mut module_ranges: Vec<(usize, usize)> = Vec::new();
+        if !all {
+            for i in 0..n {
+                match self.toks[i].kind {
+                    TokKind::Punct(b'{') => opens.push(i),
+                    TokKind::Punct(b'}') => {
+                        opens.pop();
+                    }
+                    TokKind::Punct(b'#')
+                        if self.punct(i + 1, b'!')
+                            && self.punct(i + 2, b'[')
+                            && cfg_test(i + 2) =>
+                    {
+                        match opens.last().copied() {
+                            None => file_level = true,
+                            Some(open) if self.brace_is_module(open) => {
+                                module_ranges.push((open, self.matching(open)));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = vec![file_level; n];
+        if file_level {
             return out;
+        }
+        for (open, end) in module_ranges {
+            for slot in out.iter_mut().take(end.saturating_add(1)).skip(open) {
+                *slot = true;
+            }
         }
         let mut i = 0;
         while i < n {
@@ -639,6 +666,24 @@ impl<'a> Scan<'a> {
             i = end + 1;
         }
         out
+    }
+
+    /// Whether `{` at `open` is the body of a `mod` item, not a function or
+    /// block.
+    fn brace_is_module(&self, open: usize) -> bool {
+        let mut k = open;
+        let mut steps = 0usize;
+        while k > 0 && steps < 8 {
+            k -= 1;
+            steps += 1;
+            if self.ident(k) == Some("mod") {
+                return true;
+            }
+            if matches!(self.toks[k].kind, TokKind::Punct(b';' | b'}' | b'{')) {
+                return false;
+            }
+        }
+        false
     }
 
     fn line(&self, at: u32) -> u32 {
@@ -1471,34 +1516,33 @@ impl<'a> Scan<'a> {
             followed.sites.get(next).is_some_and(|&s| s < f.close)
         };
         let mut handed: Vec<bool> = inside.iter().map(has_site).collect();
-        // The functions that get the path as an argument: their parameters hold it.
-        let mut argument = vec![false; inside.len()];
-        // How often a function was looked at: what it holds grows with what the
-        // functions it calls return, and past a few times every call hands on.
-        let mut looked = vec![0u8; inside.len()];
+        // Only a path created inside a function can reach every caller. A path
+        // passed in and returned belongs to that call alone: its arguments are
+        // already visible to `hands_on` in the caller.
         let mut work: Vec<usize> = (0..inside.len()).filter(|&i| handed[i]).collect();
-        // The functions that have the path and a return type, by name.
         let mut returned = std::collections::HashSet::new();
         while let Some(i) = work.pop() {
-            if looked[i] > HANDED_LOOKS {
-                continue;
-            }
-            looked[i] += 1;
-            let all = looked[i] > HANDED_LOOKS;
             let name = inside[i].name.as_str();
             if inside[i].returns && returned.insert(name) {
                 for &j in callers.get(name).into_iter().flatten() {
-                    handed[j] = true;
-                    work.push(j);
+                    if !handed[j] {
+                        handed[j] = true;
+                        work.push(j);
+                    }
                 }
             }
+        }
+        // With the return sources fixed, revisit a function only if its
+        // parameters can also carry the path.
+        let mut argument = vec![false; inside.len()];
+        work.extend((0..inside.len()).filter(|&i| handed[i]));
+        while let Some(i) = work.pop() {
             let on = self.hands_on(
                 &inside[i],
                 &calls[i],
                 argument[i],
                 &returned,
                 &followed.sites,
-                all,
             );
             for name in on {
                 for &j in by_name.get(name).into_iter().flatten() {
@@ -1536,7 +1580,7 @@ impl<'a> Scan<'a> {
     /// the calls whose arguments, or whose receiver, can hold it. `calls`: the
     /// tokens of the names `f` calls. `argument`: `f` got the path as an
     /// argument, so its parameters hold it. `returned`: the functions that
-    /// return it. `all`: every call with arguments hands it on.
+    /// return it independently of their arguments.
     ///
     /// What holds the path in `f`, by name and for the whole body:
     ///
@@ -1557,7 +1601,6 @@ impl<'a> Scan<'a> {
         argument: bool,
         returned: &std::collections::HashSet<&str>,
         sites: &[usize],
-        all: bool,
     ) -> Vec<&str> {
         let with_arguments = |k: &usize| !self.punct(k + 2, b')');
         let every = || {
@@ -1567,9 +1610,6 @@ impl<'a> Scan<'a> {
                 .filter_map(|&k| self.ident(k))
                 .collect()
         };
-        if all {
-            return every();
-        }
         let (from, to) = (f.open + 1, f.close);
         // The token that closes each group of the body.
         let mut closes: Vec<usize> = (from..=to).collect();
@@ -1850,6 +1890,13 @@ impl<'a> Scan<'a> {
                     "file" if self.punct(open + 1, b')') => {
                         break (String::new(), false, open + 2);
                     }
+                    "format" => {
+                        let Some((prefix, exact)) = self.manifest_format(open) else {
+                            return PathMatch::None;
+                        };
+                        used.push(open + 1);
+                        break (prefix, exact, self.matching(open) + 1);
+                    }
                     "concat"
                         if matches!(
                             self.toks.get(open).map(|t| t.kind),
@@ -2019,6 +2066,36 @@ impl<'a> Scan<'a> {
         }
         used.extend(literals);
         Some((join(&rel, rest.trim_start_matches('/')), true, close + 1))
+    }
+
+    /// `format!("{}/fixtures/{case}", env!("CARGO_MANIFEST_DIR"))` names
+    /// `fixtures`, not the entire crate. Only consume the macro when no other
+    /// arguments or later parent steps would be hidden from the scan.
+    fn manifest_format(&self, open: usize) -> Option<(String, bool)> {
+        let arg = open + 3;
+        if !self.punct(open + 2, b',')
+            || self.ident(arg) != Some("env")
+            || !self.punct(arg + 1, b'!')
+            || !self.punct(arg + 2, b'(')
+            || self.text(arg + 3).as_deref() != Some(MANIFEST_DIR)
+            || !self.punct(arg + 4, b')')
+        {
+            return None;
+        }
+        let end = arg + 5;
+        if end + usize::from(self.punct(end, b',')) != self.matching(open) {
+            return None;
+        }
+        let text = self.text(open + 1)?;
+        let path = placeholders_to_holes(text.strip_prefix("{}/")?);
+        let Some((literal, rest)) = path.split_once(HOLE) else {
+            return Some((join("", &path), true));
+        };
+        if rest.contains("..") {
+            return None;
+        }
+        let (dirs, _) = literal.rsplit_once('/').unwrap_or(("", literal));
+        Some((join("", dirs), false))
     }
 
     /// The directories that the format string of `format!(…)` at token `i`
@@ -2387,6 +2464,21 @@ pub fn helper() {
         let (always, tests) = names_by_build(src, false);
         assert!(always.is_empty());
         assert_eq!(shapes(&tests), ["fixtures/one.json"]);
+        // An inline module's inner attribute does not hide production paths.
+        let src = r#"
+pub fn load() {
+    read("data/a.json");
+}
+mod tests {
+    #![cfg(test)]
+    fn fixture() {
+        read("fixtures/one.json");
+    }
+}
+"#;
+        let (always, tests) = names_by_build(src.as_bytes(), false);
+        assert_eq!(shapes(&always), ["data/a.json"]);
+        assert_eq!(shapes(&tests), ["fixtures/one.json"]);
         // A file without tests has nothing of theirs.
         let (always, tests) = names_by_build(br#"fn f() { read("data/a.json"); }"#, false);
         assert_eq!(shapes(&always), ["data/a.json"]);
@@ -2681,6 +2773,19 @@ fn fixtures() -> PathBuf {
     }
 
     #[test]
+    fn a_returned_argument_does_not_reach_other_calls_of_the_same_helper() {
+        let src = r#"
+fn wrap(p: PathBuf) -> PathBuf { p }
+fn fixture() -> PathBuf {
+    wrap(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+}
+fn unrelated(temp: PathBuf) { wrap(temp).ancestors(); }
+fn test() { fixture().parent(); }
+"#;
+        assert_eq!(anchored(src), ["tests"]);
+    }
+
+    #[test]
     fn only_a_function_that_is_called_with_the_path_raises_it() {
         // `place` is called next to a use of the location, with other things.
         let src = r#"
@@ -2743,9 +2848,25 @@ fn walk(dir: &Path) {
             anchored(r#"const F: &str = concat!(env!("CARGO_MANIFEST_DIR"), "-data/a.json");"#),
             [".."]
         );
+    }
+
+    #[test]
+    fn manifest_format_keeps_complete_directories_before_a_capture() {
         assert_eq!(
             anchored(r#"fn f() { format!("{}/x", env!("CARGO_MANIFEST_DIR")); }"#),
-            [""]
+            ["x"]
+        );
+        assert_eq!(
+            anchored(
+                r#"fn f() { format!("{}/../kit/fixtures/case-{id}", env!("CARGO_MANIFEST_DIR"),); }"#
+            ),
+            ["../kit/fixtures"]
+        );
+        assert_eq!(
+            anchored(
+                r#"fn f() { format!("{}/fixtures/{id}/../../other", env!("CARGO_MANIFEST_DIR")); }"#
+            ),
+            ["../.."]
         );
     }
 

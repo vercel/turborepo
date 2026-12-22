@@ -95,8 +95,8 @@ impl GroupingLayer {
     }
 }
 
-/// A buffered event from a task, replayed on [`TaskHandle::finish`].
-enum TaskEvent {
+/// A buffered item from a task, replayed on [`TaskHandle::finish`].
+enum BufferedItem {
     Log(LogEvent),
     Output {
         channel: OutputChannel,
@@ -115,7 +115,7 @@ pub struct TaskHandle {
     display_label: String,
     layer: Arc<GroupingLayer>,
     /// `None` in passthrough mode; `Some` in grouped mode.
-    buffer: Option<Vec<TaskEvent>>,
+    buffer: Option<Vec<BufferedItem>>,
 }
 
 impl TaskHandle {
@@ -123,7 +123,7 @@ impl TaskHandle {
     pub fn emit(&mut self, event: LogEvent) {
         match &mut self.buffer {
             None => self.layer.logger.emit(&event),
-            Some(buf) => buf.push(TaskEvent::Log(event)),
+            Some(buf) => buf.push(BufferedItem::Log(event)),
         }
     }
 
@@ -134,7 +134,7 @@ impl TaskHandle {
                 self.layer.logger.task_output(&self.task_id, channel, bytes);
             }
             Some(buf) => {
-                buf.push(TaskEvent::Output {
+                buf.push(BufferedItem::Output {
                     channel,
                     bytes: bytes.to_vec(),
                 });
@@ -163,8 +163,8 @@ impl TaskHandle {
 
             for event in buffer {
                 match event {
-                    TaskEvent::Log(e) => self.layer.logger.emit(&e),
-                    TaskEvent::Output { channel, bytes } => {
+                    BufferedItem::Log(e) => self.layer.logger.emit(&e),
+                    BufferedItem::Output { channel, bytes } => {
                         self.layer
                             .logger
                             .task_output(&self.task_id, channel, &bytes);

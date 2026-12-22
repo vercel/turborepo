@@ -448,6 +448,13 @@ impl<'a> Comparison<'a> {
                 });
             }
         }
+        if base.public_incomplete() || head.public_incomplete() {
+            global.push(Why::Global {
+                what: "public/ files (the public file map is incomplete, so the changed files may \
+                       answer under other URL spellings)"
+                    .to_string(),
+            });
+        }
         if base.base_path != head.base_path || base.i18n != head.i18n {
             let what = "the routing configuration (basePath, i18n or the order of rules)";
             if !global

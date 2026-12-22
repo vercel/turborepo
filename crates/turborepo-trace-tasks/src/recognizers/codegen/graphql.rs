@@ -457,3 +457,66 @@ fn require(cmd: &Command, m: &str, out: &mut TaskSpec) {
         out.tool("npm", crate::recognizers::run::package_name(m));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use turborepo_trace_frameworks::fsx;
+
+    use super::*;
+    use crate::{
+        registry::{Budget, RecognizeCx},
+        spec::TaskSpec,
+    };
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_glob_lists_a_module_once_through_a_directory_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "tt-gql-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.js"), "export {}\n").unwrap();
+        std::os::unix::fs::symlink(&sub, root.join("alias")).unwrap();
+        std::fs::write(
+            root.join("codegen.yml"),
+            "schema: \"**/*.js\"\ngenerates:\n  out.ts:\n    plugins:\n      - typescript\n",
+        )
+        .unwrap();
+        let env = BTreeMap::new();
+        let cmd = crate::shell::parse("graphql-codegen -c codegen.yml", &root, &env)
+            .commands
+            .remove(0);
+        let budget = Budget::new();
+        let cx = RecognizeCx {
+            repo_root: &root,
+            package_root: &root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &budget,
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let mut out = TaskSpec::default();
+        fsx::with_fs(&fs, || {
+            GraphqlCodegen.recognize(&cmd, &cx, &mut out);
+        });
+        let listed = out
+            .entries
+            .iter()
+            .filter(|e| e.path.extension().is_some_and(|x| x == "js"))
+            .count();
+        assert_eq!(listed, 1, "{:?}", out.entries);
+        assert!(out.memberships.iter().any(|m| m.dir == root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

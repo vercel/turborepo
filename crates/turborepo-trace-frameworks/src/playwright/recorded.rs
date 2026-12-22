@@ -223,13 +223,17 @@ pub fn load_dir(dir: &Path) -> Result<Loaded, String> {
         return Err(format!("{}: not a directory", dir.display()));
     }
     let mut files: Vec<PathBuf> = Vec::new();
-    fsx::walk_files(dir, &mut |p| {
+    let mut visit = |p: &Path| {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.ends_with(".json") && !name.starts_with('.') {
             files.push(p.to_path_buf());
         }
-    });
+    };
+    if !fsx::walk_files(dir, &mut visit) {
+        fsx::walk_real_files(dir, &mut visit);
+    }
     files.sort();
+    files.dedup();
     let mut out = Loaded::default();
     for f in files {
         let Ok(bytes) = fsx::read(&f) else {

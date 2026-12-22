@@ -17,10 +17,6 @@ include = [
   "LICENSE-APACHE",
 ]
 
-[features]
-default = ["strict"]
-strict = []          # Warnings are errors
-
 [lints]
 workspace = true
 
@@ -28,6 +24,7 @@ workspace = true
 libc = "0.2.40"
 log = "0.4.1"
 thiserror = { workspace = true }
+turbopath = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.45.0", features = [

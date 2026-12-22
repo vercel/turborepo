@@ -74,7 +74,11 @@
 //! - `--test-isolation` other than `process` (the files share one process);
 //! - a `--test-reporter` that is not built in (a module);
 //! - a preload file, or a file it imports by a relative path, that calls
-//!   `snapshot.setResolveSnapshotPath`;
+//!   `snapshot.setResolveSnapshotPath` (a test file or a helper it loads does
+//!   the same: that test is uncertain, so enforced selection cannot skip it);
+//! - a working directory or file pattern that leaves the directory of the
+//!   manifest that declares the run (a `cd ..`, a `../` pattern): the files it
+//!   runs are not keyed to that package, so the task runs whole;
 //! - an env file, a preload file or an `.npmrc` that is no regular file or
 //!   holds more than 4 MiB: it is not read;
 //! - preload files that name more files by relative paths than are followed
@@ -101,12 +105,15 @@
 
 use std::path::{Path, PathBuf};
 
+use turborepo_trace_core::UncertaintyKind;
+
 use crate::{
     Framework, ModuleResolver, fsx,
     fsx::PathFsx,
     inputs::{
-        EdgeKind, FrameworkInputs, GlobalInputs, ImplicitEdge, InputRef, InputRole, Project,
-        SnapshotPolicy, Target, TestDiscovery, TestInputs, TestPattern,
+        EdgeKind, FrameworkInputs, FrameworkUncertainty, GlobalInputs, ImplicitEdge, InputRef,
+        InputRole, MembershipSpec, Project, SnapshotPolicy, Target, TestDiscovery, TestInputs,
+        TestPattern,
     },
     pattern::glob_is_exact,
 };
@@ -765,6 +772,13 @@ pub fn script_runs(dir: &Path, text: &str) -> Vec<Run> {
             continue;
         };
         let known_cwd = cwd.is_some() && !moved;
+        // A run whose working directory or patterns leave the declaring manifest's
+        // subtree is not associated with that package's tests. Until those files are
+        // keyed to every covering run, the task runs whole.
+        if known_cwd && !run_stays_in_manifest(dir, &run) {
+            refused.push((run, true));
+            continue;
+        }
         match wrapper_env {
             Some(files) if known_cwd && !cmd.complex && !resolution && !environment_changed => {
                 run.env_files.extend(files);
@@ -789,6 +803,26 @@ pub fn script_runs(dir: &Path, text: &str) -> Vec<Run> {
         })
     });
     out
+}
+
+/// Whether `run` only names files under `dir` (the manifest that declares it).
+/// A `cd` above `dir`, an absolute pattern, or a pattern that climbs (`../`)
+/// does not.
+fn run_stays_in_manifest(dir: &Path, run: &Run) -> bool {
+    if !run.cwd.starts_with(dir) {
+        return false;
+    }
+    run.patterns
+        .iter()
+        .all(|p| pattern_stays_in(dir, &run.cwd, p))
+}
+
+fn pattern_stays_in(dir: &Path, cwd: &Path, pattern: &str) -> bool {
+    if pattern.starts_with('/') || pattern.starts_with('~') || pattern.split('/').any(|s| s == "..")
+    {
+        return false;
+    }
+    fsx::normalize(&cwd.join(pattern)).starts_with(dir)
 }
 
 /// The name of the variable a word `NAME=value` assigns.
@@ -968,7 +1002,7 @@ fn reads_only_what_is_modelled(run: &Run) -> bool {
                 String::from_utf8_lossy(b)
             }
         };
-        if text.contains("setResolveSnapshotPath") {
+        if text.contains(SNAPSHOT_RESOLVER) {
             return false;
         }
         // The files it names by a relative path.
@@ -993,6 +1027,87 @@ fn reads_only_what_is_modelled(run: &Run) -> bool {
                     if queued.insert(name.clone()) {
                         todo.push(name);
                     }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The call that moves Node's snapshot files off the default path.
+const SNAPSHOT_RESOLVER: &str = "setResolveSnapshotPath";
+
+/// Relative helpers followed from one test for a custom snapshot resolver, and
+/// the bytes read for them. Past either limit the resolver is treated as
+/// present: the snapshot path is not known.
+const MAX_SNAPSHOT_HELPERS: usize = 256;
+const MAX_SNAPSHOT_HELPER_BYTES: u64 = 2 << 20;
+
+/// Whether `test` (source `src`) or a helper it loads by a relative path calls
+/// [`SNAPSHOT_RESOLVER`]. A file that is not read, or a walk that exceeds the
+/// budget, counts as yes.
+fn custom_snapshot_resolution(test: &Path, src: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(src);
+    if text.contains(SNAPSHOT_RESOLVER) {
+        return true;
+    }
+    let mut todo = Vec::new();
+    let mut queued = std::collections::HashSet::new();
+    let dir = test.parent().unwrap_or(Path::new("/"));
+    if !enqueue_relatives(&text, dir, &mut todo, &mut queued) {
+        return true;
+    }
+    let mut bytes_read = 0u64;
+    while let Some(file) = todo.pop() {
+        let read = read_unrecorded(&file);
+        let text = match &read {
+            Unrecorded::Absent => continue,
+            Unrecorded::Refused => return true,
+            Unrecorded::Bytes(b) => {
+                bytes_read += b.len() as u64;
+                if bytes_read > MAX_SNAPSHOT_HELPER_BYTES {
+                    return true;
+                }
+                String::from_utf8_lossy(b)
+            }
+        };
+        if text.contains(SNAPSHOT_RESOLVER) {
+            return true;
+        }
+        let dir = file.parent().unwrap_or(Path::new("/"));
+        if !enqueue_relatives(&text, dir, &mut todo, &mut queued) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Queues relative paths named in `text` (as the preload walk does). `false`
+/// when the helper budget is exceeded.
+fn enqueue_relatives(
+    text: &str,
+    dir: &Path,
+    todo: &mut Vec<PathBuf>,
+    queued: &mut std::collections::HashSet<PathBuf>,
+) -> bool {
+    for quote in ['\'', '"'] {
+        for part in text.split(quote).skip(1).step_by(2) {
+            if !(part.starts_with("./") || part.starts_with("../")) || part.len() > 4096 {
+                continue;
+            }
+            let to = fsx::normalize(&dir.join(part));
+            if queued.contains(&to) {
+                continue;
+            }
+            for ext in PRELOAD_EXTENSIONS {
+                let mut name = to.clone().into_os_string();
+                name.push(ext);
+                let name = PathBuf::from(name);
+                if queued.len() >= MAX_SNAPSHOT_HELPERS {
+                    return false;
+                }
+                if queued.insert(name.clone()) {
+                    todo.push(name);
                 }
             }
         }
@@ -1211,7 +1326,7 @@ impl Framework for NodeTest {
         &self,
         project: &Project,
         test: &Path,
-        _src: &[u8],
+        src: &[u8],
         _resolver: &dyn ModuleResolver,
     ) -> TestInputs {
         let mut out = TestInputs {
@@ -1233,6 +1348,25 @@ impl Framework for NodeTest {
             });
         } else {
             out.probes.push(snapshot);
+        }
+        // A resolver in the test or a helper it loads writes snapshots somewhere
+        // the default path does not name. The test stays uncertain so enforced
+        // selection cannot skip a failing snapshot change.
+        if custom_snapshot_resolution(test, src) {
+            out.uncertainties.push(FrameworkUncertainty {
+                kind: UncertaintyKind::UnsupportedSyntax,
+                file: test.to_path_buf(),
+                line: 0,
+                field: Some("snapshot".into()),
+                detail: "custom snapshot resolver in the test or a helper it loads: snapshot path \
+                         not computed"
+                    .into(),
+            });
+            out.memberships.push(MembershipSpec {
+                dir: project.root_dir.clone(),
+                pattern: "**/*.snapshot".into(),
+                reason: "custom snapshot resolver".into(),
+            });
         }
         out
     }
@@ -1717,5 +1851,69 @@ mod tests {
         ));
         assert!(!is_default_glob("packages/math/test/*.test.js"));
         assert!(glob_is_exact(NODE_DEFAULT) && glob_is_exact(TSX_DEFAULT));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_run_that_leaves_the_manifest_directory_is_not_mapped() {
+        let dir = scratch("parent-cwd");
+        let pkg = dir.join("pkg");
+        std::fs::create_dir(&pkg).expect("created");
+        assert!(script_runs(&pkg, "cd .. && node --test").is_empty());
+        assert!(script_runs(&pkg, "node --test ../sib.test.js").is_empty());
+        assert_eq!(script_runs(&pkg, "node --test a.test.js").len(), 1);
+        let inside = script_runs(&pkg, "cd tests && node --test");
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!(inside[0].cwd.starts_with(&pkg), "{:?}", inside[0].cwd);
+        std::fs::remove_dir_all(&dir).expect("removed");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_test_local_snapshot_resolver_is_uncertain() {
+        let dir = scratch("snap-local");
+        let plain = dir.join("plain.test.js");
+        std::fs::write(
+            &plain,
+            "const test = require('node:test');\ntest('ok', () => {});\n",
+        )
+        .expect("written");
+        let local = dir.join("local.test.js");
+        std::fs::write(
+            &local,
+            "require('node:test').snapshot.setResolveSnapshotPath((p) => p + '.snap');\n",
+        )
+        .expect("written");
+        std::fs::write(
+            dir.join("helper.js"),
+            "require('node:test').snapshot.setResolveSnapshotPath((p) => p);\n",
+        )
+        .expect("written");
+        let via = dir.join("via.test.js");
+        std::fs::write(&via, "require('./helper.js');\n").expect("written");
+        let project = Project {
+            root_dir: dir.clone(),
+            discovery: TestDiscovery {
+                roots: vec![dir.clone()],
+                include: vec![TestPattern::Glob("**/*.test.js".into())],
+                glob_base: Some(dir.clone()),
+                ..TestDiscovery::default()
+            },
+            ..Project::default()
+        };
+        let resolver = crate::SimpleResolver::default();
+        let plain_in =
+            NodeTest.test_inputs(&project, &plain, &std::fs::read(&plain).unwrap(), &resolver);
+        assert!(
+            plain_in.uncertainties.is_empty(),
+            "{:?}",
+            plain_in.uncertainties
+        );
+        let local_in =
+            NodeTest.test_inputs(&project, &local, &std::fs::read(&local).unwrap(), &resolver);
+        assert!(!local_in.uncertainties.is_empty(), "{local_in:?}");
+        let via_in = NodeTest.test_inputs(&project, &via, &std::fs::read(&via).unwrap(), &resolver);
+        assert!(!via_in.uncertainties.is_empty(), "{via_in:?}");
+        std::fs::remove_dir_all(&dir).expect("removed");
     }
 }

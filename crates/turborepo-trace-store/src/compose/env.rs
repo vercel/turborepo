@@ -177,6 +177,15 @@ use crate::shard::kind;
 const MAX_VALUES: usize = 64;
 /// Maximum nesting of helper calls and variable references.
 const MAX_DEPTH: u32 = 8;
+/// Maximum evaluation steps of one use: a memoized variable keeps a chain of
+/// assignments shared by many files linear, and a shape no memoized variable
+/// covers (calls of helpers nested in helpers) gives up here, with the use's
+/// record kept, instead of spending more CPU on one file read.
+const MAX_STEPS: usize = 500_000;
+/// Maximum expressions the recovery pass of one use visits. Recovery follows
+/// helper summaries without evaluating them; repeated invocations are
+/// memoized, and this bounds the rest.
+const MAX_RECOVERY_STEPS: usize = 500_000;
 /// Stands for unknown text in an assembled path.
 const WILD: char = '\u{0}';
 
@@ -377,6 +386,39 @@ struct Bind<'a> {
     cx: Cx<'a>,
 }
 
+/// The call whose helper summary is being followed while collecting variable
+/// names, with the context its arguments were written in.
+#[derive(Clone, Copy)]
+struct NameFrame<'a> {
+    call: &'a EnvCall,
+    calls: &'a [EnvCall],
+    node: u32,
+}
+
+/// What the recovery pass of one use has collected: the variable names it has
+/// seen (each once), the helper invocations it has already expanded, and its
+/// step budget.
+#[derive(Default)]
+struct Recovery {
+    names: Vec<String>,
+    seen: HashSet<String>,
+    helpers: HashSet<u64>,
+    steps: usize,
+}
+
+impl Recovery {
+    fn push(&mut self, name: String) {
+        if self.seen.insert(name.clone()) {
+            self.names.push(name);
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        self.steps <= MAX_RECOVERY_STEPS
+    }
+}
+
 /// What a variable means by convention when the repository does not assign it.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Known {
@@ -475,12 +517,33 @@ struct Eval<'g> {
     vars: Vec<String>,
     /// One of them is declared in the hints file.
     declared: bool,
+    /// The value of a variable already evaluated, by depth: files that share an
+    /// acyclic chain of assignments would otherwise expand it once per path
+    /// through the chain.
+    memo: HashMap<String, Vec<(u32, Rc<Memo>)>>,
+    /// Evaluation steps taken, bounded by [`MAX_STEPS`].
+    steps: usize,
+    /// Evaluations that stopped at a variable already being evaluated: what
+    /// they produce depends on that, so it is not memoized.
+    cuts: usize,
+}
+
+/// The value of one variable, and what evaluating it added to the use.
+struct Memo {
+    out: Vec<Conc>,
+    /// Variables the use reads (appended to [`Eval::vars`]).
+    vars: Vec<String>,
+    /// Files with an assignment of one of them (appended to [`Eval::sites`]).
+    sites: Vec<u32>,
+    /// The variable is declared in the hints file ([`Eval::declared`]).
+    declared: bool,
 }
 
 impl<'g> Eval<'g> {
     fn alts(&mut self, alts: &[EnvAlt], cx: Cx<'_>, depth: u32) -> Result<Vec<Conc>, String> {
         let mut out: Vec<Conc> = Vec::new();
         for a in alts {
+            self.step()?;
             match a {
                 EnvAlt::Unknown(r) => return Err(format!("cannot evaluate `{r}`")),
                 EnvAlt::Term(t) => {
@@ -523,6 +586,7 @@ impl<'g> Eval<'g> {
             ext_head: false,
         }];
         for (i, p) in parts.iter().enumerate() {
+            self.step()?;
             let vals: Vec<Conc> = match p {
                 EnvPart::Lit(s) => {
                     for c in &mut acc {
@@ -627,6 +691,64 @@ impl<'g> Eval<'g> {
     /// Every value of variable `name`: what the repository assigns and
     /// declares, and "set outside the repository".
     fn variable(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
+        if self.visiting.iter().any(|v| v == name) {
+            self.cuts += 1;
+            self.step()?;
+            return Ok(self.own(name));
+        }
+        if let Some(out) = self.remembered(name, depth)? {
+            return Ok(out);
+        }
+        let (vars_at, sites_at, cuts_at) = (self.vars.len(), self.sites.len(), self.cuts);
+        let out = self.evaluate(name, depth);
+        if let Ok(v) = &out
+            && self.cuts == cuts_at
+        {
+            let memo = Rc::new(Memo {
+                out: v.clone(),
+                vars: self.vars[vars_at..].to_vec(),
+                sites: self.sites[sites_at..].to_vec(),
+                declared: self.declared,
+            });
+            self.memo
+                .entry(name.to_owned())
+                .or_default()
+                .push((depth, memo));
+        }
+        out
+    }
+
+    /// The value of `name` at `depth` that an earlier evaluation of it
+    /// produced, with the variables and files that evaluation found: a value
+    /// is the same whatever path reached it, since an evaluation that stopped
+    /// at a variable already being evaluated is not kept.
+    fn remembered(&mut self, name: &str, depth: u32) -> Result<Option<Vec<Conc>>, String> {
+        let Some(memo) = self
+            .memo
+            .get(name)
+            .and_then(|es| es.iter().find(|(d, _)| *d == depth))
+            .map(|(_, m)| Rc::clone(m))
+        else {
+            return Ok(None);
+        };
+        self.step()?;
+        for v in &memo.vars {
+            if !self.vars.iter().any(|x| x == v) {
+                self.vars.push(v.clone());
+            }
+        }
+        for &s in &memo.sites {
+            if !self.sites.contains(&s) {
+                self.sites.push(s);
+            }
+        }
+        self.declared |= memo.declared;
+        Ok(Some(memo.out.clone()))
+    }
+
+    /// The values of `name` that come from no assignment of it in the
+    /// repository.
+    fn own(&mut self, name: &str) -> Vec<Conc> {
         if !self.vars.iter().any(|v| v == name) {
             self.vars.push(name.to_owned());
         }
@@ -658,12 +780,485 @@ impl<'g> Eval<'g> {
                 });
             }
         }
-        if self.visiting.iter().any(|v| v == name) {
-            return Ok(out);
+        out
+    }
+
+    /// Charges one evaluation step to the use, and gives up when the budget is
+    /// spent: the value stays unknown, and the use's record says why.
+    fn step(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err("the value takes too many steps to evaluate".to_owned());
         }
+        Ok(())
+    }
+
+    /// The files whose assignments a use reads, following the variables an
+    /// assignment names instead of evaluating it. The budget stops evaluation.
+    /// A skipped expression still reads the assignments of the variables it
+    /// names, so an edit to one of those files must re-run the use.
+    fn assignment_files(&self, roots: &[String]) -> Vec<u32> {
+        let mut queue: Vec<String> = roots.to_vec();
+        let mut seen: HashSet<String> = queue.iter().cloned().collect();
+        let mut found: Vec<u32> = Vec::new();
+        let mut recovery = Recovery::default();
+        while let Some(name) = queue.pop() {
+            // Command lines of tasks: `X=value cmd`.
+            for t in self.tasks.get(&name).map_or(&[][..], Vec::as_slice) {
+                if let Some(d) = t.def
+                    && !found.contains(&d)
+                {
+                    found.push(d);
+                }
+            }
+            let Some(sites) = self.sets.get(&name) else {
+                continue;
+            };
+            for s in sites.iter() {
+                if !found.contains(&s.node) {
+                    found.push(s.node);
+                }
+                let mut bindings = Vec::new();
+                self.named_vars(
+                    &s.value.alts,
+                    &s.value.calls,
+                    s.node,
+                    &mut bindings,
+                    &mut recovery,
+                    0,
+                );
+                // A cross-file evaluator answers for the expressions the file's own
+                // facts cannot read: what its answer names is read too.
+                if let Some(at) = s.at
+                    && let Some(answer) = (self.oracle)(NodeId(s.node), at)
+                {
+                    for f in &answer.files {
+                        if !found.contains(&f.0) {
+                            found.push(f.0);
+                        }
+                    }
+                    let mut bindings = Vec::new();
+                    self.named_vars(&answer.alts, &[], s.node, &mut bindings, &mut recovery, 0);
+                }
+                for n in recovery.names.drain(..) {
+                    if seen.insert(n.clone()) {
+                        queue.push(n);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The variables `alts` name, with the arguments of the calls they make and
+    /// the summaries of the helpers those calls reach. `bindings` is the stack
+    /// of helper calls being expanded; its top frame names the variable an
+    /// argument passes.
+    fn named_vars<'a>(
+        &'a self,
+        alts: &'a [EnvAlt],
+        calls: &'a [EnvCall],
+        node: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) {
+        if depth > MAX_DEPTH || !out.step() {
+            return;
+        }
+        for a in alts {
+            let EnvAlt::Term(t) = a else { continue };
+            for p in &t.parts {
+                match p {
+                    EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
+                    // In a helper summary: the variable the call's argument `i` names.
+                    EnvPart::Var(EnvName::Arg(i)) => {
+                        self.arg_name_vars(*i, bindings, out, depth + 1);
+                    }
+                    // In a helper summary: argument `i`'s value, forwarded.
+                    EnvPart::Arg(i) | EnvPart::ArgCall(i) => {
+                        self.arg_value_vars(*i, bindings, out, depth + 1);
+                    }
+                    EnvPart::Call(i) => {
+                        self.call_vars(*i, calls, node, bindings, out, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The variable names the value of argument `i` assembles, in a helper
+    /// summary whose invocation is the top binding frame.
+    fn arg_name_vars<'a>(
+        &'a self,
+        i: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) {
+        let Some(frame) = bindings.pop() else {
+            return;
+        };
+        if let Some(arg) = frame.call.args.get(i as usize) {
+            let names = self.name_values(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            for name in names {
+                out.push(name);
+            }
+            if let Some(returns) = &arg.returns {
+                let names =
+                    self.name_values(returns, frame.calls, frame.node, bindings, out, depth);
+                for name in names {
+                    out.push(name);
+                }
+            }
+        }
+        bindings.push(frame);
+    }
+
+    /// The literal variable names argument `i` can assemble, in a helper
+    /// summary whose invocation is the top binding frame.
+    fn arg_name_values<'a>(
+        &'a self,
+        i: u32,
+        returns: bool,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) -> Vec<String> {
+        let Some(frame) = bindings.pop() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        if let Some(arg) = frame.call.args.get(i as usize) {
+            if returns {
+                if let Some(r) = &arg.returns {
+                    names = self.name_values(r, frame.calls, frame.node, bindings, out, depth);
+                }
+            } else {
+                names = self.name_values(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            }
+        }
+        bindings.push(frame);
+        names
+    }
+
+    /// The variables the value of argument `i` reads, in a helper summary
+    /// whose invocation is the top binding frame.
+    fn arg_value_vars<'a>(
+        &'a self,
+        i: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) {
+        let Some(frame) = bindings.pop() else {
+            return;
+        };
+        if let Some(arg) = frame.call.args.get(i as usize) {
+            self.named_vars(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            if let Some(returns) = &arg.returns {
+                self.named_vars(returns, frame.calls, frame.node, bindings, out, depth);
+            }
+        }
+        bindings.push(frame);
+    }
+
+    /// The variables a call's arguments and its helper summary read.
+    fn call_vars<'a>(
+        &'a self,
+        i: u32,
+        calls: &'a [EnvCall],
+        node: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) {
+        if depth > MAX_DEPTH || !out.step() {
+            return;
+        }
+        let Some(call) = calls.get(i as usize) else {
+            return;
+        };
+        for arg in &call.args {
+            self.named_vars(&arg.value, calls, node, bindings, out, depth);
+            if let Some(returns) = &arg.returns {
+                self.named_vars(returns, calls, node, bindings, out, depth);
+            }
+        }
+        for e in GraphView::out_edges(self.g, NodeId(node)) {
+            if e.specifier == Some(call.module.as_str())
+                && let Some(target) = e.to
+                && GraphView::lang(self.g, target) == Some("js")
+                && let Some(helper) = self.helpers.get(&(target.0, call.export.as_str()))
+            {
+                let key = self.helper_key(target.0, call, calls, bindings, depth);
+                if !out.helpers.insert(key) {
+                    continue;
+                }
+                bindings.push(NameFrame { call, calls, node });
+                self.named_vars(&helper.alts, &helper.calls, target.0, bindings, out, depth);
+                bindings.pop();
+            }
+        }
+    }
+
+    /// The literal variable names an expression can assemble, for a name read
+    /// from the environment (`process.env[arg]`). Literal parts and the values
+    /// of forwarded arguments concatenate, so `'CHAIN_' + key` with `key =
+    /// 'INDEP'` names `CHAIN_INDEP`; variables the expression reads are
+    /// collected in `out`.
+    fn name_values<'a>(
+        &'a self,
+        alts: &'a [EnvAlt],
+        calls: &'a [EnvCall],
+        node: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) -> Vec<String> {
+        if depth > MAX_DEPTH || !out.step() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = Vec::new();
+        for a in alts {
+            let EnvAlt::Term(t) = a else { continue };
+            if !matches!(t.base, EnvBase::Str) {
+                // An anchored path is not an environment variable name; keep the
+                // variables it reads.
+                self.named_vars(
+                    std::slice::from_ref(a),
+                    calls,
+                    node,
+                    bindings,
+                    out,
+                    depth + 1,
+                );
+                continue;
+            }
+            let mut acc = vec![String::new()];
+            let mut literal = true;
+            for part in &t.parts {
+                let values: Vec<String> = match part {
+                    EnvPart::Lit(s) => vec![s.clone()],
+                    EnvPart::Wild => {
+                        literal = false;
+                        break;
+                    }
+                    EnvPart::Arg(i) => self.arg_name_values(*i, false, bindings, out, depth + 1),
+                    EnvPart::ArgCall(i) => self.arg_name_values(*i, true, bindings, out, depth + 1),
+                    EnvPart::Var(EnvName::Arg(i)) => {
+                        self.arg_name_values(*i, false, bindings, out, depth + 1)
+                    }
+                    EnvPart::Var(EnvName::Name(n)) => {
+                        out.push(n.clone());
+                        literal = false;
+                        break;
+                    }
+                    EnvPart::Call(i) => {
+                        self.call_vars(*i, calls, node, bindings, out, depth + 1);
+                        literal = false;
+                        break;
+                    }
+                };
+                if values.is_empty() {
+                    literal = false;
+                    break;
+                }
+                let mut next: Vec<String> = Vec::new();
+                'combine: for prefix in &acc {
+                    for value in &values {
+                        let mut joined = prefix.clone();
+                        joined.push_str(value);
+                        if !next.contains(&joined) {
+                            next.push(joined);
+                            if next.len() > MAX_VALUES {
+                                break 'combine;
+                            }
+                        }
+                    }
+                }
+                if next.len() > MAX_VALUES {
+                    literal = false;
+                    break;
+                }
+                acc = next;
+            }
+            if literal {
+                for name in acc {
+                    if !name.is_empty() && !names.contains(&name) {
+                        names.push(name);
+                        if names.len() >= MAX_VALUES {
+                            return names;
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// A fingerprint of a helper invocation: the helper and its arguments after
+    /// forwarded arguments are resolved through `bindings`. Two invocations
+    /// with the same fingerprint collect the same variable names.
+    fn helper_key<'a>(
+        &'a self,
+        target: u32,
+        call: &'a EnvCall,
+        calls: &'a [EnvCall],
+        bindings: &[NameFrame<'a>],
+        depth: u32,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        target.hash(&mut h);
+        call.module.hash(&mut h);
+        call.export.hash(&mut h);
+        call.args.len().hash(&mut h);
+        for arg in &call.args {
+            self.hash_value(&arg.value, calls, bindings, &mut h, 0);
+            match &arg.returns {
+                Some(returns) => {
+                    1u8.hash(&mut h);
+                    self.hash_value(returns, calls, bindings, &mut h, 0);
+                }
+                None => 0u8.hash(&mut h),
+            }
+        }
+        depth.hash(&mut h);
+        h.finish()
+    }
+
+    fn hash_value<'a>(
+        &'a self,
+        alts: &'a [EnvAlt],
+        calls: &'a [EnvCall],
+        bindings: &[NameFrame<'a>],
+        h: &mut impl std::hash::Hasher,
+        depth: u32,
+    ) {
+        use std::hash::Hash;
+        if depth > MAX_DEPTH {
+            255u8.hash(h);
+            return;
+        }
+        alts.len().hash(h);
+        for a in alts {
+            match a {
+                EnvAlt::Unknown(reason) => {
+                    0u8.hash(h);
+                    reason.hash(h);
+                }
+                EnvAlt::Term(t) => {
+                    1u8.hash(h);
+                    t.base.hash(h);
+                    t.parts.len().hash(h);
+                    for p in &t.parts {
+                        match p {
+                            EnvPart::Lit(s) => {
+                                0u8.hash(h);
+                                s.hash(h);
+                            }
+                            EnvPart::Wild => 1u8.hash(h),
+                            EnvPart::Var(EnvName::Name(n)) => {
+                                2u8.hash(h);
+                                n.hash(h);
+                            }
+                            EnvPart::Var(EnvName::Arg(k)) => {
+                                3u8.hash(h);
+                                self.hash_frame_arg(*k, false, bindings, h, depth + 1);
+                            }
+                            EnvPart::Arg(k) => {
+                                4u8.hash(h);
+                                self.hash_frame_arg(*k, false, bindings, h, depth + 1);
+                            }
+                            EnvPart::ArgCall(k) => {
+                                5u8.hash(h);
+                                self.hash_frame_arg(*k, true, bindings, h, depth + 1);
+                            }
+                            EnvPart::Call(k) => {
+                                6u8.hash(h);
+                                match calls.get(*k as usize) {
+                                    Some(call) => {
+                                        call.module.hash(h);
+                                        call.export.hash(h);
+                                        call.args.len().hash(h);
+                                        for arg in &call.args {
+                                            self.hash_value(
+                                                &arg.value,
+                                                calls,
+                                                bindings,
+                                                h,
+                                                depth + 1,
+                                            );
+                                            match &arg.returns {
+                                                Some(r) => {
+                                                    1u8.hash(h);
+                                                    self.hash_value(
+                                                        r,
+                                                        calls,
+                                                        bindings,
+                                                        h,
+                                                        depth + 1,
+                                                    );
+                                                }
+                                                None => 0u8.hash(h),
+                                            }
+                                        }
+                                    }
+                                    None => 7u8.hash(h),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn hash_frame_arg<'a>(
+        &'a self,
+        k: u32,
+        returns: bool,
+        bindings: &[NameFrame<'a>],
+        h: &mut impl std::hash::Hasher,
+        depth: u32,
+    ) {
+        use std::hash::Hash;
+        let Some(frame) = bindings.last() else {
+            0u8.hash(h);
+            return;
+        };
+        let Some(arg) = frame.call.args.get(k as usize) else {
+            0u8.hash(h);
+            return;
+        };
+        if returns {
+            match &arg.returns {
+                Some(r) => {
+                    1u8.hash(h);
+                    self.hash_value(r, frame.calls, &bindings[..bindings.len() - 1], h, depth);
+                }
+                None => 0u8.hash(h),
+            }
+        } else {
+            self.hash_value(
+                &arg.value,
+                frame.calls,
+                &bindings[..bindings.len() - 1],
+                h,
+                depth,
+            );
+        }
+    }
+
+    /// [`Eval::variable`] without the memo.
+    fn evaluate(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
+        let mut out = self.own(name);
         let mut failed = None;
         // Command lines of tasks: `X=value cmd`.
         for t in self.tasks.get(name).map_or(&[][..], Vec::as_slice) {
+            self.step()?;
             if let Some(d) = t.def
                 && !self.sites.contains(&d)
             {
@@ -711,9 +1306,20 @@ impl<'g> Eval<'g> {
             };
         };
         self.visiting.push(name.to_owned());
+        // The budget bounds evaluation, not the record of the files that assign the
+        // variable: a site past it still gives the use a config input, and only the
+        // value stays unknown.
+        let mut spent = false;
         for s in sites.iter() {
             if !self.sites.contains(&s.node) {
                 self.sites.push(s.node);
+            }
+            if !spent && let Err(e) = self.step() {
+                failed.get_or_insert(e);
+                spent = true;
+            }
+            if spent {
+                continue;
             }
             let cx = Cx {
                 node: s.node,
@@ -789,6 +1395,7 @@ impl<'g> Eval<'g> {
         }
         let mut out = Vec::new();
         for t in targets {
+            self.step()?;
             let Some(helper) = self.helpers.get(&(t, call.export.as_str())) else {
                 return Err(format!(
                     "call {}#{}: not an environment helper in {}",
@@ -960,62 +1567,95 @@ fn normalize(dir: &str, text: &str) -> Option<Result<String, String>> {
     Some(Ok(parts.join("/")))
 }
 
+/// The repository paths that `text`, an absolute path the code writes out,
+/// names for a reference that loads a module (`module`) or reads a file: the
+/// repository seen from another place
+/// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), each reading that the
+/// walked files have. A reading that starts with unknown text names nothing
+/// (the mount point itself), and neither does one whose known part is no file
+/// or directory of the tree (`walked`, sorted): the layer is made again for a
+/// tree that has it.
+///
+/// `Err` for a value whose name is open: a pattern, or a path too long to read
+/// in full ([`turborepo_trace_core::fs::ElsewhereReadings::truncated`]). The
+/// caller keeps the reference's uncertainty on an `Err`, where a partial
+/// enumeration reported as [`Target::Nothing`] would resolve it away.
+fn absolute_targets(
+    text: &str,
+    module: bool,
+    walked: &[&str],
+    truncated: &mut bool,
+) -> Result<Vec<Target>, String> {
+    let literal = text.replace(WILD, "");
+    if is_glob(&literal) {
+        return Err(format!("glob characters in `{literal}`"));
+    }
+    let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
+    if seen.truncated {
+        *truncated = true;
+        return Err(format!(
+            "`{literal}` is too long to read as the repository seen from another place"
+        ));
+    }
+    let mut out = Vec::new();
+    for e in seen.readings {
+        let known: Vec<&str> = e.rel.split('/').take_while(|c| !c.contains(WILD)).collect();
+        if known.is_empty() {
+            continue;
+        }
+        let known = known.join("/");
+        let below = format!("{known}/");
+        let at = walked.partition_point(|f| *f < known.as_str());
+        // A module path may name the file with an extension added.
+        let with_extension = module && known == e.rel;
+        let in_tree = walked[at..]
+            .iter()
+            .take_while(|f| f.starts_with(known.as_str()))
+            .any(|f| {
+                *f == known
+                    || f.starts_with(below.as_str())
+                    || (with_extension && f[known.len()..].starts_with('.'))
+            });
+        if !in_tree {
+            continue;
+        }
+        match normalize("", &e.rel) {
+            None => {}
+            Some(Err(e)) => return Err(e),
+            Some(Ok(p)) if is_glob(&p) => out.push(Target::Glob(p)),
+            Some(Ok(p)) => out.push(Target::Exact(p)),
+        }
+    }
+    if out.is_empty() {
+        out.push(Target::Nothing);
+    }
+    Ok(out)
+}
+
 impl Graph {
     /// What the evaluated value `c` names for a reference of `kind`: one
     /// target, or for a value that is an absolute path every file of the
-    /// repository that its trailing components name. The code that sets the
+    /// repository that its trailing components name
+    /// ([`absolute_targets`]). The code that sets the
     /// variable writes the path of the place it runs at (`process.env.DATA
     /// = '/app/data/x.json'`), and the tree does not say where that is: the
     /// repository seen from another place
     /// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), the same wherever
-    /// the checkout is. A reading that starts with unknown text names
-    /// nothing (the mount point itself), and neither does one whose known
-    /// part is no file or directory of the tree (`walked`, sorted): the
-    /// layer is made again for a tree that has it.
-    fn env_targets(&self, c: &Conc, module: bool, walked: &[&str]) -> Result<Vec<Target>, String> {
+    /// the checkout is.
+    fn env_targets(
+        &self,
+        c: &Conc,
+        module: bool,
+        walked: &[&str],
+        truncated: &mut bool,
+    ) -> Result<Vec<Target>, String> {
         let text = c.text.strip_prefix("file://").unwrap_or(&c.text);
         let absolute =
             !c.outside && matches!(c.base, CBase::Str | CBase::Cwd) && text.starts_with('/');
         if !absolute {
             return Ok(vec![self.env_target(c, module)?]);
         }
-        let literal = text.replace(WILD, "");
-        if is_glob(&literal) {
-            return Err(format!("glob characters in `{literal}`"));
-        }
-        let mut out = Vec::new();
-        for e in turborepo_trace_core::fs::seen_from_elsewhere(None, text) {
-            let known: Vec<&str> = e.rel.split('/').take_while(|c| !c.contains(WILD)).collect();
-            if known.is_empty() {
-                continue;
-            }
-            let known = known.join("/");
-            let below = format!("{known}/");
-            let at = walked.partition_point(|f| *f < known.as_str());
-            // A module path may name the file with an extension added.
-            let with_extension = module && known == e.rel;
-            let in_tree = walked[at..]
-                .iter()
-                .take_while(|f| f.starts_with(known.as_str()))
-                .any(|f| {
-                    *f == known
-                        || f.starts_with(below.as_str())
-                        || (with_extension && f[known.len()..].starts_with('.'))
-                });
-            if !in_tree {
-                continue;
-            }
-            match normalize("", &e.rel) {
-                None => {}
-                Some(Err(e)) => return Err(e),
-                Some(Ok(p)) if is_glob(&p) => out.push(Target::Glob(p)),
-                Some(Ok(p)) => out.push(Target::Exact(p)),
-            }
-        }
-        if out.is_empty() {
-            out.push(Target::Nothing);
-        }
-        Ok(out)
+        absolute_targets(text, module, walked, truncated)
     }
 
     /// What the evaluated value `c` names for a reference of `kind` (a value
@@ -1498,6 +2138,9 @@ impl Graph {
                 sites: Vec::new(),
                 vars: Vec::new(),
                 declared: false,
+                memo: HashMap::new(),
+                steps: 0,
+                cuts: 0,
             };
             let cx = Cx {
                 node: u.node,
@@ -1507,6 +2150,7 @@ impl Graph {
             let module = is_module_kind(u.kind);
             let mut res = Resolution::default();
             let mut values: Vec<String> = Vec::new();
+            let mut truncated = false;
             let outcome: Result<(), String> = (|| {
                 if walked_buf.is_none() {
                     return Err("the snapshot has no file list".to_owned());
@@ -1520,7 +2164,7 @@ impl Graph {
                     ));
                 }
                 for c in &concs {
-                    for target in self.env_targets(c, module, &walked)? {
+                    for target in self.env_targets(c, module, &walked, &mut truncated)? {
                         if report.is_some() {
                             values.push(format!("{target:?}"));
                         }
@@ -1566,6 +2210,32 @@ impl Graph {
             for &s in &ev.sites {
                 if s != u.node {
                     patch.input(from, self.path_of(s as usize));
+                }
+            }
+            // A budget spent before the walk finished leaves the assignments the use
+            // reads unknown, so the files whose assignment the walk never reached are
+            // inputs too, starting from the variables of the use's own expression.
+            if ev.steps > MAX_STEPS {
+                let mut roots = ev.vars.clone();
+                let mut bindings = Vec::new();
+                let mut recovery = Recovery::default();
+                ev.named_vars(
+                    &u.value.alts,
+                    &u.value.calls,
+                    u.node,
+                    &mut bindings,
+                    &mut recovery,
+                    0,
+                );
+                for name in recovery.names {
+                    if !roots.contains(&name) {
+                        roots.push(name);
+                    }
+                }
+                for s in ev.assignment_files(&roots) {
+                    if s != u.node && !ev.sites.contains(&s) {
+                        patch.input(from, self.path_of(s as usize));
+                    }
                 }
             }
             // The records of the use: resolved ones go; one that stays and is fed by the
@@ -1619,6 +2289,20 @@ impl Graph {
                         patch.drop_uncertainty(from, kind, line, span);
                     }
                     stats.resolved += 1;
+                }
+                Err(reason) if truncated => {
+                    for (kind, line, span, detail, effect) in records {
+                        patch.drop_uncertainty(from, kind, line, span);
+                        patch.add_uncertainty_from(
+                            from,
+                            q::UncertaintyKind::PatternTooBroad,
+                            line,
+                            &format!("{detail}; {reason}"),
+                            effect,
+                            q::Origin::Unknown,
+                        );
+                    }
+                    stats.kept += 1;
                 }
                 Err(reason) if env_fed(&u.value.alts, cx, &helpers, self) => {
                     for (kind, line, span, detail, effect) in records {
@@ -1734,6 +2418,40 @@ mod tests {
             split_glob("a/b/**/x.json"),
             ("a/b".to_owned(), "**/x.json".to_owned())
         );
+    }
+
+    #[test]
+    fn an_absolute_value_of_an_unreadable_length_is_open_not_nothing() {
+        let walked = ["data/x.json", "packages/lib/index.js"];
+        // A reading whose known part is in the tree names it.
+        let mut truncated = false;
+        assert_eq!(
+            absolute_targets("/app/data/x.json", false, &walked, &mut truncated),
+            Ok(vec![Target::Exact("data/x.json".to_owned())])
+        );
+        assert!(!truncated);
+        // None in the tree: the value names nothing there, as before.
+        assert_eq!(
+            absolute_targets("/app/data/missing.json", false, &walked, &mut truncated),
+            Ok(vec![Target::Nothing])
+        );
+        assert!(!truncated);
+        // Past the budget the enumeration is incomplete: an error the caller keeps the
+        // reference's record for, never a resolved Nothing.
+        let long = format!("/{}/data/x.json", vec!["a"; 200].join("/"));
+        let got = absolute_targets(&long, true, &walked, &mut truncated);
+        assert!(got.is_err(), "{got:?}");
+        assert!(truncated);
+        assert!(!got.as_ref().unwrap_err().contains("glob"), "{got:?}");
+        // Exactly the budget is still read: 64 components, none of which the tree has.
+        let deep = format!("/{}/x.json", vec!["a"; 63].join("/"));
+        let mut deep_truncated = false;
+        assert_eq!(
+            absolute_targets(&deep, true, &walked, &mut deep_truncated),
+            Ok(vec![Target::Nothing]),
+            "the deep reading names no file of the tree"
+        );
+        assert!(!deep_truncated);
     }
 
     #[test]

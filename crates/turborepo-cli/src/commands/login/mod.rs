@@ -3,11 +3,11 @@ mod manual;
 use manual::login_manual;
 use turborepo_api_client::APIClient;
 use turborepo_auth::{
-    AuthTokens, LoginOptions, TURBO_AUTH_FILE, TURBO_TOKEN_DIR, Token, TokenSet,
-    login as auth_login, sso_login as auth_sso_login,
+    AuthPaths, AuthTokens, LoginOptions, Token, TokenSet, login as auth_login,
+    sso_login as auth_sso_login,
 };
+use turborepo_secret::SecretString;
 use turborepo_telemetry::events::command::{CommandEventBuilder, LoginMethod};
-use turborepo_types::SecretString;
 
 use crate::commands::CommandBase;
 
@@ -81,7 +81,7 @@ async fn sso_login(base: &mut CommandBase, sso_team: &str, force: bool) -> Resul
         return Ok(());
     }
 
-    write_token(base, token, token_set.as_ref())
+    write_token(token, token_set.as_ref())
 }
 
 async fn login_no_sso(base: &mut CommandBase, force: bool) -> Result<(), Error> {
@@ -110,7 +110,7 @@ async fn login_no_sso(base: &mut CommandBase, force: bool) -> Result<(), Error> 
         return Ok(());
     }
 
-    write_token(base, token, token_set.as_ref())
+    write_token(token, token_set.as_ref())
 }
 
 struct LoginTelemetry<'a> {
@@ -137,19 +137,15 @@ impl<'a> Drop for LoginTelemetry<'a> {
     }
 }
 
-fn write_token(
-    base: &CommandBase,
-    token: Token,
-    token_set: Option<&TokenSet>,
-) -> Result<(), Error> {
-    let global_config_path = base.global_config_path()?;
-    let Some(config_dir) =
-        turborepo_dirs::config_dir().map_err(|_| crate::config::Error::NoGlobalConfigPath)?
+fn write_token(token: Token, token_set: Option<&TokenSet>) -> Result<(), Error> {
+    let paths =
+        AuthPaths::from_environment().map_err(|_| crate::config::Error::NoGlobalConfigPath)?;
+    let (Some(global_config_path), Some(turbo_auth_path)) =
+        (paths.turbo_config_path(), paths.turbo_auth_path())
     else {
         return Err(crate::config::Error::NoGlobalConfigPath.into());
     };
-    let turbo_auth_path = config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-    write_token_to_paths(&global_config_path, &turbo_auth_path, token, token_set)
+    write_token_to_paths(global_config_path, turbo_auth_path, token, token_set)
 }
 
 fn write_token_to_paths(
@@ -201,24 +197,16 @@ mod tests {
 
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_run_opts::Opts;
-    use turborepo_ui::ColorConfig;
+    use turborepo_auth::AuthDirs;
 
     use super::*;
     use crate::config::TurborepoConfigBuilder;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn create_command_base(repo_root: AbsoluteSystemPathBuf) -> CommandBase {
-        let config = TurborepoConfigBuilder::new(&repo_root).build().unwrap();
-        let opts = Opts::new(&repo_root, &Default::default(), &Default::default(), config).unwrap();
-
-        CommandBase::from_opts(opts, repo_root, "test-version", ColorConfig::new(false))
-    }
-
     #[test]
     fn login_persistence_uses_completed_flow_origin_not_token_prefix() {
-        use turborepo_types::Credential;
+        use turborepo_secret::Credential;
         for secret in ["synthetic-legacy-sentinel", "vca_synthetic-oauth-sentinel"] {
             for vercel_flow in [false, true] {
                 let tmp = tempdir().unwrap();
@@ -295,27 +283,25 @@ mod tests {
     }
 
     #[test]
-    fn write_token_clears_stale_turbo_auth_for_manual_tokens() {
+    #[allow(clippy::disallowed_methods)]
+    fn write_token_uses_the_shared_token_paths() {
         let _lock = ENV_LOCK.lock().expect("env lock poisoned");
-        let repo_root = tempdir().expect("failed to create repo tempdir");
         let config_root = tempdir().expect("failed to create config tempdir");
-        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root.path().to_path_buf())
-            .expect("failed to create repo path");
         let config_root = AbsoluteSystemPathBuf::try_from(config_root.path().to_path_buf())
             .expect("failed to create config path");
 
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents("{}")
-            .expect("failed to write turbo.json");
-        repo_root
-            .join_component("package.json")
-            .create_with_contents("{}")
-            .expect("failed to write package.json");
+        let paths = AuthPaths::from_dirs(AuthDirs {
+            turbo: Some(&config_root),
+            ..AuthDirs::default()
+        });
+        let turbo_auth_path = paths.turbo_auth_path().expect("turbo auth path").to_owned();
+        let global_config_path = paths
+            .turbo_config_path()
+            .expect("turbo config path")
+            .to_owned();
 
-        let turbo_auth_path = config_root.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
         AuthTokens {
-            token: Some(turborepo_types::Credential::saved_vercel(
+            token: Some(turborepo_secret::Credential::saved_vercel(
                 "vca_stale_token".into(),
             )),
             refresh_token: Some(SecretString::new("stale_refresh_token".to_owned())),
@@ -328,13 +314,11 @@ mod tests {
             env::set_var("TURBO_CONFIG_DIR_PATH", config_root.as_path());
         }
 
-        let base = create_command_base(repo_root);
-        write_token(&base, Token::new("manual_token".to_owned()), None)
+        write_token(Token::new("manual_token".to_owned()), None)
             .expect("failed to write manual token");
 
-        let global_config_path = config_root.join_components(&[TURBO_TOKEN_DIR, "config.json"]);
         let written_token = Token::from_file(&global_config_path)
-            .expect("manual token should be written to config.json");
+            .expect("manual token should be written to the turbo config file");
         assert_eq!(written_token.into_inner().expose(), "manual_token");
 
         let auth_tokens = Token::from_auth_file(&turbo_auth_path)

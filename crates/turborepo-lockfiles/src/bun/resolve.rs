@@ -2,6 +2,14 @@ use semver::{Version, VersionReq};
 
 use super::{BunLockfile, PackageEntry, PackageIdent, PackageKey, PossibleKeyIter, VersionSpec};
 
+/// Marks a specifier that names a lockfile key.
+///
+/// `all_dependencies` emits one for every dependency it resolved inside a
+/// specific installation, so `resolve_package` returns that exact entry instead
+/// of searching by version and landing on a sibling installation of the same
+/// ident. No package manifest can declare a specifier in this form.
+pub(super) const LOCKFILE_KEY_SPEC_PREFIX: &str = "lockfile-key:";
+
 impl BunLockfile {
     fn process_package_entry(
         &self,
@@ -22,31 +30,44 @@ impl BunLockfile {
             let override_ident = format!("{name}@{override_version}");
             if let Some((_override_key, override_entry)) = self.index.get_by_ident(&override_ident)
             {
-                let mut pkg_version = override_entry.version().to_string();
-                if let Some(patch) = self.data.patched_dependencies.get(&override_entry.ident) {
-                    pkg_version.push('+');
-                    pkg_version.push_str(patch);
-                }
-                return Ok(Some(crate::Package {
-                    key: override_entry.ident.to_string(),
-                    version: pkg_version,
-                }));
+                return Ok(Some(self.package_for_entry(override_entry)));
             }
         }
 
-        // Return the package with its version (and patch if applicable).
-        // The `+<patch path>` suffix is for cache identity only: it is not
-        // SemVer, so `find_matching_version` matches ranges against
-        // `entry.version()` rather than this string.
+        Ok(Some(self.package_for_entry(entry)))
+    }
+
+    /// The package a lockfile entry resolves to.
+    ///
+    /// The `+<patch path>` suffix is for cache identity only: it is not SemVer,
+    /// so `find_matching_version` matches ranges against `entry.version()`
+    /// rather than this string.
+    fn package_for_entry(&self, entry: &PackageEntry) -> crate::Package {
         let mut version = entry.version().to_string();
         if let Some(patch) = self.data.patched_dependencies.get(&entry.ident) {
             version.push('+');
             version.push_str(patch);
         }
-        Ok(Some(crate::Package {
+        crate::Package {
             key: entry.ident.to_string(),
             version,
-        }))
+        }
+    }
+
+    /// Resolve a dependency that named the lockfile key it resolved to.
+    pub(super) fn resolve_named_entry(
+        &self,
+        entry_key: &str,
+    ) -> Result<Option<crate::Package>, crate::Error> {
+        let entry = self
+            .data
+            .packages
+            .get(entry_key)
+            .ok_or_else(|| crate::Error::MissingPackage(entry_key.to_string()))?;
+        if PackageIdent::parse(&entry.ident).is_workspace() {
+            return Ok(None);
+        }
+        Ok(Some(self.package_for_entry(entry)))
     }
 
     /// Check if a package version satisfies a version specification.

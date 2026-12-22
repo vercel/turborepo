@@ -12,13 +12,13 @@ use std::{
 
 use tokio::sync::broadcast;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_daemon::PackageChangeEvent;
+use turborepo_filewatch::PackageChangeEvent;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::RunBuilderInput;
 use turborepo_run_opts::{ExecutionSelector, Opts, RunSelector};
+use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::ColorConfig;
 
 use super::{Error, WatchClient};
 
@@ -137,7 +137,6 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
             color_config: color,
             opts,
             version: "test",
-            api_auth: None,
             managed_environment: None,
         },
         Box::new(counted_none(dispatches.clone())),
@@ -146,6 +145,7 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
         None,
         &TurboSubscriber::new_with_verbosity(0, &color),
         0,
+        None,
     )
     .await
     .unwrap();

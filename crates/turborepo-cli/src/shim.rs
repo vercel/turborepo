@@ -10,13 +10,13 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::inference::RepoState;
 use turborepo_shim::{
-    ChildSpawner, ConfigProvider, ShimArgs, ShimConfigurationOptions, ShimResult, ShimRuntime,
-    TurboRunner, VersionProvider,
+    ChildSpawner, ConfigProvider, Handoff, ShimArgs, ShimConfigurationOptions, ShimResult,
+    ShimRuntime, TurboRunner, VersionProvider,
 };
+use turborepo_style::ColorConfig;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::ColorConfig;
 
-use crate::{cli, get_version};
+use crate::{cli, env::Env, get_version, invocation::Invocation};
 
 /// Errors that can occur during shim execution.
 #[derive(Debug, Error, Diagnostic)]
@@ -36,16 +36,22 @@ pub enum Error {
 struct TurboCliRunner<'a> {
     subscriber: &'a TurboSubscriber,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &'a Env,
+    invocation: Invocation<'a>,
 }
 
 impl<'a> TurboCliRunner<'a> {
     fn new(
         subscriber: &'a TurboSubscriber,
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+        env: &'a Env,
+        invocation: Invocation<'a>,
     ) -> Self {
         Self {
             subscriber,
             query_server,
+            env,
+            invocation,
         }
     }
 }
@@ -54,8 +60,7 @@ impl TurboRunner for TurboCliRunner<'_> {
     type Error = cli::Error;
 
     fn is_global_command(&self) -> bool {
-        let words: Vec<_> = std::env::args_os().collect();
-        cli::Args::is_setup_command(&words) || cli::Args::is_hook_command(&words)
+        self.invocation.is_global_command()
     }
 
     fn managed_run_requirement(
@@ -74,7 +79,7 @@ impl TurboRunner for TurboCliRunner<'_> {
         {
             return Ok(None);
         }
-        let words: Vec<_> = std::env::args_os().collect();
+        let words = self.invocation.args().to_vec();
         let args = match managed_run_args(words.clone()) {
             Ok(Some(args)) => args,
             Ok(None) => return Ok(None),
@@ -86,7 +91,8 @@ impl TurboRunner for TurboCliRunner<'_> {
             }
         };
         let discovers = discovers_only(args.command.as_ref());
-        let base = crate::commands::CommandBase::new(args, root.to_owned(), get_version(), ui)?;
+        let base =
+            crate::commands::CommandBase::new(args, root.to_owned(), get_version(), ui, self.env)?;
         // Without a probe that needs a managed tool, routing is unchanged.
         if discovers && !crate::commands::managed::discovery_probes_tools(&base.opts.future_flags) {
             return Ok(None);
@@ -94,8 +100,21 @@ impl TurboRunner for TurboCliRunner<'_> {
         crate::commands::managed::requirement(&base).map_err(Into::into)
     }
 
-    fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error> {
-        cli::run(repo_state, self.subscriber, ui, self.query_server.clone())
+    fn run(
+        &self,
+        handoff: &Handoff,
+        repo_state: Option<RepoState>,
+        ui: ColorConfig,
+    ) -> Result<i32, Self::Error> {
+        cli::run(
+            handoff,
+            repo_state,
+            self.subscriber,
+            ui,
+            self.query_server.clone(),
+            self.env,
+            self.invocation,
+        )
     }
 }
 
@@ -146,9 +165,11 @@ fn discovers_only(command: Option<&cli::Command>) -> bool {
 
 /// Implementation of `ConfigProvider` that uses `turborepo-cli`'s configuration
 /// system.
-struct TurboConfigProvider;
+struct TurboConfigProvider<'a> {
+    env: &'a Env,
+}
 
-impl ConfigProvider for TurboConfigProvider {
+impl ConfigProvider for TurboConfigProvider<'_> {
     fn get_config(
         &self,
         root: &AbsoluteSystemPath,
@@ -161,7 +182,7 @@ impl ConfigProvider for TurboConfigProvider {
         // which can cause it to abort before reaching the turbo.json source.
         // Falling back unconditionally would allow turbo.json to override a
         // higher-priority source like `TURBO_NO_UPDATE_NOTIFIER=0`.
-        let no_update_notifier = match crate::cli::configuration_inputs_from_process().and_then(
+        let no_update_notifier = match crate::cli::configuration_inputs(self.env).and_then(
             |(environment, file_inputs)| {
                 crate::config::resolve_configuration_for_shim(
                     root,
@@ -255,40 +276,6 @@ impl ChildSpawner for TurboChildSpawner {
     }
 }
 
-/// Normalize config directory environment variables.
-///
-/// This must be called early in the shim startup, before arg parsing,
-/// to ensure that relative paths in TURBO_CONFIG_DIR_PATH and
-/// VERCEL_CONFIG_DIR_PATH are resolved to absolute paths.
-fn normalize_config_dir_env_vars() {
-    use camino::Utf8PathBuf;
-    // Normalize relative config dir env vars to absolute paths early in CLI startup
-    for var in ["TURBO_CONFIG_DIR_PATH", "VERCEL_CONFIG_DIR_PATH"] {
-        if let Ok(val) = std::env::var(var) {
-            match turbopath::AbsoluteSystemPathBuf::new(val.as_str()) {
-                Ok(_) => {
-                    // already absolute, nothing to do
-                }
-                Err(turbopath::PathError::NotAbsolute(_)) => {
-                    match turbopath::AbsoluteSystemPathBuf::from_cwd(Utf8PathBuf::from(val)) {
-                        // SAFETY: the binary invokes this during shim startup, before
-                        // starting the runtime or any other threads that read the env.
-                        Ok(abs) => unsafe { std::env::set_var(var, abs.as_str()) },
-                        Err(_) => {
-                            // invalid value; leave as-is so downstream error
-                            // handling can report it
-                        }
-                    }
-                }
-                Err(_) => {
-                    // invalid value; leave as-is so downstream error handling
-                    // can report it
-                }
-            }
-        }
-    }
-}
-
 /// Main entry point for the shim.
 ///
 /// This function creates the runtime with all the necessary implementations
@@ -296,29 +283,32 @@ fn normalize_config_dir_env_vars() {
 /// binary.
 ///
 /// The execution flow matches the original shim behavior exactly:
-/// 1. Normalize config dir environment variables
-/// 2. Parse command-line arguments
-/// 3. Create TurboSubscriber with verbosity and color config
-/// 4. Create runtime with trait implementations
-/// 5. Execute shim logic (miette hook setup, repo inference, turbo execution)
-pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> Result<i32, Error> {
-    // Normalize env vars first, before arg parsing (matches original behavior)
-    normalize_config_dir_env_vars();
-
+/// 1. Parse command-line arguments
+/// 2. Create TurboSubscriber with verbosity and color config
+/// 3. Create runtime with trait implementations
+/// 4. Execute shim logic (miette hook setup, repo inference, turbo execution)
+///
+/// The config-directory overrides are resolved and applied once inside
+/// `turborepo_shim::run_with_args`, which carries the resolved value in its
+/// handoff instead of normalizing the environment here.
+pub fn run(
+    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &Env,
+    invocation: Invocation<'_>,
+) -> Result<i32, Error> {
     // Parse args to get verbosity and color config for the subscriber
     let args = ShimArgs::parse().map_err(turborepo_shim::Error::from)?;
 
     // Setup and the shell hook must not write profiles, even for help or
     // rejected task-only flags.
-    let words: Vec<_> = std::env::args_os().collect();
-    let is_setup = cli::Args::is_setup_command(&words) || cli::Args::is_hook_command(&words);
+    let is_global = invocation.is_global_command();
     #[cfg(feature = "heap-dhat")]
-    if !is_setup && let Some(heap_profile_file) = args.heap_profile_file() {
+    if !is_global && let Some(heap_profile_file) = args.heap_profile_file() {
         crate::heap_profile::start_global(heap_profile_file);
     }
 
     #[cfg(not(feature = "heap-dhat"))]
-    if !is_setup && args.heap_profile_file().is_some() {
+    if !is_global && args.heap_profile_file().is_some() {
         turborepo_stdio::stderrln!(
             "turbo: --heap requires a binary built with the heap-dhat feature"
         );
@@ -329,7 +319,8 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Enable chrome tracing as early as possible so that repo inference,
     // config resolution, and CLI parsing are all captured in profiles.
-    if !is_setup && let Some((ref file_path, include_args)) = args.profile_file_and_include_args() {
+    if !is_global && let Some((ref file_path, include_args)) = args.profile_file_and_include_args()
+    {
         let _ = subscriber.enable_chrome_tracing(file_path, include_args);
     }
 
@@ -337,8 +328,8 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Create the runtime with all implementations
     let runtime = ShimRuntime::new(
-        TurboCliRunner::new(&subscriber, query_server),
-        TurboConfigProvider,
+        TurboCliRunner::new(&subscriber, query_server, env, invocation),
+        TurboConfigProvider { env },
         TurboChildSpawner,
         TurboVersionProvider,
     );

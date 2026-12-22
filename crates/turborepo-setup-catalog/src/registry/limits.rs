@@ -7,7 +7,8 @@
 //! - A `version_constraint` is an expression that it evaluates, and an
 //!   expression such as the range `0..99999999999` is built in memory.
 //! - Planning tries a release name for every version prefix of a recipe, and
-//!   resolution asks the network about each.
+//!   resolution asks the network about each, so a package has few and short
+//!   prefixes.
 //!
 //! The walk decodes the document with the reader's own YAML decoder and
 //! options and visits every scalar, key or value, so no field, alias, escape,
@@ -24,6 +25,7 @@ const MAX_TEMPLATE_BYTES: usize = 1024;
 const MAX_EXPRESSION_BYTES: usize = 512;
 const MAX_EXPRESSION_DEPTH: usize = 16;
 const MAX_VERSION_PREFIXES: usize = 32;
+const MAX_VERSION_PREFIX_BYTES: usize = 128;
 
 /// The words and operators of the expressions in the bundled registry. A
 /// catalog refresh that needs another one fails the test that loads the
@@ -70,6 +72,8 @@ pub enum Limit {
     ExpressionVocabulary,
     #[error("a package has more than {MAX_VERSION_PREFIXES} version prefixes")]
     VersionPrefixes,
+    #[error("a version prefix is longer than {MAX_VERSION_PREFIX_BYTES} bytes")]
+    VersionPrefixTooLong,
 }
 
 /// What a value is to the recipe reader, by the key it is under.
@@ -124,6 +128,9 @@ impl Walked {
                 &[OPERATORS, FILTER_OPERATORS].concat(),
             ),
             (Node::VersionPrefix, Some(prefixes)) => {
+                if text.len() > MAX_VERSION_PREFIX_BYTES {
+                    return Err(Limit::VersionPrefixTooLong);
+                }
                 prefixes.insert(text.to_owned());
                 match prefixes.len() > MAX_VERSION_PREFIXES {
                     true => Err(Limit::VersionPrefixes),

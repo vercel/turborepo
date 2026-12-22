@@ -7,14 +7,15 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
-use turborepo_shim::TurboState;
+use turborepo_shim::{Handoff, TurboState};
+use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
+use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
     init_telemetry,
 };
 use turborepo_tracing::{TurboSubscriber, inject_trace_metadata};
-use turborepo_ui::{ColorConfig, GREY};
 use turborepo_watch::WatchClient;
 
 use crate::{
@@ -23,7 +24,9 @@ use crate::{
         CommandBase, bin, boundaries, config, daemon, docs, exec, generate, get_mfe_port, hook,
         info, link, login, logout, ls, managed, prune, query, run, setup, telemetry, trace, unlink,
     },
+    env::Env,
     get_version,
+    invocation::Invocation,
 };
 
 mod agent_guidance;
@@ -31,6 +34,7 @@ mod args;
 mod configuration;
 mod error;
 mod observability;
+mod picker;
 #[cfg(test)]
 mod test;
 
@@ -42,7 +46,9 @@ pub use args::{
     OutputLogsModeArg, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
-pub(crate) use configuration::resolve_configuration_from_args;
+pub(crate) use configuration::{
+    resolve_configuration_from_args, resolve_configuration_from_args_and_root,
+};
 
 fn exit_with_heap_profile(code: i32) -> ! {
     #[cfg(feature = "heap-dhat")]
@@ -55,13 +61,11 @@ fn exit_with_heap_profile(code: i32) -> ! {
 // turbo can use it for package inference.
 pub const INVOCATION_DIR_ENV_VAR: &str = "TURBO_INVOCATION_DIR";
 
-pub(crate) fn configuration_inputs_from_process()
--> Result<(HashMap<OsString, OsString>, ConfigurationFileInputs), turborepo_config::Error> {
-    let environment = env::vars_os()
-        .map(|(key, value)| (key.to_ascii_lowercase(), value))
-        .collect();
+pub(crate) fn configuration_inputs(
+    env: &Env,
+) -> Result<(HashMap<OsString, OsString>, ConfigurationFileInputs), turborepo_config::Error> {
     let file_inputs = ConfigurationFileInputs::from_process_environment()?;
-    Ok((environment, file_inputs))
+    Ok((env.lowercase_vars(), file_inputs))
 }
 
 /// Returns a scaled thread count for rayon's global pool based on
@@ -82,6 +86,7 @@ fn rayon_pool_size() -> usize {
 /// If `RAYON_NUM_THREADS` is set, its value is still clamped to
 /// [`turborepo_rayon_compat::MAX_RAYON_THREADS`] to prevent the known
 /// deadlock on high-core-count machines.
+#[allow(clippy::disallowed_methods)]
 fn init_rayon_pool() {
     let pool_size = match std::env::var("RAYON_NUM_THREADS")
         .ok()
@@ -137,6 +142,7 @@ pub(crate) fn initialize_deferred_telemetry_client(
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn set_run_flags<'a>(
     command: &'a mut Command,
     repo_state: &'a Option<RepoState>,
@@ -196,7 +202,13 @@ fn should_maintain_agent_guidance(
     (has_repository || delegated_local_invocation) && agent_detected
 }
 
-fn maintain_agent_guidance(repo_root: &AbsoluteSystemPath, args: &Args, has_repository: bool) {
+#[allow(clippy::disallowed_methods)]
+fn maintain_agent_guidance(
+    repo_root: &AbsoluteSystemPath,
+    args: &Args,
+    has_repository: bool,
+    env: &Env,
+) {
     if !should_maintain_agent_guidance(
         has_repository,
         env::var_os(INVOCATION_DIR_ENV_VAR).is_some(),
@@ -207,7 +219,7 @@ fn maintain_agent_guidance(repo_root: &AbsoluteSystemPath, args: &Args, has_repo
 
     // This is best-effort startup guidance. Normal command configuration
     // loading remains responsible for reporting configuration diagnostics.
-    let config = match CommandBase::load_config(repo_root, args) {
+    let config = match CommandBase::load_config(repo_root, args, env) {
         Ok(config) => config,
         Err(error) => {
             debug!("Skipping AGENTS.md update because configuration could not be read: {error}");
@@ -389,18 +401,22 @@ fn setup_dispatch_delegates_only_setup_before_worker_bootstrap()
 ///
 /// returns: Result<i32, Error>
 pub fn run(
+    handoff: &Handoff,
     repo_state: Option<RepoState>,
     logger: &TurboSubscriber,
     color_config: ColorConfig,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &Env,
+    invocation: Invocation<'_>,
 ) -> Result<i32, Error> {
     // Help, version, and argument errors exit during parsing. Handle them
     // before creating worker threads, but after the shim has selected the
     // correct local binary and configured diagnostics.
-    let cli_args = {
+    let mut cli_args = {
         let _span = tracing::info_span!("cli_arg_parsing").entered();
-        Args::new(env::args_os().collect())
+        Args::new(invocation.args().to_vec())
     };
+    cli_args.test_run |= env.test_run();
 
     // Setup must not bootstrap task configuration, agent guidance, HTTP
     // clients, or worker runtimes. Help already exited during parsing. Its
@@ -421,9 +437,9 @@ pub fn run(
     if let Some(Command::Exec { print_env, command }) = &cli_args.command {
         let repo_root = repo_root(repo_state.as_ref(), &cli_args)?;
         if let Some(format) = print_env {
-            return exec::print_env(&repo_root, &cli_args, *format, color_config);
+            return exec::print_env(&repo_root, &cli_args, *format, color_config, env);
         }
-        return exec::run(&repo_root, &cli_args, command, color_config);
+        return exec::run(&repo_root, &cli_args, command, color_config, env);
     }
 
     // `turbo trace` is experimental: without TURBO_EXPERIMENTAL_TRACE,
@@ -448,9 +464,11 @@ pub fn run(
     let result = runtime.block_on(run_main(
         cli_args,
         repo_state,
+        handoff,
         logger,
         color_config,
         query_server,
+        env,
     ));
 
     // `Runtime::drop` joins blocking-pool threads with no deadline. Detached
@@ -471,9 +489,11 @@ pub fn run(
 async fn run_main(
     mut cli_args: Args,
     repo_state: Option<RepoState>,
+    handoff: &Handoff,
     #[allow(unused_variables)] logger: &TurboSubscriber,
     color_config: ColorConfig,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &Env,
 ) -> Result<i32, Error> {
     let _cli_run_span = tracing::info_span!("cli_run").entered();
     let http_client = SharedHttpClient::new();
@@ -518,7 +538,13 @@ async fn run_main(
         cli_args.command,
         Some(Command::Run { .. } | Command::Watch { .. })
     ) {
-        let base = CommandBase::new(cli_args.clone(), repo_root.clone(), version, color_config)?;
+        let base = CommandBase::new(
+            cli_args.clone(),
+            repo_root.clone(),
+            version,
+            color_config,
+            env,
+        )?;
         managed::validate(&base)?;
     }
     let telemetry_handle = {
@@ -526,7 +552,7 @@ async fn run_main(
         initialize_deferred_telemetry_client(http_client.clone(), color_config, version)
     };
 
-    maintain_agent_guidance(&repo_root, &cli_args, repo_state.is_some());
+    maintain_agent_guidance(&repo_root, &cli_args, repo_state.is_some(), env);
 
     let root_telemetry = GenericEventBuilder::new();
     root_telemetry.track_start();
@@ -564,7 +590,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("get-mfe-port").with_parent(&root_telemetry);
             event.track_call();
 
-            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             get_mfe_port::run(&base).await?;
 
             Ok(0)
@@ -575,7 +601,7 @@ async fn run_main(
             let reason = reason.clone();
 
             event.track_call();
-            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
 
             Ok(boundaries::run(base, event, ignore, reason).await?)
         }
@@ -584,7 +610,7 @@ async fn run_main(
             let command = command.clone();
 
             event.track_call();
-            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
 
             Ok(trace::run(base, &cli_args, event, command).await?)
         }
@@ -596,7 +622,7 @@ async fn run_main(
         } => {
             let event = CommandEventBuilder::new("daemon").with_parent(&root_telemetry);
             event.track_call();
-            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             match command {
@@ -614,7 +640,8 @@ async fn run_main(
             let event = CommandEventBuilder::new("devtools").with_parent(&root_telemetry);
             event.track_call();
 
-            crate::commands::devtools::run(repo_root, cli_args.clone(), *port, *no_open).await?;
+            crate::commands::devtools::run(repo_root, cli_args.clone(), *port, *no_open, env)
+                .await?;
             Ok(0)
         }
         Command::Docs {
@@ -653,7 +680,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("info").with_parent(&root_telemetry);
 
             event.track_call();
-            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             info::run(base).await;
@@ -662,7 +689,8 @@ async fn run_main(
         Command::Telemetry { command } => {
             let event = CommandEventBuilder::new("telemetry").with_parent(&root_telemetry);
             event.track_call();
-            let mut base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let mut base =
+                CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
             let child_event = event.child();
             telemetry::configure(command, &mut base, child_event);
@@ -678,7 +706,7 @@ async fn run_main(
             CommandEventBuilder::new("config")
                 .with_parent(&root_telemetry)
                 .track_call();
-            config::run(repo_root, cli_args).await?;
+            config::run(repo_root, cli_args, env).await?;
             Ok(0)
         }
         Command::Ls {
@@ -692,7 +720,7 @@ async fn run_main(
             event.track_call();
             let output = *output;
             let packages = packages.clone();
-            let base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
             ls::run(base, packages, event, output, query_server.as_ref()).await?;
 
@@ -718,7 +746,7 @@ async fn run_main(
             let modify_gitignore = !*no_gitignore;
             let yes = *yes;
             let scope = scope.clone();
-            let mut base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             link::link(&mut base, scope, modify_gitignore, yes).await?;
@@ -730,7 +758,7 @@ async fn run_main(
             event.track_call();
             let invalidate = *invalidate;
 
-            let mut base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
             let event_child = event.child();
 
@@ -754,7 +782,7 @@ async fn run_main(
             let force = *force;
             let manual = *manual;
 
-            let mut base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
             let event_child = event.child();
 
@@ -770,7 +798,7 @@ async fn run_main(
                 return Ok(0);
             }
 
-            let mut base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             unlink::unlink(&mut base)?;
@@ -784,16 +812,61 @@ async fn run_main(
             let event = CommandEventBuilder::new("run").with_parent(&root_telemetry);
             event.track_call();
 
-            let base = {
+            let mut base = {
                 let _span = tracing::info_span!("command_base_new").entered();
-                CommandBase::new(cli_args.clone(), repo_root, version, color_config)?
+                CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?
             };
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
-                finalize_chrome_profile(logger, version);
-                return Ok(1);
+                if !picker::interactive(env) {
+                    let tasks = error::potential_tasks(&base, event.clone()).await?;
+                    print_potential_tasks(tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let signal = get_signal()?;
+                let handler = SignalHandler::new(signal);
+                let discovered = error::discover_picker_tasks(&base, event.clone(), &handler).await;
+                let discovered = match discovered {
+                    Ok(discovered) => discovered,
+                    Err(err) => {
+                        handler.close().await;
+                        return Err(err);
+                    }
+                };
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    handler.done().await;
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                if discovered.tasks.is_empty() {
+                    handler.close().await;
+                    print_potential_tasks(discovered.potential_tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let mut picker_opts = base.opts.clone();
+                picker_opts.run_opts.single_package = discovered.single_package;
+                let picked = picker::pick(
+                    discovered.tasks,
+                    discovered.root_tasks,
+                    picker_opts,
+                    color_config,
+                    &handler,
+                )
+                .await
+                .map_err(error::Error::Picker);
+                handler.close().await;
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                let Some(selected) = picked? else {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                };
+                base.opts.run_opts.tasks = selected;
             }
 
             run_args.track(&event);
@@ -805,6 +878,7 @@ async fn run_main(
                 query_server.clone(),
                 logger,
                 verbosity,
+                handoff.global_warning().map(str::to_owned),
             )
             .await
             .inspect(|code| {
@@ -835,7 +909,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("query").with_parent(&root_telemetry);
             event.track_call();
 
-            let base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             let query = query::run(
@@ -857,11 +931,11 @@ async fn run_main(
         } => {
             let event = CommandEventBuilder::new("watch").with_parent(&root_telemetry);
             event.track_call();
-            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
+                print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
                 return Ok(1);
             }
 
@@ -881,6 +955,7 @@ async fn run_main(
                 query_server.clone(),
                 logger,
                 verbosity,
+                handoff.global_warning().map(str::to_owned),
             )
             .await?;
             match client.start().await {
@@ -919,7 +994,7 @@ async fn run_main(
             let production = *production;
             let output_dir = output_dir.clone();
             let use_gitignore = use_gitignore.unwrap_or(true);
-            let base = CommandBase::new(cli_args, repo_root, version, color_config)?;
+            let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.ui_mode);
             let event_child = event.child();
             prune::prune(

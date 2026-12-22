@@ -67,17 +67,39 @@ fn go_work_above(dir: &Path) -> Option<PathBuf> {
         .find(|w| w.fx_is_file())
 }
 
+/// The most nested-module directories collected for one module. Past it the
+/// listing is incomplete: excludes are not treated as the full set, and the
+/// load reports an uncertainty so selection does not skip the module's tests.
+const MAX_NESTED_MODULES: usize = 8_192;
+
 /// Directories of nested modules below `root` (not `root` itself), for
 /// discovery excludes: the ones `./...` would reach (not below a skipped
-/// directory), outermost only.
+/// directory), outermost only. The second value is set when the walk hit
+/// [`MAX_NESTED_MODULES`] and stopped collecting.
 ///
 /// The `go.mod` files below the root say which they are, and the walk asks for
 /// those alone ([`fsx::walk_files_matching`]): a caller that keeps the result
 /// (the load of the module, for every Go file below it) depends on that
 /// listing, not on the entries of every directory of the module.
-fn nested_modules(root: &Path) -> Vec<PathBuf> {
+///
+/// Outermost directories are the ones no earlier path in sorted order prefixes.
+/// After sorting, the last kept path is the only one that can still prefix the
+/// next, so nested paths drop in one pass and sibling modules stay.
+fn nested_modules(root: &Path) -> (Vec<PathBuf>, bool) {
+    nested_modules_limited(root, MAX_NESTED_MODULES)
+}
+
+fn nested_modules_limited(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
     fsx::walk_files_matching(root, "**/go.mod", &mut |p| {
+        if truncated {
+            return;
+        }
+        if dirs.len() >= limit {
+            truncated = true;
+            return;
+        }
         let Some(dir) = p.parent().filter(|d| *d != root) else {
             return;
         };
@@ -89,10 +111,23 @@ fn nested_modules(root: &Path) -> Vec<PathBuf> {
             dirs.push(dir.to_path_buf());
         }
     });
+    (outermost_dirs(dirs), truncated)
+}
+
+/// The outermost directories of `dirs`: a path nested under an earlier one is
+/// dropped. `dirs` need not be sorted.
+fn outermost_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.sort();
-    let all = dirs.clone();
-    dirs.retain(|d| !all.iter().any(|o| o != d && d.starts_with(o)));
-    dirs
+    dirs.dedup();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        // Do not pop a sibling. `/mod/a` is outermost even when `/mod/c` follows.
+        if kept.last().is_some_and(|top| d.starts_with(top)) {
+            continue;
+        }
+        kept.push(d);
+    }
+    kept
 }
 
 /// Walks directories below `root` as `./...` does; `f` returns whether to
@@ -113,6 +148,45 @@ fn walk_go_dirs(root: &Path, f: &mut dyn FnMut(&Path) -> bool) {
         }
     }
     go(root, 0, f);
+}
+
+/// Collects `testdata` entries up to [`MAX_TESTDATA`] and counts the overflow.
+/// Once the entry cap is reached the deduplication set is no longer grown: no
+/// further path can become an entry, so retaining it would only copy a large
+/// fixture tree's path set.
+struct TestdataEntries<'a> {
+    out: &'a mut Vec<InputRef>,
+    seen: std::collections::HashSet<PathBuf>,
+    count: usize,
+    truncated: bool,
+}
+
+impl TestdataEntries<'_> {
+    fn new(out: &mut Vec<InputRef>) -> TestdataEntries<'_> {
+        TestdataEntries {
+            out,
+            seen: std::collections::HashSet::new(),
+            count: 0,
+            truncated: false,
+        }
+    }
+
+    fn visit(&mut self, p: &Path) {
+        if self.count < MAX_TESTDATA {
+            if !self.seen.insert(p.to_path_buf()) {
+                return;
+            }
+            self.out.push(InputRef {
+                role: InputRole::TestData,
+                target: Target::Path(p.to_path_buf()),
+            });
+        } else if self.seen.contains(p) {
+            return;
+        } else {
+            self.truncated = true;
+        }
+        self.count += 1;
+    }
 }
 
 impl GoTest {
@@ -207,7 +281,21 @@ impl Framework for GoTest {
             TestPattern::Glob("**/.*/**".into()),
             TestPattern::Glob("**/_*/**".into()),
         ];
-        for n in nested_modules(&root) {
+        let (nested, nested_truncated) = nested_modules(&root);
+        if nested_truncated {
+            uncertainties.push(FrameworkUncertainty {
+                kind: UncertaintyKind::PatternTooBroad,
+                file: config.to_path_buf(),
+                line: 0,
+                field: Some("nested modules".into()),
+                detail: format!(
+                    "more than {MAX_NESTED_MODULES} nested modules under {}; discovery excludes \
+                     are incomplete, so this module's tests are not skipped",
+                    root.display()
+                ),
+            });
+        }
+        for n in nested {
             if let Ok(rel) = n.strip_prefix(&root) {
                 exclude.push(TestPattern::Glob(format!("{}/**", rel.display())));
             }
@@ -285,19 +373,18 @@ impl Framework for GoTest {
         // testdata/**.
         let td = dir.join("testdata");
         if td.fx_is_dir() {
-            let mut n = 0usize;
-            let mut truncated = false;
-            fsx::walk_files(&td, &mut |p| {
-                if n < MAX_TESTDATA {
-                    out.entries.push(InputRef {
-                        role: InputRole::TestData,
-                        target: Target::Path(p.to_path_buf()),
-                    });
-                } else {
-                    truncated = true;
+            let (n, truncated) = {
+                let mut entries = TestdataEntries::new(&mut out.entries);
+                if !fsx::walk_files(&td, &mut |p| entries.visit(p)) {
+                    entries.truncated = true;
+                    // Once the entry cap is reached, a retry cannot add entries
+                    // and would only recount paths the first pass retained.
+                    if entries.count < MAX_TESTDATA {
+                        fsx::walk_real_files(&td, &mut |p| entries.visit(p));
+                    }
                 }
-                n += 1;
-            });
+                (entries.count, entries.truncated)
+            };
             if truncated {
                 out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::PatternTooBroad,
@@ -467,7 +554,135 @@ mod tests {
     }
 
     #[test]
+    fn testdata_entries_bound_dedup_after_the_cap() {
+        let mut out = Vec::new();
+        let mut entries = TestdataEntries::new(&mut out);
+        // Duplicates under the cap are not listed twice.
+        entries.visit(Path::new("/t/duplicate"));
+        entries.visit(Path::new("/t/duplicate"));
+        assert_eq!(entries.out.len(), 1);
+        assert_eq!(entries.count, 1);
+        for i in 1..MAX_TESTDATA {
+            entries.visit(Path::new(&format!("/t/f{i}")));
+        }
+        assert_eq!(entries.out.len(), MAX_TESTDATA);
+        assert_eq!(entries.seen.len(), MAX_TESTDATA);
+        assert!(!entries.truncated);
+        for i in 0..10 {
+            entries.visit(Path::new(&format!("/t/overflow{i}")));
+        }
+        assert_eq!(entries.out.len(), MAX_TESTDATA);
+        assert!(entries.truncated);
+        assert_eq!(entries.seen.len(), MAX_TESTDATA);
+        assert_eq!(entries.count, MAX_TESTDATA + 10);
+        // A retained path visited again after the cap is not counted twice.
+        entries.visit(Path::new("/t/f1"));
+        assert_eq!(entries.count, MAX_TESTDATA + 10);
+    }
+
+    #[test]
+    fn test_inputs_does_not_recount_retained_testdata_on_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/large\n\ngo 1.22\n").unwrap();
+        let test = root.join("main_test.go");
+        std::fs::write(&test, "package main\n").unwrap();
+        let td = root.join("testdata");
+        std::fs::create_dir_all(&td).unwrap();
+        for i in 0..=MAX_TESTDATA {
+            std::fs::write(td.join(format!("f{i}")), []).unwrap();
+        }
+        // An empty chain past MAX_DEPTH makes the bounded walk incomplete,
+        // which triggers the real-tree retry.
+        let mut deep = td.join("deep");
+        for _ in 0..65 {
+            deep = deep.join("deep");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+
+        let inputs = GoTest.load(&root.join("go.mod"));
+        let src = fsx::read(&test).unwrap();
+        let ti = GoTest.test_inputs(&inputs.projects[0], &test, &src, &SimpleResolver::default());
+        let testdata = ti
+            .entries
+            .iter()
+            .filter(|e| e.role == InputRole::TestData)
+            .count();
+        assert_eq!(testdata, MAX_TESTDATA);
+        let detail = ti
+            .uncertainties
+            .iter()
+            .find(|u| u.kind == UncertaintyKind::PatternTooBroad)
+            .map(|u| u.detail.as_str())
+            .unwrap();
+        assert!(
+            detail.contains(&format!("{} files", MAX_TESTDATA + 1)),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains(&format!("{} files", 2 * MAX_TESTDATA + 2)),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn registered() {
         assert!(crate::framework("gotest").is_some());
+    }
+
+    #[test]
+    fn nested_module_excludes_keep_outermost_only() {
+        let root = PathBuf::from("/mod");
+        let dirs = outermost_dirs(vec![
+            root.join("a"),
+            root.join("a/b"),
+            root.join("c"),
+            root.join("c/d/e"),
+            root.join("a"),
+        ]);
+        assert_eq!(dirs, [root.join("a"), root.join("c")]);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn nested_module_budget_is_an_uncertainty() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::write(root.join("go.mod"), "module example.com/root\n").unwrap();
+        for i in 0..3 {
+            let dir = root.join(format!("m{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("go.mod"), format!("module example.com/m{i}\n")).unwrap();
+        }
+        let inputs = GoTest.load(&root.join("go.mod"));
+        assert!(
+            inputs.uncertainties.is_empty(),
+            "{:?}",
+            inputs.uncertainties
+        );
+        let excludes: Vec<&str> = inputs.projects[0]
+            .discovery
+            .exclude
+            .iter()
+            .filter_map(|p| match p {
+                TestPattern::Glob(g) => Some(g.as_str()),
+                TestPattern::Regex(_) => None,
+            })
+            .collect();
+        assert!(
+            excludes.iter().any(|g| g.starts_with("m0/")),
+            "{excludes:?}"
+        );
+        assert!(
+            excludes.iter().any(|g| g.starts_with("m1/")),
+            "{excludes:?}"
+        );
+        assert!(
+            excludes.iter().any(|g| g.starts_with("m2/")),
+            "{excludes:?}"
+        );
+        let (kept, truncated) = nested_modules_limited(root, 1);
+        assert!(truncated);
+        assert!(kept.len() <= 1, "{kept:?}");
     }
 }

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -12,12 +14,9 @@ use radix_trie::{Trie, TrieCommon};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot, watch};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC, resolve_turbo_config_path};
-use turborepo_daemon::{
-    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
-    RepositoryDiscoveryError,
-};
 use turborepo_filewatch::{
-    RepositoryIgnore, WatchScope, WatchSource,
+    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
+    RepositoryDiscoveryError, RepositoryIgnore, WatchScope, WatchSource,
     hash_watcher::{Error as HashWatcherError, HashSpec, HashWatcher, InputGlobs},
 };
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
@@ -604,7 +603,7 @@ impl Subscriber {
         };
         let (graph_features, future_flags) = match &selected_config {
             Some(config) => (
-                RepositoryGraphFeatures::new(&config.future_flags),
+                self.graph_features.with_future_flags(&config.future_flags),
                 config.future_flags,
             ),
             // API callers and no-turbo fixtures can inject a registry without
@@ -783,6 +782,7 @@ impl Subscriber {
             .collect();
         let mut trie = Trie::new();
         let mut fresh = Vec::new();
+        let mut baseline_missing = false;
         for package in hash_scopes(pkg_dep_graph) {
             let hashes = self
                 .hash_watcher
@@ -806,8 +806,17 @@ impl Subscriber {
                 .get(&package.name)
                 .filter(|baseline| baseline.path == package.path)
             else {
+                // Record it now, or every later rescan reruns all tasks.
                 tracing::debug!("rescan baseline for {} missing", package.name);
-                return RescanDiff::Unknown;
+                baseline_missing = true;
+                fresh.push((
+                    package.name,
+                    PackageHashBaseline {
+                        path: package.path,
+                        hashes,
+                    },
+                ));
+                continue;
             };
             let package_root = self.repo_root.resolve(&package.path);
             let added_or_modified = hashes
@@ -840,6 +849,9 @@ impl Subscriber {
             ));
         }
         package_file_hashes.extend(fresh);
+        if baseline_missing {
+            return RescanDiff::Unknown;
+        }
         RescanDiff::Files(Box::new(trie))
     }
 
@@ -1215,7 +1227,7 @@ mod test {
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
-        toolchain::WatchSpec,
+        toolchain::{ToolchainId, WatchSpec},
     };
     use turborepo_scm::{GitHashes, SCM};
     use turborepo_turbo_json::FutureFlags;
@@ -2363,9 +2375,9 @@ mod test {
         ));
 
         let future_flags = FutureFlags {
-            experimental_cargo_workspaces: graph_features.cargo_enabled(),
-            experimental_python_workspaces: graph_features.python_enabled(),
-            experimental_go_workspaces: graph_features.go_enabled(),
+            experimental_cargo_workspaces: graph_features.is_enabled(&ToolchainId::RUST),
+            experimental_python_workspaces: graph_features.is_enabled(&ToolchainId::PYTHON),
+            experimental_go_workspaces: graph_features.is_enabled(&ToolchainId::GO),
             ..FutureFlags::default()
         };
         let watcher = PackageChangesWatcher::new(
@@ -2479,6 +2491,40 @@ mod test {
         }
         let event = recv_event(rx, Duration::from_millis(500)).await;
         assert!(event.is_none(), "expected only package a, got {event:?}");
+    }
+
+    #[tokio::test]
+    async fn rescan_during_startup_rediscovers_once() {
+        let (_tmp, repo_root) = setup_git_repo();
+        let mut handle = create_test_watcher(&repo_root);
+        let rx = &mut handle.watcher.package_change_events_rx;
+
+        // Constant rescans stop hashes from finishing, so no baseline is recorded.
+        let started = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    event = rx.recv() => break event.ok(),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                        let rescan = notify::Event::new(EventKind::Other)
+                            .set_flag(notify::event::Flag::Rescan);
+                        handle.hash_events_tx.send(Ok(rescan)).unwrap();
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(matches!(started, Ok(Some(PackageChangeEvent::Rediscover))));
+
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        let event = recv_event(rx, Duration::from_secs(5)).await;
+        assert!(
+            matches!(event, Some(PackageChangeEvent::Rediscover)),
+            "expected Rediscover without a baseline, got {event:?}"
+        );
+
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        let event = recv_event(rx, Duration::from_millis(500)).await;
+        assert!(event.is_none(), "expected no second rerun, got {event:?}");
     }
 
     #[tokio::test]

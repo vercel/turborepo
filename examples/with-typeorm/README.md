@@ -93,7 +93,7 @@ export async function GET(
 
 For managing the database settings such as the database type, username, password, and other configurations, refer to the orm-config.ts file located in the packages/typeorm-service/src directory. This file centralizes all database connection settings to ensure secure and efficient database management. Make sure to review and adjust these settings according to your environment to ensure optimal performance and security.
 
-The example uses an in-memory [sql.js](https://sql.js.org/) database by default. To use MySQL instead, start the bundled database with `docker compose up -d`, add the `mysql2` driver to `@repo/typeorm-service`, and update the data source:
+The example uses an in-memory [sql.js](https://sql.js.org/) database by default. To use MySQL instead, set `MYSQL_ROOT_PASSWORD` and `MYSQL_PASSWORD` in your environment or a local `.env` file (optionally overriding `MYSQL_DATABASE` and `MYSQL_USER`), start the bundled database with `docker compose up -d`, add the `mysql2` driver to `@repo/typeorm-service`, and update the data source:
 
 ```typescript
 // packages/typeorm-service/src/orm-config.ts

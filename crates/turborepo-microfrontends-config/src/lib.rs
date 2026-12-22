@@ -8,8 +8,10 @@ pub use loader::UnifiedTurboJsonLoader;
 use tracing::warn;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, RelativeUnixPath, RelativeUnixPathBuf};
 use turborepo_microfrontends::{Error, MICROFRONTENDS_PACKAGE, TurborepoMfeConfig as MfeConfig};
-use turborepo_repository::package_graph::{PackageGraph, PackageName};
-use turborepo_task_executor::MfeConfigProvider;
+use turborepo_repository::{
+    package_graph::{PackageGraph, PackageName},
+    toolchain::ToolchainId,
+};
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{LoaderError, TurboJson, TurboJsonUpdater};
 
@@ -407,45 +409,6 @@ impl TurboJsonUpdater for MicrofrontendsConfigs {
     }
 }
 
-impl MfeConfigProvider for MicrofrontendsConfigs {
-    fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_has_mfe_proxy(self, task_id)
-    }
-
-    fn dev_task_port(&self, task_id: &TaskId) -> Option<u16> {
-        MicrofrontendsConfigs::dev_task_port(self, task_id)
-    }
-
-    fn task_uses_turborepo_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_uses_turborepo_proxy(self, task_id)
-    }
-
-    fn has_dev_task<'a>(&self, task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-        MicrofrontendsConfigs::has_dev_task(self, task_ids)
-    }
-
-    fn should_use_turborepo_proxy(&self) -> bool {
-        MicrofrontendsConfigs::should_use_turborepo_proxy(self)
-    }
-
-    fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-        self.configs.get(package_name).map(|info| {
-            info.tasks
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-    }
-
-    fn config_filename(&self, package_name: &str) -> Option<String> {
-        self.configs
-            .get(package_name)?
-            .path
-            .as_ref()
-            .map(|p| p.to_string())
-    }
-}
-
 // Internal struct used to capture the results of checking the package graph
 struct PackageGraphResult {
     configs: HashMap<String, ConfigInfo>,
@@ -491,7 +454,8 @@ impl PackageGraphResult {
                         Ok(None)
                     }
                     turborepo_microfrontends::Error::ChildConfig { reference } => {
-                        referenced_default_apps.insert(reference.clone());
+                        referenced_default_apps
+                            .insert(application_package(&packages_in_graph, reference).to_owned());
                         Ok(None)
                     }
                     turborepo_microfrontends::Error::JsonParse(msg)
@@ -519,7 +483,7 @@ impl PackageGraphResult {
             else {
                 continue;
             };
-            let mut info = ConfigInfo::new(&config);
+            let mut info = ConfigInfo::new(&config, &packages_in_graph);
             if let Some(path) = config.path() {
                 info.path = Some(path.to_unix());
             }
@@ -574,14 +538,28 @@ struct FindResult<'a> {
     use_turborepo_proxy: bool,
 }
 
+// Both development tasks and child configurations refer to package.json
+// names. Only accept graph identities from the JavaScript inventory.
+fn application_package<'a>(packages: &HashSet<&'a str>, name: &'a str) -> &'a str {
+    packages
+        .get(name)
+        .or_else(|| {
+            let qualified = format!("{}:{name}", ToolchainId::JAVASCRIPT);
+            packages.get(qualified.as_str())
+        })
+        .copied()
+        .unwrap_or(name)
+}
+
 impl ConfigInfo {
-    fn new(config: &MfeConfig) -> Self {
+    fn new(config: &MfeConfig, packages: &HashSet<&str>) -> Self {
         let mut ports = HashMap::new();
         let mut tasks = HashMap::new();
         tracing::debug!("ConfigInfo::new - creating config info");
         for dev_task in config.development_tasks() {
             let task_name = dev_task.task.unwrap_or("dev");
-            let task = TaskId::new(dev_task.package, task_name).into_owned();
+            let package = application_package(packages, dev_task.package);
+            let task = TaskId::new(package, task_name).into_owned();
 
             if let Some(port) = config.port(dev_task.application_name) {
                 ports.insert(task.clone(), port);
@@ -611,7 +589,8 @@ mod test {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_microfrontends::MICROFRONTENDS_PACKAGE;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        bootstrap::Registry, package_graph::PackageGraph, package_json::PackageJson,
+        package_manager::PackageManager,
     };
 
     use super::*;
@@ -657,10 +636,7 @@ mod test {
         );
     }
 
-    #[tokio::test]
-    async fn from_disk_does_not_probe_cargo_scopes_as_packages() {
-        let tmp = TempDir::new().unwrap();
-        let root = temp_root(&tmp);
+    fn write_cargo_workspace(root: &AbsoluteSystemPath) {
         root.join_component("Cargo.toml")
             .create_with_contents(
                 "[workspace]\nmembers = [\"member\"]\n\n[workspace.metadata]\nname = \
@@ -683,11 +659,59 @@ mod test {
                 "version = 4\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n",
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn from_disk_maps_package_name_to_the_javascript_task_on_collision() {
+        let tmp = TempDir::new().unwrap();
+        let root = temp_root(&tmp);
+        write_cargo_workspace(&root);
+        root.join_component("microfrontends.json")
+            .create_with_contents(r#"{"version":"1","applications":{"web":{"packageName":"member","development":{"local":3000}}}}"#)
+            .unwrap();
+        let manifest = PackageJson::from_value(json!({"name": "member"})).unwrap();
+        let path = root.join_components(&["packages", "web", "package.json"]);
+        let graph = PackageGraph::builder(&root, PackageJson::default())
+            .with_package_manager(PackageManager::Npm)
+            .with_package_jsons(Some(HashMap::from([(path, manifest)])))
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .build_lazy()
+            .await
+            .unwrap()
+            .into_parts()
+            .0;
+        let configs = MicrofrontendsConfigs::from_disk(&root, &graph)
+            .unwrap()
+            .unwrap();
+        let dev = TaskId::new("javascript:member", "dev");
+        assert_eq!(configs.dev_task_port(&dev), Some(3000));
+        assert_eq!(
+            port::resolve_port_for_directory(
+                &graph,
+                &root,
+                &root.join_components(&["packages", "web"]),
+                &configs
+            )
+            .unwrap(),
+            3000
+        );
+        assert_eq!(
+            configs.get("//").unwrap().get(&dev).map(String::as_str),
+            Some("web")
+        );
+        assert!(!configs.task_has_mfe_proxy(&TaskId::new("rust:member", "dev")));
+    }
+
+    #[tokio::test]
+    async fn from_disk_does_not_probe_cargo_scopes_as_packages() {
+        let tmp = TempDir::new().unwrap();
+        let root = temp_root(&tmp);
+        write_cargo_workspace(&root);
         write_mfe_config(&root, "aggregate");
         write_mfe_config(&root.join_component("member"), "member");
 
         let graph = PackageGraph::builder_optional(&root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();

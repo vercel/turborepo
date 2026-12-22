@@ -64,9 +64,10 @@ impl GitRepo {
     #[tracing::instrument(skip(self))]
     pub fn git_ls_tree(&self, root_path: &AbsoluteSystemPathBuf) -> Result<GitHashes, Error> {
         let mut hashes = GitHashes::new();
-        let mut git = crate::git_command(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command_in(root_path)
             .args(["ls-tree", "-r", "-z", "HEAD"])
-            .current_dir(root_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -99,9 +100,10 @@ impl GitRepo {
     pub(crate) fn git_ls_tree_repo_root_sorted_with_unsupported(
         &self,
     ) -> Result<GitTreeState, Error> {
-        let mut git = crate::git_command(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command()
             .args(["ls-tree", "-r", "-z", "HEAD"])
-            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -116,7 +118,7 @@ impl GitRepo {
             .ok_or_else(|| Error::git_error("failed to get stderr for git ls-tree"))?;
         let mut state = GitTreeState::new();
         let parse_result = read_ls_tree_sorted_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git ls-tree", &self.root, parse_result)?;
+        wait_for_success(git, &mut stderr, "git ls-tree", self.root(), parse_result)?;
         Ok(state)
     }
 
@@ -137,7 +139,9 @@ impl GitRepo {
     pub(crate) fn git_diff_index_repo_root_with_unsupported(
         &self,
     ) -> Result<GitStatusState, Error> {
-        let mut git = crate::git_command(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command()
             .args([
                 "diff-index",
                 "HEAD",
@@ -145,7 +149,6 @@ impl GitRepo {
                 "--diff-filter=ADM",
                 "--no-renames",
             ])
-            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -160,7 +163,13 @@ impl GitRepo {
             .ok_or_else(|| Error::git_error("failed to get stderr for git diff-index"))?;
         let mut state = GitStatusState::new();
         let parse_result = read_diff_index_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git diff-index", &self.root, parse_result)?;
+        wait_for_success(
+            git,
+            &mut stderr,
+            "git diff-index",
+            self.root(),
+            parse_result,
+        )?;
         state.entries.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(state)
     }
@@ -186,10 +195,11 @@ impl GitRepo {
     }
 
     fn git_ls_files(&self, args: &[&str]) -> Result<GitPathList, Error> {
-        let mut git = crate::git_command(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command()
             .args(["ls-files", "-z"])
             .args(args)
-            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -204,7 +214,7 @@ impl GitRepo {
             .ok_or_else(|| Error::git_error("failed to get stderr for git ls-files"))?;
         let mut state = GitPathList::new();
         let parse_result = read_null_terminated_paths_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git ls-files", &self.root, parse_result)?;
+        wait_for_success(git, &mut stderr, "git ls-files", self.root(), parse_result)?;
         Ok(state)
     }
 }

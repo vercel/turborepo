@@ -4,6 +4,7 @@
 //! rather than file paths.
 
 use regex::Regex;
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 
 /// A simple glob-like pattern that supports a subset of
 /// glob syntax for the purposes of string matching.
@@ -27,6 +28,34 @@ impl SimpleGlob {
             Ok(SimpleGlob::Regex(regex))
         } else {
             Ok(SimpleGlob::String(pattern.to_string()))
+        }
+    }
+
+    /// A glob without a toolchain prefix matches only the manifest name, not
+    /// the internal identity chosen to disambiguate it. Both filter modes
+    /// must select the same package set before traversing their graphs.
+    pub fn package_matcher<'a>(
+        &'a self,
+        graph: &'a PackageGraph,
+    ) -> impl Fn(&PackageName) -> bool + 'a {
+        let exact = match self {
+            Self::String(name) => Some(graph.resolve_package_selector(name)),
+            _ => None,
+        };
+        let qualified_pattern = matches!(self, Self::Regex(regex) if regex.as_str().contains(':'));
+        move |package| {
+            if let Some(matches) = &exact {
+                return matches.contains(package);
+            }
+            if matches!(self, Self::Any) {
+                return true;
+            }
+            match graph.package_selectors(package) {
+                Some((bare, qualified)) => {
+                    self.is_match(if qualified_pattern { &qualified } else { bare })
+                }
+                None => self.is_match(package.as_ref()),
+            }
         }
     }
 

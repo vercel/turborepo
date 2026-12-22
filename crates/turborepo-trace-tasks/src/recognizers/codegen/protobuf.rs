@@ -691,12 +691,29 @@ impl Recognizer for Protoc {
     }
 }
 
+/// The most include path candidates [`proto_closure`] looks up and records,
+/// resolution and unresolved probes together. Every import is looked up in
+/// every include path and every unresolved one probes all of them, so both are
+/// the include paths times the imports: a long `-I` list and one proto file of
+/// missing imports ask for a quadratic number of paths.
+const MAX_PROBES: usize = 4096;
+
 /// Adds `files` and every proto they import (transitively, through `includes`)
 /// as inputs.
+///
+/// Lookups and probes share [`MAX_PROBES`]; past it every file below an
+/// include path is recorded instead of the individual imports, with an
+/// uncertainty.
 pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec) {
+    // A script may name the same include path again: it resolves and probes the
+    // same files.
+    let mut unique = std::collections::BTreeSet::new();
+    let includes: Vec<&PathBuf> = includes.iter().filter(|d| unique.insert(*d)).collect();
     let mut todo: Vec<PathBuf> = files.to_vec();
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(f) = todo.pop() {
+    let mut probes = 0usize;
+    let mut truncated = false;
+    'probe: while let Some(f) = todo.pop() {
         if !seen.insert(f.clone()) || seen.len() > 4096 {
             continue;
         }
@@ -704,22 +721,60 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
         let Ok(text) = fsx::read_to_string(&f) else {
             continue;
         };
+        let mut done = std::collections::BTreeSet::new();
         for imp in proto_imports(&text) {
-            let found = includes
-                .iter()
-                .map(|d| fsx::join(d, &imp))
-                .find(|p| fsx::is_file(p));
+            // The same import resolves to the same file and probes the same paths.
+            if !done.insert(imp.clone()) {
+                continue;
+            }
+            let mut found = None;
+            for d in &includes {
+                if probes == MAX_PROBES {
+                    truncated = true;
+                    break 'probe;
+                }
+                probes += 1;
+                let p = fsx::join(d.as_path(), &imp);
+                if fsx::is_file(&p) {
+                    found = Some(p);
+                    break;
+                }
+            }
             match found {
                 Some(p) => todo.push(p),
                 None if imp.starts_with("google/protobuf/") => {}
                 None => {
                     // Probes: the import resolves once one of these exists.
-                    for d in includes {
-                        out.input(fsx::join(d, &imp));
+                    for d in &includes {
+                        if probes == MAX_PROBES {
+                            truncated = true;
+                            break 'probe;
+                        }
+                        probes += 1;
+                        out.input(fsx::join(d.as_path(), &imp));
                     }
                 }
             }
         }
+    }
+    if truncated {
+        // Every file the rest of the closure would add is below an include
+        // path: a resolved import is found there. An import names a path, not a
+        // `*.proto` one (`protoc` reads `descriptor.protodevel` too), so the
+        // whole directory is the membership that covers what was not probed.
+        for d in &includes {
+            out.membership(d.as_path(), "**", "protoc include path");
+        }
+        for f in todo {
+            out.input(f);
+        }
+        out.uncertain(
+            UncertaintyKind::PatternTooBroad,
+            format!(
+                "more than {MAX_PROBES} include path probes; every file below an include path is \
+                 an input instead"
+            ),
+        );
     }
 }
 
@@ -781,5 +836,122 @@ mod tests {
     fn entries_helper() {
         let v = config::parse_yaml("a: 1\nb: 2\n").unwrap();
         assert_eq!(config::entries(&v).unwrap().len(), 2);
+    }
+
+    fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tt-proto-{name}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for (p, c) in files {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, c).unwrap();
+        }
+        root.canonicalize().unwrap()
+    }
+
+    /// Every unresolved import is probed on every include path, so a script of
+    /// `-I` flags and one proto file of missing imports asks for the product of
+    /// the two. Past the budget the include paths cover it instead, and the
+    /// spec says so.
+    #[test]
+    fn import_probes_are_bounded() {
+        const DIRS: usize = 200;
+        const IMPORTS: usize = 200;
+        let mut src = String::from("syntax = \"proto3\";\n");
+        for i in 0..IMPORTS {
+            src.push_str(&format!("import \"m{i}.proto\";\n"));
+        }
+        let root = tree("probes", &[("entry.proto", &src)]);
+        let includes: Vec<PathBuf> = (0..DIRS)
+            .map(|i| {
+                let d = root.join(format!("inc{i}"));
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            })
+            .collect();
+        let mut out = TaskSpec::default();
+        proto_closure(&[root.join("entry.proto")], &includes, &mut out);
+
+        assert!(
+            out.inputs.len() <= MAX_PROBES + 1,
+            "{} inputs for {DIRS} include paths and {IMPORTS} imports",
+            out.inputs.len()
+        );
+        assert_eq!(out.memberships.len(), DIRS);
+        assert_eq!(
+            out.uncertainties
+                .iter()
+                .filter(|u| u.kind == UncertaintyKind::PatternTooBroad)
+                .count(),
+            1,
+            "{:?}",
+            out.uncertainties
+        );
+    }
+
+    /// An import names a path, not a `*.proto` one: `protoc` reads
+    /// `descriptor.protodevel` as well. A closure the budget cut short must
+    /// still cover a shared schema that other packages import.
+    #[test]
+    fn truncated_probes_cover_every_import_name() {
+        const DIRS: usize = 100;
+        const IMPORTS: usize = 100;
+        let mut src = String::from("syntax = \"proto3\";\n");
+        for i in 0..IMPORTS {
+            src.push_str(&format!("import \"m{i}.proto\";\n"));
+        }
+        // Past the budget: the imports below are never looked up.
+        src.push_str("import \"shared/descriptor.protodevel\";\n");
+        let root = tree("protodevel", &[("entry.proto", &src)]);
+        let includes: Vec<PathBuf> = (0..DIRS)
+            .map(|i| {
+                let d = root.join(format!("inc{i}"));
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            })
+            .collect();
+        let mut out = TaskSpec::default();
+        proto_closure(&[root.join("entry.proto")], &includes, &mut out);
+
+        assert_eq!(out.memberships.len(), DIRS);
+        let covers = out
+            .memberships
+            .iter()
+            .all(|m| crate::glob::matches(&m.pattern, "shared/descriptor.protodevel"));
+        assert!(
+            covers,
+            "{:?}",
+            out.memberships
+                .iter()
+                .map(|m| &m.pattern)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A script may repeat an include path: the probes below it are the same.
+    #[test]
+    fn repeated_include_paths_probe_once() {
+        let root = tree("dedupe", &[("entry.proto", "import \"missing.proto\";\n")]);
+        let inc = root.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let mut out = TaskSpec::default();
+        proto_closure(
+            &[root.join("entry.proto")],
+            &[inc.clone(), inc.clone(), inc.clone()],
+            &mut out,
+        );
+
+        assert_eq!(
+            out.inputs,
+            [root.join("entry.proto"), inc.join("missing.proto")]
+        );
+        assert!(out.uncertainties.is_empty(), "{:?}", out.uncertainties);
     }
 }

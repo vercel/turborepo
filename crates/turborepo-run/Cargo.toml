@@ -18,7 +18,6 @@ futures = { workspace = true }
 human_format = "1.1.0"
 itertools = { workspace = true }
 miette = { workspace = true }
-petgraph = { workspace = true }
 rayon = "1.7.0"
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 shared_child = "1.0.0"
@@ -34,6 +33,7 @@ turborepo-cache = { workspace = true }
 turborepo-ci = { workspace = true }
 turborepo-config = { workspace = true }
 turborepo-daemon = { workspace = true }
+turborepo-dirs = { path = "../turborepo-dirs" }
 turborepo-engine = { workspace = true }
 turborepo-env = { workspace = true }
 turborepo-errors = { workspace = true }
@@ -52,10 +52,12 @@ turborepo-run-opts = { workspace = true }
 turborepo-run-summary = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-scope = { workspace = true }
+turborepo-secret = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup" }
 turborepo-shim = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-stdio = { workspace = true }
+turborepo-style = { workspace = true }
 turborepo-task-access = { workspace = true }
 turborepo-task-filter = { workspace = true }
 turborepo-task-graph = { workspace = true }

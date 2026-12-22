@@ -27,7 +27,7 @@ mod store;
 mod user_store;
 
 pub use reclaim::{Live, Reclaimed};
-pub use selection::{Export, Launch, LaunchArg, ManagedVar, TreeRef, VarValue};
+pub use selection::{Export, Launch, LaunchArg, LaunchProgram, ManagedVar, TreeRef, VarValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub use store::{Activation, Ensured, EnvKey, Reuse, Selection, SetupSession};
@@ -86,6 +86,10 @@ pub struct Staging {
     inputs: serde_json::Value,
 }
 
+/// Staging adapter tag reserved for host-provided tools (which have no store
+/// tree; their binaries live on the host filesystem).
+const HOST_ADAPTER: &str = "host";
+
 impl Staging {
     /// `inputs` is one typed value holding every input the adapter's staging
     /// reads. Bump `revision` whenever that staging code would write
@@ -98,9 +102,25 @@ impl Staging {
             inputs: serde_json::to_value(inputs)?,
         })
     }
+
+    /// Staging metadata for a host-provided tool (never staged into `trees/`).
+    pub fn host(inputs: &impl Serialize) -> Result<Self, Error> {
+        Self::new(HOST_ADAPTER, 1, inputs)
+    }
+
+    /// Whether this tool is provided by the host rather than a store tree.
+    pub fn is_host(&self) -> bool {
+        self.adapter == HOST_ADAPTER
+    }
 }
 
 impl Tool {
+    /// Whether this tool is provided by the host rather than installed into a
+    /// store tree.
+    pub fn is_host(&self) -> bool {
+        self.staging.is_host()
+    }
+
     /// The paths in this tool's own tree that its exports run or pass.
     pub fn tree_files(&self) -> Vec<&str> {
         (self.executables.values())
@@ -213,14 +233,18 @@ fn validate_tool(tool: &Tool) -> Result<(), Error> {
 }
 
 /// A complete selection: every tool valid, ids and export names unique, and
-/// every launcher naming only selected trees.
+/// every launcher naming only selected trees (never a host tool as a tree).
 fn validate_tools(tools: &[Tool]) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
+    let mut tree_ids = BTreeSet::new();
     let mut names = BTreeSet::new();
     for tool in tools {
         validate_tool(tool)?;
         if !ids.insert(tool.id.as_str()) || !tool.executables.keys().all(|n| names.insert(n)) {
             return Err(Error::InvalidInventory);
+        }
+        if !tool.is_host() {
+            tree_ids.insert(tool.id.as_str());
         }
     }
     for tool in tools {
@@ -228,7 +252,7 @@ fn validate_tools(tools: &[Tool]) -> Result<(), Error> {
             if !export
                 .tree_files(&tool.id)
                 .iter()
-                .all(|(id, ..)| ids.contains(id))
+                .all(|(id, ..)| tree_ids.contains(id))
             {
                 return Err(Error::InvalidInventory);
             }
@@ -394,9 +418,13 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Every tree file an export runs or passes exists inside its own tree, and
-/// every file it runs is executable. `tree` maps a tool id to its tree root.
+/// every file it runs is executable. Host executables must exist as executable
+/// files on the host. `tree` maps a tool id to its tree root.
 fn check_executables(tool: &Tool, tree: impl Fn(&str) -> Option<PathBuf>) -> Result<(), Error> {
     for export in tool.executables.values() {
+        if let Some(host) = export.host_program() {
+            check_host_executable(Path::new(host))?;
+        }
         for (id, path, executed) in export.tree_files(&tool.id) {
             let root = fs::canonicalize(tree(id).ok_or(Error::InvalidInventory)?)?;
             let resolved = fs::canonicalize(root.join(relative_path(path)))?;
@@ -414,6 +442,36 @@ fn check_executables(tool: &Tool, tree: impl Fn(&str) -> Option<PathBuf>) -> Res
             }
             #[cfg(not(unix))]
             let _ = executed;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a host-provided executable still exists and is runnable.
+/// Follows symlinks because system tools (e.g. `/usr/bin/python3` or rustup
+/// proxies) are routinely symlinks owned by root.
+fn check_host_executable(path: &Path) -> Result<(), Error> {
+    if !path.is_absolute() {
+        return Err(Error::UnsafePath);
+    }
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::NotInstalled(format!(
+                "host binary {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_file() {
+        return Err(Error::Damaged(format!("host binary {}", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(Error::Damaged(format!("host binary {}", path.display())));
         }
     }
     Ok(())
