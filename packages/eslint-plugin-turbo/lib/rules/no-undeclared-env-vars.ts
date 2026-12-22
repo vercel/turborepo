@@ -458,10 +458,24 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     );
   };
 
+  // Setting or deleting a key doesn't read it from the environment
+  const isWrite = (node: Rule.Node): boolean => {
+    const { parent } = node;
+    return (
+      (parent?.type === "AssignmentExpression" &&
+        parent.operator === "=" &&
+        parent.left === node) ||
+      (parent?.type === "UnaryExpression" && parent.operator === "delete")
+    );
+  };
+
   return {
     MemberExpression(node) {
       // we only care about complete process env declarations and non-computed keys
-      if (isProcessEnv(node) || isImportMetaEnv(node)) {
+      if (
+        (isProcessEnv(node) || isImportMetaEnv(node)) &&
+        !isWrite(node.parent)
+      ) {
         // we're doing something with process.env
         if (!isComputed(node)) {
           // destructuring from process.env

@@ -148,9 +148,28 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     {
       code: "for (let x of ['ONE', 'TWO', 'THREE']) { console.log(process.env[x]); }",
       ...options()
+    },
+    {
+      code: `
+          process.env.TZ = "UTC";
+          process.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+          delete process.env.CI;
+        `,
+      ...options()
     }
   ],
   invalid: [
+    {
+      code: `
+          process.env.NODE_OPTIONS += " --enable-source-maps";
+          process.env.TZ = process.env.DEFAULT_TZ;
+        `,
+      ...options(),
+      errors: [
+        { message: "NODE_OPTIONS is not listed as a dependency in turbo.json" },
+        { message: "DEFAULT_TZ is not listed as a dependency in turbo.json" }
+      ]
+    },
     {
       code: "let { X } = process.env;",
       ...options(),
