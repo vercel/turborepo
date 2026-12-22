@@ -214,6 +214,7 @@ mod tests {
     const P521_CHILD: &str = "auth_http::tests::p521_issuer_metrics_export_child";
 
     /// Child entry point. The ordinary test run performs no work here.
+    #[allow(clippy::disallowed_methods)]
     #[tokio::test]
     async fn p521_issuer_metrics_export_child() {
         let Ok(url) = std::env::var("TURBO_OTEL_TEST_METRICS_URL") else {

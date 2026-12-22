@@ -813,6 +813,7 @@ mod tests {
 
     /// Child entry point. The ordinary test run performs no work here.
     #[cfg(not(feature = "native-tls"))]
+    #[allow(clippy::disallowed_methods)]
     #[test]
     fn p521_issuer_update_check_child() {
         let Ok(origin) = std::env::var("TURBO_UPDATER_TEST_ORIGIN") else {
