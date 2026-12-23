@@ -177,9 +177,11 @@ impl Lockfile for NpmLockfile {
             return Err(Error::MissingWorkspace(workspace_path.to_string()));
         }
 
+        // AllDependencies will return a key to avoid choosing the incorrect transitive
+        // dep. Any other name is a package name, which must not match the key of a
+        // workspace whose directory has the same name.
+        let lockfile_key = name.contains("node_modules/").then(|| name.to_string());
         let possible_keys = [
-            // AllDependencies will return a key to avoid choosing the incorrect transitive dep
-            name.to_string(),
             // If we didn't find the entry just using name, then this is an initial call to
             // ResolvePackage based on information coming from internal packages'
             // package.json First we check if the workspace uses a nested version of
@@ -188,8 +190,9 @@ impl Lockfile for NpmLockfile {
             // Next we check for a top level version of the package
             format!("node_modules/{name}"),
         ];
-        possible_keys
+        lockfile_key
             .into_iter()
+            .chain(possible_keys)
             .filter_map(|key| {
                 self.packages.get(&key).map(|pkg| {
                     let version = pkg.version.clone().unwrap_or_default();
@@ -1768,6 +1771,40 @@ mod test {
                 .version
                 .as_deref(),
             Some("1.0.0")
+        );
+    }
+
+    // Workspaces are keyed by directory, so a top-level directory can share its
+    // name with a registry package that another workspace depends on.
+    #[test]
+    fn test_resolve_package_ignores_workspace_directory_with_same_name() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"workspaces": ["web", "is-odd"]},
+                "web": {"version": "1.0.0", "dependencies": {"is-odd": "^3.0.0"}},
+                "is-odd": {"name": "@acme/is-odd", "version": "1.0.0"},
+                "node_modules/@acme/is-odd": {"resolved": "is-odd", "link": true},
+                "node_modules/web": {"resolved": "web", "link": true},
+                "node_modules/is-odd": {"version": "3.0.0"}
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let expected = Some(Package {
+            key: "node_modules/is-odd".into(),
+            version: "3.0.0".into(),
+        });
+
+        assert_eq!(
+            lockfile.resolve_package("web", "is-odd", "^3.0.0").unwrap(),
+            expected
+        );
+        // Transitive dependencies are passed as lockfile keys.
+        assert_eq!(
+            lockfile
+                .resolve_package("web", "node_modules/is-odd", "3.0.0")
+                .unwrap(),
+            expected
         );
     }
 
