@@ -1,7 +1,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import type { Rule } from "eslint";
-import type { Node, MemberExpression } from "estree";
+import type { AssignmentProperty, Node, MemberExpression } from "estree";
 import {
   type PackageJson,
   logger,
@@ -458,6 +458,19 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     );
   };
 
+  // The key that a destructured property reads, or undefined for a key that is
+  // only known at runtime. In `{ [name]: value }`, `name` is a variable and not
+  // the key itself
+  const staticKeyName = ({
+    computed,
+    key
+  }: AssignmentProperty): string | undefined => {
+    if (key.type === "Literal" && typeof key.value === "string") {
+      return key.value;
+    }
+    return !computed && key.type === "Identifier" ? key.name : undefined;
+  };
+
   // Setting or deleting a key doesn't read it from the environment
   const isWrite = (node: Rule.Node): boolean => {
     const { parent } = node;
@@ -482,8 +495,8 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
           if ("id" in node.parent && node.parent.id?.type === "ObjectPattern") {
             const values = node.parent.id.properties.values();
             for (const item of Array.from(values)) {
-              if ("key" in item && "name" in item.key) {
-                checkKey(node.parent, item.key.name);
+              if (item.type === "Property") {
+                checkKey(node.parent, staticKeyName(item));
               }
             }
           }
