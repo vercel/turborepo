@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::{LogEvent, Logger, OutputChannel};
+use crate::{CacheResult, LogEvent, Logger, OutputChannel, OutputLogs, TaskEvent};
 
 /// Whether task output is streamed immediately or buffered for atomic flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +142,26 @@ impl TaskHandle {
         }
     }
 
+    /// Report the task's cache outcome to every sink.
+    ///
+    /// Dispatched to the sinks immediately, never through the grouped
+    /// buffer: a cache status describes a decision that has already
+    /// happened, and holding it back until the task ends would show the user
+    /// the reason for a hit only after its output.
+    pub fn cache_status(
+        &self,
+        status: impl Into<String>,
+        result: CacheResult,
+        output_logs: OutputLogs,
+    ) {
+        self.layer.logger.task_event(&TaskEvent::CacheStatus {
+            task: self.task_id.clone(),
+            status: status.into(),
+            result,
+            output_logs,
+        });
+    }
+
     /// Complete this task, flushing any buffered output.
     ///
     /// In grouped mode, acquires the flush lock to prevent interleaving
@@ -222,6 +242,7 @@ mod tests {
     /// Test sink that records all calls for assertions.
     struct RecordingSink {
         events: Mutex<Vec<LogEvent>>,
+        task_events: Mutex<Vec<TaskEvent>>,
         output_chunks: Mutex<Vec<(String, OutputChannel, Vec<u8>)>>,
         group_begins: Mutex<Vec<(String, bool)>>,
         group_ends: Mutex<Vec<(String, bool)>>,
@@ -231,6 +252,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 events: Mutex::new(Vec::new()),
+                task_events: Mutex::new(Vec::new()),
                 output_chunks: Mutex::new(Vec::new()),
                 group_begins: Mutex::new(Vec::new()),
                 group_ends: Mutex::new(Vec::new()),
@@ -248,6 +270,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task.to_string(), channel, bytes.to_vec()));
+        }
+
+        fn task_event(&self, event: &TaskEvent) {
+            self.task_events.lock().unwrap().push(event.clone());
         }
 
         fn begin_task_group(&self, task: &str, is_error: bool) {
@@ -321,6 +347,58 @@ mod tests {
         let ends = sink.group_ends.lock().unwrap();
         assert_eq!(ends.len(), 1);
         assert_eq!(ends[0], ("web#build".to_string(), false));
+    }
+
+    #[test]
+    fn cache_status_skips_the_grouped_buffer() {
+        let (sink, layer) = setup(GroupingMode::Grouped);
+        let mut handle = layer.task("web#build");
+
+        handle.task_output(OutputChannel::Stdout, b"building...\n");
+        handle.cache_status(
+            "cache hit, replaying logs",
+            CacheResult::Hit,
+            OutputLogs::Full,
+        );
+
+        // The status reaches the sink before the task's output does, so a
+        // grouped run does not report a cache hit only once it finished.
+        let task_events = sink.task_events.lock().unwrap();
+        assert_eq!(task_events.len(), 1);
+        assert_eq!(
+            task_events[0],
+            TaskEvent::CacheStatus {
+                task: "web#build".to_string(),
+                status: "cache hit, replaying logs".to_string(),
+                result: CacheResult::Hit,
+                output_logs: OutputLogs::Full,
+            }
+        );
+        assert!(sink.output_chunks.lock().unwrap().is_empty());
+
+        handle.finish(false);
+        assert_eq!(sink.output_chunks.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cache_status_uses_the_task_output_identifier() {
+        let (sink, layer) = setup(GroupingMode::Passthrough);
+        let handle = layer.task_with_label("web#build", "web:build");
+
+        handle.cache_status(
+            "cache miss, executing abc123",
+            CacheResult::Miss,
+            OutputLogs::HashOnly,
+        );
+
+        let task_events = sink.task_events.lock().unwrap();
+        assert!(matches!(
+            &task_events[0],
+            TaskEvent::CacheStatus { task, result, output_logs, .. }
+                if task == "web#build"
+                    && *result == CacheResult::Miss
+                    && *output_logs == OutputLogs::HashOnly
+        ));
     }
 
     #[test]

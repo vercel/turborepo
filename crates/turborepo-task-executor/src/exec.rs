@@ -386,10 +386,9 @@ where
             }
         }
 
-        let tui_sender = task_output.sender();
         let cache_result = validated_restore(
             self.task_cache
-                .restore_outputs(task_handle, tui_sender, telemetry)
+                .restore_outputs(task_handle, telemetry)
                 .instrument(tracing::info_span!("cache_restore", task = %self.task_id)),
             self.managed_environment.as_deref(),
         )
@@ -540,7 +539,7 @@ where
         match exit_status {
             ChildExit::Finished(Some(0)) => Ok(ExecOutcome::Success(SuccessOutcome::Run)),
             ChildExit::Finished(Some(code)) => {
-                if let Err(e) = self.task_cache.on_error(task_handle, tui_sender) {
+                if let Err(e) = self.task_cache.on_error(task_handle) {
                     error!("error reading logs: {e}");
                 }
                 // Check if this looks like an OOM-related exit code
@@ -571,7 +570,7 @@ where
                 })
             }
             ChildExit::Finished(None) | ChildExit::Failed => {
-                if let Err(e) = self.task_cache.on_error(task_handle, tui_sender) {
+                if let Err(e) = self.task_cache.on_error(task_handle) {
                     error!("error reading logs: {e}");
                 }
                 let message = format!("command {} exited unexpectedly", process.label());
@@ -593,7 +592,7 @@ where
             }
             ChildExit::KilledExternal => {
                 const SIGKILL_EXIT_CODE: i32 = 137;
-                if let Err(e) = self.task_cache.on_error(task_handle, tui_sender) {
+                if let Err(e) = self.task_cache.on_error(task_handle) {
                     error!("error reading logs: {e}");
                 }
                 let message = format!(

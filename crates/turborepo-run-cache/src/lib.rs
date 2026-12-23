@@ -25,6 +25,7 @@ use turborepo_cache::{
     AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, UploadMap,
 };
 use turborepo_hash::{FileHashes, TurboHash};
+use turborepo_log::{CacheResult, OutputChannel, OutputLogs, grouping::TaskHandle};
 use turborepo_repository::package_graph::PackageTaskContext;
 use turborepo_scm::{LazyGitState, SCM};
 use turborepo_style::{ColorConfig, ColorStripWriter, GREY, color};
@@ -33,7 +34,7 @@ use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{
     OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs, TaskOutputsExt,
 };
-use turborepo_ui::{LogWriter, tui::event::CacheResult};
+use turborepo_ui::LogWriter;
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, thiserror::Error)]
@@ -438,29 +439,20 @@ impl TaskCache {
     }
 
     /// Will read log file and write to output a line at a time
-    fn replay_log_file(
-        &self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-    ) -> Result<(), Error> {
+    fn replay_log_file(&self, task_handle: &mut TaskHandle) -> Result<(), Error> {
         if self.log_file_path.exists() {
-            let writer =
-                self.display_writer(task_handle.writer(turborepo_log::OutputChannel::Stdout));
+            let writer = self.display_writer(task_handle.writer(OutputChannel::Stdout));
             turborepo_ui::replay_logs(writer, &self.log_file_path)?;
         }
 
         Ok(())
     }
 
-    pub fn on_error(
-        &self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-        tui_sender: Option<&turborepo_ui::sender::TaskSender>,
-    ) -> Result<(), Error> {
+    pub fn on_error(&self, task_handle: &mut TaskHandle) -> Result<(), Error> {
         if self.task_output_logs == OutputLogsMode::ErrorsOnly {
             if !self.errors_only_show_hash {
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache miss, executing {}",
                         color!(self.ui, GREY, "{}", self.hash)
@@ -474,24 +466,17 @@ impl TaskCache {
         Ok(())
     }
 
-    /// Write a cache status message to the task output stream.
+    /// Report a cache status to the run's sinks through the task's handle,
+    /// and write its line to the task output stream.
     ///
-    /// This renders as plain text with the task's prefix — matching
-    /// the old `PrefixedUI::output()` behavior. Empty messages are
-    /// silently ignored.
-    fn write_status(
-        &self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-        tui_sender: Option<&turborepo_ui::sender::TaskSender>,
-        message: &str,
-        result: turborepo_ui::tui::event::CacheResult,
-    ) {
-        if let Some(sender) = tui_sender {
-            sender.status(message, result, self.task_output_logs.into());
-        }
+    /// The line renders as plain text with the task's prefix — matching the
+    /// old `PrefixedUI::output()` behavior. An empty message still reports
+    /// the cache result, which log persistence needs, but writes no line.
+    fn write_status(&self, task_handle: &mut TaskHandle, message: &str, result: CacheResult) {
+        task_handle.cache_status(message, result, log_output_logs(self.task_output_logs));
         if !message.is_empty() {
             let line = format!("{message}\n");
-            task_handle.task_output(turborepo_log::OutputChannel::Stdout, line.as_bytes());
+            task_handle.task_output(OutputChannel::Stdout, line.as_bytes());
         }
     }
 
@@ -590,8 +575,7 @@ impl TaskCache {
 
     pub async fn restore_outputs(
         &mut self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-        tui_sender: Option<&turborepo_ui::sender::TaskSender>,
+        task_handle: &mut TaskHandle,
         telemetry: &PackageTaskEventBuilder,
     ) -> Result<Option<CacheHitMetadata>, Error> {
         if self.caching_disabled || self.run_cache.reads_disabled {
@@ -614,12 +598,7 @@ impl TaskCache {
                     color!(self.ui, GREY, "{}", self.hash)
                 )
             };
-            self.write_status(
-                task_handle,
-                tui_sender,
-                &message,
-                turborepo_ui::tui::event::CacheResult::Miss,
-            );
+            self.write_status(task_handle, &message, CacheResult::Miss);
 
             return Ok(None);
         }
@@ -703,7 +682,7 @@ impl TaskCache {
                         color!(self.ui, GREY, "{}", self.hash)
                     )
                 };
-                self.write_status(task_handle, tui_sender, &message, CacheResult::Miss);
+                self.write_status(task_handle, &message, CacheResult::Miss);
 
                 return Ok(None);
             };
@@ -756,7 +735,6 @@ impl TaskCache {
             OutputLogsMode::HashOnly | OutputLogsMode::NewOnly => {
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache hit{}, suppressing logs {}",
                         more_context,
@@ -769,7 +747,6 @@ impl TaskCache {
                 debug!("log file path: {}", self.log_file_path);
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache hit{}, replaying logs {}",
                         more_context,
@@ -783,7 +760,6 @@ impl TaskCache {
                 debug!("log file path: {}", self.log_file_path);
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache hit{}, replaying logs (no errors) {}",
                         more_context,
@@ -1050,6 +1026,21 @@ fn format_sha_context(meta: Option<&CacheHitMetadata>) -> Option<String> {
     })
 }
 
+/// Translate a task's configured output verbosity into the value sinks
+/// receive with its cache status.
+///
+/// A cache hit ends without ever reporting a started task, so the cache status
+/// is what carries the verbosity that log persistence needs.
+fn log_output_logs(mode: OutputLogsMode) -> OutputLogs {
+    match mode {
+        OutputLogsMode::Full => OutputLogs::Full,
+        OutputLogsMode::None => OutputLogs::None,
+        OutputLogsMode::HashOnly => OutputLogs::HashOnly,
+        OutputLogsMode::NewOnly => OutputLogs::NewOnly,
+        OutputLogsMode::ErrorsOnly => OutputLogs::ErrorsOnly,
+    }
+}
+
 #[cfg(test)]
 mod test {
     mod scoped_logs;
@@ -1069,7 +1060,9 @@ mod test {
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
-    use turborepo_log::{LogSink, Logger, OutputChannel, grouping::GroupingLayer};
+    use turborepo_log::{
+        CacheResult, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, grouping::GroupingLayer,
+    };
     use turborepo_repository::{
         bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
@@ -1493,11 +1486,29 @@ mod test {
     #[derive(Default)]
     struct RecordingSink {
         output: Mutex<Vec<u8>>,
+        task_events: Mutex<Vec<TaskEvent>>,
     }
 
     impl RecordingSink {
         fn output_string(&self) -> String {
             String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+        }
+
+        fn cache_statuses(&self) -> Vec<(String, String, CacheResult, OutputLogs)> {
+            self.task_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    TaskEvent::CacheStatus {
+                        task,
+                        status,
+                        result,
+                        output_logs,
+                    } => Some((task.clone(), status.clone(), *result, *output_logs)),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -1507,12 +1518,22 @@ mod test {
         fn task_output(&self, _task: &str, _channel: OutputChannel, bytes: &[u8]) {
             self.output.lock().unwrap().extend_from_slice(bytes);
         }
+
+        fn task_event(&self, event: &TaskEvent) {
+            self.task_events.lock().unwrap().push(event.clone());
+        }
     }
 
     fn recording_task_handle() -> (Arc<RecordingSink>, turborepo_log::grouping::TaskHandle) {
+        recording_task_handle_in(turborepo_log::grouping::GroupingMode::Passthrough)
+    }
+
+    fn recording_task_handle_in(
+        mode: turborepo_log::grouping::GroupingMode,
+    ) -> (Arc<RecordingSink>, turborepo_log::grouping::TaskHandle) {
         let sink = Arc::new(RecordingSink::default());
         let logger = Arc::new(Logger::new(vec![Box::new(sink.clone())]));
-        let layer = GroupingLayer::new(logger, turborepo_log::grouping::GroupingMode::Passthrough);
+        let layer = GroupingLayer::new(logger, mode);
         let handle = layer.task("pkg#build");
         (sink, handle)
     }
@@ -1826,7 +1847,7 @@ mod test {
             let (sink, mut handle) = recording_task_handle();
 
             let result = task_cache
-                .restore_outputs(&mut handle, None, &telemetry)
+                .restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap();
             assert!(result.is_none());
@@ -1943,7 +1964,7 @@ mod test {
             let (sink, mut handle) = recording_task_handle();
 
             let result = task_cache
-                .restore_outputs(&mut handle, None, &telemetry)
+                .restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap();
             assert!(result.is_some());
@@ -1978,11 +1999,77 @@ mod test {
         );
         let (sink, mut handle) = recording_task_handle();
 
-        task_cache.on_error(&mut handle, None).unwrap();
+        task_cache.on_error(&mut handle).unwrap();
 
         let output = sink.output_string();
         assert!(output.contains("cache miss, executing test-hash"));
         assert!(output.contains("error-output"));
+    }
+
+    /// A cache status travels on the task's handle, so a sink sees the same
+    /// status the user sees as text, and sees it once.
+    #[tokio::test]
+    async fn cache_status_is_reported_through_the_task_handle() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
+        let mut task_cache = task_cache_for_outputs_with_mode(
+            &repo_root,
+            vec!["pkg/.turbo/turbo-build.log".to_string()],
+            OutputLogsMode::Full,
+            false,
+        );
+        let (sink, mut handle) = recording_task_handle();
+
+        assert!(
+            task_cache
+                .restore_outputs(&mut handle, &telemetry)
+                .await
+                .unwrap()
+                .is_none(),
+            "the fixture has no cache entry"
+        );
+
+        let statuses = sink.cache_statuses();
+        assert_eq!(statuses.len(), 1, "one status, reported once: {statuses:?}");
+        let (task, status, result, output_logs) = &statuses[0];
+        assert_eq!(task, &task_cache.task_id.to_string());
+        assert_eq!(status, "cache miss, executing test-hash");
+        assert_eq!(*result, CacheResult::Miss);
+        assert_eq!(*output_logs, OutputLogs::Full);
+        assert_eq!(sink.output_string(), format!("{status}\n"));
+    }
+
+    /// Grouped log order holds a task's output until it ends. The cache status
+    /// must not wait with it, or a grouped run reports a hit only once the task
+    /// it describes is over.
+    #[tokio::test]
+    async fn grouped_log_order_does_not_delay_the_cache_status() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
+        let mut task_cache = task_cache_for_outputs_with_mode(
+            &repo_root,
+            vec!["pkg/.turbo/turbo-build.log".to_string()],
+            OutputLogsMode::Full,
+            false,
+        );
+        let (sink, mut handle) =
+            recording_task_handle_in(turborepo_log::grouping::GroupingMode::Grouped);
+
+        task_cache
+            .restore_outputs(&mut handle, &telemetry)
+            .await
+            .unwrap();
+
+        assert_eq!(sink.cache_statuses().len(), 1);
+        assert!(
+            sink.output_string().is_empty(),
+            "grouped mode still holds the status line"
+        );
+
+        handle.finish(false);
+        assert_eq!(sink.output_string(), "cache miss, executing test-hash\n");
     }
 
     #[tokio::test]
@@ -2021,7 +2108,7 @@ mod test {
             task_cache.task_output_logs = OutputLogsMode::ErrorsOnly;
             task_cache.errors_only_show_hash = true;
             let (sink, mut handle) = recording_task_handle();
-            task_cache.on_error(&mut handle, None).unwrap();
+            task_cache.on_error(&mut handle).unwrap();
             assert_eq!(sink.output_string(), expected, "{ui:?} replay");
         }
     }
