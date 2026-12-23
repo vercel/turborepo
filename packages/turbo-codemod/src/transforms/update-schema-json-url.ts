@@ -1,5 +1,4 @@
-import fs from "fs-extra";
-import { resolveTurboConfigPath } from "@turbo/utils";
+import { readTurboJson, resolveTurboConfigPath } from "@turbo/utils";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
 import type { Transformer, TransformerArgs } from "../types";
@@ -43,8 +42,8 @@ export function transformer({
   }
 
   try {
-    // Read turbo.json as string to preserve formatting
-    const turboConfigContent = fs.readFileSync(turboConfigPath, "utf8");
+    // The text, not the value, is what this transform rewrites
+    const turboConfigContent = readTurboJson(turboConfigPath).text;
 
     // Check if it has the v1 schema URL
     if (turboConfigContent.includes("https://turborepo.dev/schema.v1.json")) {
