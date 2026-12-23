@@ -9,7 +9,8 @@
 
 use std::{
     collections::HashSet,
-    io::Write,
+    fs::File,
+    io::{ErrorKind, Write},
     str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -270,6 +271,33 @@ impl RunCache {
     }
 }
 
+/// Keep `.turbo` task logs out of packed tarballs when root `.gitignore` does
+/// not apply.
+fn ensure_log_dir_npmignore(log_file_path: &AbsoluteSystemPath) {
+    let Some(log_dir) = log_file_path.parent() else {
+        return;
+    };
+    if log_dir.file_name() != Some(turborepo_types::LOG_DIR)
+        || !log_dir
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return;
+    }
+    let npmignore_path = log_dir.join_component(".npmignore");
+    match File::create_new(&npmignore_path) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(b"*\n") {
+                drop(file);
+                let _ = npmignore_path.remove_file();
+                debug!("failed to write {npmignore_path}: {err}");
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => debug!("failed to create {npmignore_path}: {err}"),
+    }
+}
+
 /// Recognize managed, identity-suffixed log files inside .turbo.
 /// Ordinary user artifacts (including other .log files) are not filtered out.
 fn is_scoped_task_log(path: &AbsoluteSystemPath) -> bool {
@@ -515,6 +543,7 @@ impl TaskCache {
 
         if needs_log_file {
             log_writer.with_log_file(&self.log_file_path)?;
+            ensure_log_dir_npmignore(&self.log_file_path);
         }
 
         match self.task_output_logs {
@@ -709,6 +738,9 @@ impl TaskCache {
             };
 
             self.expanded_outputs = restored_files;
+            if self.log_file_path.exists() {
+                ensure_log_dir_npmignore(&self.log_file_path);
+            }
 
             if let Some(output_watcher) = &self.output_watcher {
                 let exclusion_strings: Vec<String> = self
@@ -1781,6 +1813,63 @@ mod test {
                 "{mode:?} log file creation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn log_dir_npmignore_is_written_without_being_cached() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
+        let log_dir = repo_root.join_components(&["pkg", ".turbo"]);
+        let npmignore = log_dir.join_component(".npmignore");
+
+        let mut writer_task = task_cache_for_outputs_with_mode(
+            &repo_root,
+            vec!["pkg/.turbo/turbo-build.log".to_string()],
+            OutputLogsMode::Full,
+            false,
+        );
+        {
+            let mut writer = writer_task.output_writer(std::io::sink()).unwrap();
+            writer.write_all(b"build-output\n").unwrap();
+        }
+        assert_eq!(npmignore.read_to_string().unwrap(), "*\n");
+
+        writer_task
+            .save_outputs(Duration::from_millis(10), &telemetry)
+            .await
+            .unwrap();
+        writer_task.run_cache.cache.wait().await.unwrap();
+        let expected_log = repo_root.anchor(&writer_task.log_file_path).unwrap();
+        assert_eq!(
+            writer_task.expanded_outputs(),
+            std::slice::from_ref(&expected_log)
+        );
+
+        log_dir.remove_dir_all().unwrap();
+        let mut restore_task = task_cache_for_outputs_with_mode(
+            &repo_root,
+            vec!["pkg/.turbo/turbo-build.log".to_string()],
+            OutputLogsMode::None,
+            false,
+        );
+        let (_, mut handle) = recording_task_handle();
+        assert!(
+            restore_task
+                .restore_outputs(&mut handle, None, &telemetry)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            restore_task.expanded_outputs(),
+            std::slice::from_ref(&expected_log)
+        );
+        assert_eq!(npmignore.read_to_string().unwrap(), "*\n");
+
+        npmignore.create_with_contents("custom\n").unwrap();
+        let _ = writer_task.output_writer(std::io::sink()).unwrap();
+        assert_eq!(npmignore.read_to_string().unwrap(), "custom\n");
     }
 
     #[tokio::test]
