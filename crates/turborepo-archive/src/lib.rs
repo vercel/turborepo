@@ -11,12 +11,13 @@
 //! tree and created only after all extraction writes. Targets must exist inside
 //! the expected root; intermediate target components must be real directories.
 //! Cycles (including directory cycles) are rejected. Symlink creation is Unix
-//! only; hard links, GNU long links, special files and sparse/PAX TAR remain
-//! unsupported. This is not a Node installer. GNU long names use bounded
-//! raw-header processing. Byte limits include compressed input and the whole
-//! decoded TAR (headers/padding/trailers), not just advertised entry sizes.
-//! Unix file rwx bits are preserved with owner read/write enabled and special
-//! bits stripped; directories stay private/writable for cleanup. Windows has
+//! only; hard links, GNU long links, special files and sparse TAR remain
+//! unsupported, as do PAX records other than those named below. This is not a
+//! Node installer. GNU long names use bounded raw-header processing. Byte
+//! limits include compressed input and the whole decoded TAR
+//! (headers/padding/trailers), not just advertised entry sizes. Unix file rwx
+//! bits are preserved with owner read/write enabled and special bits stripped;
+//! directories stay private/writable for cleanup. Windows has
 //! no Unix executable-mode equivalent. ZIP supports single-disk ZIP32 stored
 //! and DEFLATE entries, with optional data descriptors. Encryption, ZIP64,
 //! self-extracting prefixes, reordered/overlapping local records, and unknown
@@ -30,7 +31,9 @@
 //! Matching is exact and case-sensitive on whole components below the layout
 //! root. Excluded entries are parsed and bounded but never written, and links
 //! cannot resolve into them. A PAX `path` record is accepted only to identify
-//! such a skipped entry; PAX is otherwise unsupported.
+//! such a skipped entry. PAX `mtime`, `atime` and `ctime` records are accepted
+//! on any entry and ignored, because extraction never applies timestamps. PAX
+//! is otherwise unsupported.
 //! An adapter may accept named quirks of its own upstream through
 //! [`Allowances`]; [`extract`] accepts none.
 
@@ -637,13 +640,53 @@ fn link_target(
     Ok(resolved)
 }
 
+/// What an accepted PAX header says about the one entry it describes.
+enum PaxHeader {
+    /// Its `path` names an excluded entry, which is never written.
+    ExcludedPath,
+    /// Only timestamps, which extraction never applies. The entry's own header
+    /// stays authoritative.
+    Timestamps,
+}
+
+/// Raw iteration never applies PAX records, so ignoring one that changes an
+/// entry's name, size or link would extract something other than what the
+/// archive describes. Only records that cannot do so are accepted.
+fn pax_header(records: &[u8], tree: &Tree) -> Result<PaxHeader, Error> {
+    if records.is_empty() {
+        return Err(Error::UnsupportedEntry);
+    }
+    // tar's iterator silently stops at an empty line, which would hide every
+    // record after it.
+    if !records.ends_with(b"\n")
+        || records.starts_with(b"\n")
+        || records.windows(2).any(|pair| pair == b"\n\n")
+    {
+        return Err(Error::InvalidArchive);
+    }
+    let mut path = None;
+    for record in tar::PaxExtensions::new(records) {
+        let record = record.map_err(|_| Error::InvalidArchive)?;
+        match record.key_bytes() {
+            b"mtime" | b"atime" | b"ctime" => {}
+            b"path" if path.is_none() => path = Some(record.value_bytes()),
+            _ => return Err(Error::UnsupportedEntry),
+        }
+    }
+    match path {
+        None => Ok(PaxHeader::Timestamps),
+        Some(path) if tree.excluded(path) => Ok(PaxHeader::ExcludedPath),
+        Some(_) => Err(Error::UnsupportedEntry),
+    }
+}
+
 fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
     if !bytes.len().is_multiple_of(512) {
         return Err(Error::InvalidArchive);
     }
     let mut archive = tar::Archive::new(Cursor::new(bytes));
     let mut pending = None;
-    let mut pax = false;
+    let mut pax = None;
     for (i, entry) in archive
         .entries()
         .map_err(|_| Error::InvalidArchive)?
@@ -667,36 +710,23 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
             return Err(Error::UnsupportedSymlinkPlatform);
         }
         if kind.is_pax_local_extensions() {
-            if pending.is_some() || pax {
+            if pending.is_some() || pax.is_some() {
                 return Err(Error::InvalidArchive);
             }
-            if size > tree.limits.path_bytes as u64 + 32 {
+            // Room for a path and three timestamps: 32 bytes for each timestamp
+            // record and for the framing around the path.
+            if size > tree.limits.path_bytes as u64 + 4 * 32 {
                 return Err(Error::LimitExceeded);
             }
-            // Raw iteration never applies PAX sizes or links, so only a lone
-            // `path` naming an excluded (never written) entry is safe.
-            let mut path = None;
-            for record in entry
-                .pax_extensions()
-                .map_err(|_| Error::InvalidArchive)?
-                .into_iter()
-                .flatten()
-            {
-                let record = record.map_err(|_| Error::InvalidArchive)?;
-                if record.key_bytes() != b"path"
-                    || path.replace(record.value_bytes().to_vec()).is_some()
-                {
-                    return Err(Error::UnsupportedEntry);
-                }
-            }
-            if !path.is_some_and(|path| tree.excluded(&path)) {
-                return Err(Error::UnsupportedEntry);
-            }
-            pax = true;
+            let mut records = Vec::new();
+            entry
+                .read_to_end(&mut records)
+                .map_err(|_| Error::InvalidArchive)?;
+            pax = Some(pax_header(&records, tree)?);
             continue;
         }
         if kind.is_gnu_longname() {
-            if pending.is_some() || pax {
+            if pending.is_some() || pax.is_some() {
                 return Err(Error::InvalidArchive);
             }
             if size > tree.limits.path_bytes as u64 + 1 {
@@ -723,8 +753,8 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
         let name = pending
             .take()
             .unwrap_or_else(|| entry.path_bytes().into_owned());
-        // A PAX-described entry is skipped without trusting its header name.
-        if std::mem::take(&mut pax) || tree.excluded(&name) {
+        // A PAX-named entry is skipped without trusting its header name.
+        if matches!(pax.take(), Some(PaxHeader::ExcludedPath)) || tree.excluded(&name) {
             continue;
         }
         let mode = entry.header().mode().map_err(|_| Error::InvalidArchive)?;
@@ -750,7 +780,7 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
     }
     let position = archive.into_inner().position() as usize;
     if pending.is_some()
-        || pax
+        || pax.is_some()
         || bytes.len().saturating_sub(position) < 512
         || bytes[position..].iter().any(|b| *b != 0)
     {
