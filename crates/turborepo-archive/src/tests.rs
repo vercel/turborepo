@@ -472,6 +472,94 @@ fn excluded_subtrees_skip_pax_named_entries_without_writing() {
         Err(UnsafePath)
     ));
 }
+// GNU tar's `--format=pax` writes these for every entry, as in the Linux
+// archives of git-lfs.
+const TIMES: &[(&str, &[u8])] = &[
+    ("mtime", b"1733284836.643153533"),
+    ("atime", b"1733284837.135154522"),
+    ("ctime", b"1733284836.643153533"),
+];
+
+#[test]
+fn pax_timestamps_are_ignored_and_the_entry_is_extracted() {
+    let entries = [
+        ("pkg/bin/", Directory, &b""[..], TIMES),
+        ("pkg/bin/tool", Regular, b"tool", TIMES),
+        ("pkg/README", Regular, b"readme", &TIMES[..1]),
+        ("pkg/plain", Regular, b"plain", &[]),
+        #[cfg(unix)]
+        ("pkg/bin/alias", Kind::Symlink, b"tool", TIMES),
+    ];
+    let archive = pax_tar(&entries);
+    for (bytes, format) in [(archive.clone(), Tar), (gzip(&archive), TarGz)] {
+        let extracted = unpack(bytes, format, limits()).unwrap();
+        let read = |path| fs::read(extracted.root_path().join(path)).unwrap();
+        assert_eq!(read("bin/tool"), b"tool");
+        assert_eq!(read("README"), b"readme");
+        assert_eq!(read("plain"), b"plain");
+        #[cfg(unix)]
+        assert_eq!(read("bin/alias"), b"tool");
+    }
+    // Timestamps neither defeat an exclusion nor cause one.
+    let excluded_path = [TIMES, UTF8].concat();
+    let archive = pax_tar(&[
+        ("pkg/bin/tool", Regular, b"tool", TIMES),
+        ("pkg/test/a", Regular, b"skipped", TIMES),
+        ("pkg/test/x.go", Regular, b"skipped", &excluded_path),
+    ]);
+    let extracted = unpack_excluding(archive, &["bin/tool"], &["test"]).unwrap();
+    assert!(extracted.root_path().join("bin/tool").is_file());
+    assert!(!extracted.root_path().join("test").exists());
+}
+#[test]
+fn pax_timestamps_do_not_admit_other_records_or_relax_entry_checks() {
+    // Ignoring any of these would extract something else than described.
+    for record in [
+        ("path", b"pkg/bin/other".as_slice()),
+        ("linkpath", b"other"),
+        ("size", b"1"),
+        ("GNU.sparse.major", b"1"),
+        ("SCHILY.xattr.security.capability", b"x"),
+        ("MTIME", b"1"),
+    ] {
+        for at in 0..=TIMES.len() {
+            let mut pax = TIMES.to_vec();
+            pax.insert(at, record);
+            let bytes = pax_tar(&[("pkg/bin/tool", Regular, b"tool", &pax)]);
+            rejected(bytes, Tar, limits(), UnsupportedEntry);
+        }
+    }
+    // The tar crate stops reading records at an empty line; ours must not.
+    for records in [
+        &b"11 mtime=1\n\n22 path=pkg/bin/other\n"[..],
+        b"\n11 mtime=1\n",
+        b"11 mtime=1\n\n",
+        b"11 mtime=1",
+        b"12 mtime=1\n",
+    ] {
+        let bytes = tar(&[
+            ("pkg/pax", Kind::XHeader, records),
+            ("pkg/bin/tool", Regular, b"tool"),
+        ]);
+        rejected(bytes, Tar, limits(), InvalidArchive);
+    }
+    let orphan = pax_tar(&[TOOL, ("", Regular, b"", TIMES)]);
+    rejected(orphan, Tar, limits(), InvalidArchive);
+    let repeated = pax_tar(&[
+        ("", Regular, b"", TIMES),
+        ("pkg/bin/tool", Regular, b"", TIMES),
+    ]);
+    rejected(repeated, Tar, limits(), InvalidArchive);
+    let traversal = tar(&[
+        ("pkg/pax", Kind::XHeader, b"11 mtime=1\n"),
+        ("pkg/../escape", Regular, b"x"),
+    ]);
+    rejected(traversal, Tar, limits(), UnsafePath);
+    let long = "1".repeat(1024);
+    let oversized: &[(&str, &[u8])] = &[("mtime", long.as_bytes())];
+    let bytes = pax_tar(&[("pkg/bin/tool", Regular, b"tool", oversized)]);
+    rejected(bytes, Tar, limits(), LimitExceeded);
+}
 #[test]
 fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
     // Exact, case-sensitive whole components: lookalikes are still validated.
