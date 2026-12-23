@@ -1,7 +1,9 @@
 import path from "node:path";
 import fs from "fs-extra";
 import picocolors from "picocolors";
+import semver from "semver";
 import type {
+  PackageManager,
   Project,
   Workspace,
   AvailablePackageManagerDetails,
@@ -19,6 +21,41 @@ interface DependencyGroups {
   optionalDependencies?: DependencyList;
 }
 
+const WORKSPACE_PROTOCOL = "workspace:";
+
+// package managers that need no changes to each other's workspace dependencies,
+// other than removing `workspace:` for the ones that can't read it
+const INTERCHANGEABLE_MANAGERS: Array<PackageManager> = ["yarn", "npm", "bun"];
+
+/**
+ * Convert a `workspace:` range to one that every package manager can read.
+ *
+ * `workspace:^` and `workspace:~` take their version from the workspace they
+ * point at, so removing the protocol alone would leave a bare `^` or `~`, which
+ * is not a valid range.
+ */
+function removeWorkspaceProtocol({
+  range,
+  workspace
+}: {
+  range: string;
+  workspace: Workspace;
+}): string {
+  if (!range.startsWith(WORKSPACE_PROTOCOL)) {
+    return range;
+  }
+
+  const version = range.slice(WORKSPACE_PROTOCOL.length);
+  if (version !== "^" && version !== "~") {
+    return version;
+  }
+
+  const workspaceVersion = semver.valid(
+    getPackageJson({ workspaceRoot: workspace.paths.root }).version
+  );
+  return workspaceVersion ? `${version}${workspaceVersion}` : "*";
+}
+
 function updateDependencyList({
   dependencyList,
   project,
@@ -31,16 +68,21 @@ function updateDependencyList({
   const updated: Array<string> = [];
   for (const workspace of project.workspaceData.workspaces) {
     const { name } = workspace;
-    if (dependencyList[name]) {
-      const workspaceVersion = dependencyList[name];
-      const version = workspaceVersion.startsWith("workspace:")
-        ? workspaceVersion.slice("workspace:".length)
-        : workspaceVersion;
-      dependencyList[name] =
-        to.name === "pnpm" || to.name === "vlt"
-          ? `workspace:${version}`
-          : version;
-      updated.push(name);
+    const range = dependencyList[name];
+    if (range) {
+      let updatedRange: string;
+      if (to.name === "pnpm" || to.name === "vlt") {
+        updatedRange = range.startsWith(WORKSPACE_PROTOCOL)
+          ? range
+          : `${WORKSPACE_PROTOCOL}${range}`;
+      } else {
+        updatedRange = removeWorkspaceProtocol({ range, workspace });
+      }
+
+      if (updatedRange !== range) {
+        dependencyList[name] = updatedRange;
+        updated.push(name);
+      }
     }
   }
 
@@ -48,8 +90,9 @@ function updateDependencyList({
 }
 
 /**
- * Convert workspace dependencies to the format that `to` requires. Only needed when pnpm or vlt is involved.
- * pnpm requires `workspace:*`, vlt rewrites `*` to `workspace:*` on install, and all the rest support `*`
+ * Convert workspace dependencies to the format that `to` requires.
+ * pnpm requires `workspace:*`, vlt rewrites `*` to `workspace:*` on install, and all the rest support `*`.
+ * npm and yarn 1 can't read `workspace:`, which yarn 2+ and bun projects can also use.
  */
 export function updateDependencies({
   project,
@@ -64,10 +107,12 @@ export function updateDependencies({
   logger: Logger;
   options?: Options;
 }): void {
-  // this step isn't required if moving between yarn / npm / bun
+  // moving between yarn / npm / bun only requires removing `workspace:`, and
+  // bun can read it
   if (
-    ["yarn", "npm", "bun"].includes(to.name) &&
-    ["yarn", "npm", "bun"].includes(project.packageManager)
+    INTERCHANGEABLE_MANAGERS.includes(to.name) &&
+    INTERCHANGEABLE_MANAGERS.includes(project.packageManager) &&
+    (to.name === "bun" || to.name === project.packageManager)
   ) {
     return;
   }
@@ -136,11 +181,11 @@ export function updateDependencies({
     logger.workspaceStep(logLine);
   } else {
     logger.workspaceStep(
-      `no workspace dependencies found in ${workspaceLocation}`
+      `no workspace dependencies to update in ${workspaceLocation}`
     );
   }
 
-  if (!options?.dry) {
+  if (!options?.dry && allChanges.length > 0) {
     fs.writeJSONSync(workspace.paths.packageJson, workspacePackageJson, {
       spaces: 2
     });
