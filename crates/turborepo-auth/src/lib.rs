@@ -20,7 +20,7 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
 use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_json_rewrite::{set_path, unset_path};
-use turborepo_secret::{Credential, SecretString};
+use turborepo_secret::{Credential, CredentialOrigin, SecretString};
 use turborepo_vercel_api::{User, token::ResponseTokenMetadata};
 
 pub struct TeamInfo<'a> {
@@ -416,6 +416,11 @@ fn is_token_active(metadata: &ResponseTokenMetadata, current_time: u128) -> bool
 }
 
 impl AuthTokens {
+    pub(crate) fn with_token_origin(mut self, origin: CredentialOrigin) -> Self {
+        self.token = self.token.map(|token| token.with_origin(origin));
+        self
+    }
+
     /// Checks if the access token has expired based on expiresAt field
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
