@@ -847,6 +847,9 @@ impl<'a> Cx<'a, '_> {
                 X::Array { elems, rest }
             }
             V::Func(f) => X::Func(f.span().start),
+            V::Bool(_) | V::Num(_) | V::Regex(..) | V::NextJestFactory | V::NextJestValue(_) => {
+                X::Void
+            }
             V::Import(i) => X::Import {
                 module: i.module.to_string(),
                 name: i.name.to_string(),

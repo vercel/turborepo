@@ -1243,28 +1243,7 @@ fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
                 return None;
             }
             let rep = args[1].as_str()?;
-            let mut with = String::with_capacity(rep.len());
-            let mut it = rep.chars().peekable();
-            while let Some(c) = it.next() {
-                if c != '$' {
-                    with.push(c);
-                    continue;
-                }
-                match it.peek() {
-                    Some('$') => {
-                        it.next();
-                        with.push('$');
-                    }
-                    Some('&') => {
-                        it.next();
-                        with.push_str(&pat);
-                    }
-                    // The text before or after the match, a named group: not modelled.
-                    Some('`' | '\'' | '<') => return None,
-                    // The pattern has no capture group: `$1` is literal text.
-                    _ => with.push('$'),
-                }
-            }
+            let with = replacement_text(&pat, rep)?;
             Some(ConfigVal::str(if all {
                 s.replace(&pat, &with)
             } else {
@@ -1275,10 +1254,37 @@ fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
     }
 }
 
+/// The replacement text of a string `replace` whose pattern matches `pat`
+/// (no capture groups): `$$` is `$`, `$&` is `pat`, and any other `$` is
+/// literal. `None` for the text before or after the match or a named group.
+pub(crate) fn replacement_text(pat: &str, rep: &str) -> Option<String> {
+    let mut with = String::with_capacity(rep.len());
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '$' {
+            with.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('$') => {
+                it.next();
+                with.push('$');
+            }
+            Some('&') => {
+                it.next();
+                with.push_str(pat);
+            }
+            Some('`' | '\'' | '<') => return None,
+            _ => with.push('$'),
+        }
+    }
+    Some(with)
+}
+
 /// The one string a regex source matches, when it is a sequence of literal
 /// characters (plain characters and escaped punctuation; no anchors, classes,
 /// groups or quantifiers).
-fn literal_regex(source: &str) -> Option<String> {
+pub(crate) fn literal_regex(source: &str) -> Option<String> {
     let mut out = String::with_capacity(source.len());
     let mut it = source.chars();
     while let Some(c) = it.next() {
@@ -4573,6 +4579,181 @@ fn spread_array(out: &mut Vec<ConfigVal>, v: ConfigVal) {
             out.extend(s.chars().map(|c| ConfigVal::str(c.to_string())))
         }
         other => out.push(ConfigVal::Unknown(format!("...{}", short(&other)).into())),
+    }
+}
+
+/// The configuration view of a value-flow value evaluated in the directory
+/// `dir` of the module `file`.
+#[cfg(test)]
+pub(crate) fn config_from_flow(v: crate::flow::value::V<'_>, file: &str, dir: &str) -> ConfigVal {
+    use crate::flow::value::V;
+    match v {
+        V::Js(j) => jsval_to_config(j, file, dir),
+        V::Void => ConfigVal::Null,
+        V::Bool(b) => ConfigVal::Bool(b),
+        V::Num(n) => ConfigVal::Num(n.to_string()),
+        V::Regex(source, flags) => ConfigVal::Regex {
+            source: source.to_string(),
+            flags: flags.to_string(),
+        },
+        V::Object(o) => ConfigVal::Obj(ConfigObj {
+            entries: o
+                .props
+                .iter()
+                .map(|(k, v)| (k.to_string(), config_from_flow(v.clone(), file, dir)))
+                .collect(),
+            open: o.open.as_ref().map(|_| "open".into()),
+        }),
+        V::Array(a) => {
+            let mut xs: Vec<ConfigVal> = a
+                .elems
+                .iter()
+                .map(|v| config_from_flow(v.clone(), file, dir))
+                .collect();
+            if a.rest.is_some() {
+                xs.push(ConfigVal::Unknown("array element".into()));
+            }
+            ConfigVal::Arr(xs)
+        }
+        V::Alts(vs) => ConfigVal::alts(vs.iter().map(|v| config_from_flow(v.clone(), file, dir))),
+        V::Func(_) | V::NextJestFactory | V::NextJestValue(_) => ConfigVal::Function(FuncVal {
+            line: 0,
+            id: (0, 0),
+        }),
+        V::Import(i) => {
+            let name = &*i.name;
+            if name.contains("[]") || name.contains(".*") {
+                return ConfigVal::Unknown(format!("{}#{}", i.module, name).into());
+            }
+            let path = if name == "*" || name == "default" {
+                Vec::new()
+            } else {
+                name.split('.').map(str::to_owned).collect()
+            };
+            ConfigVal::External {
+                module: i.module.to_string(),
+                path,
+            }
+        }
+        V::Builtin(_) | V::Method(..) | V::Loader(_) => {
+            ConfigVal::Unknown("flow builtin value".into())
+        }
+    }
+}
+
+#[cfg(test)]
+fn jsval_to_config(j: JsVal, file: &str, dir: &str) -> ConfigVal {
+    match j {
+        JsVal::Str(v) => ConfigVal::Str(v),
+        JsVal::Path(Anchor::FileDir, v) => {
+            let joined = path::join([Value::str(dir), v]);
+            ConfigVal::Str(path::normalize(joined, false))
+        }
+        JsVal::Path(Anchor::Cwd, v) => ConfigVal::CwdPath(v),
+        JsVal::Path(Anchor::Tmp, _) => ConfigVal::Unknown("temporary path".into()),
+        JsVal::File | JsVal::FileUrl => ConfigVal::str(file),
+        JsVal::Url(Anchor::FileDir, v) => {
+            let joined = path::join([Value::str(dir), v]);
+            ConfigVal::Str(path::normalize(joined, false))
+        }
+        JsVal::Url(Anchor::Cwd, v) => ConfigVal::CwdPath(v),
+        JsVal::Url(Anchor::Tmp, _) => ConfigVal::Unknown("temporary path".into()),
+        JsVal::Resolved(l, p) if p.as_str() == Some("") => {
+            let from_dir = resolved_dir(&l, dir).unwrap_or_else(|| dir.to_string());
+            ConfigVal::Resolve {
+                spec: l.module().to_string(),
+                from_dir,
+            }
+        }
+        JsVal::Resolved(..) => ConfigVal::Unknown("resolved path".into()),
+        JsVal::Arr(xs) => ConfigVal::Arr(
+            xs.into_iter()
+                .map(|j| jsval_to_config(j, file, dir))
+                .collect(),
+        ),
+        JsVal::Alts(xs) => ConfigVal::alts(xs.into_iter().map(|j| jsval_to_config(j, file, dir))),
+        JsVal::Unknown(r) => ConfigVal::Unknown(r),
+        JsVal::Obj(_) | JsVal::Func(_) => ConfigVal::Unknown("flow builtin value".into()),
+    }
+}
+
+#[cfg(test)]
+fn resolved_dir(l: &evaluator::Located, dir: &str) -> Option<String> {
+    match l.start() {
+        None => Some(dir.to_string()),
+        Some(evaluator::Start::Dir(d)) => {
+            let joined = path::join([Value::str(dir), Value::str(d.to_string())]);
+            match path::normalize(joined, false) {
+                Value::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+        Some(evaluator::Start::Next(..)) => None,
+    }
+}
+
+/// A value-flow value for the configuration view `v`, for a module evaluated
+/// by the value-flow engine.
+pub(crate) fn flow_from_config<'a>(v: &ConfigVal) -> crate::flow::value::V<'a> {
+    use crate::flow::value::{ImportRef, Trust, V};
+    match v {
+        ConfigVal::Null => V::Void,
+        ConfigVal::Bool(b) => V::bool(*b),
+        ConfigVal::Num(n) => V::num(n.clone()),
+        ConfigVal::Str(Value::Alternatives(xs)) => crate::flow::value::join(
+            xs.iter()
+                .map(|x| V::Js(JsVal::Str(x.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        ConfigVal::Str(x) => V::Js(JsVal::Str(x.clone())),
+        ConfigVal::CwdPath(Value::Alternatives(xs)) => crate::flow::value::join(
+            xs.iter()
+                .map(|x| V::Js(JsVal::Path(evaluator::Anchor::Cwd, x.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        ConfigVal::CwdPath(x) => V::Js(JsVal::Path(evaluator::Anchor::Cwd, x.clone())),
+        ConfigVal::Regex { source, flags } => V::regex(source.clone(), flags.clone()),
+        ConfigVal::Resolve { spec, from_dir } => {
+            if spec.starts_with("./") || spec.starts_with("../") {
+                let joined = path::join([Value::str(from_dir.clone()), Value::str(spec.clone())]);
+                V::Js(JsVal::Str(path::normalize(joined, false)))
+            } else if let Some(l) = evaluator::Located::new(spec, false) {
+                V::Js(JsVal::Resolved(l, Value::str("")))
+            } else {
+                V::Js(JsVal::Unknown(spec.clone().into()))
+            }
+        }
+        ConfigVal::Arr(xs) => V::array(xs.iter().map(flow_from_config).collect(), None),
+        ConfigVal::Obj(o) => {
+            let props = o
+                .entries
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), flow_from_config(v)))
+                .collect();
+            let open = o.open.as_ref().map(|r| V::Js(JsVal::Unknown(r.clone())));
+            V::Object(std::rc::Rc::new(crate::flow::value::ObjV {
+                props,
+                open,
+                exact: Vec::new(),
+                late: None,
+                trust: Trust::Fresh,
+                map: false,
+            }))
+        }
+        ConfigVal::Alts(xs) => crate::flow::value::join(xs.iter().map(flow_from_config)),
+        ConfigVal::Function(_) => V::Js(JsVal::Unknown("function".into())),
+        ConfigVal::External { module, path } => {
+            let name = if path.is_empty() {
+                "*".to_owned()
+            } else {
+                path.join(".")
+            };
+            V::Import(std::rc::Rc::new(ImportRef {
+                module: module.as_str().into(),
+                name: name.into(),
+            }))
+        }
+        ConfigVal::Unknown(r) => V::Js(JsVal::Unknown(r.clone())),
     }
 }
 
