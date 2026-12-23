@@ -1,3 +1,23 @@
+[bans]
+# Existing transitive dependency versions have not been aligned yet. Warn on
+# duplicates so they stay visible without blocking unrelated dependency updates.
+multiple-versions = "warn"
+# Workspace-inherited internal dependencies are path-only today, which
+# cargo-deny treats as wildcard requirements. Keep this off until those
+# workspace entries declare versions.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+  # Ghostty terminal bindings used by the terminal UI.
+  "https://github.com/uzaaft/libghostty-rs",
+  # Fork of update-informer used by the update notifier.
+  "https://github.com/nicholaslyang/update-informer.git",
+]
+
 [licenses]
 # We want really high confidence when inferring licenses from text
 confidence-threshold = 0.93
