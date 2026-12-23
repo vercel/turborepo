@@ -15,9 +15,6 @@
 //! - [`output`]: `list`, `json`, `dot` and `tree`.
 //! - [`patch`]: derived facts layered on a graph ([`Patched`]): per-entry edges
 //!   for references that depend on the entry that runs them, and hints.
-//! - [`audit`]: the unlikely-path audit of an `affected` selection:
-//!   plausibility signals per entry and the sources of implausible selections,
-//!   ranked by trigger.
 //!
 //! ```
 //! use turborepo_trace_graph::{Engine, MemGraph, RefKind};
@@ -42,8 +39,6 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
-pub mod attr;
-pub mod audit;
 pub mod barrel;
 pub mod change;
 mod engine;
