@@ -24,6 +24,7 @@ import {
   removePackageManagerDeclaration,
   parseWorkspacePackages,
   isCompatibleWithBunWorkspaces,
+  getBunLockfileName,
   removeLockFile
 } from "../utils";
 
@@ -35,12 +36,12 @@ const PACKAGE_MANAGER_DETAILS: Manager = {
 /**
  * Check if a given project is using bun workspaces
  * Verify by checking for the existence of:
- *  1. bun.lockb
+ *  1. bun.lock or bun.lockb
  *  2. Package manager declaration in package.json
  */
 // eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
 async function detect(args: DetectArgs): Promise<boolean> {
-  const lockFile = path.join(args.workspaceRoot, PACKAGE_MANAGER_DETAILS.lock);
+  const lockFile = path.join(args.workspaceRoot, getBunLockfileName(args));
   const packageManager = getWorkspacePackageManager({
     workspaceRoot: args.workspaceRoot
   });
@@ -71,7 +72,7 @@ async function read(args: ReadArgs): Promise<Project> {
     packageManager: PACKAGE_MANAGER_DETAILS.name,
     paths: expandPaths({
       root: args.workspaceRoot,
-      lockFile: PACKAGE_MANAGER_DETAILS.lock
+      lockFile: getBunLockfileName(args)
     }),
     workspaceData: {
       globs: workspaceGlobs,
