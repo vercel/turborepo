@@ -123,7 +123,7 @@ impl TurboRunner for TurboCliRunner<'_> {
 /// are classified as `Args::new` classifies them: with the `turbo trace` gate
 /// off, `turbo trace ...` is `turbo run trace ...` and needs a managed run's
 /// authorization like any run.
-fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>, String> {
+fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>, cli::ParseError> {
     let words = cli::Args::trace_is_a_task_without_the_gate(words);
     if words.len() <= 1
         || words
