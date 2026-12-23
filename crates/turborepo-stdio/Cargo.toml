@@ -5,5 +5,8 @@ edition = { workspace = true }
 license = "MIT"
 publish = false
 
+[package.metadata]
+concept = "Stdout and stderr that drop a write when the reader has gone away."
+
 [lints]
 workspace = true

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Lockfile parsing (pnpm, npm, yarn classic/berry, bun, Go, Cargo) and change-impact diffing for `turbo trace`"
 publish = false
 
+[package.metadata]
+concept = "Lockfiles of every ecosystem as one model, and the diff of two versions."
+
 [lib]
 name = "turborepo_trace_lockfile"
 bench = false

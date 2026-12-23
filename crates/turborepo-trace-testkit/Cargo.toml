@@ -6,6 +6,9 @@ license = "MIT"
 description = "Test support for the trace crates: the conformance suite every language must pass, fixture snapshots, the shared fixtures and a stub language"
 publish = false
 
+[package.metadata]
+concept = "The conformance suite every language plugin must pass, and the shared fixtures."
+
 [dependencies]
 insta = { workspace = true }
 serde_json = { workspace = true }

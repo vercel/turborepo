@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 autotests = false
 
+[package.metadata]
+concept = "The executable: process entry, allocator, internal helper commands, and query server wiring."
+
 [features]
 # By default, we enable rustls-tls for reqwest via downstream transitive features.
 # This is for the convenience of running daily dev workflows, i.e running

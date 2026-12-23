@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Language-agnostic pruned monorepo orchestration for Turborepo"
 
+[package.metadata]
+concept = "`turbo prune`: write a pruned copy of the repository for chosen packages."
+
 [lints]
 workspace = true
 

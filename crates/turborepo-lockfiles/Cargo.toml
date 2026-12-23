@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Lockfile formats: parse, compute each package's closure, write a pruned lockfile."
+
 [lints]
 workspace = true
 

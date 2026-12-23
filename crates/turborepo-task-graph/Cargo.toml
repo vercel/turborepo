@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task graph execution for Turborepo runs"
 
+[package.metadata]
+concept = "Handing each task of the graph to the executor."
+
 [lints]
 workspace = true
 

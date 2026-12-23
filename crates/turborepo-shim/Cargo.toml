@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Shim for invoking the correct turbo binary version in Turborepo"
 
+[package.metadata]
+concept = "The choice of which `turbo` binary runs an invocation, and the hand-off."
+
 [lints]
 workspace = true
 

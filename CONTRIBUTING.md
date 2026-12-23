@@ -51,6 +51,8 @@ In general, there are two major areas in the repository:
 - The `examples` directory with examples of how to use Turborepo with other tools and frameworks
 - The `docs` directory with the documentation for Turborepo
 
+[crates/ARCHITECTURE.md](crates/ARCHITECTURE.md) lists what each crate owns and what it depends on.
+
 ## Building Turborepo
 
 1. Run `pnpm install` at the root of the repository
