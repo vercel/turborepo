@@ -31,7 +31,6 @@ mod default_timeout_layer;
 pub mod endpoint;
 mod lifecycle;
 mod package_changes_watcher;
-mod package_discovery;
 mod server;
 
 use std::path::PathBuf;
@@ -43,7 +42,6 @@ pub use lifecycle::{
     daemon_log_filename, follow_daemon_logs, run_lifecycle_command, serve,
 };
 pub use package_changes_watcher::RediscoveringPackageChangesWatcher;
-pub use package_discovery::DaemonPackageDiscovery;
 pub use server::{CloseReason, FileWatching, TurboGrpcService};
 use sha2::{Digest, Sha256};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
