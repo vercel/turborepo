@@ -243,8 +243,8 @@ async function convertLock(args: ConvertArgs): Promise<void> {
     );
   };
 
-  const importLockfile = async (): Promise<void> => {
-    if (!options?.dry && fs.existsSync(project.paths.lockfile)) {
+  const importLockfile = async (lockfile: string): Promise<void> => {
+    if (!options?.dry && fs.existsSync(lockfile)) {
       try {
         await execa(PACKAGE_MANAGER_DETAILS.name, ["import"], {
           stdio: "ignore",
@@ -255,7 +255,7 @@ async function convertLock(args: ConvertArgs): Promise<void> {
       } catch (err) {
         // do nothing
       } finally {
-        removeLockFile({ project, options });
+        fs.rmSync(lockfile, { force: true });
       }
     }
   };
@@ -268,23 +268,22 @@ async function convertLock(args: ConvertArgs): Promise<void> {
     }
     case "bun": {
       logLockConversionStep();
-      // convert bun -> yarn -> pnpm
+      // convert bun -> yarn -> pnpm. This replaces the bun lockfile with an
+      // intermediate yarn lockfile, so that is the one to import and remove
       await bunLockToYarnLock({ project, options });
-      await importLockfile();
-      // remove the intermediate yarn lockfile
-      fs.rmSync(path.join(project.paths.root, "yarn.lock"), { force: true });
+      await importLockfile(path.join(project.paths.root, "yarn.lock"));
       break;
     }
     case "npm": {
       // convert npm -> pnpm
       logLockConversionStep();
-      await importLockfile();
+      await importLockfile(project.paths.lockfile);
       break;
     }
     case "yarn": {
       // convert yarn -> pnpm
       logLockConversionStep();
-      await importLockfile();
+      await importLockfile(project.paths.lockfile);
       break;
     }
     case "nub": {
