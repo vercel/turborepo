@@ -640,12 +640,154 @@ pub fn globwalk_with_settings(
     walk_type: WalkType,
     settings: Settings,
 ) -> Result<HashSet<AbsoluteSystemPathBuf>, WalkError> {
+    walk_patterns(base_path, include, exclude, walk_type, settings)
+}
+
+fn walk_patterns<S: AsRef<str>>(
+    base_path: &AbsoluteSystemPath,
+    include: &[S],
+    exclude: &[S],
+    walk_type: WalkType,
+    settings: Settings,
+) -> Result<HashSet<AbsoluteSystemPathBuf>, WalkError> {
     let compiled = {
         let _span = tracing::info_span!("globwalk_compile").entered();
         compile_globs(base_path, include, exclude, settings)?
     };
     let _span = tracing::info_span!("globwalk_walk").entered();
     retry_on_emfile(|| walk_compiled_globs(&compiled, walk_type, settings))
+}
+
+/// A selection's include and exclude globs, as written for a task's `inputs`
+/// or `outputs` or for a filter, after [`fix_glob_pattern`].
+///
+/// One set feeds both readings of the same policy: [`PatternSet::walk`] selects
+/// paths from the disk, and [`PatternSet::matcher`] tests a path the caller
+/// already holds.
+#[derive(Clone, Debug, Default)]
+pub struct PatternSet {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl PatternSet {
+    pub fn new<S: AsRef<str>>(include: &[S], exclude: &[S]) -> Self {
+        let fix = |globs: &[S]| {
+            globs
+                .iter()
+                .map(|glob| fix_glob_pattern(glob.as_ref()).into_owned())
+                .collect()
+        };
+        Self {
+            include: fix(include),
+            exclude: fix(exclude),
+        }
+    }
+
+    /// Every path under `base_path` the set selects, through the walk
+    /// [`globwalk_with_settings`] performs.
+    pub fn walk(
+        &self,
+        base_path: &AbsoluteSystemPath,
+        walk_type: WalkType,
+        settings: Settings,
+    ) -> Result<HashSet<AbsoluteSystemPathBuf>, WalkError> {
+        walk_patterns(base_path, &self.include, &self.exclude, walk_type, settings)
+    }
+
+    /// The disk-free reading of the set, for paths the caller already has.
+    pub fn matcher(&self) -> Result<Matcher, WalkError> {
+        Matcher::compile(&self.include, &self.exclude)
+    }
+}
+
+/// Tests whether a repo-root-relative, Unix-separated path is selected by a
+/// [`PatternSet`], without reading the disk. A path [`PatternSet::walk`]
+/// yields is always matched.
+///
+/// The one reading a matcher cannot make is the walker's look at the disk: an
+/// include that is a literal naming a directory there is widened to the
+/// directory's whole tree, while a matcher accepts the literal and its tree.
+/// That is the reading a caller comparing two revisions wants, since the path
+/// is a directory in only one of them.
+pub struct Matcher {
+    include: Vec<MatcherPattern>,
+    exclude: Vec<MatcherPattern>,
+}
+
+impl Matcher {
+    fn compile(include: &[String], exclude: &[String]) -> Result<Self, WalkError> {
+        let mut include_patterns = Vec::with_capacity(include.len() * 2);
+        for pattern in include {
+            include_patterns.push(MatcherPattern::compile(pattern)?);
+            if let Some(tree) = directory_inclusion_tree(pattern) {
+                include_patterns.push(MatcherPattern::compile(&tree)?);
+            }
+        }
+
+        let mut exclude_patterns = Vec::with_capacity(exclude.len() * 2);
+        for pattern in exclude {
+            for variant in walk_exclusion_patterns(pattern) {
+                exclude_patterns.push(MatcherPattern::compile(&variant)?);
+            }
+        }
+
+        Ok(Self {
+            include: include_patterns,
+            exclude: exclude_patterns,
+        })
+    }
+
+    /// Whether the set selects `path`.
+    pub fn is_match(&self, path: &str) -> bool {
+        !self.exclude.iter().any(|pattern| pattern.is_match(path))
+            && self.include.iter().any(|pattern| pattern.is_match(path))
+    }
+}
+
+/// The shapes [`Matcher`] decides without wax. Everything else keeps a
+/// compiled glob, so the matcher selects exactly what wax's walk selects.
+enum MatcherPattern {
+    Tree(String),
+    Segment {
+        prefix: Option<String>,
+        segment: String,
+        tree: bool,
+    },
+    Glob(Glob<'static>),
+}
+
+impl MatcherPattern {
+    fn compile(pattern: &str) -> Result<Self, WalkError> {
+        if let Some(prefix) = literal_tree_prefix(pattern) {
+            return Ok(Self::Tree(prefix.to_owned()));
+        }
+        if let Some(glob) = literal_segment_glob(pattern) {
+            return Ok(Self::Segment {
+                prefix: glob.prefix.map(str::to_owned),
+                segment: glob.segment.to_owned(),
+                tree: glob.tree,
+            });
+        }
+        glob_with_contextual_error(pattern).map(Self::Glob)
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        match self {
+            Self::Tree(prefix) => matches_literal_tree(path, prefix),
+            Self::Segment {
+                prefix,
+                segment,
+                tree,
+            } => LiteralSegmentGlob {
+                prefix: prefix.as_deref(),
+                segment,
+                tree: *tree,
+            }
+            .is_match(path),
+            Self::Glob(glob) => glob.is_match(path),
+        }
+    }
 }
 
 pub fn globwalk(
@@ -4874,5 +5016,224 @@ mod tree_walk_test {
             let expected = wax_walk(&root, include, &[], WalkType::Files);
             assert_eq!(actual, expected, "{include:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pattern_set_test {
+    use std::{collections::HashSet, path::Path};
+
+    use path_slash::PathExt as _;
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+
+    use crate::{PatternSet, Settings, WalkError, WalkType, globwalk_with_settings};
+
+    fn setup() -> TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "pkg/src/index.ts",
+            "pkg/src/index.tsx",
+            "pkg/src/.hidden",
+            "pkg/src/inner/util.ts",
+            "pkg/src/inner/deep/x.log",
+            "pkg/src/excluded/a.ts",
+            "pkg/src/.turbo/cache.json",
+            "pkg/package.json",
+            "pkg/dist/bundle.js",
+            "pkg/dist/nested/map.json",
+            "pkg/node_modules/dep/index.js",
+            "pkg/node_modules/dep/package.json",
+            "other/src/index.ts",
+            "other/package.json",
+        ] {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join("pkg/empty")).unwrap();
+        tmp
+    }
+
+    /// Every file and directory in the tree, relative to its root. Read with
+    /// `walkdir` so the candidate set does not come from the code under test.
+    fn entries(root: &Path) -> Vec<String> {
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path() != root)
+            .map(|entry| {
+                entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_slash()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    fn walked(
+        patterns: &PatternSet,
+        root: &AbsoluteSystemPathBuf,
+        walk_type: WalkType,
+    ) -> HashSet<String> {
+        patterns
+            .walk(root, walk_type, Settings::default())
+            .unwrap()
+            .iter()
+            .map(|path| {
+                path.as_std_path()
+                    .strip_prefix(root.as_std_path())
+                    .unwrap()
+                    .to_slash()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    const CASES: &[(&[&str], &[&str])] = &[
+        (&["pkg/src/**/*"], &[]),
+        (&["pkg/src/**"], &[]),
+        (
+            &["pkg/src/**/*"],
+            &["pkg/src/.turbo", "pkg/src/excluded/**"],
+        ),
+        (&["pkg/src/**/*"], &["**/*.log", "pkg/src/inner"]),
+        (&["pkg/src/**"], &["**/node_modules/**"]),
+        (&["pkg/**"], &["**/node_modules/**"]),
+        (&["pkg/**"], &["**/node_modules/**", "**/.turbo/**"]),
+        (&["**/*"], &["**/node_modules/**", "**/.turbo/**"]),
+        (&["pkg/node_modules/dep/**"], &[]),
+        (&["**/src"], &[]),
+        (&["pkg/dist"], &[]),
+        (&["pkg/dist/"], &[]),
+        (&["pkg/**"], &["pkg/dist/"]),
+        (&["pkg/**"], &["pkg/package.json"]),
+        (&["pkg/package.json"], &[]),
+        (&["pkg/package.json/**/*"], &["missing/**/*"]),
+        (&["pkg"], &["pkg/empty"]),
+    ];
+
+    #[test]
+    fn matcher_agrees_with_walk() {
+        let tmp = setup();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let candidates = entries(tmp.path());
+        for (include, exclude) in CASES {
+            let patterns = PatternSet::new(include, exclude);
+            let matcher = patterns.matcher().unwrap();
+            let matched: HashSet<String> = candidates
+                .iter()
+                .filter(|path| matcher.is_match(path))
+                .cloned()
+                .collect();
+            let walked = walked(&patterns, &root, WalkType::All);
+            assert_eq!(matched, walked, "{include:?} !{exclude:?}");
+        }
+    }
+
+    #[test]
+    fn walk_is_globwalk_with_settings() {
+        let tmp = setup();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        for (include, exclude) in CASES {
+            let include: Vec<_> = include
+                .iter()
+                .map(|glob| glob.parse().unwrap())
+                .collect::<Vec<crate::ValidatedGlob>>();
+            let exclude: Vec<_> = exclude
+                .iter()
+                .map(|glob| glob.parse().unwrap())
+                .collect::<Vec<crate::ValidatedGlob>>();
+            for walk_type in [WalkType::Files, WalkType::All] {
+                for settings in [
+                    Settings::default(),
+                    Settings::default().follow_links(),
+                    Settings::default().ignore_nested_packages(),
+                ] {
+                    assert_eq!(
+                        PatternSet::new(&include, &exclude)
+                            .walk(&root, walk_type, settings)
+                            .unwrap(),
+                        globwalk_with_settings(&root, &include, &exclude, walk_type, settings)
+                            .unwrap(),
+                        "{include:?} !{exclude:?} {walk_type:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn literal_inclusion_reads_as_its_whole_tree() {
+        let patterns = PatternSet::new(&["dist"], &[]);
+        let matcher = patterns.matcher().unwrap();
+        assert!(matcher.is_match("dist"));
+        assert!(matcher.is_match("dist/bundle.js"));
+        assert!(!matcher.is_match("dist-other/bundle.js"));
+    }
+
+    #[test]
+    fn matcher_rejects_paths_outside_the_selection() {
+        let patterns = PatternSet::new(&["pkg/src/**/*.ts"], &["pkg/src/inner"]);
+        let matcher = patterns.matcher().unwrap();
+        assert!(matcher.is_match("pkg/src/index.ts"));
+        assert!(!matcher.is_match("pkg/src/index.tsx"), "wrong extension");
+        assert!(!matcher.is_match("other/src/index.ts"), "outside include");
+        assert!(
+            !matcher.is_match("pkg/src/inner/util.ts"),
+            "a literal exclusion also excludes what is under it"
+        );
+        assert!(
+            matcher.is_match("pkg/src/inner2/util.ts"),
+            "a literal exclusion does not spill into a sibling of the same prefix"
+        );
+    }
+
+    /// The set root, written `""` or `"."`, selects every path. The walker
+    /// yields the base path itself as well, which no relative path names.
+    #[test]
+    fn root_selection_matches_every_path() {
+        let tmp = setup();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let candidates = entries(tmp.path());
+        let files: HashSet<String> = candidates
+            .iter()
+            .filter(|path| tmp.path().join(path).is_file())
+            .cloned()
+            .collect();
+        for include in [&["."][..], &[""][..]] {
+            let patterns = PatternSet::new(include, &[]);
+            let matcher = patterns.matcher().unwrap();
+            assert!(candidates.iter().all(|path| matcher.is_match(path)));
+            assert_eq!(
+                walked(&patterns, &root, WalkType::Files),
+                files,
+                "{include:?}"
+            );
+        }
+    }
+
+    /// Windows matches literals case-insensitively through wax and keeps no
+    /// fast path (see `PLAIN_EXCLUSIONS_SUPPORTED`); unix compares bytes.
+    #[test]
+    fn matcher_follows_the_platform_case_rules() {
+        let patterns = PatternSet::new(&["pkg/src/**"], &["**/node_modules/**"]);
+        let matcher = patterns.matcher().unwrap();
+        assert!(matcher.is_match("pkg/src/index.ts"));
+        assert_eq!(matcher.is_match("PKG/SRC/index.ts"), cfg!(windows));
+        assert!(!matcher.is_match("pkg/node_modules/dep/index.js"));
+    }
+
+    #[test]
+    fn matcher_reports_an_invalid_glob() {
+        let patterns = PatternSet::new(&["pkg/src/**"], &["pkg/{["]);
+        assert!(matches!(
+            patterns.matcher(),
+            Err(WalkError::BadPattern(_, _))
+        ));
     }
 }
