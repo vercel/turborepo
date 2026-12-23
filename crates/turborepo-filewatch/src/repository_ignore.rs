@@ -1,22 +1,23 @@
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
 
-use ignore::{Match, gitignore::Gitignore};
+#[cfg(target_os = "macos")]
 use tracing::warn;
 #[cfg(windows)]
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_scm::GitCli;
+use turborepo_scm::{GitCli, IgnoreSnapshot};
 
 /// A repository-wide, immutable-at-read-time view of Git's ignore rules.
 ///
-/// Refreshes build a new snapshot and swap it under one `RwLock`; event-path
-/// checks only take a read lock and never touch the filesystem or spawn Git.
+/// The rules themselves are [`IgnoreSnapshot`]'s; this type owns only the swap.
+/// A refresh builds a new snapshot and installs it under one `RwLock`, while
+/// event-path checks take a read lock and touch neither the filesystem nor git.
 #[derive(Clone)]
 pub struct RepositoryIgnore {
     root: Arc<PathBuf>,
@@ -27,27 +28,20 @@ pub struct RepositoryIgnore {
 }
 
 struct RepositoryState {
-    snapshot: Snapshot,
+    ignore: IgnoreSnapshot,
+    /// Paths git tracks, relative to the Turbo root, and the directories that
+    /// hold them.
+    tracked: HashSet<PathBuf>,
+    tracked_ancestors: HashSet<PathBuf>,
     control_paths: HashSet<PathBuf>,
     derived_controls: HashSet<PathBuf>,
 }
 
-#[derive(Default)]
-struct Snapshot {
-    worktree_root: PathBuf,
-    matchers: HashMap<PathBuf, Arc<Gitignore>>,
-    info_exclude: Option<Arc<Gitignore>>,
-    global_exclude: Option<Arc<Gitignore>>,
-    tracked: HashSet<PathBuf>,
-    tracked_ancestors: HashSet<PathBuf>,
-}
-
+/// Where git reports the files that decide which ignore rules apply. Writing to
+/// one of them is an event the watcher turns into a refresh.
 #[derive(Clone)]
 struct GitContext {
-    worktree_root: PathBuf,
     index: Option<PathBuf>,
-    info_exclude: Option<PathBuf>,
-    global_exclude: Option<PathBuf>,
     /// Config files can change core.excludesFile and core.worktree. They are
     /// also useful controls in linked worktrees, where the administrative
     /// directory is outside the worktree.
@@ -90,18 +84,14 @@ impl RepositoryIgnore {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sources_changed = state.control_paths != replacement.control_paths;
-        let worktree_changed = state.snapshot.worktree_root != replacement.snapshot.worktree_root;
+        let worktree_changed = state.ignore.root() != replacement.ignore.root();
         let tracked_relevance_changed = state
-            .snapshot
             .tracked
-            .symmetric_difference(&replacement.snapshot.tracked)
+            .symmetric_difference(&replacement.tracked)
             .any(|path| {
-                state
-                    .snapshot
-                    .path_is_ignored(&self.match_root, path, false)
-                    || replacement
-                        .snapshot
-                        .path_is_ignored(&self.match_root, path, false)
+                let path = self.match_root.join(path);
+                state.ignore.is_ignored_path(&path, false)
+                    || replacement.ignore.is_ignored_path(&path, false)
             });
         *state = replacement;
         sources_changed || worktree_changed || tracked_relevance_changed
@@ -133,15 +123,14 @@ impl RepositoryIgnore {
     /// deferred to that refresh instead: writing to them is not evidence that
     /// anything about the ignore rules moved.
     pub fn invalidates_consumers(&self, path: &Path) -> bool {
-        if !Self::is_gitignore(path) {
-            let path = normalize_event_path(&self.root, &self.match_root, path);
+        let path = normalize_event_path(&self.root, &self.match_root, path);
+        if !Self::is_gitignore(&path) {
             let state = self
                 .state
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             return state.control_paths.contains(&path) && !state.derived_controls.contains(&path);
         }
-        let path = normalize_event_path(&self.root, &self.match_root, path);
         !path.starts_with(self.match_root.as_path())
     }
 
@@ -176,101 +165,88 @@ impl RepositoryIgnore {
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let snapshot = &state.snapshot;
-        if snapshot.tracked.contains(relative)
-            || (is_dir && snapshot.tracked_ancestors.contains(relative))
+        if state.tracked.contains(relative)
+            || (is_dir && state.tracked_ancestors.contains(relative))
         {
             return true;
         }
-
-        // A parent .gitignore may ignore the Turbo root itself. Git cannot
-        // re-include anything below an ignored directory, so check the root and
-        // then every descendant ancestor in order.
-        if snapshot.is_ignored(self.match_root.as_path(), self.match_root.as_path(), true) {
-            return false;
-        }
-        let mut candidate = self.match_root.as_path().to_path_buf();
-        let components = relative.components().collect::<Vec<_>>();
-        for (index, component) in components.iter().enumerate() {
-            candidate.push(component.as_os_str());
-            let candidate_is_dir = index + 1 != components.len() || is_dir;
-            if snapshot.is_ignored(&candidate, self.match_root.as_path(), candidate_is_dir) {
-                return false;
-            }
-        }
-        true
+        !state.ignore.is_ignored_path(&path, is_dir)
     }
 }
 
 impl RepositoryState {
     fn load(root: &Path, git: Option<&GitCli>) -> Self {
-        // Re-discovering the context makes an explicit refresh observe changes
+        // Re-discovering the snapshot makes an explicit refresh observe changes
         // to core.excludesFile and core.worktree.
-        let context = GitContext::discover(root, git);
-        Self {
-            snapshot: Snapshot::load(root, &context, git),
-            control_paths: context.control_paths(root),
+        let ignore = IgnoreSnapshot::load_with(git, root, |global_exclude| {
+            global_exclude_is_watchable(root, global_exclude)
+        });
+        let context = GitContext::discover(git);
+        let mut state = Self {
+            control_paths: context.control_paths(root, &ignore),
             derived_controls: context.derived_controls(),
+            ignore,
+            tracked: HashSet::new(),
+            tracked_ancestors: HashSet::new(),
+        };
+        state.load_tracked(root, git);
+        state
+    }
+
+    fn load_tracked(&mut self, turbo_root: &Path, git: Option<&GitCli>) {
+        let Some(git) = git else {
+            return;
+        };
+        let worktree_root = self.ignore.root().to_path_buf();
+        let dir = git_dir(&worktree_root);
+        let Ok(stdout) = git.output_in(&dir, ["ls-files", "-z", "--cached", "--full-name"]) else {
+            return;
+        };
+        for raw in stdout
+            .split(|byte| *byte == 0)
+            .filter(|raw| !raw.is_empty())
+        {
+            let absolute = normalize_lexically(&worktree_root.join(bytes_to_path(raw)));
+            let Ok(path) = absolute.strip_prefix(turbo_root) else {
+                continue;
+            };
+            let path = path.to_path_buf();
+            self.tracked.insert(path.clone());
+            let mut ancestor = path.parent();
+            while let Some(path) = ancestor.filter(|path| !path.as_os_str().is_empty()) {
+                self.tracked_ancestors.insert(path.to_path_buf());
+                ancestor = path.parent();
+            }
         }
     }
 }
 
 impl GitContext {
-    fn discover(root: &Path, git: Option<&GitCli>) -> Self {
+    fn discover(git: Option<&GitCli>) -> Self {
         let Some(git) = git else {
             return Self {
-                worktree_root: root.to_path_buf(),
                 index: None,
-                info_exclude: None,
-                global_exclude: None,
                 config: HashSet::new(),
             };
         };
-        let worktree_root = command_path(git, &["rev-parse", "--show-toplevel"], false, root)
-            .unwrap_or_else(|| root.to_path_buf());
-        let index = git_path(git, root, "index");
-        let info_exclude = git_path(git, root, "info/exclude");
-        let discovered_global_exclude = command_path(
-            git,
-            &["config", "--path", "--null", "--get", "core.excludesFile"],
-            true,
-            &worktree_root,
-        );
-        #[cfg(target_os = "macos")]
-        let global_exclude = discovered_global_exclude.and_then(|exclude| {
-            if paths_share_device(root, &exclude) {
-                Some(exclude)
-            } else {
-                warn!(
-                    path = %exclude.display(),
-                    "ignoring cross-device global excludes because changes cannot be watched"
-                );
-                None
-            }
-        });
-        #[cfg(not(target_os = "macos"))]
-        let global_exclude = discovered_global_exclude;
-        let config = git_path(git, root, "config")
-            .into_iter()
-            .chain(git_path(git, root, "config.worktree"))
-            .collect();
         Self {
-            worktree_root,
-            index,
-            info_exclude,
-            global_exclude,
-            config,
+            index: git.git_path("index"),
+            config: git
+                .git_path("config")
+                .into_iter()
+                .chain(git.git_path("config.worktree"))
+                .collect(),
         }
     }
 
-    fn control_paths(&self, root: &Path) -> HashSet<PathBuf> {
+    fn control_paths(&self, turbo_root: &Path, ignore: &IgnoreSnapshot) -> HashSet<PathBuf> {
         let mut paths = HashSet::new();
         paths.extend(self.index.iter().cloned());
-        paths.extend(self.info_exclude.iter().cloned());
-        paths.extend(self.global_exclude.iter().cloned());
         paths.extend(self.config.iter().cloned());
+        paths.extend(ignore.info_exclude_path().map(Path::to_path_buf));
+        paths.extend(ignore.global_exclude_path().map(Path::to_path_buf));
         paths.extend(
-            directories_between(&self.worktree_root, root)
+            directories_between(ignore.root(), turbo_root)
                 .into_iter()
                 .map(|directory| directory.join(".gitignore")),
         );
@@ -288,6 +264,28 @@ impl GitContext {
     }
 }
 
+/// The watcher can only honor a global excludes file whose changes it can
+/// observe. The macOS backend cannot watch a file on another device, so rules
+/// it holds would stop applying with no event to say so.
+fn global_exclude_is_watchable(root: &Path, global_exclude: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if paths_share_device(root, global_exclude) {
+            return true;
+        }
+        warn!(
+            path = %global_exclude.display(),
+            "ignoring cross-device global excludes because changes cannot be watched"
+        );
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, global_exclude);
+        true
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn paths_share_device(left: &Path, right: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -296,190 +294,6 @@ fn paths_share_device(left: &Path, right: &Path) -> bool {
         (fs::metadata(left), fs::metadata(right)),
         (Ok(left), Ok(right)) if left.dev() == right.dev()
     )
-}
-
-impl Snapshot {
-    fn load(root: &Path, context: &GitContext, git: Option<&GitCli>) -> Self {
-        let mut snapshot = Self {
-            worktree_root: context.worktree_root.clone(),
-            ..Self::default()
-        };
-        snapshot.load_matchers(root, context);
-        snapshot.load_tracked(root, git);
-        snapshot
-    }
-
-    fn load_matchers(&mut self, root: &Path, context: &GitContext) {
-        let mut loaded = HashSet::new();
-
-        // Git consults every .gitignore from the worktree root down to the
-        // directory containing the path. This includes ancestors of a nested
-        // Turbo root.
-        for directory in directories_between(&context.worktree_root, root) {
-            let path = directory.join(".gitignore");
-            self.add_directory_matcher(&path, &mut loaded);
-        }
-
-        // is_ignored also reads these, and the walk below needs them.
-        self.info_exclude = context
-            .info_exclude
-            .as_deref()
-            .and_then(|path| build_matcher(&context.worktree_root, path));
-        self.global_exclude = context
-            .global_exclude
-            .as_deref()
-            .and_then(|path| build_matcher(&context.worktree_root, path));
-
-        // Discover nested .gitignore files, but do not descend into ignored
-        // directories. Git never reads a .gitignore below an ignored
-        // directory, and is_relevant stops at the first ignored ancestor, so
-        // matchers there would never be consulted. Skipping them keeps start-up
-        // independent of what is inside directories like node_modules.
-        let mut directories = vec![root.to_path_buf()];
-        while let Some(directory) = directories.pop() {
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            let mut children = Vec::new();
-            for entry in entries.filter_map(Result::ok) {
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    if entry.file_name() != ".git" {
-                        children.push(entry.path());
-                    }
-                } else if kind.is_file() && entry.file_name() == ".gitignore" {
-                    self.add_directory_matcher(&entry.path(), &mut loaded);
-                }
-            }
-            // The directory's own .gitignore is loaded above, before its
-            // children are checked against it.
-            directories.extend(
-                children
-                    .into_iter()
-                    .filter(|child| !self.is_ignored(child, root, true)),
-            );
-        }
-    }
-
-    fn add_directory_matcher(&mut self, path: &Path, loaded: &mut HashSet<PathBuf>) {
-        let path = normalize_path(path);
-        if !loaded.insert(path.clone()) || !path.is_file() {
-            return;
-        }
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if let Some(matcher) = build_matcher(parent, &path) {
-            self.matchers.insert(parent.to_path_buf(), matcher);
-        }
-    }
-
-    fn load_tracked(&mut self, root: &Path, git: Option<&GitCli>) {
-        let Some(git) = git else {
-            return;
-        };
-        let dir = git_dir(&self.worktree_root);
-        let Ok(stdout) = git.output_in(&dir, ["ls-files", "-z", "--cached", "--full-name"]) else {
-            return;
-        };
-        for raw in stdout
-            .split(|byte| *byte == 0)
-            .filter(|raw| !raw.is_empty())
-        {
-            let absolute = normalize_lexically(&self.worktree_root.join(bytes_to_path(raw)));
-            let Ok(path) = absolute.strip_prefix(root) else {
-                continue;
-            };
-            let path = path.to_path_buf();
-            self.tracked.insert(path.clone());
-            let mut ancestor = path.parent();
-            while let Some(path) = ancestor.filter(|path| !path.as_os_str().is_empty()) {
-                self.tracked_ancestors.insert(path.to_path_buf());
-                ancestor = path.parent();
-            }
-        }
-    }
-
-    fn is_ignored(&self, path: &Path, turbo_root: &Path, is_dir: bool) -> bool {
-        let mut directory = path.parent().unwrap_or(turbo_root);
-        loop {
-            if let Some(matcher) = self.matchers.get(directory) {
-                match matcher.matched(path, is_dir) {
-                    Match::None => {}
-                    Match::Ignore(_) => return true,
-                    Match::Whitelist(_) => return false,
-                }
-            }
-            if directory == self.worktree_root {
-                break;
-            }
-            let Some(parent) = directory.parent() else {
-                break;
-            };
-            directory = parent;
-        }
-
-        for matcher in [&self.info_exclude, &self.global_exclude]
-            .into_iter()
-            .flatten()
-        {
-            match matcher.matched(path, is_dir) {
-                Match::None => {}
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-            }
-        }
-        false
-    }
-
-    fn path_is_ignored(&self, turbo_root: &Path, relative: &Path, is_dir: bool) -> bool {
-        if self.is_ignored(turbo_root, turbo_root, true) {
-            return true;
-        }
-        let mut candidate = turbo_root.to_path_buf();
-        let components = relative.components().collect::<Vec<_>>();
-        for (index, component) in components.iter().enumerate() {
-            candidate.push(component.as_os_str());
-            let candidate_is_dir = index + 1 != components.len() || is_dir;
-            if self.is_ignored(&candidate, turbo_root, candidate_is_dir) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-fn build_matcher(base: &Path, path: &Path) -> Option<Arc<Gitignore>> {
-    if !path.is_file() {
-        return None;
-    }
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(base);
-    if let Some(error) = builder.add(path) {
-        warn!(%error, path = %path.display(), "invalid Git ignore file");
-    }
-    match builder.build() {
-        Ok(matcher) if !matcher.is_empty() => Some(Arc::new(matcher)),
-        Ok(_) => None,
-        Err(error) => {
-            warn!(%error, path = %path.display(), "invalid Git ignore file");
-            None
-        }
-    }
-}
-
-fn directories_between(base: &Path, descendant: &Path) -> Vec<PathBuf> {
-    let Ok(relative) = descendant.strip_prefix(base) else {
-        return vec![descendant.to_path_buf()];
-    };
-    let mut directories = vec![base.to_path_buf()];
-    let mut current = base.to_path_buf();
-    for component in relative.components() {
-        current.push(component.as_os_str());
-        directories.push(current.clone());
-    }
-    directories
 }
 
 fn git_cli(root: &Path) -> Option<GitCli> {
@@ -496,30 +310,17 @@ fn git_dir(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn git_path(git: &GitCli, root: &Path, name: &str) -> Option<PathBuf> {
-    command_path(git, &["rev-parse", "--git-path", name], false, root)
-}
-
-fn command_path(
-    git: &GitCli,
-    args: &[&str],
-    nul_terminated: bool,
-    relative_base: &Path,
-) -> Option<PathBuf> {
-    let stdout = git.output(args).ok()?;
-    let terminator = if nul_terminated { 0 } else { b'\n' };
-    let raw = stdout.split(|byte| *byte == terminator).next()?;
-    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-    if raw.is_empty() {
-        return None;
-    }
-    let path = bytes_to_path(raw);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        relative_base.join(path)
+fn directories_between(base: &Path, descendant: &Path) -> Vec<PathBuf> {
+    let Ok(relative) = descendant.strip_prefix(base) else {
+        return vec![descendant.to_path_buf()];
     };
-    Some(normalize_path(&path))
+    let mut directories = vec![base.to_path_buf()];
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        directories.push(current.clone());
+    }
+    directories
 }
 
 fn bytes_to_path(raw: &[u8]) -> PathBuf {
@@ -583,7 +384,9 @@ mod tests {
         thread,
     };
 
-    use super::{RepositoryIgnore, RepositoryState, Snapshot, normalize_lexically};
+    use turborepo_scm::IgnoreSnapshot;
+
+    use super::{RepositoryIgnore, RepositoryState, normalize_lexically};
 
     fn git(root: &Path, args: &[&str]) {
         assert!(
@@ -652,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn does_not_load_ignore_files_below_ignored_directories() {
+    fn does_not_apply_ignore_files_below_ignored_directories() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         for directory in [
@@ -679,25 +482,34 @@ mod tests {
 
         let model = RepositoryIgnore::new(&root);
         let root = fs::canonicalize(&root).unwrap();
-        let loaded = model
-            .state
-            .read()
-            .unwrap()
-            .snapshot
-            .matchers
-            .keys()
-            .cloned()
-            .collect::<HashSet<_>>();
-        assert_eq!(
-            loaded,
-            HashSet::from([root.clone(), root.join("partial/kept")])
-        );
-
         assert!(!model.is_relevant(&root.join("ignored/nested/value.txt"), false));
         assert!(!model.is_relevant(&root.join("excluded/value.txt"), false));
         assert!(!model.is_relevant(&root.join("partial/dropped/value.txt"), false));
         assert!(!model.is_relevant(&root.join("partial/kept/value.tmp"), false));
         assert!(model.is_relevant(&root.join("partial/kept/value.txt"), false));
+    }
+
+    #[test]
+    fn whitelists_and_ignored_directories_decide_relevance() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("build/sub")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "*.log\n!keep.log\nbuild/\n").unwrap();
+        for file in ["keep.log", "drop.log", "build/sub/out.txt", "src/main.rs"] {
+            fs::write(root.join(file), "contents").unwrap();
+        }
+
+        let model = RepositoryIgnore::new(&root);
+        assert!(
+            model.is_relevant(&root.join("keep.log"), false),
+            "a negation re-includes the path it names"
+        );
+        assert!(!model.is_relevant(&root.join("drop.log"), false));
+        assert!(!model.is_relevant(&root.join("build"), true));
+        assert!(!model.is_relevant(&root.join("build/sub/out.txt"), false));
+        assert!(model.is_relevant(&root.join("src/main.rs"), false));
     }
 
     #[test]
@@ -851,9 +663,11 @@ mod tests {
 
     #[test]
     fn refreshes_are_serialized_while_loading() {
-        fn state(control: PathBuf) -> RepositoryState {
+        fn state(root: &Path, control: PathBuf) -> RepositoryState {
             RepositoryState {
-                snapshot: Snapshot::default(),
+                ignore: IgnoreSnapshot::load(None, root),
+                tracked: HashSet::new(),
+                tracked_ancestors: HashSet::new(),
                 control_paths: HashSet::from([control.clone()]),
                 derived_controls: HashSet::from([control]),
             }
@@ -866,11 +680,12 @@ mod tests {
         let (older_entered_tx, older_entered_rx) = mpsc::channel();
         let (release_older_tx, release_older_rx) = mpsc::channel();
         let older_model = model.clone();
+        let older_root = temp.path().to_path_buf();
         let older = thread::spawn(move || {
             older_model.refresh_with(|| {
                 older_entered_tx.send(()).unwrap();
                 release_older_rx.recv().unwrap();
-                state(older_control)
+                state(&older_root, older_control)
             })
         });
         older_entered_rx.recv().unwrap();
@@ -882,7 +697,7 @@ mod tests {
 
         release_older_tx.send(()).unwrap();
         older.join().unwrap();
-        model.refresh_with(|| state(newer_control.clone()));
+        model.refresh_with(|| state(temp.path(), newer_control.clone()));
         assert_eq!(model.control_paths(), vec![newer_control]);
     }
 
@@ -911,10 +726,67 @@ mod tests {
         assert!(!model.is_relevant(&root.join("pkg/ignored.tmp"), false));
         assert!(model.is_relevant(&root.join("pkg/kept.txt"), false));
         assert!(!model.is_relevant(&temp.path().join("outside.txt"), false));
-        assert_eq!(
-            model.control_paths(),
-            vec![fs::canonicalize(root.join(".gitignore")).unwrap()]
+        let controls = model.control_paths();
+        assert!(controls.contains(&fs::canonicalize(root.join(".gitignore")).unwrap()));
+        assert!(
+            controls
+                .iter()
+                .all(|path| !path.starts_with(fs::canonicalize(&root).unwrap().join(".git"))),
+            "a directory outside a repository has no git controls: {controls:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn global_excludes_default_ignore_file_is_a_control() {
+        // The default global ignore file needs HOME and XDG_CONFIG_HOME of its
+        // own, so assert in a child process rather than mutating this one.
+        if let Some(root) = std::env::var_os("TURBO_REPOSITORY_IGNORE_TEST_ROOT") {
+            let root = PathBuf::from(root);
+            let repo = root.join("repo");
+            let global = root.join("git/ignore");
+
+            let model = RepositoryIgnore::new(&repo);
+            assert!(
+                !model.is_relevant(&repo.join("notes.log"), false),
+                "git's default global ignore file now applies"
+            );
+            assert!(
+                model
+                    .control_paths()
+                    .contains(&fs::canonicalize(&global).unwrap()),
+                "and the watcher watches it: {:?}",
+                model.control_paths()
+            );
+
+            fs::write(&global, "*.tmp\n").unwrap();
+            model.refresh();
+            assert!(model.is_relevant(&repo.join("notes.log"), false));
+            assert!(!model.is_relevant(&repo.join("notes.tmp"), false));
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(root.join("git")).unwrap();
+        fs::write(root.join("git/ignore"), "*.log\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        fs::write(repo.join("notes.log"), "log").unwrap();
+        fs::write(repo.join("notes.tmp"), "scratch").unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("global_excludes_default_ignore_file_is_a_control")
+            .env("TURBO_REPOSITORY_IGNORE_TEST_ROOT", root)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
