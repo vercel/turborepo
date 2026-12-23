@@ -95,8 +95,8 @@ pub fn filter_existing_changed_files(
 ///
 /// # Lockfile changes
 ///
-/// A package manager lockfile change selects the tasks of the packages whose
-/// resolved dependencies changed, as package-level affected detection does.
+/// A resolution file change selects the tasks of the packages whose resolved
+/// dependencies changed, as package-level affected detection does.
 /// When the change cannot be resolved (watch mode, missing history, parse
 /// failures) every task is selected.
 ///
@@ -148,7 +148,7 @@ pub fn affected_task_ids(
 ///
 /// `lockfile_contents` describes the lockfile change for the compared range,
 /// typically from `ChangedFilesDetector::lockfile_contents`. It is only
-/// invoked when the package manager lockfile is among the changed files.
+/// invoked when a resolution file is among the changed files.
 pub fn affected_task_ids_with_managed_setup(
     engine: &Engine,
     pkg_dep_graph: &PackageGraph,
@@ -181,7 +181,7 @@ pub fn affected_task_ids_with_managed_setup(
             }
         };
 
-    if package_manager_lockfile_changed(&changed_files.files, pkg_dep_graph) {
+    if resolution_file_changed(&changed_files.files, pkg_dep_graph) {
         match lockfile_changed_packages(pkg_dep_graph, lockfile_contents()) {
             Some(packages) => affected.extend(engine.task_ids_for_packages(&packages)),
             None => return engine.task_ids().cloned().collect(),
@@ -222,14 +222,15 @@ fn touches_resolution_fallback(
         .is_some()
 }
 
-fn package_manager_lockfile_changed(
+fn resolution_file_changed(
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     pkg_dep_graph: &PackageGraph,
 ) -> bool {
     pkg_dep_graph
-        .package_manager()
-        .map(|pm| pm.lockfile_name())
-        .is_some_and(|lockfile| changed_files.iter().any(|file| file.as_str() == lockfile))
+        .change_knowledge()
+        .resolution_paths()
+        .iter()
+        .any(|path| changed_files.iter().any(|file| file.as_str() == path))
 }
 
 /// Returns `None` when every package must be treated as changed.

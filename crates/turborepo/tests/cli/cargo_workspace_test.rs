@@ -2924,3 +2924,209 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
     .unwrap();
     assert_eq!(workspace_test_command(dir), "cargo test --workspace");
 }
+
+fn mixed_lockfile_package_lock(left_pad_version: &str) -> String {
+    format!(
+        r#"{{
+  "name": "cargo-monorepo",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{
+      "name": "cargo-monorepo",
+      "workspaces": ["packages/**"]
+    }},
+    "node_modules/js-pkg": {{
+      "resolved": "packages/js-pkg",
+      "link": true
+    }},
+    "node_modules/left-pad": {{
+      "version": "{left_pad_version}",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-{left_pad_version}.tgz",
+      "integrity": "sha512-left-pad-{left_pad_version}"
+    }},
+    "packages/js-pkg": {{
+      "name": "js-pkg",
+      "version": "1.0.0",
+      "dependencies": {{
+        "left-pad": "^1.0.0"
+      }}
+    }}
+  }}
+}}
+"#
+    )
+}
+
+fn mixed_lockfile_cargo_lock(reg_a_version: &str) -> String {
+    format!(
+        r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "lib-a",
+ "reg-a",
+]
+
+[[package]]
+name = "lib-a"
+version = "0.1.0"
+dependencies = [
+ "lib-a-test-util",
+]
+
+[[package]]
+name = "lib-a-test-util"
+version = "0.1.0"
+dependencies = [
+ "lib-a",
+]
+
+[[package]]
+name = "reg-a"
+version = "{reg_a_version}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+"#
+    )
+}
+
+fn setup_mixed_lockfile_monorepo(dir: &Path, affected_using_task_inputs: bool, vendor: &Path) {
+    use serde_json::json;
+
+    setup_cargo_monorepo(dir);
+
+    let js_manifest = dir.join("packages/js-pkg/package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&js_manifest).unwrap()).unwrap();
+    manifest["dependencies"] = json!({"left-pad": "^1.0.0"});
+    fs::write(&js_manifest, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        mixed_lockfile_package_lock("1.0.0"),
+    )
+    .unwrap();
+
+    let app_manifest = dir.join("crates/app/Cargo.toml");
+    let contents = fs::read_to_string(&app_manifest)
+        .unwrap()
+        .replace("[dependencies]\n", "[dependencies]\nreg-a = \"1\"\n");
+    fs::write(&app_manifest, contents).unwrap();
+    fs::write(dir.join("Cargo.lock"), mixed_lockfile_cargo_lock("1.0.0")).unwrap();
+
+    fs::write(
+        dir.join("turbo.json"),
+        json!({
+            "futureFlags": {
+                "experimentalCargoWorkspaces": true,
+                "affectedUsingTaskInputs": affected_using_task_inputs
+            },
+            "tasks": { "build": {} }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    commit_changes(dir);
+
+    for version in ["1.0.0", "1.0.1"] {
+        let crate_dir = vendor.join(format!("reg-a-{version}"));
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"reg-a\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            format!("pub fn version() -> &'static str {{ \"{version}\" }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join(".cargo-checksum.json"),
+            r#"{"files":{},"package":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+    }
+    let cargo_home = dir.join(".test-home/.cargo");
+    fs::create_dir_all(&cargo_home).unwrap();
+    let vendor_path = serde_json::to_string(vendor.to_str().unwrap()).unwrap();
+    fs::write(
+        cargo_home.join("config.toml"),
+        format!(
+            "[source.crates-io]\nreplace-with = \
+             \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = {vendor_path}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn affected_build_packages(dir: &Path) -> std::collections::BTreeSet<String> {
+    let output = run_turbo_with_env(
+        dir,
+        &["run", "build", "--affected", "--dry=json"],
+        &[("TURBO_SCM_BASE", "HEAD")],
+    );
+    assert_command_success(&output, "affected dry run");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|task| task["taskId"].as_str())
+        .map(|task_id| task_id.split('#').next().unwrap().to_string())
+        .collect()
+}
+
+/// A range that changes both `package-lock.json` and `Cargo.lock` must select
+/// the union of the packages each lockfile selects on its own.
+#[test]
+fn test_affected_combines_simultaneous_javascript_and_cargo_lockfile_changes() {
+    use std::collections::BTreeSet;
+
+    for affected_using_task_inputs in [false, true] {
+        let tempdir = cargo_tempdir();
+        let dir = tempdir.path();
+        let vendor = cargo_tempdir();
+        setup_mixed_lockfile_monorepo(dir, affected_using_task_inputs, vendor.path());
+
+        let js_lock = dir.join("package-lock.json");
+        let cargo_lock = dir.join("Cargo.lock");
+        let base_js = mixed_lockfile_package_lock("1.0.0");
+        let base_cargo = mixed_lockfile_cargo_lock("1.0.0");
+        let bumped_js = mixed_lockfile_package_lock("1.0.1");
+        let bumped_cargo = mixed_lockfile_cargo_lock("1.0.1");
+
+        fs::write(&js_lock, &bumped_js).unwrap();
+        let js_only = affected_build_packages(dir);
+        fs::write(&js_lock, &base_js).unwrap();
+
+        fs::write(&cargo_lock, &bumped_cargo).unwrap();
+        let cargo_only = affected_build_packages(dir);
+        fs::write(&cargo_lock, &base_cargo).unwrap();
+
+        fs::write(&js_lock, &bumped_js).unwrap();
+        fs::write(&cargo_lock, &bumped_cargo).unwrap();
+        let combined = affected_build_packages(dir);
+        fs::write(&js_lock, &base_js).unwrap();
+        fs::write(&cargo_lock, &base_cargo).unwrap();
+
+        let context = format!(
+            "affectedUsingTaskInputs={affected_using_task_inputs}: js={js_only:?}, \
+             cargo={cargo_only:?}, combined={combined:?}"
+        );
+        assert_eq!(
+            js_only,
+            BTreeSet::from(["js-pkg".to_string()]),
+            "the JavaScript lockfile change reaches only js-pkg: {context}"
+        );
+        assert_eq!(
+            cargo_only,
+            BTreeSet::from(["app".to_string()]),
+            "the Cargo lockfile change reaches only app: {context}"
+        );
+        let union: BTreeSet<_> = js_only.union(&cargo_only).cloned().collect();
+        assert_eq!(combined, union, "combined range is the union: {context}");
+    }
+}
