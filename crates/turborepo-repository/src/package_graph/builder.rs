@@ -1611,17 +1611,20 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             .map_err(|error| Error::ChangeKnowledge(error.to_string()))?,
         );
         let mut prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>> = Vec::new();
-        if let (Some(_javascript), Some(package_manager), Some(_root_package_json)) = (
+        if let (Some(javascript), Some(package_manager), Some(root_package_json)) = (
             javascript.as_ref(),
             package_manager.as_ref(),
             root_package_json.as_ref(),
         ) {
+            let workspace_manifest_contents = javascript.workspace_manifest_contents();
             prune_domains.push(Arc::new(
                 crate::package_graph::javascript_prune::JavaScriptPruneKnowledge::new(
                     repo_root,
                     &knowledge,
                     &relationship_knowledge,
                     package_manager,
+                    root_package_json,
+                    Some(workspace_manifest_contents.as_ref()),
                     lockfile.clone(),
                     None,
                 ),
@@ -2009,17 +2012,20 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             })?,
         );
         let mut native_prune_domains = native_prune_domains;
-        if let (Some(_javascript), Some(package_manager), Some(_root_package_json)) = (
+        if let (Some(javascript), Some(package_manager), Some(root_package_json)) = (
             javascript.as_ref(),
             package_manager.as_ref(),
             root_package_json.as_ref(),
         ) {
+            let workspace_manifest_contents = javascript.workspace_manifest_contents();
             let prune_domain =
                 crate::package_graph::javascript_prune::JavaScriptPruneKnowledge::new(
                     knowledge.repository_root(),
                     &knowledge,
                     &relationship_knowledge,
                     package_manager,
+                    root_package_json,
+                    Some(workspace_manifest_contents.as_ref()),
                     arc_lockfile.clone(),
                     javascript_resolution_domain.as_ref(),
                 );

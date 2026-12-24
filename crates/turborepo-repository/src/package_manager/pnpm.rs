@@ -173,9 +173,19 @@ pub fn patch_paths_for_keys(
         return Ok(Vec::new());
     }
 
-    let patch_keys: HashSet<&str> = patch_keys.iter().map(String::as_str).collect();
     let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
-    let workspace: PnpmWorkspace = serde_yaml_ng::from_str(&contents)
+    patch_paths_for_keys_in_contents(Some(&contents), patch_keys)
+}
+
+pub fn patch_paths_for_keys_in_contents(
+    contents: Option<&str>,
+    patch_keys: &[String],
+) -> Result<Vec<RelativeUnixPathBuf>, std::io::Error> {
+    let Some(contents) = contents else {
+        return Ok(Vec::new());
+    };
+    let patch_keys: HashSet<&str> = patch_keys.iter().map(String::as_str).collect();
+    let workspace: PnpmWorkspace = serde_yaml_ng::from_str(contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     Ok(workspace

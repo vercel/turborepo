@@ -959,6 +959,9 @@ pub struct JavaScriptContributor<P> {
     /// root manifest's dependencies itself, and that rule needs each
     /// workspace's declared version — documented debt, see the module docs.
     workspace_manifests: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, PackageJson>>>,
+    /// The original manifest text captured with the same discovery, keyed by
+    /// repository-relative path, for generation-owned prune planning.
+    workspace_manifest_contents: std::sync::Mutex<Arc<HashMap<AnchoredSystemPathBuf, String>>>,
     repo_files: crate::repo_files::RepoFiles,
 }
 
@@ -981,6 +984,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             injected_lockfile: None,
             lockfile: std::sync::Mutex::new(None),
             workspace_manifests: std::sync::Mutex::new(Arc::default()),
+            workspace_manifest_contents: std::sync::Mutex::new(Arc::default()),
             repo_files: crate::repo_files::RepoFiles::new(),
         }
     }
@@ -993,6 +997,15 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     /// workspace's declared version to resolve a workspace specifier.
     pub(crate) fn workspace_manifests(&self) -> Arc<HashMap<AnchoredSystemPathBuf, PackageJson>> {
         self.workspace_manifests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn workspace_manifest_contents(
+        &self,
+    ) -> Arc<HashMap<AnchoredSystemPathBuf, String>> {
+        self.workspace_manifest_contents
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -1162,7 +1175,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     fn packages_from_manifests(
         &self,
         package_manager: &PackageManager,
-        manifests: Vec<(AbsoluteSystemPathBuf, PackageJson)>,
+        manifests: Vec<(AbsoluteSystemPathBuf, PackageJson, String)>,
     ) -> Vec<DiscoveredPackage> {
         let package_manager = package_manager
             .clone()
@@ -1172,16 +1185,20 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         let catalogs = package_manager.read_catalogs(&self.repo_root, &self.repo_files);
         let relative_paths: Vec<AnchoredSystemPathBuf> = manifests
             .iter()
-            .map(|(manifest_path, _)| {
+            .map(|(manifest_path, _, _)| {
                 AnchoredSystemPathBuf::relative_path_between(&self.repo_root, manifest_path)
             })
             .collect();
         let inputs: Vec<(&AnchoredSystemPath, &PackageJson)> = relative_paths
             .iter()
             .zip(manifests.iter())
-            .map(|(path, (_, package_json))| (path.as_ref(), package_json))
+            .map(|(path, (_, package_json, _))| (path.as_ref(), package_json))
             .collect();
-        self.record_workspace_manifests(&inputs);
+        let contents: Vec<&str> = manifests
+            .iter()
+            .map(|(_, _, contents)| contents.as_str())
+            .collect();
+        self.record_workspace_manifests(&inputs, &contents);
         let classified = classify_manifests(
             &self.repo_root,
             &inputs,
@@ -1192,7 +1209,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         manifests
             .into_iter()
             .zip(classified)
-            .map(|((manifest_path, descriptor), relationships)| {
+            .map(|((manifest_path, descriptor, _), relationships)| {
                 let name = descriptor.name.as_ref().map(|name| name.as_inner().clone());
                 let name_source = descriptor
                     .name
@@ -1218,7 +1235,11 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
 
     /// Retains what this discovery read, so graph construction can resolve a
     /// workspace specifier against the workspace's declared version.
-    fn record_workspace_manifests(&self, inputs: &[(&AnchoredSystemPath, &PackageJson)]) {
+    fn record_workspace_manifests(
+        &self,
+        inputs: &[(&AnchoredSystemPath, &PackageJson)],
+        contents: &[&str],
+    ) {
         let parsed = inputs
             .iter()
             .map(|(path, package_json)| ((*path).to_owned(), (*package_json).clone()))
@@ -1227,6 +1248,15 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             .workspace_manifests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(parsed);
+        let captured = inputs
+            .iter()
+            .zip(contents)
+            .map(|((path, _), contents)| ((*path).to_owned(), (*contents).to_owned()))
+            .collect();
+        *self
+            .workspace_manifest_contents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(captured);
     }
 
     /// Converts typed pre-parsed manifests into the same package and workspace
@@ -1237,7 +1267,15 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     ) -> Result<DiscoveredPackages, Error> {
         let pending_lockfile = self.start_lockfile_read();
         let package_manager = self.package_manager().await?;
-        let manifests = package_jsons.into_iter().collect();
+        let manifests = package_jsons
+            .into_iter()
+            .map(|(path, package_json)| {
+                let contents = path
+                    .read_to_string()
+                    .unwrap_or_else(|_| serde_json::to_string(&package_json).unwrap_or_default());
+                (path, package_json, contents)
+            })
+            .collect();
         let packages = turborepo_rayon_compat::block_in_place(|| {
             self.packages_from_manifests(&package_manager, manifests)
         });
@@ -1424,8 +1462,9 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
                 turborepo_rayon_compat::block_in_place(|| {
                     let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
                         let (package_json, _) = workspace.into_paths();
-                        let descriptor = self.package_json_loader.load(&package_json)?;
-                        Ok((package_json, descriptor))
+                        let (descriptor, contents) =
+                            self.package_json_loader.load_with_contents(&package_json)?;
+                        Ok((package_json, descriptor, contents))
                     };
                     let manifests =
                         if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {

@@ -14,7 +14,9 @@ use turbopath::{
 use turborepo_lockfiles::Lockfile;
 
 use crate::{
-    external_resolution::{ExternalResolutionData, ExternalResolutionDomain},
+    external_resolution::{
+        ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
+    },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
     package_manager::{PackageManager, npmrc::NpmRc},
@@ -48,6 +50,10 @@ enum PruneError {
     PatchPath(#[from] PatchPathError),
     #[error("I/O error while pruning: {0}")]
     Io(#[from] io::Error),
+    #[error("I/O error while pruning: {0}")]
+    CapturedIo(String),
+    #[error("{0}")]
+    Captured(String),
     #[error("JSON error while pruning: {0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -136,6 +142,7 @@ fn collect_patch_paths(
     root_package_json: &PackageJson,
     repo_root: &AbsoluteSystemPath,
     package_manager: &PackageManager,
+    pnpm_workspace_config: Option<&str>,
 ) -> Result<Vec<RelativeUnixPathBuf>, PruneError> {
     let mut patches = lockfile.patches()?;
     let patch_keys = lockfile.patch_keys();
@@ -144,12 +151,12 @@ fn collect_patch_paths(
         patches.extend(package_json_patch_paths(root_package_json, &patch_keys));
 
         if package_manager.is_pnpm_family() {
-            let workspace_yaml_path = repo_root
-                .join_component(crate::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH);
-            patches.extend(crate::package_manager::pnpm::patch_paths_for_keys(
-                &workspace_yaml_path,
-                &patch_keys,
-            )?);
+            patches.extend(
+                crate::package_manager::pnpm::patch_paths_for_keys_in_contents(
+                    pnpm_workspace_config,
+                    &patch_keys,
+                )?,
+            );
         }
     }
 
@@ -257,7 +264,7 @@ struct JavaScriptPrunePackage {
     manifest_name: String,
     directory: String,
     definition_path: String,
-    definition_anchored: AnchoredSystemPathBuf,
+    definition_contents: Result<String, String>,
 }
 
 /// Immutable JavaScript discovery facts needed to plan a prune. Captured with
@@ -271,11 +278,14 @@ pub(crate) struct JavaScriptPruneKnowledge {
     lockfile: Option<Arc<dyn Lockfile>>,
     uses_per_workspace_lockfiles: bool,
     root_definition: String,
-    root_definition_anchored: AnchoredSystemPathBuf,
+    root_package_json: PackageJson,
+    root_package_contents: Result<String, String>,
+    pnpm_workspace_config: Result<Option<String>, String>,
+    workspace_configuration_paths: Result<Vec<String>, String>,
     packages: Vec<JavaScriptPrunePackage>,
     by_identity: HashMap<String, usize>,
     by_directory: HashMap<String, String>,
-    resolution_keys: HashMap<String, Vec<String>>,
+    resolution_identities: HashMap<String, Arc<[ExternalPackageIdentity]>>,
     required_external_peers: HashMap<String, BTreeMap<String, String>>,
     workspace_dependencies: HashMap<String, HashSet<String>>,
 }
@@ -283,13 +293,16 @@ pub(crate) struct JavaScriptPruneKnowledge {
 impl JavaScriptPruneKnowledge {
     #[expect(
         clippy::expect_used,
-        reason = "package.json is a validated static path"
+        clippy::too_many_arguments,
+        reason = "graph assembly supplies the immutable prune inputs"
     )]
     pub(crate) fn new(
         repo_root: &AbsoluteSystemPath,
         knowledge: &RepositoryKnowledge,
         relationships: &RelationshipKnowledge,
         package_manager: &PackageManager,
+        root_package_json: &PackageJson,
+        workspace_manifest_contents: Option<&HashMap<AnchoredSystemPathBuf, String>>,
         lockfile: Option<Arc<dyn Lockfile>>,
         resolution_domain: Option<&ExternalResolutionDomain>,
     ) -> Self {
@@ -300,6 +313,10 @@ impl JavaScriptPruneKnowledge {
                 AnchoredSystemPathBuf::from_raw("package.json").expect("static path")
             });
         let root_definition = root_definition_anchored.to_unix().to_string();
+        let root_package_contents = repo_root
+            .resolve(&root_definition_anchored)
+            .read_to_string()
+            .map_err(|error| error.to_string());
 
         let mut packages = Vec::new();
         let mut by_identity = HashMap::new();
@@ -315,32 +332,38 @@ impl JavaScriptPruneKnowledge {
                         AnchoredSystemPathBuf::from_raw("package.json").expect("static path")
                     })
             };
+            let definition_contents = if identity == "//" {
+                root_package_contents.clone()
+            } else if let Some(contents) =
+                workspace_manifest_contents.and_then(|contents| contents.get(&definition_anchored))
+            {
+                Ok(contents.clone())
+            } else {
+                repo_root
+                    .resolve(&definition_anchored)
+                    .read_to_string()
+                    .map_err(|error| error.to_string())
+            };
             let package = JavaScriptPrunePackage {
                 identity: identity.to_string(),
                 manifest_name: knowledge.manifest_name(identity).to_string(),
                 directory: directory.to_unix().to_string(),
                 definition_path: definition_anchored.to_unix().to_string(),
-                definition_anchored,
+                definition_contents,
             };
             by_directory.insert(package.directory.clone(), package.identity.clone());
             by_identity.insert(package.identity.clone(), packages.len());
             packages.push(package);
         }
 
-        let mut resolution_keys = HashMap::new();
+        let mut resolution_identities = HashMap::new();
         if let Some(ExternalResolutionData::Resolved {
             packages: resolved, ..
         }) = resolution_domain.map(ExternalResolutionDomain::data)
         {
             for package in resolved {
-                resolution_keys.insert(
-                    package.package().to_string(),
-                    package
-                        .identities()
-                        .iter()
-                        .map(|identity| identity.key().to_string())
-                        .collect(),
-                );
+                resolution_identities
+                    .insert(package.package().to_string(), package.shared_identities());
             }
         }
 
@@ -390,6 +413,24 @@ impl JavaScriptPruneKnowledge {
                 .unwrap_or_default()
                 .shared_workspace_lockfile
                 == Some(false);
+        let pnpm_workspace_config = if package_manager.is_pnpm_family() {
+            let path = repo_root
+                .join_component(crate::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH);
+            match path.try_exists() {
+                Ok(true) => path
+                    .read_to_string()
+                    .map(Some)
+                    .map_err(|error| error.to_string()),
+                Ok(false) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        } else {
+            Ok(None)
+        };
+        let workspace_configuration_paths = package_manager
+            .workspace_configuration_paths(repo_root, &RepoFiles::new())
+            .map(|paths| paths.into_iter().map(str::to_string).collect::<Vec<_>>())
+            .map_err(|error| error.to_string());
 
         Self {
             domain: PRUNE_DOMAIN.clone(),
@@ -398,11 +439,14 @@ impl JavaScriptPruneKnowledge {
             lockfile,
             uses_per_workspace_lockfiles,
             root_definition: root_definition.clone(),
-            root_definition_anchored,
+            root_package_json: root_package_json.clone(),
+            root_package_contents,
+            pnpm_workspace_config,
+            workspace_configuration_paths,
             packages,
             by_identity,
             by_directory,
-            resolution_keys,
+            resolution_identities,
             required_external_peers,
             workspace_dependencies,
         }
@@ -415,8 +459,8 @@ impl JavaScriptPruneKnowledge {
     ) -> Result<Vec<String>, PruneError> {
         let mut keys = HashSet::new();
         for identity in kept_packages {
-            if let Some(package_keys) = self.resolution_keys.get(identity) {
-                keys.extend(package_keys.iter().cloned());
+            if let Some(identities) = self.resolution_identities.get(identity) {
+                keys.extend(identities.iter().map(|identity| identity.key().to_string()));
             }
         }
 
@@ -465,7 +509,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
         }
         let failed = |error: PruneError| PruneKnowledgeError::Failed(Box::new(error));
         let kept: HashSet<&str> = kept_packages.iter().map(String::as_str).collect();
-        let workspace_paths = kept_packages
+        let mut workspace_paths = kept_packages
             .iter()
             .filter(|identity| identity.as_str() != "//")
             .filter_map(|identity| {
@@ -475,23 +519,31 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             })
             .collect::<Vec<_>>();
 
+        let mut extra_packages = Vec::new();
         if let Some(lockfile) = self.lockfile.as_deref() {
             let linked = lockfile
                 .linked_workspaces(&workspace_paths)
                 .map_err(|error| failed(PruneError::Lockfile(error)))?;
-            let mut extra_packages = linked
-                .into_iter()
-                .filter_map(|path| self.by_directory.get(&path).cloned())
-                .filter(|identity| identity != "//" && !kept.contains(identity.as_str()))
-                .collect::<Vec<_>>();
+            let mut linked_paths = BTreeSet::new();
+            for path in linked {
+                let Some(identity) = self.by_directory.get(&path) else {
+                    continue;
+                };
+                if identity == "//" {
+                    continue;
+                }
+                linked_paths.insert(path);
+                if !kept.contains(identity.as_str()) {
+                    extra_packages.push(identity.clone());
+                }
+            }
+            for path in linked_paths {
+                if !workspace_paths.contains(&path) {
+                    workspace_paths.push(path);
+                }
+            }
             extra_packages.sort();
             extra_packages.dedup();
-            if !extra_packages.is_empty() {
-                return Ok(Some(PrunePlan {
-                    extra_packages,
-                    ..Default::default()
-                }));
-            }
         }
 
         let lockfile = self
@@ -506,7 +558,10 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             .map_err(|error| failed(PruneError::Lockfile(error)))?;
 
         let lockfile_name = self.package_manager.lockfile_name();
-        let mut plan = PrunePlan::default();
+        let mut plan = PrunePlan {
+            extra_packages,
+            ..Default::default()
+        };
         if self.uses_per_workspace_lockfiles {
             plan.copies.push(PruneCopy::new(
                 lockfile_name,
@@ -523,17 +578,21 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             ));
         }
 
-        let root_package_json_path = self.repo_root.resolve(&self.root_definition_anchored);
-        let root_package_json =
-            PackageJson::load(&root_package_json_path).map_err(|error| failed(error.into()))?;
-        let original_root_contents = root_package_json_path
-            .read_to_string()
-            .map_err(|error| failed(PruneError::Io(error)))?;
+        let root_package_json = &self.root_package_json;
+        let original_root_contents = self
+            .root_package_contents
+            .as_ref()
+            .map_err(|error| failed(PruneError::CapturedIo(error.clone())))?;
+        let pnpm_workspace_config = self
+            .pnpm_workspace_config
+            .as_ref()
+            .map_err(|error| failed(PruneError::Captured(error.clone())))?;
         let original_patches = collect_patch_paths(
             lockfile,
-            &root_package_json,
+            root_package_json,
             &self.repo_root,
             &self.package_manager,
+            pnpm_workspace_config.as_deref(),
         )
         .map_err(failed)?;
         let pruned_patches = if original_patches.is_empty() {
@@ -541,9 +600,10 @@ impl PruneDomain for JavaScriptPruneKnowledge {
         } else {
             collect_patch_paths(
                 subgraph.as_ref(),
-                &root_package_json,
+                root_package_json,
                 &self.repo_root,
                 &self.package_manager,
+                pnpm_workspace_config.as_deref(),
             )
             .map_err(failed)?
         };
@@ -562,7 +622,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
                 HashSet::new()
             };
 
-        let original_value: serde_json::Value = serde_json::from_str(&original_root_contents)
+        let original_value: serde_json::Value = serde_json::from_str(original_root_contents)
             .map_err(|error| failed(PruneError::Json(error)))?;
         if !original_patches.is_empty()
             || original_value.get("workspaces").is_some()
@@ -572,7 +632,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
                 root_package_json.clone()
             } else {
                 self.package_manager.prune_patched_packages(
-                    &root_package_json,
+                    root_package_json,
                     &pruned_patches,
                     &self.repo_root,
                 )
@@ -611,13 +671,12 @@ impl PruneDomain for JavaScriptPruneKnowledge {
                 if package.identity == "//" || !kept.contains(package.identity.as_str()) {
                     continue;
                 }
-                let package_json_path = self.repo_root.resolve(&package.definition_anchored);
-                let mut package_json_value: serde_json::Value = serde_json::from_str(
-                    &package_json_path
-                        .read_to_string()
-                        .map_err(|error| failed(PruneError::Io(error)))?,
-                )
-                .map_err(|error| failed(PruneError::Json(error)))?;
+                let contents = package
+                    .definition_contents
+                    .as_ref()
+                    .map_err(|error| failed(PruneError::CapturedIo(error.clone())))?;
+                let mut package_json_value: serde_json::Value = serde_json::from_str(contents)
+                    .map_err(|error| failed(PruneError::Json(error)))?;
                 let workspace_dependencies = self
                     .workspace_dependencies
                     .get(&package.identity)
@@ -656,36 +715,27 @@ impl PruneDomain for JavaScriptPruneKnowledge {
         }
 
         let mut rendered_workspace_config = None;
-        if self.package_manager.is_pnpm_family() {
+        if let Some(contents) = pnpm_workspace_config.as_deref() {
             let path = crate::package_manager::pnpm::WORKSPACE_CONFIGURATION_PATH;
-            let source = self.repo_root.join_component(path);
-            if source
-                .try_exists()
-                .map_err(|error| failed(PruneError::Path(error)))?
-            {
-                let contents = source
-                    .read_to_string()
-                    .map_err(|error| failed(PruneError::Io(error)))?;
-                let contents = crate::package_manager::pnpm::prune_workspace_patches_contents(
-                    &contents,
-                    &pruned_patches,
-                )
-                .map_err(|error| failed(PruneError::Io(error)))?;
-                plan.files
-                    .push(PruneFile::text(path, contents, PruneFileTarget::AllLayers));
-                rendered_workspace_config = Some(path.to_string());
-            }
+            let contents = crate::package_manager::pnpm::prune_workspace_patches_contents(
+                contents,
+                &pruned_patches,
+            )
+            .map_err(|error| failed(PruneError::Io(error)))?;
+            plan.files
+                .push(PruneFile::text(path, contents, PruneFileTarget::AllLayers));
+            rendered_workspace_config = Some(path.to_string());
         }
-        for path in self
-            .package_manager
-            .workspace_configuration_paths(&self.repo_root, &RepoFiles::new())
-            .map_err(|error| failed(PruneError::PackageManager(error)))?
-        {
-            if rendered_workspace_config.as_deref() == Some(path) {
+        let workspace_configuration_paths = self
+            .workspace_configuration_paths
+            .as_ref()
+            .map_err(|error| failed(PruneError::Captured(error.clone())))?;
+        for path in workspace_configuration_paths {
+            if rendered_workspace_config.as_deref() == Some(path.as_str()) {
                 continue;
             }
             plan.copies
-                .push(PruneCopy::new(path, PruneFileTarget::AllLayers));
+                .push(PruneCopy::new(path.clone(), PruneFileTarget::AllLayers));
         }
 
         Ok(Some(plan))
@@ -877,15 +927,21 @@ mod tests {
             )]),
         );
         let plan = graph
-            .prune_plan(&PRUNE_DOMAIN, &["app".into()], &PruneOptions::default())
+            .prune_plan(
+                &PRUNE_DOMAIN,
+                &["//".into(), "app".into()],
+                &PruneOptions::default(),
+            )
             .unwrap();
         let plan = plan.expect("js domain plans a kept workspace");
         assert!(plan.files.iter().any(|file| file.path == "package.json"));
-        assert!(
-            plan.files
-                .iter()
-                .any(|file| file.path == "package-lock.json")
-        );
+        let lockfile = plan
+            .files
+            .iter()
+            .find(|file| file.path == "package-lock.json")
+            .expect("the pruned lockfile is a planned file");
+        let lockfile = String::from_utf8(lockfile.contents.clone()).unwrap();
+        assert!(lockfile.contains("left-pad"), "{lockfile}");
     }
 
     #[test]
@@ -954,6 +1010,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first.extra_packages, ["is-number"]);
+        assert!(first.files.iter().any(|file| file.path == "package.json"));
+        assert!(first.files.iter().any(|file| file.path == "vlt-lock.json"));
 
         let final_plan = graph
             .prune_plan(
@@ -972,5 +1030,230 @@ mod tests {
         let lockfile = String::from_utf8(lockfile.contents.clone()).unwrap();
         assert!(lockfile.contains("workspace~packages+app is-odd"));
         assert!(lockfile.contains("workspace~packages+is-number"));
+    }
+
+    #[test]
+    fn prune_domain_uses_manifest_contents_captured_with_the_graph() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let root_manifest_path = root.join_component("package.json");
+        root_manifest_path
+            .create_with_contents(
+                json!({
+                    "name": "repo",
+                    "packageManager": "npm@10.5.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": {"left-pad": "^1.0.0"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        root.join_component("package-lock.json")
+            .create_with_contents(
+                json!({
+                    "name": "repo",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": {
+                        "": {"name": "repo", "workspaces": ["packages/*"], "dependencies": {"left-pad": "^1.0.0"}},
+                        "node_modules/left-pad": {"version": "1.0.0"},
+                        "packages/app": {"name": "app", "version": "1.0.0"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let app_dir = root.join_components(&["packages", "app"]);
+        app_dir.create_dir_all().unwrap();
+        let app_manifest_path = app_dir.join_component("package.json");
+        app_manifest_path
+            .create_with_contents(json!({"name": "app"}).to_string())
+            .unwrap();
+
+        let graph = graph_with_manifests(
+            &root,
+            PackageManager::Npm,
+            json!({
+                "name": "repo",
+                "packageManager": "npm@10.5.0",
+                "workspaces": ["packages/*"],
+                "dependencies": {"left-pad": "^1.0.0"}
+            }),
+            HashMap::from([(
+                app_manifest_path.clone(),
+                PackageJson::from_value(json!({"name": "app"})).unwrap(),
+            )]),
+        );
+
+        let kept = ["//".into(), "app".into()];
+        let first = graph
+            .prune_plan(&PRUNE_DOMAIN, &kept, &PruneOptions::default())
+            .unwrap()
+            .unwrap();
+
+        root_manifest_path
+            .create_with_contents(
+                json!({
+                    "name": "repo",
+                    "packageManager": "npm@10.5.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": {"right-pad": "^2.0.0"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        std::fs::remove_file(app_manifest_path.as_std_path()).unwrap();
+        std::fs::remove_file(root.join_component("package-lock.json").as_std_path()).unwrap();
+
+        let second = graph
+            .prune_plan(&PRUNE_DOMAIN, &kept, &PruneOptions::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn prune_domain_uses_pnpm_config_captured_with_the_graph() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let root_manifest_path = root.join_component("package.json");
+        root_manifest_path
+            .create_with_contents(
+                json!({"name": "repo", "packageManager": "pnpm@9.0.0"}).to_string(),
+            )
+            .unwrap();
+        let workspace_config_path = root.join_component("pnpm-workspace.yaml");
+        workspace_config_path
+            .create_with_contents("packages:\n  - packages/*\n")
+            .unwrap();
+        root.join_component("pnpm-lock.yaml")
+            .create_with_contents(
+                "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/app: {}\n",
+            )
+            .unwrap();
+        let app_dir = root.join_components(&["packages", "app"]);
+        app_dir.create_dir_all().unwrap();
+        let app_manifest_path = app_dir.join_component("package.json");
+        app_manifest_path
+            .create_with_contents(json!({"name": "app"}).to_string())
+            .unwrap();
+
+        let graph = graph_with_manifests(
+            &root,
+            PackageManager::Pnpm9,
+            json!({"name": "repo", "packageManager": "pnpm@9.0.0"}),
+            HashMap::from([(
+                app_manifest_path.clone(),
+                PackageJson::from_value(json!({"name": "app"})).unwrap(),
+            )]),
+        );
+        let kept = ["//".into(), "app".into()];
+        let first = graph
+            .prune_plan(&PRUNE_DOMAIN, &kept, &PruneOptions::default())
+            .unwrap()
+            .unwrap();
+        assert!(
+            first
+                .files
+                .iter()
+                .any(|file| file.path == "pnpm-workspace.yaml")
+        );
+
+        workspace_config_path
+            .create_with_contents("packages: []\n")
+            .unwrap();
+        std::fs::remove_file(root_manifest_path.as_std_path()).unwrap();
+        std::fs::remove_file(app_manifest_path.as_std_path()).unwrap();
+
+        let second = graph
+            .prune_plan(&PRUNE_DOMAIN, &kept, &PruneOptions::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn prune_domain_uses_workspace_manifest_contents_captured_with_the_graph() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                json!({
+                    "name": "repo",
+                    "packageManager": "vlt@1.9.0",
+                    "workspaces": ["packages/*"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        root.join_component("vlt-lock.json")
+            .create_with_contents(
+                r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~kind-of@6.0.3": [0,"kind-of"]
+  },
+  "edges": {
+    "workspace~packages+app devtool": "dev ^1.0.0 workspace~packages+devtool",
+    "workspace~packages+devtool kind-of": "prod ^6.0.3 ~npm~kind-of@6.0.3"
+  }
+}
+"#,
+            )
+            .unwrap();
+        let mut manifests = HashMap::new();
+        for (name, fields) in [
+            ("app", json!({"devDependencies": {"devtool": "^1.0.0"}})),
+            ("devtool", json!({"dependencies": {"kind-of": "^6.0.3"}})),
+        ] {
+            let dir = root.join_components(&["packages", name]);
+            dir.create_dir_all().unwrap();
+            let mut manifest = json!({"name": name, "version": "1.0.0"});
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let path = dir.join_component("package.json");
+            path.create_with_contents(manifest.to_string()).unwrap();
+            manifests.insert(path, PackageJson::from_value(manifest).unwrap());
+        }
+        let graph = graph_with_manifests(
+            &root,
+            PackageManager::Vlt,
+            json!({
+                "name": "repo",
+                "packageManager": "vlt@1.9.0",
+                "workspaces": ["packages/*"]
+            }),
+            manifests,
+        );
+        let kept = ["//".into(), "app".into()];
+        let options = PruneOptions { production: true };
+        let first = graph
+            .prune_plan(&PRUNE_DOMAIN, &kept, &options)
+            .unwrap()
+            .unwrap();
+        let app_manifest = first
+            .files
+            .iter()
+            .find(|file| file.path == "packages/app/package.json")
+            .expect("the app manifest is rewritten");
+        let app_manifest = String::from_utf8(app_manifest.contents.clone()).unwrap();
+        assert!(!app_manifest.contains("devtool"), "{app_manifest}");
+
+        std::fs::remove_file(
+            root.join_components(&["packages", "app", "package.json"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::remove_file(root.join_component("package.json").as_std_path()).unwrap();
+        std::fs::remove_file(root.join_component("vlt-lock.json").as_std_path()).unwrap();
+
+        let second = graph
+            .prune_plan(&PRUNE_DOMAIN, &kept, &options)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, second);
     }
 }
