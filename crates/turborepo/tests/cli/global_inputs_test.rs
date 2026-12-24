@@ -702,3 +702,46 @@ fn test_git_range_filter_keeps_global_inputs_without_filter_using_tasks() {
          {filtered:?}"
     );
 }
+
+/// `affectedUsingTaskInputs` alone still activates task-input matching for
+/// `--affected`, so a task's negation of a global input holds.
+#[test]
+fn test_affected_using_task_inputs_alone_applies_exclusions() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_fixture(
+        tempdir.path(),
+        r#"{
+  "futureFlags": {
+    "globalConfiguration": true,
+    "affectedUsingTaskInputs": true
+  },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}"#,
+    );
+    let base = head_sha(tempdir.path());
+
+    fs::write(tempdir.path().join("config.txt"), "changed value").unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(
+        tempdir.path(),
+        &["commit", "-m", "change global input", "--quiet"],
+    );
+
+    let affected = dry_run_task_ids(
+        tempdir.path(),
+        &["build", "--affected", "--dry=json"],
+        &[("TURBO_SCM_BASE", &base), ("TURBO_SCM_HEAD", "HEAD")],
+    );
+    assert_eq!(
+        affected,
+        HashSet::from(["app-a#build".to_string()]),
+        "affectedUsingTaskInputs alone must apply app-b#build's exclusion of config.txt"
+    );
+}
