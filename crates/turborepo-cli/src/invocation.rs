@@ -10,6 +10,9 @@ use crate::cli::{Args, Verbosity};
 #[derive(Debug, Default)]
 struct Scan {
     command: Option<&'static str>,
+    /// Where the default command began in the scanned words, when no declared
+    /// command was named.
+    default_command_start: Option<usize>,
     globals: GlobalFlags,
     /// The word the grammar refused, which a later pass reads around.
     unplaced: Option<Vec<u8>>,
@@ -26,6 +29,11 @@ pub struct Invocation<'a> {
     args: &'a [OsString],
     /// Where the first `--` sits in `args`, when the line has one.
     separator: Option<usize>,
+    /// The words the grammar read, program name included, after the rewrites
+    /// in front of the strict parse.
+    scanned: Vec<OsString>,
+    /// Where the default command began in `scanned`, after the program name.
+    default_command_start: Option<usize>,
     command: Option<&'static str>,
     globals: GlobalFlags,
 }
@@ -53,6 +61,7 @@ impl<'a> Invocation<'a> {
         // again, so the startup flags behind it are still read. The words
         // themselves are untouched, so the unknown flag is still forwarded.
         let command = scan.command;
+        let default_command_start = scan.default_command_start;
         while let Some(unplaced) = scan.unplaced.take() {
             let Some(index) = argv
                 .iter()
@@ -63,10 +72,13 @@ impl<'a> Invocation<'a> {
             argv.remove(index);
             scan = Self::read(&argv);
         }
+        drop(argv);
 
         Self {
             args,
             separator,
+            scanned: words,
+            default_command_start,
             command,
             globals: scan.globals,
         }
@@ -91,7 +103,25 @@ impl<'a> Invocation<'a> {
                 // The first command is the one that was typed; a nested one
                 // (`turbo query ls`) is a subcommand of it.
                 Ok(usage::Event::Command(named)) => {
-                    scan.command.get_or_insert(named.name);
+                    if scan.command.is_none() {
+                        scan.command = Some(named.name);
+                        let start = parser.command_start();
+                        // A declared command consumed the word that named it, so
+                        // the word just before its start is the name or an alias.
+                        // The default command keeps that word for its first
+                        // argument.
+                        let named_explicitly = start
+                            .checked_sub(1)
+                            .and_then(|index| argv.get(index))
+                            .is_some_and(|word| {
+                                let word = word.as_encoded_bytes();
+                                word == named.name.as_bytes()
+                                    || named.aliases.iter().any(|alias| word == alias.as_bytes())
+                            });
+                        if !named_explicitly {
+                            scan.default_command_start = Some(start);
+                        }
+                    }
                 }
                 Ok(usage::Event::Flag { flag, value, .. }) => match flag.name {
                     "cwd" => scan.globals.cwd = value.map(text),
@@ -149,6 +179,24 @@ impl<'a> Invocation<'a> {
             .map(|separator| self.args.get(separator + 1..).unwrap_or_default())
     }
 
+    /// The words the grammar gave the default command: the first word after
+    /// the global flags that named no declared command, followed by the words
+    /// before `--`.
+    ///
+    /// Empty when the line named a declared command (`turbo run`,
+    /// `turbo setup`) or had no such word.
+    pub fn default_command_words(&self) -> &[OsString] {
+        let Some(start) = self.default_command_start else {
+            return &[];
+        };
+        let words = self.scanned.get(start + 1..).unwrap_or_default();
+        let end = words
+            .iter()
+            .position(|word| word == "--")
+            .unwrap_or(words.len());
+        &words[..end]
+    }
+
     /// The global flags this scan read.
     pub fn globals(&self) -> &GlobalFlags {
         &self.globals
@@ -196,6 +244,43 @@ mod tests {
 
     fn is_global_command(args: &[&str]) -> bool {
         Invocation::scan(&words(args)).is_global_command()
+    }
+
+    fn default_command_words(args: &[&str]) -> Vec<OsString> {
+        Invocation::scan(&words(args))
+            .default_command_words()
+            .to_vec()
+    }
+
+    #[test]
+    fn the_default_command_words_start_after_the_global_flags() {
+        assert_eq!(
+            default_command_words(&["turbo", "build"]),
+            words(&["build"])
+        );
+        assert_eq!(
+            default_command_words(&["turbo", "--cwd", "repo", "build", "--", "--json"]),
+            words(&["build"])
+        );
+        assert_eq!(
+            default_command_words(&["turbo", "--skip-infer", "__internal_lsp", "--probe", "--"]),
+            words(&["__internal_lsp", "--probe"])
+        );
+    }
+
+    #[test]
+    fn a_declared_command_has_no_default_command_words() {
+        for args in [
+            vec!["turbo", "run", "build"],
+            vec!["turbo", "run", "__internal_lsp"],
+            vec!["turbo", "setup", "--help"],
+            vec!["turbo", "query", "ls"],
+            vec!["turbo", "hook", "bash"],
+            vec!["turbo", "--", "build"],
+            vec!["turbo", "--not-a-flag", "setup"],
+        ] {
+            assert!(default_command_words(&args).is_empty(), "{args:?}");
+        }
     }
 
     #[test]

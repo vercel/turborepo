@@ -1,10 +1,16 @@
 // Bump all rust changes
 #![deny(clippy::all)]
 
-use std::{ffi::OsStr, future::Future, pin::Pin, sync::Arc};
+use std::{
+    ffi::{OsStr, OsString},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
 use anyhow::Result;
 use miette::Report;
+use turborepo_cli::Invocation;
 
 const INTERNAL_LSP_COMMAND: &str = "__internal_lsp";
 #[cfg(windows)]
@@ -74,15 +80,18 @@ impl turborepo_query_api::QueryServer for TurboQueryServer {
 // This function should not expanded. Please add any logic to
 // `turborepo_cli::main` instead
 fn main() -> Result<()> {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let invocation = Invocation::scan(&args);
+
     #[cfg(windows)]
-    if let Some(command) = internal_windows_ctrl_c_command(std::env::args_os()) {
+    if let Some(command) = internal_windows_ctrl_c_command(&invocation) {
         let exit_code = match command {
             InternalWindowsConsoleCommand::CtrlC(pid) => send_windows_ctrl_c(pid),
         };
         std::process::exit(exit_code);
     }
 
-    if let Some(command) = internal_lsp_command(std::env::args_os()) {
+    if let Some(command) = internal_lsp_command(&invocation) {
         if command == InternalLspCommand::Probe {
             turborepo_stdio::stdoutln!("turbo-lsp");
             return Ok(());
@@ -95,7 +104,7 @@ fn main() -> Result<()> {
     std::panic::set_hook(Box::new(turborepo_cli::panic_handler));
 
     let query_server: Arc<dyn turborepo_cli::QueryServer> = Arc::new(TurboQueryServer);
-    let exit_code = turborepo_cli::main(Some(query_server)).unwrap_or_else(|err| {
+    let exit_code = turborepo_cli::main(Some(query_server), invocation).unwrap_or_else(|err| {
         turborepo_stdio::stderrln!("{:?}", Report::new(err));
         1
     });
@@ -136,53 +145,33 @@ fn send_windows_ctrl_c(pid: u32) -> i32 {
 }
 
 #[cfg(windows)]
-fn internal_windows_ctrl_c_command<T>(
-    args: impl IntoIterator<Item = T>,
-) -> Option<InternalWindowsConsoleCommand>
-where
-    T: AsRef<OsStr>,
-{
-    let mut args = args.into_iter().skip(1);
-    let first_arg = args.next()?;
-    let command_arg = if first_arg.as_ref() == OsStr::new("--skip-infer") {
-        args.next()?
-    } else {
-        first_arg
-    };
-
-    if command_arg.as_ref() != OsStr::new(INTERNAL_WINDOWS_CTRL_C_COMMAND) {
+fn internal_windows_ctrl_c_command(
+    invocation: &Invocation<'_>,
+) -> Option<InternalWindowsConsoleCommand> {
+    let mut words = invocation.default_command_words().iter();
+    if words.next()?.as_os_str() != OsStr::new(INTERNAL_WINDOWS_CTRL_C_COMMAND) {
         return None;
     }
 
-    let subcommand_or_pid = args.next()?;
-    if subcommand_or_pid.as_ref() == OsStr::new("ctrl_c") {
-        let pid = args.next()?.as_ref().to_str()?.parse().ok()?;
+    let subcommand_or_pid = words.next()?;
+    if subcommand_or_pid.as_os_str() == OsStr::new("ctrl_c") {
+        let pid = words.next()?.to_str()?.parse().ok()?;
         Some(InternalWindowsConsoleCommand::CtrlC(pid))
     } else {
-        let pid = subcommand_or_pid.as_ref().to_str()?.parse().ok()?;
+        let pid = subcommand_or_pid.to_str()?.parse().ok()?;
         Some(InternalWindowsConsoleCommand::CtrlC(pid))
     }
 }
 
-fn internal_lsp_command<T>(args: impl IntoIterator<Item = T>) -> Option<InternalLspCommand>
-where
-    T: AsRef<OsStr>,
-{
-    let mut args = args.into_iter().skip(1);
-    let first_arg = args.next()?;
-    let command_arg = if first_arg.as_ref() == OsStr::new("--skip-infer") {
-        args.next()?
-    } else {
-        first_arg
-    };
-
-    if command_arg.as_ref() != OsStr::new(INTERNAL_LSP_COMMAND) {
+fn internal_lsp_command(invocation: &Invocation<'_>) -> Option<InternalLspCommand> {
+    let mut words = invocation.default_command_words().iter();
+    if words.next()?.as_os_str() != OsStr::new(INTERNAL_LSP_COMMAND) {
         return None;
     }
 
-    if args
+    if words
         .next()
-        .is_some_and(|arg| arg.as_ref() == OsStr::new("--probe"))
+        .is_some_and(|word| word.as_os_str() == OsStr::new("--probe"))
     {
         Some(InternalLspCommand::Probe)
     } else {
@@ -194,16 +183,19 @@ where
 mod tests {
     use std::ffi::OsString;
 
+    use turborepo_cli::Invocation;
+
     use super::{InternalLspCommand, internal_lsp_command};
 
-    fn args(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
+    fn lsp(args: &[&str]) -> Option<InternalLspCommand> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        internal_lsp_command(&Invocation::scan(&args))
     }
 
     #[test]
     fn detects_internal_lsp_probe() {
         assert_eq!(
-            internal_lsp_command(args(&["turbo", "__internal_lsp", "--probe"])),
+            lsp(&["turbo", "__internal_lsp", "--probe"]),
             Some(InternalLspCommand::Probe)
         );
     }
@@ -211,13 +203,7 @@ mod tests {
     #[test]
     fn detects_shimmed_internal_lsp_probe() {
         assert_eq!(
-            internal_lsp_command(args(&[
-                "turbo",
-                "--skip-infer",
-                "__internal_lsp",
-                "--probe",
-                "--",
-            ])),
+            lsp(&["turbo", "--skip-infer", "__internal_lsp", "--probe", "--",]),
             Some(InternalLspCommand::Probe)
         );
     }
@@ -225,14 +211,35 @@ mod tests {
     #[test]
     fn detects_internal_lsp_server() {
         assert_eq!(
-            internal_lsp_command(args(&["turbo", "--skip-infer", "__internal_lsp", "--"])),
+            lsp(&["turbo", "--skip-infer", "__internal_lsp", "--"]),
             Some(InternalLspCommand::Server)
         );
     }
 
     #[test]
+    fn detects_internal_lsp_after_shared_global_flags() {
+        // The scan reads globals from the same grammar, so a stripped legacy
+        // flag or a global flag before the helper command does not hide it.
+        for args in [
+            vec!["turbo", "--single-package", "__internal_lsp", "--probe"],
+            vec![
+                "turbo",
+                "--cwd",
+                "repo",
+                "--skip-infer",
+                "__internal_lsp",
+                "--probe",
+            ],
+        ] {
+            assert_eq!(lsp(&args), Some(InternalLspCommand::Probe), "{args:?}");
+        }
+    }
+
+    #[test]
     fn ignores_regular_turbo_command() {
-        assert_eq!(internal_lsp_command(args(&["turbo", "run", "build"])), None);
+        assert_eq!(lsp(&["turbo", "run", "build"]), None);
+        assert_eq!(lsp(&["turbo", "run", "__internal_lsp"]), None);
+        assert_eq!(lsp(&["turbo", "--", "__internal_lsp"]), None);
     }
 
     #[cfg(unix)]
@@ -240,12 +247,10 @@ mod tests {
     fn ignores_non_utf8_arguments() {
         use std::os::unix::ffi::OsStringExt;
 
-        assert_eq!(
-            internal_lsp_command(vec![
-                OsString::from("turbo"),
-                OsString::from_vec(b"run-\xFF".to_vec()),
-            ]),
-            None
-        );
+        let args = vec![
+            OsString::from("turbo"),
+            OsString::from_vec(b"run-\xFF".to_vec()),
+        ];
+        assert_eq!(internal_lsp_command(&Invocation::scan(&args)), None);
     }
 }
