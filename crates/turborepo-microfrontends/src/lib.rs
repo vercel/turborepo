@@ -11,7 +11,7 @@
 //!
 //! **Data Flow:**
 //! 1. turborepo-cli loads configuration using
-//!    `TurborepoMfeConfig::load_from_dir()`
+//!    `TurborepoMfeConfig::load_from_dir_with_mfe_dep()`
 //! 2. `TurborepoMfeConfig` only extracts Turborepo-relevant fields
 //! 3. When starting the proxy, `TurborepoMfeConfig` is converted to `Config`
 //!    via `into_config()`
@@ -50,7 +50,6 @@ pub const CUSTOM_CONFIG_ENV_VAR: &str = "VC_MICROFRONTENDS_CONFIG_FILE_NAME";
 /// needed.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct TurborepoMfeConfig {
-    inner: TurborepoConfig,
     config_v1: ConfigV1,
     filename: String,
     path: Option<AnchoredSystemPathBuf>,
@@ -152,7 +151,6 @@ impl TurborepoMfeConfig {
             match config_v1_result {
                 configv1::ParseResult::Actual(config_v1) => {
                     return Ok(Self {
-                        inner: TurborepoConfig::default(),
                         config_v1,
                         filename: source.to_owned(),
                         path: None,
@@ -169,7 +167,6 @@ impl TurborepoMfeConfig {
         // Without @vercel/microfrontends dependency, use strict Turborepo schema only
         let config = TurborepoConfig::from_str(input, source)?;
         Ok(Self {
-            inner: config.clone(),
             config_v1: ConfigV1::from_turborepo_config(&config),
             filename: source.to_owned(),
             path: None,
@@ -201,7 +198,7 @@ impl TurborepoMfeConfig {
     /// to function.
     pub fn into_config(self) -> Config {
         Config {
-            inner: ConfigInner::V1(self.config_v1),
+            config_v1: self.config_v1,
             filename: self.filename,
             path: self.path,
         }
@@ -250,7 +247,7 @@ impl TurborepoMfeConfig {
 /// proxy server for microfrontends
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Config {
-    inner: ConfigInner,
+    config_v1: ConfigV1,
     filename: String,
     path: Option<AnchoredSystemPathBuf>,
 }
@@ -272,51 +269,23 @@ pub struct Application<'a> {
     pub package: &'a str,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-enum ConfigInner {
-    V1(ConfigV1),
-}
-
 impl Config {
-    /// Attempts to load a configuration file from the given directory
-    /// Returns `Ok(None)` if no configuration is found in the directory
-    pub fn load_from_dir(
-        repo_root: &AbsoluteSystemPath,
-        package_dir: &AnchoredSystemPath,
-    ) -> Result<Option<Self>, Error> {
-        let absolute_dir = repo_root.resolve(package_dir);
-
-        // we want to try different paths and then do `from_str`
-        let Some((contents, path)) = Self::load_v1_dir(&absolute_dir)? else {
-            return Ok(None);
-        };
-        let mut config = Config::from_str(&contents, path.as_str())?;
-        let Some(file_name) = path.file_name() else {
-            return Err(Error::InvalidConfigPath(path.to_string()));
-        };
-        config.filename = file_name.to_owned();
-        config.set_path(package_dir);
-        Ok(Some(config))
-    }
-
     pub fn from_str(input: &str, source: &str) -> Result<Self, Error> {
-        let inner = ConfigV1::from_str(input, source).and_then(|result| match result {
-            configv1::ParseResult::Actual(config_v1) => Ok(ConfigInner::V1(config_v1)),
+        let config_v1 = ConfigV1::from_str(input, source).and_then(|result| match result {
+            configv1::ParseResult::Actual(config_v1) => Ok(config_v1),
             configv1::ParseResult::Reference(default_app) => Err(Error::ChildConfig {
                 reference: default_app,
             }),
         })?;
         Ok(Self {
-            inner,
+            config_v1,
             filename: source.to_owned(),
             path: None,
         })
     }
 
     pub fn applications<'a>(&'a self) -> Box<dyn Iterator<Item = Application<'a>> + 'a> {
-        match &self.inner {
-            ConfigInner::V1(config_v1) => Box::new(config_v1.applications()),
-        }
+        Box::new(self.config_v1.applications())
     }
 
     /// Returns the dev server port for the given application.
@@ -324,9 +293,7 @@ impl Config {
     /// Looks up `name` first as a config map key, then falls back to
     /// scanning by `packageName`. See [`ConfigV1::port`] for details.
     pub fn port(&self, name: &str) -> Option<u16> {
-        match &self.inner {
-            ConfigInner::V1(config_v1) => config_v1.port(name),
-        }
+        self.config_v1.port(name)
     }
 
     /// Filename of the loaded configuration
@@ -340,66 +307,19 @@ impl Config {
     }
 
     pub fn version(&self) -> &'static str {
-        match &self.inner {
-            ConfigInner::V1(_) => "1",
-        }
+        "1"
     }
 
     pub fn local_proxy_port(&self) -> Option<u16> {
-        match &self.inner {
-            ConfigInner::V1(config_v1) => config_v1.local_proxy_port(),
-        }
+        self.config_v1.local_proxy_port()
     }
 
     pub fn routing(&self, app_name: &str) -> Option<&[PathGroup]> {
-        match &self.inner {
-            ConfigInner::V1(config_v1) => config_v1.routing(app_name),
-        }
+        self.config_v1.routing(app_name)
     }
 
     pub fn fallback(&self, app_name: &str) -> Option<&str> {
-        match &self.inner {
-            ConfigInner::V1(config_v1) => config_v1.fallback(app_name),
-        }
-    }
-
-    fn load_v1_dir(
-        dir: &AbsoluteSystemPath,
-    ) -> Result<Option<(String, AbsoluteSystemPathBuf)>, Error> {
-        let load_config =
-            |filename: &str| -> Option<(Result<String, Error>, AbsoluteSystemPathBuf)> {
-                let path = dir.join_component(filename);
-                let contents = path
-                    .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
-                    .transpose()?
-                    .map_err(Error::from);
-                Some((contents, path))
-            };
-
-        // First check if custom config is specified via environment variable
-        match TurborepoMfeConfig::get_custom_config_name()? {
-            Some(custom_name) => {
-                // If environment variable is set, only try that path
-                let Some((contents, path)) = load_config(&custom_name) else {
-                    return Ok(None);
-                };
-                Ok(Some((contents?, path)))
-            }
-            None => {
-                // Otherwise use default config file names
-                let Some((contents, path)) = load_config(DEFAULT_MICROFRONTENDS_CONFIG_V1)
-                    .or_else(|| load_config(DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT))
-                else {
-                    return Ok(None);
-                };
-                Ok(Some((contents?, path)))
-            }
-        }
-    }
-
-    /// Sets the path the configuration was loaded from
-    pub fn set_path(&mut self, dir: &AnchoredSystemPath) {
-        self.path = Some(dir.join_component(&self.filename));
+        self.config_v1.fallback(app_name)
     }
 }
 
@@ -433,6 +353,48 @@ mod test {
         assert_eq!(config.filename(), "something.json");
     }
 
+    #[test]
+    fn test_mfe_dependency_selects_lenient_parser() {
+        let input = r#"{
+        "version": "1",
+        "applications": {
+          "web": {
+            "development": {"local": 3000, "task": "dev"}
+          }
+        }
+    }"#;
+
+        let strict = TurborepoMfeConfig::from_str_with_mfe_dep(input, "microfrontends.json", false);
+        assert!(
+            strict.is_err(),
+            "strict parser should reject fields only @vercel/microfrontends understands"
+        );
+
+        let lenient = TurborepoMfeConfig::from_str_with_mfe_dep(input, "microfrontends.json", true)
+            .expect("lenient parser should accept @vercel/microfrontends fields");
+        let tasks = lenient.development_tasks().collect::<Vec<_>>();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task, Some("dev"));
+    }
+
+    #[test]
+    fn test_invalid_local_value_rejected_in_both_modes() {
+        let input = r#"{"applications": {"web": {"development": {"local": true}}}}"#;
+
+        for has_mfe_dependency in [false, true] {
+            let result = TurborepoMfeConfig::from_str_with_mfe_dep(
+                input,
+                "microfrontends.json",
+                has_mfe_dependency,
+            );
+            assert!(
+                result.is_err(),
+                "invalid local value should be rejected with \
+                 has_mfe_dependency={has_mfe_dependency}"
+            );
+        }
+    }
+
     fn add_v1_config(dir: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
         let path = dir.join_component(DEFAULT_MICROFRONTENDS_CONFIG_V1);
         path.ensure_dir()?;
@@ -464,13 +426,8 @@ mod test {
         has_alt_v1: bool,
         has_versionless: bool,
         pkg_dir: &'static str,
-        expected_version: Option<FoundConfig>,
+        expected_found: bool,
         expected_filename: Option<&'static str>,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum FoundConfig {
-        V1,
     }
 
     impl LoadDirTest {
@@ -480,7 +437,7 @@ mod test {
                 has_v1: false,
                 has_alt_v1: false,
                 has_versionless: false,
-                expected_version: None,
+                expected_found: false,
                 expected_filename: None,
             }
         }
@@ -500,8 +457,8 @@ mod test {
             self
         }
 
-        pub const fn expects_v1(mut self) -> Self {
-            self.expected_version = Some(FoundConfig::V1);
+        pub const fn expects_config(mut self) -> Self {
+            self.expected_found = true;
             self
         }
 
@@ -522,19 +479,19 @@ mod test {
 
     const LOAD_V1: LoadDirTest = LoadDirTest::new("web")
         .has_v1()
-        .expects_v1()
+        .expects_config()
         .with_filename(DEFAULT_MICROFRONTENDS_CONFIG_V1);
 
     const LOAD_V1_ALT: LoadDirTest = LoadDirTest::new("web")
         .has_alt_v1()
-        .expects_v1()
+        .expects_config()
         .with_filename(DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT);
 
     const LOAD_NONE: LoadDirTest = LoadDirTest::new("web");
 
     const LOAD_VERSIONLESS: LoadDirTest = LoadDirTest::new("web")
         .has_versionless()
-        .expects_v1()
+        .expects_config()
         .with_filename(DEFAULT_MICROFRONTENDS_CONFIG_V1);
 
     #[test_case(LOAD_V1)]
@@ -556,12 +513,10 @@ mod test {
             add_no_version_config(&pkg_path).unwrap();
         }
 
-        let config = Config::load_from_dir(repo_root, pkg_dir).unwrap();
-        let actual_version = config.as_ref().map(|config| match &config.inner {
-            ConfigInner::V1(_) => FoundConfig::V1,
-        });
+        let config =
+            TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true).unwrap();
+        assert_eq!(config.is_some(), case.expected_found);
         let actual_path = config.as_ref().and_then(|config| config.path());
-        assert_eq!(actual_version, case.expected_version);
         assert_eq!(actual_path, case.expected_path().as_deref());
     }
 
@@ -572,13 +527,14 @@ mod test {
         let pkg_dir = AnchoredSystemPath::new("web").unwrap();
         let pkg_path = repo_root.resolve(pkg_dir);
         add_v2_config(&pkg_path).unwrap();
-        let config = Config::load_from_dir(repo_root, pkg_dir);
+        let config = TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true);
 
         // Version 2 configs are now accepted if the structure is compatible.
         // This allows the Turborepo proxy to work with configs of any version.
         assert!(config.is_ok(), "Version 2 config should be accepted");
         let cfg = config.unwrap().expect("Config should be loaded");
         assert_eq!(cfg.version(), "1");
+        assert_eq!(cfg.into_config().version(), "1");
     }
 
     #[test]
@@ -614,7 +570,7 @@ mod test {
         let pkg_path = repo_root.resolve(pkg_dir);
         add_v1_config(&pkg_path).unwrap();
 
-        let result = Config::load_from_dir(repo_root, pkg_dir);
+        let result = TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true);
 
         assert!(result.is_ok(), "Valid path within repo should be accepted");
         assert!(result.unwrap().is_some(), "Config should be loaded");
