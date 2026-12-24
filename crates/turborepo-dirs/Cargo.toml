@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Where the user's config and cache directories are."
+
 [dependencies]
 camino = { workspace = true, features = ["serde1"] }
 dirs-next = { workspace = true }

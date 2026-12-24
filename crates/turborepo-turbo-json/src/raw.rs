@@ -1235,6 +1235,18 @@ pub struct RootConfig {
 }
 
 impl RootConfig {
+    /// Reads and parses the root configuration from `path` on disk, returning
+    /// `Ok(None)` when the file does not exist.
+    pub fn read(
+        repo_root: &AbsoluteSystemPath,
+        path: &AbsoluteSystemPath,
+    ) -> Result<Option<RootConfig>, Error> {
+        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        Self::load(repo_root, path, &contents).map(Some)
+    }
+
     /// Parses the root configuration from `contents` as read from `path`,
     /// retaining the source path. The caller reads the file so read failures
     /// map to the caller's error type.
@@ -1261,6 +1273,16 @@ impl RootConfig {
             path: path.to_owned(),
             raw,
         })
+    }
+
+    /// Returns the future flags declared in this root configuration, or
+    /// defaults when none were set.
+    pub fn future_flags(&self) -> FutureFlags {
+        self.raw
+            .future_flags
+            .as_ref()
+            .map(|flags| *flags.as_inner())
+            .unwrap_or_default()
     }
 }
 

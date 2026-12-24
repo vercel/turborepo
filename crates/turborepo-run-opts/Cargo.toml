@@ -5,6 +5,9 @@ edition.workspace = true
 license = "MIT"
 description = "Resolved options for Turborepo runs"
 
+[package.metadata]
+concept = "The options of one run, resolved from flags, environment, and configuration."
+
 [lints]
 workspace = true
 

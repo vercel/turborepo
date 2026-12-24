@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 publish = false
 
+[package.metadata]
+concept = "The per-user store of installed tool trees and their shim environments."
+
 [lints]
 workspace = true
 

@@ -6,6 +6,9 @@ license = "MIT"
 publish = false
 description = "Bounded metadata reads and checksum-verifying artifact downloads"
 
+[package.metadata]
+concept = "Bounded downloads from approved origins, verified against a pinned digest."
+
 [lints]
 workspace = true
 

@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task hashing utilities for Turborepo cache invalidation"
 
+[package.metadata]
+concept = "The cache key of a task and of a run, computed from their inputs."
+
 [dependencies]
 dashmap = { workspace = true }
 either = { workspace = true }

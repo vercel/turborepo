@@ -29,7 +29,7 @@ use turborepo_repository::{
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
-use turborepo_turbo_json::{FutureFlags, RawTurboJson, TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
 use crate::repository_graph::RepositoryGraphFeatures;
 
@@ -73,7 +73,6 @@ impl PackageChangesWatcher {
         single_package: bool,
         allow_no_package_manager: bool,
         graph_features: RepositoryGraphFeatures,
-        future_flags: FutureFlags,
     ) -> Self {
         let (exit_tx, exit_rx) = oneshot::channel();
         let (package_change_events_tx, package_change_events_rx) =
@@ -90,7 +89,6 @@ impl PackageChangesWatcher {
             single_package,
             allow_no_package_manager,
             graph_features,
-            future_flags,
         );
 
         let _handle = tokio::spawn(subscriber.watch(exit_rx));
@@ -193,7 +191,6 @@ struct Subscriber {
     single_package: bool,
     allow_no_package_manager: bool,
     graph_features: RepositoryGraphFeatures,
-    future_flags: FutureFlags,
 }
 
 fn is_in_git_folder(path: &AnchoredSystemPath) -> bool {
@@ -503,7 +500,6 @@ impl Subscriber {
         single_package: bool,
         allow_no_package_manager: bool,
         graph_features: RepositoryGraphFeatures,
-        future_flags: FutureFlags,
     ) -> Self {
         // Try to canonicalize the custom path to match what the file watcher reports
         let normalized_custom_path = custom_turbo_json_path.map(|path| {
@@ -558,7 +554,6 @@ impl Subscriber {
             single_package,
             allow_no_package_manager,
             graph_features,
-            future_flags,
         }
     }
 
@@ -586,12 +581,15 @@ impl Subscriber {
             }
         };
 
-        // TurboJsonReader overwrites parsed future flags with its supplied
-        // flags. Read the root config directly first to obtain this generation's
-        // flags, and reject invalid selected config rather than reuse an old plan.
-        let selected_config = match RawTurboJson::read(&self.repo_root, &config_path, true)
-            .and_then(|raw| raw.map(TurboJson::try_from).transpose())
-        {
+        // Read and validate the selected root config once per generation so
+        // graph discovery and the task loader reuse the same parsed value and
+        // reject invalid config rather than reusing an old plan.
+        let selected_root = match RootConfig::read(&self.repo_root, &config_path).and_then(|root| {
+            if let Some(root) = &root {
+                TurboJson::try_from(root)?;
+            }
+            Ok(root)
+        }) {
             Ok(config) => config,
             Err(error) => {
                 tracing::debug!(
@@ -601,14 +599,13 @@ impl Subscriber {
                 return None;
             }
         };
-        let (graph_features, future_flags) = match &selected_config {
-            Some(config) => (
-                self.graph_features.with_future_flags(&config.future_flags),
-                config.future_flags,
-            ),
+        let graph_features = match &selected_root {
+            Some(config) => self
+                .graph_features
+                .with_future_flags(&config.future_flags()),
             // API callers and no-turbo fixtures can inject a registry without
             // authoring a config. Preserve that only while config is absent.
-            None => (self.graph_features.clone(), self.future_flags),
+            None => self.graph_features.clone(),
         };
         let pkg_dep_graph = initialize_package_graph(
             &self.repo_root,
@@ -628,7 +625,8 @@ impl Subscriber {
             );
         }
 
-        let reader = TurboJsonReader::new(self.repo_root.clone()).with_future_flags(future_flags);
+        let has_selected_config = selected_root.is_some();
+        let reader = TurboJsonReader::new(self.repo_root.clone()).with_root_config(selected_root);
         let root_turbo_json = if pkg_dep_graph.resolved_single_package(self.single_package) {
             let root_scripts = pkg_dep_graph
                 .package_task_context(&PackageName::Root)
@@ -657,7 +655,7 @@ impl Subscriber {
         .cloned();
         let root_turbo_json = match root_turbo_json {
             Ok(config) => Some(config),
-            Err(error) if selected_config.is_some() => {
+            Err(error) if has_selected_config => {
                 tracing::debug!(
                     ?error,
                     "selected turbo config unavailable to package watcher"
@@ -1227,7 +1225,7 @@ mod test {
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
-        toolchain::{ToolchainId, WatchSpec},
+        toolchain::WatchSpec,
     };
     use turborepo_scm::{GitHashes, SCM};
     use turborepo_turbo_json::FutureFlags;
@@ -1346,7 +1344,6 @@ mod test {
             single_package,
             false,
             RepositoryGraphFeatures::new(&future_flags),
-            future_flags,
         )
     }
 
@@ -2374,12 +2371,6 @@ mod test {
             scm,
         ));
 
-        let future_flags = FutureFlags {
-            experimental_cargo_workspaces: graph_features.is_enabled(&ToolchainId::RUST),
-            experimental_python_workspaces: graph_features.is_enabled(&ToolchainId::PYTHON),
-            experimental_go_workspaces: graph_features.is_enabled(&ToolchainId::GO),
-            ..FutureFlags::default()
-        };
         let watcher = PackageChangesWatcher::new(
             repo_root.clone(),
             file_events,
@@ -2389,7 +2380,6 @@ mod test {
             single_package,
             allow_no_package_manager,
             graph_features,
-            future_flags,
         );
 
         TestWatcherHandle {

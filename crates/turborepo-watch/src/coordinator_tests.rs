@@ -138,6 +138,7 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
             opts,
             version: "test",
             managed_environment: None,
+            root_config: None,
         },
         Box::new(counted_none(dispatches.clone())),
         false,

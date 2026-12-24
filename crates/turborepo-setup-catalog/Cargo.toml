@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 publish = false
 
+[package.metadata]
+concept = "The tool catalog: registries of recipes that locate a named tool's downloads."
+
 [lints]
 workspace = true
 

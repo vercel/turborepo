@@ -180,6 +180,22 @@ impl TryFrom<RawTurboJson> for TurboJson {
     }
 }
 
+impl TryFrom<RootConfig> for TurboJson {
+    type Error = Error;
+
+    fn try_from(root: RootConfig) -> Result<Self, Error> {
+        TurboJson::try_from(root.raw)
+    }
+}
+
+impl TryFrom<&RootConfig> for TurboJson {
+    type Error = Error;
+
+    fn try_from(root: &RootConfig) -> Result<Self, Error> {
+        TurboJson::try_from(root.raw.clone())
+    }
+}
+
 impl TurboJson {
     /// Returns the global deps that should contribute to the global hash and
     /// scope/filter/affected resolution. When `globalConfiguration` is
@@ -246,14 +262,21 @@ impl TurboJson {
         is_root: impl FnOnce() -> bool,
         future_flags: FutureFlags,
     ) -> Result<Option<TurboJson>, Error> {
-        let Some(raw_turbo_json) = RawTurboJson::read_with_root_check(repo_root, path, is_root)?
+        let mut was_root = false;
+        let Some(raw_turbo_json) = RawTurboJson::read_with_root_check(repo_root, path, || {
+            was_root = is_root();
+            was_root
+        })?
         else {
             return Ok(None);
         };
 
         let mut turbo_json = TurboJson::try_from(raw_turbo_json)?;
-        // Override with root's future flags (only root turbo.json can define them)
-        turbo_json.future_flags = future_flags;
+        if !was_root {
+            // Only root turbo.json can declare future flags; package configs
+            // inherit them from root while root keeps its own parsed flags.
+            turbo_json.future_flags = future_flags;
+        }
         Ok(Some(turbo_json))
     }
 

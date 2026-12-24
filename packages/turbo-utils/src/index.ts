@@ -28,6 +28,7 @@ export { convertCase } from "./convert-case";
 export { createNotifyUpdate } from "./notify-update";
 export { readVltConfigFile, DEFAULT_MAX_VLT_CONFIG_BYTES } from "./vlt";
 export { readRegularFile, MAX_CONFIG_FILE_BYTES } from "./regular-file";
+export { readTurboJson, editTurboJson } from "./turbo-json";
 
 export * as logger from "./logger";
 
@@ -46,3 +47,4 @@ export type {
   PackageJson,
   PNPMWorkspaceConfig
 } from "./types";
+export type { TurboJson, TurboJsonEdit } from "./turbo-json";

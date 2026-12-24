@@ -22,10 +22,11 @@ use turborepo_run::engine_loader::EngineTurboJsonLoader;
 use turborepo_run_opts::Opts;
 use turborepo_style::ColorConfig;
 use turborepo_task_id::TaskName;
-use turborepo_turbo_json::TurboJsonReader;
+use turborepo_turbo_json::{RootConfig, TurboJsonReader};
 
 use crate::{
     Args,
+    cli::resolve_configuration_from_args_and_root,
     commands::{CommandBase, managed},
     env::Env,
 };
@@ -57,7 +58,7 @@ impl ProperTaskGraphBuilder {
     /// Selects managed tools for turbo's own probes before the first build,
     /// like `turbo run`. Invalid configuration is left to that build.
     pub fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
-        let Ok(opts) = self.resolve_opts() else {
+        let Ok((opts, _)) = self.resolve_opts() else {
             return Ok(());
         };
         let managed = managed::select_for_discovery(&self.base(opts))?;
@@ -94,9 +95,10 @@ impl ProperTaskGraphBuilder {
         )
     }
 
-    fn resolve_opts(&self) -> Result<Opts, TaskGraphError> {
-        let config = CommandBase::load_config(&self.repo_root, &self.args, &self.env)
-            .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
+    fn resolve_opts(&self) -> Result<(Opts, Option<RootConfig>), TaskGraphError> {
+        let (config, root_config) =
+            resolve_configuration_from_args_and_root(&self.repo_root, &self.args, &self.env)
+                .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         let root_turbo_json_path = config
             .root_turbo_json_path(&self.repo_root)
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
@@ -107,8 +109,9 @@ impl ProperTaskGraphBuilder {
             )));
         }
         let (run_selector, execution_selector) = self.args.selectors();
-        Opts::new(&self.repo_root, &run_selector, &execution_selector, config)
-            .map_err(|error| TaskGraphError::BuildError(error.to_string()))
+        let opts = Opts::new(&self.repo_root, &run_selector, &execution_selector, config)
+            .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
+        Ok((opts, root_config))
     }
 
     /// Build the package graph for the repository
@@ -138,10 +141,10 @@ impl ProperTaskGraphBuilder {
         &self,
         pkg_graph: &PackageGraph,
         opts: &Opts,
+        root_config: Option<RootConfig>,
     ) -> Result<TaskGraphData, TaskGraphError> {
         // Create turbo json loader
-        let reader =
-            TurboJsonReader::new(self.repo_root.clone()).with_future_flags(opts.future_flags);
+        let reader = TurboJsonReader::new(self.repo_root.clone()).with_root_config(root_config);
         let loader = match opts.run_opts.single_package {
             true => {
                 let root_scripts = pkg_graph
@@ -277,11 +280,11 @@ impl ProperTaskGraphBuilder {
     }
 
     async fn build_graph_data(&self) -> Result<GraphData, TaskGraphError> {
-        let opts = self.resolve_opts()?;
+        let (opts, root_config) = self.resolve_opts()?;
         let probe_env = self.reselect_managed(&opts)?;
         let pkg_graph = self.build_package_graph(&opts, probe_env).await?;
         let package_graph = package_graph_to_data(&pkg_graph);
-        let task_graph = self.build_engine_task_graph(&pkg_graph, &opts)?;
+        let task_graph = self.build_engine_task_graph(&pkg_graph, &opts, root_config)?;
         Ok(GraphData {
             package_graph,
             task_graph,
@@ -497,6 +500,7 @@ mod tests {
             builder
                 .resolve_opts()
                 .expect("resolve turbo.json")
+                .0
                 .repo_opts
                 .root_turbo_json_path
                 .ends_with("turbo.json")
@@ -517,6 +521,7 @@ mod tests {
             builder
                 .resolve_opts()
                 .expect("resolve turbo.jsonc")
+                .0
                 .repo_opts
                 .root_turbo_json_path
                 .ends_with("turbo.jsonc")
@@ -556,6 +561,7 @@ mod tests {
             builder
                 .resolve_opts()
                 .expect("resolve custom config")
+                .0
                 .repo_opts
                 .root_turbo_json_path,
             custom_config

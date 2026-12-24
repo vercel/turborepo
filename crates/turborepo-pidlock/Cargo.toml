@@ -17,6 +17,9 @@ include = [
   "LICENSE-APACHE",
 ]
 
+[package.metadata]
+concept = "A lock file that records the process ID holding it."
+
 [lints]
 workspace = true
 

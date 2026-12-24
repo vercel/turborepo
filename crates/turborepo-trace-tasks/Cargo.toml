@@ -6,6 +6,9 @@ license = "MIT"
 description = "Build tooling for `turbo trace`: package scripts, task runners and code generators recognized (never executed) into task specs"
 publish = false
 
+[package.metadata]
+concept = "Task discovery and command recognition: what a task reads and writes, never executed."
+
 [lib]
 bench = false
 

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Rust language plugin for `turbo trace`: module trees, embeds, build-script inputs, Cargo.toml/Cargo.lock resolution"
 publish = false
 
+[package.metadata]
+concept = "Rust for the tracer: module trees and Cargo packages, resolved from manifests and `Cargo.lock`."
+
 [lib]
 bench = false
 
@@ -19,6 +22,7 @@ turborepo-trace-lockfile = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 turborepo-trace-testkit = { workspace = true }
 
 [lints]

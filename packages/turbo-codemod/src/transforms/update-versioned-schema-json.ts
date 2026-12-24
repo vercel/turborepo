@@ -35,9 +35,12 @@
  */
 
 import path from "node:path";
-import fs from "fs-extra";
 import { gte, coerce, parse } from "semver";
-import { getTurboConfigs, resolveTurboConfigPath } from "@turbo/utils";
+import {
+  getTurboConfigs,
+  readTurboJson,
+  resolveTurboConfigPath
+} from "@turbo/utils";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
 import type { Transformer, TransformerArgs } from "../types";
@@ -182,8 +185,8 @@ export function transformer({
     const allTurboJsons = getTurboConfigs(root);
 
     for (const { turboConfigPath } of allTurboJsons) {
-      // Read turbo.json as string to preserve formatting
-      const turboConfigContent = fs.readFileSync(turboConfigPath, "utf8");
+      // The text, not the value, is what this transform rewrites
+      const turboConfigContent = readTurboJson(turboConfigPath).text;
 
       // Check if it has any schema URL that needs updating
       if (hasUpdatableSchemaUrl(turboConfigContent, newSchemaUrl)) {

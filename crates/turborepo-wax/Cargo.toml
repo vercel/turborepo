@@ -10,6 +10,9 @@ license = "MIT"
 keywords = ["glob", "pattern", "regex"]
 categories = ["filesystem"]
 
+[package.metadata]
+concept = "The glob pattern language: parse, match, and walk. A fork kept in this repository."
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
@@ -51,8 +54,8 @@ thiserror = { workspace = true }
   version = "^0.2.0"
 
   [dependencies.walkdir]
-  workspace = true
   optional = true
+  workspace = true
 
 [dev-dependencies]
 build-fs-tree = "^0.6.0"

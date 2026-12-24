@@ -5,6 +5,10 @@ license = "MIT"
 edition = { workspace = true }
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Stores and fetches task outputs, locally and through the Remote Cache."
+
 [features]
 native-tls = ["turborepo-api-client/native-tls"]
 rustls-tls = ["turborepo-api-client/rustls-tls"]
@@ -55,4 +59,7 @@ turborepo-vercel-api = { workspace = true }
 zstd = { workspace = true, features = ["zstdmt"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+] }

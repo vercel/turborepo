@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "User-facing logging interface for Turborepo"
 
+[package.metadata]
+concept = "Messages for the person running `turbo`, and the sinks that show them."
+
 [lints]
 workspace = true
 

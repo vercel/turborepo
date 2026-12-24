@@ -47,10 +47,6 @@ pub struct CommandBase {
     version: &'static str,
     /// The root configuration loaded while resolving settings. `None` when the
     /// command is constructed from options without reading configuration.
-    #[expect(
-        dead_code,
-        reason = "the loaded root config is not read within this crate yet"
-    )]
     root_config: Option<RootConfig>,
 }
 
@@ -110,6 +106,10 @@ impl CommandBase {
         &self.opts
     }
 
+    pub fn root_config(&self) -> Option<&RootConfig> {
+        self.root_config.as_ref()
+    }
+
     pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
         turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
@@ -117,6 +117,7 @@ impl CommandBase {
             opts: self.opts.clone(),
             version: self.version,
             managed_environment: None,
+            root_config: self.root_config.clone(),
         }
     }
 

@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 autotests = false
 
+[package.metadata]
+concept = "The executable: process entry, allocator, internal helper commands, and query server wiring."
+
 [features]
 # By default, we enable rustls-tls for reqwest via downstream transitive features.
 # This is for the convenience of running daily dev workflows, i.e running
@@ -80,7 +83,10 @@ turborepo-signals = { workspace = true }
 turborepo-stdio = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+] }
 
 # Not enabled on Windows: libmimalloc-sys compiles against the dynamic CRT
 # (the workspace default) while libghostty-vt-sys ships static-CRT objects,

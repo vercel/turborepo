@@ -473,17 +473,12 @@ mod test {
         select,
         sync::{Mutex, oneshot::Sender},
     };
-    use tokio_stream::wrappers::ReceiverStream;
-    use tonic::{Request, Response, Status};
     use tower::ServiceBuilder;
     use tracing::info;
     use turbopath::AbsoluteSystemPathBuf;
 
     use super::*;
-    use crate::{
-        default_timeout_layer::DefaultTimeoutLayer,
-        proto::{self, PackageChangesRequest},
-    };
+    use crate::{default_timeout_layer::DefaultTimeoutLayer, proto};
 
     #[cfg(not(target_os = "windows"))]
     const NODE_EXE: &str = "node";
@@ -707,46 +702,10 @@ mod test {
             unimplemented!()
         }
 
-        async fn notify_outputs_written(
-            &self,
-            _req: tonic::Request<proto::NotifyOutputsWrittenRequest>,
-        ) -> tonic::Result<tonic::Response<proto::NotifyOutputsWrittenResponse>> {
-            unimplemented!()
-        }
-
-        async fn get_changed_outputs(
-            &self,
-            _req: tonic::Request<proto::GetChangedOutputsRequest>,
-        ) -> tonic::Result<tonic::Response<proto::GetChangedOutputsResponse>> {
-            unimplemented!()
-        }
-
-        async fn discover_packages(
-            &self,
-            _req: tonic::Request<proto::DiscoverPackagesRequest>,
-        ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
-            unimplemented!()
-        }
-
         async fn discover_packages_blocking(
             &self,
             _req: tonic::Request<proto::DiscoverPackagesRequest>,
         ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
-            unimplemented!()
-        }
-
-        type PackageChangesStream = ReceiverStream<Result<proto::PackageChangeEvent, Status>>;
-        async fn package_changes(
-            &self,
-            _req: Request<PackageChangesRequest>,
-        ) -> Result<Response<Self::PackageChangesStream>, Status> {
-            unimplemented!()
-        }
-
-        async fn get_file_hashes(
-            &self,
-            _req: tonic::Request<proto::GetFileHashesRequest>,
-        ) -> Result<tonic::Response<proto::GetFileHashesResponse>, tonic::Status> {
             unimplemented!()
         }
     }

@@ -40,7 +40,7 @@ use turborepo_repository::{
 };
 use turborepo_style::{BOLD, ColorConfig};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_turbo_json::{FutureFlags, RawRootTurboJson, RawTurboJson};
+use turborepo_turbo_json::{FutureFlags, RawRootTurboJson, RawTurboJson, RootConfig};
 
 pub const DEFAULT_OUTPUT_DIR: &str = "out";
 
@@ -187,6 +187,7 @@ pub struct PruneInput {
     pub allow_missing_package_manager: bool,
     pub future_flags: FutureFlags,
     pub root_turbo_json_path: AbsoluteSystemPathBuf,
+    pub root_config: Option<RootConfig>,
 }
 
 /// Decisions made before pruning writes any workspace or native-domain files.
@@ -2055,6 +2056,7 @@ mod tests {
             allow_missing_package_manager: false,
             future_flags,
             root_turbo_json_path: root.join_component("turbo.json"),
+            root_config: None,
         }
     }
 
@@ -2443,6 +2445,7 @@ mod tests {
                 ..Default::default()
             },
             root_turbo_json_path: config,
+            root_config: None,
         };
         let retained =
             tasks::retain_task_dependencies(&input, &prune.package_graph, initial, false).unwrap();
@@ -3030,6 +3033,7 @@ mod tests {
                 future_flags: FutureFlags::default(),
                 color_config: ColorConfig::new(true),
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
+                root_config: None,
             };
             let result = crate::prune(input, CommandEventBuilder::new("prune")).await;
             assert!(
@@ -3146,6 +3150,7 @@ mod tests {
                 future_flags: FutureFlags::default(),
                 color_config: ColorConfig::new(true),
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
+                root_config: None,
             };
             crate::prune(input, CommandEventBuilder::new("prune"))
                 .await
@@ -3212,6 +3217,7 @@ mod tests {
             future_flags: FutureFlags::default(),
             color_config: ColorConfig::new(true),
             root_turbo_json_path: repo_root.join_component("turbo.json"),
+            root_config: None,
         };
         crate::prune(input, CommandEventBuilder::new("prune"))
             .await
@@ -3265,6 +3271,7 @@ mod tests {
             future_flags: FutureFlags::default(),
             color_config: ColorConfig::new(true),
             root_turbo_json_path: vlt_root.join_component("turbo.json"),
+            root_config: None,
         };
         crate::prune(vlt_input, CommandEventBuilder::new("prune"))
             .await

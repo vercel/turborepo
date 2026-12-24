@@ -110,7 +110,7 @@ describe("rename-output-mode", () => {
         "apps/web/turbo.json": {
           "action": "modified",
           "additions": 1,
-          "deletions": 0,
+          "deletions": 1,
         },
         "packages/ui/turbo.json": {
           "action": "modified",

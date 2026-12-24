@@ -163,7 +163,11 @@ mod stable;
 mod sym;
 #[cfg(test)]
 mod tests;
-mod value;
+
+#[cfg(test)]
+mod config_conformance;
+pub(crate) mod module;
+pub(crate) mod value;
 
 use std::collections::HashMap;
 
@@ -695,7 +699,11 @@ fn to_js(v: V<'_>) -> JsVal {
     for l in v.into_leaves() {
         let j = match l {
             // A number or a boolean is no path.
+            V::Bool(_) | V::Num(_) => continue,
             l if l.is_scalar() => continue,
+            V::Regex(..) | V::NextJestFactory | V::NextJestValue(_) => {
+                JsVal::Unknown(origin::mark(Tag::Unknown, "", "not a string"))
+            }
             V::Js(j) => j,
             V::Void => continue,
             V::Builtin(value::Builtin::Tmp) => JsVal::Path(
