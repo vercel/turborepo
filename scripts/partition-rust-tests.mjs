@@ -12,8 +12,6 @@
 // or `skip` when the shard has no selected crate.
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const SKIP = "skip";
@@ -101,7 +99,46 @@ export function partitionCrates(crates, shard, total) {
   return buckets[shard - 1].sort();
 }
 
-export function cargoShardArgs({ crates, shard, total, windows, binaries }) {
+// Cargo unifies features across the workspace. Selecting a package with -p
+// can otherwise compile out tests enabled by a member on another shard.
+export function workspaceFeatures(packages, graph) {
+  if (graph.version !== 1 || !graph.roots.length) {
+    throw new Error("Expected a Cargo unit graph with workspace roots");
+  }
+  const names = new Map(packages.map(({ id, name }) => [id, name]));
+  const features = new Map();
+  for (const index of graph.roots) {
+    const unit = graph.units[index];
+    const name = names.get(unit.pkg_id);
+    if (!name) throw new Error(`Unknown workspace package: ${unit.pkg_id}`);
+    const flags = unit.features
+      .filter((f) => f !== "default")
+      .sort()
+      .map((feature) => {
+        if (!/^[a-zA-Z0-9_+.-]+$/.test(feature)) {
+          throw new Error(`Unsupported Cargo feature: ${feature}`);
+        }
+        return `--features=${name}/${feature}`;
+      });
+    if (
+      features.has(name) &&
+      features.get(name).join(" ") !== flags.join(" ")
+    ) {
+      throw new Error(`Cargo roots of ${name} have different feature sets`);
+    }
+    features.set(name, flags);
+  }
+  return features;
+}
+
+export function cargoShardArgs({
+  crates,
+  shard,
+  total,
+  windows,
+  binaries,
+  features
+}) {
   const runnable = windows
     ? crates.filter((name) => !UNIX_ONLY.test(name))
     : crates;
@@ -117,14 +154,14 @@ export function cargoShardArgs({ crates, shard, total, windows, binaries }) {
   const full = [];
   const filtered = [];
   for (const crate of assigned) {
+    const args = ["-p", crate, ...(features?.get(crate) ?? [])];
     const names = binaries?.[crate];
     if (!Array.isArray(names) || !names.length || !names.every(isTargetName)) {
-      full.push("-p", crate);
+      full.push(...args);
       continue;
     }
     // A target name in one package may also exist in another. Do not
     // select the other package's binary by combining their filters.
-    const args = ["-p", crate];
     for (const name of [...new Set(names)].sort()) args.push("--test", name);
     filtered.push(args);
   }
@@ -165,7 +202,6 @@ export function selectionFromDryRun(dryRun, allCrates) {
 }
 
 function main() {
-  const root = process.cwd();
   const turbo = (args) =>
     JSON.parse(
       execFileSync("turbo", args, {
@@ -177,12 +213,24 @@ function main() {
   const { shard, total } = parseShard(process.argv.slice(2));
   const windows = process.platform === "win32";
 
-  const allCrates = turbo(["ls", "--output", "json"])
-    .packages.items.filter(
-      (pkg) => pkg.path !== "" && existsSync(join(root, pkg.path, "Cargo.toml"))
+  const cargo = (...args) => turbo(["exec", "--", "cargo", ...args]);
+  const { packages } = cargo(
+    "metadata",
+    "--locked",
+    "--format-version=1",
+    "--no-deps"
+  );
+  const allCrates = packages.map((pkg) => pkg.name).sort();
+  const features = workspaceFeatures(
+    packages,
+    cargo(
+      "test",
+      "--workspace",
+      "--locked",
+      "-Zunstable-options",
+      "--unit-graph"
     )
-    .map((pkg) => pkg.name)
-    .sort();
+  );
 
   let selected = { crates: allCrates };
   try {
@@ -197,7 +245,7 @@ function main() {
     console.error(`::warning::Falling back to all crates (${error.message})`);
   }
 
-  const args = cargoShardArgs({ ...selected, shard, total, windows });
+  const args = cargoShardArgs({ ...selected, shard, total, windows, features });
   const flags = args.split(/\s+/);
   const count = flags.filter((arg) => arg === "-p").length;
   const tests = flags.filter((arg) => arg === "--test").length;

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   SKIP,
+  workspaceFeatures,
   selectionFromDryRun,
   cargoShardArgs,
   cratesFromDryRun,
@@ -143,6 +144,36 @@ test("only passes the integration targets owned by this shard", () => {
   );
   delete task.resolvedTaskDefinition;
   assert.equal(shard(1, 2), "-p turbo");
+});
+
+test("each Cargo invocation keeps the workspace features of its test roots", () => {
+  const packages = [
+    { id: "a", name: "server" },
+    { id: "b", name: "http" }
+  ];
+  const graph = {
+    version: 1,
+    roots: [0, 1, 2],
+    units: [
+      { pkg_id: "a", features: ["default", "logging"] },
+      { pkg_id: "b", features: ["tls"] },
+      { pkg_id: "b", features: ["tls"] },
+      { pkg_id: "b", features: ["build-only"] }
+    ]
+  };
+  const features = workspaceFeatures(packages, graph);
+  assert.equal(
+    cargoShardArgs({
+      crates: ["server", "http"],
+      binaries: { http: ["client"] },
+      features
+    }),
+    "-p server --features=server/logging\n-p http --features=http/tls --test client"
+  );
+  assert.equal(
+    cargoShardArgs({ crates: ["http"], features }),
+    "-p http --features=http/tls"
+  );
 });
 
 test("unsafe or incomplete target lists keep the whole crate", () => {
