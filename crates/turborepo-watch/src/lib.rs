@@ -36,7 +36,7 @@ use turborepo_signals::{ShutdownReason, SignalHandler, SubscriberGuard, listener
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::{LogSinks, sender::UISender};
+use turborepo_ui::{LogSinks, tui::TuiSender};
 
 #[derive(Debug)]
 enum ChangedPackages {
@@ -175,7 +175,7 @@ pub struct WatchClient {
     telemetry: CommandEventBuilder,
     handler: SignalHandler,
     shutdown_guard: Option<SubscriberGuard>,
-    ui_sender: Option<UISender>,
+    ui_sender: Option<TuiSender>,
     ui_handle: Option<JoinHandle<()>>,
     experimental_write_cache: bool,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
@@ -601,7 +601,7 @@ impl WatchClient {
 
         let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone()).await?.unzip();
 
-        if let Some(UISender::Tui(ref tui_sender)) = ui_sender {
+        if let Some(ref tui_sender) = ui_sender {
             sinks.tui.connect(tui_sender.clone());
             if let Some(path) = subscriber.stderr_redirect_path() {
                 turborepo_log::info(

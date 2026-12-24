@@ -75,7 +75,7 @@ use turborepo_task_hash::{
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{TaskDefinition, UIMode};
-use turborepo_ui::{TerminalSink, sender::UISender, tui, tui::TuiSender};
+use turborepo_ui::{TerminalSink, tui, tui::TuiSender};
 
 pub use crate::error::Error;
 use crate::opts::{Opts, RemoteCacheDisabledReason};
@@ -632,12 +632,9 @@ impl Run {
     pub async fn start_ui(
         self: &Arc<Self>,
         terminal_sink: Arc<TerminalSink>,
-    ) -> UIResult<UISender> {
+    ) -> UIResult<TuiSender> {
         match self.execution.opts.run_opts.ui_mode {
-            UIMode::Tui => self
-                .start_terminal_ui(terminal_sink)
-                .await
-                .map(|res| res.map(|(sender, handle)| (UISender::Tui(sender), handle))),
+            UIMode::Tui => self.start_terminal_ui(terminal_sink).await,
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
     }
@@ -883,7 +880,7 @@ impl Run {
     #[instrument(skip_all)]
     async fn execute_visitor(
         &self,
-        ui_sender: Option<UISender>,
+        ui_sender: Option<TuiSender>,
         is_watch: bool,
         proxy_shutdown: Option<(
             tokio::sync::broadcast::Sender<()>,
@@ -941,7 +938,7 @@ impl Run {
         let pane_size_rx = ui_sender
             .as_ref()
             .filter(|_| self.services.processes.use_pty())
-            .map(UISender::subscribe_pane_size);
+            .map(TuiSender::subscribe_pane_size);
 
         let mut visitor = Visitor::new(
             self.repo.as_ref(),
@@ -1026,7 +1023,7 @@ impl Run {
     }
 
     #[instrument(skip_all)]
-    pub async fn run(&self, ui_sender: Option<UISender>, is_watch: bool) -> Result<i32, Error> {
+    pub async fn run(&self, ui_sender: Option<TuiSender>, is_watch: bool) -> Result<i32, Error> {
         let proxy_shutdown = self.start_proxy_if_needed(!is_watch).await?;
         if !is_watch {
             self.setup_cache_shutdown_handler();

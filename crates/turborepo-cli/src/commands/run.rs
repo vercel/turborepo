@@ -9,7 +9,7 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
 use turborepo_types::{DryRunMode, GraphOpts};
-use turborepo_ui::{LogSinks, sender::UISender};
+use turborepo_ui::LogSinks;
 
 use crate::commands::{CommandBase, managed};
 
@@ -167,7 +167,7 @@ async fn run_with_ui(
         run.start_ui(sinks.terminal.clone()).await?.unzip()
     };
 
-    if let Some(UISender::Tui(ref tui_sender)) = sender {
+    if let Some(ref tui_sender) = sender {
         sinks.tui.connect(tui_sender.clone());
         if let Some(path) = subscriber.stderr_redirect_path() {
             turborepo_log::info(
@@ -191,7 +191,7 @@ async fn run_with_ui(
         analytics_handle.close_with_timeout().await;
     }
 
-    if let Some(UISender::Tui(sender)) = sender {
+    if let Some(sender) = sender {
         sender.stop().await;
     }
 

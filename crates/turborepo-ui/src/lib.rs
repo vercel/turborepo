@@ -6,8 +6,6 @@ mod color_selector;
 #[cfg(feature = "tui")]
 mod log_sinks;
 mod logs;
-#[cfg(feature = "tui")]
-pub mod sender;
 mod terminal_sink;
 #[cfg(feature = "tui")]
 pub mod tui;
