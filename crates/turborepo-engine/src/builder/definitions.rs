@@ -334,37 +334,16 @@ impl<'a, 'b> PackageFacts<'a, 'b> {
     }
 }
 
-/// Memo key for resolved task definitions.
-///
-/// Two packages that resolve the same task through the same task definitions,
-/// at the same depth, with the same toolchain facts produce identical
-/// definitions. Keying by the matching definitions rather than the whole
-/// turbo.json chain lets packages that extend a shared root hit the memo even
-/// though each has its own (empty) package config in the chain.
-#[derive(PartialEq, Eq, Hash)]
-pub(super) struct TaskDefMemoKey {
-    matched: Vec<(usize, bool)>,
-    excluded: bool,
-    path_to_root: RelativeUnixPathBuf,
-    native_execution: NativeTaskExecution,
-    native_contract: Option<NativeTaskContract>,
-    command_map_key: Option<String>,
-    default_cache: Option<bool>,
-    authored_task: bool,
-    registered_task: bool,
-}
-
 impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// Resolves the merged `TaskDefinition` for a task, caching the turbo.json
     /// chain per package. The chain only depends on the package name (not the
     /// task), so multiple tasks in the same package share the cached chain.
-    pub(super) fn task_definition_cached<'b>(
+    pub(super) fn task_definition<'b>(
         &self,
         turbo_json_loader: &'b L,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
         chain_cache: &mut ChainCache<'a, 'b>,
-        def_memo: &mut FxHashMap<TaskDefMemoKey, TaskDefinition>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_key = task_id.package();
         if !chain_cache.facts.contains_key(package_key) {
@@ -437,29 +416,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 NativeTaskContract::derives_io,
             )
         });
-        let memo_key = (!derives_io
-            && !matches!(native_execution, NativeTaskExecution::Aggregate(_)))
-        .then(|| TaskDefMemoKey {
-            matched: matched_definitions
-                .iter()
-                .map(|(_, raw, scoped)| (*raw as *const RawTaskDefinition as usize, *scoped))
-                .collect(),
-            excluded,
-            path_to_root: path_to_root.clone(),
-            native_execution: native_execution.clone(),
-            native_contract: native_contract.clone(),
-            command_map_key: package_context
-                .and_then(|context| context.task_contract().command_map_key())
-                .map(str::to_owned),
-            default_cache,
-            authored_task,
-            registered_task,
-        });
-        if let Some(key) = &memo_key
-            && let Some(cached) = def_memo.get(key)
-        {
-            return Ok(cached.clone());
-        }
 
         let chain_definitions = Self::resolve_task_definitions_from_chain(
             matched_definitions,
@@ -648,10 +604,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     );
                 }
             }
-        }
-
-        if let Some(key) = memo_key {
-            def_memo.insert(key, task_def.clone());
         }
 
         Ok(task_def)
