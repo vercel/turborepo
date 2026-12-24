@@ -144,7 +144,8 @@ impl ShimArgs {
     /// them from.
     ///
     /// `words` is everything before the first `--` and `tail` everything after
-    /// it. The flags start-up answers itself are not passed on, so another
+    /// it, or `None` when the line has no separator. The flags start-up answers
+    /// itself are not passed on, so another
     /// `turbo` never reads them again. `--cwd` and `--root-turbo-json` are
     /// resolved here against the invocation directory, because a hand-off
     /// changes directory to the repository root and re-adds the config path
@@ -153,7 +154,7 @@ impl ShimArgs {
         invocation_dir: AbsoluteSystemPathBuf,
         globals: &GlobalFlags,
         words: &[OsString],
-        tail: &[OsString],
+        tail: Option<&[OsString]>,
     ) -> Result<Self, Error> {
         let mut remaining_turbo_args = Vec::with_capacity(words.len());
         let mut cwd = None;
@@ -171,10 +172,18 @@ impl ShimArgs {
             } else if STARTUP_PATHS.contains(&name) {
                 let value = match attached {
                     Some(value) => Some(value.to_string()),
-                    None => {
-                        index += 1;
-                        words.get(index).map(Self::text_of).transpose()?
-                    }
+                    None => match words.get(index + 1) {
+                        // A word start-up answers is a flag of its own, not a
+                        // path, so this one has no value. The grammar refuses a
+                        // detached value that looks like a flag for the same
+                        // reason, and the line names the flag that came first.
+                        Some(next) if Self::start_up_answers(next) => None,
+                        Some(next) => {
+                            index += 1;
+                            Some(Self::text_of(next)?)
+                        }
+                        None => None,
+                    },
                 };
                 match value {
                     Some(path) if name == CWD => {
@@ -184,7 +193,7 @@ impl ShimArgs {
                     None if name == CWD => {
                         let (spans, args_string) = Self::get_spans_in_args_string(
                             vec![flag_index],
-                            words.iter().chain(tail),
+                            Self::command_line(words, tail),
                         );
                         return Err(Error::EmptyCwd {
                             args_string,
@@ -195,7 +204,7 @@ impl ShimArgs {
                     None => {
                         let (spans, args_string) = Self::get_spans_in_args_string(
                             vec![flag_index],
-                            words.iter().chain(tail),
+                            Self::command_line(words, tail),
                         );
                         return Err(Error::EmptyRootTurboJson {
                             args_string,
@@ -218,7 +227,7 @@ impl ShimArgs {
 
         if cwd_indices.len() > 1 {
             let (indices, args_string) =
-                Self::get_spans_in_args_string(cwd_indices, words.iter().chain(tail));
+                Self::get_spans_in_args_string(cwd_indices, Self::command_line(words, tail));
 
             let mut flags = indices.into_iter();
             return Err(Error::MultipleCwd(Box::new(MultipleCwd {
@@ -244,7 +253,7 @@ impl ShimArgs {
             verbosity: globals.verbosity,
             force_update_check: globals.force_update_check,
             remaining_turbo_args,
-            forwarded_args: tail.to_vec(),
+            forwarded_args: tail.unwrap_or_default().to_vec(),
             color: globals.color,
             no_color: globals.no_color,
             profile: globals.profile.clone(),
@@ -288,6 +297,31 @@ impl ShimArgs {
                 file.to_string()
             }
         })
+    }
+
+    /// Whether start-up answers this word itself, so it is a flag rather than a
+    /// value for the one before it.
+    fn start_up_answers(word: &OsString) -> bool {
+        let Some(text) = word.to_str() else {
+            return false;
+        };
+        let (name, _) = split_long_flag(text);
+        STARTUP_SWITCHES.contains(&name) || STARTUP_PATHS.contains(&name)
+    }
+
+    /// The command line as it was typed, for a diagnostic that points at one of
+    /// its words. The separator is part of the line, so a diagnostic that says
+    /// a flag has no value cannot appear to show it one. Never panics on
+    /// non-UTF-8 input.
+    fn command_line<'w>(
+        words: &'w [OsString],
+        tail: Option<&'w [OsString]>,
+    ) -> impl Iterator<Item = &'w OsStr> {
+        let words = words.iter().map(OsString::as_os_str);
+        let tail = tail.into_iter().flat_map(|tail| {
+            std::iter::once(OsStr::new("--")).chain(tail.iter().map(OsString::as_os_str))
+        });
+        words.chain(tail)
     }
 
     /// One word before `--`, which turbo itself reads and so must be UTF-8.
@@ -420,8 +454,8 @@ mod test {
     fn parsed(globals: &GlobalFlags, args: &[&str]) -> Result<ShimArgs, super::Error> {
         let words: Vec<OsString> = args.iter().map(OsString::from).collect();
         let (words, tail) = match words.iter().position(|word| word == "--") {
-            Some(separator) => (&words[..separator], &words[separator + 1..]),
-            None => (&words[..], &[][..]),
+            Some(separator) => (&words[..separator], Some(&words[separator + 1..])),
+            None => (&words[..], None),
         };
         ShimArgs::new(dir(), globals, words, tail)
     }
@@ -530,6 +564,34 @@ mod test {
     }
 
     #[test]
+    fn a_word_start_up_answers_is_not_taken_as_a_path() {
+        // Each path flag is missing its value, and the first one in the line is
+        // the one reported.
+        let error = parsed(&GlobalFlags::default(), &["--root-turbo-json", "--cwd"]).unwrap_err();
+        assert!(matches!(error, super::Error::EmptyRootTurboJson { .. }));
+        let error = parsed(&GlobalFlags::default(), &["--cwd", "--no-color"]).unwrap_err();
+        assert!(matches!(error, super::Error::EmptyCwd { .. }));
+        // A word start-up does not answer is still a path.
+        let args = parsed(&GlobalFlags::default(), &["--cwd", "--bar"]).unwrap();
+        assert_eq!(args.cwd, dir().join_component("--bar"));
+    }
+
+    #[test]
+    fn a_missing_value_diagnostic_shows_the_separator_it_stops_at() {
+        let error = parsed(&GlobalFlags::default(), &["--cwd", "--", "foo"]).unwrap_err();
+        let super::Error::EmptyCwd {
+            args_string,
+            flag_range,
+        } = error
+        else {
+            panic!("expected the empty `--cwd` diagnostic")
+        };
+        // The line a reader typed, so the flag does not appear to have a value.
+        assert_eq!(args_string, "--cwd -- foo");
+        assert_eq!(flag_range, (0, 5).into());
+    }
+
+    #[test]
     fn every_cwd_is_labelled_once() {
         // The fourth label is one more than a reader needs: it says "and here".
         let error = parsed(
@@ -581,14 +643,14 @@ mod test {
             OsString::from("--cwd"),
         ];
         let tail = &words[3..];
-        let args = ShimArgs::new(dir(), &GlobalFlags::default(), &words[..2], tail).unwrap();
+        let args = ShimArgs::new(dir(), &GlobalFlags::default(), &words[..2], Some(tail)).unwrap();
         assert_eq!(args.remaining_turbo_args, ["run", "build"]);
         assert_eq!(
             args.forwarded_args,
             [bad.clone(), "--".into(), "--cwd".into()]
         );
         // A word turbo reads itself must be UTF-8.
-        let error = ShimArgs::new(dir(), &GlobalFlags::default(), &[bad], &[]).unwrap_err();
+        let error = ShimArgs::new(dir(), &GlobalFlags::default(), &[bad], None).unwrap_err();
         assert_eq!(
             error.to_string(),
             "turbo arguments before `--` must be valid UTF-8, found a\u{FFFD}z"
