@@ -4,10 +4,7 @@ use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use futures::StreamExt;
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use super::{
-    app::LayoutSections,
-    event::{Direction, Event, StreamScope},
-};
+use super::{app::LayoutSections, event::Event, keymap};
 
 #[derive(Debug, Clone, Copy)]
 pub struct InputOptions<'a> {
@@ -73,113 +70,12 @@ fn translate_key_event(options: InputOptions, key_event: KeyEvent) -> Option<Eve
     if key_event.kind == KeyEventKind::Release {
         return None;
     }
-    match key_event.code {
-        KeyCode::Char('c') if key_event.modifiers == crossterm::event::KeyModifiers::CONTROL => {
-            ctrl_c()
-        }
-        KeyCode::Char('c') if options.has_selection => Some(Event::CopySelection),
-        // Interactive branches
-        KeyCode::Char('z')
-            if matches!(options.focus, LayoutSections::Pane)
-                && key_event.modifiers == crossterm::event::KeyModifiers::CONTROL =>
-        {
-            Some(Event::ExitInteractive)
-        }
-        // If we're in interactive mode, convert the key event to bytes to send to stdin
-        _ if matches!(options.focus, LayoutSections::Pane) => Some(Event::Input {
-            bytes: encode_key(key_event),
-        }),
-        // If we're on the list and user presses `/` enter search mode
-        KeyCode::Char('/') if matches!(options.focus, LayoutSections::TaskList) => {
-            Some(Event::SearchEnter)
-        }
-        // If we're in locked search and user presses `/` clear the search
-        KeyCode::Char('/') if matches!(options.focus, LayoutSections::SearchLocked { .. }) => {
-            Some(Event::SearchExit {
-                restore_scroll: false,
-            })
-        }
-        KeyCode::Esc if options.is_help_popup_open => Some(Event::ToggleHelpPopup),
-        KeyCode::Esc if options.is_log_panel_open => Some(Event::ToggleLogPanel),
-        KeyCode::Esc if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchExit {
-                restore_scroll: true,
-            })
-        }
-        KeyCode::Esc if matches!(options.focus, LayoutSections::SearchLocked { .. }) => {
-            Some(Event::SearchExit {
-                restore_scroll: false,
-            })
-        }
-        KeyCode::Enter if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchLock)
-        }
-        KeyCode::Up if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchScroll {
-                direction: Direction::Up,
-            })
-        }
-        KeyCode::Down if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchScroll {
-                direction: Direction::Down,
-            })
-        }
-        KeyCode::Backspace if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchBackspace)
-        }
-        KeyCode::Char(c) if matches!(options.focus, LayoutSections::Search { .. }) => {
-            Some(Event::SearchEnterChar(c))
-        }
-        // Fall through if we aren't in interactive mode
-        KeyCode::Char('l') => Some(Event::ToggleLogPanel),
-        // `h` leaves the alt screen and shows only the selected task's logs,
-        // verbatim (no prefixes); `s` streams all tasks with prefixes.
-        // Pressing the same key again returns to the TUI.
-        KeyCode::Char('h') => Some(Event::ToggleStream {
-            scope: StreamScope::SelectedTask,
-        }),
-        KeyCode::Char('s') => Some(Event::ToggleStream {
-            scope: StreamScope::All,
-        }),
-        // Sidebar toggle moved to Shift+H to free up `h` for streaming.
-        KeyCode::Char('H') => Some(Event::ToggleSidebar),
-        KeyCode::Char('u') => Some(Event::ScrollUp),
-        KeyCode::Char('d') => Some(Event::ScrollDown),
-        KeyCode::PageUp | KeyCode::Char('U') => Some(Event::PageUp),
-        KeyCode::PageDown | KeyCode::Char('D') => Some(Event::PageDown),
-        KeyCode::Char('t') => Some(Event::JumpToLogsTop),
-        KeyCode::Char('b') => Some(Event::JumpToLogsBottom),
-        KeyCode::Char('C') => Some(Event::ClearLogs),
-        KeyCode::Char('m') => Some(Event::ToggleHelpPopup),
-        KeyCode::Char('p') => Some(Event::TogglePinnedTask),
-        KeyCode::Up | KeyCode::Char('k') => Some(Event::Up),
-        KeyCode::Down | KeyCode::Char('j') => Some(Event::Down),
-        KeyCode::Enter | KeyCode::Char('i') => Some(Event::EnterInteractive),
-        _ => None,
-    }
-}
-
-#[cfg(unix)]
-fn ctrl_c() -> Option<Event> {
-    use nix::sys::signal;
-    match signal::raise(signal::SIGINT) {
-        Ok(_) => None,
-        // We're unable to send the signal, stop rendering to force shutdown
-        Err(_) => {
-            tracing::debug!("unable to send sigint, shutting down");
-            Some(Event::InternalStop)
-        }
-    }
-}
-
-#[cfg(windows)]
-fn ctrl_c() -> Option<Event> {
-    Some(Event::Interrupt)
+    keymap::resolve(options, key_event)
 }
 
 // Inspired by mprocs encode_term module
 // https://github.com/pvolok/mprocs/blob/08d17adebd110501106f86124ef1955fb2beb881/src/encode_term.rs
-fn encode_key(key: KeyEvent) -> Vec<u8> {
+pub(super) fn encode_key(key: KeyEvent) -> Vec<u8> {
     use crossterm::event::KeyCode::*;
 
     if key.kind == KeyEventKind::Release {
@@ -449,110 +345,6 @@ fn encode_modifiers(mods: KeyModifiers) -> u8 {
     number
 }
 
-/// Checks that every key a hint advertises is bound to a TUI action, and
-/// returns the events those keys produce.
-#[cfg(test)]
-pub(super) fn bound_hint_events(hint: &str) -> Vec<Event> {
-    hint_key_labels(hint)
-        .into_iter()
-        .map(|label| {
-            let key = hint_key_event(&label);
-            hint_contexts()
-                .into_iter()
-                .filter_map(|options| translate_key_event(options, key))
-                .find(|event| !matches!(event, Event::Input { .. }))
-                .unwrap_or_else(|| panic!("hint {hint:?} names unbound key {label:?}"))
-        })
-        .collect()
-}
-
-/// The key labels at the start of a hint, such as the `Shift+h` in
-/// `Shift+h - Show task list` or the `u/d` in `u/d - Scroll logs`.
-#[cfg(test)]
-fn hint_key_labels(hint: &str) -> Vec<String> {
-    let Some((keys, _)) = hint.split_once(" - ") else {
-        return Vec::new();
-    };
-    let keys = keys.rsplit_once('(').map_or(keys, |(_, keys)| keys);
-    keys.split(' ')
-        .filter(|token| !token.is_empty() && *token != "or")
-        .flat_map(|token| {
-            if token == "/" {
-                vec![token]
-            } else {
-                token.split('/').filter(|key| !key.is_empty()).collect()
-            }
-        })
-        .map(str::to_owned)
-        .collect()
-}
-
-#[cfg(test)]
-fn hint_key_event(label: &str) -> KeyEvent {
-    let (modifiers, code) = match label {
-        "ESC" => (KeyModifiers::empty(), KeyCode::Esc),
-        "↑" => (KeyModifiers::empty(), KeyCode::Up),
-        "↓" => (KeyModifiers::empty(), KeyCode::Down),
-        label => {
-            let (modifiers, name) = if let Some(name) = label.strip_prefix("Shift+") {
-                (KeyModifiers::SHIFT, name)
-            } else if let Some(name) = label
-                .strip_prefix("Ctrl-")
-                .or_else(|| label.strip_prefix("Ctrl+"))
-            {
-                (KeyModifiers::CONTROL, name)
-            } else {
-                (KeyModifiers::empty(), label)
-            };
-            let mut chars = name.chars();
-            let Some(ch) = chars.next() else {
-                panic!("hint key label {label:?} is empty");
-            };
-            assert!(
-                chars.next().is_none(),
-                "hint key label {label:?} is not one key"
-            );
-            (
-                modifiers,
-                normalize_shift_to_upper_case(KeyCode::Char(ch), &modifiers),
-            )
-        }
-    };
-    KeyEvent::new(code, modifiers)
-}
-
-/// The focus contexts a hint can be shown in. The terminal pane is last so its
-/// fallback that forwards keys to the task's stdin does not count as a binding.
-#[cfg(test)]
-fn hint_contexts() -> Vec<InputOptions<'static>> {
-    fn options(focus: &'static LayoutSections, has_selection: bool) -> InputOptions<'static> {
-        InputOptions {
-            focus,
-            has_selection,
-            is_selecting: false,
-            is_help_popup_open: false,
-            is_log_panel_open: false,
-        }
-    }
-
-    static TASK_LIST: std::sync::OnceLock<LayoutSections> = std::sync::OnceLock::new();
-    static SEARCH_LOCKED: std::sync::OnceLock<LayoutSections> = std::sync::OnceLock::new();
-    static PANE: std::sync::OnceLock<LayoutSections> = std::sync::OnceLock::new();
-
-    let task_list = TASK_LIST.get_or_init(|| LayoutSections::TaskList);
-    let search_locked = SEARCH_LOCKED.get_or_init(|| LayoutSections::SearchLocked {
-        results: crate::tui::search::SearchResults::new(&crate::tui::task::TasksByStatus::new()),
-    });
-    let pane = PANE.get_or_init(|| LayoutSections::Pane);
-
-    vec![
-        options(task_list, false),
-        options(task_list, true),
-        options(search_locked, false),
-        options(pane, false),
-    ]
-}
-
 #[cfg(test)]
 mod test {
     use std::{mem, sync::OnceLock};
@@ -561,13 +353,13 @@ mod test {
     use test_case::test_case;
 
     use super::*;
-    use crate::tui::{search::SearchResults, task::TasksByStatus};
+    use crate::tui::{event::StreamScope, search::SearchResults};
 
     fn search() -> &'static LayoutSections {
         static SEARCH: OnceLock<LayoutSections> = OnceLock::new();
         SEARCH.get_or_init(|| LayoutSections::Search {
             previous_selection: "".into(),
-            results: SearchResults::new(&TasksByStatus::new()),
+            results: SearchResults::new(std::iter::empty()),
         })
     }
 
@@ -595,6 +387,13 @@ mod test {
     const H: KeyEvent = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::empty());
     const SHIFT_H: KeyEvent = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
     const S: KeyEvent = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty());
+
+    #[test]
+    fn ignores_key_release_events() {
+        let mut release = H;
+        release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(translate_key_event(in_list(), release).is_none());
+    }
 
     #[test]
     fn forwards_left_mouse_release() {

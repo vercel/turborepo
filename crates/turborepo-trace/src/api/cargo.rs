@@ -4,11 +4,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
@@ -34,6 +34,7 @@ pub fn affected_cargo_packages(
     members: &HashMap<String, String>,
     base: Option<String>,
     head: Option<String>,
+    probe_env: &ProbeEnv,
 ) -> Result<Option<BTreeMap<String, CargoTests>>, Error> {
     if !cfg!(windows) {
         supported()?;
@@ -47,7 +48,7 @@ pub fn affected_cargo_packages(
     if scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()).unwrap_or(0) == 0 {
         return Ok(None);
     }
-    let plan = TestPlan::load(repo.root.as_std_path(), members)?;
+    let plan = TestPlan::load(repo.root.as_std_path(), members, probe_env)?;
     let doc = selection(cmd, Some(&plan))?;
     if doc.run == Run::All {
         return Ok(None);
@@ -149,8 +150,13 @@ pub(crate) struct TestPlan {
 }
 
 impl TestPlan {
-    fn load(root: &Path, members: &HashMap<String, String>) -> anyhow::Result<Self> {
-        let output = Command::new("cargo")
+    fn load(
+        root: &Path,
+        members: &HashMap<String, String>,
+        probe_env: &ProbeEnv,
+    ) -> anyhow::Result<Self> {
+        let output = probe_env
+            .command("cargo", root)
             .current_dir(root)
             .args([
                 "test",
@@ -174,7 +180,8 @@ impl TestPlan {
             graph.version == 1 && !graph.roots.is_empty(),
             "unsupported or empty Cargo unit graph"
         );
-        let metadata_output = Command::new("cargo")
+        let metadata_output = probe_env
+            .command("cargo", root)
             .current_dir(root)
             .args([
                 "metadata",

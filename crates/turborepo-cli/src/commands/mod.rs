@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_api_client::{APIAuth, APIClient};
+use turborepo_api_client::APIClient;
 use turborepo_run_opts::Opts;
+use turborepo_style::ColorConfig;
 use turborepo_turbo_json::RootConfig;
-use turborepo_ui::ColorConfig;
 
 use crate::{
     Args,
@@ -47,10 +47,6 @@ pub struct CommandBase {
     version: &'static str,
     /// The root configuration loaded while resolving settings. `None` when the
     /// command is constructed from options without reading configuration.
-    #[expect(
-        dead_code,
-        reason = "the loaded root config is not read within this crate yet"
-    )]
     root_config: Option<RootConfig>,
 }
 
@@ -65,8 +61,8 @@ impl CommandBase {
     ) -> Result<Self, cli::Error> {
         let (config, root_config) =
             resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
-        let (run_selector, execution_selector) = args.selectors();
-        let opts = Opts::new(&repo_root, &run_selector, &execution_selector, config)?;
+        let invocation = args.run_invocation();
+        let opts = Opts::new(&repo_root, &invocation, config, env.ambient())?;
 
         Ok(Self {
             repo_root,
@@ -110,27 +106,36 @@ impl CommandBase {
         &self.opts
     }
 
-    pub fn run_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, ConfigError> {
-        Ok(turborepo_run::RunBuilderInput {
+    pub fn root_config(&self) -> Option<&RootConfig> {
+        self.root_config.as_ref()
+    }
+
+    pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
+        self.root_config = root_config;
+        self
+    }
+
+    pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
+        turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
             color_config: self.color_config,
             opts: self.opts.clone(),
             version: self.version,
-            api_auth: self.api_auth()?,
             managed_environment: None,
-        })
+            root_config: self.root_config.clone(),
+        }
     }
 
     pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
-        let managed = managed::activate(self)?;
-        let mut input = self.run_builder_input()?;
+        let managed = managed::select(self)?;
+        let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
 
     pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
-        let managed = managed::activate_for_discovery(self)?;
-        let mut input = self.run_builder_input()?;
+        let managed = managed::select_for_discovery(self)?;
+        let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
@@ -140,21 +145,6 @@ impl CommandBase {
     }
     fn root_turbo_json_path(&self) -> Result<AbsoluteSystemPathBuf, ConfigError> {
         resolve_turbo_config_path(&self.repo_root)
-    }
-
-    pub fn api_auth(&self) -> Result<Option<APIAuth>, ConfigError> {
-        let team_id = self.opts.api_client_opts.team_id.as_ref();
-        let team_slug = self.opts.api_client_opts.team_slug.as_ref();
-
-        let Some(token) = &self.opts.api_client_opts.token else {
-            return Ok(None);
-        };
-
-        Ok(Some(APIAuth {
-            team_id: team_id.map(|s| s.to_string()),
-            token: token.clone(),
-            team_slug: team_slug.map(|s| s.to_string()),
-        }))
     }
 
     pub fn api_client(&self) -> Result<APIClient, ConfigError> {
@@ -181,5 +171,84 @@ impl CommandBase {
 
     pub fn version(&self) -> &'static str {
         self.version
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_run_opts::RemoteCacheDisabledReason;
+    use turborepo_style::ColorConfig;
+    use turborepo_types::{ResolvedLogOrder, ResolvedLogPrefix};
+
+    use super::CommandBase;
+    use crate::{Args, Env};
+
+    fn run_args() -> Args {
+        Args::parse_args(
+            ["turbo", "run", "build"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .expect("parse run args")
+    }
+
+    fn snapshot_env(pairs: &[(&str, &str)]) -> Env {
+        Env::from_vars(
+            pairs
+                .iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value))),
+        )
+    }
+
+    #[test]
+    fn command_base_resolves_turbo_token_and_ci_vendor_from_captured_env() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents("{}")
+            .unwrap();
+
+        let with_ambient = CommandBase::new(
+            run_args(),
+            repo_root.clone(),
+            "test",
+            ColorConfig::new(false),
+            &snapshot_env(&[("TURBO_TOKEN", "sentinel"), ("GITHUB_ACTIONS", "true")]),
+        )
+        .unwrap();
+        assert_eq!(
+            with_ambient.opts.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+        );
+        assert!(with_ambient.opts.run_opts.is_github_actions);
+        assert_eq!(
+            with_ambient.opts.run_opts.log_order,
+            ResolvedLogOrder::Grouped
+        );
+        assert!(matches!(
+            with_ambient.opts.run_opts.log_prefix,
+            ResolvedLogPrefix::None
+        ));
+
+        let clean = CommandBase::new(
+            run_args(),
+            repo_root,
+            "test",
+            ColorConfig::new(false),
+            &Env::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            clean.opts.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+        );
+        assert!(!clean.opts.run_opts.is_github_actions);
+        assert_eq!(clean.opts.run_opts.log_order, ResolvedLogOrder::Stream);
     }
 }

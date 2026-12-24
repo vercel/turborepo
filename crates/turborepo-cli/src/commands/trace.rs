@@ -5,6 +5,7 @@
 //! trace ...` (`Args::new`), as before the command existed, so a task named
 //! `trace` still runs. It is not a configuration key, not in `TURBO_MAPPING`
 //! and not a task-hash input.
+#![allow(clippy::disallowed_methods)]
 
 use std::{env, io::Write, time::Instant};
 

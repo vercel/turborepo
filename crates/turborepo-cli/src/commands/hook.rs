@@ -3,6 +3,7 @@
 //! never a repository-local turbo, and never resolves, downloads, installs, or
 //! writes locks or records; it creates at most the empty store directory.
 //! Out-of-date tools stay active with a notice; `turbo run` stays strict.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,
@@ -15,7 +16,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use turbopath::AbsoluteSystemPath;
 use turborepo_tool_install::{ManagedVar, UserStore};
-use turborepo_turbo_json::RawTurboJson;
+use turborepo_turbo_json::RootConfig;
 
 use crate::{cli::HookShell, commands::setup::trust::TrustStore};
 
@@ -630,9 +631,8 @@ fn enabled(root: &Path) -> bool {
     };
     turborepo_config::resolve_turbo_config_path(root)
         .ok()
-        .and_then(|config| RawTurboJson::read(root, &config, true).ok().flatten())
-        .and_then(|raw| raw.future_flags)
-        .is_some_and(|flags| flags.as_inner().experimental_setup)
+        .and_then(|config| RootConfig::read(root, &config).ok().flatten())
+        .is_some_and(|config| config.future_flags().experimental_setup)
 }
 
 fn metadata(stamp: &mut Vec<u8>, path: &Path) {
@@ -1328,5 +1328,39 @@ mod tests {
             env_changes(&BTreeMap::new(), &BTreeMap::new(), true, &none),
             (vec![], BTreeMap::new())
         );
+    }
+
+    #[test]
+    fn enabled_reads_root_config_and_rejects_invalid_or_ambiguous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!enabled(dir.path()));
+
+        fs::write(
+            dir.path().join("turbo.json"),
+            r#"{"futureFlags":{"experimentalSetup":true}}"#,
+        )
+        .unwrap();
+        assert!(enabled(dir.path()));
+
+        fs::write(
+            dir.path().join("turbo.json"),
+            r#"{"futureFlags":{"experimentalSetup":false}}"#,
+        )
+        .unwrap();
+        assert!(!enabled(dir.path()));
+
+        // Both turbo.json and turbo.jsonc is ambiguous and fails closed.
+        fs::write(
+            dir.path().join("turbo.jsonc"),
+            r#"{"futureFlags":{"experimentalSetup":true}}"#,
+        )
+        .unwrap();
+        assert!(!enabled(dir.path()));
+
+        fs::remove_file(dir.path().join("turbo.json")).unwrap();
+        assert!(enabled(dir.path()));
+
+        fs::write(dir.path().join("turbo.jsonc"), "{invalid").unwrap();
+        assert!(!enabled(dir.path()));
     }
 }

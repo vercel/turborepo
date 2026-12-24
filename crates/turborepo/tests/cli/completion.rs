@@ -1,4 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 #[test]
 fn completion_requests_work_outside_a_repository() {

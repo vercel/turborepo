@@ -54,20 +54,23 @@ use turbopath::{
 use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
-        ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        PackageResolution, ResolutionCompleteness,
+        ExternalPackageIdentity, ExternalResolutionChanges, ExternalResolutionData,
+        ExternalResolutionDomain, ExternalResolutionDomainId, PackageResolution,
+        PackageResolutionChange, ResolutionCompleteness, compare_resolution_data,
     },
-    package_json::{DependencyKind, PackageJson},
-    prune_knowledge::{PruneDomain, PrunePlan},
+    package_graph::{ChangedPackagesError, ROOT_PKG_NAME},
+    package_json::DependencyKind,
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::Relationship,
+    resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
-        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
-        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
-        ToolchainId, WorkspaceRoot,
+        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
+        RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 
@@ -76,6 +79,13 @@ pub const CARGO_TOML: &str = "Cargo.toml";
 
 /// The conventional file name for a Cargo lockfile.
 pub const CARGO_LOCK: &str = "Cargo.lock";
+
+/// External resolution domain for Cargo lockfile and compiler-identity data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("cargo");
+
+/// Native prune domain for Cargo workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("cargo");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -258,8 +268,10 @@ fn parse_rustc_identity(stdout: &[u8]) -> Result<turborepo_lockfiles::Package, E
 
 fn rustc_info(
     repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
 ) -> Result<(turborepo_lockfiles::Package, String), Error> {
-    let output = std::process::Command::new("rustc")
+    let output = probe_env
+        .command("rustc", repo_root.as_std_path())
         .arg("-vV")
         .current_dir(repo_root.as_std_path())
         .output()
@@ -273,8 +285,12 @@ fn rustc_info(
     parse_rustc_info(&output.stdout)
 }
 
-fn rustc_supported_targets(repo_root: &AbsoluteSystemPath) -> HashSet<String> {
-    std::process::Command::new("rustc")
+fn rustc_supported_targets(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> HashSet<String> {
+    probe_env
+        .command("rustc", repo_root.as_std_path())
         .args(["--print", "target-list"])
         .current_dir(repo_root.as_std_path())
         .output()
@@ -308,7 +324,7 @@ fn external_closures_from_lockfile(
 /// always keyed by sources Turborepo can hash, watch, and prune.
 pub fn validate_lockfile(repo_root: &AbsoluteSystemPath) -> Result<(), Error> {
     require_lockfile(repo_root)?;
-    let metadata = locked_metadata(repo_root)?;
+    let metadata = locked_metadata(repo_root, &ProbeEnv::default())?;
     validate_resolved_local_packages(repo_root, &metadata)
 }
 
@@ -316,9 +332,13 @@ fn require_lockfile(repo_root: &AbsoluteSystemPath) -> Result<(), Error> {
     read_lockfile(repo_root).map(drop)
 }
 
-fn locked_metadata(repo_root: &AbsoluteSystemPath) -> Result<Metadata, Error> {
+fn locked_metadata(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<Metadata, Error> {
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
-    let output = std::process::Command::new("cargo")
+    let output = probe_env
+        .command("cargo", repo_root.as_std_path())
         .args([
             "metadata",
             "--format-version",
@@ -902,11 +922,9 @@ impl CargoTaskContract {
             )),
             Arc::new(self),
         )
-        .with_command_map_target(CommandMapTarget::Rust)
+        .with_command_map_key(ToolchainId::RUST.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("cargo"))
-        .with_prune_package_mode(PrunePackageMode::NativeDomain(
-            crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
-        ))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
     }
 }
 
@@ -1404,7 +1422,7 @@ fn cargo_change_observation(
 ) -> ChangeObservation {
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(CARGO_TOML)
-        .with_resolution_path(CARGO_LOCK);
+        .with_resolution_file(CARGO_LOCK, RESOLUTION_DOMAIN.clone());
     if let Some(prefix) = target_directory
         .and_then(|path| repo_root.anchor(path).ok())
         .filter(|path| path.components().next().is_some())
@@ -1421,6 +1439,7 @@ struct CargoPruneKnowledge {
     lockfile: Result<String, String>,
     root_manifest: String,
     package_directories: HashMap<String, String>,
+    probe_env: ProbeEnv,
 }
 
 impl CargoPruneKnowledge {
@@ -1428,6 +1447,7 @@ impl CargoPruneKnowledge {
         repo_root: &AbsoluteSystemPath,
         crates: &[CargoCrate],
         lockfile: Result<String, String>,
+        probe_env: ProbeEnv,
     ) -> Result<Self, Error> {
         let root_manifest = repo_root
             .join_component(CARGO_TOML)
@@ -1442,10 +1462,11 @@ impl CargoPruneKnowledge {
             })
             .collect();
         Ok(Self {
-            domain: crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             lockfile,
             root_manifest,
             package_directories,
+            probe_env,
         })
     }
 }
@@ -1505,7 +1526,7 @@ impl PruneDomain for CargoPruneKnowledge {
     }
 
     fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
-        finalize_cargo_prune(pruned_root)
+        finalize_cargo_prune(pruned_root, &self.probe_env)
     }
 }
 
@@ -1515,6 +1536,7 @@ impl PruneDomain for CargoPruneKnowledge {
 pub(crate) struct CargoContributor {
     repo_root: AbsoluteSystemPathBuf,
     resolve_external_dependencies: bool,
+    probe_env: ProbeEnv,
     /// The locked `cargo metadata` attempt started by
     /// [`RepositoryContributor::prefetch_packages`], consumed by the next
     /// [`RepositoryContributor::discover_packages`].
@@ -1538,20 +1560,23 @@ enum LockedProbe {
 
 impl CargoContributor {
     pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Self::new_with_external_dependencies(repo_root, true)
+        Self::new_with_options(repo_root, true, ProbeEnv::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_without_external_dependencies(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Self::new_with_external_dependencies(repo_root, false)
+        Self::new_with_options(repo_root, false, ProbeEnv::default())
     }
 
-    fn new_with_external_dependencies(
+    pub(crate) fn new_with_options(
         repo_root: AbsoluteSystemPathBuf,
         resolve_external_dependencies: bool,
+        probe_env: ProbeEnv,
     ) -> Arc<Self> {
         Arc::new(Self {
             repo_root,
             resolve_external_dependencies,
+            probe_env,
             prefetched: std::sync::Mutex::new(None),
         })
     }
@@ -1575,9 +1600,9 @@ impl CargoContributor {
 
 /// Let Cargo remove feature-dead entries after the reachability-based lockfile
 /// projection. Failure is non-fatal: the superset lock remains buildable.
-fn finalize_cargo_prune(pruned_root: &AbsoluteSystemPath) -> Vec<String> {
+fn finalize_cargo_prune(pruned_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> Vec<String> {
     let sync = |offline: bool| {
-        let mut cmd = std::process::Command::new("cargo");
+        let mut cmd = probe_env.command("cargo", pruned_root.as_std_path());
         cmd.args(["metadata", "--format-version", "1"]);
         if offline {
             cmd.arg("--offline");
@@ -1637,14 +1662,14 @@ impl ContributorMetadata {
     }
 }
 
-fn probe_locked_metadata(repo_root: &AbsoluteSystemPath) -> LockedProbe {
+fn probe_locked_metadata(repo_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> LockedProbe {
     if !repo_root.join_component(CARGO_TOML).exists() {
         return LockedProbe::NoManifest;
     }
     match read_lockfile(repo_root) {
         Ok(lockfile) => LockedProbe::Ran {
             lockfile,
-            metadata: locked_metadata(repo_root),
+            metadata: locked_metadata(repo_root, probe_env),
         },
         Err(error) => LockedProbe::LockfileUnavailable(error),
     }
@@ -1653,11 +1678,15 @@ fn probe_locked_metadata(repo_root: &AbsoluteSystemPath) -> LockedProbe {
 fn discover_contributor_workspace(
     repo_root: &AbsoluteSystemPath,
     probe: LockedProbe,
+    probe_env: &ProbeEnv,
 ) -> Result<(DiscoveredWorkspace, ContributorMetadata), Error> {
     match probe {
-        LockedProbe::NoManifest => Ok((discover_crates(repo_root)?, ContributorMetadata::Absent)),
+        LockedProbe::NoManifest => Ok((
+            discover_crates_with_env(repo_root, probe_env)?,
+            ContributorMetadata::Absent,
+        )),
         LockedProbe::LockfileUnavailable(error) => Ok((
-            discover_crates(repo_root)?,
+            discover_crates_with_env(repo_root, probe_env)?,
             ContributorMetadata::Unresolved(error),
         )),
         LockedProbe::Ran {
@@ -1674,7 +1703,7 @@ fn discover_contributor_workspace(
             metadata: Err(error),
             ..
         } => Ok((
-            discover_crates(repo_root)?,
+            discover_crates_with_env(repo_root, probe_env)?,
             ContributorMetadata::Unresolved(error),
         )),
     }
@@ -1826,6 +1855,95 @@ fn static_package_dependencies(
         .collect()
 }
 
+/// Cargo's comparison of a changed `Cargo.lock` against the resolution this
+/// generation was built from.
+#[derive(Debug)]
+pub struct CargoResolutionDiff;
+
+impl ResolutionDiff for CargoResolutionDiff {
+    fn domain(&self) -> &ExternalResolutionDomainId {
+        &RESOLUTION_DOMAIN
+    }
+
+    fn resolution_file(&self) -> &str {
+        CARGO_LOCK
+    }
+
+    /// The compiler identity is left out of both sides: rustc detection
+    /// supplies it rather than `Cargo.lock`, so it cannot differ between two
+    /// lockfiles.
+    fn changed_packages(
+        &self,
+        context: &ResolutionDiffContext<'_>,
+        previous_contents: &[u8],
+    ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+        let previous = std::str::from_utf8(previous_contents)
+            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
+        let current = context
+            .root()
+            .join_component(CARGO_LOCK)
+            .read_to_string()
+            .map_err(crate::package_manager::Error::Io)?;
+        let domain = context
+            .domain()
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        // A domain resolved without the lockfile has no closures to compare
+        // against.
+        if !matches!(
+            domain.data(),
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                ..
+            }
+        ) {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        }
+        let (crates, aggregates): (Vec<String>, Vec<String>) = domain
+            .members()
+            .iter()
+            .cloned()
+            .partition(|member| !context.is_aggregate(member));
+
+        fn to_identities<'a>(
+            packages: impl IntoIterator<Item = &'a turborepo_lockfiles::Package>,
+        ) -> Vec<ExternalPackageIdentity> {
+            packages
+                .into_iter()
+                .map(|package| {
+                    ExternalPackageIdentity::new(package.key.clone(), package.version.clone())
+                })
+                .collect()
+        }
+        let resolve = |contents: &str| -> Result<ExternalResolutionData, ChangedPackagesError> {
+            let closures = turborepo_lockfiles::cargo_external_closures(contents, &crates)?;
+            let workspace_identities = to_identities(closures.values().flatten());
+            let mut packages = closures
+                .iter()
+                .map(|(name, closure)| PackageResolution::new(name.clone(), to_identities(closure)))
+                .chain(aggregates.iter().map(|name| {
+                    PackageResolution::new(name.clone(), workspace_identities.iter().cloned())
+                }))
+                .collect::<Vec<_>>();
+            packages.sort_by(|a, b| a.package().cmp(b.package()));
+            Ok(ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                packages,
+            })
+        };
+        let changes = compare_resolution_data(
+            &resolve(&current)?,
+            &resolve(previous)?,
+            false,
+            ROOT_PKG_NAME,
+        )
+        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+        let ExternalResolutionChanges::Packages(changes) = changes else {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        };
+        Ok(changes)
+    }
+}
+
 impl RepositoryContributor for CargoContributor {
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
@@ -1856,12 +1974,13 @@ impl RepositoryContributor for CargoContributor {
             return;
         }
         let repo_root = self.repo_root.clone();
+        let probe_env = self.probe_env.clone();
         // Failing to spawn leaves the slot empty; discovery then runs inline.
         *slot = std::thread::Builder::new()
             .name("cargo-metadata-prefetch".to_string())
             .spawn(move || {
                 let _span = tracing::info_span!("cargo_metadata_prefetch").entered();
-                probe_locked_metadata(&repo_root)
+                probe_locked_metadata(&repo_root, &probe_env)
             })
             .ok();
     }
@@ -1877,11 +1996,11 @@ impl RepositoryContributor for CargoContributor {
                         Some(prefetched) => prefetched
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                        None => probe_locked_metadata(&self.repo_root),
+                        None => probe_locked_metadata(&self.repo_root, &self.probe_env),
                     };
-                    discover_contributor_workspace(&self.repo_root, probe)
+                    discover_contributor_workspace(&self.repo_root, probe, &self.probe_env)
                 } else {
-                    discover_crates(&self.repo_root)
+                    discover_crates_with_env(&self.repo_root, &self.probe_env)
                         .map(|workspace| (workspace, ContributorMetadata::Absent))
                 }
             })
@@ -1954,12 +2073,17 @@ impl RepositoryContributor for CargoContributor {
                     )
                 }
             };
-            let prune_domain =
-                CargoPruneKnowledge::discover(&self.repo_root, &crates, lockfile.clone())
-                    .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+            let prune_domain = CargoPruneKnowledge::discover(
+                &self.repo_root,
+                &crates,
+                lockfile.clone(),
+                self.probe_env.clone(),
+            )
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
 
-            let compiler_identity =
-                turborepo_rayon_compat::block_in_place(|| rustc_info(&self.repo_root));
+            let compiler_identity = turborepo_rayon_compat::block_in_place(|| {
+                rustc_info(&self.repo_root, &self.probe_env)
+            });
             if let Err(reason) = &compiler_identity {
                 tracing::warn!(
                     "Cargo task caching is disabled because Turborepo could not identify the Rust \
@@ -1973,7 +2097,7 @@ impl RepositoryContributor for CargoContributor {
                 .as_ref()
                 .map(|(_, host_target)| host_target.clone());
             let mut supported_targets = if compiler_identified {
-                rustc_supported_targets(&self.repo_root)
+                rustc_supported_targets(&self.repo_root, &self.probe_env)
             } else {
                 HashSet::new()
             };
@@ -1981,7 +2105,7 @@ impl RepositoryContributor for CargoContributor {
                 supported_targets.insert(host_target.clone());
             }
             let workspace_contract_details = target_directory.map(|target_directory| {
-                let startup_environment = CargoHomeEnvironment::current();
+                let startup_environment = CargoHomeEnvironment::from_probe_env(&self.probe_env);
                 let config = cargo_config_influence(&self.repo_root, &startup_environment);
                 CargoWorkspaceDetails {
                     target_directory,
@@ -2044,7 +2168,6 @@ impl RepositoryContributor for CargoContributor {
                 packages.push(
                     DiscoveredPackage::package(
                         Some(cargo_crate.name.clone()),
-                        PackageJson::default(),
                         cargo_crate.manifest_path,
                     )
                     .with_native_relationships(relationships)
@@ -2082,7 +2205,6 @@ impl RepositoryContributor for CargoContributor {
                 packages.push(
                     DiscoveredPackage::aggregate(
                         workspace_name,
-                        PackageJson::default(),
                         self.repo_root.join_component(CARGO_TOML),
                     )
                     .with_native_relationships(relationships)
@@ -2096,7 +2218,7 @@ impl RepositoryContributor for CargoContributor {
                 .map(|resolution| resolution.package().to_string())
                 .collect::<Vec<_>>();
             let resolution = ExternalResolutionDomain::new(
-                crate::external_resolution::CARGO_RESOLUTION_DOMAIN.clone(),
+                RESOLUTION_DOMAIN.clone(),
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 members,
@@ -2336,13 +2458,13 @@ struct CargoHomeEnvironment {
 }
 
 impl CargoHomeEnvironment {
-    fn current() -> Self {
+    fn from_probe_env(probe_env: &ProbeEnv) -> Self {
         // `var_os` preserves non-UTF-8 values and follows Windows' case-insensitive
-        // lookup.
+        // lookup, while letting managed activation override `CARGO_HOME`.
         Self {
-            cargo_home: std::env::var_os("CARGO_HOME"),
-            user_profile: std::env::var_os("USERPROFILE"),
-            home: std::env::var_os("HOME"),
+            cargo_home: probe_env.var_os("CARGO_HOME"),
+            user_profile: probe_env.var_os("USERPROFILE"),
+            home: probe_env.var_os("HOME"),
         }
     }
 }
@@ -2761,6 +2883,13 @@ fn discover_crates_from_manifests(
 /// are invalid, are skipped with a warning. A `[package]` in the root manifest
 /// is modeled as a normal Cargo package anchored at the repository root.
 pub fn discover_crates(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorkspace, Error> {
+    discover_crates_with_env(repo_root, &ProbeEnv::default())
+}
+
+fn discover_crates_with_env(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<DiscoveredWorkspace, Error> {
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
@@ -2773,7 +2902,8 @@ pub fn discover_crates(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorks
         });
     }
 
-    let output = std::process::Command::new("cargo")
+    let output = probe_env
+        .command("cargo", repo_root.as_std_path())
         .args([
             "metadata",
             "--format-version",
@@ -4804,6 +4934,32 @@ dependencies = ["lib-a"]
         assert_untracked_repository_config_io(&repo, &influence);
     }
 
+    #[test]
+    fn test_cargo_home_reads_managed_probe_env_before_process_env() {
+        let (_tmp, root) = tempdir_root();
+        let repo = root.join_component("repo");
+        let managed_cargo_home = root.join_component("managed-cargo");
+        std::fs::create_dir_all(repo.as_std_path()).unwrap();
+        std::fs::create_dir_all(managed_cargo_home.as_std_path()).unwrap();
+
+        let probe_env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_string(),
+            managed_cargo_home.to_string(),
+        )]);
+        let startup = CargoHomeEnvironment::from_probe_env(&probe_env);
+        assert_eq!(
+            startup.cargo_home.as_deref(),
+            Some(managed_cargo_home.as_std_path().as_os_str())
+        );
+        assert!(!cargo_config_influence(&repo, &startup).external_present);
+
+        managed_cargo_home
+            .join_component("config.toml")
+            .create_with_contents("[net]\nretry = 2\n")
+            .unwrap();
+        assert!(cargo_config_influence(&repo, &startup).external_present);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_non_utf8_cargo_home_path_is_preserved() {
@@ -5236,7 +5392,7 @@ release: 1.96.0-nightly\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_cargo_toolchain_emits_native_relationships_without_dependency_descriptors() {
+    async fn test_cargo_toolchain_emits_native_relationships() {
         let (_tmp, root) = tempdir_root();
         write_fixture_workspace(&root);
 
@@ -5312,11 +5468,9 @@ release: 1.96.0-nightly\n",
         assert_eq!(names, vec!["app", "fixture-ws", "lib-a", "lib-a-test-util"]);
 
         let app = &packages[0];
-        assert!(app.descriptor.dependencies.is_none());
-        assert!(app.descriptor.dev_dependencies.is_none());
         assert_eq!(
-            app.native_relationships.as_deref(),
-            Some(&[Relationship::internal("lib-a", DependencyKind::Production)][..])
+            app.native_relationships,
+            [Relationship::internal("lib-a", DependencyKind::Production)]
         );
         assert_eq!(
             app.manifest_path,
@@ -5327,8 +5481,7 @@ release: 1.96.0-nightly\n",
         // and depends on every crate.
         let workspace = &packages[1];
         assert_eq!(workspace.manifest_path, root.join_component(CARGO_TOML));
-        assert!(workspace.descriptor.dependencies.is_none());
-        let workspace_relationships = workspace.native_relationships.as_ref().unwrap();
+        let workspace_relationships = &workspace.native_relationships;
         assert_eq!(workspace_relationships.len(), 3);
         assert_eq!(
             workspace_relationships,
@@ -5398,8 +5551,8 @@ version = "0.1.0"
             .find(|package| package.name.as_deref() == Some("app"))
             .unwrap();
         assert_eq!(
-            app.native_relationships.as_deref(),
-            Some(&[Relationship::internal("lib-a", DependencyKind::Production)][..])
+            app.native_relationships,
+            [Relationship::internal("lib-a", DependencyKind::Production)]
         );
         let ExternalResolutionData::Resolved { completeness, .. } = resolutions[0].data() else {
             panic!("a patched workspace resolves through the lockfile");
@@ -6058,7 +6211,7 @@ version = "0.1.0"
         let toolchain::DerivedOutputs::Resolved(outputs) = &io.outputs else {
             panic!("Cargo host outputs must remain resolved");
         };
-        let (_, host_target) = rustc_info(&root).unwrap();
+        let (_, host_target) = rustc_info(&root, &ProbeEnv::default()).unwrap();
         let platform = target_platform(&host_target).unwrap();
         let basename = deliverable_basename(
             &Deliverable {

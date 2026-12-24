@@ -6,6 +6,7 @@
     all(windows, target_arch = "x86_64")
 ))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     ffi::OsString,

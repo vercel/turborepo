@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 autotests = false
 
+[package.metadata]
+concept = "The executable: process entry, allocator, internal helper commands, and query server wiring."
+
 [features]
 # By default, we enable rustls-tls for reqwest via downstream transitive features.
 # This is for the convenience of running daily dev workflows, i.e running
@@ -25,15 +28,15 @@ path = "tests/cli/main.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
 assert_cmd = { workspace = true }
-flate2 = "1.1.9"
+flate2 = { workspace = true }
 httpmock = { workspace = true }
 insta = { version = "1.40.0", features = ["json", "filters", "redactions"] }
-libc = "0.2"
+libc = { workspace = true }
 nix = { workspace = true, features = ["signal"] }
-portable-pty = "0.9.0"
+portable-pty = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tar = { version = "0.4.45", default-features = false }
+tar = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 turbopath = { workspace = true }
@@ -47,20 +50,18 @@ turborepo-testkit = { workspace = true }
 turborepo-tool-install = { path = "../turborepo-tool-install" }
 # `trace_task_definitions_test` compares the trace's reading of `turbo.json` with turbo's.
 turborepo-trace-tasks = { workspace = true }
+turborepo-types = { workspace = true }
 which = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
-base64 = "0.22.1"
-flate2 = "1.1.9"
+base64 = { workspace = true }
+flate2 = { workspace = true }
 libghostty-vt = { workspace = true }
-rustls = { version = "0.23.36", default-features = false, features = [
-  "ring",
-  "std",
-] }
-tar = { version = "0.4.45", default-features = false }
+rustls = { workspace = true, features = ["ring", "std"] }
+tar = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
@@ -83,7 +84,7 @@ turborepo-signals = { workspace = true }
 turborepo-stdio = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_System_Console",
 ] }

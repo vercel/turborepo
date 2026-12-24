@@ -32,9 +32,16 @@ pub(crate) enum V<'a> {
     /// A string-like leaf of the token evaluator's domain. Never
     /// [`JsVal::Alts`].
     Js(JsVal),
-    /// `undefined`, `null`, a boolean, a file descriptor: never a path. Using
-    /// it as one throws, so it adds no reference.
+    /// `undefined`, `null`, a file descriptor: never a path. Using it as one
+    /// throws, so it adds no reference.
     Void,
+    /// A known boolean (configuration evaluation only).
+    Bool(bool),
+    /// A numeric literal, as written (configuration evaluation only).
+    Num(Rc<str>),
+    /// A regular expression literal or `new RegExp` with a known source
+    /// (configuration evaluation only).
+    Regex(Rc<str>, Rc<str>),
     /// An object literal (also `Map`s with known keys).
     Object(Rc<ObjV<'a>>),
     /// An array literal (also `Set`s): elements by position plus elements at
@@ -59,6 +66,12 @@ pub(crate) enum V<'a> {
     Import(Rc<ImportRef>),
     /// One of several values (flat, deduplicated, at most [`MAX_ALTS`]).
     Alts(Rc<Vec<V<'a>>>),
+    /// The function `nextJest(options)` returns (configuration evaluation
+    /// only).
+    NextJestFactory,
+    /// The function `nextJest(options)(custom)` returns: a constant wrapper
+    /// around `next_jest_config(custom)` (configuration evaluation only).
+    NextJestValue(Rc<V<'a>>),
 }
 
 /// How far a container can be trusted.
@@ -251,6 +264,8 @@ impl<'a> V<'a> {
                     seen.push(p);
                     vs.iter().map(|x| rec(x, steps, seen)).sum()
                 }
+                V::Num(n) | V::Regex(n, _) => n.len(),
+                V::NextJestValue(v) => rec(v, steps, seen),
                 _ => 1,
             }
         }
@@ -271,15 +286,18 @@ impl<'a> V<'a> {
         V::Js(JsVal::Unknown(SCALAR.into()))
     }
 
-    /// Whether the value is [`V::scalar`].
+    /// Whether the value is [`V::scalar`] or a known boolean or number: never
+    /// a path by itself.
     pub(crate) fn is_scalar(&self) -> bool {
-        matches!(self, V::Js(JsVal::Unknown(r)) if &**r == SCALAR)
+        matches!(self, V::Bool(_) | V::Num(_))
+            || matches!(self, V::Js(JsVal::Unknown(r)) if &**r == SCALAR)
     }
 
     /// Whether the value may be a number at runtime: a scalar, an unknown, or a
     /// string of digits (numeric literals are kept as their text).
     pub(crate) fn maybe_number(&self) -> bool {
         match self {
+            V::Num(_) => true,
             V::Js(JsVal::Unknown(_)) => true,
             V::Js(JsVal::Str(Value::Str(s))) => {
                 !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
@@ -297,6 +315,18 @@ impl<'a> V<'a> {
             trust: Trust::Fresh,
             map: false,
         }))
+    }
+
+    pub(crate) fn bool(b: bool) -> V<'a> {
+        V::Bool(b)
+    }
+
+    pub(crate) fn num(s: impl Into<String>) -> V<'a> {
+        V::Num(Rc::from(s.into()))
+    }
+
+    pub(crate) fn regex(source: impl Into<String>, flags: impl Into<String>) -> V<'a> {
+        V::Regex(Rc::from(source.into()), Rc::from(flags.into()))
     }
 
     pub(crate) fn array(elems: Vec<V<'a>>, rest: Option<V<'a>>) -> V<'a> {

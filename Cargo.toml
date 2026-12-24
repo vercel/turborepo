@@ -79,6 +79,9 @@ opt-level = "s"
 # Declare dependencies used across workspace packages requires single version bump.
 # ref: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace
 [workspace.dependencies]
+# usage-derive 6.5.0 reads this table line by line to resolve the usage-rs facade
+# and stops at the first multiline entry, so keep this dependency above them.
+usage = { package = "usage-rs", version = "=6.5.0" }
 miette = { version = "7.5.0", features = ["fancy"] }
 
 turbo-trace = { path = "crates/turbo-trace" }
@@ -126,7 +129,7 @@ turborepo-telemetry = { path = "crates/turborepo-telemetry" }
 turborepo-testkit = { path = "crates/turborepo-testkit" }
 turborepo-tracing = { path = "crates/turborepo-tracing" }
 turborepo-types = { path = "crates/turborepo-types" }
-turborepo-tls = { path = "crates/turborepo-tls" }
+turborepo-http = { path = "crates/turborepo-http" }
 turborepo-ui = { path = "crates/turborepo-ui" }
 turborepo-unescape = { path = "crates/turborepo-unescape" }
 turborepo-run-cache = { path = "crates/turborepo-run-cache" }
@@ -137,6 +140,7 @@ turborepo-secret = { path = "crates/turborepo-secret" }
 turborepo-setup-catalog = { path = "crates/turborepo-setup-catalog" }
 turborepo-signals = { path = "crates/turborepo-signals" }
 turborepo-stdio = { path = "crates/turborepo-stdio" }
+turborepo-style = { path = "crates/turborepo-style" }
 turborepo-task-access = { path = "crates/turborepo-task-access" }
 turborepo-task-executor = { path = "crates/turborepo-task-executor" }
 turborepo-task-filter = { path = "crates/turborepo-task-filter" }
@@ -174,6 +178,7 @@ assert_cmd = "2.0.8"
 async-graphql = { version = "7.0.17", default-features = false }
 async-graphql-axum = "7.0.16"
 axum = "0.8.4"
+base64 = "0.22.1"
 biome_deserialize = { version = "0.6.0", features = ["serde"] }
 biome_deserialize_macros = { version = "0.6.0" }
 biome_diagnostics = { version = "0.5.7" }
@@ -183,16 +188,35 @@ biome_json_formatter = { version = "0.5.7" }
 biome_json_syntax = { version = "0.5.7" }
 bitflags = "2.11"
 bytes = "1.11.1"
-camino = { version = "1.1.4", features = ["serde1"] }
+camino = "1.1.4"
+capnp = "0.24"
 chrono = { version = "0.4.23", default-features = false, features = [
   "clock",
   "std",
 ] }
 console = "0.16.0"
+const_format = "0.2.32"
+convert_case = "0.6.0"
 dashmap = "6.1.0"
 dialoguer = "0.12.0"
+dirs-next = "2.0.0"
 dunce = "1.0.3"
 dhat = "0.3.3"
+flate2 = "1.1.9"
+fs-err = "2.9.0"
+futures-util = "0.3.31"
+go-parse-duration = "0.1.1"
+http = "1.1.0"
+http-body-util = "0.1"
+humantime = "2.1.0"
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+ignore = "0.4.32"
+jsonc-parser = "0.23.0"
+libc = "0.2.146"
+lzma-rust2 = { version = "0.25.0", default-features = false, features = [
+  "std",
+  "xz",
+] }
 memchr = "2.8"
 mimalloc = "0.1.48"
 either = "1.9.0"
@@ -207,6 +231,8 @@ indicatif = "0.18.3"
 insta = { version = "1.34.0", features = ["json"] }
 itertools = "0.14.0"
 nix = { version = "0.26.2", default-features = false, features = ["term"] }
+node-semver = "2.2.0"
+nom = "7.1.3"
 notify = "6.1.1"
 oxc_allocator = "0.156.0"
 oxc_ast = { version = "0.156.0", features = ["serialize"] }
@@ -221,6 +247,23 @@ oxc_syntax = "0.156.0"
 oxc_transformer = "0.156.0"
 layout-rs = "0.1.3"
 owo-colors = "3.5.0"
+path-slash = "0.2.1"
+portable-pty = "0.9.0"
+rustc-hash = "2"
+rustix = "1.1"
+rustls = { version = "0.23.36", default-features = false }
+same-file = "=1.0.6"
+serial_test = "3.0"
+shared_child = "1.0.0"
+sysinfo = "0.27.7"
+tar = { version = "0.4.45", default-features = false }
+tokio-rustls = { version = "0.26.0", default-features = false, features = [
+  "ring",
+  "tls12",
+] }
+tokio-stream = "0.1.15"
+tonic = { version = "0.14", default-features = false }
+tracing-test = "0.2.4"
 unrs_resolver = "1.11.1"
 path-clean = "1.0.1"
 petgraph = { version = "0.8.3", default-features = false, features = ["std"] }
@@ -246,16 +289,20 @@ tempfile = "3.3.0"
 test-case = "3.3.1"
 thiserror = "2.0.18"
 tokio = "1.47.1"
-tokio-util = { version = "0.7.7", features = ["io"] }
+tokio-util = "0.7.10"
 toml = "0.9.5"
 toml_edit = "0.22.15"
 tracing = "0.1.37"
 tracing-appender = "0.2.2"
 tracing-subscriber = "0.3.20"
 url = "2.2.2"
+uuid = { version = "1.5.0", features = ["v4"] }
+walkdir = "2.4.0"
 webbrowser = "0.8.7"
 which = "4.4.0"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+windows-sys = "0.59"
+xxhash-rust = "0.8"
+zstd = { version = "0.13.3", default-features = false }
 
 # Schema generation
 schemars = "0.8.16"

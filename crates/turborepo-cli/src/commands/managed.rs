@@ -1,11 +1,12 @@
 //! Exact-root strict activation shared by `turbo run`, `turbo exec` and the
 //! commands that discover the repository. No provisioning, HTTP or ancestor
-//! inventory search. Only [`activate_probes`] changes the process
-//! environment, after selection.
+//! inventory search. Never mutates the process environment; callers pass
+//! freshly revalidated overrides onto each probe or task `Command`.
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -16,7 +17,7 @@ use turborepo_setup::{
     lock::{self, Ecosystems},
 };
 use turborepo_shim::capabilities::Requirement;
-use turborepo_turbo_json::{FutureFlags, RawTurboJson, SetupPolicy};
+use turborepo_turbo_json::{FutureFlags, RootConfig, SetupPolicy};
 
 use crate::commands::setup::{
     authorization::{self, Authorization},
@@ -59,34 +60,14 @@ pub(crate) fn discovery_probes_tools(flags: &FutureFlags) -> bool {
             || flags.experimental_go_workspaces)
 }
 
+/// Selects managed tools for commands that discover the repository before any
+/// discovery runs, matching `turbo run`. Missing, stale or damaged setup fails
+/// with `turbo setup` guidance instead of probing tools from the host PATH.
 pub(crate) fn select_for_discovery(
     base: &crate::commands::CommandBase,
 ) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
     if discovery_probes_tools(&base.opts.future_flags) {
         select(base)
-    } else {
-        Ok(None)
-    }
-}
-
-pub(crate) fn activate(
-    base: &crate::commands::CommandBase,
-) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
-    let managed = select(base)?;
-    if let Some(tools) = &managed {
-        activate_probes(tools)?;
-    }
-    Ok(managed)
-}
-
-/// [`select_for_discovery`], activated for turbo's own probes before any
-/// discovery exactly like `turbo run`. Missing, stale or damaged setup fails
-/// with `turbo setup` guidance instead of probing tools from the host PATH.
-pub(crate) fn activate_for_discovery(
-    base: &crate::commands::CommandBase,
-) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
-    if discovery_probes_tools(&base.opts.future_flags) {
-        activate(base)
     } else {
         Ok(None)
     }
@@ -133,6 +114,7 @@ pub(crate) fn select_tools(
     ManagedTools::inspect_tools(
         base.repo_root.as_std_path(),
         base.opts.repo_opts.root_turbo_json_path.as_std_path(),
+        base.root_config(),
         true,
         None,
         &base.env,
@@ -162,6 +144,7 @@ impl ManagedTools {
         Self::inspect_tools(
             root,
             config,
+            None,
             enabled,
             store,
             &crate::Env::capture(),
@@ -178,6 +161,7 @@ impl ManagedTools {
     pub(crate) fn inspect_tools(
         root: &Path,
         config: &Path,
+        root_config: Option<&RootConfig>,
         enabled: bool,
         store: Option<&Path>,
         env: &crate::Env,
@@ -221,19 +205,26 @@ impl ManagedTools {
             Authorization::inspect_clone_local(&canonical, store, context()?)
         } else {
             // Same guidance as an invalid declaration in the captured sources.
-            let ecosystems = ecosystems(&canonical, config).map_err(|error| {
+            let ecosystems = ecosystems(&canonical, config, root_config).map_err(|error| {
                 format!("tool declarations are invalid ({error}); fix them, then run turbo setup")
             })?;
             Authorization::inspect(&canonical, store, context()?, ecosystems)
         }
         .map_err(explain)?;
+        let inherited_path = env.var_os("PATH").map(OsStr::to_os_string);
         let snapshot = authorization
-            .with_current(|plan, _| plan.snapshot().clone())
-            .map_err(explain)?;
+            .with_current(|plan, activation| {
+                // Validate that the managed PATH and runtime variables encode as
+                // UTF-8 at selection time so commands fail before initializing
+                // loggers, signals, or servers.
+                build_overrides(activation, inherited_path.as_deref())?;
+                Ok::<_, String>(plan.snapshot().clone())
+            })
+            .map_err(explain)??;
         Ok(Some(Arc::new(Self {
             authorization,
             snapshot,
-            inherited_path: std::env::var_os("PATH"),
+            inherited_path,
             ci,
             clone_local,
         })))
@@ -265,27 +256,32 @@ impl ManagedTools {
         &self,
         activation: &turborepo_tool_install::Activation,
     ) -> Result<EnvironmentVariableMap, String> {
-        let mut overrides = EnvironmentVariableMap::default();
-        let path = activation
-            .path(self.inherited_path.as_deref())
-            .map_err(|e| e.to_string())?;
-        overrides.insert(
-            "PATH".into(),
-            path.into_string().map_err(|_| {
-                "managed PATH is not UTF-8; run from a UTF-8 repository path".to_owned()
-            })?,
-        );
-        for (key, value) in activation.vars() {
-            overrides.insert(
-                key.clone(),
-                value
-                    .clone()
-                    .into_string()
-                    .map_err(|_| "managed runtime variable is not UTF-8".to_owned())?,
-            );
-        }
-        Ok(overrides)
+        build_overrides(activation, self.inherited_path.as_deref())
     }
+}
+
+fn build_overrides(
+    activation: &turborepo_tool_install::Activation,
+    inherited_path: Option<&OsStr>,
+) -> Result<EnvironmentVariableMap, String> {
+    let mut overrides = EnvironmentVariableMap::default();
+    let path = activation.path(inherited_path).map_err(|e| e.to_string())?;
+    overrides.insert(
+        "PATH".into(),
+        path.into_string().map_err(|_| {
+            "managed PATH is not UTF-8; run from a UTF-8 repository path".to_owned()
+        })?,
+    );
+    for (key, value) in activation.vars() {
+        overrides.insert(
+            key.clone(),
+            value
+                .clone()
+                .into_string()
+                .map_err(|_| "managed runtime variable is not UTF-8".to_owned())?,
+        );
+    }
+    Ok(overrides)
 }
 
 fn guidance(error: &authorization::Error, ci: bool, clone_local: bool) -> String {
@@ -298,38 +294,32 @@ fn guidance(error: &authorization::Error, ci: bool, clone_local: bool) -> String
 
 /// Setup's ecosystems from the root configuration's flags and `setup` policy.
 /// The snapshot's CAS covers the configuration, so a later edit is drift.
-fn ecosystems(root: &Path, config: &Path) -> Result<Ecosystems, String> {
-    let path = |path| turbopath::AbsoluteSystemPath::from_std_path(path).map_err(|e| e.to_string());
-    let raw = RawTurboJson::read(path(root)?, path(config)?, true)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let flags = raw.future_flags.map(|f| *f.as_inner()).unwrap_or_default();
-    let policy = SetupPolicy::from_raw(raw.setup.as_ref(), &flags).map_err(|e| e.to_string())?;
-    Ok(effective::ecosystems(&flags, &policy))
-}
-
-/// turbo's own toolchain probes (`cargo metadata`, `rustc`, uv and `go env`)
-/// and the Cargo home read for config hashing all come from turbo's process
-/// environment, so apply the freshly validated managed PATH and runtime
-/// variables to it before the run builder discovers the repository. Tasks
-/// still receive the same overlay from each later revalidation, and every
-/// in-repository executable other than the managed bin stays untrusted.
-pub(crate) fn activate_probes(tools: &ManagedRun) -> Result<(), turborepo_run::Error> {
-    let overrides = tools
-        .revalidate()
-        .map_err(turborepo_run::Error::ManagedTools)?;
-    if let Some(bin) = overrides
-        .get("PATH")
-        .and_then(|path| std::env::split_paths(path).next())
-    {
-        turborepo_repository::uv::trust_managed_bin(bin);
-    }
-    for (key, value) in overrides.iter() {
-        // SAFETY: like the shim warning's removal in `run`, this happens once,
-        // before the run builder starts discovery threads or task processes.
-        unsafe { std::env::set_var(key, value) };
-    }
-    Ok(())
+fn ecosystems(
+    root: &Path,
+    config: &Path,
+    root_config: Option<&RootConfig>,
+) -> Result<Ecosystems, String> {
+    let loaded = match root_config.filter(|loaded| loaded.path.as_std_path() == config) {
+        Some(loaded) => Some(Cow::Borrowed(loaded)),
+        None => {
+            let path = |path| {
+                turbopath::AbsoluteSystemPath::from_std_path(path).map_err(|e| e.to_string())
+            };
+            RootConfig::read(path(root)?, path(config)?)
+                .map_err(|e| e.to_string())?
+                .map(Cow::Owned)
+        }
+    };
+    let (flags, policy) = match loaded.as_deref() {
+        Some(loaded) => (loaded.future_flags(), loaded.setup_policy()),
+        None => {
+            return Ok(effective::ecosystems(
+                &FutureFlags::default(),
+                &SetupPolicy::default(),
+            ));
+        }
+    };
+    Ok(effective::ecosystems(&flags, policy))
 }
 
 impl ManagedEnvironment for ManagedTools {
@@ -434,6 +424,58 @@ mod discovery_tests {
             flags.experimental_setup = false;
             assert!(!super::discovery_probes_tools(&flags), "{flags:?}");
         }
+    }
+
+    #[test]
+    fn ecosystems_reuses_matching_root_config_and_reloads_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let config_path = root.join_component("turbo.json");
+        let loaded = turborepo_turbo_json::RootConfig::load(
+            &root,
+            &config_path,
+            r#"{
+                "futureFlags": {
+                    "experimentalSetup": true,
+                    "experimentalCargoWorkspaces": true,
+                    "experimentalPythonWorkspaces": true
+                },
+                "setup": {
+                    "tools": "managed",
+                    "python": { "tools": "skip" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Corrupt disk after loading to prove preloaded RootConfig is reused
+        // without re-reading disk.
+        config_path.create_with_contents("{broken").unwrap();
+        let reused =
+            super::ecosystems(root.as_std_path(), config_path.as_std_path(), Some(&loaded))
+                .unwrap();
+        assert!(reused.rust);
+        assert!(!reused.python);
+
+        // Watch reruns pass `None` and must observe the edited file on disk.
+        let reloaded_err =
+            super::ecosystems(root.as_std_path(), config_path.as_std_path(), None).unwrap_err();
+        assert!(!reloaded_err.is_empty());
+
+        config_path
+            .create_with_contents(
+                r#"{
+                    "futureFlags": {
+                        "experimentalSetup": true,
+                        "experimentalPythonWorkspaces": true
+                    }
+                }"#,
+            )
+            .unwrap();
+        let reloaded =
+            super::ecosystems(root.as_std_path(), config_path.as_std_path(), None).unwrap();
+        assert!(!reloaded.rust);
+        assert!(reloaded.python);
     }
 }
 

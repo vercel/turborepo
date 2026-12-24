@@ -358,6 +358,7 @@ fn deferred_hash(
             },
         )
         .unwrap()
+        .hash
 }
 
 #[tokio::test]

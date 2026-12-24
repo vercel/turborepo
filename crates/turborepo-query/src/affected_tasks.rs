@@ -5,7 +5,7 @@ use std::{
 
 use turborepo_repository::{
     change_mapper::{AllPackageChangeReason, PackageInclusionReason},
-    package_graph::PackageName,
+    package_graph::{PackageGraph, PackageName},
 };
 
 use crate::{Error, QueryRun, QueryTaskId};
@@ -46,7 +46,9 @@ pub struct AffectedTask {
 ///
 /// 1. **All-packages check**: If `calculate_affected_packages` reports a global
 ///    change (lockfile, global dep, missing git ref), every task in the engine
-///    is returned immediately with the corresponding reason.
+///    is returned immediately with the corresponding reason. A global dep is
+///    not a global change when `globalConfiguration` puts `global.inputs` in
+///    each task's inputs.
 ///
 /// 2. **Resolution fallback**: A changed file the global hash covers as a
 ///    conservative external-resolution fallback — the root manifest of a
@@ -69,6 +71,44 @@ pub fn calculate_affected_tasks(
     calculate_affected_tasks_with_packages(run, base, head, &affected_packages)
 }
 
+/// Whether a changed file is one the graph compares for external resolution.
+///
+/// The change mapper returns the global-input reason before it compares
+/// resolution files, so a range that also changes one hides every package whose
+/// resolved dependencies moved. Every ecosystem's resolution file counts here,
+/// not only the JavaScript package manager lockfile.
+fn resolution_file_changed(
+    pkg_dep_graph: &PackageGraph,
+    changed_files: &turborepo_types::TaskInputChanges,
+) -> bool {
+    pkg_dep_graph.resolution_files().iter().any(|resolution| {
+        changed_files
+            .files
+            .iter()
+            .any(|file| file.as_str() == resolution.path().as_str())
+    })
+}
+
+/// Whether a changed file sits in a workspace the root package depends on.
+///
+/// The change mapper reports the global-input reason before it projects root
+/// dependency affectedness, so a range that also changes such a workspace
+/// hides the packages that inherit the root's dependencies.
+fn touches_root_internal_dependency(
+    run: &Arc<dyn QueryRun>,
+    changed_files: &turborepo_types::TaskInputChanges,
+) -> bool {
+    let dependency_paths = run
+        .repo_context()
+        .pkg_dep_graph()
+        .root_internal_package_dependencies_paths();
+    changed_files.files.iter().any(|file| {
+        dependency_paths
+            .iter()
+            .any(|path| file.as_path().starts_with(path.as_path()))
+    })
+}
+
 /// Reuse legacy package affectedness when the caller also needs its detailed
 /// reasons. This remains raw task affectedness, without scheduled
 /// prerequisites.
@@ -78,8 +118,23 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     head: Option<String>,
     affected_packages: &HashMap<PackageName, PackageInclusionReason>,
 ) -> Result<Vec<AffectedTask>, Error> {
-    // Check if this is an "all packages changed" scenario
+    // Check if this is an "all packages changed" scenario. With
+    // `globalConfiguration`, `global.inputs` are prepended to each task's
+    // inputs, so a global input change is not a global change: each task's own
+    // inputs decide, and a task's negation glob can exclude the file.
+    let global_deps_are_task_inputs = run
+        .repo_context()
+        .root_turbo_json()
+        .future_flags
+        .global_configuration;
+    let mut global_deps_reason_skipped = false;
     let all_packages_reason = affected_packages.values().find_map(|reason| match reason {
+        PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged { .. })
+            if global_deps_are_task_inputs =>
+        {
+            global_deps_reason_skipped = true;
+            None
+        }
         PackageInclusionReason::All(all_reason) => Some(all_reason.clone()),
         _ => None,
     });
@@ -142,6 +197,26 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
 
+    // The change mapper returns the global-input reason before it compares
+    // resolution files, so a range that changes both hides every package whose
+    // resolved dependencies moved. Discarding the reason cannot recover that
+    // comparison, so select every task rather than drop a task whose hash
+    // changed.
+    if global_deps_reason_skipped
+        && resolution_file_changed(run.repo_context().pkg_dep_graph(), &changed_files)
+    {
+        return Ok(run
+            .task_ids()
+            .into_iter()
+            .map(|task_id| AffectedTask {
+                task_id,
+                reason: TaskChangeReason::AllTasksChanged {
+                    description: "lockfile changed".to_string(),
+                },
+            })
+            .collect());
+    }
+
     // A resolution fallback input is a global hash input: without a readable
     // lockfile the root manifest stands in for external resolution, so its
     // change moves every task hash even though no lockfile path changed.
@@ -186,6 +261,32 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         .into_iter()
         .map(|(task_id, file_path)| (task_id, TaskChangeReason::FileChanged { file_path }))
         .collect();
+
+    // Discarding the global-input reason also discarded the root dependency
+    // projection the mapper never reached, so a package that inherits the root's
+    // dependencies is selected here instead of dropping a task whose hash
+    // changed.
+    let inheriting_root_dependencies: HashSet<String> =
+        if global_deps_reason_skipped && touches_root_internal_dependency(run, &changed_files) {
+            run.repo_context()
+                .pkg_dep_graph()
+                .packages_with_root_dependency_inputs()
+                .map(|package| package.to_string())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+    if !inheriting_root_dependencies.is_empty() {
+        for task_id in run.task_ids() {
+            if inheriting_root_dependencies.contains(task_id.package.as_str()) {
+                affected
+                    .entry(task_id)
+                    .or_insert_with(|| TaskChangeReason::AllTasksChanged {
+                        description: "root internal dependency changed".to_string(),
+                    });
+            }
+        }
+    }
 
     let lockfile_changed_packages: HashSet<&str> = affected_packages
         .iter()
@@ -284,10 +385,10 @@ mod tests {
     };
     use turborepo_run_context::RepoContext;
     use turborepo_scm::SCM;
+    use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
     use turborepo_turbo_json::TurboJson;
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
-    use turborepo_ui::ColorConfig;
 
     use super::*;
     use crate::{Package, QueryRun};
@@ -635,9 +736,9 @@ mod tests {
             use turborepo_repository::{
                 external_resolution::{
                     ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-                    GO_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
+                    PackageResolution, ResolutionCompleteness,
                 },
-                go::{GoModule, native_tasks_for_module, native_tasks_for_workspace},
+                go::{self, GoModule, native_tasks_for_module, native_tasks_for_workspace},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, ToolchainId, WorkspaceRoot},
             };
@@ -665,7 +766,6 @@ mod tests {
                     .map(|module| {
                         DiscoveredPackage::package(
                             Some(module.module_path.rsplit('/').next().unwrap().to_string()),
-                            PackageJson::default(),
                             module.manifest_path.clone(),
                         )
                         .with_native_relationships(module.relationships.clone())
@@ -675,7 +775,6 @@ mod tests {
                 packages.push(
                     DiscoveredPackage::aggregate(
                         "go-workspace".to_string(),
-                        PackageJson::default(),
                         root.join_component("go.work"),
                     )
                     .with_native_relationships(vec![
@@ -693,7 +792,7 @@ mod tests {
                 let members = ["api", "lib", "go-workspace"];
                 Ok(
                     discovered.with_external_resolution(ExternalResolutionDomain::new(
-                        GO_RESOLUTION_DOMAIN.clone(),
+                        go::RESOLUTION_DOMAIN.clone(),
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.into_iter().map(str::to_string),
@@ -1722,6 +1821,150 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn affected_tasks_select_every_task_when_a_global_input_and_the_lockfile_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut run = affected_packages_query_run(root, true, false, &[]).await;
+        let mock = Arc::get_mut(&mut run).unwrap();
+        mock.repo_context
+            .root_turbo_json
+            .future_flags
+            .global_configuration = true;
+        mock.affected_packages = HashMap::from([(
+            PackageName::from("lib-a"),
+            PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
+                file: AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+            }),
+        )]);
+        // The mapper reports the global-input reason before it compares the
+        // lockfile, so a range that changes both cannot name the packages whose
+        // resolved dependencies moved.
+        mock.changed_files = HashSet::from([
+            AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+            AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+        ]);
+
+        let data = query_data(run, "{ affectedTasks { items { fullName } } }").await;
+        let names: HashSet<&str> = data["affectedTasks"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["fullName"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains("lib-b#build"),
+            "a lockfile change is unresolved beside a global input change, so every task is \
+             selected: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn affected_tasks_keep_root_dependency_packages_when_the_global_input_reason_is_skipped()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::write(
+            root.join_component("package.json"),
+            r#"{"name":"root","packageManager":"npm@10.0.0","workspaces":["packages/*"],"dependencies":{"tools":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
+        let mut pkgs = HashMap::new();
+        for name in ["app", "tools"] {
+            let path = root.join_components(&["packages", name, "package.json"]);
+            pkgs.insert(
+                path,
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                    ..Default::default()
+                },
+            );
+        }
+        let root_manifest = PackageJson::load(&root.join_component("package.json")).unwrap();
+        let pkg_dep_graph = PackageGraph::builder(root, root_manifest)
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(pkgs))
+            .build()
+            .await
+            .unwrap();
+        let source_task = TaskDefinition {
+            command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+            inputs: TaskInputs {
+                globs: vec!["src/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = make_engine(&[
+            (TaskId::new("app", "build"), source_task.clone()),
+            (TaskId::new("tools", "build"), source_task),
+        ]);
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.future_flags.global_configuration = true;
+        let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            engine,
+            repo_context: make_repo_context(root, pkg_dep_graph, root_turbo_json),
+            // The mapper returns this reason before it projects root dependency
+            // affectedness for `packages/tools/index.js`.
+            affected_packages: HashMap::from([(
+                PackageName::from("tools"),
+                PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
+                    file: AnchoredSystemPathBuf::from_raw("packages/tools/index.js").unwrap(),
+                }),
+            )]),
+            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+                "packages/tools/index.js",
+            )
+            .unwrap()]),
+            recorded_calls: Default::default(),
+        });
+
+        let data = query_data(run, "{ affectedTasks { items { fullName } } }").await;
+        let names: HashSet<&str> = data["affectedTasks"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["fullName"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains("app#build"),
+            "app inherits the root's dependency on tools, so it stays affected when its inputs \
+             exclude the file: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolution_file_changed_follows_the_graphs_resolution_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let graph = make_pkg_graph(root, &["app-a"]).await;
+        let resolution = graph
+            .resolution_files()
+            .first()
+            .expect("the fixture writes the package manager lockfile")
+            .path()
+            .to_owned();
+        let changed = |files: &[&str]| {
+            turborepo_types::TaskInputChanges::from_tracked(
+                files
+                    .iter()
+                    .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                    .collect(),
+            )
+        };
+
+        assert!(resolution_file_changed(
+            &graph,
+            &changed(&[resolution.as_str()])
+        ));
+        assert!(!resolution_file_changed(&graph, &changed(&["config.txt"])));
+    }
+
     #[derive(Default)]
     struct RecordingQueryServer {
         calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
@@ -1981,17 +2224,9 @@ mod tests {
                         .root
                         .join_components(&path.split('/').collect::<Vec<_>>());
                     let package = if kind == CargoPackageKind::Workspace {
-                        DiscoveredPackage::aggregate(
-                            name.to_string(),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::aggregate(name.to_string(), manifest)
                     } else {
-                        DiscoveredPackage::package(
-                            Some(name.to_string()),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::package(Some(name.to_string()), manifest)
                     };
                     package
                         .with_native_relationships(Vec::new())
@@ -2714,7 +2949,6 @@ mod tests {
             Box::pin(async move {
                 let root = DiscoveredPackage::aggregate(
                     "acme".into(),
-                    PackageJson::default(),
                     self.root.join_component("pyproject.toml"),
                 )
                 .with_native_relationships(vec![])
@@ -2741,7 +2975,6 @@ mod tests {
                 ]);
                 let app = DiscoveredPackage::package(
                     Some("py-app".into()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "py-app", "pyproject.toml"]),
                 )
@@ -2772,7 +3005,6 @@ mod tests {
                 ]);
                 let lib = DiscoveredPackage::package(
                     Some("py-lib".into()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", "py-lib", "pyproject.toml"]),
                 )

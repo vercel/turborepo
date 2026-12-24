@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::common::{run_turbo, setup};
+use crate::common::{run_turbo, run_turbo_with_env, setup};
 
 fn setup_and_run(args: &[&str]) -> (tempfile::TempDir, std::process::Output) {
     let tempdir = tempfile::tempdir().unwrap();
@@ -78,6 +78,56 @@ fn assert_default_profile_files_exist(dir: &std::path::Path) {
 fn test_profile_generates_valid_trace() {
     let (tempdir, _) = setup_and_run(&["build", "--profile=build.trace"]);
     assert_valid_trace_and_markdown(tempdir.path(), "build.trace");
+}
+
+#[test]
+fn test_profile_before_the_command_generates_the_same_trace() {
+    // A run flag may come before the command. Start-up reads the line the parse
+    // reads, so this placement still writes the profile.
+    let (tempdir, _) = setup_and_run(&["--profile=leading.trace", "build"]);
+    assert_valid_trace_and_markdown(tempdir.path(), "leading.trace");
+}
+
+#[test]
+fn test_profile_on_a_task_named_trace_generates_the_trace() {
+    // With the gate off, `turbo trace` is a task named trace. Start-up reads the
+    // line the parse reads, so the profile it was asked for still appears.
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+    let output = run_turbo_with_env(
+        tempdir.path(),
+        &["trace", "--profile=trace.trace"],
+        &[("TURBO_EXPERIMENTAL_TRACE", "0")],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let trace_path = tempdir.path().join("trace.trace");
+    assert!(trace_path.exists(), "trace.trace should exist");
+    let trace_contents = fs::read_to_string(&trace_path).unwrap();
+    let _: serde_json::Value =
+        serde_json::from_str(&trace_contents).expect("trace file should be valid JSON");
+}
+
+#[test]
+fn test_profile_on_the_configuration_question_generates_the_trace() {
+    // `turbo --concurrency=5 --profile=cfg.trace config` asks for the
+    // configuration the run would use. Start-up reads the line the parse reads,
+    // so the profile it was asked for still appears.
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+    let output = run_turbo(
+        tempdir.path(),
+        &["--concurrency=5", "--profile=cfg.trace", "config"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trace_path = tempdir.path().join("cfg.trace");
+    assert!(trace_path.exists(), "cfg.trace should exist");
+    let trace_contents = fs::read_to_string(&trace_path).unwrap();
+    let _: serde_json::Value =
+        serde_json::from_str(&trace_contents).expect("trace file should be valid JSON");
 }
 
 #[test]

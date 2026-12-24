@@ -1,20 +1,43 @@
+use std::time::Duration;
+
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
+use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_secret::Credential;
 
 #[derive(Debug)]
 pub(crate) struct CredentialHttpClient {
-    client: turborepo_api_client::HttpClient,
+    client: reqwest::Client,
     credential: Option<Credential>,
-    timeout: std::time::Duration,
+    timeout: Duration,
 }
 
 impl CredentialHttpClient {
+    /// Builds the exporter's client through `turborepo-http`, which owns how
+    /// Turborepo builds an outbound client: the crypto provider, the platform
+    /// certificate store and its fallback to the bundled roots, and the roots
+    /// named by `SSL_CERT_FILE` and `SSL_CERT_DIR`. This is the trust the
+    /// remote cache asks for.
+    ///
+    /// The credential is fixed for the life of the client, so the redirect
+    /// policy it needs is chosen here. A saved Vercel credential is only ever
+    /// sent to a Vercel origin, and a hop would carry it off one, so that
+    /// client refuses redirects.
     pub(crate) fn new(
         credential: Option<Credential>,
-        timeout: std::time::Duration,
-    ) -> Result<Self, turborepo_api_client::Error> {
+        timeout: Duration,
+    ) -> Result<Self, reqwest::Error> {
+        let client = ClientConfig {
+            certificates: Certificates::Platform,
+            redirects: match &credential {
+                Some(credential) if credential.is_saved_vercel() => Redirects::Refuse,
+                _ => Redirects::Follow,
+            },
+            connect_timeout: Some(timeout),
+            ..ClientConfig::default()
+        }
+        .build()?;
         Ok(Self {
-            client: turborepo_api_client::APIClient::build_http_client(Some(timeout))?,
+            client,
             credential,
             timeout,
         })
@@ -35,11 +58,7 @@ impl HttpClient for CredentialHttpClient {
                 .headers_mut()
                 .insert(reqwest::header::AUTHORIZATION, authorization);
         }
-        let mut response = self
-            .client
-            .execute_with_credential(request, self.credential.as_ref())
-            .await?
-            .error_for_status()?;
+        let mut response = self.client.execute(request).await?.error_for_status()?;
         let headers = std::mem::take(response.headers_mut());
         let mut result = Response::builder()
             .status(response.status())
@@ -51,6 +70,8 @@ impl HttpClient for CredentialHttpClient {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_http::test_support::{Loopback, P521_CA_PATH, assert_passed, run_child};
+
     use super::*;
 
     #[test]
@@ -93,7 +114,14 @@ mod tests {
             std::time::Duration::from_secs(10),
         )
         .unwrap();
-        assert!(protected.send_bytes(request()).await.is_err());
+        let refused = protected.send_bytes(request()).await.unwrap_err();
+        assert!(
+            matches!(
+                refused.downcast_ref::<turborepo_api_client::Error>(),
+                Some(turborepo_api_client::Error::SavedVercelCredentialDestination)
+            ),
+            "the destination rule refuses the request before a transport sees it: {refused}"
+        );
         received.assert_calls_async(0).await;
         let generic = CredentialHttpClient::new(
             Some(Credential::generic("synthetic-otel-sentinel".into())),
@@ -133,5 +161,96 @@ mod tests {
             .unwrap();
         assert_eq!(client.send_bytes(request).await.unwrap().status(), 200);
         target.assert_calls_async(1).await;
+    }
+
+    /// The exporter's client holds one credential, so it asks the factory for
+    /// one redirect policy: a saved Vercel credential, which may not leave a
+    /// Vercel origin, refuses a hop a generic one follows.
+    #[tokio::test]
+    async fn saved_credential_client_refuses_the_hop_a_generic_one_follows() {
+        let server = httpmock::MockServer::start_async().await;
+        let destination = server
+            .mock_async(|when, then| {
+                when.path("/redirected");
+                then.status(200);
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.path("/v1/metrics");
+                then.status(307)
+                    .header("location", server.url("/redirected"));
+            })
+            .await;
+        let saved = CredentialHttpClient::new(
+            Some(Credential::saved_vercel("synthetic-otel-sentinel".into())),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let response = saved
+            .client
+            .post(server.url("/v1/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 307);
+        destination.assert_calls_async(0).await;
+
+        let generic = CredentialHttpClient::new(
+            Some(Credential::generic("synthetic-otel-sentinel".into())),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let response = generic
+            .client
+            .post(server.url("/v1/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        destination.assert_calls_async(1).await;
+    }
+
+    const P521_CHILD: &str = "auth_http::tests::p521_issuer_metrics_export_child";
+
+    /// Child entry point. The ordinary test run performs no work here.
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn p521_issuer_metrics_export_child() {
+        let Ok(url) = std::env::var("TURBO_OTEL_TEST_METRICS_URL") else {
+            return;
+        };
+        let client = CredentialHttpClient::new(None, Duration::from_secs(10)).unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri(&url)
+            .body(Bytes::new())
+            .unwrap();
+        let response = client
+            .send_bytes(request)
+            .await
+            .expect("an endpoint behind a P-521 issuer is trusted");
+        assert_eq!(response.status(), 200);
+    }
+
+    /// Metrics go to an endpoint a TLS-inspecting proxy may have re-signed with
+    /// a P-521 issuer. The client the exporter builds comes from the shared
+    /// factory, so it installs the provider that verifies that chain and reads
+    /// the roots `SSL_CERT_FILE` names. A client built by hand fails here with
+    /// `UnsupportedSignatureAlgorithm`.
+    #[test]
+    fn exporter_trusts_a_p521_issuer_through_the_shared_factory() {
+        let fixture = Loopback::serve_p521("{}").expect("loopback fixture");
+        let url = fixture.https_url("/v1/metrics");
+        let child = run_child(
+            P521_CHILD,
+            &[
+                ("SSL_CERT_FILE", P521_CA_PATH),
+                ("TURBO_OTEL_TEST_METRICS_URL", &url),
+            ],
+        )
+        .expect("child test binary");
+        assert_passed(&child);
+        assert_eq!(fixture.requests(), 1);
     }
 }

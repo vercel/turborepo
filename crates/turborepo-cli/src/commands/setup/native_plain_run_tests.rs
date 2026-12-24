@@ -1,5 +1,7 @@
 //! Real-artifact setup -> plain CLI regression on the canonical managed stack.
 //! Artifact roots and the built CLI are explicit; upstream traffic is loopback.
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},

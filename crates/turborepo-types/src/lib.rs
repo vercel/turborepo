@@ -10,7 +10,6 @@
 //! abstractions rather than concrete implementations:
 //!
 //! - [`EngineInfo`]: Provides access to task definitions and dependencies
-//! - [`RunOptsInfo`]: Provides access to run options
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
 pub mod task_input_matching;
@@ -23,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 use turbopath::{
-    AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
+    AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPath,
+    RelativeUnixPathBuf,
 };
 use turborepo_errors::Spanned;
 use turborepo_secret::Credential;
@@ -790,10 +790,6 @@ mod tests {
                 assert_eq!(digest.len(), SCOPED_LOG_DIGEST_LEN);
                 assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
                 assert!(paths.insert(unix.as_str().to_lowercase()), "{name}#{task}");
-                assert_eq!(
-                    TaskDefinition::workspace_relative_log_file(task, Some(name)).to_unix(),
-                    unix,
-                );
             }
         }
         // Delimiter-like names must not alias a different identity tuple.
@@ -912,42 +908,186 @@ mod tests {
     }
 
     #[test]
-    fn test_task_definition_ext_workspace_relative_log_file() {
-        let path = TaskDefinition::workspace_relative_log_file("build", None);
-        #[cfg(not(windows))]
-        assert_eq!(path.as_str(), ".turbo/turbo-build.log");
-        #[cfg(windows)]
-        assert_eq!(path.as_str(), ".turbo\\turbo-build.log");
-
-        let path = TaskDefinition::workspace_relative_log_file("build:prod", None);
-        #[cfg(not(windows))]
-        assert_eq!(path.as_str(), ".turbo/turbo-build$colon$prod.log");
-        #[cfg(windows)]
-        assert_eq!(path.as_str(), ".turbo\\turbo-build$colon$prod.log");
-    }
-
-    #[test]
     fn test_task_outputs_ext_is_empty() {
-        // Empty outputs (only log file)
         let outputs = TaskOutputs {
-            inclusions: vec![".turbo/turbo-build.log".to_string()],
+            inclusions: vec![],
             exclusions: vec![],
         };
         assert!(outputs.is_empty());
 
-        // Non-empty outputs
         let outputs = TaskOutputs {
-            inclusions: vec![".turbo/turbo-build.log".to_string(), "dist/**".to_string()],
+            inclusions: vec!["dist/**".to_string()],
             exclusions: vec![],
         };
         assert!(!outputs.is_empty());
 
-        // Has exclusions
         let outputs = TaskOutputs {
-            inclusions: vec![".turbo/turbo-build.log".to_string()],
+            inclusions: vec![],
             exclusions: vec!["node_modules".to_string()],
         };
         assert!(!outputs.is_empty());
+    }
+
+    #[test]
+    fn centralized_task_log_spec_is_bounded_portable_and_identity_specific() {
+        let long_name = "long/".repeat(1000);
+        let pkg_dir = AnchoredSystemPath::new("apps/web").unwrap();
+        let names = [
+            "@scope/pkg",
+            "example.com/module",
+            "my-crate",
+            "my_python_pkg",
+            "//",
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "LPT1",
+            "..",
+            "a/b",
+            "a\\b",
+            "a-b",
+            "root",
+            "unnamed",
+            "a:*?<>|[]{}",
+            "trailing. ",
+            "unicodé/包",
+            long_name.as_str(),
+        ];
+        let mut disk_paths = std::collections::HashSet::new();
+        for name in names {
+            for task in [
+                "build",
+                "build:prod",
+                "build$colon$prod",
+                "../CON",
+                long_name.as_str(),
+            ] {
+                let spec = TaskLogSpec::new(name, pkg_dir, task, Some(name));
+                assert_eq!(spec, TaskLogSpec::new(name, pkg_dir, task, Some(name)));
+                let unix = spec.disk_unix_path().as_str();
+                let (directory, file) = unix.rsplit_once('/').unwrap();
+                assert_eq!(directory, ".turbo/task-logs");
+                assert!(is_centralized_task_log_filename(file), "{file}");
+                assert!(file.starts_with(SCOPED_LOG_PREFIX));
+                assert!(
+                    file.len()
+                        <= SCOPED_LOG_PREFIX.len()
+                            + SCOPED_LOG_LABEL_MAX_LEN * 2
+                            + 2
+                            + SCOPED_LOG_DIGEST_LEN
+                            + 4
+                );
+                let digest = file
+                    .strip_suffix(".log")
+                    .unwrap()
+                    .rsplit_once('-')
+                    .unwrap()
+                    .1;
+                assert_eq!(digest.len(), SCOPED_LOG_DIGEST_LEN);
+                assert!(
+                    digest
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                );
+                assert!(disk_paths.insert(unix.to_lowercase()), "{name}#{task}");
+                assert_eq!(spec.disk_path().to_unix(), spec.disk_unix_path().to_owned());
+                assert_eq!(
+                    spec.archive_path().to_unix(),
+                    spec.archive_unix_path().to_owned()
+                );
+            }
+        }
+
+        assert_ne!(
+            TaskLogSpec::new("a", pkg_dir, "bc", None).disk_unix_path(),
+            TaskLogSpec::new("ab", pkg_dir, "c", None).disk_unix_path(),
+        );
+
+        let root_spec = TaskLogSpec::new("//", AnchoredSystemPath::empty(), "build:prod", None);
+        assert!(
+            root_spec
+                .disk_unix_path()
+                .as_str()
+                .starts_with(".turbo/task-logs/turbo-root-build-prod-")
+        );
+        assert_eq!(
+            root_spec.archive_unix_path().as_str(),
+            ".turbo/turbo-build$colon$prod.log"
+        );
+
+        let unshared = TaskLogSpec::new("@scope/web", pkg_dir, "build", None);
+        assert!(
+            unshared
+                .disk_unix_path()
+                .as_str()
+                .starts_with(".turbo/task-logs/turbo-scope-web-build-")
+        );
+        assert_eq!(
+            unshared.archive_unix_path().as_str(),
+            "apps/web/.turbo/turbo-build.log"
+        );
+
+        let shared = TaskLogSpec::new("@repo/js", pkg_dir, "build", Some("@repo/js"));
+        assert_eq!(
+            shared.archive_unix_path().as_str(),
+            "apps/web/.turbo/turbo-build-repo-js-444eee26cd60b933.log"
+        );
+
+        for ordinary in [
+            "notes.log",
+            "turbo-build.log",
+            "turbo-pkg-build-not-a-digest.log",
+            "turbo-pkg/build-444eee26cd60b933.log",
+            "turbo--444eee26cd60b933.log",
+        ] {
+            assert!(!is_centralized_task_log_filename(ordinary), "{ordinary}");
+        }
+
+        assert_eq!(
+            centralized_task_log_dir().to_unix().as_str(),
+            ".turbo/task-logs"
+        );
+    }
+
+    #[test]
+    fn test_repo_relative_user_outputs() {
+        let task_def = TaskDefinition {
+            outputs: TaskOutputs {
+                inclusions: vec!["z-dist/**".to_string(), "a-dist/**".to_string()],
+                exclusions: vec!["z-dist/tmp".to_string(), "a-dist/tmp".to_string()],
+            },
+            ..Default::default()
+        };
+
+        let root_outputs = task_def.repo_relative_user_outputs(AnchoredSystemPath::empty());
+        assert_eq!(
+            root_outputs,
+            TaskOutputs {
+                inclusions: vec!["a-dist/**".to_string(), "z-dist/**".to_string()],
+                exclusions: vec!["a-dist/tmp".to_string(), "z-dist/tmp".to_string()],
+            }
+        );
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let ws_str = format!("apps{sep}web");
+        let ws = AnchoredSystemPath::new(&ws_str).unwrap();
+        let pkg_outputs = task_def.repo_relative_user_outputs(ws);
+        assert_eq!(
+            pkg_outputs,
+            TaskOutputs {
+                inclusions: vec![
+                    format!("apps{sep}web{sep}a-dist/**"),
+                    format!("apps{sep}web{sep}z-dist/**"),
+                ],
+                exclusions: vec![
+                    format!("apps{sep}web{sep}a-dist/tmp"),
+                    format!("apps{sep}web{sep}z-dist/tmp"),
+                ],
+            }
+        );
     }
 
     #[test]
@@ -1162,10 +1302,22 @@ impl Default for TaskDefinition {
 /// Directory where turbo stores task logs
 pub const LOG_DIR: &str = ".turbo";
 
+/// Subdirectory under [`LOG_DIR`] at the repository root where centralized task
+/// logs live.
+pub const TASK_LOG_SUBDIR: &str = "task-logs";
+
 /// Filename prefix for identity-isolated logs in shared package directories.
 pub const SCOPED_LOG_PREFIX: &str = "turbo-";
 const SCOPED_LOG_LABEL_MAX_LEN: usize = 32;
 const SCOPED_LOG_DIGEST_LEN: usize = 16;
+
+pub fn centralized_task_log_dir() -> AnchoredSystemPathBuf {
+    let dir = match RelativeUnixPathBuf::new(LOG_DIR) {
+        Ok(dir) => dir.join_component(TASK_LOG_SUBDIR),
+        Err(_) => unreachable!("LOG_DIR is a valid relative unix path"),
+    };
+    dir.to_anchored_system_path_buf()
+}
 
 /// A readable, bounded ASCII label. The digest, not this lossy label,
 /// identifies the original package and task names.
@@ -1211,6 +1363,89 @@ pub fn is_scoped_task_log_filename(filename: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         && digest.len() == SCOPED_LOG_DIGEST_LEN
         && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn is_centralized_task_log_filename(filename: &str) -> bool {
+    is_scoped_task_log_filename(filename)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLogSpec {
+    disk_path: AnchoredSystemPathBuf,
+    disk_unix_path: RelativeUnixPathBuf,
+    archive_path: AnchoredSystemPathBuf,
+    archive_unix_path: RelativeUnixPathBuf,
+}
+
+impl TaskLogSpec {
+    pub fn new(
+        package_name: &str,
+        package_dir: &AnchoredSystemPath,
+        task_name: &str,
+        log_namespace: Option<&str>,
+    ) -> Self {
+        let hash = Sha256::new()
+            .chain_update(b"turborepo-centralized-task-log-v1\0")
+            .chain_update((package_name.len() as u64).to_le_bytes())
+            .chain_update(package_name.as_bytes())
+            .chain_update((task_name.len() as u64).to_le_bytes())
+            .chain_update(task_name.as_bytes())
+            .finalize();
+        let digest = format!("{hash:x}");
+        let pkg_label = scoped_log_label(if package_name == "//" {
+            "root"
+        } else {
+            package_name
+        });
+        let task_label = scoped_log_label(task_name);
+        let filename = format!(
+            "{SCOPED_LOG_PREFIX}{pkg_label}-{task_label}-{}.log",
+            &digest[..SCOPED_LOG_DIGEST_LEN],
+        );
+        let disk_unix_path = match RelativeUnixPathBuf::new(LOG_DIR) {
+            Ok(dir) => dir
+                .join_component(TASK_LOG_SUBDIR)
+                .join_component(&filename),
+            Err(_) => unreachable!("LOG_DIR is a valid relative unix path"),
+        };
+        let disk_path = disk_unix_path.to_anchored_system_path_buf();
+
+        let ws_log = sharable_workspace_relative_log_file(task_name, log_namespace);
+        let archive_unix_path = if package_dir.as_str().is_empty() {
+            ws_log
+        } else {
+            let pkg_unix = package_dir.to_unix();
+            let trimmed = pkg_unix.as_str().trim_end_matches('/');
+            match RelativeUnixPathBuf::new(format!("{trimmed}/{}", ws_log.as_str())) {
+                Ok(path) => path,
+                Err(_) => unreachable!("anchored package dir joined with ws_log is relative"),
+            }
+        };
+        let archive_path = archive_unix_path.to_anchored_system_path_buf();
+
+        Self {
+            disk_path,
+            disk_unix_path,
+            archive_path,
+            archive_unix_path,
+        }
+    }
+
+    pub fn disk_path(&self) -> &AnchoredSystemPath {
+        &self.disk_path
+    }
+
+    pub fn disk_unix_path(&self) -> &RelativeUnixPath {
+        &self.disk_unix_path
+    }
+
+    pub fn archive_path(&self) -> &AnchoredSystemPath {
+        &self.archive_path
+    }
+
+    pub fn archive_unix_path(&self) -> &RelativeUnixPath {
+        &self.archive_unix_path
+    }
 }
 
 /// Generate the log filename for a task, escaping colons in the task name.
@@ -1311,41 +1546,14 @@ impl TaskDefinition {
 
 /// Extension trait for TaskDefinition providing path and output methods.
 pub trait TaskDefinitionExt {
-    /// Get the workspace-relative path to the log file for a task
-    fn workspace_relative_log_file(
-        task_name: &str,
-        namespace: Option<&str>,
-    ) -> AnchoredSystemPathBuf;
-
     /// Get the hashable outputs for a task (delegates to the inherent method)
     fn hashable_outputs_for_task(&self, task_name: &TaskId, namespace: Option<&str>)
     -> TaskOutputs;
 
-    /// Get the repo-relative hashable outputs for a task
-    fn repo_relative_hashable_outputs(
-        &self,
-        task_name: &TaskId,
-        workspace_dir: &AnchoredSystemPath,
-        namespace: Option<&str>,
-    ) -> TaskOutputs;
+    fn repo_relative_user_outputs(&self, workspace_dir: &AnchoredSystemPath) -> TaskOutputs;
 }
 
 impl TaskDefinitionExt for TaskDefinition {
-    fn workspace_relative_log_file(
-        task_name: &str,
-        namespace: Option<&str>,
-    ) -> AnchoredSystemPathBuf {
-        let unix_path = sharable_workspace_relative_log_file(task_name, namespace);
-        match AnchoredSystemPathBuf::from_raw(
-            unix_path
-                .as_str()
-                .replace('/', std::path::MAIN_SEPARATOR_STR),
-        ) {
-            Ok(path) => path,
-            Err(_) => unreachable!("task log paths are anchored within .turbo"),
-        }
-    }
-
     fn hashable_outputs_for_task(
         &self,
         task_name: &TaskId,
@@ -1354,12 +1562,7 @@ impl TaskDefinitionExt for TaskDefinition {
         TaskDefinition::hashable_outputs(self, task_name.task(), namespace)
     }
 
-    fn repo_relative_hashable_outputs(
-        &self,
-        task_name: &TaskId,
-        workspace_dir: &AnchoredSystemPath,
-        namespace: Option<&str>,
-    ) -> TaskOutputs {
+    fn repo_relative_user_outputs(&self, workspace_dir: &AnchoredSystemPath) -> TaskOutputs {
         let make_glob_repo_relative = |glob: &str| -> String {
             if workspace_dir.as_str().is_empty() {
                 return glob.to_owned();
@@ -1370,28 +1573,30 @@ impl TaskDefinitionExt for TaskDefinition {
             repo_relative_glob
         };
 
-        // At this point repo_relative_globs are still workspace relative, but
-        // the processing in the rest of the function converts this to be repo
-        // relative.
-        let mut repo_relative_globs = self.hashable_outputs_for_task(task_name, namespace);
+        let mut inclusions: Vec<String> = self
+            .outputs
+            .inclusions
+            .iter()
+            .map(|glob| make_glob_repo_relative(glob))
+            .collect();
+        let mut exclusions: Vec<String> = self
+            .outputs
+            .exclusions
+            .iter()
+            .map(|glob| make_glob_repo_relative(glob))
+            .collect();
+        inclusions.sort();
+        exclusions.sort();
 
-        for input in repo_relative_globs.inclusions.iter_mut() {
-            let relative_input = make_glob_repo_relative(input.as_str());
-            *input = relative_input;
+        TaskOutputs {
+            inclusions,
+            exclusions,
         }
-
-        for output in repo_relative_globs.exclusions.iter_mut() {
-            let relative_output = make_glob_repo_relative(output.as_str());
-            *output = relative_output;
-        }
-
-        repo_relative_globs
     }
 }
 
 /// Extension trait for TaskOutputs providing glob validation methods.
 pub trait TaskOutputsExt {
-    /// We consider an empty outputs to be a log output and nothing else
     fn is_empty(&self) -> bool;
 
     fn validated_inclusions(&self) -> Result<Vec<ValidatedGlob>, GlobError>;
@@ -1401,9 +1606,7 @@ pub trait TaskOutputsExt {
 
 impl TaskOutputsExt for TaskOutputs {
     fn is_empty(&self) -> bool {
-        self.inclusions.len() == 1
-            && self.inclusions[0].ends_with(".log")
-            && self.exclusions.is_empty()
+        self.inclusions.is_empty() && self.exclusions.is_empty()
     }
 
     fn validated_inclusions(&self) -> Result<Vec<ValidatedGlob>, GlobError> {
@@ -1464,28 +1667,6 @@ pub trait EngineInfo {
     fn dependencies(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>>;
     /// Returns an iterator over the task's dependents (tasks that depend on it)
     fn dependents(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>>;
-}
-
-/// Trait for accessing run options.
-///
-/// This trait abstracts run configuration to allow summary generation
-/// without depending on the full opts implementation.
-///
-/// # Implementors
-/// - `RunOpts` from `turborepo-run-opts`
-pub trait RunOptsInfo {
-    /// Returns the dry run mode if running in dry mode, None otherwise
-    fn dry_run(&self) -> Option<DryRunMode>;
-    /// Returns true if this is a single-package (non-monorepo) run
-    fn single_package(&self) -> bool;
-    /// Returns Some("true") if run summary should be saved to disk
-    fn summarize(&self) -> Option<&str>;
-    /// Returns true if framework detection is enabled
-    fn framework_inference(&self) -> bool;
-    /// Returns arguments to pass through to task execution
-    fn pass_through_args(&self) -> &[String];
-    /// Returns the list of task names being run
-    fn tasks(&self) -> &[String];
 }
 
 /// Trait for accessing task hash tracking information.

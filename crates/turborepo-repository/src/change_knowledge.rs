@@ -8,11 +8,36 @@
 //! active package manager. Native ecosystems contribute observations with
 //! their package discovery result.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 
 use crate::{
-    knowledge::RepositoryKnowledge, package_manager::PackageManager, toolchain::WatchSpec,
+    external_resolution::ExternalResolutionDomainId, knowledge::RepositoryKnowledge,
+    package_manager::PackageManager, toolchain::WatchSpec,
 };
+
+/// One repository-root-relative file that can change external dependency
+/// resolution, paired with the external-resolution domain that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolutionFile {
+    path: AnchoredSystemPathBuf,
+    domain: ExternalResolutionDomainId,
+}
+
+impl ResolutionFile {
+    pub fn new(path: AnchoredSystemPathBuf, domain: ExternalResolutionDomainId) -> Self {
+        Self { path, domain }
+    }
+
+    pub fn path(&self) -> &AnchoredSystemPath {
+        &self.path
+    }
+
+    pub fn domain(&self) -> &ExternalResolutionDomainId {
+        &self.domain
+    }
+}
 
 /// Immutable change facts for the repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,9 +52,9 @@ pub struct ChangeKnowledge {
     membership_paths: Vec<String>,
     /// Native definition/resolution paths whose changes require rediscovery.
     rediscovery_paths: Vec<String>,
-    /// Repo-root-relative unix paths that can change external resolution
-    /// (e.g. lockfiles).
-    resolution_paths: Vec<String>,
+    /// Repo-root-relative resolution files (e.g. lockfiles) paired with the
+    /// external-resolution domain that owns each file.
+    resolution_files: Vec<ResolutionFile>,
     /// Repo-root-relative directory prefixes containing ecosystem byproducts
     /// that must not feed watch loops.
     ignore_prefixes: Vec<String>,
@@ -45,7 +70,7 @@ pub struct ChangeKnowledge {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeObservation {
     rediscovery_file_names: Vec<String>,
-    resolution_paths: Vec<String>,
+    resolution_files: Vec<(String, ExternalResolutionDomainId)>,
     ignore_prefixes: Vec<String>,
 }
 
@@ -59,8 +84,12 @@ impl ChangeObservation {
         self
     }
 
-    pub fn with_resolution_path(mut self, path: impl Into<String>) -> Self {
-        self.resolution_paths.push(path.into());
+    pub fn with_resolution_file(
+        mut self,
+        path: impl Into<String>,
+        domain: ExternalResolutionDomainId,
+    ) -> Self {
+        self.resolution_files.push((path.into(), domain));
         self
     }
 
@@ -76,7 +105,17 @@ impl ChangeObservation {
                 return Err(Error::InvalidFileName(name.clone()));
             }
         }
-        for path in self.resolution_paths.iter().chain(&self.ignore_prefixes) {
+        for (_, domain) in &self.resolution_files {
+            if domain.as_str().is_empty() {
+                return Err(Error::EmptyResolutionDomain);
+            }
+        }
+        for path in self
+            .resolution_files
+            .iter()
+            .map(|(path, _)| path)
+            .chain(&self.ignore_prefixes)
+        {
             let valid = !path.is_empty()
                 && !path.contains('\\')
                 && turbopath::RelativeUnixPath::new(path).is_ok()
@@ -97,6 +136,14 @@ pub(crate) enum Error {
     InvalidFileName(String),
     #[error("invalid change observation path {0:?}")]
     InvalidPath(String),
+    #[error("change observation resolution file has an empty owning domain")]
+    EmptyResolutionDomain,
+    #[error("resolution file {path:?} is claimed by both domain {first} and domain {second}")]
+    ConflictingResolutionFile {
+        path: String,
+        first: ExternalResolutionDomainId,
+        second: ExternalResolutionDomainId,
+    },
 }
 
 impl ChangeKnowledge {
@@ -108,14 +155,21 @@ impl ChangeKnowledge {
     ) -> Result<Self, Error> {
         let mut membership_file_names = Vec::new();
         let mut membership_paths = Vec::new();
-        let mut resolution_paths = Vec::new();
+        let mut resolution_files = Vec::new();
 
         let has_js = knowledge.package_json_packages().next().is_some();
 
         if has_js {
             membership_file_names.push("package.json".to_string());
             if let Some(package_manager) = package_manager {
-                resolution_paths.push(package_manager.lockfile_name().to_string());
+                let lockfile_name = package_manager.lockfile_name();
+                let path = turbopath::RelativeUnixPath::new(lockfile_name)
+                    .map_err(|_| Error::InvalidPath(lockfile_name.to_string()))?
+                    .to_anchored_system_path_buf();
+                resolution_files.push(ResolutionFile::new(
+                    path,
+                    crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
+                ));
                 membership_paths.extend(
                     package_manager
                         .workspace_membership_paths()
@@ -136,7 +190,7 @@ impl ChangeKnowledge {
             rediscovery_file_names: Vec::new(),
             membership_paths,
             rediscovery_paths: Vec::new(),
-            resolution_paths,
+            resolution_files,
             ignore_prefixes: Vec::new(),
             package_directories,
         };
@@ -149,36 +203,62 @@ impl ChangeKnowledge {
             change
                 .rediscovery_file_names
                 .extend(observation.rediscovery_file_names);
-            change
-                .rediscovery_paths
-                .extend(observation.resolution_paths.iter().cloned());
-            change.resolution_paths.extend(observation.resolution_paths);
+            for (path, domain) in observation.resolution_files {
+                let anchored = turbopath::RelativeUnixPath::new(&path)
+                    .map_err(|_| Error::InvalidPath(path.clone()))?
+                    .to_anchored_system_path_buf();
+                change.rediscovery_paths.push(path);
+                change
+                    .resolution_files
+                    .push(ResolutionFile::new(anchored, domain));
+            }
             change.ignore_prefixes.extend(observation.ignore_prefixes);
         }
-        change.canonicalize();
+        change.canonicalize()?;
         Ok(change)
     }
 
-    fn canonicalize(&mut self) {
+    fn canonicalize(&mut self) -> Result<(), Error> {
         for values in [
             &mut self.membership_file_names,
             &mut self.rediscovery_file_names,
             &mut self.membership_paths,
             &mut self.rediscovery_paths,
-            &mut self.resolution_paths,
             &mut self.ignore_prefixes,
         ] {
             let mut seen = HashSet::with_capacity(values.len());
             values.retain(|value| seen.insert(value.clone()));
         }
+
+        let mut owners: HashMap<AnchoredSystemPathBuf, ExternalResolutionDomainId> =
+            HashMap::with_capacity(self.resolution_files.len());
+        let mut deduped = Vec::with_capacity(self.resolution_files.len());
+        for file in std::mem::take(&mut self.resolution_files) {
+            match owners.get(file.path()) {
+                None => {
+                    owners.insert(file.path().to_owned(), file.domain().clone());
+                    deduped.push(file);
+                }
+                Some(existing) if existing == file.domain() => {}
+                Some(existing) => {
+                    return Err(Error::ConflictingResolutionFile {
+                        path: file.path().to_unix().to_string(),
+                        first: existing.clone(),
+                        second: file.domain().clone(),
+                    });
+                }
+            }
+        }
+        self.resolution_files = deduped;
+        Ok(())
     }
 
     pub fn membership_file_names(&self) -> &[String] {
         &self.membership_file_names
     }
 
-    pub fn resolution_paths(&self) -> &[String] {
-        &self.resolution_paths
+    pub fn resolution_files(&self) -> &[ResolutionFile] {
+        &self.resolution_files
     }
 
     pub fn ignore_prefixes(&self) -> &[String] {
@@ -196,7 +276,7 @@ impl ChangeKnowledge {
     /// changes continue to flow through `ChangeMapper` / lockfile content
     /// analysis so we preserve today's affectedness granularity; those facts
     /// remain available via [`Self::membership_file_names`] and
-    /// [`Self::resolution_paths`].
+    /// [`Self::resolution_files`].
     pub fn to_watch_spec(&self) -> WatchSpec {
         WatchSpec {
             definition_file_names: self.rediscovery_file_names.clone(),
@@ -249,12 +329,21 @@ mod tests {
         .unwrap()
     }
 
+    fn resolution_file(path: &str, domain: &ExternalResolutionDomainId) -> ResolutionFile {
+        ResolutionFile::new(
+            turbopath::RelativeUnixPath::new(path)
+                .unwrap()
+                .to_anchored_system_path_buf(),
+            domain.clone(),
+        )
+    }
+
     #[test]
     fn empty_repository_has_no_js_triggers() {
         let knowledge = empty_repository();
         let change = ChangeKnowledge::build(&knowledge, None, Vec::new()).unwrap();
         assert!(change.membership_file_names().is_empty());
-        assert!(change.resolution_paths().is_empty());
+        assert!(change.resolution_files().is_empty());
         assert!(change.package_directories().is_empty());
     }
 
@@ -264,7 +353,13 @@ mod tests {
         let change =
             ChangeKnowledge::build(&knowledge, Some(&PackageManager::Npm), Vec::new()).unwrap();
         assert_eq!(change.membership_file_names(), ["package.json"]);
-        assert_eq!(change.resolution_paths(), ["package-lock.json"]);
+        assert_eq!(
+            change.resolution_files(),
+            [resolution_file(
+                "package-lock.json",
+                &crate::package_graph::javascript::RESOLUTION_DOMAIN
+            )]
+        );
         assert!(change.package_directories().contains_key("web"));
         let watch = change.to_watch_spec();
         assert!(watch.definition_file_names.is_empty());
@@ -276,13 +371,42 @@ mod tests {
         let knowledge = javascript_repository();
         let change =
             ChangeKnowledge::build(&knowledge, Some(&PackageManager::Pnpm), Vec::new()).unwrap();
-        assert_eq!(change.resolution_paths(), ["pnpm-lock.yaml"]);
+        assert_eq!(
+            change.resolution_files(),
+            [resolution_file(
+                "pnpm-lock.yaml",
+                &crate::package_graph::javascript::RESOLUTION_DOMAIN
+            )]
+        );
         let watch = change.to_watch_spec();
         assert!(
             watch
                 .definition_paths
                 .iter()
                 .any(|path| path.contains("pnpm-workspace"))
+        );
+    }
+
+    #[test]
+    fn aube_with_pnpm_lockfile_watches_the_pnpm_workspace_file_it_reads() {
+        let knowledge = javascript_repository();
+        let change = ChangeKnowledge::build(
+            &knowledge,
+            Some(&PackageManager::Aube {
+                lockfile: Box::new(PackageManager::Pnpm9),
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let watch = change.to_watch_spec();
+        assert!(
+            watch
+                .definition_paths
+                .iter()
+                .any(|path| path.contains("pnpm-workspace")),
+            "{:?}",
+            watch.definition_paths
         );
     }
 
@@ -318,12 +442,18 @@ mod tests {
     fn native_observations_do_not_require_matching_scope_provenance() {
         let observation = ChangeObservation::new()
             .with_rediscovery_file_name("Cargo.toml")
-            .with_resolution_path("Cargo.lock")
+            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone())
             .with_ignore_prefix("target");
         let change = ChangeKnowledge::build(&empty_repository(), None, vec![observation]).unwrap();
 
         assert_eq!(change.membership_file_names(), ["Cargo.toml"]);
-        assert_eq!(change.resolution_paths(), ["Cargo.lock"]);
+        assert_eq!(
+            change.resolution_files(),
+            [resolution_file(
+                "Cargo.lock",
+                &crate::cargo::RESOLUTION_DOMAIN
+            )]
+        );
         assert_eq!(change.ignore_prefixes(), ["target"]);
     }
 
@@ -331,9 +461,9 @@ mod tests {
     fn change_facts_preserve_core_resolution_priority_and_deduplicate() {
         let cargo = ChangeObservation::new()
             .with_rediscovery_file_name("Cargo.toml")
-            .with_resolution_path("Cargo.lock");
+            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone());
         let duplicate = ChangeObservation::new()
-            .with_resolution_path("Cargo.lock")
+            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone())
             .with_rediscovery_file_name("Cargo.toml");
 
         let change = ChangeKnowledge::build(
@@ -348,16 +478,37 @@ mod tests {
             ["package.json", "Cargo.toml"]
         );
         assert_eq!(
-            change.resolution_paths(),
-            ["package-lock.json", "Cargo.lock"]
+            change.resolution_files(),
+            [
+                resolution_file(
+                    "package-lock.json",
+                    &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                ),
+                resolution_file("Cargo.lock", &crate::cargo::RESOLUTION_DOMAIN),
+            ]
         );
+    }
+
+    #[test]
+    fn conflicting_resolution_file_owners_are_rejected() {
+        let first = ChangeObservation::new()
+            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone());
+        let second = ChangeObservation::new()
+            .with_resolution_file("Cargo.lock", ExternalResolutionDomainId::new("other"));
+
+        let err = ChangeKnowledge::build(&empty_repository(), None, vec![first, second])
+            .expect_err("two domains cannot own the same resolution file");
+        assert!(matches!(err, Error::ConflictingResolutionFile { .. }));
     }
 
     #[test]
     fn malformed_native_observations_are_rejected() {
         for observation in [
             ChangeObservation::new().with_rediscovery_file_name("../Cargo.toml"),
-            ChangeObservation::new().with_resolution_path("../Cargo.lock"),
+            ChangeObservation::new()
+                .with_resolution_file("../Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone()),
+            ChangeObservation::new()
+                .with_resolution_file("Cargo.lock", ExternalResolutionDomainId::new("")),
             ChangeObservation::new().with_ignore_prefix(""),
         ] {
             assert!(ChangeKnowledge::build(&empty_repository(), None, vec![observation]).is_err());

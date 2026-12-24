@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     backtrace::Backtrace,
     collections::HashSet,
@@ -88,6 +90,34 @@ impl SCM {
         let mut tracked = HashSet::new();
         git.add_files_from_stdout(&mut tracked, turbo_root, output)?;
         Ok(changed_files.intersection(&tracked).cloned().collect())
+    }
+
+    /// Select changed paths tracked in the index or HEAD, plus paths that
+    /// appear in HEAD's history. Watch mode observes deletions directly, so a
+    /// committed deletion has no diff to supply the provenance that
+    /// [`Self::tracked_changed_files`] requires.
+    pub fn tracked_or_deleted_changed_files(
+        &self,
+        turbo_root: &AbsoluteSystemPath,
+        changed_files: &HashSet<AnchoredSystemPathBuf>,
+    ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
+        let Self::Git(git) = self else {
+            return Ok(HashSet::new());
+        };
+        let mut tracked = self.tracked_changed_files(turbo_root, changed_files)?;
+        let missing: Vec<_> = changed_files.difference(&tracked).cloned().collect();
+        for path in missing {
+            let absolute = turbo_root.resolve(&path);
+            let relative = git.root().anchor(&absolute)?.to_unix();
+            let output = git.execute_git_command(
+                &["--literal-pathspecs", "log", "-1", "--format=%H"],
+                relative.as_str(),
+            )?;
+            if !output.is_empty() {
+                tracked.insert(path);
+            }
+        }
+        Ok(tracked)
     }
 
     /// get the actual changed files between two git refs

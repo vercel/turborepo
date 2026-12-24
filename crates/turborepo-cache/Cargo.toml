@@ -5,6 +5,10 @@ license = "MIT"
 edition = { workspace = true }
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Stores and fetches task outputs, locally and through the Remote Cache."
+
 [features]
 native-tls = ["turborepo-api-client/native-tls"]
 rustls-tls = ["turborepo-api-client/rustls-tls"]
@@ -14,7 +18,7 @@ rustls-tls = ["turborepo-api-client/rustls-tls"]
 anyhow = { workspace = true, features = ["backtrace"] }
 filetime = "0.2"
 futures = { workspace = true }
-http = "1.1.0"
+http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
 test-case = { workspace = true }
@@ -26,10 +30,10 @@ workspace = true
 [dependencies]
 base64 = "0.21.0"
 bytes.workspace = true
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 futures = { workspace = true }
 hmac = "0.12.1"
-libc = "0.2.146"
+libc = { workspace = true }
 miette = { workspace = true }
 os_str_bytes = "6.5.0"
 petgraph = { workspace = true }
@@ -38,12 +42,12 @@ reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tar = "0.4.45"
+tar = { workspace = true, default-features = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-stream = "0.1.15"
-tokio-util = { version = "0.7.10", features = ["codec"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-analytics = { workspace = true }
@@ -52,10 +56,10 @@ turborepo-auth = { workspace = true }
 turborepo-log = { path = "../turborepo-log" }
 turborepo-secret = { workspace = true }
 turborepo-vercel-api = { workspace = true }
-zstd = { version = "0.13.3", default-features = false, features = ["zstdmt"] }
+zstd = { workspace = true, features = ["zstdmt"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
 ] }

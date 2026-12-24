@@ -4,29 +4,39 @@ use std::{
 };
 
 use turbopath::{
-    AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+    RelativeUnixPathBuf,
 };
 use turborepo_lockfiles::Lockfile;
 
-use super::{
-    ExternalDependencyChange, PackageGraph, PackageName, ROOT_PKG_NAME, RootDependencyInputs,
-    WorkspacePackage,
-};
+use super::{ExternalDependencyChange, PackageGraph, PackageName, ROOT_PKG_NAME, WorkspacePackage};
 use crate::{
     external_resolution::{
         DeclaredDependency, ExternalFileHashes, ExternalPackageIdentity, ExternalResolutionChanges,
-        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionGeneration,
-        JAVASCRIPT_RESOLUTION_DOMAIN, PackageResolution, PeerDeclarations, ResolutionCompleteness,
+        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionDomainId,
+        PackageResolution, PackageResolutionChange, PeerDeclarations, ResolutionCompleteness,
         ResolutionUnavailableReason, compare_resolution_data, external_declarations,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
-    package_manager::PackageManager,
+    package_json::PackageJson,
+    package_manager::{PackageManager, javascript::LockfileFormat},
+    resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     toolchain::ToolchainId,
 };
 
-pub(super) struct ResolutionSnapshot {
-    pub generation: Arc<ExternalResolutionGeneration>,
-    pub warning: Option<String>,
+/// External resolution domain for JavaScript package-manager lockfile data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("javascript");
+
+/// A fatal failure while computing JavaScript external resolution.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ResolutionError(String);
+
+impl From<String> for ResolutionError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
 }
 
 fn resolution_packages(knowledge: &RepositoryKnowledge) -> Vec<(&str, &AnchoredSystemPath)> {
@@ -77,86 +87,92 @@ pub(super) fn external_dependencies(
         .collect()
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "package.json is a validated static path"
-)]
-pub(super) fn unavailable_resolution(
-    knowledge: &RepositoryKnowledge,
-    mut domains: Vec<ExternalResolutionDomain>,
-    definition_source: AnchoredSystemPathBuf,
-    code: &str,
-    message: String,
-    warning: Option<String>,
-) -> Result<ResolutionSnapshot, String> {
-    let members = resolution_packages(knowledge)
-        .into_iter()
-        .map(|(identity, _)| identity.to_string())
-        .collect::<Vec<_>>();
-    domains.push(
-        ExternalResolutionDomain::new(
-            JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
-            ToolchainId::JAVASCRIPT,
-            AnchoredSystemPathBuf::default(),
-            members,
-            [definition_source],
-            ExternalResolutionData::Unavailable(ResolutionUnavailableReason::new(code, message)),
-        )
-        .with_fallback_inputs([
-            AnchoredSystemPathBuf::from_raw("package.json").expect("static path is valid")
-        ]),
-    );
-    let generation = ExternalResolutionGeneration::build(knowledge, domains)
-        .map_err(|error| error.to_string())?;
-    Ok(ResolutionSnapshot {
-        generation: Arc::new(generation),
-        warning,
-    })
-}
-
-pub(super) fn resolve_dependencies(
+/// Computes the JavaScript external resolution domain from repository package
+/// membership and classified relationships.
+pub(crate) fn knowledge_resolution_domain(
     repo_root: &AbsoluteSystemPath,
     knowledge: &RepositoryKnowledge,
-    mut domains: Vec<ExternalResolutionDomain>,
-    lockfile: &dyn Lockfile,
-    external_dependencies: HashMap<String, BTreeMap<String, String>>,
-    ignore_missing_packages: bool,
+    relationships: &RelationshipKnowledge,
+    lockfile: Option<&dyn Lockfile>,
     definition_source: AnchoredSystemPathBuf,
-) -> Result<ResolutionSnapshot, String> {
+) -> Result<ExternalResolutionDomain, ResolutionError> {
+    let members = resolution_packages(knowledge)
+        .into_iter()
+        .map(|(identity, directory)| (identity.to_string(), directory.to_owned()))
+        .collect::<Vec<_>>();
+    resolution_domain(
+        repo_root,
+        &members,
+        external_dependencies(knowledge, relationships),
+        lockfile,
+        definition_source,
+    )
+}
+
+/// Computes the JavaScript external resolution domain: the external versions
+/// each JavaScript package resolves to, or why they could not be resolved.
+///
+/// `members` pairs every JavaScript package identity with its directory, and
+/// `external_dependencies` maps each package directory to its declared external
+/// dependencies. A `None` lockfile means the lockfile could not be read or
+/// parsed, recorded as `lockfile-unavailable` with the conservative fallback
+/// inputs consumers hash instead.
+pub(crate) fn resolution_domain(
+    repo_root: &AbsoluteSystemPath,
+    members: &[(String, AnchoredSystemPathBuf)],
+    external_dependencies: HashMap<String, BTreeMap<String, String>>,
+    lockfile: Option<&dyn Lockfile>,
+    definition_source: AnchoredSystemPathBuf,
+) -> Result<ExternalResolutionDomain, ResolutionError> {
+    let mut members = members
+        .iter()
+        .map(|(identity, directory)| (identity.as_str(), directory.as_ref()))
+        .collect::<Vec<_>>();
+    members.sort_unstable_by_key(|(identity, _)| *identity);
+    let Some(lockfile) = lockfile else {
+        return Ok(unavailable_resolution_domain(
+            &members,
+            definition_source,
+            "lockfile-unavailable",
+            "JavaScript lockfile could not be read or parsed".to_string(),
+        ));
+    };
     let closures = match turborepo_lockfiles::all_transitive_closures_indexed(
         lockfile,
         external_dependencies,
-        ignore_missing_packages,
+        false,
     ) {
         Ok(closures) => closures,
         Err(error) => {
             if (lockfile as &dyn std::any::Any).is::<turborepo_lockfiles::BunLockfile>()
                 && !lockfile
                     .patches()
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| ResolutionError(error.to_string()))?
                     .is_empty()
             {
-                return Err(format!("unable to resolve Bun patch file inputs: {error}"));
+                return Err(ResolutionError(format!(
+                    "unable to resolve Bun patch file inputs: {error}"
+                )));
             }
             let message = error.to_string();
-            return unavailable_resolution(
-                knowledge,
-                domains,
+            tracing::warn!("Unable to calculate transitive closures: {message}");
+            return Ok(unavailable_resolution_domain(
+                &members,
                 definition_source,
                 "closure-unavailable",
-                message.clone(),
-                Some(message),
-            );
+                message,
+            ));
         }
     };
-    let (package_files, file_hashes) = hash_file_inputs(repo_root, lockfile, &closures.packages)?;
-    let packages = package_resolutions(knowledge, lockfile, closures, &package_files, &file_hashes);
+    let (package_files, file_hashes) =
+        hash_file_inputs(repo_root, lockfile, &closures.packages).map_err(ResolutionError)?;
+    let packages = package_resolutions(&members, lockfile, closures, &package_files, &file_hashes);
     let members = packages
         .iter()
         .map(|package| package.package().to_string())
         .collect::<Vec<_>>();
-    domains.push(ExternalResolutionDomain::new(
-        JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+    Ok(ExternalResolutionDomain::new(
+        RESOLUTION_DOMAIN.clone(),
         ToolchainId::JAVASCRIPT,
         AnchoredSystemPathBuf::default(),
         members,
@@ -165,17 +181,34 @@ pub(super) fn resolve_dependencies(
             completeness: ResolutionCompleteness::Complete,
             packages,
         },
-    ));
-    let generation = ExternalResolutionGeneration::build(knowledge, domains)
-        .map_err(|error| error.to_string())?;
-    Ok(ResolutionSnapshot {
-        generation: Arc::new(generation),
-        warning: None,
-    })
+    ))
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "package.json is a validated static path"
+)]
+fn unavailable_resolution_domain(
+    members: &[(&str, &AnchoredSystemPath)],
+    definition_source: AnchoredSystemPathBuf,
+    code: &str,
+    message: String,
+) -> ExternalResolutionDomain {
+    ExternalResolutionDomain::new(
+        RESOLUTION_DOMAIN.clone(),
+        ToolchainId::JAVASCRIPT,
+        AnchoredSystemPathBuf::default(),
+        members.iter().map(|(identity, _)| (*identity).to_string()),
+        [definition_source],
+        ExternalResolutionData::Unavailable(ResolutionUnavailableReason::new(code, message)),
+    )
+    .with_fallback_inputs([
+        AnchoredSystemPathBuf::from_raw("package.json").expect("static path is valid")
+    ])
 }
 
 fn package_resolutions(
-    knowledge: &RepositoryKnowledge,
+    resolution_members: &[(&str, &AnchoredSystemPath)],
     lockfile: &dyn Lockfile,
     closures: turborepo_lockfiles::IndexedClosures,
     package_files: &[Vec<RelativeUnixPathBuf>],
@@ -197,11 +230,10 @@ fn package_resolutions(
         packages: table,
         closures,
     } = closures;
-    let resolution_members = resolution_packages(knowledge);
     let mut index_of: HashMap<&[u32], usize, IndexHashBuilder> = HashMap::default();
     let mut distinct_closures: Vec<&[u32]> = Vec::new();
     let mut plan: Vec<(&str, usize)> = Vec::with_capacity(resolution_members.len());
-    for &(identity, directory) in &resolution_members {
+    for &(identity, directory) in resolution_members {
         let members: &[u32] = closures
             .get(directory.to_unix().as_str())
             .map(Vec::as_slice)
@@ -316,8 +348,18 @@ fn hash_file_inputs(
     Ok((package_files, hashes))
 }
 
+/// Resolves one lockfile into per-package external identities for comparison,
+/// without reading file inputs or computing fingerprints.
 pub(super) fn lockfile_identity_resolution(
     knowledge: &RepositoryKnowledge,
+    lockfile: &dyn Lockfile,
+    dependencies: HashMap<String, BTreeMap<String, String>>,
+) -> Result<ExternalResolutionData, String> {
+    lockfile_resolution(&resolution_packages(knowledge), lockfile, dependencies)
+}
+
+fn lockfile_resolution(
+    members: &[(&str, &AnchoredSystemPath)],
     lockfile: &dyn Lockfile,
     dependencies: HashMap<String, BTreeMap<String, String>>,
 ) -> Result<ExternalResolutionData, String> {
@@ -326,13 +368,7 @@ pub(super) fn lockfile_identity_resolution(
             .map_err(|error| error.to_string())?;
     Ok(ExternalResolutionData::Resolved {
         completeness: ResolutionCompleteness::Complete,
-        packages: package_resolutions(
-            knowledge,
-            lockfile,
-            closures,
-            &[],
-            &ExternalFileHashes::new(),
-        ),
+        packages: package_resolutions(members, lockfile, closures, &[], &ExternalFileHashes::new()),
     })
 }
 
@@ -494,20 +530,43 @@ mod tests {
         .collect()
     }
 
+    fn test_members(knowledge: &RepositoryKnowledge) -> Vec<(String, AnchoredSystemPathBuf)> {
+        let mut members = knowledge
+            .package_json_packages()
+            .map(|(identity, directory)| (identity.to_string(), directory.to_owned()))
+            .collect::<Vec<_>>();
+        members.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        members
+    }
+
+    /// Resolves a test domain through a generation, as graph construction
+    /// does, so its packages carry their fingerprints.
+    fn test_resolution_data(
+        knowledge: &RepositoryKnowledge,
+        domain: ExternalResolutionDomain,
+    ) -> ExternalResolutionData {
+        crate::external_resolution::ExternalResolutionGeneration::build(knowledge, vec![domain])
+            .expect("test domain resolves against the test repository")
+            .domain(&RESOLUTION_DOMAIN)
+            .expect("test domain is registered")
+            .data()
+            .clone()
+    }
+
     fn test_snapshot(
         root: &AbsoluteSystemPath,
         knowledge: &RepositoryKnowledge,
         lockfile: &dyn Lockfile,
-    ) -> Result<ResolutionSnapshot, String> {
-        resolve_dependencies(
+    ) -> Result<ExternalResolutionData, String> {
+        resolution_domain(
             root,
-            knowledge,
-            Vec::new(),
-            lockfile,
+            &test_members(knowledge),
             test_dependencies(),
-            false,
+            Some(lockfile),
             AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
         )
+        .map_err(|error| error.to_string())
+        .map(|domain| test_resolution_data(knowledge, domain))
     }
 
     /// Asserts that a lockfile which keeps every name and version while
@@ -552,6 +611,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn lockfile_read_errors_report_their_source_file() {
+        let repo_root = AbsoluteSystemPathBuf::new("/my-project").unwrap();
+        let berry = PackageManager::Berry;
+        let yarnrc_error = crate::package_manager::Error::Yarnrc(
+            crate::package_manager::yarnrc::Error::Io(std::io::Error::other("invalid yarnrc")),
+        );
+        assert_eq!(
+            lockfile_error_path(&yarnrc_error, &berry, &repo_root),
+            repo_root.join_component(crate::package_manager::yarnrc::YARNRC_FILENAME)
+        );
+
+        let pnpm = PackageManager::Pnpm9;
+        let workspace_lockfile = repo_root.join_components(&["packages", "app", "pnpm-lock.yaml"]);
+        let missing_lockfile =
+            crate::package_manager::Error::LockfileMissing(workspace_lockfile.clone());
+        assert_eq!(
+            lockfile_error_path(&missing_lockfile, &pnpm, &repo_root),
+            workspace_lockfile
+        );
+
+        let parse_error = crate::package_manager::Error::Lockfile(
+            turborepo_lockfiles::Error::MissingPackage("pnpm-lock.yaml".to_string()),
+        );
+        assert_eq!(
+            lockfile_error_path(&parse_error, &pnpm, &repo_root),
+            repo_root.join_component("pnpm-lock.yaml")
+        );
+    }
+
+    #[test]
     fn bun_artifact_substitution_invalidates_only_consuming_workspaces() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
@@ -570,17 +660,15 @@ mod tests {
         })
         .collect();
         let resolve = |checksum: &str| {
-            let snapshot = resolve_dependencies(
+            let domain = resolution_domain(
                 root,
-                &knowledge,
-                Vec::new(),
-                &bun_artifact_lockfile(checksum),
+                &test_members(&knowledge),
                 dependencies.clone(),
-                false,
+                Some(&bun_artifact_lockfile(checksum)),
                 AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
             )
             .unwrap();
-            resolution_data(&snapshot.generation).unwrap().clone()
+            test_resolution_data(&knowledge, domain)
         };
         // The lockfile keeps `foo`'s name and version and swaps only the
         // checksum of the bytes it installs.
@@ -621,17 +709,15 @@ mod tests {
         })
         .collect();
         let resolve = |integrity: &str| {
-            let snapshot = resolve_dependencies(
+            let domain = resolution_domain(
                 root,
-                &knowledge,
-                Vec::new(),
-                &npm_lockfile(integrity),
+                &test_members(&knowledge),
                 dependencies.clone(),
-                false,
+                Some(&npm_lockfile(integrity)),
                 AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
             )
             .unwrap();
-            resolution_data(&snapshot.generation).unwrap().clone()
+            test_resolution_data(&knowledge, domain)
         };
         // The lockfile keeps `foo`'s name and version and swaps only the bytes it
         // installs.
@@ -695,17 +781,15 @@ mod tests {
                 )
             })
             .collect();
-            let snapshot = resolve_dependencies(
+            let domain = resolution_domain(
                 root,
-                &knowledge,
-                Vec::new(),
-                &lockfile_for(nested_child),
+                &test_members(&knowledge),
                 dependencies,
-                false,
+                Some(&lockfile_for(nested_child)),
                 AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
             )
             .unwrap();
-            resolution_data(&snapshot.generation).unwrap().clone()
+            domain.data().clone()
         };
 
         let before = resolve("2.0.0");
@@ -750,8 +834,6 @@ mod tests {
         let before = test_snapshot(root, &knowledge, &lockfile).unwrap();
         std::fs::write(temp.path().join("foo.patch"), b"second patch\xff\n").unwrap();
         let after = test_snapshot(root, &knowledge, &lockfile).unwrap();
-        let before = resolution_data(&before.generation).unwrap();
-        let after = resolution_data(&after.generation).unwrap();
         for name in ["//", "direct", "transitive", "unrelated"] {
             let before = before.package_resolution(name).unwrap();
             let after = after.package_resolution(name).unwrap();
@@ -770,8 +852,7 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let knowledge = test_repository(root);
         let error = test_snapshot(root, &knowledge, &bun_lockfile("missing.patch"))
-            .err()
-            .expect("a missing patch must fail current resolution");
+            .expect_err("a missing patch must fail current resolution");
         assert!(error.contains("missing.patch"), "{error}");
         assert!(error.contains("foo@1.0.0"), "{error}");
     }
@@ -793,13 +874,7 @@ mod tests {
         std::fs::write(temp.path().join("current.patch"), b"current patch").unwrap();
         let current = test_snapshot(root, &knowledge, &bun_lockfile("current.patch")).unwrap();
         assert_eq!(
-            compare_resolution_data(
-                resolution_data(&current.generation).unwrap(),
-                &previous,
-                false,
-                ROOT_PKG_NAME
-            )
-            .unwrap(),
+            compare_resolution_data(&current, &previous, false, ROOT_PKG_NAME).unwrap(),
             ExternalResolutionChanges::All
         );
     }
@@ -810,23 +885,23 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let knowledge = test_repository(root);
         let resolve = |lockfile: &dyn Lockfile| {
-            resolve_dependencies(
+            resolution_domain(
                 root,
-                &knowledge,
-                Vec::new(),
-                lockfile,
+                &test_members(&knowledge),
                 HashMap::from([(
                     "absent-workspace".to_string(),
                     BTreeMap::from([("foo".to_string(), "1.0.0".to_string())]),
                 )]),
-                false,
+                Some(lockfile),
                 AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
             )
         };
         let error = resolve(&bun_lockfile("missing.patch"))
-            .err()
-            .expect("patches must not be omitted on closure failure");
-        assert!(error.contains("Bun patch file inputs"), "{error}");
+            .expect_err("patches must not be omitted on closure failure");
+        assert!(
+            error.to_string().contains("Bun patch file inputs"),
+            "{error}"
+        );
 
         let unpatched: BunLockfile = r#"{
             "lockfileVersion": 1,
@@ -836,10 +911,9 @@ mod tests {
         .parse()
         .unwrap();
         let fallback = resolve(&unpatched).unwrap();
-        assert!(fallback.warning.is_some());
         assert!(matches!(
-            resolution_data(&fallback.generation).unwrap(),
-            ExternalResolutionData::Unavailable(_)
+            fallback.data(),
+            ExternalResolutionData::Unavailable(reason) if reason.code() == "closure-unavailable"
         ));
     }
 
@@ -933,9 +1007,7 @@ mod tests {
             r"C:\absolute.patch",
             "directory.patch",
         ] {
-            let error = test_snapshot(root, &knowledge, &bun_lockfile(path))
-                .err()
-                .expect(path);
+            let error = test_snapshot(root, &knowledge, &bun_lockfile(path)).expect_err(path);
             assert!(error.contains("foo@1.0.0"), "{error}");
             assert!(error.contains(path), "{error}");
         }
@@ -957,16 +1029,8 @@ mod tests {
         std::fs::write(temp.path().join("target.patch"), b"second").unwrap();
         let after = test_snapshot(root, &knowledge, &lockfile).unwrap();
         assert_ne!(
-            resolution_data(&before.generation)
-                .unwrap()
-                .package_resolution("direct")
-                .unwrap()
-                .fingerprint(),
-            resolution_data(&after.generation)
-                .unwrap()
-                .package_resolution("direct")
-                .unwrap()
-                .fingerprint()
+            before.package_resolution("direct").unwrap().fingerprint(),
+            after.package_resolution("direct").unwrap().fingerprint()
         );
         std::fs::remove_file(temp.path().join("link.patch")).unwrap();
         std::fs::write(outside.path().join("outside.patch"), b"outside").unwrap();
@@ -975,9 +1039,8 @@ mod tests {
             temp.path().join("link.patch"),
         )
         .unwrap();
-        let error = test_snapshot(root, &knowledge, &lockfile)
-            .err()
-            .expect("escaping symlink must fail");
+        let error =
+            test_snapshot(root, &knowledge, &lockfile).expect_err("escaping symlink must fail");
         assert!(error.contains("link.patch"), "{error}");
         assert!(error.contains("foo@1.0.0"), "{error}");
         assert!(error.contains("escapes"), "{error}");
@@ -1072,38 +1135,167 @@ fn packages_reaching_changed_overrides(
     affected
 }
 
-fn resolution_data(
-    generation: &ExternalResolutionGeneration,
-) -> Result<&ExternalResolutionData, ChangedPackagesError> {
-    generation
-        .domain(&JAVASCRIPT_RESOLUTION_DOMAIN)
-        .map(ExternalResolutionDomain::data)
-        .ok_or(ChangedPackagesError::ResolutionUnavailable)
+/// Compares two JavaScript lockfiles' resolutions, including packages a
+/// changed override reaches without changing their resolved package set.
+pub(super) fn compare_javascript_lockfiles(
+    current_lockfile: &dyn Lockfile,
+    previous_lockfile: &dyn Lockfile,
+    current_resolution: &ExternalResolutionData,
+    previous_resolution: &ExternalResolutionData,
+) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+    let global_change = current_lockfile.global_change(previous_lockfile);
+    let override_affected = if global_change {
+        HashSet::new()
+    } else {
+        packages_reaching_changed_overrides(
+            current_lockfile,
+            previous_lockfile,
+            current_resolution,
+            previous_resolution,
+        )
+    };
+    let changes = compare_resolution_data(
+        current_resolution,
+        previous_resolution,
+        global_change,
+        ROOT_PKG_NAME,
+    )
+    .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+    let mut changes = match changes {
+        // A global lockfile change, or a change to the root package's own
+        // resolution, invalidates every package that inherits the root's
+        // dependency inputs — the JavaScript packages the domain resolved.
+        ExternalResolutionChanges::All => {
+            let ExternalResolutionData::Resolved { packages, .. } = current_resolution else {
+                return Err(ChangedPackagesError::ResolutionUnavailable);
+            };
+            packages
+                .iter()
+                .map(|package| PackageResolutionChange {
+                    package: package.package().to_string(),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                })
+                .collect()
+        }
+        ExternalResolutionChanges::Packages(changes) => changes,
+    };
+
+    // Add the packages an override change reaches whose resolved package
+    // set didn't change, e.g. an override rewired to a version that was
+    // already installed elsewhere. The root package is left out: any
+    // lockfile change already marks it, and treating it like a root
+    // dependency change would invalidate every package for an override
+    // of anything the root's tooling installs.
+    let already_changed = changes
+        .iter()
+        .map(|change| change.package.clone())
+        .collect::<HashSet<_>>();
+    let mut added = override_affected
+        .into_iter()
+        .filter(|name| name != ROOT_PKG_NAME && !already_changed.contains(name))
+        .collect::<Vec<_>>();
+    added.sort_unstable();
+    changes.extend(added.into_iter().map(|package| PackageResolutionChange {
+        package,
+        added: Vec::new(),
+        removed: Vec::new(),
+    }));
+    Ok(changes)
+}
+
+/// JavaScript's comparison of a changed package-manager lockfile against the
+/// external resolution this graph was built from.
+#[derive(Debug)]
+pub(crate) struct JavaScriptResolutionDiff {
+    package_manager: PackageManager,
+    root_package_json: PackageJson,
+    /// Every JavaScript package identity with its repository-relative
+    /// directory, sorted by identity.
+    members: Vec<(String, AnchoredSystemPathBuf)>,
+    /// Declared external dependencies per package directory.
+    external_dependencies: HashMap<String, BTreeMap<String, String>>,
+    /// The lockfile this graph resolved from.
+    current_lockfile: Option<Arc<dyn Lockfile>>,
+}
+
+impl ResolutionDiff for JavaScriptResolutionDiff {
+    fn domain(&self) -> &ExternalResolutionDomainId {
+        &RESOLUTION_DOMAIN
+    }
+
+    fn resolution_file(&self) -> &str {
+        self.package_manager.lockfile_name()
+    }
+
+    fn changed_packages(
+        &self,
+        context: &ResolutionDiffContext<'_>,
+        previous_contents: &[u8],
+    ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+        let format = LockfileFormat::from(&self.package_manager);
+        let yarnrc = format.read_yarnrc(context.root())?;
+        let previous = format.parse_lockfile(&self.root_package_json, previous_contents, yarnrc)?;
+        let current_lockfile = self
+            .current_lockfile
+            .as_deref()
+            .ok_or(ChangedPackagesError::NoLockfile)?;
+        let members = self
+            .members
+            .iter()
+            .map(|(identity, directory)| (identity.as_str(), directory.as_ref()))
+            .collect::<Vec<_>>();
+        let previous_resolution = lockfile_resolution(
+            &members,
+            previous.as_ref(),
+            self.external_dependencies.clone(),
+        )
+        .map_err(ChangedPackagesError::Resolution)?;
+        let domain = context
+            .domain()
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        compare_javascript_lockfiles(
+            current_lockfile,
+            previous.as_ref(),
+            domain.data(),
+            &previous_resolution,
+        )
+    }
+}
+
+/// The file whose contents caused a lockfile read error, when it is known.
+pub(crate) fn lockfile_error_path(
+    error: &crate::package_manager::Error,
+    package_manager: &PackageManager,
+    repo_root: &AbsoluteSystemPath,
+) -> AbsoluteSystemPathBuf {
+    match error {
+        crate::package_manager::Error::LockfileMissing(path)
+        | crate::package_manager::Error::UnrecognizedYarnLockfile(path) => path.clone(),
+        crate::package_manager::Error::Yarnrc(_) => {
+            repo_root.join_component(crate::package_manager::yarnrc::YARNRC_FILENAME)
+        }
+        _ => package_manager.lockfile_path(repo_root),
+    }
+}
+
+/// Logs the non-fatal warning when the JavaScript lockfile cannot be read or
+/// parsed, naming the file that caused it.
+pub(crate) fn warn_lockfile_read_error(
+    package_manager: &PackageManager,
+    repo_root: &AbsoluteSystemPath,
+    error: crate::package_manager::Error,
+) {
+    let path = lockfile_error_path(&error, package_manager, repo_root);
+    tracing::warn!(
+        "An issue occurred while attempting to parse {}. Turborepo will still function, but some \
+         features may not be available:\n {:?}",
+        path,
+        miette::Report::new(error)
+    );
 }
 
 impl PackageGraph {
-    pub(super) fn changed_javascript_packages_from_lockfile_contents(
-        &self,
-        previous_lockfile_contents: &[u8],
-    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let package_manager = self
-            .package_manager()
-            .ok_or(ChangedPackagesError::NoLockfile)?;
-        let root_package_json = self
-            .root_package_json
-            .as_ref()
-            .ok_or(ChangedPackagesError::NoLockfile)?;
-        let yarnrc = matches!(package_manager, PackageManager::Berry)
-            .then(|| crate::package_manager::yarnrc::YarnRc::from_file(self.repo_root()))
-            .transpose()?;
-        let previous = package_manager.parse_lockfile(
-            root_package_json,
-            previous_lockfile_contents,
-            yarnrc,
-        )?;
-        self.changed_packages_from_lockfile(previous.as_ref())
-    }
-
     /// Returns packages whose normalized external resolution changed from the
     /// provided previous lockfile. Callers remain responsible for detecting
     /// descriptor changes independently.
@@ -1111,8 +1303,12 @@ impl PackageGraph {
         &self,
         previous_lockfile: &dyn Lockfile,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let current_lockfile = self.lockfile().ok_or(ChangedPackagesError::NoLockfile)?;
-        self.package_manager()
+        let current_lockfile = self
+            .javascript()
+            .lockfile()
+            .ok_or(ChangedPackagesError::NoLockfile)?;
+        self.javascript()
+            .package_manager()
             .ok_or(ChangedPackagesError::NoLockfile)?;
         let previous_resolution = turborepo_rayon_compat::block_in_place(|| {
             lockfile_identity_resolution(
@@ -1126,12 +1322,12 @@ impl PackageGraph {
             .external_resolution
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current_resolution = resolution_data(
-            current_resolution
-                .generation
-                .as_deref()
-                .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
-        )?;
+        let current_resolution = current_resolution
+            .generation
+            .as_deref()
+            .and_then(|generation| generation.domain(&RESOLUTION_DOMAIN))
+            .map(ExternalResolutionDomain::data)
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
         self.compare_lockfiles(
             current_lockfile,
             previous_lockfile,
@@ -1149,80 +1345,23 @@ impl PackageGraph {
         current_resolution: &ExternalResolutionData,
         previous_resolution: &ExternalResolutionData,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let global_change = current_lockfile.global_change(previous_lockfile);
-        let override_affected = if global_change {
-            HashSet::new()
-        } else {
-            packages_reaching_changed_overrides(
-                current_lockfile,
-                previous_lockfile,
-                current_resolution,
-                previous_resolution,
-            )
-        };
-        let mut changes = self.compare_lockfile_resolutions(
+        self.external_dependency_changes(compare_javascript_lockfiles(
+            current_lockfile,
+            previous_lockfile,
             current_resolution,
             previous_resolution,
-            global_change,
-        )?;
-
-        // Add the packages an override change reaches whose resolved package
-        // set didn't change, e.g. an override rewired to a version that was
-        // already installed elsewhere. The root package is left out: any
-        // lockfile change already marks it, and treating it like a root
-        // dependency change would invalidate every package for an override
-        // of anything the root's tooling installs.
-        let already_changed = changes
-            .iter()
-            .map(|change| change.package.name.to_string())
-            .collect::<HashSet<_>>();
-        let mut added = override_affected
-            .into_iter()
-            .filter(|name| name != ROOT_PKG_NAME && !already_changed.contains(name))
-            .collect::<Vec<_>>();
-        added.sort_unstable();
-        for name in added {
-            let name = PackageName::from(name);
-            let context = self
-                .package_task_context(&name)
-                .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-            changes.push(ExternalDependencyChange {
-                package: WorkspacePackage {
-                    name,
-                    path: context.directory().to_owned(),
-                },
-                added: Vec::new(),
-                removed: Vec::new(),
-            });
-        }
-        Ok(changes)
+        )?)
     }
 
-    pub(super) fn compare_lockfile_resolutions(
+    /// Turns compared package resolutions into graph packages: core resolves
+    /// each package identity to its directory, so a comparison needs no other
+    /// graph knowledge.
+    pub(super) fn external_dependency_changes(
         &self,
-        current: &ExternalResolutionData,
-        previous: &ExternalResolutionData,
-        global_change: bool,
+        changes: Vec<PackageResolutionChange>,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let changes = compare_resolution_data(current, previous, global_change, ROOT_PKG_NAME)
-            .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
-        let inheriting_changes = || {
-            self.package_task_contexts()
-                .filter(|context| {
-                    context.root_dependency_inputs() == RootDependencyInputs::Inherited
-                })
-                .map(|context| ExternalDependencyChange {
-                    package: WorkspacePackage {
-                        name: context.package().clone(),
-                        path: context.directory().to_owned(),
-                    },
-                    added: Vec::new(),
-                    removed: Vec::new(),
-                })
-                .collect()
-        };
-        let ExternalResolutionChanges::Packages(changes) = changes else {
-            return Ok(inheriting_changes());
+        let to_lockfile_package = |identity: ExternalPackageIdentity| {
+            turborepo_lockfiles::Package::new(identity.key(), identity.version())
         };
         changes
             .into_iter()
@@ -1231,9 +1370,6 @@ impl PackageGraph {
                 let context = self
                     .package_task_context(&name)
                     .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
-                let to_lockfile_package = |identity: ExternalPackageIdentity| {
-                    turborepo_lockfiles::Package::new(identity.key(), identity.version())
-                };
                 Ok(ExternalDependencyChange {
                     package: WorkspacePackage {
                         name,
@@ -1248,6 +1384,30 @@ impl PackageGraph {
                 })
             })
             .collect()
+    }
+}
+
+/// Builds the JavaScript resolution-file comparator from graph construction
+/// state: the package manager, the root manifest, the JavaScript packages, and
+/// the lockfile the graph resolved from.
+pub(super) fn resolution_differ(
+    package_manager: PackageManager,
+    root_package_json: PackageJson,
+    knowledge: &RepositoryKnowledge,
+    relationships: &RelationshipKnowledge,
+    lockfile: Option<Arc<dyn Lockfile>>,
+) -> JavaScriptResolutionDiff {
+    let mut members = knowledge
+        .package_json_packages()
+        .map(|(identity, directory)| (identity.to_string(), directory.to_owned()))
+        .collect::<Vec<_>>();
+    members.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    JavaScriptResolutionDiff {
+        package_manager,
+        root_package_json,
+        members,
+        external_dependencies: external_dependencies(knowledge, relationships),
+        current_lockfile: lockfile,
     }
 }
 

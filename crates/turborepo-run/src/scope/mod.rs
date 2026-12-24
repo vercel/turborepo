@@ -9,6 +9,7 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
+    repo_files::RepoFiles,
 };
 use turborepo_scm::SCM;
 use turborepo_scope::{GitChangeDetector, ScopeChangeDetector, filter::ResolutionError};
@@ -21,17 +22,38 @@ pub fn change_detector<'a>(
     pkg_graph: &'a PackageGraph,
     scm: &'a SCM,
     root_turbo_json: &'a TurboJson,
+    repo_files: &RepoFiles,
 ) -> Result<ScopeChangeDetector<'a>, ResolutionError> {
+    // With `globalConfiguration`, `global.inputs` are task inputs only for an
+    // affected-range request that opted into task-input matching; package-level
+    // queries keep the legacy all-packages behavior even when `filterUsingTasks`
+    // is on. Without this, that early return skips lockfile and root-dependency
+    // resolution, and tasks that exclude the global input still need those
+    // changes.
+    let task_level_inputs =
+        opts.affected_range.is_some() && root_turbo_json.future_flags.affected_using_task_inputs;
+    let root_global_deps = if task_level_inputs {
+        root_turbo_json.global_deps_for_hash()
+    } else {
+        root_turbo_json.global_deps.as_slice()
+    };
     let global_deps = opts
         .global_deps
         .iter()
         .map(String::as_str)
-        .chain(root_turbo_json.global_deps.iter().map(String::as_str));
-    ScopeChangeDetector::new(turbo_root, scm, pkg_graph, global_deps, vec![])
-        .map(|detector| {
-            detector.with_managed_setup(has_committed_setup_lock(turbo_root, scm, root_turbo_json))
-        })
-        .map_err(ResolutionError::GlobalDependenciesGlob)
+        .chain(root_global_deps.iter().map(String::as_str));
+    ScopeChangeDetector::new(
+        turbo_root,
+        scm,
+        pkg_graph,
+        repo_files.clone(),
+        global_deps,
+        vec![],
+    )
+    .map(|detector| {
+        detector.with_managed_setup(has_committed_setup_lock(turbo_root, scm, root_turbo_json))
+    })
+    .map_err(ResolutionError::GlobalDependenciesGlob)
 }
 
 /// A local, uncommitted setup lock does not opt change detection into managed

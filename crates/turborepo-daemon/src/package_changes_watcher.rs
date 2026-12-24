@@ -6,6 +6,7 @@ use tokio::{
 };
 use turborepo_filewatch::WatchScope;
 use turborepo_repository::{
+    bootstrap::Registry,
     package_graph::{PackageGraph, RepositoryDiscoverySnapshot},
     package_json::PackageJson,
 };
@@ -59,35 +60,15 @@ async fn repository_discovery_snapshot(
     args: &PackageChangesWatcherArgs,
 ) -> Option<RepositoryDiscoverySnapshot> {
     let package_json_path = args.repo_root.join_component("package.json");
-    let cargo_enabled = args
-        .repo_root
-        .join_component(turborepo_repository::cargo::CARGO_TOML)
-        .exists();
-    let python_enabled = args
-        .repo_root
-        .join_component(turborepo_repository::uv::PYPROJECT_TOML)
-        .exists();
-    let go_enabled = args
-        .repo_root
-        .join_component(turborepo_repository::go::GO_WORK)
-        .exists();
+    let registry = Registry::from_root_manifests(&args.repo_root);
     let root_package_json = PackageJson::load(&package_json_path).ok();
-    if root_package_json.is_none() && !cargo_enabled && !python_enabled && !go_enabled {
+    if root_package_json.is_none() && registry.is_empty() {
         return None;
     }
 
-    let mut builder = PackageGraph::builder_optional(&args.repo_root, root_package_json)
-        .with_allow_no_package_manager(args.allow_no_package_manager);
-    if cargo_enabled {
-        builder = builder.with_cargo();
-    }
-    if python_enabled {
-        builder = builder.with_uv();
-    }
-    if go_enabled {
-        builder = builder.with_go();
-    }
-    builder
+    PackageGraph::builder_optional(&args.repo_root, root_package_json)
+        .with_allow_no_package_manager(args.allow_no_package_manager)
+        .with_bootstrap_registry(&registry)
         .build()
         .await
         .ok()

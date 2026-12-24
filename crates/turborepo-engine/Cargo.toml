@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "The task graph: which tasks a command covers, their definitions, and their order."
+
 [lints]
 workspace = true
 
 [dependencies]
-convert_case = "0.6.0"
+convert_case = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 layout-rs = { workspace = true }

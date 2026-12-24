@@ -57,6 +57,7 @@ impl AffectedTests for CargoAffectedTests {
                     members,
                     cx.scm_base.map(str::to_owned),
                     cx.scm_head.map(str::to_owned),
+                    cx.probe_env,
                 )
             });
             let selected = match selection {

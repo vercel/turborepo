@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Exports run metrics to the user's OpenTelemetry backend."
+
 [lints]
 workspace = true
 
@@ -13,6 +16,9 @@ opentelemetry-http = { version = "0.31", default-features = false }
 reqwest = { workspace = true }
 turborepo-api-client = { workspace = true }
 turborepo-secret = { workspace = true }
+# Clients, and therefore TLS, come from the factory; the profile is this
+# crate's, the trust configuration is not.
+turborepo-http = { workspace = true, features = ["rustls-tls"] }
 
 opentelemetry = { version = "0.31", default-features = false, features = [
   "metrics",
@@ -32,9 +38,12 @@ opentelemetry_sdk = { version = "0.31", default-features = false, features = [
 ] }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tonic = { version = "0.14", default-features = false }
+tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 httpmock = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# The client test exercises the certificate policy, so the test build asks for
+# the loopback chain that proves it.
+turborepo-http = { workspace = true, features = ["test-support"] }

@@ -4,6 +4,7 @@
 //! is a Git worktree and, if so, locate the main worktree's root directory.
 //! This enables linked worktrees to share the local cache with the main
 //! worktree.
+#![allow(clippy::disallowed_methods)]
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 

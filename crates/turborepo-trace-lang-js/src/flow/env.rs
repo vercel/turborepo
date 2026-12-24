@@ -311,6 +311,11 @@ impl EnvState {
                 | V::Builtin(_)
                 | V::Method(..)
                 | V::Loader(_)
+                | V::Bool(_)
+                | V::Num(_)
+                | V::Regex(..)
+                | V::NextJestFactory
+                | V::NextJestValue(_)
                 | V::Alts(_) => {}
             }
         }

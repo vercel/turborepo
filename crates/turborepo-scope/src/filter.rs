@@ -975,7 +975,6 @@ mod test {
                 Ok(DiscoveredPackages::new(
                     vec![DiscoveredPackage::aggregate(
                         "cargo-workspace".to_string(),
-                        PackageJson::default(),
                         self.definition_path.clone(),
                     )],
                     vec![WorkspaceRoot::new("cargo", root)],
@@ -1983,7 +1982,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some("consumer".to_string()),
-                            PackageJson::default(),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
                         .with_native_relationships(consumer_relationships),
@@ -1998,7 +1996,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some(name.to_string()),
-                            PackageJson::default(),
                             root.join_components(&["apps", "shared", manifest]),
                         )
                         .with_native_relationships(vec![

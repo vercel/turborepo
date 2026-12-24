@@ -19,10 +19,12 @@ use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
 use turborepo_process::ProcessManager;
 use turborepo_repository::{
+    bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     package_json,
+    repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
 use turborepo_run_context::RepoContext;
@@ -35,6 +37,7 @@ use turborepo_scope::{
 use turborepo_secret::Credential;
 use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
+use turborepo_style::ColorConfig;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors,
@@ -43,7 +46,6 @@ use turborepo_telemetry::events::{
     repo::{RepoEventBuilder, RepoType},
 };
 use turborepo_types::{FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode};
-use turborepo_ui::ColorConfig;
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 
@@ -154,6 +156,7 @@ struct ExecutionContextInput<'a> {
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
     async_cache: AsyncCache,
     scm_state: LazyGitState,
+    probe_env: &'a turborepo_repository::toolchain::ProbeEnv,
 }
 
 struct BuiltExecutionContext {
@@ -418,7 +421,7 @@ struct BuiltRunServices {
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
 use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
 use turborepo_task_access::TaskAccess;
-use turborepo_turbo_json::{TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
 use crate::{
     Error, ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason,
@@ -495,6 +498,10 @@ pub struct RunBuilder {
     // Narrows the inferred test tasks of the run to the tests a change can
     // affect.
     affected_tests: Option<Arc<dyn crate::affected_tests::AffectedTests>>,
+    /// The run's parsed repository files, shared by graph construction,
+    /// global hashing, and change detection.
+    repo_files: RepoFiles,
+    root_config: Option<RootConfig>,
 }
 
 impl RunBuilder {
@@ -517,9 +524,11 @@ impl RunBuilder {
             color_config: ui,
             opts,
             version,
-            api_auth,
             managed_environment,
+            root_config,
         } = input;
+
+        let api_auth = opts.api_auth.clone();
 
         Ok(Self {
             processes,
@@ -542,6 +551,8 @@ impl RunBuilder {
             shared_pkg_graph: None,
             managed_environment,
             affected_tests: None,
+            repo_files: RepoFiles::new(),
+            root_config,
         })
     }
 
@@ -552,6 +563,12 @@ impl RunBuilder {
         affected_tests: Arc<dyn crate::affected_tests::AffectedTests>,
     ) -> Self {
         self.affected_tests = Some(affected_tests);
+        self
+    }
+
+    /// Share an invocation's parsed repository files with this run.
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files;
         self
     }
 
@@ -859,6 +876,7 @@ impl RunBuilder {
         pkg_dep_graph: &PackageGraph,
         scm: &SCM,
         root_turbo_json: &TurboJson,
+        repo_files: &RepoFiles,
     ) -> Result<FilteredPackages, Error> {
         let change_detector = scope::change_detector(
             &opts.scope_opts,
@@ -866,6 +884,7 @@ impl RunBuilder {
             pkg_dep_graph,
             scm,
             root_turbo_json,
+            repo_files,
         )?;
         Self::calculate_filtered_packages_with_change_detector(
             repo_root,
@@ -890,33 +909,13 @@ impl RunBuilder {
             change_detector,
         )
         .map_err(|err| match err {
-            // A filter that names a Rust crate or Python package is a likely
-            // mistake when the repository has a native workspace but the
-            // toolchain's package support is not enabled; point at the
-            // opt-in.
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !cargo_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::cargo::CARGO_TOML)
-                        .exists() =>
-            {
-                Error::PackageMayBeCargoCrate { name }
-            }
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !python_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::uv::PYPROJECT_TOML)
-                        .exists() =>
-            {
-                Error::PackageMayBePythonPackage { name }
-            }
-            ResolutionError::NoPackagesMatchedWithName(name)
-                if !go_enabled(&opts.future_flags)
-                    && repo_root
-                        .join_component(turborepo_repository::go::GO_WORK)
-                        .exists() =>
-            {
-                Error::PackageMayBeGoModule { name }
+            // A filter that names a package an unenabled ecosystem would
+            // provide is a likely mistake when the repository defines that
+            // ecosystem's root; point at the opt-in.
+            ResolutionError::NoPackagesMatchedWithName(name) => {
+                disabled_ecosystem_error(repo_root, &opts.future_flags, &name).unwrap_or(
+                    Error::Scope(ResolutionError::NoPackagesMatchedWithName(name)),
+                )
             }
             err => Error::Scope(err),
         })?;
@@ -1042,7 +1041,11 @@ impl RunBuilder {
             .collect()
     }
 
-    async fn discover_repo(&self, telemetry: &CommandEventBuilder) -> Result<RepoDiscovery, Error> {
+    async fn discover_repo(
+        &self,
+        telemetry: &CommandEventBuilder,
+        probe_env: &turborepo_repository::toolchain::ProbeEnv,
+    ) -> Result<RepoDiscovery, Error> {
         // SCM detection, the tracked repo index, and untracked-file discovery
         // all run on one background task, overlapping package graph and
         // engine construction. The SCM handle is sent back as soon as it
@@ -1163,7 +1166,8 @@ impl RunBuilder {
         // package.json) has no JavaScript root manifest. A *missing* file is only
         // tolerated in those modes; a malformed one always fails, and a missing
         // one without native support keeps the original hard error.
-        let graph_features = RepositoryGraphFeatures::new(&self.opts.future_flags);
+        let graph_features =
+            RepositoryGraphFeatures::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
         // Revalidate at the CLI/config boundary; shim inference is a separate
         // process-scoped observation. Reuse this decision for graph construction.
         let (root_package_json, contributor_plan) = graph_features
@@ -1190,8 +1194,9 @@ impl RunBuilder {
         run_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
 
         // The daemon is no longer used for `turbo run`. It provided no measurable
-        // performance benefit and added IPC overhead. The daemon is still used by
-        // `turbo watch` which connects independently.
+        // performance benefit and added IPC overhead. `turbo watch` does not use it
+        // either, because it watches files in process. The daemon remains for the
+        // language server and the `turbo daemon` commands.
         run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
 
         if self.should_initialize_http_client() {
@@ -1228,6 +1233,7 @@ impl RunBuilder {
             None => {
                 let builder =
                     PackageGraph::builder_optional(&self.repo_root, root_package_json.clone())
+                        .with_repo_files(self.repo_files.clone())
                         .with_single_package_mode(self.opts.run_opts.single_package)
                         .with_allow_no_package_manager(
                             self.opts.repo_opts.allow_no_package_manager,
@@ -1286,7 +1292,7 @@ impl RunBuilder {
         } else {
             RepoType::Monorepo
         });
-        if let Some(package_manager) = pkg_dep_graph.package_manager() {
+        if let Some(package_manager) = pkg_dep_graph.javascript().package_manager() {
             repo_telemetry.track_package_manager(package_manager.name().to_string());
         }
         repo_telemetry.track_size(pkg_dep_graph.len());
@@ -1357,6 +1363,7 @@ impl RunBuilder {
             untracked_scan_scope_tx,
             async_cache,
             scm_state,
+            probe_env,
         } = input;
         // Graph-dependent queries (dependency/dependent expansion, git
         // ranges), affectedness, watch reruns, whole-graph engines, and the
@@ -1402,6 +1409,7 @@ impl RunBuilder {
         if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
             apply_config_dirs_to_env(&mut env_at_execution_start, config_dirs);
         }
+        apply_probe_env_to_env(&mut env_at_execution_start, probe_env);
 
         // When filterUsingTasks is active, --affected is handled by the
         // same task-level filter rather than a separate codepath.
@@ -1522,6 +1530,7 @@ impl RunBuilder {
                     cache_dir: &cache_dir,
                     scm_base: self.opts.scm_base(),
                     scm_head: self.opts.scm_head(),
+                    probe_env,
                 },
                 &mut engine,
             );
@@ -1549,7 +1558,6 @@ impl RunBuilder {
         micro_frontend_configs: &Option<MicrofrontendsConfigs>,
     ) -> Result<(UnifiedTurboJsonLoader, bool), Error> {
         let root_turbo_json_path = self.opts.repo_opts.root_turbo_json_path.clone();
-        let future_flags = self.opts.future_flags;
         let root_native_tasks = pkg_dep_graph
             .package_task_context(&PackageName::Root)
             .map(|context| context.native_tasks());
@@ -1557,7 +1565,8 @@ impl RunBuilder {
             && root_native_tasks
                 .is_some_and(|tasks| TaskAccess::check_enabled(&self.repo_root, tasks));
 
-        let reader = TurboJsonReader::new(self.repo_root.clone()).with_future_flags(future_flags);
+        let reader =
+            TurboJsonReader::new(self.repo_root.clone()).with_root_config(self.root_config.clone());
 
         // The loader captures topology-stable inputs from the graph — scope
         // directories and root scripts — and reads package configs lazily per
@@ -1593,7 +1602,9 @@ impl RunBuilder {
                     root_turbo_json_path.clone(),
                     root_scripts,
                 )
-            } else if !root_turbo_json_path.exists() &&
+            } else if self.root_config.is_none()
+                && !root_turbo_json_path.exists()
+                &&
             // Infer a turbo.json if allowing no turbo.json is explicitly allowed or if MFE configs are discovered
             (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some())
             {
@@ -1686,6 +1697,7 @@ impl RunBuilder {
                     &pkg_dep_graph,
                     scm,
                     root_turbo_json,
+                    &self.repo_files,
                 )?
             };
             filtered_pkgs = resolution;
@@ -2018,6 +2030,7 @@ impl RunBuilder {
                         &pkg_dep_graph,
                         scm,
                         root_turbo_json,
+                        &self.repo_files,
                     )?;
                     let (packages, _) = scope::resolve_packages_with_change_detector(
                         &opts.scope_opts,
@@ -2040,7 +2053,7 @@ impl RunBuilder {
                             &pkg_dep_graph,
                             scm,
                             &self.repo_root,
-                            &root_turbo_json.global_deps,
+                            root_turbo_json.global_deps_for_hash(),
                             managed_setup,
                         )?)
                     } else {
@@ -2054,6 +2067,7 @@ impl RunBuilder {
                             &pkg_dep_graph,
                             scm,
                             root_turbo_json,
+                            &self.repo_files,
                         )?;
                         Some(engine.task_ids_for_packages(&packages.into_keys().collect()))
                     }
@@ -2101,7 +2115,7 @@ impl RunBuilder {
                 scm,
                 &self.repo_root,
                 &turborepo_task_filter::TaskSelectorContext {
-                    global_deps: &root_turbo_json.global_deps,
+                    global_deps: root_turbo_json.global_deps_for_hash(),
                     managed_setup,
                     package_has_tag: &package_has_tag,
                     package_selections: &package_selections,
@@ -2364,10 +2378,13 @@ impl RunBuilder {
             TurboState::platform_name(),
         );
         let start_at = Local::now();
-        // Reject stale managed state before graph/probe work or HTTP activation.
-        if let Some(tools) = &self.managed_environment {
-            tools.revalidate().map_err(Error::ManagedTools)?;
-        }
+        // Reject stale managed state before graph/probe work or HTTP activation,
+        // and carry the freshly validated overrides onto each toolchain probe
+        // without mutating the process environment.
+        let probe_env = match &self.managed_environment {
+            Some(tools) => tools.probe_env().map_err(Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
 
         let RepoDiscovery {
             run_telemetry,
@@ -2380,7 +2397,7 @@ impl RunBuilder {
             micro_frontend_configs,
             repo_index,
             untracked_scan_scope_tx,
-        } = self.discover_repo(&telemetry).await?;
+        } = self.discover_repo(&telemetry, &probe_env).await?;
 
         // Graph construction may override stale inference or --single-package
         // when contributors supply additional execution scopes. Keep loader,
@@ -2484,6 +2501,7 @@ impl RunBuilder {
                 untracked_scan_scope_tx,
                 async_cache: async_cache.clone(),
                 scm_state: scm_state.clone(),
+                probe_env: &probe_env,
             })
             .await?;
 
@@ -2517,6 +2535,7 @@ impl RunBuilder {
         Ok((
             Run {
                 repo,
+                repo_files: self.repo_files.clone(),
                 execution: ExecutionContext {
                     start_at,
                     opts: Arc::new(self.opts),
@@ -2586,7 +2605,7 @@ impl RunBuilder {
                     &engine,
                     pkg_dep_graph,
                     &changed_files,
-                    &root_turbo_json.global_deps,
+                    root_turbo_json.global_deps_for_hash(),
                     managed_setup,
                     || {
                         change_detector.lockfile_contents(
@@ -2878,7 +2897,7 @@ impl RunBuilder {
                     pkg_dep_graph,
                     &self.repo_root,
                     changed_files,
-                    &root_turbo_json.global_deps,
+                    root_turbo_json.global_deps_for_hash(),
                 );
                 tracing::info!(
                     total_tasks = engine.task_ids().count(),
@@ -2945,26 +2964,26 @@ fn glob_escapes_package(glob: &str) -> bool {
     glob.contains("$TURBO_ROOT$") || glob.split('/').any(|segment| segment == "..")
 }
 
-/// Whether experimental Cargo package support is enabled, via
-/// `futureFlags.experimentalCargoWorkspaces` in the root turbo.json. The
-/// future flag is the only switch: it is repo-level configuration, so every
-/// invoker sees the same package graph.
-pub(crate) fn cargo_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).cargo_enabled()
-}
-
-/// Whether experimental Python (uv) package support is enabled, via
-/// `futureFlags.experimentalPythonWorkspaces` in the root turbo.json. The
-/// future flag is the only switch: it is repo-level configuration, so every
-/// invoker sees the same package graph.
-pub(crate) fn python_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).python_enabled()
-}
-
-/// Whether experimental Go workspace package support is enabled, via
-/// `futureFlags.experimentalGoWorkspaces` in the root turbo.json.
-pub(crate) fn go_enabled(future_flags: &turborepo_turbo_json::FutureFlags) -> bool {
-    RepositoryGraphFeatures::new(future_flags).go_enabled()
+/// Point a filter that matched no package at an ecosystem whose root this
+/// repository defines but this run has not enabled. Which ecosystems exist,
+/// where their root lives, and how their opt-in reads all travel with each
+/// ecosystem's declaration.
+fn disabled_ecosystem_error(
+    repo_root: &AbsoluteSystemPath,
+    future_flags: &turborepo_turbo_json::FutureFlags,
+    name: &str,
+) -> Option<Error> {
+    let enabled = Registry::from_flags(future_flags);
+    ecosystem_descriptors()
+        .iter()
+        .find(|descriptor| {
+            !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
+        })
+        .and_then(EcosystemDescriptor::disabled_package_help)
+        .map(|help| Error::PackageInDisabledEcosystem {
+            name: name.to_owned(),
+            help,
+        })
 }
 
 fn origins_match(url1: &str, url2: &str) -> bool {
@@ -2988,6 +3007,17 @@ fn apply_config_dirs_to_env(
     config_dirs: &turborepo_dirs::ConfigDirs,
 ) {
     for (key, value) in config_dirs.env_pairs() {
+        #[cfg(windows)]
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        env.insert(key.to_owned(), value.to_owned());
+    }
+}
+
+fn apply_probe_env_to_env(
+    env: &mut EnvironmentVariableMap,
+    probe_env: &turborepo_repository::toolchain::ProbeEnv,
+) {
+    for (key, value) in probe_env.vars() {
         #[cfg(windows)]
         env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
         env.insert(key.to_owned(), value.to_owned());
@@ -3238,7 +3268,7 @@ mod origins_match_tests {
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
         package_manager::PackageManager,
     };
-    use turborepo_run_opts::{ExecutionSelector, RunSelector};
+    use turborepo_run_opts::{Ambient, RunInvocation};
 
     use super::*;
 
@@ -3443,9 +3473,11 @@ mod origins_match_tests {
                     ..Default::default()
                 },
             )])))
-            .with_cargo()
-            .with_go()
-            .with_uv()
+            .with_bootstrap_registry(&Registry::new([
+                ToolchainId::RUST,
+                ToolchainId::GO,
+                ToolchainId::PYTHON,
+            ]))
             .build_lazy()
             .await
             .unwrap()
@@ -3483,6 +3515,7 @@ mod origins_match_tests {
                 &graph,
                 &scm,
                 &TurboJson::default(),
+                &builder.repo_files,
             )
             .unwrap();
             assert_eq!(
@@ -3552,16 +3585,15 @@ mod origins_match_tests {
     }
 
     fn affected_opts(repo_root: &AbsoluteSystemPathBuf, filters: &[&str]) -> Opts {
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let mut opts = Opts::new(
             repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = filters.iter().map(|filter| filter.to_string()).collect();
@@ -3575,8 +3607,8 @@ mod origins_match_tests {
                 color_config: ColorConfig::new(true),
                 opts: affected_opts(repo_root, filters),
                 version: "test",
-                api_auth: None,
                 managed_environment: None,
+                root_config: None,
             },
             None,
         )
@@ -3616,16 +3648,15 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -3680,13 +3711,11 @@ mod origins_match_tests {
             .create_with_contents("go 1.22\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector::default();
         let mut opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &RunInvocation::default(),
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["api".to_string()];
@@ -3704,12 +3733,13 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageMayBeGoModule { ref name } if name == "api"
+            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
             .to_string();
         assert!(hint.contains("experimentalGoWorkspaces"), "{hint}");
+        assert!(hint.contains("a go.work file"), "{hint}");
     }
 
     #[test]
@@ -3721,13 +3751,11 @@ mod origins_match_tests {
             .create_with_contents("[tool.uv.workspace]\nmembers = ['packages/*']\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector::default();
         let mut opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &RunInvocation::default(),
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["py-app".to_string()];
@@ -3745,12 +3773,13 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageMayBePythonPackage { ref name } if name == "py-app"
+            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")
             .to_string();
         assert!(hint.contains("experimentalPythonWorkspaces"), "{hint}");
+        assert!(hint.contains("a pyproject.toml"), "{hint}");
     }
 
     #[derive(Clone)]
@@ -3846,16 +3875,15 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         let builder = RunBuilder::new(
@@ -3864,8 +3892,8 @@ mod origins_match_tests {
                 color_config: ColorConfig::new(true),
                 opts,
                 version: "test",
-                api_auth: None,
                 managed_environment: None,
+                root_config: None,
             },
             None,
         )

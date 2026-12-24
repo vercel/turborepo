@@ -1,6 +1,5 @@
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_daemon::{DaemonConnectorError, DaemonError};
 use turborepo_engine::{BuilderError, GraphVisualizerError, ValidateError};
 use turborepo_repository::package_graph;
 use turborepo_run_opts::Error as OptsError;
@@ -37,8 +36,6 @@ pub enum Error {
     #[diagnostic(transparent)]
     PackageGraphBuilder(#[from] package_graph::builder::Error),
     #[error(transparent)]
-    DaemonConnector(#[from] DaemonConnectorError),
-    #[error(transparent)]
     Cache(#[from] turborepo_cache::CacheError),
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
@@ -55,8 +52,6 @@ pub enum Error {
     Visitor(#[from] VisitorError),
     #[error(transparent)]
     SignalHandler(#[from] turborepo_signals::listeners::Error),
-    #[error(transparent)]
-    Daemon(#[from] DaemonError),
     #[error(transparent)]
     UI(#[from] turborepo_ui::Error),
     #[error(transparent)]
@@ -75,8 +70,6 @@ pub enum Error {
     MissingRootWorkspace,
     #[error("Task Graph is missing an entry for a task being hashed")]
     MissingTaskGraphEntry,
-    #[error("Task Graph contains a cycle")]
-    TaskGraphCycle,
     #[error("File hash task did not complete")]
     FileHashTaskIncomplete,
     #[error("Internal dependency hash task did not complete")]
@@ -85,25 +78,10 @@ pub enum Error {
     GlobalFileHashTaskIncomplete,
     #[error("Affected range was not configured")]
     MissingAffectedRange,
+    /// A filter that matched no package in a repository that defines an
+    /// ecosystem's workspace root without enabling that ecosystem. `help` is
+    /// the ecosystem's own opt-in diagnostic.
     #[error("No package found with name '{name}' in workspace")]
-    #[diagnostic(help(
-        "This repository contains a Cargo workspace, but Cargo package support is not enabled. \
-         Rust crates become packages when `futureFlags.experimentalCargoWorkspaces` is set in the \
-         root turbo.json."
-    ))]
-    PackageMayBeCargoCrate { name: String },
-    #[error("No package found with name '{name}' in workspace")]
-    #[diagnostic(help(
-        "This repository contains a pyproject.toml, but Python package support is not enabled. uv \
-         workspace members become packages when `futureFlags.experimentalPythonWorkspaces` is set \
-         in the root turbo.json."
-    ))]
-    PackageMayBePythonPackage { name: String },
-    #[error("No package found with name '{name}' in workspace")]
-    #[diagnostic(help(
-        "This repository contains a go.work file, but Go workspace support is not enabled. Go \
-         modules become packages when `futureFlags.experimentalGoWorkspaces` is set in the root \
-         turbo.json."
-    ))]
-    PackageMayBeGoModule { name: String },
+    #[diagnostic(help("{help}"))]
+    PackageInDisabledEcosystem { name: String, help: String },
 }

@@ -5,12 +5,15 @@ edition = { workspace = true }
 license = "MIT"
 description = "Microfrontends configuration discovery and turbo.json integration for Turborepo"
 
+[package.metadata]
+concept = "Finds microfrontends configs in a workspace and adds their proxy tasks and ports."
+
 [lints]
 workspace = true
 
 [dependencies]
 itertools = { workspace = true }
-rayon = "1.7.0"
+rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }

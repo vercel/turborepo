@@ -1,8 +1,10 @@
+#![allow(clippy::disallowed_methods)]
+
 use tracing::error;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::TokenClient;
 use turborepo_secret::Credential;
-use turborepo_ui::{GREY, cprintln};
+use turborepo_style::{GREY, cprintln};
 
 use crate::{AuthPaths, AuthTokens, Error, LogoutOptions, Token};
 
@@ -165,7 +167,7 @@ mod tests {
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_api_client::Client;
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
     use turborepo_vercel_api::{
         Team, TeamsResponse, UserResponse, VerifiedSsoUser, token::ResponseTokenMetadata,
     };

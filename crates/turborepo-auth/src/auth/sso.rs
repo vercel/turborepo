@@ -5,9 +5,9 @@ use std::{
 };
 
 use tracing::warn;
-use turborepo_api_client::{Client, TokenClient};
+use turborepo_api_client::{Client, TokenClient, is_vercel_url};
 use turborepo_secret::Credential;
-use turborepo_ui::{ColorConfig, start_spinner};
+use turborepo_style::{ColorConfig, start_spinner};
 use url::Url;
 
 use super::login::{is_inactive_token_error, login_vercel_device_flow, valid_token_callback};
@@ -15,8 +15,8 @@ use crate::{
     Error, LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::TokenSet,
     error,
@@ -178,7 +178,7 @@ pub async fn sso_login<T: Client + TokenClient>(
     } = *options;
 
     let sso_team = sso_team.ok_or(Error::EmptySSOTeam)?;
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
     let remote_cache_hint =
         RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
@@ -190,11 +190,7 @@ pub async fn sso_login<T: Client + TokenClient>(
     // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = if token.is_saved_vercel() {
-                classify_existing_vercel_token(token.expose())?
-            } else {
-                ExistingTokenSource::Other
-            };
+            let token_source = classify_existing_vercel_token(token);
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -204,7 +200,7 @@ pub async fn sso_login<T: Client + TokenClient>(
             if is_vercel_login && should_attempt_vercel_token_refresh(token_source) {
                 match crate::auth::get_token_with_refresh_for_login().await {
                     Ok(Some(token_secret)) => {
-                        if classify_existing_vercel_token(token_secret.expose())?
+                        if classify_existing_vercel_token(&token_secret)
                             != ExistingTokenSource::LegacyAuth
                         {
                             match classify_existing_sso_token_with_recovery(
@@ -262,7 +258,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         } else if is_vercel_login {
             match crate::auth::get_token_with_refresh_for_login().await {
                 Ok(Some(token_secret)) => {
-                    if classify_existing_vercel_token(token_secret.expose())?
+                    if classify_existing_vercel_token(&token_secret)
                         != ExistingTokenSource::LegacyAuth
                     {
                         match classify_existing_sso_token_with_recovery(
@@ -314,6 +310,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         login_url_source,
         api_url_source,
         sso_team,
+        color_config,
         port,
     )
     .await?;
@@ -348,6 +345,7 @@ async fn sso_redirect<T: Client>(
     login_url_source: Option<turborepo_types::ConfigurationSource>,
     api_url_source: Option<turborepo_types::ConfigurationSource>,
     sso_team: &str,
+    color_config: &ColorConfig,
     port: u16,
 ) -> Result<String, Error> {
     let mut login_url =
@@ -381,7 +379,7 @@ async fn sso_redirect<T: Client>(
         .append_pair("state", &state);
 
     turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
-    let spinner = start_spinner("Waiting for your authorization...");
+    let spinner = start_spinner(color_config, "Waiting for your authorization...");
     let url = login_url.as_str();
 
     if !cfg!(test) && webbrowser::open(url).is_err() {
@@ -657,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sso_login_missing_team() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -680,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sso_login_with_existing_token() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -704,7 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_vercel_sso_rejects_untrusted_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::with_base_url("https://attacker.test/api");
 
         let options = LoginOptions {
@@ -732,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_sso_rejects_repo_controlled_login_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {

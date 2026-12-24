@@ -17,11 +17,14 @@ include = [
   "LICENSE-APACHE",
 ]
 
+[package.metadata]
+concept = "A lock file that records the process ID holding it."
+
 [lints]
 workspace = true
 
 [dependencies]
-libc = "0.2.40"
+libc = { workspace = true }
 log = "0.4.1"
 thiserror = { workspace = true }
 turbopath = { workspace = true }

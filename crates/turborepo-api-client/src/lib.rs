@@ -15,16 +15,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[cfg(feature = "rustls-tls")]
-use std::{io::Cursor, path::Path};
 
 pub use reqwest::Response;
 use reqwest::{Body, Method, RequestBuilder, StatusCode};
-#[cfg(feature = "rustls-tls")]
-use rustls_pemfile::{self, Item};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use turborepo_ci::{Vendor, is_ci};
+use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_secret::Credential;
 use turborepo_vercel_api::{
     APIError, ArtifactHeaders, CachingStatus, CachingStatusResponse, PreflightResponse, Team,
@@ -40,11 +37,14 @@ mod error;
 mod retry;
 mod shared_http_client;
 pub mod telemetry;
+mod vercel_url;
 pub use bytes::Bytes;
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
-#[cfg(feature = "rustls-tls")]
-use turborepo_tls as tls;
+pub use vercel_url::{
+    DEFAULT_API_URL, is_approved_vercel_destination, is_vercel_origin, is_vercel_url,
+    validate_credential_destination,
+};
 
 /// Reusable transports for generic requests and destination-restricted
 /// credentials.
@@ -92,23 +92,6 @@ impl std::ops::Deref for HttpClient {
     fn deref(&self) -> &Self::Target {
         &self.normal
     }
-}
-
-/// Only these exact HTTPS origins may receive automatically loaded Vercel
-/// credentials.
-pub fn is_approved_vercel_destination(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && matches!(url.host_str(), Some("vercel.com" | "api.vercel.com"))
-}
-
-pub fn validate_credential_destination(credential: &Credential, url: &Url) -> Result<()> {
-    if credential.is_saved_vercel() && !is_approved_vercel_destination(url) {
-        return Err(Error::SavedVercelCredentialDestination);
-    }
-    Ok(())
 }
 
 fn allows_authorization_header(allowed_headers: &str) -> bool {
@@ -315,11 +298,9 @@ impl Client for APIClient {
             .header("Content-Type", "application/json")
             .bearer_auth(token.expose());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -359,11 +340,9 @@ impl Client for APIClient {
             .query(&[("token", token.expose()), ("tokenName", token_name)])
             .header("User-Agent", self.user_agent.clone());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         let verification_response: VerificationResponse = response.json().await?;
 
@@ -443,13 +422,12 @@ impl APIClient {
             .bearer_auth(token.expose())
             .json(&serde_json::json!({ "hashes": hashes }));
         let request = Self::add_team_params(request, team_id, team_slug);
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
-        .await?
-        .into_response();
+        .await?;
         if response.status() == StatusCode::FORBIDDEN {
             return Err(Self::handle_403(response).await);
         }
@@ -495,13 +473,12 @@ impl CacheClient for APIClient {
             request_builder = request_builder.bearer_auth(token.expose());
         }
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
         .await?;
-        let response = response.into_response();
 
         match response.status() {
             StatusCode::FORBIDDEN => Err(Self::handle_403(response).await),
@@ -600,13 +577,12 @@ impl CacheClient for APIClient {
             request_builder = request_builder.header(ArtifactHeaders::DIRTY_HASH, dirty_hash);
         }
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Connection,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
-        .await?
-        .into_response();
+        .await?;
 
         if response.status() == StatusCode::FORBIDDEN {
             return Err(Self::handle_403(response).await);
@@ -634,13 +610,12 @@ impl CacheClient for APIClient {
 
         let request_builder = Self::add_team_params(request_builder, team_id, team_slug);
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
         .await?
-        .into_response()
         .error_for_status()?;
 
         Ok(response.json().await?)
@@ -743,167 +718,45 @@ impl APIClient {
         }
     }
 
-    /// Builds a shared HTTP client with optional connect timeout. This is
-    /// the single TLS initialization point — all consumers should share the
+    /// Builds a shared HTTP client that trusts the platform certificate
+    /// store, with an optional connect timeout. All consumers should share the
     /// resulting client.
     #[tracing::instrument(skip_all)]
     pub fn build_http_client(connect_timeout: Option<Duration>) -> Result<HttpClient> {
-        Self::build_http_client_with_native_roots(connect_timeout, true)
+        Self::build_http_client_with(Certificates::Platform, connect_timeout)
     }
 
-    /// Builds an HTTP client using only the bundled Mozilla CA bundle
-    /// (webpki-roots). This is instant (~0ms) because no system Keychain
-    /// access is needed. Sufficient for all standard HTTPS connections.
+    /// Builds an HTTP client that trusts the bundled Mozilla CA bundle
+    /// (webpki-roots) and the roots named by `SSL_CERT_FILE` and
+    /// `SSL_CERT_DIR`, without reading the system store. This is instant
+    /// (~0ms) because no system Keychain access is needed. Sufficient for all
+    /// standard HTTPS connections.
     #[tracing::instrument(skip_all)]
     pub fn build_http_client_webpki_only(connect_timeout: Option<Duration>) -> Result<HttpClient> {
-        Self::build_http_client_with_native_roots(connect_timeout, false)
+        Self::build_http_client_with(Certificates::Bundled, connect_timeout)
     }
 
-    fn build_http_client_with_native_roots(
+    /// Builds the pair of transports every request goes through: one that
+    /// follows redirects, and one that refuses them for saved Vercel
+    /// credentials.
+    fn build_http_client_with(
+        certificates: Certificates,
         connect_timeout: Option<Duration>,
-        #[allow(unused_variables)] native_roots: bool,
     ) -> Result<HttpClient> {
-        // Make sure rustls can verify P-521 certificate chains before we build
-        // any client. ring (rustls' default provider) cannot, which breaks
-        // remote caches sitting behind P-521 issuers. See `turborepo-tls`.
-        #[cfg(feature = "rustls-tls")]
-        tls::ensure_crypto_provider();
-
-        let build = |#[allow(unused_variables)] use_native: bool, redirects: bool| {
-            let mut builder = reqwest::Client::builder();
-            if !redirects {
-                builder = builder.redirect(reqwest::redirect::Policy::none());
+        let transport = |redirects| {
+            ClientConfig {
+                certificates,
+                redirects,
+                connect_timeout,
+                ..ClientConfig::default()
             }
-            #[cfg(feature = "rustls-tls")]
-            {
-                builder = builder
-                    .tls_built_in_webpki_certs(true)
-                    .tls_built_in_native_certs(use_native);
-                // When native certs are disabled (webpki-only fast path),
-                // manually load certificates from SSL_CERT_FILE / SSL_CERT_DIR
-                // so that custom CAs (e.g. corporate proxies, self-hosted
-                // caches) work even before the full native client is ready.
-                // This is pure file I/O — no macOS Keychain — so it stays fast.
-                if !use_native {
-                    builder = Self::add_env_certificates(builder);
-                }
-            }
-            if let Some(dur) = connect_timeout {
-                builder = builder.connect_timeout(dur);
-            }
-            builder.build()
+            .build()
+            .map_err(Error::TlsError)
         };
-
-        let build_pair = |use_native| {
-            Ok(HttpClient {
-                normal: build(use_native, true)?,
-                no_redirect: build(use_native, false)?,
-            })
-        };
-        match build_pair(native_roots) {
-            Ok(client) => Ok(client),
-            Err(e) if native_roots => {
-                // The system certificate store may be inaccessible (e.g.
-                // "Access is denied" on locked-down Windows machines).
-                // Fall back to the bundled Mozilla CA bundle which doesn't
-                // require any OS-level access.
-                tracing::warn!(
-                    "System certificate store is unavailable ({e}), using bundled certificates"
-                );
-                build_pair(false).map_err(Error::TlsError)
-            }
-            Err(e) => Err(Error::TlsError(e)),
-        }
-    }
-
-    /// Loads root certificates from `SSL_CERT_FILE` and `SSL_CERT_DIR`
-    /// environment variables into the given client builder.
-    #[cfg(feature = "rustls-tls")]
-    fn add_env_certificates(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        if let Ok(cert_file) = env::var("SSL_CERT_FILE") {
-            match std::fs::read(&cert_file) {
-                Ok(pem) if !pem.is_empty() => {
-                    builder =
-                        Self::append_certificates_from_bytes(builder, &pem, Path::new(&cert_file));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!("Failed to read SSL_CERT_FILE ({cert_file}): {e}");
-                }
-            }
-        }
-
-        if let Ok(cert_dir) = env::var("SSL_CERT_DIR")
-            && let Ok(entries) = std::fs::read_dir(&cert_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && let Ok(pem) = std::fs::read(&path)
-                    && !pem.is_empty()
-                {
-                    builder = Self::append_certificates_from_bytes(builder, &pem, path.as_path());
-                }
-            }
-        }
-
-        builder
-    }
-
-    #[cfg(feature = "rustls-tls")]
-    fn append_certificates_from_bytes(
-        mut builder: reqwest::ClientBuilder,
-        bytes: &[u8],
-        source: &Path,
-    ) -> reqwest::ClientBuilder {
-        let mut cursor = Cursor::new(bytes);
-        let mut added_any = false;
-        let mut saw_item = false;
-        for item in rustls_pemfile::read_all(&mut cursor) {
-            saw_item = true;
-            match item {
-                Ok(Item::X509Certificate(cert_der)) => {
-                    match reqwest::Certificate::from_der(&cert_der) {
-                        Ok(cert) => {
-                            builder = builder.add_root_certificate(cert);
-                            added_any = true;
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to parse DER certificate from {}: {e}",
-                                source.display()
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!(
-                        "Failed to parse certificates from {}: {e}",
-                        source.display()
-                    );
-                }
-            }
-        }
-
-        if added_any {
-            return builder;
-        }
-
-        if let Ok(cert) = reqwest::Certificate::from_pem(bytes) {
-            return builder.add_root_certificate(cert);
-        }
-
-        if let Ok(cert) = reqwest::Certificate::from_der(bytes) {
-            return builder.add_root_certificate(cert);
-        }
-
-        if saw_item {
-            tracing::debug!("No X509 certificates found in {}", source.display());
-        } else {
-            tracing::debug!("No certificates found in {}", source.display());
-        }
-        builder
+        Ok(HttpClient {
+            normal: transport(Redirects::Follow)?,
+            no_redirect: transport(Redirects::Refuse)?,
+        })
     }
 
     fn artifact_rate_limit(
@@ -1004,21 +857,8 @@ impl APIClient {
             .header("Access-Control-Request-Headers", request_headers)
             .bearer_auth(token.expose());
 
-        let response = match rate_limit {
-            Some(rate_limit) => {
-                retry::make_rate_limited_request(
-                    request_builder,
-                    retry::RetryStrategy::Timeout,
-                    rate_limit,
-                )
-                .await?
-            }
-            None => {
-                retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                    .await?
-            }
-        }
-        .into_response();
+        let response =
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, rate_limit).await?;
 
         let headers = response.headers();
         let location = if let Some(location) = headers.get("Location") {
@@ -1160,11 +1000,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .form(&[("token", token.expose())]);
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -1219,9 +1057,7 @@ impl APIClient {
             .header("Content-Type", "application/json");
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         match status {
             StatusCode::OK => Ok(response.json::<Response>().await?.metadata),
@@ -1244,11 +1080,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .bearer_auth(token.expose());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         let UserinfoResponse {
             sub,
@@ -1282,11 +1116,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .bearer_auth(token.expose())
             .header("Content-Type", "application/json");
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -1314,9 +1146,7 @@ impl APIClient {
             .form(&[("token", token.expose()), ("client_id", &client_id)]);
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(response_error(response, status));
@@ -1335,9 +1165,7 @@ impl APIClient {
             .header("Content-Type", "application/json");
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         match status {
             StatusCode::OK => Ok(()),
@@ -1466,37 +1294,6 @@ mod test {
         );
         received.assert_calls_async(1).await;
         Ok(())
-    }
-
-    #[test]
-    fn saved_vercel_destinations_are_exact_https_origins() {
-        for approved in [
-            "https://vercel.com/api",
-            "https://api.vercel.com/login",
-            "https://vercel.com:443/path",
-        ] {
-            assert!(
-                super::is_approved_vercel_destination(&Url::parse(approved).unwrap()),
-                "{approved}"
-            );
-        }
-        for rejected in [
-            "http://vercel.com/api",
-            "https://vercel.com:8443",
-            "https://foo.vercel.com",
-            "https://vercel.com.evil.test",
-            "https://vercel.com@evil.test",
-            "https://user@vercel.com",
-            "https://:password@api.vercel.com",
-            "https://vercel.com.",
-            "https://127.0.0.1",
-            "ftp://vercel.com",
-        ] {
-            assert!(
-                !super::is_approved_vercel_destination(&Url::parse(rejected).unwrap()),
-                "{rejected}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -1776,6 +1573,42 @@ mod test {
         assert_eq!(response.status(), StatusCode::OK);
         destination.assert_calls_async(1).await;
         redirect.assert_calls_async(6).await;
+        Ok(())
+    }
+
+    /// Both public constructors differ only in the roots they trust. One
+    /// factory builds every transport, so neither can drift on redirects.
+    #[tokio::test]
+    async fn both_client_constructors_get_the_same_redirect_policies() -> anyhow::Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let destination = server
+            .mock_async(|when, then| {
+                when.path("/redirected");
+                then.status(200);
+            })
+            .await;
+        let redirect = server
+            .mock_async(|when, then| {
+                when.path("/source");
+                then.status(307)
+                    .header("location", server.url("/redirected"));
+            })
+            .await;
+        for transport in [
+            APIClient::build_http_client(None)?,
+            APIClient::build_http_client_webpki_only(None)?,
+        ] {
+            let response = transport.normal.get(server.url("/source")).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = transport
+                .no_redirect
+                .get(server.url("/source"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        }
+        redirect.assert_calls_async(4).await;
+        destination.assert_calls_async(2).await;
         Ok(())
     }
 

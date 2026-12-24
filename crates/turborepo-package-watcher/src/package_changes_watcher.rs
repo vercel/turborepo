@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -23,11 +25,12 @@ use turborepo_repository::{
         ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
     },
     discovery::DiscoveryResponse,
+    global_deps::GlobalDepsMatcher,
     package_graph::{PackageGraph, PackageName, RepositoryDiscoverySnapshot, WorkspacePackage},
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
-use turborepo_turbo_json::{FutureFlags, RawTurboJson, TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
 use crate::repository_graph::RepositoryGraphFeatures;
 
@@ -71,7 +74,6 @@ impl PackageChangesWatcher {
         single_package: bool,
         allow_no_package_manager: bool,
         graph_features: RepositoryGraphFeatures,
-        future_flags: FutureFlags,
     ) -> Self {
         let (exit_tx, exit_rx) = oneshot::channel();
         let (package_change_events_tx, package_change_events_rx) =
@@ -88,7 +90,6 @@ impl PackageChangesWatcher {
             single_package,
             allow_no_package_manager,
             graph_features,
-            future_flags,
         );
 
         let _handle = tokio::spawn(subscriber.watch(exit_rx));
@@ -191,7 +192,6 @@ struct Subscriber {
     single_package: bool,
     allow_no_package_manager: bool,
     graph_features: RepositoryGraphFeatures,
-    future_flags: FutureFlags,
 }
 
 fn is_in_git_folder(path: &AnchoredSystemPath) -> bool {
@@ -339,6 +339,9 @@ enum FileChangeAction {
     /// trigger rediscovery as a safe fallback. Kept separate from
     /// `ConfigChanged` so callers can log at the appropriate severity.
     MapperFailed,
+    /// A global input that became a task input was deleted. The caller should
+    /// trigger rediscovery, which reruns the tasks that include the file.
+    GlobalInputDeleted,
     /// Files changed that map to specific packages (after gitignore
     /// and .git filtering, before watched-package filtering).
     /// The second field carries the filtered file set for task-level
@@ -362,6 +365,7 @@ fn classify_changed_files(
     custom_turbo_json_path: Option<&AbsoluteSystemPathBuf>,
     change_mapper: &ChangeMapper<'_, GlobalDepsPackageChangeMapper<'_>>,
     watch_spec: &WatchSpec,
+    global_inputs: &[String],
 ) -> FileChangeAction {
     let turbo_json_path = repo_root.join_component(CONFIG_FILE);
     let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
@@ -445,6 +449,27 @@ fn classify_changed_files(
         return FileChangeAction::NoRelevantChanges;
     }
 
+    // A global input that is also a task input is not a global dependency to
+    // the mapper above, so its change stays a partial event. The watch task
+    // filter drops paths that no longer exist before matching them against
+    // inputs, so a deletion would select no task at all.
+    if !global_inputs.is_empty() {
+        let matcher = GlobalDepsMatcher::new_ignoring_invalid(
+            global_inputs.iter().map(String::as_str),
+            |glob, error| {
+                tracing::warn!(%glob, %error, "invalid global dependency glob; ignoring");
+            },
+        );
+        let deleted_global_input = matcher.is_ok_and(|matcher| {
+            changed_files.iter().any(|path| {
+                matcher.is_match(path.clean().as_str()) && !repo_root.resolve(path).exists()
+            })
+        });
+        if deleted_global_input {
+            return FileChangeAction::GlobalInputDeleted;
+        }
+    }
+
     match change_mapper.changed_packages(changed_files.clone(), LockfileContents::Unchanged) {
         Ok(changes) => FileChangeAction::PackagesChanged(changes, changed_files),
         Err(err) => {
@@ -468,13 +493,21 @@ fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
 
 impl RepoState {
     fn get_change_mapper(&self) -> Option<ChangeMapper<'_, GlobalDepsPackageChangeMapper<'_>>> {
-        let Ok(package_change_mapper) = GlobalDepsPackageChangeMapper::new(
-            &self.pkg_dep_graph,
-            self.root_turbo_json
-                .iter()
-                .flat_map(|turbo| turbo.global_deps.iter())
-                .map(|s| s.as_str()),
-        ) else {
+        // With `watchUsingTaskInputs`, global inputs are each task's inputs, so
+        // a global input change must reach the task filter with its changed
+        // files rather than rediscovering every package.
+        let global_deps = self.root_turbo_json.iter().flat_map(|turbo| {
+            if turbo.future_flags.watch_using_task_inputs {
+                turbo.global_deps_for_hash()
+            } else {
+                turbo.global_deps.as_slice()
+            }
+            .iter()
+            .map(String::as_str)
+        });
+        let Ok(package_change_mapper) =
+            GlobalDepsPackageChangeMapper::new(&self.pkg_dep_graph, global_deps)
+        else {
             tracing::debug!("package change mapper not available, package watcher not available");
             return None;
         };
@@ -501,7 +534,6 @@ impl Subscriber {
         single_package: bool,
         allow_no_package_manager: bool,
         graph_features: RepositoryGraphFeatures,
-        future_flags: FutureFlags,
     ) -> Self {
         // Try to canonicalize the custom path to match what the file watcher reports
         let normalized_custom_path = custom_turbo_json_path.map(|path| {
@@ -556,7 +588,6 @@ impl Subscriber {
             single_package,
             allow_no_package_manager,
             graph_features,
-            future_flags,
         }
     }
 
@@ -584,12 +615,15 @@ impl Subscriber {
             }
         };
 
-        // TurboJsonReader overwrites parsed future flags with its supplied
-        // flags. Read the root config directly first to obtain this generation's
-        // flags, and reject invalid selected config rather than reuse an old plan.
-        let selected_config = match RawTurboJson::read(&self.repo_root, &config_path, true)
-            .and_then(|raw| raw.map(TurboJson::try_from).transpose())
-        {
+        // Read and validate the selected root config once per generation so
+        // graph discovery and the task loader reuse the same parsed value and
+        // reject invalid config rather than reusing an old plan.
+        let selected_root = match RootConfig::read(&self.repo_root, &config_path).and_then(|root| {
+            if let Some(root) = &root {
+                TurboJson::try_from(root)?;
+            }
+            Ok(root)
+        }) {
             Ok(config) => config,
             Err(error) => {
                 tracing::debug!(
@@ -599,14 +633,13 @@ impl Subscriber {
                 return None;
             }
         };
-        let (graph_features, future_flags) = match &selected_config {
-            Some(config) => (
-                RepositoryGraphFeatures::new(&config.future_flags),
-                config.future_flags,
-            ),
+        let graph_features = match &selected_root {
+            Some(config) => self
+                .graph_features
+                .with_future_flags(&config.future_flags()),
             // API callers and no-turbo fixtures can inject a registry without
             // authoring a config. Preserve that only while config is absent.
-            None => (self.graph_features.clone(), self.future_flags),
+            None => self.graph_features.clone(),
         };
         let pkg_dep_graph = initialize_package_graph(
             &self.repo_root,
@@ -626,7 +659,8 @@ impl Subscriber {
             );
         }
 
-        let reader = TurboJsonReader::new(self.repo_root.clone()).with_future_flags(future_flags);
+        let has_selected_config = selected_root.is_some();
+        let reader = TurboJsonReader::new(self.repo_root.clone()).with_root_config(selected_root);
         let root_turbo_json = if pkg_dep_graph.resolved_single_package(self.single_package) {
             let root_scripts = pkg_dep_graph
                 .package_task_context(&PackageName::Root)
@@ -655,7 +689,7 @@ impl Subscriber {
         .cloned();
         let root_turbo_json = match root_turbo_json {
             Ok(config) => Some(config),
-            Err(error) if selected_config.is_some() => {
+            Err(error) if has_selected_config => {
                 tracing::debug!(
                     ?error,
                     "selected turbo config unavailable to package watcher"
@@ -1112,6 +1146,18 @@ impl Subscriber {
                 // Classify using foundational change knowledge + active
                 // toolchain WatchSpecs (same source as rediscovery reinit).
                 let watch_spec = repo_state.pkg_dep_graph.active_watch_spec();
+                // `globalConfiguration` moves global inputs into each task's
+                // inputs, so these globs are the ones the task filter matches
+                // and the ones a deletion has to be rescued for.
+                let global_inputs = repo_state
+                    .root_turbo_json
+                    .as_ref()
+                    .filter(|turbo| {
+                        turbo.future_flags.global_configuration
+                            && turbo.future_flags.watch_using_task_inputs
+                    })
+                    .map(|turbo| turbo.global_deps.as_slice())
+                    .unwrap_or_default();
                 let action = classify_changed_files(
                     &trie,
                     &self.repo_root,
@@ -1119,6 +1165,7 @@ impl Subscriber {
                     self.custom_turbo_json_path.as_ref(),
                     &change_mapper,
                     &watch_spec,
+                    global_inputs,
                 );
                 tracing::debug!(?action, "classified file changes");
 
@@ -1132,6 +1179,11 @@ impl Subscriber {
                     }
                     FileChangeAction::MapperFailed => {
                         tracing::info!("Change mapper failed. Triggering rediscovery.");
+                        rediscover!(self, repo_state, change_mapper);
+                        continue;
+                    }
+                    FileChangeAction::GlobalInputDeleted => {
+                        tracing::info!("A global input was deleted. Triggering rediscovery.");
                         rediscover!(self, repo_state, change_mapper);
                         continue;
                     }
@@ -1344,7 +1396,6 @@ mod test {
             single_package,
             false,
             RepositoryGraphFeatures::new(&future_flags),
-            future_flags,
         )
     }
 
@@ -1763,6 +1814,23 @@ mod test {
             custom_turbo_json: Option<&AbsoluteSystemPathBuf>,
             watch_spec: WatchSpec,
         ) -> FileChangeAction {
+            self.classify_with_global_inputs(
+                trie,
+                gitignore_lines,
+                custom_turbo_json,
+                watch_spec,
+                &[],
+            )
+        }
+
+        fn classify_with_global_inputs(
+            &self,
+            trie: &Trie<String, ()>,
+            gitignore_lines: &[&str],
+            custom_turbo_json: Option<&AbsoluteSystemPathBuf>,
+            watch_spec: WatchSpec,
+            global_inputs: &[String],
+        ) -> FileChangeAction {
             let mapper =
                 GlobalDepsPackageChangeMapper::new(&self.pkg_graph, std::iter::empty::<&str>())
                     .unwrap();
@@ -1779,8 +1847,72 @@ mod test {
                 custom_turbo_json,
                 &change_mapper,
                 &watch_spec,
+                global_inputs,
             )
         }
+    }
+
+    #[tokio::test]
+    async fn classify_deleted_global_input_triggers_rediscovery() {
+        let f = ClassifyFixture::new().await;
+        let mut trie = Trie::new();
+        trie.insert(f.repo_root.join_component("config.txt").to_string(), ());
+
+        assert!(matches!(
+            f.classify_with_global_inputs(
+                &trie,
+                &["node_modules/"],
+                None,
+                WatchSpec::default(),
+                &["config.txt".to_string()],
+            ),
+            FileChangeAction::GlobalInputDeleted
+        ));
+    }
+
+    #[tokio::test]
+    async fn classify_existing_global_input_stays_a_partial_change() {
+        let f = ClassifyFixture::new().await;
+        f.repo_root
+            .join_component("config.txt")
+            .create_with_contents(b"v1")
+            .unwrap();
+        let mut trie = Trie::new();
+        trie.insert(f.repo_root.join_component("config.txt").to_string(), ());
+
+        assert!(matches!(
+            f.classify_with_global_inputs(
+                &trie,
+                &["node_modules/"],
+                None,
+                WatchSpec::default(),
+                &["config.txt".to_string()],
+            ),
+            FileChangeAction::PackagesChanged(..)
+        ));
+    }
+
+    #[tokio::test]
+    async fn classify_deleted_non_global_input_stays_a_partial_change() {
+        let f = ClassifyFixture::new().await;
+        let mut trie = Trie::new();
+        trie.insert(
+            f.repo_root
+                .join_components(&["packages", "a", "index.ts"])
+                .to_string(),
+            (),
+        );
+
+        assert!(matches!(
+            f.classify_with_global_inputs(
+                &trie,
+                &["node_modules/"],
+                None,
+                WatchSpec::default(),
+                &["config.txt".to_string()],
+            ),
+            FileChangeAction::PackagesChanged(..)
+        ));
     }
 
     #[test]
@@ -2372,12 +2504,6 @@ mod test {
             scm,
         ));
 
-        let future_flags = FutureFlags {
-            experimental_cargo_workspaces: graph_features.cargo_enabled(),
-            experimental_python_workspaces: graph_features.python_enabled(),
-            experimental_go_workspaces: graph_features.go_enabled(),
-            ..FutureFlags::default()
-        };
         let watcher = PackageChangesWatcher::new(
             repo_root.clone(),
             file_events,
@@ -2387,7 +2513,6 @@ mod test {
             single_package,
             allow_no_package_manager,
             graph_features,
-            future_flags,
         );
 
         TestWatcherHandle {
@@ -2916,6 +3041,7 @@ mod test {
             None,
             &change_mapper,
             &WatchSpec::default(),
+            &[],
         );
 
         match &action {

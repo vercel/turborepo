@@ -439,7 +439,8 @@ impl BerryLockfile {
             let dependencies = dependencies
                 .into_iter()
                 .map(|(name, range)| {
-                    let mut descriptor = Descriptor::new(&name, &range)?;
+                    let range = self.catalog_range(&name, &range)?.unwrap_or(&range);
+                    let mut descriptor = Descriptor::new(&name, range)?;
                     if descriptor.protocol().is_none()
                         && let Some(range) = self.resolver.get(&descriptor)
                     {
@@ -670,32 +671,6 @@ impl BerryLockfile {
             }
         }
 
-        for patch in patches.values() {
-            let patch_descriptors = reverse_lookup
-                .get(patch.as_ref())
-                .ok_or_else(|| Error::MissingDescriptorsForPatchLocator(patch.as_ref().clone()))?;
-
-            // For each patch descriptor we extract the primary descriptor that each patch
-            // descriptor targets and check if that descriptor is present in the
-            // pruned map and add it if it is present
-            for patch_descriptor in patch_descriptors {
-                let version = patch_descriptor.primary_version().ok_or_else(|| {
-                    Error::InvalidPatchDescriptor {
-                        descriptor: Box::new((*patch_descriptor).clone()),
-                        locator: Box::new(patch.as_ref().clone()),
-                    }
-                })?;
-                let primary_descriptor = Descriptor {
-                    ident: patch_descriptor.ident.clone(),
-                    range: version.into(),
-                };
-
-                if resolutions.contains_key(&primary_descriptor) {
-                    resolutions.insert((*patch_descriptor).clone(), Arc::clone(patch));
-                }
-            }
-        }
-
         // Package extension dependencies aren't recorded on the package they extend.
         // Match their descriptors against reachable peer requirements so merged
         // lockfile entries retain only the ranges Yarn will reconstruct. Yarn's
@@ -788,6 +763,34 @@ impl BerryLockfile {
             }
         }
 
+        // Runs after extensions, which can introduce the primary descriptor a patch
+        // applies to.
+        for patch in patches.values() {
+            let patch_descriptors = reverse_lookup
+                .get(patch.as_ref())
+                .ok_or_else(|| Error::MissingDescriptorsForPatchLocator(patch.as_ref().clone()))?;
+
+            // For each patch descriptor we extract the primary descriptor that each patch
+            // descriptor targets and check if that descriptor is present in the
+            // pruned map and add it if it is present
+            for patch_descriptor in patch_descriptors {
+                let version = patch_descriptor.primary_version().ok_or_else(|| {
+                    Error::InvalidPatchDescriptor {
+                        descriptor: Box::new((*patch_descriptor).clone()),
+                        locator: Box::new(patch.as_ref().clone()),
+                    }
+                })?;
+                let primary_descriptor = Descriptor {
+                    ident: patch_descriptor.ident.clone(),
+                    range: version.into(),
+                };
+
+                if resolutions.contains_key(&primary_descriptor) {
+                    resolutions.insert((*patch_descriptor).clone(), Arc::clone(patch));
+                }
+            }
+        }
+
         Ok(Self {
             data: self.data.clone(),
             resolutions,
@@ -806,34 +809,42 @@ impl BerryLockfile {
         })
     }
 
+    /// The version a `catalog:` reference stands for, or `None` when the range
+    /// names no catalog. Yarn records the resolved version in the lockfile, so
+    /// every range read from a manifest has to be translated before it is
+    /// matched against a lockfile entry.
+    fn catalog_range(&self, name: &str, range: &str) -> Result<Option<&str>, Error> {
+        if self.catalogs.is_empty() {
+            return Ok(None);
+        }
+        let Some(catalog_spec) = range.strip_prefix("catalog:") else {
+            return Ok(None);
+        };
+        // catalog: with no name uses the default catalog
+        let catalog_name = if catalog_spec.is_empty() {
+            "default"
+        } else {
+            catalog_spec
+        };
+
+        self.catalogs
+            .get(catalog_name)
+            .and_then(|catalog| catalog.get(name))
+            .map(|version| version.as_str())
+            .ok_or_else(|| Error::MissingCatalogEntry {
+                name: name.to_string(),
+                catalog: catalog_name.to_string(),
+            })
+            .map(Some)
+    }
+
     fn resolve_dependency(
         &self,
         locator: &Locator,
         name: &str,
         range: &str,
     ) -> Result<Descriptor<'static>, Error> {
-        // Handle catalog: protocol (Yarn 4+)
-        let resolved_range = if !self.catalogs.is_empty() && range.starts_with("catalog:") {
-            let catalog_spec = &range["catalog:".len()..];
-            // catalog: with no name uses the default catalog
-            let catalog_name = if catalog_spec.is_empty() {
-                "default"
-            } else {
-                catalog_spec
-            };
-
-            // Look up the version in the specified catalog
-            self.catalogs
-                .get(catalog_name)
-                .and_then(|catalog| catalog.get(name))
-                .map(|version| version.as_str())
-                .ok_or_else(|| Error::MissingCatalogEntry {
-                    name: name.to_string(),
-                    catalog: catalog_name.to_string(),
-                })?
-        } else {
-            range
-        };
+        let resolved_range = self.catalog_range(name, range)?.unwrap_or(range);
 
         let mut dependency = Descriptor::new(name, resolved_range)?;
         // If there's no protocol we attempt to find a known one
@@ -1552,6 +1563,61 @@ mod test {
     }
 
     #[test]
+    fn test_prune_resolves_catalog_in_project_package_extension() {
+        let yaml = r#"__metadata:
+  version: 10
+  cacheKey: 10c0
+
+"is-number@npm:7.0.0":
+  version: 7.0.0
+  resolution: "is-number@npm:7.0.0"
+  languageName: node
+  linkType: hard
+
+"kind-of@npm:6.0.3":
+  version: 6.0.3
+  resolution: "kind-of@npm:6.0.3"
+  languageName: node
+  linkType: hard
+
+"site@workspace:packages/site":
+  version: 0.0.0-use.local
+  resolution: "site@workspace:packages/site"
+  dependencies:
+    is-number: "npm:7.0.0"
+  languageName: unknown
+  linkType: soft
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+"#;
+
+        let mut catalog = Map::new();
+        catalog.insert("kind-of".to_string(), "6.0.3".to_string());
+        let manifest = BerryManifest::new([], Some(catalog), None).with_package_extensions([(
+            "is-number@7.0.0".to_string(),
+            [("kind-of".to_string(), "catalog:".to_string())],
+        )]);
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), Some(manifest)).unwrap();
+        let pruned = lockfile
+            .subgraph(
+                &["packages/site".to_string()],
+                &["is-number@npm:7.0.0".to_string()],
+            )
+            .unwrap();
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        assert!(
+            encoded.contains("\"kind-of@npm:6.0.3\""),
+            "catalog: in a package extension should keep the resolved dependency: {encoded}"
+        );
+    }
+
+    #[test]
     fn test_ambiguous_parameterless_dependency() {
         let yaml = r#"__metadata:
   version: 8
@@ -1839,6 +1905,96 @@ mod test {
             result.is_ok(),
             "subgraph should not panic or error: {:?}",
             result.err()
+        );
+    }
+
+    #[test]
+    fn test_prune_keeps_patch_descriptor_for_extension_dependency() {
+        // Regression test for https://github.com/vercel/turborepo/issues/15579
+        // A package extension injects a range whose patched descriptor is only
+        // reachable after the extension's dependencies are added, so checking
+        // patch descriptors first dropped `typescript@npm:^6` from the patch
+        // entry and the pruned install failed with YN0028.
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"@typescript/typescript6@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@typescript/typescript6@npm:6.0.1"
+  dependencies:
+    typescript: "npm:^6"
+  languageName: node
+  linkType: hard
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    is-number: "npm:7.0.0"
+    typescript: "npm:6.0.3"
+  languageName: unknown
+  linkType: soft
+
+"is-number@npm:7.0.0":
+  version: 7.0.0
+  resolution: "is-number@npm:7.0.0"
+  languageName: node
+  linkType: hard
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+
+"typescript@npm:6.0.3, typescript@npm:^6":
+  version: 6.0.3
+  resolution: "typescript@npm:6.0.3"
+  languageName: node
+  linkType: hard
+
+"typescript@patch:typescript@npm%3A6.0.3#optional!builtin<compat/typescript>, typescript@patch:typescript@npm%3A^6#optional!builtin<compat/typescript>":
+  version: 6.0.3
+  resolution: "typescript@patch:typescript@npm%3A6.0.3#optional!builtin<compat/typescript>::version=6.0.3"
+  languageName: node
+  linkType: hard
+"#;
+
+        let manifest = BerryManifest::new(Vec::new(), None, None).with_package_extensions([(
+            "is-number@^7.0.0".to_string(),
+            HashMap::from([(
+                "@typescript/typescript6".to_string(),
+                "npm:6.0.1".to_string(),
+            )]),
+        )]);
+        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
+        let lockfile = BerryLockfile::new(data, Some(manifest)).unwrap();
+
+        // `is-number`'s extension dependency is not in the closure the pruner is
+        // handed, so `typescript@npm:^6` only arrives with the extension.
+        let pruned = lockfile
+            .subgraph(
+                &["packages/app".to_string()],
+                &[
+                    "is-number@npm:7.0.0".to_string(),
+                    "typescript@npm:6.0.3".to_string(),
+                ],
+            )
+            .expect("pruning a workspace with an extension dependency should succeed");
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        let patch_key = encoded
+            .lines()
+            .find(|line| line.starts_with("\"typescript@patch:"))
+            .unwrap_or_else(|| panic!("pruned lockfile should keep the patch entry: {encoded}"));
+        assert!(
+            patch_key.contains("typescript@patch:typescript@npm%3A6.0.3"),
+            "patch entry should keep the descriptor the workspace reached: {encoded}"
+        );
+        assert!(
+            patch_key.contains("typescript@patch:typescript@npm%3A^6"),
+            "patch entry should keep the descriptor for the range the extension added: {encoded}"
         );
     }
 

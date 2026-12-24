@@ -10,7 +10,6 @@
 //! Setup prefers compatible host tools and provisions the others. Once setup
 //! records a host tool, managed runs require that exact tool until setup runs
 //! again.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -162,6 +161,7 @@ impl HostToolSet {
 
     /// Parse `TURBO_SETUP_HOST_TOOLS` from the current process environment.
     /// Unset or empty preserves 100% of existing managed behavior.
+    #[allow(clippy::disallowed_methods)]
     pub fn from_env() -> Result<Self, Error> {
         match std::env::var_os(HOST_TOOLS_ENV) {
             None => Ok(Self::empty()),
@@ -218,6 +218,7 @@ pub struct HostToolConfig {
 }
 
 impl HostToolConfig {
+    #[allow(clippy::disallowed_methods)]
     pub fn from_env() -> Result<Self, Error> {
         Ok(Self {
             requested: HostToolSet::from_env()?,

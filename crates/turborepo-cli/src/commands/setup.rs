@@ -12,8 +12,8 @@ use turborepo_setup::{
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
+use turborepo_style::ColorConfig;
 use turborepo_turbo_json::ToolPolicy;
-use turborepo_ui::ColorConfig;
 
 use crate::cli::{Args, SetupArgs};
 
@@ -754,7 +754,7 @@ pub fn setup_for_tests(
         .map(std::ffi::OsString::from)
         .chain([invocation.as_os_str().to_owned()])
         .collect();
-    let args = Args::parse_args(words)?;
+    let args = Args::parse_args(words).map_err(|error| error.to_string())?;
     let Some(crate::cli::Command::Setup { setup_args }) = &args.command else {
         unreachable!("the words select setup");
     };

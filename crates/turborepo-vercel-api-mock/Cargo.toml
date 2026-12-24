@@ -6,13 +6,16 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Test server that imitates the Vercel and Remote Cache API."
+
 [lints]
 workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
-futures-util = "0.3.31"
+futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

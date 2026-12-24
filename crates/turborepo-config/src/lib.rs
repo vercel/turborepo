@@ -1,7 +1,8 @@
-//! turborepo-config: Configuration loading and merging for Turborepo
+//! turborepo-config: Configuration resolution and merging for Turborepo
 //!
-//! This crate handles loading configuration from multiple sources:
-//! - turbo.json files
+//! This crate resolves each setting from multiple sources, with the root
+//! `turbo.json` (read and parsed by `turborepo-turbo-json`) as the
+//! lowest-priority source:
 //! - Global config files (~/.turbo/config.json)
 //! - Local config files (.turbo/config.json)
 //! - Environment variables
@@ -20,7 +21,6 @@
 // Structured config errors are returned throughout configuration resolution;
 // Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
 #![allow(clippy::result_large_err)]
-
 mod env;
 mod experimental_otel;
 mod file;
@@ -42,7 +42,7 @@ use override_env::OverrideEnvVars;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
-use turbo_json::TurboJsonReader;
+use turbo_json::{configuration_options_from_root, load_root_config};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_cache::CacheConfig;
 use turborepo_repository::{
@@ -50,7 +50,7 @@ use turborepo_repository::{
     package_graph::PackageName,
 };
 use turborepo_scm::WorktreeInfo;
-use turborepo_secret::Credential;
+use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_turbo_json::{FutureFlags, RootConfig};
 /// Configuration file names, shared with the loader.
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
@@ -132,7 +132,7 @@ impl<'de> Deserialize<'de> for LogFileConfig {
 }
 
 // Re-export default constants for tests and external use
-pub const DEFAULT_API_URL: &str = "https://vercel.com/api";
+pub const DEFAULT_API_URL: &str = turborepo_api_client::DEFAULT_API_URL;
 pub const DEFAULT_LOGIN_URL: &str = "https://vercel.com";
 pub const DEFAULT_TIMEOUT: u64 = 30;
 pub const DEFAULT_UPLOAD_TIMEOUT: u64 = 60;
@@ -484,7 +484,8 @@ impl ConfigurationOptions {
     }
 
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token.map(Credential::from);
+        self.token = token
+            .map(|token| Credential::from(token).with_origin(CredentialOrigin::Flag("--token")));
         self
     }
 
@@ -764,6 +765,7 @@ impl ResolvedConfigurationOptions for &ConfigurationOptions {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn get_lowercased_env_vars() -> HashMap<OsString, OsString> {
     std::env::vars_os()
         .map(|(k, v)| (k.to_ascii_lowercase(), v))
@@ -781,7 +783,8 @@ impl TurborepoConfigBuilder {
     }
 
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.override_config.token = token.map(Credential::from);
+        self.override_config.token = token
+            .map(|token| Credential::from(token).with_origin(CredentialOrigin::Flag("--token")));
         self
     }
 
@@ -860,7 +863,6 @@ impl TurborepoConfigBuilder {
         //
         // See `test_experimental_observability_otel_precedence` for coverage.
 
-        let turbo_json = TurboJsonReader::new(&self.repo_root);
         let global_config_file = match &file_inputs {
             Some(inputs) => ConfigFile::from_path(inputs.global_config_path.clone()),
             None => ConfigFile::global_config(self.global_config_path.clone())?,
@@ -910,8 +912,8 @@ impl TurborepoConfigBuilder {
         // `--root-turbo-json` flag or `TURBO_ROOT_TURBO_JSON` environment
         // variable is honored before the file is read. Load the root config
         // once and derive the settings from that loaded value.
-        let root_config = turbo_json.load_root_config(&config)?;
-        let turbo_options = TurboJsonReader::configuration_options_from_root(root_config.as_ref())?;
+        let root_config = load_root_config(&self.repo_root, &config)?;
+        let turbo_options = configuration_options_from_root(root_config.as_ref())?;
         config.merge(turbo_options.with_url_sources(ConfigurationSource::TurboJson));
 
         config.merge(global_auth.get_configuration_options(&config)?);
@@ -1667,7 +1669,7 @@ mod test {
     #[test_case::test_case("env_vercel")]
     #[test_case::test_case("default_vercel")]
     fn coexisting_credentials_follow_source_precedence(url_source: &str) {
-        use turborepo_secret::Credential;
+        use turborepo_secret::{Credential, CredentialOrigin};
 
         const CUSTOM: &str = "http://127.0.0.1:9099";
         for stores in [
@@ -1779,18 +1781,44 @@ mod test {
                     .unwrap();
                 let config = builder.build_with_inputs(environment, inputs).unwrap();
                 assert_eq!(config.api_url(), api, "{url_source}");
-                let expected = if explicit_token != "none" {
-                    Credential::from(format!("explicit-{explicit_token}"))
-                } else if matches!(stores, "generic_only" | "generic_legacy") {
-                    Credential::from("generic-global")
-                } else if matches!(stores, "both" | "auth_only") {
-                    Credential::saved_vercel("dedicated-vercel".into())
-                } else {
-                    Credential::saved_vercel("legacy-vercel".into())
+                let (expected, expected_origin) = match explicit_token {
+                    "cli" => (
+                        Credential::from("explicit-cli"),
+                        CredentialOrigin::Flag("--token"),
+                    ),
+                    "env" => (
+                        Credential::from("explicit-env"),
+                        CredentialOrigin::EnvironmentVariable("TURBO_TOKEN"),
+                    ),
+                    "vercel_env" => (
+                        Credential::from("explicit-vercel_env"),
+                        CredentialOrigin::EnvironmentVariable("VERCEL_ARTIFACTS_TOKEN"),
+                    ),
+                    "local" => (
+                        Credential::from("explicit-local"),
+                        CredentialOrigin::LocalConfigFile,
+                    ),
+                    _ if matches!(stores, "generic_only" | "generic_legacy") => (
+                        Credential::from("generic-global"),
+                        CredentialOrigin::TurboConfigFile,
+                    ),
+                    _ if matches!(stores, "both" | "auth_only") => (
+                        Credential::saved_vercel("dedicated-vercel".into()),
+                        CredentialOrigin::TurboAuthFile,
+                    ),
+                    _ => (
+                        Credential::saved_vercel("legacy-vercel".into()),
+                        CredentialOrigin::LegacyVercelAuthFile,
+                    ),
                 };
                 assert_eq!(
                     config.credential(),
                     Some(&expected),
+                    "{url_source}, {stores}, {explicit_token}"
+                );
+                assert_eq!(
+                    config.credential().unwrap().origin(),
+                    expected_origin,
                     "{url_source}, {stores}, {explicit_token}"
                 );
                 assert_eq!(config.team_id(), Some("team_existing"));
@@ -1985,6 +2013,12 @@ mod test {
             .build_with_inputs(HashMap::new(), inputs.clone())
             .unwrap();
         assert!(!with_custom_api.vercel_dpop_login_detected());
+
+        let with_userinfo_vercel_api = TurborepoConfigBuilder::new(&repo)
+            .with_api_url(Some("https://token@vercel.com/api".into()))
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(!with_userinfo_vercel_api.vercel_dpop_login_detected());
 
         let with_env_token = TurborepoConfigBuilder::new(&repo)
             .build_with_inputs(

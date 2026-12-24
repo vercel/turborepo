@@ -1,4 +1,4 @@
-use turborepo_ui::{BOLD, CYAN, ColorConfig};
+use turborepo_style::{BOLD, CYAN, ColorConfig};
 
 /// How a completed login tells the user to connect this repository's Remote
 /// Cache.
@@ -70,7 +70,7 @@ fn authorized_message(user: &str, color_config: &ColorConfig, hint: RemoteCacheH
 
 #[cfg(test)]
 mod tests {
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
 
     use super::*;
 

@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Package-level change detection for Turborepo repositories"
 
+[package.metadata]
+concept = "Turns file events into \"this package changed\"."
+
 [lints]
 workspace = true
 
@@ -23,6 +26,6 @@ turborepo-scm = { workspace = true }
 turborepo-turbo-json = { workspace = true }
 
 [dev-dependencies]
-ignore = "0.4.24"
+ignore = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

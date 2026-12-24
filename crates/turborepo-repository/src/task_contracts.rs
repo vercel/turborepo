@@ -47,16 +47,6 @@ impl TaskEnvironmentRequirement {
     }
 }
 
-/// A public `command` map key supported by this scope's native command model.
-/// This is explicit behavior, separate from open-ended ecosystem provenance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CommandMapTarget {
-    JavaScript,
-    Rust,
-    Python,
-    Go,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrunePackageMode {
     JavaScript,
@@ -74,18 +64,6 @@ pub enum DependencySourceInputs {
     Include,
     /// Authoritatively exclude this scope from dependent source inputs.
     Exclude,
-}
-
-impl CommandMapTarget {
-    fn matches(self, key: &str) -> bool {
-        matches!(
-            (self, key),
-            (Self::JavaScript, "javascript")
-                | (Self::Rust, "rust")
-                | (Self::Python, "python")
-                | (Self::Go, "go")
-        )
-    }
 }
 
 #[doc(hidden)]
@@ -165,7 +143,12 @@ pub struct ScopeTaskContract {
     environment: Option<TaskEnvironmentRequirement>,
     /// Ecosystem provenance when the observation came from a known producer.
     toolchain: Option<ToolchainId>,
-    command_map_target: Option<CommandMapTarget>,
+    /// The `command` map key this scope's tasks resolve, if any.
+    ///
+    /// A key is a canonical toolchain id, stored as a string so a new
+    /// ecosystem adds no core variant. Scope provenance and this key stay
+    /// independent, so setting it is an explicit part of a scope's contract.
+    command_map_key: Option<Cow<'static, str>>,
     entrypoint_domain: Option<TaskEntrypointDomain>,
     prune_package_mode: Option<PrunePackageMode>,
     dependency_source_inputs: DependencySourceInputs,
@@ -183,7 +166,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment: None,
             toolchain: Some(ToolchainId::JAVASCRIPT),
-            command_map_target: Some(CommandMapTarget::JavaScript),
+            command_map_key: Some(ToolchainId::JAVASCRIPT.into_command_map_key()),
             entrypoint_domain: None,
             prune_package_mode: Some(PrunePackageMode::JavaScript),
             dependency_source_inputs: DependencySourceInputs::Exclude,
@@ -201,7 +184,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment: None,
             toolchain: None,
-            command_map_target: None,
+            command_map_key: None,
             entrypoint_domain: None,
             prune_package_mode: None,
             dependency_source_inputs: DependencySourceInputs::Unknown,
@@ -213,6 +196,9 @@ impl ScopeTaskContract {
     }
 
     /// Dynamic derived contract backed by an ecosystem's [`TaskContract`].
+    ///
+    /// Declares no `command` map key: an ecosystem that resolves per-toolchain
+    /// `command` defaults names its key with [`Self::with_command_map_key`].
     pub fn dynamic(
         toolchain: ToolchainId,
         environment: Option<TaskEnvironmentRequirement>,
@@ -224,7 +210,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment,
             toolchain: Some(toolchain),
-            command_map_target: None,
+            command_map_key: None,
             entrypoint_domain: None,
             prune_package_mode: Some(PrunePackageMode::NativeCopy),
             dependency_source_inputs,
@@ -241,6 +227,8 @@ impl ScopeTaskContract {
     }
 
     /// Static derived contract for simple native producers and tests.
+    ///
+    /// Declares no `command` map key.
     pub fn derived(
         toolchain: ToolchainId,
         environment: Option<TaskEnvironmentRequirement>,
@@ -252,7 +240,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment,
             toolchain: Some(toolchain),
-            command_map_target: None,
+            command_map_key: None,
             entrypoint_domain: None,
             prune_package_mode: Some(PrunePackageMode::NativeCopy),
             dependency_source_inputs: DependencySourceInputs::Unknown,
@@ -316,8 +304,9 @@ impl ScopeTaskContract {
         self.toolchain.as_ref()
     }
 
-    pub fn with_command_map_target(mut self, target: CommandMapTarget) -> Self {
-        self.command_map_target = Some(target);
+    /// Declares the `command` map key this scope's tasks resolve.
+    pub fn with_command_map_key(mut self, key: impl Into<Cow<'static, str>>) -> Self {
+        self.command_map_key = Some(key.into());
         self
     }
 
@@ -326,16 +315,20 @@ impl ScopeTaskContract {
         self
     }
 
-    /// The `command` map key this scope's toolchain resolves, if any.
-    pub fn command_map_target(&self) -> Option<CommandMapTarget> {
-        self.command_map_target
+    /// The `command` map key this scope resolves, if any.
+    pub fn command_map_key(&self) -> Option<&str> {
+        self.command_map_key.as_deref()
     }
 
+    /// The argv this scope resolves from a per-toolchain `command` map.
+    ///
+    /// Entries arrive with their keys already canonicalized, so the scope's
+    /// key matches exactly one of them or none.
     pub fn command_map_argv(&self, entries: &[(String, Vec<String>)]) -> Option<Vec<String>> {
-        let target = self.command_map_target?;
+        let key = self.command_map_key()?;
         entries
             .iter()
-            .find(|(key, _)| target.matches(key))
+            .find(|(entry_key, _)| entry_key == key)
             .map(|(_, argv)| argv.clone())
     }
 
@@ -470,6 +463,7 @@ mod tests {
         assert_eq!(contract.defaults().cache, None);
         assert!(contract.env_vars().is_empty());
         assert_eq!(contract.toolchain(), Some(&ToolchainId::JAVASCRIPT));
+        assert_eq!(contract.command_map_key(), Some("javascript"));
         assert_eq!(
             contract.command_map_argv(&[("javascript".into(), vec!["node".into()])]),
             Some(vec!["node".into()])
@@ -484,14 +478,46 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
         )
-        .with_command_map_target(CommandMapTarget::Rust);
+        .with_command_map_key(ToolchainId::RUST.into_command_map_key());
 
+        assert_eq!(contract.command_map_key(), Some("rust"));
         assert_eq!(
             contract.command_map_argv(&[
                 ("javascript".into(), vec!["node".into()]),
                 ("rust".into(), vec!["cargo".into()]),
             ]),
             Some(vec!["cargo".into()])
+        );
+    }
+
+    #[test]
+    fn command_map_key_matches_canonical_keys_only() {
+        let entries = [
+            ("javascript".to_string(), vec!["node".to_string()]),
+            ("rust".to_string(), vec!["cargo".to_string()]),
+        ];
+
+        // Provenance does not imply a key: a scope that names no key resolves
+        // no per-toolchain command, whichever toolchain it came from.
+        assert_eq!(
+            ScopeTaskContract::derived(ToolchainId::RUST, None, BTreeMap::new(), BTreeMap::new(),)
+                .command_map_argv(&entries),
+            None
+        );
+
+        // turbo.json canonicalizes `command` map keys before a contract sees
+        // them, so an alias the contract stores itself matches nothing.
+        assert_eq!(
+            ScopeTaskContract::empty()
+                .with_command_map_key("cargo")
+                .command_map_argv(&entries),
+            None
+        );
+        assert_eq!(
+            ScopeTaskContract::empty()
+                .with_command_map_key("rust")
+                .command_map_argv(&entries),
+            Some(vec!["cargo".to_string()])
         );
     }
 
@@ -693,7 +719,7 @@ mod tests {
                 ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
             },
             package_graph::{PackageGraphBuilder, PackageName, PackageNode},
-            package_json::{DependencyKind, PackageJson},
+            package_json::DependencyKind,
             relationships::Relationship,
             toolchain::{
                 DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -740,7 +766,6 @@ mod tests {
 
                     let app = DiscoveredPackage::package(
                         Some("gleam-app".to_string()),
-                        PackageJson::default(),
                         self.root.join_components(&["apps", "app", "gleam.toml"]),
                     )
                     .with_native_relationships(vec![Relationship::internal(
@@ -750,7 +775,6 @@ mod tests {
                     .with_task_contract(app_contract);
                     let lib = DiscoveredPackage::package(
                         Some("gleam-lib".to_string()),
-                        PackageJson::default(),
                         self.root
                             .join_components(&["packages", "lib", "gleam.toml"]),
                     )

@@ -1,4 +1,4 @@
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     Error, Event, TaskResult,
@@ -10,11 +10,13 @@ use crate::sender::{TaskSender, UISender};
 #[derive(Debug, Clone)]
 pub struct TuiSender {
     primary: mpsc::UnboundedSender<Event>,
+    pane_size: watch::Receiver<Option<PaneSize>>,
 }
 
 /// Struct for receiving app events
 pub struct AppReceiver {
     primary: mpsc::UnboundedReceiver<Event>,
+    pane_size: watch::Sender<Option<PaneSize>>,
 }
 
 impl TuiSender {
@@ -24,7 +26,17 @@ impl TuiSender {
     /// AppReceiver should be passed to `crate::tui::run_app`
     pub fn new() -> (Self, AppReceiver) {
         let (primary, receiver) = mpsc::unbounded_channel();
-        (Self { primary }, AppReceiver { primary: receiver })
+        let (pane_size_tx, pane_size_rx) = watch::channel(None);
+        (
+            Self {
+                primary,
+                pane_size: pane_size_rx,
+            },
+            AppReceiver {
+                primary: receiver,
+                pane_size: pane_size_tx,
+            },
+        )
     }
 }
 
@@ -33,7 +45,10 @@ impl TuiSender {
     /// without spawning a tick task.
     #[cfg(test)]
     pub(crate) fn new_for_test(sender: mpsc::UnboundedSender<Event>) -> Self {
-        Self { primary: sender }
+        Self {
+            primary: sender,
+            pane_size: watch::channel(None).1,
+        }
     }
 
     pub fn log_event(&self, event: turborepo_log::LogEvent) {
@@ -141,6 +156,10 @@ impl TuiSender {
         // Wait for callback to be sent
         callback_rx.await.ok()
     }
+
+    pub fn subscribe_pane_size(&self) -> watch::Receiver<Option<PaneSize>> {
+        self.pane_size.clone()
+    }
 }
 
 impl AppReceiver {
@@ -152,5 +171,16 @@ impl AppReceiver {
     /// the deadline.
     pub async fn recv(&mut self) -> Option<Event> {
         self.primary.recv().await
+    }
+
+    pub(super) fn publish_pane_size(&self, size: PaneSize) {
+        self.pane_size.send_if_modified(|current| {
+            if *current == Some(size) {
+                false
+            } else {
+                *current = Some(size);
+                true
+            }
+        });
     }
 }

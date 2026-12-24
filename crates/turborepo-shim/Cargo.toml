@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Shim for invoking the correct turbo binary version in Turborepo"
 
+[package.metadata]
+concept = "The choice of which `turbo` binary runs an invocation, and the hand-off."
+
 [lints]
 workspace = true
 
@@ -15,7 +18,6 @@ turbopath = { workspace = true }
 turborepo-dirs = { path = "../turborepo-dirs" }
 turborepo-platform = { workspace = true }
 turborepo-repository = { workspace = true }
-turborepo-ui = { workspace = true }
 
 # Error handling
 miette = { workspace = true }
@@ -31,7 +33,7 @@ serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 
 # Path utilities
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 dunce = { workspace = true }
 
 # Process management
@@ -41,10 +43,11 @@ which = { workspace = true }
 itertools = { workspace = true }
 
 # Display
-const_format = "0.2.32"
+const_format = { workspace = true }
+turborepo-style = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 crossterm = "0.27"

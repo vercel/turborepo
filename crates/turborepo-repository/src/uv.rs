@@ -36,6 +36,7 @@
 //!
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalPythonWorkspaces`.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -53,19 +54,21 @@ use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        PackageResolution, ResolutionCompleteness,
+        ExternalResolutionDomainId, PackageResolution, PackageResolutionChange,
+        ResolutionCompleteness,
     },
-    package_json::PackageJson,
-    prune_knowledge::{PruneDomain, PrunePlan},
+    package_graph::ChangedPackagesError,
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::{DependencyKind, Relationship},
+    resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
-        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
-        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
-        ToolchainId, WorkspaceRoot,
+        DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
+        RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 
@@ -74,6 +77,13 @@ pub const PYPROJECT_TOML: &str = "pyproject.toml";
 
 /// The conventional file name for a uv lockfile.
 pub const UV_LOCK: &str = "uv.lock";
+
+/// External resolution domain for uv lockfile data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("python");
+
+/// Native prune domain for Python (uv) workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("python");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -2194,11 +2204,9 @@ impl UvTaskContract {
             )),
             Arc::new(self),
         )
-        .with_command_map_target(CommandMapTarget::Python)
+        .with_command_map_key(ToolchainId::PYTHON.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("uv"))
-        .with_prune_package_mode(PrunePackageMode::NativeDomain(
-            crate::prune_knowledge::PYTHON_PRUNE_DOMAIN.clone(),
-        ))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
     }
 }
 
@@ -2455,15 +2463,6 @@ fn identity_stdout(mut command: Command, probe: &str) -> Result<String, String> 
         .ok_or_else(|| format!("{probe} returned no output"))
 }
 
-static MANAGED_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// The managed bin directory that managed `turbo run` authorized from the
-/// trusted setup record. Its uv is the only in-repository uv whose identity is
-/// accepted; repository content can never select it. Set once per process.
-pub fn trust_managed_bin(bin: std::path::PathBuf) {
-    let _ = MANAGED_BIN.set(bin);
-}
-
 /// A uv inside the repository could be repository content, so its identity is
 /// never trusted, unless it is exactly the managed uv.
 fn trusted_uv(
@@ -2480,10 +2479,16 @@ fn trusted_uv(
 /// Resolve the exact uv frontend and Python interpreter selected for this
 /// workspace. Discovery remains available without either binary, but native
 /// command tasks stay uncached until both identities can be proven.
-fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIdentity, String> {
-    let uv = which::which("uv").map_err(|error| format!("unable to find uv: {error}"))?;
-    trusted_uv(&uv, repo_root, MANAGED_BIN.get().map(|bin| bin.as_path()))?;
+fn toolchain_identities(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<UvToolchainIdentity, String> {
+    let uv = probe_env
+        .which("uv", repo_root.as_std_path())
+        .map_err(|error| format!("unable to find uv: {error}"))?;
+    trusted_uv(&uv, repo_root, probe_env.trusted_bin())?;
     let mut uv_version = Command::new(&uv);
+    probe_env.apply_to(&mut uv_version);
     uv_version
         .arg("--version")
         .current_dir(repo_root.as_std_path());
@@ -2497,6 +2502,7 @@ fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIde
     let uv_identity = uv_version_output;
 
     let mut python = Command::new(&uv);
+    probe_env.apply_to(&mut python);
     python
         .args(["python", "find", "--resolve-links", "--no-python-downloads"])
         .current_dir(repo_root.as_std_path());
@@ -2505,6 +2511,7 @@ fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIde
         .ok_or_else(|| "unable to identify host compatibility".to_string())?;
 
     let mut python_version = Command::new(&python_path);
+    probe_env.apply_to(&mut python_version);
     python_version
         .args(["--version"])
         .current_dir(repo_root.as_std_path());
@@ -2568,8 +2575,12 @@ struct UvMetadataArtifact {
     hashes: BTreeMap<String, String>,
 }
 
-fn workspace_metadata(repo_root: &AbsoluteSystemPath) -> Result<UvWorkspaceMetadata, Error> {
-    let output = Command::new("uv")
+fn workspace_metadata(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<UvWorkspaceMetadata, Error> {
+    let output = probe_env
+        .command("uv", repo_root.as_std_path())
         .args([
             "workspace",
             "metadata",
@@ -2598,7 +2609,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
     if !root_manifest.has_workspace() {
         return Ok(empty_workspace(name));
     }
-    let metadata = workspace_metadata(repo_root)?;
+    let metadata = workspace_metadata(repo_root, &ProbeEnv::default())?;
     discover_workspace_from_metadata(repo_root, &metadata)
 }
 
@@ -2871,7 +2882,7 @@ impl UvPruneKnowledge {
                 source,
             })?;
         Ok(Self {
-            domain: crate::prune_knowledge::PYTHON_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             lockfile,
             root_manifest,
             package_directories,
@@ -3011,16 +3022,18 @@ const PRUNE_COPY_PATHS: [&str; 14] = [
 fn uv_change_observation(
     repo_root: &AbsoluteSystemPath,
     package_directories: &[String],
+    probe_env: &ProbeEnv,
 ) -> ChangeObservation {
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(PYPROJECT_TOML)
-        .with_resolution_path(UV_LOCK)
-        .with_resolution_path(".python-version")
-        .with_resolution_path("uv.toml")
+        .with_resolution_file(UV_LOCK, RESOLUTION_DOMAIN.clone())
+        .with_resolution_file(".python-version", RESOLUTION_DOMAIN.clone())
+        .with_resolution_file("uv.toml", RESOLUTION_DOMAIN.clone())
         .with_ignore_prefix(".venv")
         .with_ignore_prefix("dist");
     for name in ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"] {
-        if let Some(path) = std::env::var_os(name)
+        if let Some(path) = probe_env
+            .var_os(name)
             .map(|path| {
                 AbsoluteSystemPathBuf::from_unknown(repo_root, path.to_string_lossy().as_ref())
             })
@@ -3053,11 +3066,22 @@ fn uv_change_observation(
 /// `futureFlags.experimentalPythonWorkspaces` is enabled.
 pub(crate) struct UvContributor {
     repo_root: AbsoluteSystemPathBuf,
+    probe_env: ProbeEnv,
 }
 
 impl UvContributor {
     pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Arc::new(Self { repo_root })
+        Self::new_with_probe_env(repo_root, ProbeEnv::default())
+    }
+
+    pub(crate) fn new_with_probe_env(
+        repo_root: AbsoluteSystemPathBuf,
+        probe_env: ProbeEnv,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            repo_root,
+            probe_env,
+        })
     }
 
     fn workspace_roots(&self) -> Vec<WorkspaceRoot> {
@@ -3276,6 +3300,82 @@ fn static_package_dependencies(
     Ok(result)
 }
 
+/// uv's comparison of a changed `uv.lock` against the resolution this
+/// generation was built from.
+#[derive(Debug)]
+pub struct UvResolutionDiff;
+
+impl ResolutionDiff for UvResolutionDiff {
+    fn domain(&self) -> &ExternalResolutionDomainId {
+        &RESOLUTION_DOMAIN
+    }
+
+    fn resolution_file(&self) -> &str {
+        UV_LOCK
+    }
+
+    /// Selects the packages whose closure contains a lockfile entry that
+    /// changed between the two files. uv's closures come from
+    /// `uv workspace metadata` for the current lockfile, so a removed entry
+    /// cannot be attributed to the closure that used to hold it.
+    fn changed_packages(
+        &self,
+        context: &ResolutionDiffContext<'_>,
+        previous_contents: &[u8],
+    ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+        let previous = std::str::from_utf8(previous_contents)
+            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
+        let current = context
+            .root()
+            .join_component(UV_LOCK)
+            .read_to_string()
+            .map_err(crate::package_manager::Error::Io)?;
+        let changed_names = turborepo_lockfiles::uv_changed_packages(previous, &current)?;
+        if changed_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let domain = context
+            .domain()
+            .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+        // A conservative domain resolved no closures, so it cannot attribute a
+        // changed entry to any package.
+        if !matches!(
+            domain.data(),
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                ..
+            }
+        ) {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        }
+        let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        };
+
+        let mut changes = Vec::new();
+        for resolution in packages {
+            let added = resolution
+                .identities()
+                .iter()
+                .filter(|identity| {
+                    changed_names.contains(identity.display_name())
+                        || changed_names.contains(identity.key())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if added.is_empty() {
+                continue;
+            }
+            changes.push(PackageResolutionChange {
+                package: resolution.package().to_string(),
+                added,
+                removed: Vec::new(),
+            });
+        }
+        Ok(changes)
+    }
+}
+
 impl RepositoryContributor for UvContributor {
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
@@ -3327,7 +3427,7 @@ impl RepositoryContributor for UvContributor {
             // semantics and our conservative parser must not reject a workspace
             // whose metadata resolved successfully.
             let exact = turborepo_rayon_compat::block_in_place(|| {
-                let metadata = workspace_metadata(&self.repo_root)?;
+                let metadata = workspace_metadata(&self.repo_root, &self.probe_env)?;
                 let workspace = discover_workspace_from_metadata(&self.repo_root, &metadata)?;
                 let lockfile = read_lockfile(&self.repo_root)?;
                 Ok::<_, Error>((metadata, workspace, lockfile))
@@ -3378,7 +3478,12 @@ impl RepositoryContributor for UvContributor {
                 lockfile,
                 resolution_incomplete,
                 self.workspace_roots(),
-                || turborepo_rayon_compat::block_in_place(|| toolchain_identities(&self.repo_root)),
+                &self.probe_env,
+                || {
+                    turborepo_rayon_compat::block_in_place(|| {
+                        toolchain_identities(&self.repo_root, &self.probe_env)
+                    })
+                },
             )
         })
     }
@@ -3391,6 +3496,10 @@ impl RepositoryContributor for UvContributor {
     clippy::expect_used,
     reason = "PYPROJECT_TOML is a validated static path"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal assembly helper takes the observed workspace parts and probe environment"
+)]
 fn assemble_uv_contribution(
     repo_root: &AbsoluteSystemPath,
     workspace: DiscoveredWorkspace,
@@ -3398,6 +3507,7 @@ fn assemble_uv_contribution(
     lockfile: Result<String, String>,
     resolution_incomplete: Option<crate::external_resolution::ResolutionIncompleteReason>,
     workspace_roots: Vec<WorkspaceRoot>,
+    probe_env: &ProbeEnv,
     toolchain_identity: impl FnOnce() -> Result<UvToolchainIdentity, String>,
 ) -> Result<DiscoveredPackages, toolchain::Error> {
     let packages = workspace.packages;
@@ -3434,7 +3544,7 @@ fn assemble_uv_contribution(
         .collect();
     workspace_directories.sort();
     workspace_directories.dedup();
-    let change_observation = uv_change_observation(repo_root, &workspace_directories);
+    let change_observation = uv_change_observation(repo_root, &workspace_directories, probe_env);
     let prune_domain = UvPruneKnowledge::discover(
         repo_root,
         package_directories.clone(),
@@ -3543,14 +3653,10 @@ fn assemble_uv_contribution(
         ));
         package_names.push(package.name.clone());
         discovered.push(
-            DiscoveredPackage::package(
-                Some(package.name),
-                PackageJson::default(),
-                package.manifest_path,
-            )
-            .with_native_relationships(package.relationships)
-            .with_native_tasks(native_tasks)
-            .with_task_contract(task_contract.into_scope_contract()),
+            DiscoveredPackage::package(Some(package.name), package.manifest_path)
+                .with_native_relationships(package.relationships)
+                .with_native_tasks(native_tasks)
+                .with_task_contract(task_contract.into_scope_contract()),
         );
     }
 
@@ -3584,14 +3690,10 @@ fn assemble_uv_contribution(
         &workspace_externals,
     ));
     discovered.push(
-        DiscoveredPackage::aggregate(
-            workspace_name,
-            PackageJson::default(),
-            repo_root.join_component(PYPROJECT_TOML),
-        )
-        .with_native_relationships(workspace_relationships)
-        .with_native_tasks(workspace_native_tasks)
-        .with_task_contract(workspace_task_contract.into_scope_contract()),
+        DiscoveredPackage::aggregate(workspace_name, repo_root.join_component(PYPROJECT_TOML))
+            .with_native_relationships(workspace_relationships)
+            .with_native_tasks(workspace_native_tasks)
+            .with_task_contract(workspace_task_contract.into_scope_contract()),
     );
 
     let members = resolutions
@@ -3599,7 +3701,7 @@ fn assemble_uv_contribution(
         .map(|resolution| resolution.package().to_string())
         .collect::<Vec<_>>();
     let resolution = ExternalResolutionDomain::new(
-        crate::external_resolution::PYTHON_RESOLUTION_DOMAIN.clone(),
+        RESOLUTION_DOMAIN.clone(),
         ToolchainId::PYTHON,
         AnchoredSystemPathBuf::default(),
         members,
@@ -3649,6 +3751,78 @@ mod test {
             assert!(trusted_uv(&uv, &root, Some(&bin)).is_err(), "{uv:?}");
         }
         assert!(trusted_uv(&bin.join("uv"), &root, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_identities_use_probe_env_without_global_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let managed_bin = temp.path().join(".turbo/tools/gen-1/bin");
+        let untrusted_bin = temp.path().join(".turbo/tools/gen-2/bin");
+        std::fs::create_dir_all(&managed_bin).unwrap();
+        std::fs::create_dir_all(&untrusted_bin).unwrap();
+
+        let python_path = managed_bin.join("python3");
+        std::fs::write(&python_path, "#!/bin/sh\necho \"Python 3.12.12\"\n").unwrap();
+        std::fs::set_permissions(&python_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uv_script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo \"uv 0.13.0 ($UV_PYTHON)\" ;;\npython) \
+             echo '{}' ;;\n*) exit 1 ;;\nesac\n",
+            python_path.display()
+        );
+        for bin in [&managed_bin, &untrusted_bin] {
+            let uv_path = bin.join("uv");
+            std::fs::write(&uv_path, &uv_script).unwrap();
+            std::fs::set_permissions(&uv_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let managed_path = std::env::join_paths([
+            managed_bin.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap()
+        .into_string()
+        .unwrap();
+        let managed_env = ProbeEnv::from_managed_overrides([
+            ("PATH".to_string(), managed_path),
+            ("UV_PYTHON".to_string(), "cpython-3.12.12-test".to_string()),
+        ]);
+        let identity = toolchain_identities(&root, &managed_env).unwrap();
+        assert_eq!(
+            identity.packages[0].version,
+            "uv 0.13.0 (cpython-3.12.12-test)"
+        );
+        assert!(
+            identity.packages[1]
+                .version
+                .starts_with("Python 3.12.12\nhost:")
+        );
+        assert!(std::env::var_os("UV_PYTHON").is_none());
+
+        // When PATH puts a non-managed in-repo bin second behind an empty
+        // managed bin, trusted_bin does not match and the in-repo uv is rejected.
+        let empty_managed = temp.path().join(".turbo/tools/gen-empty/bin");
+        std::fs::create_dir_all(&empty_managed).unwrap();
+        let untrusted_path = std::env::join_paths([
+            empty_managed.as_path(),
+            untrusted_bin.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap()
+        .into_string()
+        .unwrap();
+        let untrusted_env =
+            ProbeEnv::from_managed_overrides([("PATH".to_string(), untrusted_path)]);
+        let Err(err) = toolchain_identities(&root, &untrusted_env) else {
+            panic!("untrusted in-repo uv should be rejected");
+        };
+        assert!(err.contains("inside the repository"), "{err}");
     }
 
     #[test]
@@ -3706,6 +3880,7 @@ mod test {
                     Ok(self.lockfile.clone()),
                     None,
                     vec![WorkspaceRoot::new("uv", self.root.clone())],
+                    &ProbeEnv::default(),
                     || Err("fixture has no native toolchain identity".to_string()),
                 )
             })
@@ -3786,6 +3961,7 @@ mod test {
                     metadata,
                     lockfile: lockfile.to_string(),
                 }))
+                .with_resolution_diff(Arc::new(UvResolutionDiff))
                 .build()
                 .await
                 .unwrap()
@@ -3876,6 +4052,46 @@ mod test {
         assert!(changed_names.contains(&PackageName::from("acme")));
         assert!(!changed_names.contains(&PackageName::from("py-lib")));
 
+        // The Python domain has no comparison for `.python-version`, so a
+        // changed file selects every package the domain owns, including py-lib
+        // whose closure did not move.
+        let python_version = AnchoredSystemPathBuf::from_raw(".python-version").unwrap();
+        let detector =
+            GlobalDepsPackageChangeMapper::new(&upgraded, std::iter::empty::<&str>()).unwrap();
+        let mapper = ChangeMapper::new(&upgraded, Vec::new(), detector);
+        let PackageChanges::Some(python_version_changes) = mapper
+            .changed_packages(
+                HashSet::from([python_version.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: python_version,
+                    previous_contents: b"3.12".to_vec(),
+                }]),
+            )
+            .unwrap()
+        else {
+            panic!("an uncompared Python resolution file must stay scoped to its domain");
+        };
+        let selected: HashSet<&str> = python_version_changes
+            .keys()
+            .map(|package| package.name.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            HashSet::from(["//", "acme", "py-app", "py-lib"]),
+            "an uncompared Python resolution file selects every Python package"
+        );
+
+        let unchanged = mapper
+            .changed_packages(HashSet::new(), LockfileContents::Unchanged)
+            .unwrap();
+        let PackageChanges::Some(unchanged) = unchanged else {
+            panic!("an unchanged range must stay scoped");
+        };
+        assert!(
+            unchanged.is_empty(),
+            "unchanged inputs select nothing: {unchanged:?}"
+        );
+
         std::fs::remove_file(root.join_component(UV_LOCK)).unwrap();
         let fallback = assemble_uv_contribution(
             &root,
@@ -3887,6 +4103,7 @@ mod test {
                 "no lockfile",
             )),
             vec![WorkspaceRoot::new("uv", root.clone())],
+            &ProbeEnv::default(),
             || Err("no uv identity".to_string()),
         )
         .unwrap();
@@ -3910,6 +4127,138 @@ mod test {
         ] {
             assert!(fallback_inputs.contains(path), "missing {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
+        use crate::{
+            change_mapper::{
+                ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper,
+                LockfileContents, PackageChanges,
+            },
+            external_resolution::ResolutionIncompleteReason,
+            toolchain::{DiscoverPackageScopesFuture, DiscoverPackagesFuture},
+        };
+
+        struct ConservativeUv {
+            root: AbsoluteSystemPathBuf,
+            lockfile: String,
+        }
+
+        impl RepositoryContributor for ConservativeUv {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::PYTHON
+            }
+
+            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+                Box::pin(async move {
+                    let workspace = discover_workspace_from_manifests(&self.root, false)
+                        .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
+                    assemble_uv_contribution(
+                        &self.root,
+                        workspace,
+                        None,
+                        Ok(self.lockfile.clone()),
+                        Some(ResolutionIncompleteReason::new(
+                            "uv-lockfile-unavailable",
+                            "uv metadata is unavailable",
+                        )),
+                        vec![WorkspaceRoot::new("uv", self.root.clone())],
+                        &ProbeEnv::default(),
+                        || Err("fixture has no native toolchain identity".to_string()),
+                    )
+                })
+            }
+
+            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+                Box::pin(async move {
+                    Ok(DiscoveredPackageScopes::from_full_observation(
+                        &[],
+                        &[WorkspaceRoot::new("uv", self.root.clone())],
+                    ))
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(PYPROJECT_TOML)
+            .create_with_contents(
+                "[tool.turbo]\nname = 'acme'\n[tool.uv.workspace]\nmembers = ['packages/*']\n",
+            )
+            .unwrap();
+        for name in ["py-app", "py-lib"] {
+            let manifest = root.join_components(&["packages", name, PYPROJECT_TOML]);
+            manifest.parent().unwrap().create_dir_all().unwrap();
+            manifest
+                .create_with_contents(format!("[project]\nname = '{name}'\nversion = '0.1.0'\n"))
+                .unwrap();
+        }
+        let previous = concat!(
+            "version = 1\n",
+            "[[package]]\nname = 'py-app'\nversion = '0.1.0'\n",
+            "[[package]]\nname = 'ruff'\nversion = '0.11.0'\n",
+        );
+        let current = previous.replace("0.11.0", "0.12.0");
+        root.join_component(UV_LOCK)
+            .create_with_contents(&current)
+            .unwrap();
+
+        let graph = crate::package_graph::PackageGraph::builder_optional(&root, None)
+            .with_package_jsons(Some(HashMap::new()))
+            .with_contributor(Arc::new(ConservativeUv {
+                root: root.clone(),
+                lockfile: current.clone(),
+            }))
+            .with_resolution_diff(Arc::new(UvResolutionDiff))
+            .build()
+            .await
+            .unwrap();
+        let detector =
+            GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
+        let mapper = ChangeMapper::new(&graph, Vec::new(), detector);
+        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let changes = mapper
+            .changed_packages(
+                HashSet::from([lock_path.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: lock_path,
+                    previous_contents: previous.as_bytes().to_vec(),
+                }]),
+            )
+            .unwrap();
+
+        assert!(
+            matches!(
+                changes,
+                PackageChanges::All(
+                    crate::change_mapper::AllPackageChangeReason::LockfileChangeDetectionFailed
+                )
+            ),
+            "a lockfile change no closure can explain must be undetermined, not empty: {changes:?}"
+        );
+
+        let comment_only_previous = format!("# leading comment\n{current}");
+        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let PackageChanges::Some(comment_only_changes) = mapper
+            .changed_packages(
+                HashSet::from([lock_path.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: lock_path,
+                    previous_contents: comment_only_previous.into_bytes(),
+                }]),
+            )
+            .unwrap()
+        else {
+            panic!("a comment-only lockfile diff must not cause global invalidation");
+        };
+        assert!(
+            comment_only_changes
+                .keys()
+                .all(|package| package.name == PackageName::Root),
+            "a comment-only lockfile diff needs no closures and must not affect members: \
+             {comment_only_changes:?}"
+        );
     }
 
     #[test]
@@ -4484,6 +4833,7 @@ version = "0.1.0"
                         "no lockfile",
                     )),
                     vec![WorkspaceRoot::new("uv", self.root.clone())],
+                    &ProbeEnv::default(),
                     || Err("fixture omits native toolchain identity".to_string()),
                 )
             })
@@ -6190,12 +6540,13 @@ version = "0.1.0"
     #[test]
     fn test_python_watch_ignores_root_and_member_caches() {
         let root = AbsoluteSystemPathBuf::cwd().unwrap();
-        let observation = uv_change_observation(&root, &["packages/app".to_string()]);
+        let observation =
+            uv_change_observation(&root, &["packages/app".to_string()], &ProbeEnv::default());
         let expected = ChangeObservation::new()
             .with_rediscovery_file_name(PYPROJECT_TOML)
-            .with_resolution_path(UV_LOCK)
-            .with_resolution_path(".python-version")
-            .with_resolution_path("uv.toml")
+            .with_resolution_file(UV_LOCK, RESOLUTION_DOMAIN.clone())
+            .with_resolution_file(".python-version", RESOLUTION_DOMAIN.clone())
+            .with_resolution_file("uv.toml", RESOLUTION_DOMAIN.clone())
             .with_ignore_prefix(".venv")
             .with_ignore_prefix("dist");
         let expected = ["", "packages/app"]

@@ -4,8 +4,6 @@ import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
 import { ensureDirSync, writeJsonSync } from "fs-extra";
-import JSON5 from "json5";
-import type { TurboConfigs } from "../src/get-turbo-configs";
 import { getTurboConfigs } from "../src/get-turbo-configs";
 import { readVltConfigFile } from "../src/vlt";
 
@@ -320,63 +318,5 @@ describe("getTurboConfigs", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
-  });
-});
-
-// Test JSON5 parsing functionality directly
-describe("JSON5 parsing for turbo.jsonc", () => {
-  it("correctly parses turbo.jsonc with comments", () => {
-    const turboJsoncContent = `{
-      // This is a comment in turbo.jsonc
-      "$schema": "https://turborepo.dev/schema.json",
-      "globalEnv": ["UNORDERED", "CI"], // Another comment
-      "tasks": {
-        "build": {
-          // A workspace's build task depends on dependencies
-          "dependsOn": ["^build"]
-        },
-        "test": {
-          "dependsOn": ["build"],
-          "outputs": [],
-          "inputs": ["src/**/*.tsx", "src/**/*.ts", "test/**/*.ts", "test/**/*.tsx"]
-        },
-        "lint": {
-          "outputs": []
-        },
-        "deploy": {
-          "dependsOn": ["build", "test", "lint"],
-          "outputs": []
-        }
-      }
-    }`;
-
-    const parsed: TurboConfigs = JSON5.parse(turboJsoncContent);
-
-    expect(parsed).toMatchObject({
-      $schema: "https://turborepo.dev/schema.json",
-      globalEnv: ["UNORDERED", "CI"],
-      tasks: {
-        build: {
-          dependsOn: ["^build"]
-        },
-        test: {
-          dependsOn: ["build"],
-          outputs: [],
-          inputs: [
-            "src/**/*.tsx",
-            "src/**/*.ts",
-            "test/**/*.ts",
-            "test/**/*.tsx"
-          ]
-        },
-        lint: {
-          outputs: []
-        },
-        deploy: {
-          dependsOn: ["build", "test", "lint"],
-          outputs: []
-        }
-      }
-    });
   });
 });

@@ -7,6 +7,7 @@
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
 ))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     collections::BTreeMap,

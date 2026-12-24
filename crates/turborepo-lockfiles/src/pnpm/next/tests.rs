@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::path::Path;
 
 use pretty_assertions::assert_eq;

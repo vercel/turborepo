@@ -1,6 +1,6 @@
 {
   "name": "eslint-plugin-turbo",
-  "version": "2.11.17",
+  "version": "2.11.18-canary.2",
   "description": "ESLint plugin for Turborepo",
   "keywords": [
     "eslint",
@@ -28,7 +28,8 @@
     "build": "tsdown && tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "dotenv": "16.0.3"
+    "dotenv": "16.0.3",
+    "jsonc-parser": "3.3.1"
   },
   "devDependencies": {
     "@eslint/core": "^1.1.0",
@@ -44,7 +45,7 @@
     "json5": "2.2.3",
     "tsdown": "0.12.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@7.0.2"
+    "typescript-7": "npm:typescript@7.1.2"
   },
   "peerDependencies": {
     "eslint": ">6.6.0",

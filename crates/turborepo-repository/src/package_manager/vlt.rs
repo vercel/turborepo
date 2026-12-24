@@ -8,7 +8,10 @@ use serde::Deserialize;
 use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 
-use crate::package_manager::{Error, PackageManager, pnpm, pnpm::PnpmCatalogs};
+use crate::{
+    package_manager::{Error, PackageManager, pnpm, pnpm::PnpmCatalogs},
+    repo_files::RepoFiles,
+};
 
 pub const LOCKFILE: &str = "vlt-lock.json";
 /// vlt's project configuration. Besides `workspaces` it holds settings an
@@ -183,6 +186,7 @@ fn invalid(file: &str, reason: impl std::fmt::Display) -> Error {
 /// group only.
 pub fn get_configured_workspaces(
     repo_root: &AbsoluteSystemPath,
+    repo_files: &RepoFiles,
 ) -> Result<Option<ConfiguredWorkspaces>, Error> {
     let workspaces = |file: &'static str| -> Result<Option<serde_json::Value>, Error> {
         let Some(contents) = read(repo_root, file)? else {
@@ -231,9 +235,11 @@ pub fn get_configured_workspaces(
     }
 
     Ok(
-        pnpm::get_configured_workspace_globs(repo_root).map(|globs| ConfiguredWorkspaces {
-            globs,
-            source: pnpm::WORKSPACE_CONFIGURATION_PATH,
+        pnpm::get_configured_workspace_globs(repo_root, repo_files).map(|globs| {
+            ConfiguredWorkspaces {
+                globs,
+                source: pnpm::WORKSPACE_CONFIGURATION_PATH,
+            }
         }),
     )
 }
@@ -306,7 +312,7 @@ mod tests {
                 .create_with_contents(pnpm_workspace)
                 .unwrap();
         }
-        get_configured_workspaces(&repo_root)
+        get_configured_workspaces(&repo_root, &RepoFiles::new())
     }
 
     fn workspaces(globs: &[&str], source: &'static str) -> Option<ConfiguredWorkspaces> {
@@ -425,7 +431,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = get_configured_workspaces(&repo_root).unwrap_err();
+        let err = get_configured_workspaces(&repo_root, &RepoFiles::new()).unwrap_err();
         assert!(
             err.to_string().contains("vlt.json"),
             "unexpected error: {err}"

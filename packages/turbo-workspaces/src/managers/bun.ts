@@ -29,24 +29,39 @@ import {
 
 const PACKAGE_MANAGER_DETAILS: Manager = {
   name: "bun",
-  lock: "bun.lockb"
+  lock: "bun.lock"
 };
+
+// bun wrote a binary `bun.lockb` before v1.2 and a text `bun.lock` after it. Both
+// identify the project, and the text lockfile wins when a repository has both,
+// matching `getUnderlyingLockfileName`.
+const LOCK_FILES = [PACKAGE_MANAGER_DETAILS.lock, "bun.lockb"];
+
+function getLockFileName({
+  workspaceRoot
+}: {
+  workspaceRoot: string;
+}): string | undefined {
+  return LOCK_FILES.find((lockFile) =>
+    fs.existsSync(path.join(workspaceRoot, lockFile))
+  );
+}
 
 /**
  * Check if a given project is using bun workspaces
  * Verify by checking for the existence of:
- *  1. bun.lockb
- *  2. Package manager declaration in package.json
+ *  1. Package manager declaration in package.json, which decides on its own
+ *  2. bun.lock or bun.lockb when nothing is declared
  */
 // eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
 async function detect(args: DetectArgs): Promise<boolean> {
-  const lockFile = path.join(args.workspaceRoot, PACKAGE_MANAGER_DETAILS.lock);
   const packageManager = getWorkspacePackageManager({
     workspaceRoot: args.workspaceRoot
   });
-  return (
-    fs.existsSync(lockFile) || packageManager === PACKAGE_MANAGER_DETAILS.name
-  );
+  if (packageManager) {
+    return packageManager === PACKAGE_MANAGER_DETAILS.name;
+  }
+  return getLockFileName(args) !== undefined;
 }
 
 /**
@@ -71,7 +86,7 @@ async function read(args: ReadArgs): Promise<Project> {
     packageManager: PACKAGE_MANAGER_DETAILS.name,
     paths: expandPaths({
       root: args.workspaceRoot,
-      lockFile: PACKAGE_MANAGER_DETAILS.lock
+      lockFile: getLockFileName(args) ?? PACKAGE_MANAGER_DETAILS.lock
     }),
     workspaceData: {
       globs: workspaceGlobs,

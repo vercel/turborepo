@@ -6,6 +6,9 @@ license = "MIT"
 description = "Go language plugin for `turbo trace`"
 publish = false
 
+[package.metadata]
+concept = "Go for the tracer: references in Go files, resolved as `cmd/go` would."
+
 [lib]
 bench = false
 
@@ -20,6 +23,7 @@ insta = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 turborepo-trace-testkit = { workspace = true }
 
 [lints]

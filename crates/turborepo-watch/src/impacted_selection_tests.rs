@@ -41,7 +41,6 @@ impl RepositoryContributor for NativeContributor {
             Ok(DiscoveredPackages::new(
                 vec![DiscoveredPackage::package(
                     Some(self.package.into()),
-                    PackageJson::default(),
                     manifest,
                 )],
                 vec![WorkspaceRoot::new(
@@ -320,7 +319,10 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
     assert!(matches!(rediscovered, ChangedPackages::All));
     assert!(package_graph_invalidated(
         &changed(&["crates/cargo/Cargo.toml"]),
-        graph.package_manager().map(|pm| pm.lockfile_name()),
+        graph
+            .javascript()
+            .package_manager()
+            .map(|pm| pm.lockfile_name()),
         &turborepo_repository::toolchain::WatchSpec {
             definition_file_names: vec![
                 "Cargo.toml".into(),

@@ -871,14 +871,13 @@ impl Subscriber {
                     if is_flushed() {
                         break;
                     }
-                    let telemetry = None;
                     let inputs = spec.inputs.as_inputs();
                     let result = scm_instance.get_package_file_hashes(
                         &repo_root,
                         &spec.package_path,
                         &inputs,
                         spec.inputs.include_default_files(),
-                        telemetry,
+                        None,
                         index.as_ref(),
                     );
                     trace!("hashing complete for {:?}", spec);

@@ -7,7 +7,7 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{APIAuth, APIClient};
 
 use crate::{
-    CacheActions, CacheError, CacheHitMetadata, CacheOpts,
+    ArchivePathRemap, CacheActions, CacheError, CacheHitMetadata, CacheOpts,
     artifact_body::Artifact,
     fs::FSCache,
     http::{HTTPCache, UploadMap},
@@ -140,12 +140,37 @@ impl CacheMultiplexer {
     /// Writes `key` to every store that can write. `sha` and `dirty_hash` are
     /// recorded with the entry as the caller supplied them; the cache does not
     /// resolve Git state itself.
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub async fn put(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
         files: &[AnchoredSystemPathBuf],
+        duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
+    ) -> Result<(), CacheError> {
+        self.put_with_remap(
+            anchor,
+            key,
+            files,
+            &ArchivePathRemap::none(),
+            duration,
+            sha,
+            dirty_hash,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub async fn put_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        key: &str,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
         duration: u64,
         sha: Option<&str>,
         dirty_hash: Option<&str>,
@@ -176,7 +201,7 @@ impl CacheMultiplexer {
             [only] => {
                 let result = only
                     .store
-                    .put_files(anchor, key, files, duration, sha, dirty_hash)
+                    .put_files(anchor, key, files, remap, duration, sha, dirty_hash)
                     .await;
                 vec![(*only, result)]
             }
@@ -184,8 +209,9 @@ impl CacheMultiplexer {
                 let artifact = {
                     let anchor = anchor.to_owned();
                     let files = files.to_vec();
+                    let remap = remap.clone();
                     tokio::task::spawn_blocking(move || {
-                        Artifact::from_files(&anchor, &files).map(Arc::new)
+                        Artifact::from_files_with_remap(&anchor, &files, &remap).map(Arc::new)
                     })
                     .await??
                 };
@@ -207,18 +233,30 @@ impl CacheMultiplexer {
         triage_write_results(results)
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub async fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
+        self.fetch_with_remap(anchor, key, &ArchivePathRemap::none())
+            .await
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub async fn fetch_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        key: &str,
+        remap: &ArchivePathRemap,
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
         for (index, tier) in self.stores.iter().enumerate() {
             if !tier.availability().can_read() {
                 continue;
             }
 
-            let got = match tier.store.get(anchor, key).await {
+            let got = match tier.store.get(anchor, key, remap).await {
                 Ok(Some(got)) => got,
                 Ok(None) => continue,
                 Err(err) => {
@@ -245,9 +283,13 @@ impl CacheMultiplexer {
                     let anchor = anchor.to_owned();
                     let key_owned = key.to_owned();
                     let hook_metadata = metadata.clone();
+                    let remap = remap.clone();
                     let extracted = tokio::task::spawn_blocking(move || {
-                        let (files, artifact) =
-                            body.restore_with_manifest(&anchor, previous_manifest.as_ref())?;
+                        let (files, artifact) = body.restore_with_manifest(
+                            &anchor,
+                            previous_manifest.as_ref(),
+                            &remap,
+                        )?;
                         store.on_archive_restored(&key_owned, &artifact, &hook_metadata);
                         Ok::<_, crate::cache_archive::Error>((files, Arc::new(artifact)))
                     })
@@ -1093,6 +1135,7 @@ mod tests {
             &'a self,
             _anchor: &'a AbsoluteSystemPath,
             key: &'a str,
+            _remap: &'a ArchivePathRemap,
         ) -> crate::store::StoreFuture<'a, Result<Option<StoreGet>, CacheError>> {
             self.get_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

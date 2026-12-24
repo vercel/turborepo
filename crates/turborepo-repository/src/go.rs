@@ -30,22 +30,21 @@ use crate::{
     change_knowledge::ChangeObservation,
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
-        GO_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
+        ExternalResolutionDomainId, PackageResolution, ResolutionCompleteness,
     },
     native_tasks::{
         NativeTaskContract, PassThroughPlacement, TaskEntrypoint, WorkingDirectoryPolicy,
     },
-    package_json::PackageJson,
-    prune_knowledge::{PruneDomain, PrunePlan},
+    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
     relationships::{DependencyKind, Relationship, RelationshipTarget},
     task_contracts::{
-        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
-        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{
         self, DerivedInputSafety, DerivedOutputs, DiscoverPackageScopesFuture,
         DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
-        RepositoryContributor, ToolchainId, WorkspaceRoot,
+        ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
     },
 };
 
@@ -60,6 +59,13 @@ const GO_WORK_SUM: &str = "go.work.sum";
 
 /// Deterministic identity for the workspace-wide Go verification scope.
 pub const GO_WORKSPACE_NAME: &str = "go-workspace";
+
+/// External resolution domain for Go module and toolchain identity data.
+pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+    ExternalResolutionDomainId::from_static("go");
+
+/// Native prune domain for Go workspaces.
+pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("go");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -350,8 +356,10 @@ fn run_go(
     repo_root: &AbsoluteSystemPath,
     args: &[&str],
     command: &'static str,
+    probe_env: &ProbeEnv,
 ) -> Result<std::process::Output, Error> {
-    Command::new("go")
+    probe_env
+        .command("go", repo_root.as_std_path())
         .args(args)
         .current_dir(repo_root.as_std_path())
         // Go reports directories through `os.Getwd`, which keeps `$PWD`'s
@@ -385,8 +393,13 @@ fn command_remediation(command: &str) -> &'static str {
     }
 }
 
-fn go_work_json(repo_root: &AbsoluteSystemPath) -> Result<GoWorkJson, Error> {
-    let output = run_go(repo_root, &["work", "edit", "-json"], "go work edit -json")?;
+fn go_work_json(repo_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> Result<GoWorkJson, Error> {
+    let output = run_go(
+        repo_root,
+        &["work", "edit", "-json"],
+        "go work edit -json",
+        probe_env,
+    )?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
             command: "go work edit -json",
@@ -403,12 +416,14 @@ fn go_work_json(repo_root: &AbsoluteSystemPath) -> Result<GoWorkJson, Error> {
 fn go_mod_edit_json(
     repo_root: &AbsoluteSystemPath,
     module_dir: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
 ) -> Result<GoModEditJson, Error> {
     let manifest = module_dir.join_component(GO_MOD);
     let output = run_go(
         repo_root,
         &["mod", "edit", "-json", manifest.as_str()],
         "go mod edit -json",
+        probe_env,
     )?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
@@ -423,8 +438,8 @@ fn go_mod_edit_json(
     })
 }
 
-fn go_mod_graph(repo_root: &AbsoluteSystemPath) -> Result<String, Error> {
-    let output = run_go(repo_root, &["mod", "graph"], "go mod graph")?;
+fn go_mod_graph(repo_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> Result<String, Error> {
+    let output = run_go(repo_root, &["mod", "graph"], "go mod graph", probe_env)?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
             command: "go mod graph",
@@ -435,12 +450,16 @@ fn go_mod_graph(repo_root: &AbsoluteSystemPath) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn go_list_modules(repo_root: &AbsoluteSystemPath) -> Result<Vec<GoListModule>, Error> {
+fn go_list_modules(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<Vec<GoListModule>, Error> {
     const COMMAND: &str = "go list -mod=readonly -m -json all";
     let output = run_go(
         repo_root,
         &["list", "-mod=readonly", "-m", "-json", "all"],
         COMMAND,
+        probe_env,
     )?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
@@ -503,9 +522,10 @@ fn normalized_go_toolchain_version(
 fn go_toolchain_identity(
     repo_root: &AbsoluteSystemPath,
     environment: &GoEnvironment,
+    probe_env: &ProbeEnv,
 ) -> Result<ExternalPackageIdentity, Error> {
     const COMMAND: &str = "go version";
-    let output = run_go(repo_root, &["version"], COMMAND)?;
+    let output = run_go(repo_root, &["version"], COMMAND, probe_env)?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
             command: COMMAND,
@@ -539,7 +559,10 @@ fn fingerprinted_go_environment(
         .collect()
 }
 
-fn go_environment(repo_root: &AbsoluteSystemPath) -> Result<GoEnvironment, Error> {
+fn go_environment(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<GoEnvironment, Error> {
     const COMMAND: &str = "go env -json <fingerprinted variables>";
     let mut requested = FINGERPRINTED_GO_ENV_VARS.to_vec();
     requested.extend(["GOCACHE", "GOMODCACHE"]);
@@ -549,7 +572,7 @@ fn go_environment(repo_root: &AbsoluteSystemPath) -> Result<GoEnvironment, Error
         .into_iter()
         .chain(requested)
         .collect::<Vec<_>>();
-    let output = run_go(repo_root, &args, COMMAND)?;
+    let output = run_go(repo_root, &args, COMMAND, probe_env)?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
             command: COMMAND,
@@ -618,10 +641,18 @@ fn member_resolves_elsewhere(
 /// A module's sole runnable package pattern and its module-root source inputs.
 type PackageInputs = (Option<String>, Option<HashSet<String>>);
 
-fn module_package_inputs(module_dir: &AbsoluteSystemPath) -> Result<PackageInputs, Error> {
+fn module_package_inputs(
+    module_dir: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<PackageInputs, Error> {
     const COMMAND: &str = "go list -find -json ./...";
 
-    let output = run_go(module_dir, &["list", "-find", "-json", "./..."], COMMAND)?;
+    let output = run_go(
+        module_dir,
+        &["list", "-find", "-json", "./..."],
+        COMMAND,
+        probe_env,
+    )?;
     // Native inference is optional. Unknown package/source classification must
     // not cause us to exclude a potentially real input from task hashes.
     if !output.status.success() {
@@ -877,6 +908,7 @@ fn local_replacement_target(
     module_dir: &AbsoluteSystemPath,
     module_path: &str,
     modules: &[GoModule],
+    probe_env: &ProbeEnv,
 ) -> Result<Option<(String, String)>, Error> {
     if !module_path.starts_with('.') && !Path::new(module_path).is_absolute() {
         return Ok(None);
@@ -893,7 +925,7 @@ fn local_replacement_target(
             path: resolved.to_string(),
         });
     }
-    let resolved_module = go_mod_edit_json(repo_root, &resolved)?;
+    let resolved_module = go_mod_edit_json(repo_root, &resolved, probe_env)?;
     let resolved_module_path =
         required_module_path(&resolved_module, &resolved.join_component(GO_MOD))?.to_string();
     // A matching module name (or a symlinked go.mod) is not proof that
@@ -1201,14 +1233,18 @@ struct MemberProbe {
 }
 
 impl MemberProbe {
-    fn new(repo_root: &AbsoluteSystemPath, member_dir: &AbsoluteSystemPath) -> Self {
+    fn new(
+        repo_root: &AbsoluteSystemPath,
+        member_dir: &AbsoluteSystemPath,
+        probe_env: &ProbeEnv,
+    ) -> Self {
         // File hashing does not follow a member reached through an
         // in-repository symlink, so its sources would be missing from the
         // task hash. Infer nothing rather than cache its build.
         let package_inputs = (!member_resolves_elsewhere(repo_root, member_dir))
-            .then(|| module_package_inputs(member_dir));
+            .then(|| module_package_inputs(member_dir, probe_env));
         Self {
-            manifest: go_mod_edit_json(repo_root, member_dir),
+            manifest: go_mod_edit_json(repo_root, member_dir, probe_env),
             package_inputs,
         }
     }
@@ -1216,12 +1252,19 @@ impl MemberProbe {
 
 /// Discover all Go modules listed by the repository-root `go.work`.
 pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorkspace, Error> {
+    discover_workspace_with_env(repo_root, &ProbeEnv::default())
+}
+
+fn discover_workspace_with_env(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<DiscoveredWorkspace, Error> {
     let work_path = repo_root.join_component(GO_WORK);
     if !work_path.exists() {
         return Ok(DiscoveredWorkspace::default());
     }
 
-    let work = go_work_json(repo_root)?;
+    let work = go_work_json(repo_root, probe_env)?;
     let uses = work.use_.clone().ok_or(Error::EmptyWorkspace)?;
     if uses.is_empty() {
         return Err(Error::EmptyWorkspace);
@@ -1238,7 +1281,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
     validate_single_workspace(repo_root, &member_dirs)?;
 
     let root_module_path = if repo_root.join_component(GO_MOD).exists() {
-        let root_module = go_mod_edit_json(repo_root, repo_root)?;
+        let root_module = go_mod_edit_json(repo_root, repo_root, probe_env)?;
         Some(required_module_path(&root_module, &repo_root.join_component(GO_MOD))?.to_string())
     } else {
         None
@@ -1253,7 +1296,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
 
         member_dirs
             .par_iter()
-            .map(|member_dir| MemberProbe::new(repo_root, member_dir))
+            .map(|member_dir| MemberProbe::new(repo_root, member_dir, probe_env))
             .collect::<Vec<_>>()
     };
 
@@ -1342,7 +1385,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
 
     // Go owns workspace precedence, version-specific replacements, and MVS.
     // Inactive or overridden member directives must not affect this graph.
-    let listed = go_list_modules(repo_root)?;
+    let listed = go_list_modules(repo_root, probe_env)?;
     let mut replacement_targets = HashMap::new();
     for selected in &listed {
         let Some(replacement) = &selected.replace else {
@@ -1362,7 +1405,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
                     ),
                 })?;
         if let Some((target, _)) =
-            local_replacement_target(repo_root, repo_root, directory, &modules)?
+            local_replacement_target(repo_root, repo_root, directory, &modules, probe_env)?
         {
             replacement_targets.insert(selected.path.clone(), target);
         }
@@ -1378,7 +1421,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
             .unwrap_or_default()
             .is_empty()
         {
-            local_replacement_target(repo_root, repo_root, new_path, &modules)?
+            local_replacement_target(repo_root, repo_root, new_path, &modules, probe_env)?
         } else {
             None
         };
@@ -1418,7 +1461,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
             ))
     });
 
-    let graph = go_mod_graph(repo_root)?;
+    let graph = go_mod_graph(repo_root, probe_env)?;
     let mut relationship_map =
         relationships_from_mod_graph(&graph, &member_paths, &replacement_targets)?;
     for module in &mut modules {
@@ -1442,7 +1485,7 @@ pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWo
         })
         .collect();
     let prune = GoPruneKnowledge {
-        domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+        domain: PRUNE_DOMAIN.clone(),
         go: work.go,
         toolchain: work.toolchain,
         package_directories,
@@ -1770,11 +1813,9 @@ impl GoTaskContract {
             )),
             Arc::new(self),
         )
-        .with_command_map_target(CommandMapTarget::Go)
+        .with_command_map_key(ToolchainId::GO.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("go"))
-        .with_prune_package_mode(PrunePackageMode::NativeDomain(
-            crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
-        ))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(PRUNE_DOMAIN.clone()))
     }
 }
 
@@ -1986,14 +2027,16 @@ fn go_change_observation(
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(GO_WORK)
         .with_rediscovery_file_name(GO_MOD)
-        .with_resolution_path(GO_WORK_SUM);
+        .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone());
     for module in modules {
         let manifest = AnchoredSystemPathBuf::new(repo_root, &module.manifest_path)?;
         let directory = manifest.parent().ok_or_else(|| Error::MissingGoMod {
             path: module.manifest_path.to_string(),
         })?;
-        observation = observation
-            .with_resolution_path(directory.join_component(GO_SUM).to_unix().to_string());
+        observation = observation.with_resolution_file(
+            directory.join_component(GO_SUM).to_unix().to_string(),
+            RESOLUTION_DOMAIN.clone(),
+        );
     }
     for prefix in cache_prefixes {
         observation = observation.with_ignore_prefix(prefix.clone());
@@ -2008,11 +2051,7 @@ fn package_from_module(
     go_flags: &str,
 ) -> DiscoveredPackage {
     let name = module.package_name().to_string();
-    let descriptor = PackageJson {
-        name: Some(turborepo_errors::Spanned::new(name.clone())),
-        ..Default::default()
-    };
-    DiscoveredPackage::package(Some(name), descriptor, module.manifest_path.clone())
+    DiscoveredPackage::package(Some(name), module.manifest_path.clone())
         .with_native_relationships(module.relationships.clone())
         .with_native_tasks(native_tasks_for_module(module))
         .with_task_contract(
@@ -2026,11 +2065,22 @@ fn package_from_module(
 /// `futureFlags.experimentalGoWorkspaces` is enabled.
 pub(crate) struct GoContributor {
     repo_root: AbsoluteSystemPathBuf,
+    probe_env: ProbeEnv,
 }
 
 impl GoContributor {
     pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { repo_root })
+        Self::new_with_probe_env(repo_root, ProbeEnv::default())
+    }
+
+    pub(crate) fn new_with_probe_env(
+        repo_root: AbsoluteSystemPathBuf,
+        probe_env: ProbeEnv,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            repo_root,
+            probe_env,
+        })
     }
 
     /// Cheap scope inventory without invoking `go` (see [`scope_inventory`]).
@@ -2119,7 +2169,6 @@ fn contributed_packages(
     packages.push(
         DiscoveredPackage::aggregate(
             GO_WORKSPACE_NAME.to_string(),
-            PackageJson::default(),
             repo_root.join_component(GO_WORK),
         )
         .with_native_relationships(workspace_relationships)
@@ -2165,7 +2214,7 @@ fn contributed_packages(
         }
     }
     let resolution = ExternalResolutionDomain::new(
-        GO_RESOLUTION_DOMAIN.clone(),
+        RESOLUTION_DOMAIN.clone(),
         ToolchainId::GO,
         AnchoredSystemPathBuf::default(),
         members,
@@ -2192,15 +2241,17 @@ impl RepositoryContributor for GoContributor {
 
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
         Box::pin(async move {
-            let workspace =
-                turborepo_rayon_compat::block_in_place(|| discover_workspace(&self.repo_root))
-                    .map_err(contribution_failure)?;
-            let environment =
-                turborepo_rayon_compat::block_in_place(|| go_environment(&self.repo_root))
-                    .map_err(contribution_failure)?;
+            let workspace = turborepo_rayon_compat::block_in_place(|| {
+                discover_workspace_with_env(&self.repo_root, &self.probe_env)
+            })
+            .map_err(contribution_failure)?;
+            let environment = turborepo_rayon_compat::block_in_place(|| {
+                go_environment(&self.repo_root, &self.probe_env)
+            })
+            .map_err(contribution_failure)?;
             contributed_packages(&self.repo_root, workspace, &environment, || {
                 turborepo_rayon_compat::block_in_place(|| {
-                    go_toolchain_identity(&self.repo_root, &environment)
+                    go_toolchain_identity(&self.repo_root, &environment, &self.probe_env)
                 })
             })
             .map_err(contribution_failure)
@@ -2220,6 +2271,7 @@ mod tests {
     use crate::{
         discovery::DiscoveryResponse,
         package_graph::{PackageGraph, PackageName},
+        package_json::PackageJson,
         package_manager::PackageManager,
     };
 
@@ -2545,18 +2597,19 @@ mod tests {
         // on each side, so neither a warm cache nor a spike from a concurrent
         // test decides the comparison.
         let mut serial = std::time::Duration::MAX;
+        let probe_env = ProbeEnv::default();
         for _ in 0..2 {
             let start = Instant::now();
-            go_work_json(&root).unwrap();
-            go_list_modules(&root).unwrap();
-            go_mod_graph(&root).unwrap();
+            go_work_json(&root, &probe_env).unwrap();
+            go_list_modules(&root, &probe_env).unwrap();
+            go_mod_graph(&root, &probe_env).unwrap();
             let _ = tracked_source_files(&root);
             validate_single_workspace(&root, &member_dirs).unwrap();
             let mut total = start.elapsed();
             for member_dir in &member_dirs {
                 let member_start = Instant::now();
-                go_mod_edit_json(&root, member_dir).unwrap();
-                module_package_inputs(member_dir).unwrap();
+                go_mod_edit_json(&root, member_dir, &probe_env).unwrap();
+                module_package_inputs(member_dir, &probe_env).unwrap();
                 total += member_start.elapsed();
             }
             serial = serial.min(total);
@@ -2871,7 +2924,7 @@ mod tests {
     #[test]
     fn prune_plan_expands_dependencies_and_renders_workspace_deterministically() {
         let knowledge = GoPruneKnowledge {
-            domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+            domain: PRUNE_DOMAIN.clone(),
             go: "1.22".to_string(),
             toolchain: Some("go1.22.0".to_string()),
             package_directories: HashMap::from([
@@ -4178,7 +4231,9 @@ mod tests {
             if file == "tagged.go" && nested_main {
                 // A genuinely source-free root must retain artifact inference.
                 assert_eq!(
-                    module_package_inputs(&module_dir).unwrap().1,
+                    module_package_inputs(&module_dir, &ProbeEnv::default())
+                        .unwrap()
+                        .1,
                     Some(HashSet::new())
                 );
             }
@@ -4196,7 +4251,8 @@ mod tests {
                 .unwrap();
             let asset = module_dir.join_component("api.exe");
             asset.create_with_contents("embedded input before").unwrap();
-            let (runnable_target, root_source_inputs) = module_package_inputs(&module_dir).unwrap();
+            let (runnable_target, root_source_inputs) =
+                module_package_inputs(&module_dir, &ProbeEnv::default()).unwrap();
             let module = GoModule {
                 module_path: "example.com/api/v2".to_string(),
                 manifest_path: module_dir.join_component(GO_MOD),
@@ -4490,7 +4546,10 @@ mod tests {
             .create_with_contents("package main\nfunc main() {}\n")
             .unwrap();
         assert_eq!(
-            module_package_inputs(&module_dir).unwrap().0.as_deref(),
+            module_package_inputs(&module_dir, &ProbeEnv::default())
+                .unwrap()
+                .0
+                .as_deref(),
             Some("./cmd/server/v2")
         );
     }
@@ -4511,7 +4570,7 @@ mod tests {
         std::os::unix::fs::symlink(root.as_std_path(), link.as_std_path()).unwrap();
 
         let (runnable_target, root_source_inputs) =
-            module_package_inputs(&link.join_component("app")).unwrap();
+            module_package_inputs(&link.join_component("app"), &ProbeEnv::default()).unwrap();
         assert_eq!(runnable_target.as_deref(), Some("."));
         assert_eq!(
             root_source_inputs,
@@ -4780,8 +4839,8 @@ mod tests {
             ChangeObservation::new()
                 .with_rediscovery_file_name(GO_WORK)
                 .with_rediscovery_file_name(GO_MOD)
-                .with_resolution_path(GO_WORK_SUM)
-                .with_resolution_path("apps/api/go.sum")
+                .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
+                .with_resolution_file("apps/api/go.sum", RESOLUTION_DOMAIN.clone())
                 .with_ignore_prefix(".cache/go-build")
         );
     }
@@ -4987,7 +5046,7 @@ mod tests {
     impl MemoryGoPrune {
         fn knowledge(&self) -> GoPruneKnowledge {
             GoPruneKnowledge {
-                domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+                domain: PRUNE_DOMAIN.clone(),
                 go: self.go.clone(),
                 toolchain: self.toolchain.clone(),
                 package_directories: self.directories.iter().cloned().collect(),
@@ -5025,7 +5084,7 @@ mod tests {
                     prune: Some(self.prune.as_ref().map_or_else(
                         || {
                             GoPruneKnowledge {
-                                domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+                                domain: PRUNE_DOMAIN.clone(),
                                 go: "1.22".to_string(),
                                 toolchain: None,
                                 package_directories: self
@@ -5188,7 +5247,7 @@ mod tests {
         // manifest and sum.
         assert_eq!(resolutions.len(), 1);
         let domain = &resolutions[0];
-        assert_eq!(domain.id(), &GO_RESOLUTION_DOMAIN);
+        assert_eq!(domain.id(), &RESOLUTION_DOMAIN);
         assert_eq!(domain.toolchain(), &ToolchainId::GO);
         assert_eq!(domain.members(), ["api", "lib", GO_WORKSPACE_NAME]);
         let sources = domain
@@ -5237,9 +5296,9 @@ mod tests {
             &ChangeObservation::new()
                 .with_rediscovery_file_name(GO_WORK)
                 .with_rediscovery_file_name(GO_MOD)
-                .with_resolution_path(GO_WORK_SUM)
-                .with_resolution_path("apps/api/go.sum")
-                .with_resolution_path("packages/lib/go.sum")
+                .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
+                .with_resolution_file("apps/api/go.sum", RESOLUTION_DOMAIN.clone())
+                .with_resolution_file("packages/lib/go.sum", RESOLUTION_DOMAIN.clone())
                 .with_ignore_prefix(".cache/go-build")
                 .with_ignore_prefix(".cache/go-mod")
         );
@@ -5597,7 +5656,7 @@ mod tests {
                 ChangeObservation::new()
                     .with_rediscovery_file_name(GO_WORK)
                     .with_rediscovery_file_name(GO_MOD)
-                    .with_resolution_path(GO_WORK_SUM)
+                    .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
                     .with_ignore_prefix(".cache/build")
                     .with_ignore_prefix(".cache/mod")
             ]
@@ -5628,7 +5687,7 @@ mod tests {
             graph: String::new(),
             listed: Vec::new(),
             prune: Some(GoPruneKnowledge {
-                domain: crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+                domain: PRUNE_DOMAIN.clone(),
                 go: "1.22".to_string(),
                 toolchain: None,
                 package_directories: HashMap::from([("api".to_string(), "apps/api".to_string())]),
@@ -5657,8 +5716,8 @@ mod tests {
                 ChangeObservation::new()
                     .with_rediscovery_file_name(GO_WORK)
                     .with_rediscovery_file_name(GO_MOD)
-                    .with_resolution_path(GO_WORK_SUM)
-                    .with_resolution_path("apps/api/go.sum")
+                    .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
+                    .with_resolution_file("apps/api/go.sum", RESOLUTION_DOMAIN.clone())
                     .with_ignore_prefix(".cache/build")
                     .with_ignore_prefix(".cache/mod")
             ]

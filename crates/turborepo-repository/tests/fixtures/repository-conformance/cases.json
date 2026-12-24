@@ -1,0 +1,289 @@
+{
+  "policies": {
+    "declaration-required": "turbo names a package manager from a package.json declaration (`devEngines.packageManager` or the legacy `packageManager` field) and leaves a repository that declares nothing unresolved. The TypeScript side also accepts a lockfile on its own. Turbo's own error asks for the declaration, so converging this changes user-visible behaviour and needs a release note.",
+    "legacy-bun-lockfile": "Rust refuses a repository whose only bun lockfile is the binary `bun.lockb`, and asks for `bun install --save-text-lockfile`. TypeScript still answers bun.",
+    "ambiguous-lockfiles": "Rust refuses a repository carrying lockfiles from two package managers. TypeScript answers the first handler in `MANAGERS` order whose lockfile is present.",
+    "yarn-lockfile-format": "Rust reads `yarn.lock` to tell Yarn 1 from Berry, and refuses a file it cannot recognize. TypeScript answers yarn for any `yarn.lock`."
+  },
+  "cases": [
+    {
+      "name": "declared pnpm resolves to pnpm",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@9.12.3"
+        }
+      },
+      "expected": "pnpm"
+    },
+    {
+      "name": "a devEngines declaration follows the same rules",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarn",
+              "version": "4.1.1"
+            }
+          }
+        }
+      },
+      "expected": "yarn"
+    },
+    {
+      "name": "a devEngines version range within one major is accepted",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "^9.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm"
+    },
+    {
+      "name": "a declared npm wins over a pnpm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "npm@10.5.0"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "npm"
+    },
+    {
+      "name": "a declared yarn wins over an npm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@1.22.19"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "yarn"
+    },
+    {
+      "name": "a declared yarn 3 keeps its declaration over a yarn 1 lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@3.2.3"
+        },
+        "yarn.lock": "# yarn lockfile v1\n"
+      },
+      "expected": "yarn"
+    },
+    {
+      "name": "a declared pnpm 6 resolves to pnpm",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@6.35.1"
+        }
+      },
+      "expected": "pnpm"
+    },
+    {
+      "name": "a declared nub resolves the lockfile it borrows",
+      "files": {
+        "package.json": {
+          "packageManager": "nub@0.6.0"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "nub"
+    },
+    {
+      "name": "a declared aube resolves the lockfile it borrows",
+      "files": {
+        "package.json": {
+          "packageManager": "aube@0.4.0"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "aube"
+    },
+    {
+      "name": "a declared vlt reads its workspaces from vlt.json",
+      "files": {
+        "package.json": {
+          "packageManager": "vlt@1.9.0"
+        },
+        "vlt.json": {
+          "workspaces": ["packages/*"]
+        },
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "vlt"
+    },
+    {
+      "name": "a malformed declaration falls back to the lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "npm"
+    },
+    {
+      "name": "a monorepo with a declared pnpm and a workspace file",
+      "files": {
+        "package.json": {
+          "name": "monorepo",
+          "private": true,
+          "packageManager": "pnpm@9.12.3"
+        },
+        "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
+        "packages/app/package.json": {
+          "name": "app",
+          "version": "1.0.0"
+        }
+      },
+      "expected": "pnpm"
+    },
+    {
+      "name": "no declaration and no lockfile leaves the repository unresolved",
+      "files": {
+        "package.json": {}
+      },
+      "expected": "unresolved"
+    },
+    {
+      "name": "an invalid devEngines declaration fails instead of guessing",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarnn",
+              "version": "4.1.1"
+            }
+          }
+        }
+      },
+      "expected": "unresolved"
+    },
+    {
+      "name": "an aube-first repository with only aube's own lockfile is unresolved",
+      "files": {
+        "package.json": {},
+        "aube-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "unresolved"
+    },
+    {
+      "name": "an npm lockfile on its own",
+      "files": {
+        "package.json": {},
+        "package-lock.json": "{}\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "npm",
+        "policy": "declaration-required"
+      }
+    },
+    {
+      "name": "a pnpm lockfile on its own",
+      "files": {
+        "package.json": {},
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "pnpm",
+        "policy": "declaration-required"
+      }
+    },
+    {
+      "name": "a yarn lockfile on its own",
+      "files": {
+        "package.json": {},
+        "yarn.lock": "# yarn lockfile v1\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "yarn",
+        "policy": "declaration-required"
+      }
+    },
+    {
+      "name": "a bun text lockfile on its own",
+      "files": {
+        "package.json": {},
+        "bun.lock": ""
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "bun",
+        "policy": "declaration-required"
+      }
+    },
+    {
+      "name": "a vlt lockfile on its own",
+      "files": {
+        "package.json": {},
+        "vlt-lock.json": "{}\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "vlt",
+        "policy": "declaration-required"
+      }
+    },
+    {
+      "name": "a pnpm workspace file before the first install",
+      "files": {
+        "package.json": {},
+        "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "pnpm",
+        "policy": "declaration-required"
+      }
+    },
+    {
+      "name": "a malformed declaration with a bun binary lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "bun.lockb": ""
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "bun",
+        "policy": "legacy-bun-lockfile"
+      }
+    },
+    {
+      "name": "a malformed declaration with a yarn and an npm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "yarn.lock": "# yarn lockfile v1\n",
+        "package-lock.json": "{}\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "yarn",
+        "policy": "ambiguous-lockfiles"
+      }
+    },
+    {
+      "name": "a malformed declaration with an unrecognizable yarn lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "yarn.lock": "not a yarn lockfile\n"
+      },
+      "divergence": {
+        "rust": "unresolved",
+        "typescript": "yarn",
+        "policy": "yarn-lockfile-format"
+      }
+    }
+  ]
+}

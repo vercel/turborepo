@@ -1,6 +1,6 @@
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_auth::AuthPaths;
-use turborepo_secret::Credential;
+use turborepo_secret::{Credential, CredentialOrigin};
 
 use crate::{ConfigurationOptions, Error, ResolvedConfigurationOptions};
 
@@ -36,11 +36,15 @@ impl ConfigurationFileInputs {
 
 pub struct ConfigFile {
     path: AbsoluteSystemPathBuf,
+    credential_origin: CredentialOrigin,
 }
 
 impl ConfigFile {
     pub(crate) fn from_path(path: AbsoluteSystemPathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            credential_origin: CredentialOrigin::TurboConfigFile,
+        }
     }
 
     pub fn global_config(override_path: Option<AbsoluteSystemPathBuf>) -> Result<Self, Error> {
@@ -51,12 +55,15 @@ impl ConfigFile {
                 .ok_or(Error::NoGlobalConfigPath)?
                 .to_owned(),
         };
-        Ok(Self { path })
+        Ok(Self::from_path(path))
     }
 
     pub fn local_config(repo_root: &AbsoluteSystemPath) -> Self {
         let path = repo_root.join_components(&[".turbo", "config.json"]);
-        Self { path }
+        Self {
+            path,
+            credential_origin: CredentialOrigin::LocalConfigFile,
+        }
     }
 }
 
@@ -74,10 +81,13 @@ impl ResolvedConfigurationOptions for ConfigFile {
             })?
             .filter(|s| !s.is_empty());
 
-        let global_config = contents
+        let mut config: ConfigurationOptions = contents
             .as_deref()
             .map_or_else(|| Ok(ConfigurationOptions::default()), serde_json::from_str)?;
-        Ok(global_config)
+        config.token = config
+            .token
+            .map(|token| token.with_origin(self.credential_origin));
+        Ok(config)
     }
 }
 
@@ -178,8 +188,10 @@ impl ResolvedConfigurationOptions for AuthFile {
             && !suppress_legacy_fallback
             && let Some(path) = self.legacy_path.as_ref()
         {
-            token = load_token(path)?
-                .map(|token| Credential::saved_vercel(token.into_inner().expose().into()));
+            token = load_token(path)?.map(|token| {
+                Credential::saved_vercel(token.into_inner().expose().into())
+                    .with_origin(CredentialOrigin::LegacyVercelAuthFile)
+            });
         }
 
         if let Some(token) = token {
@@ -190,7 +202,7 @@ impl ResolvedConfigurationOptions for AuthFile {
         }
 
         let vercel_dpop_login_detected = existing_config.credential().is_none()
-            && turborepo_auth::is_vercel(existing_config.api_url())
+            && turborepo_api_client::is_vercel_url(existing_config.api_url())
             && self
                 .legacy_path
                 .as_deref()

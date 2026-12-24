@@ -57,7 +57,7 @@ pub async fn run(
     verbosity: u8,
     global_warning: Option<String>,
 ) -> Result<i32, run::Error> {
-    let managed = managed::activate(&base)?;
+    let managed = managed::select(&base)?;
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
@@ -105,7 +105,7 @@ pub async fn run(
 
     let mut run_builder = {
         let _span = tracing::info_span!("run_builder_new").entered();
-        let mut input = base.run_builder_input()?;
+        let mut input = base.run_builder_input();
         input.managed_environment = managed;
         RunBuilder::new(input, Some(http_client))?
     };
@@ -164,7 +164,7 @@ async fn run_with_ui(
         // When the TUI starts, its thread holds the screen guard on the
         // terminal sink, silencing streamed output until the user toggles out
         // of the alternate screen or the render thread exits.
-        run.start_ui(sinks.terminal.clone())?.unzip()
+        run.start_ui(sinks.terminal.clone()).await?.unzip()
     };
 
     if let Some(UISender::Tui(ref tui_sender)) = sender {
@@ -264,9 +264,6 @@ mod tests {
 
     use super::{RunOutcome, wait_for_run_cleanup_on_signal};
 
-    #[cfg(windows)]
-    const DEFAULT_SIGNAL: Signal = Signal::CtrlC;
-    #[cfg(not(windows))]
     const DEFAULT_SIGNAL: Signal = Signal::Interrupt;
 
     #[tokio::test]

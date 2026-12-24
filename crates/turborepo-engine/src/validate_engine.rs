@@ -402,9 +402,11 @@ mod test {
     use turbopath::AbsoluteSystemPath;
     use turborepo_errors::Spanned;
     use turborepo_repository::{
+        bootstrap::Registry,
         discovery::{DiscoveryResponse, PackageDiscovery, WorkspaceData},
         package_graph::PackageGraph,
         package_json::PackageJson,
+        toolchain::ToolchainId,
     };
 
     use super::*;
@@ -524,7 +526,7 @@ mod test {
             .with_package_discovery(DummyDiscovery(
                 turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
             ))
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();

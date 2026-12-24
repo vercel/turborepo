@@ -6,40 +6,19 @@ use ratatui::{
     widgets::{Block, List, ListItem, Padding},
 };
 
-const BIND_LIST: &[&str] = [
-    "l       - Toggle log panel",
-    "m       - Toggle this help popup",
-    "↑ or k  - Select previous task",
-    "↓ or j  - Select next task",
-    "h       - Show selected task logs full-screen (toggle)",
-    "s       - Stream all task logs (toggle)",
-    "Shift+h - Toggle task list",
-    "p       - Toggle pinned task selection",
-    "/       - Filter tasks to search term",
-    "ESC     - Clear filter",
-    "i       - Interact with task",
-    "Ctrl+z  - Stop interacting with task",
-    "c       - Copy logs selection (Only when logs are selected)",
-    "u       - Scroll logs up",
-    "d       - Scroll logs down",
-    "Shift+u - Page logs up",
-    "Shift+d - Page logs down",
-    "Shift+c - Clear logs",
-    "t       - Jump to top of logs",
-    "b       - Jump to bottom of logs",
-]
-.as_slice();
+use super::keymap;
 
 pub fn popup_area(area: Rect) -> Rect {
+    let lines = keymap::help_lines();
     let screen_width = area.width;
     let screen_height = area.height;
 
-    let popup_width = BIND_LIST
+    let popup_width = lines
         .iter()
-        .map(|s| s.len().saturating_add(4))
+        .map(|line| line.chars().count().saturating_add(4))
         .max()
         .unwrap_or(0) as u16;
-    let popup_height = min((BIND_LIST.len().saturating_add(4)) as u16, screen_height);
+    let popup_height = min((lines.len().saturating_add(4)) as u16, screen_height);
 
     let x = screen_width.saturating_sub(popup_width) / 2;
     let y = screen_height.saturating_sub(popup_height) / 2;
@@ -60,16 +39,17 @@ pub fn popup_area(area: Rect) -> Rect {
 }
 
 pub fn popup(area: Rect) -> List<'static> {
+    let lines = keymap::help_lines();
     let available_height = area.height.saturating_sub(4) as usize;
 
-    let items: Vec<ListItem> = BIND_LIST
+    let items: Vec<ListItem> = lines
         .iter()
         .take(available_height)
-        .map(|item| ListItem::new(Line::from(*item)))
+        .map(|item| ListItem::new(Line::from(item.clone())))
         .collect();
 
-    let title_bottom = if available_height < BIND_LIST.len() {
-        let binds_not_visible = BIND_LIST.len().saturating_sub(available_height);
+    let title_bottom = if available_height < lines.len() {
+        let binds_not_visible = lines.len().saturating_sub(available_height);
 
         let pluralize = if binds_not_visible > 1 { "s" } else { "" };
         let message =
@@ -90,13 +70,13 @@ pub fn popup(area: Rect) -> List<'static> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tui::{event::Event, input::bound_hint_events};
+    use crate::tui::{event::Event, keymap::bound_hint_events};
 
     #[test]
-    fn test_bind_list_names_bound_keys() {
-        for hint in BIND_LIST {
+    fn test_help_lines_name_bound_keys() {
+        for hint in keymap::help_lines() {
             assert!(
-                !bound_hint_events(hint).is_empty(),
+                !bound_hint_events(&hint).is_empty(),
                 "no key labels in {hint:?}"
             );
         }
@@ -104,12 +84,26 @@ mod test {
 
     #[test]
     fn test_task_list_hint_matches_sidebar_binding() {
-        let hint = BIND_LIST
-            .iter()
-            .find(|hint| hint.contains("task list"))
+        let hint = keymap::help_lines()
+            .into_iter()
+            .find(|hint| hint.ends_with("Toggle task list"))
             .expect("task list hint");
-        let events = bound_hint_events(hint);
+        let events = bound_hint_events(&hint);
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], Event::ToggleSidebar));
+    }
+
+    #[test]
+    fn test_help_popup_fits_in_63_column_terminal() {
+        let area = popup_area(Rect::new(0, 0, 63, 30));
+        assert_eq!(area.width, 63);
+        let inner_width = area.width.saturating_sub(4) as usize;
+        for line in keymap::help_lines() {
+            assert!(
+                line.chars().count() <= inner_width,
+                "help line clips in 63-column terminal ({} > {inner_width}): {line:?}",
+                line.chars().count()
+            );
+        }
     }
 }

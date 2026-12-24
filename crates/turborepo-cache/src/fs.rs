@@ -9,7 +9,7 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheSource,
+    ArchivePathRemap, CacheError, CacheHitMetadata, CacheSource,
     artifact_body::{Artifact, ArtifactBody},
     cache_archive::{CacheReader, CacheWriter},
     format::{
@@ -123,21 +123,32 @@ impl FSCache {
         }
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
-        match self.lookup(anchor, hash, u64::MAX)? {
+        self.fetch_with_remap(anchor, hash, &ArchivePathRemap::none())
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn fetch_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        hash: &str,
+        remap: &ArchivePathRemap,
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
+        match self.lookup(anchor, hash, u64::MAX, remap)? {
             LocalLookup::Miss => Ok(None),
             LocalLookup::Unchanged(metadata, files) => Ok(Some((metadata, files))),
             LocalLookup::Restore(previous_manifest) => {
-                self.restore(anchor, hash, previous_manifest)
+                self.restore(anchor, hash, previous_manifest, remap)
             }
             // Unreachable with an unlimited manifest size, but restoring is
             // always correct.
-            LocalLookup::ManifestTooLarge => self.restore(anchor, hash, None),
+            LocalLookup::ManifestTooLarge => self.restore(anchor, hash, None, remap),
         }
     }
 
@@ -154,6 +165,7 @@ impl FSCache {
         anchor: &AbsoluteSystemPath,
         hash: &str,
         max_manifest_bytes: u64,
+        remap: &ArchivePathRemap,
     ) -> Result<LocalLookup, Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
 
@@ -174,7 +186,7 @@ impl FSCache {
         // Fast path: if a manifest exists and ALL files on disk still match,
         // skip opening/decompressing the tar entirely.
         if let Some(ref manifest) = previous_manifest
-            && let Some(file_list) = manifest.validate_all(anchor)
+            && let Some(file_list) = manifest.validate_all(anchor, remap)
         {
             let meta = CacheMetadata::read(&paths.meta())?;
             self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
@@ -201,6 +213,7 @@ impl FSCache {
         anchor: &AbsoluteSystemPath,
         hash: &str,
         previous_manifest: Option<crate::cache_archive::RestoreManifest>,
+        remap: &ArchivePathRemap,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
@@ -217,7 +230,7 @@ impl FSCache {
         };
 
         let (restored_files, new_manifest) =
-            cache_reader.restore(anchor, previous_manifest.as_ref())?;
+            cache_reader.restore_with_remap(anchor, previous_manifest.as_ref(), remap)?;
 
         // Write the manifest before returning: a detached writer is lost when
         // the process exits first, and every later hit then restores again.
@@ -303,6 +316,7 @@ impl FSCache {
         Ok(())
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub fn put(
         &self,
@@ -313,11 +327,34 @@ impl FSCache {
         sha: Option<&str>,
         dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
+        self.put_with_remap(
+            anchor,
+            hash,
+            files,
+            &ArchivePathRemap::none(),
+            duration,
+            sha,
+            dirty_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn put_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        hash: &str,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
+        duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
+    ) -> Result<(), Error> {
         let paths = EntryPaths::new(&self.cache_directory, hash);
         let cache_path = paths.archive();
 
         let mut cache_item = CacheWriter::create(&cache_path)?;
-        let manifest = cache_item.add_files(anchor, files)?;
+        let manifest = cache_item.add_files_with_remap(anchor, files, remap)?;
 
         // Finish the archive (performs atomic rename from temp to final path)
         cache_item.finish()?;
@@ -389,8 +426,9 @@ impl ArtifactStore for FSCache {
         &'a self,
         anchor: &'a AbsoluteSystemPath,
         key: &'a str,
+        remap: &'a ArchivePathRemap,
     ) -> StoreFuture<'a, Result<Option<StoreGet>, CacheError>> {
-        match self.lookup(anchor, key, MAX_IN_PLACE_MANIFEST_BYTES) {
+        match self.lookup(anchor, key, MAX_IN_PLACE_MANIFEST_BYTES, remap) {
             Ok(LocalLookup::Miss) => Box::pin(std::future::ready(Ok(None))),
             Ok(LocalLookup::Unchanged(metadata, files)) => {
                 Box::pin(std::future::ready(Ok(Some(StoreGet::Restored {
@@ -434,9 +472,12 @@ impl ArtifactStore for FSCache {
                 let fs = self.clone();
                 let anchor = anchor.to_owned();
                 let key = key.to_owned();
+                let remap = remap.clone();
                 Box::pin(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || fs.fetch(&anchor, &key)).await??;
+                    let result = tokio::task::spawn_blocking(move || {
+                        fs.fetch_with_remap(&anchor, &key, &remap)
+                    })
+                    .await??;
                     Ok(result.map(|(metadata, files)| StoreGet::Restored {
                         metadata,
                         files,
@@ -487,6 +528,7 @@ impl ArtifactStore for FSCache {
         anchor: &'a AbsoluteSystemPath,
         key: &'a str,
         files: &'a [AnchoredSystemPathBuf],
+        remap: &'a ArchivePathRemap,
         duration: u64,
         sha: Option<&'a str>,
         dirty_hash: Option<&'a str>,
@@ -495,14 +537,16 @@ impl ArtifactStore for FSCache {
         let anchor = anchor.to_owned();
         let key = key.to_owned();
         let files = files.to_vec();
+        let remap = remap.clone();
         let sha = sha.map(str::to_owned);
         let dirty_hash = dirty_hash.map(str::to_owned);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                fs.put(
+                fs.put_with_remap(
                     &anchor,
                     &key,
                     &files,
+                    &remap,
                     duration,
                     sha.as_deref(),
                     dirty_hash.as_deref(),
@@ -1518,19 +1562,20 @@ mod test {
         dist.remove_dir_all()?;
         let archive = cache.cache_directory().join_component("restored.tar.zst");
         let (restored, manifest) = CacheReader::open(&archive)?.restore(repo_root_path, None)?;
+        let no_remap = ArchivePathRemap::none();
         assert_eq!(
-            manifest.validate_all(repo_root_path),
+            manifest.validate_all(repo_root_path, &no_remap),
             Some(restored),
             "the fast path should report what the restore did"
         );
 
         dist.join_component("empty").remove_dir()?;
         assert!(
-            manifest.validate_all(repo_root_path).is_none(),
+            manifest.validate_all(repo_root_path, &no_remap).is_none(),
             "a deleted directory must invalidate the manifest"
         );
         dist.join_component("empty").create_dir_all()?;
-        assert!(manifest.validate_all(repo_root_path).is_some());
+        assert!(manifest.validate_all(repo_root_path, &no_remap).is_some());
 
         // `link` is restored as soon as it is read; `dangling` and `early`
         // only once every other entry is restored.
@@ -1539,24 +1584,27 @@ mod test {
             let target = link.read_link()?;
             link.remove_file()?;
             assert!(
-                manifest.validate_all(repo_root_path).is_none(),
+                manifest.validate_all(repo_root_path, &no_remap).is_none(),
                 "deleting {link} must invalidate the manifest"
             );
             link.symlink_to_file("b.txt")?;
             assert!(
-                manifest.validate_all(repo_root_path).is_none(),
+                manifest.validate_all(repo_root_path, &no_remap).is_none(),
                 "retargeting {link} must invalidate the manifest"
             );
             link.remove_file()?;
             link.symlink_to_file(target.as_str())?;
-            assert!(manifest.validate_all(repo_root_path).is_some());
+            assert!(manifest.validate_all(repo_root_path, &no_remap).is_some());
         }
 
         // A restore that skips unchanged files still records them.
         dist.join_component("link").remove_file()?;
         let (restored, manifest) =
             CacheReader::open(&archive)?.restore(repo_root_path, Some(&manifest))?;
-        assert_eq!(manifest.validate_all(repo_root_path), Some(restored));
+        assert_eq!(
+            manifest.validate_all(repo_root_path, &no_remap),
+            Some(restored)
+        );
         Ok(())
     }
 
@@ -1674,14 +1722,15 @@ mod test {
         let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
         let hash = "lookup_outcomes";
 
+        let no_remap = ArchivePathRemap::none();
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         assert!(matches!(
-            cache.lookup(repo_root_path, hash, u64::MAX)?,
+            cache.lookup(repo_root_path, hash, u64::MAX, &no_remap)?,
             LocalLookup::Miss
         ));
 
         cache.put(repo_root_path, hash, &files, 50, None, None)?;
-        match cache.lookup(repo_root_path, hash, u64::MAX)? {
+        match cache.lookup(repo_root_path, hash, u64::MAX, &no_remap)? {
             LocalLookup::Unchanged(metadata, restored) => {
                 assert_eq!(metadata.time_saved, 50);
                 assert_eq!(restored, files);
@@ -1689,7 +1738,7 @@ mod test {
             _ => panic!("unchanged outputs should not need a restore"),
         }
         assert!(matches!(
-            cache.lookup(repo_root_path, hash, 1)?,
+            cache.lookup(repo_root_path, hash, 1, &no_remap)?,
             LocalLookup::ManifestTooLarge
         ));
 
@@ -1697,12 +1746,12 @@ mod test {
         // manifest so unchanged files can still be skipped.
         output.create_with_contents("changed")?;
         let LocalLookup::Restore(Some(previous_manifest)) =
-            cache.lookup(repo_root_path, hash, u64::MAX)?
+            cache.lookup(repo_root_path, hash, u64::MAX, &no_remap)?
         else {
             panic!("a changed output should need a restore with the manifest");
         };
         let (metadata, restored) = cache
-            .restore(repo_root_path, hash, Some(previous_manifest))?
+            .restore(repo_root_path, hash, Some(previous_manifest), &no_remap)?
             .expect("the archive exists");
         assert_eq!(metadata.time_saved, 50);
         assert_eq!(restored, files);
@@ -1742,7 +1791,7 @@ mod test {
         // fast path instead of restoring every file again.
         assert!(
             matches!(
-                cache.lookup(repo_root_path, hash, u64::MAX)?,
+                cache.lookup(repo_root_path, hash, u64::MAX, &ArchivePathRemap::none())?,
                 LocalLookup::Unchanged(..)
             ),
             "the restore manifest must describe the restored files"

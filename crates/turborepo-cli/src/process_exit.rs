@@ -1,4 +1,5 @@
 //! Final process termination after explicit CLI cleanup.
+#![allow(clippy::disallowed_methods)]
 
 /// Exit with the CLI's status, preserving all 32 status bits on Windows.
 ///

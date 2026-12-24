@@ -146,6 +146,17 @@ fn managed_identity(selection: Option<&Arc<run::ManagedRun>>) -> Option<&str> {
     selection.map(|tools| tools.snapshot().fingerprint())
 }
 
+/// Announce a change to the run's task list to every sink.
+///
+/// The terminal UI draws the list from the same event every other sink
+/// receives, so watch mode needs no channel of its own. A logger without sinks
+/// has nothing to tell.
+fn announce_task_list(event: turborepo_log::TaskEvent) {
+    if let Some(logger) = turborepo_log::global_logger() {
+        logger.task_event(&event);
+    }
+}
+
 pub struct WatchClient {
     run: Arc<Run>,
     select_managed: ManagedSelector,
@@ -445,8 +456,9 @@ impl WatchTaskSelection<'_> {
 }
 
 impl WatchClient {
-    /// `base.managed_environment` is the startup selection, already activated
-    /// for turbo's own probes; `select_managed` reselects for each rerun.
+    /// `base.managed_environment` is the startup selection; `select_managed`
+    /// reselects for each rerun. Managed-tool variables are passed onto each
+    /// probe's `Command` rather than written to the process environment.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
@@ -520,11 +532,17 @@ impl WatchClient {
             source,
             scm,
         ));
-        // The watcher builds its own graph and must enable the same ecosystems.
+        // The watcher builds its own graph and must enable the same ecosystems
+        // and managed-tool probe overrides.
+        let probe_env = match &base.managed_environment {
+            Some(tools) => tools.probe_env().map_err(run::Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
         let graph_features =
             turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
                 &base.opts.future_flags,
-            );
+            )
+            .with_probe_env(probe_env);
         let package_changes_watcher = PackageChangesWatcher::new(
             base.repo_root.clone(),
             watcher.source(),
@@ -534,7 +552,6 @@ impl WatchClient {
             base.opts.run_opts.single_package,
             base.opts.repo_opts.allow_no_package_manager,
             graph_features,
-            base.opts.future_flags,
         );
 
         // Subscribe before building the Run so we don't miss the initial
@@ -586,7 +603,7 @@ impl WatchClient {
         // and flushes on connect().
         run.emit_run_prelude_logs();
 
-        let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone())?.unzip();
+        let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone()).await?.unzip();
 
         if let Some(UISender::Tui(ref tui_sender)) = ui_sender {
             sinks.tui.connect(tui_sender.clone());
@@ -920,7 +937,7 @@ impl WatchClient {
             engine: self.run.engine(),
             graph: self.run.pkg_dep_graph(),
             repo_root: self.run.repo_root(),
-            global_deps: &self.run.root_turbo_json().global_deps,
+            global_deps: self.run.root_turbo_json().global_deps_for_hash(),
             task_inputs: self.run.opts().future_flags.watch_using_task_inputs,
         }
         .impacted_by(pkgs, changed_files);
@@ -990,8 +1007,8 @@ impl WatchClient {
                     repo_root: self.base.repo_root.clone(),
                     version: self.base.version,
                     color_config: self.base.color_config,
-                    api_auth: self.base.api_auth.clone(),
                     managed_environment: self.reselect_managed()?,
+                    root_config: None,
                 };
 
                 let signal_handler = self.handler.clone();
@@ -1005,7 +1022,10 @@ impl WatchClient {
                 let reusable_graph = self.shared_pkg_graph.clone().filter(|graph| {
                     !package_graph_invalidated(
                         &changed_files,
-                        graph.package_manager().map(|pm| pm.lockfile_name()),
+                        graph
+                            .javascript()
+                            .package_manager()
+                            .map(|pm| pm.lockfile_name()),
                         &graph.active_watch_spec(),
                     )
                 });
@@ -1051,11 +1071,7 @@ impl WatchClient {
                     });
                 }
 
-                if let Some(sender) = &self.ui_sender
-                    && let Err(err) = sender.restart_tasks(task_names)
-                {
-                    tracing::warn!("failed to notify UI of restarted tasks: {err}");
-                }
+                announce_task_list(turborepo_log::TaskEvent::Restarted { tasks: task_names });
 
                 let ui_sender = self.ui_sender.clone();
                 Ok(RunHandle {
@@ -1075,8 +1091,8 @@ impl WatchClient {
                     repo_root: self.base.repo_root.clone(),
                     version: self.base.version,
                     color_config: self.base.color_config,
-                    api_auth: self.base.api_auth.clone(),
                     managed_environment: self.reselect_managed()?,
+                    root_config: None,
                 };
 
                 let mut run_builder = RunBuilder::new(base.clone(), None)?
@@ -1092,15 +1108,11 @@ impl WatchClient {
 
                 self.watched_packages = self.run.get_relevant_packages();
 
-                if let Some(sender) = &self.ui_sender {
-                    let task_names = self
-                        .run
-                        .engine()
-                        .tasks_with_command(self.run.pkg_dep_graph());
-                    if let Err(err) = sender.update_tasks(task_names) {
-                        tracing::warn!("failed to notify UI of updated tasks: {err}");
-                    }
-                }
+                let task_names = self
+                    .run
+                    .engine()
+                    .tasks_with_command(self.run.pkg_dep_graph());
+                announce_task_list(turborepo_log::TaskEvent::Planned { tasks: task_names });
 
                 let ui_sender = self.ui_sender.clone();
                 let run = self.run.clone();

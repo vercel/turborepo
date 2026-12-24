@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_setup::execution_identity::ExecutionSnapshot;
 
 use crate::{EnvironmentVariableMap, ManagedEnvironment};
@@ -34,6 +35,11 @@ impl ManagedRun {
     }
     pub fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
         self.environment.revalidate()
+    }
+
+    pub fn probe_env(&self) -> Result<ProbeEnv, String> {
+        self.revalidate()
+            .map(|overrides| ProbeEnv::from_managed_overrides(overrides.into_inner()))
     }
 }
 

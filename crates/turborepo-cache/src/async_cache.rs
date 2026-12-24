@@ -8,7 +8,8 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{APIAuth, APIClient};
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheOpts, http::UploadMap, multiplexer::CacheMultiplexer,
+    ArchivePathRemap, CacheError, CacheHitMetadata, CacheOpts, http::UploadMap,
+    multiplexer::CacheMultiplexer,
 };
 
 const WARNING_CUTOFF: u8 = 4;
@@ -20,16 +21,18 @@ pub struct AsyncCache {
     dry_run_sender: mpsc::UnboundedSender<(String, oneshot::Sender<Option<CacheHitMetadata>>)>,
 }
 
+struct WriteRequest {
+    anchor: AbsoluteSystemPathBuf,
+    key: String,
+    duration: u64,
+    files: Vec<AnchoredSystemPathBuf>,
+    remap: ArchivePathRemap,
+    sha: Option<String>,
+    dirty_hash: Option<String>,
+}
+
 enum WorkerRequest {
-    WriteRequest {
-        anchor: AbsoluteSystemPathBuf,
-        key: String,
-        duration: u64,
-        files: Vec<AnchoredSystemPathBuf>,
-        /// The Git state the entry records, resolved by the caller.
-        sha: Option<String>,
-        dirty_hash: Option<String>,
-    },
+    WriteRequest(Box<WriteRequest>),
     Flush(oneshot::Sender<()>),
     /// Shutdown the cache. The first oneshot notifies when shutdown starts and
     /// allows the user to inspect the status of the uploads. The second
@@ -69,14 +72,15 @@ impl AsyncCache {
             let mut shutdown_callback = None;
             while let Some(request) = write_consumer.recv().await {
                 match request {
-                    WorkerRequest::WriteRequest {
+                    WorkerRequest::WriteRequest(box WriteRequest {
                         anchor,
                         key,
                         duration,
                         files,
+                        remap,
                         sha,
                         dirty_hash,
-                    } => {
+                    }) => {
                         let Ok(permit) = semaphore.clone().acquire_owned().await else {
                             break;
                         };
@@ -86,10 +90,11 @@ impl AsyncCache {
                         workers.push(tokio::spawn(
                             async move {
                                 if let Err(err) = real_cache
-                                    .put(
+                                    .put_with_remap(
                                         &anchor,
                                         &key,
                                         &files,
+                                        &remap,
                                         duration,
                                         sha.as_deref(),
                                         dirty_hash.as_deref(),
@@ -193,16 +198,41 @@ impl AsyncCache {
         sha: Option<String>,
         dirty_hash: Option<String>,
     ) -> Result<(), CacheError> {
+        self.put_with_remap(
+            anchor,
+            key,
+            files,
+            ArchivePathRemap::none(),
+            duration,
+            sha,
+            dirty_hash,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub async fn put_with_remap(
+        &self,
+        anchor: AbsoluteSystemPathBuf,
+        key: String,
+        files: Vec<AnchoredSystemPathBuf>,
+        remap: ArchivePathRemap,
+        duration: u64,
+        sha: Option<String>,
+        dirty_hash: Option<String>,
+    ) -> Result<(), CacheError> {
         if self
             .writer_sender
-            .send(WorkerRequest::WriteRequest {
+            .send(WorkerRequest::WriteRequest(Box::new(WriteRequest {
                 anchor,
                 key,
                 duration,
                 files,
+                remap,
                 sha,
                 dirty_hash,
-            })
+            })))
             .await
             .is_err()
         {
@@ -251,7 +281,18 @@ impl AsyncCache {
         anchor: &AbsoluteSystemPath,
         key: &str,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
-        self.real_cache.fetch(anchor, key).await
+        self.fetch_with_remap(anchor, key, &ArchivePathRemap::none())
+            .await
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub async fn fetch_with_remap(
+        &self,
+        anchor: &AbsoluteSystemPath,
+        key: &str,
+        remap: &ArchivePathRemap,
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
+        self.real_cache.fetch_with_remap(anchor, key, remap).await
     }
 
     /// See [`CacheMultiplexer::prefetch_remote`].

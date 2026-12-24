@@ -38,7 +38,8 @@ pub(super) fn retain_task_dependencies(
     let future_flags = input.future_flags;
     let loader = PruneLoader {
         loader: UnifiedTurboJsonLoader::workspace(
-            TurboJsonReader::new(input.repo_root.clone()).with_future_flags(future_flags),
+            TurboJsonReader::new(input.repo_root.clone())
+                .with_root_config(input.root_config.clone()),
             input.root_turbo_json_path.clone(),
             package_graph.package_scope_directories(),
         ),

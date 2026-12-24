@@ -34,9 +34,8 @@ impl TelemetryClient for AnonAPIClient {
                 .json(&events),
         );
 
-        retry::make_retryable_request(telemetry_request, retry::RetryStrategy::Timeout)
+        retry::make_request(telemetry_request, retry::RetryStrategy::Timeout, None)
             .await?
-            .into_response()
             .error_for_status()?;
 
         Ok(())
@@ -81,9 +80,8 @@ impl TelemetryClient for DeferredTelemetryClient {
                 .json(&events),
         );
 
-        retry::make_retryable_request(telemetry_request, retry::RetryStrategy::Timeout)
+        retry::make_request(telemetry_request, retry::RetryStrategy::Timeout, None)
             .await?
-            .into_response()
             .error_for_status()?;
 
         Ok(())

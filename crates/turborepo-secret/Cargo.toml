@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Secret string and credential wrappers that prevent accidental leakage"
 
+[package.metadata]
+concept = "Values that must not leak through formatting, logging, or serialization."
+
 [lints]
 workspace = true
 

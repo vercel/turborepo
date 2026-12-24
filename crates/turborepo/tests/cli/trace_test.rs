@@ -617,11 +617,12 @@ fn another_root_turbo_json_selects_every_test() {
 }
 
 /// `turbo trace lint` takes its options from flags only: a baseline file in
-/// the repository root is not read (one that does not parse, or that names a
-/// finding the tree no longer has, would fail the check).
+/// the repository root and a `[lint]` configuration file are not read (a
+/// baseline that does not parse, or a configuration with an unknown rule,
+/// would fail the check).
 #[cfg(unix)]
 #[test]
-fn lint_reads_no_baseline_file() {
+fn lint_reads_no_baseline_or_config_file() {
     let dir = fixture("trace_jest");
     for text in [
         "this is not json\n",
@@ -637,6 +638,18 @@ fn lint_reads_no_baseline_file() {
                 stderr(&output)
             );
         }
+    }
+    let hints = dir.path().join("hints.toml");
+    fs::write(&hints, "[lint.rules]\nno-such-rule = \"error\"\n").unwrap();
+    let env = [("TURBO_TRACE_DEBUG_HINTS", hints.to_str().unwrap())];
+    for args in [&["lint"][..], &["lint", "--json"][..]] {
+        let output = trace_with_env(dir.path(), args, &env);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
     }
 }
 

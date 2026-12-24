@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use futures::{Stream, stream};
 
 use crate::signals::Signal;
@@ -22,7 +24,7 @@ pub fn get_signal() -> Result<impl Stream<Item = Option<Signal>>, Error> {
             let signal = if let Some(receiver) = wrapper_ctrl_c.as_mut() {
                 receiver.recv().await.flatten()
             } else if let Some(ctrl_c) = ctrl_c.as_mut() {
-                ctrl_c.recv().await.map(|_| Signal::CtrlC)
+                ctrl_c.recv().await.map(|_| Signal::Interrupt)
             } else {
                 None
             };
@@ -33,7 +35,7 @@ pub fn get_signal() -> Result<impl Stream<Item = Option<Signal>>, Error> {
 
 /// Ctrl+C relayed by the npm wrapper, which reads it in raw mode under a
 /// package manager terminal instead of letting a console event reach turbo.
-/// None when turbo receives console events directly. Each `Some(CtrlC)` is
+/// None when turbo receives console events directly. Each `Some(Interrupt)` is
 /// one keypress; `None` means the wrapper closed the pipe.
 #[cfg(windows)]
 pub fn wrapper_ctrl_c()
@@ -62,7 +64,7 @@ fn wrapper_ctrl_c_receiver(
             loop {
                 match unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) } {
                     1 if byte[0] == 0x03 => {
-                        if tx.send(Some(Signal::CtrlC)).is_err() {
+                        if tx.send(Some(Signal::Interrupt)).is_err() {
                             return;
                         }
                     }

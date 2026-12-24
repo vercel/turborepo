@@ -6,6 +6,9 @@ license = "MIT"
 description = "Test-framework adapters for `turbo trace`: config discovery and static evaluation, setup files, module mappers, mocks, snapshots and test discovery (jest, vitest)"
 publish = false
 
+[package.metadata]
+concept = "Test-runner adapters: what each runner's config adds to a test's inputs."
+
 [lib]
 bench = false
 
@@ -52,7 +55,7 @@ regex-automata = "0.4"
 fancy-regex = "0.20"
 serde = { workspace = true }
 serde_json = { workspace = true }
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
 insta = { workspace = true }

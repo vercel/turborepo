@@ -16,8 +16,8 @@ use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
 use turborepo_secret::Credential;
 #[cfg(not(test))]
-use turborepo_ui::CYAN;
-use turborepo_ui::{BOLD, DialoguerTheme, GREY};
+use turborepo_style::CYAN;
+use turborepo_style::{BOLD, DialoguerTheme, GREY};
 use turborepo_vercel_api::{CachingStatus, Team};
 
 use crate::{commands::CommandBase, config};
@@ -372,7 +372,7 @@ fn should_link_remote_cache(base: &CommandBase, location: &str) -> Result<bool, 
 /// Explains a failed team lookup when the API isn't Vercel's, since a
 /// self-hosted Remote Cache is connected through `turbo.json` instead.
 fn teams_request_error(error: turborepo_api_client::Error, api_url: &str) -> Error {
-    if turborepo_auth::is_vercel(api_url) {
+    if turborepo_api_client::is_vercel_url(api_url) {
         Error::TeamsRequest(error)
     } else {
         Error::SelfHostedTeamsRequest(error)
@@ -396,8 +396,8 @@ mod test {
     use tempfile::{NamedTempFile, TempDir};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_run_opts::Opts;
-    use turborepo_ui::ColorConfig;
+    use turborepo_run_opts::{Ambient, Opts};
+    use turborepo_style::ColorConfig;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
@@ -433,7 +433,7 @@ mod test {
             .unwrap();
 
         let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), &Default::default(), config).unwrap(),
+            Opts::new(&repo_root, &Default::default(), config, Ambient::default()).unwrap(),
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
@@ -571,15 +571,19 @@ mod test {
 
     #[test]
     fn test_vercel_team_lookup_failure_keeps_its_own_message() {
-        let error = turborepo_api_client::Error::UnknownStatus {
+        let error = || turborepo_api_client::Error::UnknownStatus {
             code: "forbidden".to_string(),
             message: "Not authorized".to_string(),
             backtrace: std::backtrace::Backtrace::capture(),
         };
 
         assert!(matches!(
-            super::teams_request_error(error, "https://vercel.com/api"),
+            super::teams_request_error(error(), "https://vercel.com/api"),
             link::Error::TeamsRequest(_)
+        ));
+        assert!(matches!(
+            super::teams_request_error(error(), "https://token@vercel.com/api"),
+            link::Error::SelfHostedTeamsRequest(_)
         ));
     }
 
@@ -632,7 +636,7 @@ mod test {
             .build_with_inputs(std::collections::HashMap::new(), file_inputs.clone())?;
 
         let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
+            Opts::new(&repo_root, &Default::default(), config, Ambient::default())?,
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
@@ -690,10 +694,11 @@ mod test {
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
 
         let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
+            Opts::new(&repo_root, &Default::default(), config, Ambient::default())?,
             repo_root,
             "1.0.0",
             ColorConfig::new(false),
+            crate::Env::default(),
         );
 
         let err = link::link(&mut base, None, false, true).await.unwrap_err();

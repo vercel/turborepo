@@ -10,6 +10,8 @@ use super::{
 use crate::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
     package_json::PackageJson,
+    package_manager::javascript::LockfileFormat,
+    repo_files::RepoFiles,
 };
 
 fn configuration_matches(path: &str, historical: Option<&[u8]>, local: Option<&[u8]>) -> bool {
@@ -58,19 +60,15 @@ impl PackageGraph {
         &self,
         read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
     ) -> bool {
-        let Some(pm) = self.package_manager() else {
+        let Some(pm) = self.javascript().package_manager() else {
             return true;
         };
-        let pnpm = matches!(
-            pm.lockfile_manager(),
-            crate::package_manager::PackageManager::Pnpm
-                | crate::package_manager::PackageManager::Pnpm6
-                | crate::package_manager::PackageManager::Pnpm9
-        );
+        let format = LockfileFormat::from(pm);
+        let pnpm = format.is_pnpm();
         let configuration: HashSet<_> = [
             pnpm.then_some(".npmrc"),
             pnpm.then_some("pnpm-workspace.yaml"),
-            matches!(pm, crate::package_manager::PackageManager::Berry).then_some(".yarnrc.yml"),
+            matches!(format, LockfileFormat::Berry).then_some(".yarnrc.yml"),
             pm.workspace_configuration_path(),
         ]
         .into_iter()
@@ -95,15 +93,21 @@ impl PackageGraph {
         path: &AnchoredSystemPath,
         previous_contents: &[u8],
         current_contents: &[u8],
+        repo_files: &RepoFiles,
         read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let unavailable = || ChangedPackagesError::ResolutionUnavailable;
-        let pm = self.package_manager().ok_or_else(unavailable)?;
         // Native resolvers need their own historical metadata adapters. Never
         // silently compare a historical native lockfile with the working tree.
-        if path.as_str() != pm.lockfile_name() {
+        if !self.resolution_files().iter().any(|file| {
+            file.path() == path && file.domain() == &super::javascript::RESOLUTION_DOMAIN
+        }) {
             return Err(unavailable());
         }
+        let pm = self
+            .javascript()
+            .package_manager()
+            .ok_or_else(unavailable)?;
 
         // The existing splitter reads package-manager configuration from disk.
         // Reuse it only if that configuration is identical at the requested ref.
@@ -133,20 +137,19 @@ impl PackageGraph {
         let root = manifests.get(&PackageName::Root).ok_or_else(unavailable)?;
         if root.package_manager.as_ref().map(|value| value.as_str())
             != self
-                .root_package_json
-                .as_ref()
+                .javascript()
+                .root_package_json()
                 .and_then(|p| p.package_manager.as_ref())
                 .map(|value| value.as_str())
         {
             return Err(unavailable());
         }
-        let yarnrc = matches!(pm, crate::package_manager::PackageManager::Berry)
-            .then(|| crate::package_manager::yarnrc::YarnRc::from_file(self.repo_root()))
-            .transpose()?;
-        let previous = pm.parse_lockfile(root, previous_contents, yarnrc.clone())?;
-        let current = pm.parse_lockfile(root, current_contents, yarnrc)?;
-        let link_workspaces = pm.link_workspace_packages(self.repo_root());
-        let catalogs = pm.read_catalogs(self.repo_root());
+        let format = LockfileFormat::from(pm);
+        let yarnrc = format.read_yarnrc(self.repo_root())?;
+        let previous = format.parse_lockfile(root, previous_contents, yarnrc.clone())?;
+        let current = format.parse_lockfile(root, current_contents, yarnrc)?;
+        let link_workspaces = pm.link_workspace_packages(self.repo_root(), repo_files);
+        let catalogs = pm.read_catalogs(self.repo_root(), repo_files);
         let paths = WorkspacePathIndex::from_knowledge(&self.knowledge);
         let names = WorkspaceNameIndex::from_workspaces(&manifests);
         let mut dependencies = HashMap::new();
@@ -322,7 +325,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        assert!(graph.package_manager().is_none());
+        assert!(graph.javascript().package_manager().is_none());
         // Even a head ref that lacks every file cannot differ in JavaScript
         // configuration, so an explicit head on a clean checkout keeps native
         // lockfile changes scoped.
@@ -399,7 +402,13 @@ mod tests {
         let previous = lockfile("1.0.0", false);
         let head = lockfile("1.1.0", false);
         let changes = graph
-            .changed_packages_from_lockfile_snapshots(path, &previous, &head, read)
+            .changed_packages_from_lockfile_snapshots(
+                path,
+                &previous,
+                &head,
+                &RepoFiles::new(),
+                read,
+            )
             .unwrap();
         let names: Vec<_> = changes
             .iter()
@@ -410,7 +419,13 @@ mod tests {
         assert!(changes[0].removed.iter().any(|p| p.version == "1.0.0"));
         assert!(
             graph
-                .changed_packages_from_lockfile_snapshots(path, &previous, &previous, read)
+                .changed_packages_from_lockfile_snapshots(
+                    path,
+                    &previous,
+                    &previous,
+                    &RepoFiles::new(),
+                    read
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -428,13 +443,20 @@ mod tests {
                     path,
                     &previous,
                     b"invalid lockfile",
-                    read
+                    &RepoFiles::new(),
+                    read,
                 )
                 .is_err()
         );
         assert!(
             graph
-                .changed_packages_from_lockfile_snapshots(path, &previous, &head, |_| None)
+                .changed_packages_from_lockfile_snapshots(
+                    path,
+                    &previous,
+                    &head,
+                    &RepoFiles::new(),
+                    |_| None
+                )
                 .is_err()
         );
         let changed_config = |path: &AbsoluteSystemPath| {
@@ -446,8 +468,206 @@ mod tests {
         };
         assert!(
             graph
-                .changed_packages_from_lockfile_snapshots(path, &previous, &head, changed_config)
+                .changed_packages_from_lockfile_snapshots(
+                    path,
+                    &previous,
+                    &head,
+                    &RepoFiles::new(),
+                    changed_config
+                )
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn wrapper_over_berry_tracks_and_reads_yarnrc() {
+        let berry_lockfile = |foo_version: &str| {
+            format!(
+                "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"a@workspace:packages/a\":\n  \
+                 version: 0.0.0-use.local\n  resolution: \"a@workspace:packages/a\"\n  \
+                 dependencies:\n    foo: \"catalog:\"\n  languageName: unknown\n  linkType: \
+                 soft\n\n\"foo@npm:^1.0.0\":\n  version: {foo_version}\n  resolution: \
+                 \"foo@npm:{foo_version}\"\n  checksum: 10c0/{foo_version}\n  languageName: \
+                 node\n  linkType: hard\n"
+            )
+            .into_bytes()
+        };
+
+        for wrapper in ["nub", "aube"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPath::new(dir.path().to_str().unwrap()).unwrap();
+            fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+            let root_json = format!(
+                r#"{{"name":"root","private":true,"packageManager":"{wrapper}@0.1.0","workspaces":["packages/*"]}}"#
+            );
+            let pkg_a = r#"{"name":"a","dependencies":{"foo":"catalog:"}}"#;
+            let yarnrc = "catalog:\n  foo: ^1.0.0\n";
+            let current = berry_lockfile("1.1.0");
+            let previous = berry_lockfile("1.0.0");
+
+            for (path, bytes) in [
+                ("package.json", root_json.as_bytes()),
+                ("packages/a/package.json", pkg_a.as_bytes()),
+                (".yarnrc.yml", yarnrc.as_bytes()),
+                ("yarn.lock", current.as_slice()),
+            ] {
+                fs::write(dir.path().join(path), bytes).unwrap();
+            }
+
+            let graph = PackageGraph::builder(
+                root,
+                PackageJson::load(&root.join_component("package.json")).unwrap(),
+            )
+            .build()
+            .await
+            .unwrap();
+
+            assert!(
+                !graph.dependency_configuration_matches(|path| {
+                    if path.file_name() == Some(".yarnrc.yml") {
+                        Some(b"catalog:\n  foo: ^2.0.0\n".to_vec())
+                    } else {
+                        fs::read(path.as_std_path()).ok()
+                    }
+                }),
+                "{wrapper} over Berry must detect .yarnrc.yml drift"
+            );
+
+            let lockfile_path = AnchoredSystemPath::new("yarn.lock").unwrap();
+            let changes = graph
+                .changed_packages_from_lockfile_contents(lockfile_path, &previous)
+                .unwrap();
+            let names: Vec<_> = changes.iter().map(|c| c.package.name.as_str()).collect();
+            assert_eq!(names, ["a"], "{wrapper} over Berry changed packages");
+
+            let unchanged = graph
+                .changed_packages_from_lockfile_contents(lockfile_path, &current)
+                .unwrap();
+            assert!(
+                unchanged.is_empty(),
+                "{wrapper} over Berry unchanged lockfile"
+            );
+
+            let snapshot_changes = graph
+                .changed_packages_from_lockfile_snapshots(
+                    lockfile_path,
+                    &previous,
+                    &current,
+                    &RepoFiles::new(),
+                    |path| fs::read(path.as_std_path()).ok(),
+                )
+                .unwrap();
+            let snapshot_names: Vec<_> = snapshot_changes
+                .iter()
+                .map(|c| c.package.name.as_str())
+                .collect();
+            assert_eq!(
+                snapshot_names,
+                ["a"],
+                "{wrapper} over Berry snapshot changes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_comparison_accepts_only_javascript_owned_resolution_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dunce::canonicalize(dir.path()).unwrap();
+        let root = AbsoluteSystemPath::new(canonical.to_str().unwrap()).unwrap();
+        fs::create_dir_all(canonical.join("packages/a")).unwrap();
+        fs::create_dir_all(canonical.join("crates/app/src")).unwrap();
+        let root_json = br#"{"name":"root","private":true,"packageManager":"pnpm@11.22.0"}"#;
+        let workspace = b"packages:\n  - packages/*\n";
+        let pkg_a = br#"{"name":"a","dependencies":{"foo":"^1.0.0"}}"#;
+        let previous = lockfile("1.0.0", false);
+        let current = lockfile("1.1.0", false);
+        for (path, bytes) in [
+            ("package.json", root_json.as_slice()),
+            ("pnpm-workspace.yaml", workspace.as_slice()),
+            ("packages/a/package.json", pkg_a.as_slice()),
+            ("pnpm-lock.yaml", current.as_slice()),
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n".as_slice(),
+            ),
+            (
+                "crates/app/Cargo.toml",
+                b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".as_slice(),
+            ),
+            ("crates/app/src/lib.rs", b"".as_slice()),
+            (
+                "Cargo.lock",
+                b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n".as_slice(),
+            ),
+        ] {
+            fs::write(canonical.join(path), bytes).unwrap();
+        }
+
+        let graph = PackageGraph::builder(
+            root,
+            PackageJson::load(&root.join_component("package.json")).unwrap(),
+        )
+        .with_contributor(
+            crate::cargo::CargoContributor::new_without_external_dependencies(root.to_owned()),
+        )
+        .build()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            graph
+                .resolution_files()
+                .iter()
+                .map(|file| (file.path().to_unix().to_string(), file.domain().as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "pnpm-lock.yaml".to_string(),
+                    crate::package_graph::javascript::RESOLUTION_DOMAIN.as_str(),
+                ),
+                (
+                    "Cargo.lock".to_string(),
+                    crate::cargo::RESOLUTION_DOMAIN.as_str(),
+                ),
+            ]
+        );
+
+        let read = |path: &AbsoluteSystemPath| fs::read(path.as_std_path()).ok();
+
+        let js_changes = graph
+            .changed_packages_from_lockfile_snapshots(
+                AnchoredSystemPath::new("pnpm-lock.yaml").unwrap(),
+                &previous,
+                &current,
+                &RepoFiles::new(),
+                read,
+            )
+            .unwrap();
+        assert_eq!(
+            js_changes
+                .iter()
+                .map(|change| change.package.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+
+        // Native-owned resolution files and inactive lockfile names must fail
+        // closed with ResolutionUnavailable instead of comparing against the
+        // JavaScript snapshot adapter.
+        for rejected in ["Cargo.lock", "yarn.lock"] {
+            let err = graph
+                .changed_packages_from_lockfile_snapshots(
+                    AnchoredSystemPath::new(rejected).unwrap(),
+                    &previous,
+                    &current,
+                    &RepoFiles::new(),
+                    read,
+                )
+                .expect_err("non-JavaScript resolution file must not use JS snapshot comparison");
+            assert!(
+                matches!(err, ChangedPackagesError::ResolutionUnavailable),
+                "expected ResolutionUnavailable for {rejected}, got {err:?}"
+            );
+        }
     }
 }

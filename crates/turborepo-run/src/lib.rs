@@ -2,7 +2,6 @@
 // Narrow annotations would duplicate this API-wide decision; revisit error
 // layout separately before changing its size or introducing allocations.
 #![allow(clippy::result_large_err)]
-
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
@@ -32,8 +31,8 @@ use chrono::{DateTime, Local};
 use itertools::Itertools;
 use shared_child::SharedChild;
 use tokio::{pin, select, task::JoinHandle};
-use tracing::{debug, error, info, instrument, warn};
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPathBuf};
+use tracing::{Instrument, debug, error, info, instrument, warn};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::APIAuth;
 
 #[derive(Clone)]
@@ -42,45 +41,51 @@ pub struct RunBuilderInput {
     pub color_config: ColorConfig,
     pub opts: Opts,
     pub version: &'static str,
-    pub api_auth: Option<APIAuth>,
     /// Run-only opt-in. Other graph consumers leave this absent.
     pub managed_environment: Option<Arc<ManagedRun>>,
+    /// The parsed root `turbo.json` carried down from configuration resolution
+    /// so the task loader reuses it instead of re-reading the file.
+    pub root_config: Option<turborepo_turbo_json::RootConfig>,
 }
 
 use turborepo_ci::Vendor;
-use turborepo_engine::{Built, Engine, TaskNode};
+use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
 use turborepo_microfrontends_proxy::ProxyServer;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
-use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode};
+use turborepo_repository::{
+    package_graph::{PackageGraph, PackageName, PackageNode},
+    repo_files::RepoFiles,
+};
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{
     GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
+    SummaryConfig,
 };
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_signals::{ShutdownReason, SignalHandler};
+use turborepo_style::{ColorConfig, LIGHT_GREY};
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{ExecConfig, Visitor};
 use turborepo_task_hash::{
-    GlobalHashableInputs, GlobalHashes, PackageInputsHashes, TaskHasher,
-    collect_global_file_hash_inputs, compute_external_deps_hashes, deferred_task_hash_message,
-    get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
+    GlobalConfig, GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask,
+    TaskHasher, collect_global_file_hash_inputs, compute_external_deps_hashes,
+    deferred_task_hash_message, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
-use turborepo_telemetry::events::{
-    EventBuilder, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
-};
+use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_turbo_json::TurboJson;
-use turborepo_types::{EnvMode, TaskDefinition, UIMode};
-use turborepo_ui::{ColorConfig, LIGHT_GREY, TerminalSink, sender::UISender, tui, tui::TuiSender};
+use turborepo_types::{TaskDefinition, UIMode};
+use turborepo_ui::{TerminalSink, sender::UISender, tui, tui::TuiSender};
 
 pub use crate::error::Error;
 
 /// Whether the `• turbo <version>` line should be shown. Disabled in CI and
 /// when `TURBO_PRINT_VERSION_DISABLED` is `1` or `true`.
+#[allow(clippy::disallowed_methods)]
 pub fn should_print_version() -> bool {
     let disabled = std::env::var("TURBO_PRINT_VERSION_DISABLED")
         .is_ok_and(|var| matches!(var.as_str(), "1" | "true"));
@@ -182,6 +187,8 @@ pub(crate) struct RunServices {
 #[derive(Clone)]
 pub struct Run {
     repo: Arc<RepoContext>,
+    /// The run's parsed repository files, shared with graph construction.
+    repo_files: RepoFiles,
     execution: ExecutionContext,
     services: RunServices,
     /// Pre-execution hash inputs, computed on first use and shared by clones.
@@ -200,14 +207,12 @@ type TaskHashes = HashMap<QueryTaskId, QueryTaskHash>;
 /// keeps both paths in agreement.
 pub(crate) struct RunHashInputs {
     package_inputs_hashes: PackageInputsHashes,
-    global_file_hash_map: HashMap<RelativeUnixPathBuf, String>,
-    global_hashable_env_vars: turborepo_env::DetailedMap,
-    root_internal_dependencies_hash: Option<String>,
-    root_external_dependencies_hash: Option<String>,
     external_deps_hashes: Option<HashMap<String, String>>,
-    global_cache_key: String,
+    /// Every global hash input, collected once for the whole run.
+    global: GlobalInputs,
     global_hashes: GlobalHashes,
-    global_env: EnvironmentVariableMap,
+    /// The environment tasks inherit from the global configuration.
+    task_env: EnvironmentVariableMap,
     /// Task hashes derived from the inputs above, computed on first request.
     task_hashes: OnceLock<Arc<TaskHashes>>,
 }
@@ -217,6 +222,16 @@ fn hash_config(run_opts: &turborepo_run_opts::RunOpts) -> turborepo_task_hash::H
         framework_inference: run_opts.framework_inference,
         single_package: run_opts.single_package,
         env_mode: run_opts.env_mode,
+        pass_through_args: run_opts.pass_through_args.clone(),
+    }
+}
+
+fn summary_config(run_opts: &turborepo_run_opts::RunOpts) -> SummaryConfig {
+    SummaryConfig {
+        dry_run: run_opts.dry_run,
+        should_save: run_opts.summarize,
+        single_package: run_opts.single_package,
+        framework_inference: run_opts.framework_inference,
         pass_through_args: run_opts.pass_through_args.clone(),
     }
 }
@@ -234,71 +249,48 @@ impl RunHashInputs {
     }
 
     fn calculate_task_hashes(&self, run: &Run) -> Result<TaskHashes, Error> {
-        use petgraph::algo::toposort;
-
         let engine = &run.execution.engine;
+        let config = hash_config(&run.execution.opts.run_opts);
+        let global_env_mode = config.env_mode;
         let mut task_hasher = TaskHasher::new(
             self.package_inputs_hashes.clone(),
-            hash_config(&run.execution.opts.run_opts),
+            config,
             &run.execution.env_at_execution_start,
             &self.global_hashes,
             run.repo_root(),
-            self.global_env.clone(),
-            &run.root_turbo_json().global_env,
+            self.task_env.clone(),
+            &self.global.env,
         );
         if let Some(external_deps_hashes) = &self.external_deps_hashes {
             task_hasher.set_external_deps_hash_cache(external_deps_hashes.clone());
         }
+        let plan = HashPlan::new(task_hasher, run.pkg_dep_graph(), run.scm(), global_env_mode);
 
-        let graph = engine.task_graph();
-        // Dependencies before dependents: a task's hash folds in its
-        // dependencies' hashes.
-        let mut order = toposort(graph, None).map_err(|_| Error::TaskGraphCycle)?;
-        order.reverse();
+        // Query reports the hashes a dry-run summary reports: a task whose
+        // hash waits for a dependency is deferred with its reason.
+        let mut computed = turborepo_rayon_compat::block_in_place(|| {
+            let _span = tracing::info_span!("precompute_task_hashes").entered();
+            plan.compute(engine, &run.services.run_telemetry, true)
+        })?;
 
-        let mut hashes = HashMap::with_capacity(order.len());
-        let mut deferred = HashSet::new();
-        for node in order {
-            let TaskNode::Task(task_id) = &graph[node] else {
-                continue;
-            };
-            let definition = engine
-                .task_definition(task_id)
-                .ok_or(Error::MissingTaskGraphEntry)?;
-            let dependency_set = engine
-                .dependencies(task_id)
-                .ok_or(Error::MissingTaskGraphEntry)?;
-            let package_name = PackageName::from(task_id.package());
-            let package_context = run
-                .pkg_dep_graph()
-                .package_task_context(&package_name)
-                .ok_or(Error::MissingTaskGraphEntry)?;
-
-            // A task with inputs that only exist after its dependencies run
-            // is hashed at execution time, as a dry run reports it.
-            let waits_on_dependency = !deferred.is_empty()
-                && dependency_set.iter().any(|dependency| {
-                    matches!(dependency, TaskNode::Task(task_id) if deferred.contains(task_id))
-                });
-            let hash = if definition.inputs.has_deferred_inputs() || waits_on_dependency {
-                deferred.insert(task_id.clone());
-                QueryTaskHash {
-                    hash: None,
-                    hash_reason: Some(deferred_task_hash_message(&definition.inputs).to_string()),
-                }
-            } else {
-                let telemetry = PackageTaskEventBuilder::new(task_id.package(), task_id.task())
-                    .with_parent(&run.services.run_telemetry)
-                    .child();
-                QueryTaskHash {
-                    hash: Some(task_hasher.calculate_task_hash(
-                        task_id,
-                        definition,
-                        &package_context,
-                        &dependency_set,
-                        telemetry,
-                    )?),
+        let mut hashes = HashMap::with_capacity(engine.task_ids().count());
+        for task_id in engine.task_ids() {
+            let precomputed = computed.take(task_id).ok_or(Error::MissingTaskGraphEntry)?;
+            let hash = match precomputed {
+                PrecomputedTask::Ready(facts) => QueryTaskHash {
+                    hash: Some(facts.hash),
                     hash_reason: None,
+                },
+                PrecomputedTask::Deferred => {
+                    let definition = engine
+                        .task_definition(task_id)
+                        .ok_or(Error::MissingTaskGraphEntry)?;
+                    QueryTaskHash {
+                        hash: None,
+                        hash_reason: Some(
+                            deferred_task_hash_message(&definition.inputs).to_string(),
+                        ),
+                    }
                 }
             };
             hashes.insert(query_task_id(task_id), hash);
@@ -399,23 +391,13 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
 /// The run summary's record of the global hash, made from the same inputs
 /// the run's cache key came from.
 fn summarize_global_hash<'a>(
-    inputs: GlobalHashableInputs<'a>,
+    inputs: &'a GlobalInputs,
+    env_at_execution_start: &'a EnvironmentVariableMap,
 ) -> Result<GlobalHashSummary<'a>, turborepo_run_summary::Error> {
-    let GlobalHashableInputs {
-        global_cache_key,
-        global_file_hash_map,
-        root_external_dependencies_hash,
-        root_internal_dependencies_hash,
-        env,
-        resolved_env_vars,
-        pass_through_env,
-        env_at_execution_start,
-        engines,
-        ..
-    } = inputs;
-
     let pass_through =
-        pass_through_env
+        inputs
+            .pass_through_env
+            .as_deref()
             .map(
                 |pass_through_env| -> Result<
                     turborepo_env::EnvironmentVariablePairs,
@@ -429,28 +411,49 @@ fn summarize_global_hash<'a>(
             )
             .transpose()?;
 
-    let engines = engines.map(|engines| engines.into_iter().collect::<BTreeMap<_, _>>());
-
     Ok(GlobalHashSummary {
-        root_key: global_cache_key,
-        files: global_file_hash_map.into_iter().collect(),
+        root_key: &inputs.global_cache_key,
+        files: inputs
+            .global_file_hash_map
+            .iter()
+            .map(|(path, hash)| (path.clone(), hash.clone()))
+            .collect(),
         // This can be empty in single package mode
-        hash_of_external_dependencies: root_external_dependencies_hash.unwrap_or_default(),
-        hash_of_internal_dependencies: root_internal_dependencies_hash.unwrap_or_default(),
+        hash_of_external_dependencies: inputs
+            .root_external_dependencies_hash
+            .as_deref()
+            .unwrap_or_default(),
+        hash_of_internal_dependencies: inputs
+            .root_internal_dependencies_hash
+            .as_deref()
+            .unwrap_or_default(),
         environment_variables: GlobalEnvVarSummary {
             specified: turborepo_run_summary::GlobalEnvConfiguration {
-                env,
-                pass_through_env,
+                env: &inputs.env,
+                pass_through_env: inputs.pass_through_env.as_deref(),
             },
-            configured: resolved_env_vars
-                .as_ref()
-                .map(|vars| vars.by_source.explicit.to_secret_hashable()),
-            inferred: resolved_env_vars
-                .as_ref()
-                .map(|vars| vars.by_source.matching.to_secret_hashable()),
+            configured: Some(
+                inputs
+                    .resolved_env_vars
+                    .by_source
+                    .explicit
+                    .to_secret_hashable(),
+            ),
+            inferred: Some(
+                inputs
+                    .resolved_env_vars
+                    .by_source
+                    .matching
+                    .to_secret_hashable(),
+            ),
             pass_through,
         },
-        engines,
+        engines: inputs.engines.as_ref().map(|engines| {
+            engines
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect()
+        }),
     })
 }
 
@@ -837,17 +840,21 @@ impl Run {
             && tui::terminal_big_enough()?)
     }
 
-    pub fn start_ui(self: &Arc<Self>, terminal_sink: Arc<TerminalSink>) -> UIResult<UISender> {
+    pub async fn start_ui(
+        self: &Arc<Self>,
+        terminal_sink: Arc<TerminalSink>,
+    ) -> UIResult<UISender> {
         match self.execution.opts.run_opts.ui_mode {
             UIMode::Tui => self
                 .start_terminal_ui(terminal_sink)
+                .await
                 .map(|res| res.map(|(sender, handle)| (UISender::Tui(sender), handle))),
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
     }
 
     #[allow(clippy::type_complexity)]
-    fn start_terminal_ui(&self, terminal_sink: Arc<TerminalSink>) -> TuiResult {
+    async fn start_terminal_ui(&self, terminal_sink: Arc<TerminalSink>) -> TuiResult {
         if !self.should_start_ui()? {
             return Ok(None);
         }
@@ -876,6 +883,19 @@ impl Run {
             Some(interrupt),
             terminal_sink,
         )?;
+
+        // The terminal UI owns the pane size, so every task's pseudoterminal
+        // starts at it. Reading it here keeps the size in one place instead of
+        // asking the UI again from the code that visits the graph.
+        if let Some(pane_size) = sender
+            .pane_size()
+            .instrument(tracing::debug_span!("configure_pane_size"))
+            .await
+        {
+            self.services
+                .processes
+                .set_pty_size(pane_size.rows, pane_size.cols);
+        }
 
         // The TUI thread owns the `ScreenGuard` on `terminal_sink`, so normal
         // shutdown, render errors, and panics all drop the guard and restore
@@ -1030,14 +1050,12 @@ impl Run {
             let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
             tokio::spawn(async move {
                 info!("Proxy signal handler registered and waiting");
-                let Ok(_guard) = subscriber.listen().await else {
+                let Ok(guard) = subscriber.listen().await else {
                     debug!("proxy signal handler exited before notifying subscriber");
                     return;
                 };
 
-                let shutdown_reason = signal_handler.shutdown_reason();
-
-                if shutdown_reason != Some(ShutdownReason::Signal) {
+                if guard.signal().is_none() {
                     let _ = shutdown_handle.send(());
                     let _ = tokio::time::timeout(Duration::from_millis(1000), shutdown_complete_rx)
                         .await;
@@ -1107,15 +1125,16 @@ impl Run {
         let signal_handler = self.services.signal_handler.clone();
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
+        let color_config = self.color_config();
         let use_tui = self.execution.opts.run_opts.ui_mode.use_tui();
         tokio::spawn(async move {
-            let Ok(_guard) = subscriber.listen().await else {
+            let Ok(guard) = subscriber.listen().await else {
                 tracing::debug!(
                     "signal handler exited before cache shutdown subscriber was notified"
                 );
                 return;
             };
-            let shutdown_reason = signal_handler.shutdown_reason();
+            let shutdown_reason = guard.signal().map(|_| ShutdownReason::Signal);
 
             if shutdown_reason == Some(ShutdownReason::Signal) {
                 Self::emit_shutdown_started_once(
@@ -1124,8 +1143,9 @@ impl Run {
                 );
             }
 
-            let spinner =
-                (!use_tui).then(|| turborepo_ui::start_spinner("...Finishing writing to cache..."));
+            let spinner = (!use_tui).then(|| {
+                turborepo_style::start_spinner(&color_config, "...Finishing writing to cache...")
+            });
             if use_tui {
                 turborepo_log::info(
                     turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
@@ -1208,13 +1228,12 @@ impl Run {
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
         tokio::spawn(async move {
-            let Ok(_guard) = subscriber.listen().await else {
+            let Ok(guard) = subscriber.listen().await else {
                 debug!("signal handler exited before process manager subscriber was notified");
                 return;
             };
-            let shutdown_reason = signal_handler.shutdown_reason();
 
-            if shutdown_reason != Some(ShutdownReason::Signal) {
+            if guard.signal().is_none() {
                 process_manager.stop().await;
                 debug!("Child processes stopped");
                 return;
@@ -1285,7 +1304,6 @@ impl Run {
                 // hash error semantics are unchanged from when `Run`
                 // construction waited.
                 let repo_index_arc = {
-                    use tracing::Instrument;
                     self.services
                         .repo_index
                         .get()
@@ -1357,17 +1375,15 @@ impl Run {
                                 .pkg_dep_graph()
                                 .external_resolution_fallback_inputs()
                                 .unwrap_or_default();
-                            let root_engines = self.pkg_dep_graph().root_engines();
-                            let root_engines = (!root_engines.is_empty()).then_some(root_engines);
                             global_file_result = Some(collect_global_file_hash_inputs(
-                                root_engines,
                                 self.repo_root(),
-                                self.pkg_dep_graph().package_manager(),
+                                self.pkg_dep_graph().javascript().package_manager(),
                                 &resolution_file_fallback,
                                 self.root_turbo_json().global_deps_for_hash(),
                                 &self.execution.env_at_execution_start,
                                 &self.root_turbo_json().global_env,
                                 self.scm(),
+                                &self.repo_files,
                             ));
                         });
                         if is_monorepo {
@@ -1425,73 +1441,33 @@ impl Run {
                     })
                     .unwrap_or_else(|| GLOBAL_CACHE_KEY.to_string());
 
-                let mut inputs = RunHashInputs {
-                    package_inputs_hashes,
-                    global_file_hash_map: global_file_inputs.global_file_hash_map,
-                    global_hashable_env_vars: global_file_inputs.global_hashable_env_vars,
+                let global = GlobalInputs::collect(
+                    global_file_inputs,
                     root_internal_dependencies_hash,
                     root_external_dependencies_hash,
-                    external_deps_hashes,
                     global_cache_key,
-                    global_hashes: GlobalHashes::default(),
-                    global_env: EnvironmentVariableMap::default(),
-                    task_hashes: OnceLock::new(),
-                };
-                let (global_hashes, global_env) = {
-                    let global_hash_inputs = self.global_hashable_inputs(&inputs);
-                    let global_hashes = global_hash_inputs.calculate_global_hashes();
-                    let global_env = {
-                        let mut env = self
-                            .execution
-                            .env_at_execution_start
-                            .from_wildcards(global_hash_inputs.pass_through_env.unwrap_or_default())
-                            .map_err(Error::Env)?;
-                        if let Some(resolved_global) = &global_hash_inputs.resolved_env_vars {
-                            env.union(&resolved_global.all);
-                        }
-                        env
-                    };
-                    (global_hashes, global_env)
-                };
-                inputs.global_hashes = global_hashes;
-                inputs.global_env = global_env;
+                    GlobalConfig {
+                        root_engines: self.pkg_dep_graph().root_engines(),
+                        env: &self.root_turbo_json().global_env,
+                        pass_through_env: self.root_turbo_json().global_pass_through_env.as_deref(),
+                        env_mode: self.execution.opts.run_opts.env_mode,
+                        framework_inference: self.execution.opts.run_opts.framework_inference,
+                        global_configuration: self.execution.opts.future_flags.global_configuration,
+                    },
+                );
+                let global_hashes = global.calculate_global_hashes();
+                let task_env = global.task_env(&self.execution.env_at_execution_start)?;
 
-                Ok(inputs)
+                Ok(RunHashInputs {
+                    package_inputs_hashes,
+                    external_deps_hashes,
+                    global,
+                    global_hashes,
+                    task_env,
+                    task_hashes: OnceLock::new(),
+                })
             })
             .await
-    }
-
-    /// The global hash inputs implied by `hash_inputs`.
-    fn global_hashable_inputs<'a>(&'a self, inputs: &'a RunHashInputs) -> GlobalHashableInputs<'a> {
-        let pass_through_env = match self.execution.opts.run_opts.env_mode {
-            EnvMode::Loose => {
-                // Remove the passthroughs from hash consideration if we're explicitly loose.
-                None
-            }
-            EnvMode::Strict => self.root_turbo_json().global_pass_through_env.as_deref(),
-        };
-        let root_engines = self.pkg_dep_graph().root_engines();
-        let root_engines = (!root_engines.is_empty()).then_some(root_engines);
-
-        GlobalHashableInputs {
-            global_cache_key: &inputs.global_cache_key,
-            global_file_hash_map: inputs.global_file_hash_map.clone(),
-            root_external_dependencies_hash: inputs.root_external_dependencies_hash.as_deref(),
-            root_internal_dependencies_hash: inputs.root_internal_dependencies_hash.as_deref(),
-            engines: root_engines.map(|engines| {
-                engines
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str()))
-                    .collect()
-            }),
-            env: &self.root_turbo_json().global_env,
-            resolved_env_vars: Some(inputs.global_hashable_env_vars.clone()),
-            pass_through_env,
-            env_mode: self.execution.opts.run_opts.env_mode,
-            framework_inference: self.execution.opts.run_opts.framework_inference,
-            env_at_execution_start: &self.execution.env_at_execution_start,
-            global_configuration: self.execution.opts.future_flags.global_configuration,
-        }
     }
 
     #[instrument(skip_all)]
@@ -1528,8 +1504,8 @@ impl Run {
             tools.revalidate().map_err(Error::ManagedTools)?;
         }
 
-        let global_hash_inputs = self.global_hashable_inputs(hash_inputs);
-        let global_hash_summary = summarize_global_hash(global_hash_inputs)?;
+        let global_hash_summary =
+            summarize_global_hash(&hash_inputs.global, &self.execution.env_at_execution_start)?;
 
         let run_tracker = RunTracker::new(
             self.execution.start_at,
@@ -1556,22 +1532,26 @@ impl Run {
             ui_mode: run_opts.ui_mode,
         };
 
+        let pane_size_rx = ui_sender
+            .as_ref()
+            .filter(|_| self.services.processes.use_pty())
+            .map(UISender::subscribe_pane_size);
+
         let mut visitor = Visitor::new(
             self.repo.as_ref(),
             self.services.run_cache.clone(),
             run_tracker,
             &self.execution.task_access,
-            run_opts,
             exec,
+            summary_config(run_opts),
             hash_config(run_opts),
             hash_inputs.package_inputs_hashes.clone(),
             &self.execution.env_at_execution_start,
             &hash_inputs.global_hashes,
             self.services.processes.clone(),
             repo_index,
-            hash_inputs.global_env.clone(),
-            &self.root_turbo_json().global_env,
-            ui_sender,
+            hash_inputs.task_env.clone(),
+            &hash_inputs.global.env,
             is_watch,
             self.execution.micro_frontend_configs.as_ref(),
             hash_inputs.external_deps_hashes.clone(),
@@ -1583,6 +1563,8 @@ impl Run {
         }
         if self.execution.opts.run_opts.dry_run.is_some() {
             visitor.dry_run();
+        } else if let Some(pane_size_rx) = pane_size_rx {
+            spawn_pty_resize_listener(self.services.processes.clone(), pane_size_rx);
         }
 
         debug!("running visitor");
@@ -1677,6 +1659,39 @@ impl Run {
         self.execute_visitor(ui_sender, is_watch, proxy_shutdown)
             .await
     }
+}
+
+/// Forward the terminal UI's pane size to a run's task processes.
+///
+/// The size the UI has already published is applied before this returns. A
+/// rerun reuses the UI without starting it again, so its tasks must not start
+/// at the whole terminal's size while the spawned task waits to be scheduled.
+/// Later changes are forwarded as they arrive.
+fn spawn_pty_resize_listener(
+    processes: ProcessManager,
+    mut pane_size_rx: tokio::sync::watch::Receiver<Option<tui::event::PaneSize>>,
+) -> tokio::task::JoinHandle<()> {
+    if let Some(size) = *pane_size_rx.borrow_and_update() {
+        processes.set_pty_size(size.rows, size.cols);
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = processes.wait_closed() => {
+                    break;
+                }
+                changed = pane_size_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    if let Some(size) = *pane_size_rx.borrow_and_update() {
+                        processes.set_pty_size(size.rows, size.cols);
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -2068,6 +2083,7 @@ impl turborepo_query_api::QueryRun for Run {
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),
+            &self.repo_files,
         )
         .map(|(packages, _, _)| packages)
         .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))
@@ -2173,37 +2189,60 @@ mod tests {
 
     use turbopath::RelativeUnixPathBuf;
     use turborepo_env::EnvironmentVariableMap;
+    use turborepo_process::Command;
     use turborepo_run_opts::RemoteCacheDisabledReason;
     use turborepo_signals::ShutdownReason;
-    use turborepo_task_hash::GlobalHashableInputs;
+    use turborepo_task_hash::{GlobalConfig, GlobalFileHashInputs, GlobalInputs};
     use turborepo_types::EnvMode;
 
     use super::{
-        CacheShutdownOutcome, ForceShutdownReason, RemoteCacheStatus, RemoteCacheUnavailableReason,
-        Run, remote_cache_status_message, summarize_global_hash,
+        CacheShutdownOutcome, ForceShutdownReason, ProcessManager, RemoteCacheStatus,
+        RemoteCacheUnavailableReason, Run, remote_cache_status_message, spawn_pty_resize_listener,
+        summarize_global_hash, tui,
     };
+
+    fn global_inputs(
+        root_engines: &BTreeMap<String, String>,
+        global_file_hash_map: HashMap<RelativeUnixPathBuf, String>,
+        root_dependencies: (Option<String>, Option<String>),
+        pass_through_env: Option<&[String]>,
+    ) -> GlobalInputs {
+        GlobalInputs::collect(
+            GlobalFileHashInputs {
+                global_file_hash_map,
+                global_hashable_env_vars: Default::default(),
+            },
+            root_dependencies.0,
+            root_dependencies.1,
+            "cache-key".to_string(),
+            GlobalConfig {
+                root_engines,
+                env: &[],
+                pass_through_env,
+                env_mode: EnvMode::Strict,
+                framework_inference: false,
+                global_configuration: false,
+            },
+        )
+    }
 
     #[test]
     fn summary_records_the_global_hash_inputs() {
         let env_at_execution_start = EnvironmentVariableMap::default();
-        let summary = summarize_global_hash(GlobalHashableInputs {
-            global_cache_key: "cache-key",
-            global_file_hash_map: HashMap::from([(
+        let root_engines = BTreeMap::from([("node".to_string(), ">=18".to_string())]);
+        let inputs = global_inputs(
+            &root_engines,
+            HashMap::from([(
                 RelativeUnixPathBuf::new(".gitignore").unwrap(),
                 "file-hash".to_string(),
             )]),
-            root_external_dependencies_hash: Some("external-deps"),
-            root_internal_dependencies_hash: Some("internal-deps"),
-            engines: Some(HashMap::from([("node", ">=18")])),
-            env: &[],
-            resolved_env_vars: None,
-            pass_through_env: None,
-            env_mode: EnvMode::Strict,
-            framework_inference: false,
-            env_at_execution_start: &env_at_execution_start,
-            global_configuration: false,
-        })
-        .unwrap();
+            (
+                Some("internal-deps".to_string()),
+                Some("external-deps".to_string()),
+            ),
+            None,
+        );
+        let summary = summarize_global_hash(&inputs, &env_at_execution_start).unwrap();
 
         assert_eq!(summary.root_key, "cache-key");
         assert_eq!(
@@ -2226,21 +2265,13 @@ mod tests {
             "https://example.com".to_string(),
         )]));
         let pass_through_env = [String::from("NEXT_PUBLIC_*")];
-        let summary = summarize_global_hash(GlobalHashableInputs {
-            global_cache_key: "cache-key",
-            global_file_hash_map: HashMap::default(),
-            root_external_dependencies_hash: None,
-            root_internal_dependencies_hash: None,
-            engines: None,
-            env: &[],
-            resolved_env_vars: None,
-            pass_through_env: Some(&pass_through_env),
-            env_mode: EnvMode::Strict,
-            framework_inference: false,
-            env_at_execution_start: &env_at_execution_start,
-            global_configuration: false,
-        })
-        .unwrap();
+        let inputs = global_inputs(
+            &BTreeMap::new(),
+            HashMap::default(),
+            (None, None),
+            Some(&pass_through_env),
+        );
+        let summary = summarize_global_hash(&inputs, &env_at_execution_start).unwrap();
 
         assert_eq!(
             summary.environment_variables.specified.pass_through_env,
@@ -2391,5 +2422,86 @@ mod tests {
         .await;
 
         assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
+    }
+
+    /// A rerun reuses the terminal UI without starting it again, so the size
+    /// the UI already published has to reach the run's process manager before a
+    /// task's process starts. This runtime is current-thread, so the spawned
+    /// listener cannot run before the child below reads the size.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_resize_listener_applies_the_pane_size_before_a_task_starts() {
+        let processes = ProcessManager::new(true);
+        let (pane_size_tx, pane_size_rx) = tokio::sync::watch::channel(None);
+        pane_size_tx
+            .send(Some(tui::event::PaneSize {
+                rows: 28,
+                cols: 100,
+            }))
+            .unwrap();
+        let _listener = spawn_pty_resize_listener(processes.clone(), pane_size_rx);
+
+        let mut stty = Command::new("sh");
+        stty.args(["-c", "stty size"]);
+        let mut child = processes
+            .spawn(
+                stty,
+                Duration::from_secs(5),
+                turborepo_task_id::TaskId::new("pkg", "build").into_owned(),
+            )
+            .expect("process manager is open")
+            .expect("sh spawns");
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            child.wait_with_piped_outputs(&mut output),
+        )
+        .await
+        .expect("sh exits")
+        .expect("output reads");
+        processes.stop().await;
+
+        let rendered = String::from_utf8_lossy(&output);
+        assert_eq!(
+            rendered.trim_matches(|c: char| c.is_whitespace() || c.is_control()),
+            "28 100",
+            "task process did not start at the terminal UI pane size"
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_resize_listener_stops_when_process_manager_closes() {
+        let processes = ProcessManager::new(false);
+        let (tx, rx) =
+            tokio::sync::watch::channel(Some(tui::event::PaneSize { rows: 24, cols: 80 }));
+
+        let listener = spawn_pty_resize_listener(processes.clone(), rx);
+        tx.send(Some(tui::event::PaneSize {
+            rows: 36,
+            cols: 120,
+        }))
+        .unwrap();
+
+        processes.stop().await;
+
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("resize listener should stop when ProcessManager closes")
+            .expect("resize listener should not panic");
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn pty_resize_listener_stops_when_tui_channel_closes() {
+        let processes = ProcessManager::new(false);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+
+        let listener = spawn_pty_resize_listener(processes, rx);
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("resize listener should stop when pane size sender drops")
+            .expect("resize listener should not panic");
     }
 }

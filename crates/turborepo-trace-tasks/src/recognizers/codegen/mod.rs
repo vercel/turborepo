@@ -35,6 +35,7 @@ pub mod graphql;
 pub mod headers;
 pub mod openapi;
 pub mod protobuf;
+#[cfg(feature = "python")]
 pub mod python;
 
 use crate::{
@@ -50,6 +51,7 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     v.extend(protobuf::recognizers());
     v.extend(openapi::recognizers());
     v.extend(golang::recognizers());
+    #[cfg(feature = "python")]
     v.extend(python::recognizers());
     v
 }

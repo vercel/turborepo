@@ -2,6 +2,7 @@
 //!
 //! This module provides the trait and factory for creating commands to execute
 //! tasks.
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::{HashMap, HashSet};
 
@@ -261,7 +262,7 @@ impl<'a> ToolchainCommandProvider<'a> {
         &self,
         environment: &EnvironmentVariableMap,
     ) -> Result<Option<&std::path::Path>, CommandProviderError> {
-        let Some(package_manager) = self.package_graph.package_manager() else {
+        let Some(package_manager) = self.package_graph.javascript().package_manager() else {
             return Ok(None);
         };
         match self
@@ -364,7 +365,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             turborepo_repository::native_tasks::resolve_task_command(
                 &package_context,
                 &native_task,
-                self.package_graph.package_manager(),
+                self.package_graph.javascript().package_manager(),
                 package_manager_binary,
                 tool_binary,
                 self.task_args.args_for_task(task_id),
@@ -610,6 +611,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for MicroFrontendProx
             debug!("MicroFrontendProxyProvider::command - using custom proxy script");
             let package_manager = self
                 .package_graph
+                .javascript()
                 .package_manager()
                 .ok_or(CommandProviderError::MissingPackageManager)?;
             let mut proxy_args: Vec<&str> = vec![mfe_path.as_str(), "--names"];
@@ -686,7 +688,10 @@ mod tests {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_errors::Spanned;
     use turborepo_microfrontends::TurborepoMfeConfig as MfeConfig;
-    use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+    use turborepo_repository::{
+        bootstrap::Registry, package_json::PackageJson, package_manager::PackageManager,
+        toolchain::ToolchainId,
+    };
     use turborepo_task_id::TaskName;
 
     use super::*;
@@ -883,7 +888,7 @@ mod tests {
             .unwrap();
 
         PackageGraph::builder_optional(repo_root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()

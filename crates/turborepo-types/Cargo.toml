@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Shared types for Turborepo"
 
+[package.metadata]
+concept = "Types and traits that several crates share because no crate owns the decision."
+
 [lints]
 workspace = true
 

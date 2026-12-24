@@ -9,6 +9,9 @@ publish = false
 # `tests/` is a module of it, not a program of its own.
 autotests = false
 
+[package.metadata]
+concept = "The `turbo trace` API for Turborepo and the adapters that feed the engine."
+
 [lib]
 bench = false
 
@@ -34,6 +37,9 @@ go = ["dep:turborepo-trace-lang-go", "turborepo-trace-frameworks/go"]
 rust = ["dep:turborepo-trace-lang-rust", "turborepo-trace-frameworks/rust"]
 # The `TURBO_TRACE_DEBUG_*` switches (see turborepo-trace-core's README); off by default.
 debug-knobs = ["turborepo-trace-core/debug-knobs"]
+# The lint command's baseline file and the `[lint]` table of the hints file:
+# the test harness's options. Off by default: `turbo trace lint` reads neither.
+lint-harness = ["dep:toml"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -58,7 +64,7 @@ serde_yaml_ng = { workspace = true }
 sha1 = { workspace = true }
 thiserror = { workspace = true }
 # `lint`: the `[lint]` table of the configuration file (read by the test harness only).
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
 # Spans of the API entry points and the graph's transport, as turbo's own.
 tracing = { workspace = true }
 turbopath = { workspace = true }
@@ -78,11 +84,13 @@ turborepo-trace-lang-rust = { workspace = true, optional = true }
 turborepo-trace-lockfile = { workspace = true }
 turborepo-trace-store = { workspace = true }
 turborepo-trace-tasks = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0" }
-xxhash-rust = { workspace = true }
+usage = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The lint tests cover the baseline file and the configuration table.
+turborepo-trace = { path = ".", features = ["lint-harness"] }
 # The tests set debug switches.
 turborepo-trace-core = { workspace = true, features = ["debug-knobs"] }
 # The package-root parity test builds turbo's package graph (async).

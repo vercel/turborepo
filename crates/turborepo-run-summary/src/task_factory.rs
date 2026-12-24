@@ -3,21 +3,19 @@ use std::collections::HashMap;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
 use turborepo_task_id::TaskId;
-use turborepo_types::{
-    EngineInfo, EnvMode, HashTrackerInfo, RunOptsInfo, TaskDefinition, TaskDefinitionExt,
-};
+use turborepo_types::{EngineInfo, EnvMode, HashTrackerInfo, TaskDefinition};
 
 use crate::{
-    TaskExecutionSummary,
+    SummaryConfig, TaskExecutionSummary,
     task::{SharedTaskSummary, TaskCacheSummary, TaskEnvVarSummary, TaskSummary},
 };
 
-pub struct TaskSummaryFactory<'a, E, H, R> {
+pub struct TaskSummaryFactory<'a, E, H> {
     package_graph: &'a PackageGraph,
     engine: &'a E,
     hash_tracker: &'a H,
     env_at_start: &'a EnvironmentVariableMap,
-    run_opts: &'a R,
+    summary: &'a SummaryConfig,
     global_env_mode: EnvMode,
     /// Per-package external resolution fingerprints computed for task hashing.
     /// Summaries reuse this exact cache so serialized and OpenTelemetry values
@@ -45,18 +43,17 @@ pub enum Error {
     Path(#[from] turbopath::PathError),
 }
 
-impl<'a, E, H, R> TaskSummaryFactory<'a, E, H, R>
+impl<'a, E, H> TaskSummaryFactory<'a, E, H>
 where
     E: EngineInfo,
     H: HashTrackerInfo,
-    R: RunOptsInfo,
 {
     pub fn new(
         package_graph: &'a PackageGraph,
         engine: &'a E,
         hash_tracker: &'a H,
         env_at_start: &'a EnvironmentVariableMap,
-        run_opts: &'a R,
+        summary: &'a SummaryConfig,
         global_env_mode: EnvMode,
         external_deps_hashes: Option<&'a HashMap<String, String>>,
     ) -> Self {
@@ -65,7 +62,7 @@ where
             engine,
             hash_tracker,
             env_at_start,
-            run_opts,
+            summary,
             global_env_mode,
             external_deps_hashes,
         }
@@ -144,15 +141,10 @@ where
         let (dependencies, dependents) = self.dependencies_and_dependents(task_id, display_task);
 
         let log_file = if task_definition.cache {
-            let relative_log_file = TaskDefinition::workspace_relative_log_file(
-                task_id.task(),
-                package_context.log_namespace(),
-            );
             Some(
                 package_context
-                    .directory()
-                    .to_owned()
-                    .join(&relative_log_file)
+                    .task_log(task_id.task())
+                    .disk_path()
                     .to_string(),
             )
         } else {
@@ -178,7 +170,7 @@ where
             hash_of_external_dependencies,
             cache: cache_summary,
             command,
-            cli_arguments: self.run_opts.pass_through_args().to_vec(),
+            cli_arguments: self.summary.pass_through_args.clone(),
             outputs: match task_definition.outputs.inclusions.is_empty() {
                 false => Some(task_definition.outputs.inclusions.clone()),
                 true => None,
@@ -295,10 +287,7 @@ mod tests {
     use turborepo_repository::{
         package_graph::PackageName, package_json::PackageJson, toolchain::ToolchainId,
     };
-    use turborepo_types::{
-        DryRunMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo,
-        RunOptsInfo,
-    };
+    use turborepo_types::{HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo};
 
     use super::*;
 
@@ -354,33 +343,14 @@ mod tests {
         }
     }
 
-    struct TestRunOpts;
-
-    impl RunOptsInfo for TestRunOpts {
-        fn dry_run(&self) -> Option<DryRunMode> {
-            Some(DryRunMode::Json)
-        }
-
-        fn single_package(&self) -> bool {
-            false
-        }
-
-        fn summarize(&self) -> Option<&str> {
-            None
-        }
-
-        fn framework_inference(&self) -> bool {
-            false
-        }
-
-        fn pass_through_args(&self) -> &[String] {
-            &[]
-        }
-
-        fn tasks(&self) -> &[String] {
-            &[]
-        }
-    }
+    /// The summary config a run builds from options that carry no arguments.
+    static NO_ARGS: SummaryConfig = SummaryConfig {
+        dry_run: None,
+        should_save: false,
+        single_package: false,
+        framework_inference: false,
+        pass_through_args: Vec::new(),
+    };
 
     async fn summary_graph() -> (tempfile::TempDir, PackageGraph) {
         let tempdir = tempdir().unwrap();
@@ -405,36 +375,6 @@ mod tests {
             .await
             .unwrap();
         (tempdir, graph)
-    }
-
-    struct PlanRunOpts {
-        args: Vec<String>,
-    }
-
-    impl RunOptsInfo for PlanRunOpts {
-        fn dry_run(&self) -> Option<DryRunMode> {
-            Some(DryRunMode::Json)
-        }
-
-        fn single_package(&self) -> bool {
-            false
-        }
-
-        fn summarize(&self) -> Option<&str> {
-            None
-        }
-
-        fn framework_inference(&self) -> bool {
-            false
-        }
-
-        fn pass_through_args(&self) -> &[String] {
-            &self.args
-        }
-
-        fn tasks(&self) -> &[String] {
-            &[]
-        }
     }
 
     /// The same package-graph boundary used by run planning, with discovery and
@@ -617,8 +557,9 @@ mod tests {
             "SECRET_TOKEN".to_string(),
             "unprintable-secret".to_string(),
         )]));
-        let opts = PlanRunOpts {
-            args: vec!["--verbose".to_string()],
+        let opts = SummaryConfig {
+            pass_through_args: vec!["--verbose".to_string()],
+            ..SummaryConfig::default()
         };
         let external = HashMap::from([
             ("app".to_string(), "app-closure".to_string()),
@@ -736,7 +677,7 @@ mod tests {
                 &engine,
                 &hashes,
                 &environment,
-                &TestRunOpts,
+                &NO_ARGS,
                 EnvMode::Strict,
                 Some(&external),
             );
@@ -800,7 +741,7 @@ mod tests {
                 &engine,
                 hashes,
                 &environment,
-                &TestRunOpts,
+                &NO_ARGS,
                 EnvMode::Strict,
                 Some(&external),
             )
@@ -885,7 +826,6 @@ mod tests {
                         };
                         DiscoveredPackage::package(
                             Some(name.to_string()),
-                            PackageJson::default(),
                             module.manifest_path.clone(),
                         )
                         .with_native_relationships(relationships)
@@ -1001,7 +941,7 @@ mod tests {
             &engine,
             &hashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external),
         );
@@ -1105,17 +1045,9 @@ mod tests {
                         .0
                         .join_components(&manifest.split('/').collect::<Vec<_>>());
                     let package = if kind == CargoPackageKind::Workspace {
-                        DiscoveredPackage::aggregate(
-                            name.to_string(),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::aggregate(name.to_string(), manifest)
                     } else {
-                        DiscoveredPackage::package(
-                            Some(name.to_string()),
-                            PackageJson::default(),
-                            manifest,
-                        )
+                        DiscoveredPackage::package(Some(name.to_string()), manifest)
                     };
                     let edges = match name {
                         "app" => vec![Relationship::internal("lib-a", DependencyKind::Production)],
@@ -1263,8 +1195,9 @@ mod tests {
             .map(|(pkg, ..)| (pkg.to_string(), format!("{pkg}-closure")))
             .collect();
         let environment = EnvironmentVariableMap::default();
-        let opts = PlanRunOpts {
-            args: vec!["--verbose".into()],
+        let opts = SummaryConfig {
+            pass_through_args: vec!["--verbose".to_string()],
+            ..SummaryConfig::default()
         };
         let factory = TaskSummaryFactory::new(
             &graph,
@@ -1302,18 +1235,8 @@ mod tests {
             assert_eq!(plan["cache"]["status"], "MISS");
             assert_eq!(plan["resolvedTaskDefinition"]["cache"], *cache);
             assert_eq!(plan["cliArguments"], json!(["--verbose"]));
-            let expected_log = match (*pkg, *task) {
-                ("app", "build") => Some("crates/app/.turbo/turbo-build.log"),
-                ("acme", "test") => Some(".turbo/turbo-test-acme-c7aba2810dce6e39.log"),
-                ("acme", "check") => Some(".turbo/turbo-check-acme-45f6384ef100a60b.log"),
-                ("web", "build") => Some("packages/web/.turbo/turbo-build.log"),
-                _ => None,
-            };
-            assert_eq!(
-                plan["logFile"],
-                json!(expected_log.map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR))),
-                "{id}"
-            );
+            let expected_log = (*cache).then(|| context.task_log(task).disk_path().to_string());
+            assert_eq!(plan["logFile"], json!(expected_log), "{id}");
             if *pkg == "acme" {
                 assert_eq!(context.log_namespace(), Some("acme"));
             }
@@ -1378,7 +1301,6 @@ mod tests {
             vec![
                 DiscoveredPackage::package(
                     Some("py-root".to_string()),
-                    PackageJson::default(),
                     root.join_component("pyproject.toml"),
                 )
                 .with_native_tasks(vec![native(
@@ -1387,7 +1309,6 @@ mod tests {
                 )]),
                 DiscoveredPackage::package(
                     Some("py-app".to_string()),
-                    PackageJson::default(),
                     root.join_components(&["packages", "py-app", "pyproject.toml"]),
                 )
                 .with_native_tasks(vec![
@@ -1509,7 +1430,7 @@ mod tests {
             &engine,
             &hashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external),
         );
@@ -1566,16 +1487,13 @@ mod tests {
                 format!("{}-closure", task.package())
             );
             if task.package() == "py-app" {
+                let py_ctx = graph
+                    .package_task_context(&PackageName::from("py-app"))
+                    .unwrap();
                 assert_eq!(
                     summary["logFile"],
                     if cache {
-                        json!(
-                            format!(
-                                "packages/py-app/.turbo/turbo-{}.log",
-                                task.task().replace(':', "$colon$")
-                            )
-                            .replace('/', std::path::MAIN_SEPARATOR_STR)
-                        )
+                        json!(py_ctx.task_log(task.task()).disk_path().to_string())
                     } else {
                         json!(null)
                     }
@@ -1609,7 +1527,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external_hashes),
         );
@@ -1621,10 +1539,15 @@ mod tests {
             summary.shared.directory.as_deref().map(Path::new),
             Some(app_directory.as_path())
         );
-        let app_log = app_directory.join(".turbo").join("turbo-build.log");
+        let app_log = graph
+            .package_task_context(&app)
+            .unwrap()
+            .task_log("build")
+            .disk_path()
+            .to_string();
         assert_eq!(
             summary.shared.log_file.as_deref().map(Path::new),
-            Some(app_log.as_path())
+            Some(Path::new(&app_log))
         );
         assert_eq!(
             summary.shared.hash_of_external_dependencies,
@@ -1647,7 +1570,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             None,
         );
@@ -1678,7 +1601,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             None,
         );
@@ -1706,7 +1629,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external_hashes),
         );
@@ -1732,7 +1655,7 @@ mod tests {
             &engine,
             &TestHashes,
             &environment,
-            &TestRunOpts,
+            &NO_ARGS,
             EnvMode::Strict,
             Some(&external_hashes),
         );

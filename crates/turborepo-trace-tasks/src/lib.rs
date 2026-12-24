@@ -201,6 +201,20 @@ impl TaskSet {
     }
 }
 
+/// The task sources and recognizers this build compiles in, by id and in
+/// registration order (`sources::sources()`, then the registry).
+///
+/// It is part of a graph's identity (`turborepo_trace_store::build::build_id`):
+/// a build without a feature-gated group, such as `python`, records fewer tasks
+/// in the same tree, so the two builds must not reuse each other's graph.
+pub fn support_key() -> String {
+    let sources = sources::sources().iter().map(|s| s.id());
+    let recognizers = registry::registry().recognizers();
+    let mut ids: Vec<&'static str> = sources.collect();
+    ids.extend(recognizers.iter().map(|r| r.id()));
+    ids.join(",")
+}
+
 /// Discovers and analyzes every task of `ws`, with dependencies resolved.
 pub fn discover(ws: &Workspace, opts: &Options) -> TaskSet {
     let mut tasks = Vec::new();

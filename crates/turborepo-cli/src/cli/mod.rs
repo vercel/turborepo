@@ -9,13 +9,13 @@ use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::{Handoff, TurboState};
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
+use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
     init_telemetry,
 };
 use turborepo_tracing::{TurboSubscriber, inject_trace_metadata};
-use turborepo_ui::{ColorConfig, GREY};
 use turborepo_watch::WatchClient;
 
 use crate::{
@@ -33,11 +33,13 @@ mod agent_guidance;
 mod args;
 mod configuration;
 mod error;
+pub(crate) mod flag_names;
 mod observability;
 mod picker;
 #[cfg(test)]
 mod test;
 
+pub(crate) use args::ParseError;
 #[allow(unused_imports)]
 pub use args::{
     AffectedArgs, Args, BoundariesIgnore, Command, ContinueModeArg, DaemonCommand, DryRunModeArg,
@@ -86,6 +88,7 @@ fn rayon_pool_size() -> usize {
 /// If `RAYON_NUM_THREADS` is set, its value is still clamped to
 /// [`turborepo_rayon_compat::MAX_RAYON_THREADS`] to prevent the known
 /// deadlock on high-core-count machines.
+#[allow(clippy::disallowed_methods)]
 fn init_rayon_pool() {
     let pool_size = match std::env::var("RAYON_NUM_THREADS")
         .ok()
@@ -141,6 +144,7 @@ pub(crate) fn initialize_deferred_telemetry_client(
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn set_run_flags<'a>(
     command: &'a mut Command,
     repo_state: &'a Option<RepoState>,
@@ -200,6 +204,7 @@ fn should_maintain_agent_guidance(
     (has_repository || delegated_local_invocation) && agent_detected
 }
 
+#[allow(clippy::disallowed_methods)]
 fn maintain_agent_guidance(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
@@ -317,13 +322,6 @@ fn default_to_run_command(cli_args: &Args) -> Result<Command, Error> {
         .execution_args()
         .cloned()
         .ok_or_else(|| Error::NoCommand)?;
-
-    if execution_args.tasks.is_empty() {
-        if let Some(help) = Args::render_help(Args::command(), false) {
-            turborepo_stdio::stdout!("{help}");
-        }
-        exit_with_heap_profile(1);
-    }
 
     Ok(Command::Run {
         run_args,
@@ -940,7 +938,9 @@ async fn run_main(
             // and reselect them for every rerun so drift fails with guidance.
             let input = base.managed_builder_input()?;
             let select_managed: turborepo_watch::ManagedSelector = {
-                let base = base.clone();
+                // Drop the startup RootConfig so watch reruns reload root
+                // configuration edits from disk.
+                let base = base.clone().with_root_config(None);
                 Box::new(move || managed::select(&base))
             };
             let verbosity: u8 = cli_args.verbosity.into();

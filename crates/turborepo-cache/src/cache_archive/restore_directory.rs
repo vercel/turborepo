@@ -34,7 +34,7 @@ use super::Error;
 
 /// Cache artifacts must never modify Git metadata, including nested
 /// repositories and case variants on case-insensitive filesystems.
-pub(super) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Error> {
+pub(crate) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Error> {
     if path
         .components()
         .any(|component| turbopath::is_git_metadata_component(component.as_str()))

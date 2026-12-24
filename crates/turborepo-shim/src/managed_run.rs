@@ -1,5 +1,6 @@
 //! Capability-based selection only. Root metadata and run dispatch are
 //! consumers.
+#![allow(clippy::disallowed_methods)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;

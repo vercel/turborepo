@@ -51,10 +51,6 @@ The picker supports:
 
 Flags such as `--filter`, `--affected`, and `--dry` narrow the tasks shown in the picker and are preserved when the selected tasks run. In CI, non-interactive or redirected output, `TERM=dumb`, or repositories with no configured executable tasks, `turbo run` prints the available tasks and exits with status `1`.
 
-### Managed toolchains
-
-With [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) enabled, a repository with [managed toolchains](/docs/core-concepts/managed-toolchains) makes `turbo run` use the Node.js and package manager versions that [`turbo setup`](/docs/reference/setup) installed or recorded (including host runtimes reused through `TURBO_SETUP_HOST_TOOLS`) for every task, in both strict and loose [environment modes](#--env-mode-option). It never installs tools itself. If the installation is missing or out of date, `turbo run` fails before running any tasks and tells you to run `turbo setup`. To run other commands with the same tools, use [`turbo exec`](/docs/reference/exec). Without the flag, `turbo run` ignores `turbo.lock`.
-
 ## Options
 
 ### `--affected`

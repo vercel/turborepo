@@ -68,6 +68,72 @@ fn test_parser_exits_before_starting_worker_pools() {
 }
 
 #[test]
+fn test_parser_outcomes_print_to_their_streams_and_exit_early() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let version = version_txt();
+    for (args, code, stdout_contains, stdout_empty, stderr_contains, stderr_empty) in [
+        (
+            vec!["--version"],
+            0,
+            Some(version.as_str()),
+            false,
+            None,
+            true,
+        ),
+        (vec!["--help"], 0, Some("Usage: turbo"), false, None, true),
+        (
+            vec!["--bad-flag"],
+            1,
+            None,
+            true,
+            Some("unexpected argument '--bad-flag' found"),
+            false,
+        ),
+        (
+            vec!["--concurrency=1", "--concurrency=2", "run", "build"],
+            1,
+            None,
+            true,
+            Some("cannot be used multiple times"),
+            false,
+        ),
+    ] {
+        let output = crate::common::run_turbo_with_env(
+            tempdir.path(),
+            &args,
+            &[
+                ("TOKIO_WORKER_THREADS", "0"),
+                ("TURBO_LOG_VERBOSITY", "info"),
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: stdout={stdout} stderr={stderr}"
+        );
+        if let Some(expected) = stdout_contains {
+            assert!(stdout.contains(expected), "{args:?}: {stdout}");
+        }
+        if stdout_empty {
+            assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        }
+        if let Some(expected) = stderr_contains {
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+        if stderr_empty {
+            assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        }
+        assert!(
+            !stdout.contains("initializing rayon global pool")
+                && !stderr.contains("initializing rayon global pool"),
+            "parser-only invocation initialized rayon: {args:?}"
+        );
+    }
+}
+
+#[test]
 fn test_leading_run_flags_execute_task() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();

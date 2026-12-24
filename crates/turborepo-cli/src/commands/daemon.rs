@@ -8,8 +8,8 @@ use turborepo_daemon::{
     follow_daemon_logs, serve,
 };
 use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
+use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::{BOLD_GREEN, BOLD_RED, GREY, color};
 
 use super::CommandBase;
 use crate::cli::DaemonCommand;
@@ -201,7 +201,6 @@ pub async fn daemon_server(
                 turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
                     &base.opts().future_flags,
                 );
-            let future_flags = base.opts().future_flags;
             move |args| {
                 PackageChangesWatcher::new(
                     args.repo_root,
@@ -212,7 +211,6 @@ pub async fn daemon_server(
                     false,
                     args.allow_no_package_manager,
                     graph_features.clone(),
-                    future_flags,
                 )
             }
         },
