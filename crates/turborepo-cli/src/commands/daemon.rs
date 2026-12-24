@@ -201,7 +201,6 @@ pub async fn daemon_server(
                 turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
                     &base.opts().future_flags,
                 );
-            let future_flags = base.opts().future_flags;
             move |args| {
                 PackageChangesWatcher::new(
                     args.repo_root,
@@ -212,7 +211,6 @@ pub async fn daemon_server(
                     false,
                     args.allow_no_package_manager,
                     graph_features.clone(),
-                    future_flags,
                 )
             }
         },

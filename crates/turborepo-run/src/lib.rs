@@ -43,6 +43,9 @@ pub struct RunBuilderInput {
     pub version: &'static str,
     /// Run-only opt-in. Other graph consumers leave this absent.
     pub managed_environment: Option<Arc<ManagedRun>>,
+    /// The parsed root `turbo.json` carried down from configuration resolution
+    /// so the task loader reuses it instead of re-reading the file.
+    pub root_config: Option<turborepo_turbo_json::RootConfig>,
 }
 
 use turborepo_ci::Vendor;

@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use camino::Utf8PathBuf;
-use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath};
 use turborepo_turbo_json::{
     RawExperimentalObservability, RawObservabilityOtel, RawRemoteCacheOptions, RawTurboJson,
     RootConfig,
@@ -147,7 +147,9 @@ impl<'a> TurboJsonReader<'a> {
         existing_config: &ConfigurationOptions,
     ) -> Result<Option<RootConfig>, Error> {
         let turbo_json_path = existing_config.root_turbo_json_path(self.repo_root)?;
-        let Some(contents) = turbo_json_path.read_existing_to_string()? else {
+        let Some(contents) =
+            turbo_json_path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)?
+        else {
             return Ok(None);
         };
         Ok(Some(RootConfig::load(
@@ -353,6 +355,21 @@ mod test {
         // Invalid UTF-8 makes the read fail; the error must remain
         // config::Error::Io rather than being rewritten into a parse error.
         std::fs::write(path.as_std_path(), [0xFF, 0xFE, 0x80]).unwrap();
+
+        let reader = TurboJsonReader::new(repo_root);
+        let err = reader
+            .load_root_config(&ConfigurationOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn test_load_root_config_rejects_oversized_file() {
+        let tmpdir = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
+        let path = repo_root.join_component(CONFIG_FILE);
+        let padding = " ".repeat(MAX_CONFIG_FILE_BYTES as usize + 1);
+        std::fs::write(path.as_std_path(), format!("{{{padding}}}")).unwrap();
 
         let reader = TurboJsonReader::new(repo_root);
         let err = reader

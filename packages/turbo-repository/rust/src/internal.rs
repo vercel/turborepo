@@ -15,9 +15,7 @@ use turborepo_repository::{
     package_manager,
     repo_files::RepoFiles,
 };
-use turborepo_turbo_json::{
-    RawTurboJson, TurboJson, TurboJsonPath, TurboJsonReader, load_from_path,
-};
+use turborepo_turbo_json::{TurboJson, TurboJsonPath, TurboJsonReader, load_from_path};
 
 use crate::{
     LockfileError, LockfileErrorKind, LockfilePackage, LockfilePackages, LockfilePackagesMetadata,
@@ -408,7 +406,7 @@ impl Workspace {
             }
         }
         .to_string();
-        let initial_turbo_json = match load_from_path(
+        let turbo_json = match load_from_path(
             &TurboJsonReader::new(workspace_root.clone()),
             TurboJsonPath::Dir(workspace_root),
             true,
@@ -416,23 +414,6 @@ impl Workspace {
             Ok(turbo_json) => turbo_json,
             Err(turborepo_turbo_json::Error::NoTurboJSON) => TurboJson::default(),
             Err(error) => return Err(error.into()),
-        };
-        let future_flags = initial_turbo_json
-            .path()
-            .map(|path| workspace_root.join_component(path.as_ref()))
-            .map(|path| RawTurboJson::read(workspace_root, &path, true))
-            .transpose()?
-            .flatten()
-            .and_then(|raw| raw.future_flags.map(|flags| flags.into_inner()))
-            .unwrap_or_default();
-        let turbo_json = if initial_turbo_json.path().is_some() {
-            load_from_path(
-                &TurboJsonReader::new(workspace_root.clone()).with_future_flags(future_flags),
-                TurboJsonPath::Dir(workspace_root),
-                true,
-            )?
-        } else {
-            initial_turbo_json
         };
         let root_package_json = PackageJson::load(&workspace_root.join_component("package.json"))?;
         let package_manager_version = detect_package_manager_version(&root_package_json);
