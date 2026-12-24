@@ -745,43 +745,54 @@ mod tests {
         if let Some(root) = std::env::var_os("TURBO_REPOSITORY_IGNORE_TEST_ROOT") {
             let root = PathBuf::from(root);
             let repo = root.join("repo");
-            let global = root.join("git/ignore");
+            let global = root.join("xdg/git/ignore");
 
             let model = RepositoryIgnore::new(&repo);
             assert!(
-                !model.is_relevant(&repo.join("notes.log"), false),
-                "git's default global ignore file now applies"
-            );
-            assert!(
                 model
                     .control_paths()
-                    .contains(&fs::canonicalize(&global).unwrap()),
-                "and the watcher watches it: {:?}",
+                    .iter()
+                    .any(|path| path.ends_with("git/ignore")),
+                "the default file is a control before it exists: {:?}",
                 model.control_paths()
+            );
+            assert!(
+                model.is_relevant(&repo.join("notes.log"), false),
+                "an absent default ignore file hides nothing"
             );
 
             fs::write(&global, "*.tmp\n").unwrap();
             model.refresh();
             assert!(model.is_relevant(&repo.join("notes.log"), false));
             assert!(!model.is_relevant(&repo.join("notes.tmp"), false));
+            assert!(
+                model
+                    .control_paths()
+                    .contains(&fs::canonicalize(&global).unwrap()),
+                "a symlinked XDG_CONFIG_HOME is watched under its canonical spelling: {:?}",
+                model.control_paths()
+            );
             return;
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        // A temporary directory can sit behind a symlink, and every located
+        // path is normalized, so give the child one canonical spelling and a
+        // separate symlinked spelling for XDG_CONFIG_HOME.
+        let root = fs::canonicalize(temp.path()).unwrap();
         let repo = root.join("repo");
         fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(root.join("git")).unwrap();
-        fs::write(root.join("git/ignore"), "*.log\n").unwrap();
+        fs::create_dir_all(root.join("xdg/git")).unwrap();
+        std::os::unix::fs::symlink(root.join("xdg"), root.join("xdg-link")).unwrap();
         git(&repo, &["init", "-q"]);
         fs::write(repo.join("notes.log"), "log").unwrap();
         fs::write(repo.join("notes.tmp"), "scratch").unwrap();
 
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("global_excludes_default_ignore_file_is_a_control")
-            .env("TURBO_REPOSITORY_IGNORE_TEST_ROOT", root)
-            .env("HOME", root)
-            .env("XDG_CONFIG_HOME", root)
+            .env("TURBO_REPOSITORY_IGNORE_TEST_ROOT", &root)
+            .env("HOME", root.join("xdg-link"))
+            .env("XDG_CONFIG_HOME", root.join("xdg-link"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .status()

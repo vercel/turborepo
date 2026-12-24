@@ -176,7 +176,7 @@ pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
 /// Resolve symlinks and `.`/`..` when the path exists, and `.`/`..` alone
 /// otherwise, so a path that does not exist yet still compares with one that
 /// does.
-fn normalize_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
 }
 

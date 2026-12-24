@@ -14,7 +14,10 @@ use ignore::{
 use tracing::warn;
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 
-use crate::{GitCli, git_cli::resolve_path};
+use crate::{
+    GitCli,
+    git_cli::{normalize_path, resolve_path},
+};
 
 /// A repository-wide snapshot of Git's ignore rules: every `.gitignore`
 /// matcher, `info/exclude`, and the global excludes file.
@@ -375,13 +378,23 @@ fn worktree_root(git: &GitCli) -> Option<PathBuf> {
 ///
 /// When `core.excludesFile` is unset, git falls back to the default ignore
 /// file the ignore crate locates (`$XDG_CONFIG_HOME/git/ignore`, else
-/// `~/.config/git/ignore`), so this does too.
+/// `~/.config/git/ignore`), so this does too. That path is named whether or not
+/// the file exists, and normalized like the configured answer, so a caller can
+/// compare it with an event path and watch for the file to appear.
 fn global_excludes_path(git: &GitCli, worktree_root: &Path) -> Option<PathBuf> {
     let configured = git
         .output(["config", "--path", "--null", "--get", "core.excludesFile"])
         .ok()
         .and_then(|stdout| resolve_path(worktree_root, stdout.split(|byte| *byte == 0).next()?));
-    configured.or_else(|| ignore::gitignore::gitconfig_excludes_path().filter(|path| path.exists()))
+    configured.or_else(|| {
+        let default = ignore::gitignore::gitconfig_excludes_path()?;
+        let default = if default.is_absolute() {
+            default
+        } else {
+            worktree_root.join(default)
+        };
+        Some(normalize_path(&default))
+    })
 }
 
 /// `base` followed by each directory on the way down to `descendant`.
@@ -533,14 +546,16 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        // A temporary directory can sit behind a symlink, and the answer is
+        // normalized, so hand the child one spelling for all three variables.
+        let root = fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir(root.join("git")).unwrap();
         std::fs::write(root.join("git/ignore"), "fallback.txt\n").unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("global_excludes_path_falls_back_to_default_ignore_file")
-            .env("TURBO_GLOBAL_EXCLUDES_TEST_ROOT", root)
-            .env("HOME", root)
-            .env("XDG_CONFIG_HOME", root)
+            .env("TURBO_GLOBAL_EXCLUDES_TEST_ROOT", &root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .status()
