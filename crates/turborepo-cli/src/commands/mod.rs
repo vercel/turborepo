@@ -228,7 +228,7 @@ mod tests {
         );
         assert!(with_ambient.opts.run_opts.is_github_actions);
         assert_eq!(
-            with_ambient.opts.run_opts.log_order,
+            with_ambient.opts.run_opts.output.log_order,
             ResolvedLogOrder::Grouped
         );
         assert!(matches!(
@@ -249,6 +249,9 @@ mod tests {
             Some(RemoteCacheDisabledReason::TokenWithoutTeam)
         );
         assert!(!clean.opts.run_opts.is_github_actions);
-        assert_eq!(clean.opts.run_opts.log_order, ResolvedLogOrder::Stream);
+        assert_eq!(
+            clean.opts.run_opts.output.log_order,
+            ResolvedLogOrder::Stream
+        );
     }
 }

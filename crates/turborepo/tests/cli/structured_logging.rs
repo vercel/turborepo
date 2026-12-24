@@ -143,3 +143,36 @@ fn log_file_rejects_path_traversal() {
         );
     }
 }
+
+/// Verify `--json -v` keeps stdout for the NDJSON stream, moving Turbo's own
+/// closing note for the verbose log file to stderr.
+#[test]
+fn json_flag_with_verbosity_keeps_stdout_machine_readable() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "run_logging", "npm@10.5.0", false).unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "build", "--force", "--json", "--verbosity=1"],
+    );
+
+    assert!(output.status.success(), "turbo run should succeed");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.trim().is_empty(),
+        "should produce the NDJSON stream on stdout"
+    );
+    for line in stdout.trim().lines() {
+        assert!(
+            serde_json::from_str::<serde_json::Value>(line).is_ok(),
+            "stdout must stay machine readable, got: {line}"
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Verbose logs written to"),
+        "the verbose log note belongs on stderr, got: {stderr}"
+    );
+}

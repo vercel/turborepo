@@ -162,7 +162,7 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
         Ambient::default(),
     )
     .unwrap();
-    opts.run_opts.ui_mode = turborepo_types::UIMode::Stream;
+    opts.run_opts.output.presenter = turborepo_types::UIMode::Stream;
     let dispatches = Arc::new(AtomicUsize::new(0));
     // Installed before the client so the client's own sinks cannot take the
     // global slot: the run announces its task lists to every sink, and this is

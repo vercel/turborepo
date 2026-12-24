@@ -499,7 +499,7 @@ impl RunBuilder {
             // - we're attached to a tty
             turborepo_stdio::stdout().is_terminal() &&
             // - if we're on windows, we're using the UI
-            (!cfg!(windows) || matches!(input.opts.run_opts.ui_mode, UIMode::Tui)),
+            (!cfg!(windows) || matches!(input.opts.run_opts.output.presenter, UIMode::Tui)),
             turborepo_signals::listeners::has_wrapper_ctrl_c(),
         );
 
@@ -2223,7 +2223,7 @@ impl RunBuilder {
                 .validate(
                     pkg_dep_graph,
                     self.opts.run_opts.concurrency,
-                    self.opts.run_opts.ui_mode,
+                    self.opts.run_opts.output.presenter,
                     self.will_execute_tasks(),
                 )
                 .map_err(Error::EngineValidation)?;
