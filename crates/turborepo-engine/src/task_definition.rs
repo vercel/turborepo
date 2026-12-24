@@ -7,8 +7,7 @@ use turbopath::RelativeUnixPath;
 use turborepo_errors::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{
-    ProcessedTaskDefinition, TOPOLOGICAL_PIPELINE_DELIMITER, TaskInputsFromProcessed,
-    task_outputs_from_processed,
+    ProcessedTaskDefinition, TaskInputsFromProcessed, task_outputs_from_processed,
 };
 use turborepo_types::{TaskDefinition, TaskInputs};
 
@@ -75,14 +74,12 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
         let mut task_dependencies: Vec<Spanned<TaskName>> = Vec::new();
         if let Some(depends_on) = processed.depends_on {
             for dependency in depends_on.deps {
-                let (dependency, depspan) = dependency.split();
-                let dependency: String = dependency.into();
-                if let Some(topo_dependency) =
-                    dependency.strip_prefix(TOPOLOGICAL_PIPELINE_DELIMITER)
-                {
-                    topological_dependencies.push(depspan.to(topo_dependency.to_string().into()));
+                let (entry, depspan) = dependency.split();
+                let (task, topological) = entry.into_parts();
+                if topological {
+                    topological_dependencies.push(depspan.to(task));
                 } else {
-                    task_dependencies.push(depspan.to(dependency.into()));
+                    task_dependencies.push(depspan.to(task));
                 }
             }
         }
@@ -90,7 +87,10 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
         task_dependencies.sort_by(|a, b| a.value.cmp(&b.value));
         topological_dependencies.sort_by(|a, b| a.value.cmp(&b.value));
 
-        let env = processed.env.map(|env| env.vars).unwrap_or_default();
+        let env = processed
+            .env
+            .map(|env| env.vars.into_iter().map(String::from).collect())
+            .unwrap_or_default();
 
         // Convert inputs with turbo_root resolution
         let inputs = processed
@@ -99,7 +99,9 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
             .transpose()?
             .unwrap_or_default();
 
-        let pass_through_env = processed.pass_through_env.map(|env| env.vars);
+        let pass_through_env = processed
+            .pass_through_env
+            .map(|env| env.vars.into_iter().map(String::from).collect());
 
         let with = processed.with.map(|with_tasks| with_tasks.tasks);
 
