@@ -1,4 +1,8 @@
-use std::{collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::BufWriter,
+    time::UNIX_EPOCH,
+};
 
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -6,15 +10,9 @@ use turbopath::AnchoredSystemPathBuf;
 use turbopath::{AbsoluteSystemPath, IntoUnix, RelativeUnixPath};
 
 use super::Error;
-use crate::format::generate_temp_path;
+use crate::{ArchivePathRemap, format::generate_temp_path};
 
-/// Version of what a manifest records. Only a manifest of this version
-/// records symlinks and directories as well as regular files (version 0
-/// recorded no symlinks), so only it can vouch that a whole restore is
-/// unnecessary. Older manifests
-/// still describe their regular files correctly, so the per-file skip during
-/// a restore keeps using them.
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 
 /// Records the size, mtime, and mode of each file, every directory, and the
 /// target of each symlink in a cache archive's outputs, as they were on disk
@@ -31,6 +29,8 @@ pub struct RestoreManifest {
     /// never treat a symlink as unchanged.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     link_targets: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    applied_remaps: BTreeMap<String, String>,
     /// path (relative to anchor) -> (size_bytes, mtime_nanos, mode)
     pub files: HashMap<String, FileEntry>,
     /// Insertion-order list of paths so validate_all can return files in
@@ -61,6 +61,7 @@ impl Default for RestoreManifest {
         Self {
             version: MANIFEST_VERSION,
             link_targets: HashMap::new(),
+            applied_remaps: BTreeMap::new(),
             files: HashMap::new(),
             order: Vec::new(),
         }
@@ -226,16 +227,35 @@ impl RestoreManifest {
         );
     }
 
+    pub fn record_remap(&mut self, archive_unix: String, disk_unix: String) {
+        self.applied_remaps.insert(archive_unix, disk_unix);
+    }
+
     /// Check every file in the manifest against disk. If ALL match,
     /// return the list of file paths (suitable for returning from fetch
-    /// without opening the tar). Returns None if any file is stale, or if
-    /// the manifest predates recording every kind of entry.
+    /// without opening the tar). Returns None if any file is stale, if
+    /// the manifest predates recording every kind of entry, or if its
+    /// recorded remaps do not match `remap`.
     pub fn validate_all(
         &self,
         anchor: &AbsoluteSystemPath,
+        remap: &ArchivePathRemap,
     ) -> Option<Vec<turbopath::AnchoredSystemPathBuf>> {
         if self.version != MANIFEST_VERSION {
             return None;
+        }
+        if !self.applied_remaps.is_empty() {
+            let expected = remap.entry_unix_pair()?;
+            if self.applied_remaps.len() != 1
+                || !self
+                    .applied_remaps
+                    .iter()
+                    .all(|(archive_unix, recorded_disk_unix)| {
+                        (archive_unix.as_str(), recorded_disk_unix.as_str()) == expected
+                    })
+            {
+                return None;
+            }
         }
         // Use the order vec when present so the returned list matches
         // the original archive order. Fall back to HashMap keys for
@@ -248,6 +268,9 @@ impl RestoreManifest {
 
         let mut paths = Vec::with_capacity(keys.len());
         for rel_path in keys {
+            if remap.matches_archive_unix(rel_path) {
+                return None;
+            }
             let Ok(anchored) = RelativeUnixPath::new(rel_path) else {
                 return None;
             };
@@ -332,7 +355,11 @@ mod tests {
         link.remove_file()?;
         link.symlink_to_file("a.txt/")?;
         assert!(!manifest.file_matches("link", &link));
-        assert!(manifest.validate_all(anchor).is_none());
+        assert!(
+            manifest
+                .validate_all(anchor, &crate::ArchivePathRemap::none())
+                .is_none()
+        );
         Ok(())
     }
 }

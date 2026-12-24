@@ -3,7 +3,7 @@ use std::{
     fs,
     future::{Future, poll_fn},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::Poll,
@@ -13,14 +13,45 @@ use std::{
 use tokio::sync::broadcast;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_filewatch::PackageChangeEvent;
+use turborepo_log::{LogEvent, LogSink, Logger, TaskEvent};
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::RunBuilderInput;
-use turborepo_run_opts::{ExecutionSelector, Opts, RunSelector};
+use turborepo_run_opts::{Ambient, Opts, RunInvocation};
 use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
 
 use super::{Error, WatchClient};
+
+/// Records the task lifecycle events sinks receive, in the order they arrive.
+#[derive(Default)]
+struct TaskEventRecorder(Mutex<Vec<TaskEvent>>);
+
+impl TaskEventRecorder {
+    fn received(&self) -> Vec<TaskEvent> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn task_lists(&self) -> Vec<TaskEvent> {
+        self.received()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    TaskEvent::Planned { .. } | TaskEvent::Restarted { .. }
+                )
+            })
+            .collect()
+    }
+}
+
+impl LogSink for TaskEventRecorder {
+    fn emit(&self, _event: &LogEvent) {}
+
+    fn task_event(&self, event: &TaskEvent) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
 
 struct CoordinatorTrace(Arc<AtomicUsize>);
 
@@ -121,16 +152,22 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
     let color = ColorConfig::new(false);
     let mut opts = Opts::new(
         &root,
-        &RunSelector::default(),
-        &ExecutionSelector {
+        &RunInvocation {
             tasks: vec!["build".into()],
             ..Default::default()
         },
         turborepo_config::ConfigurationOptions::default(),
+        Ambient::default(),
     )
     .unwrap();
     opts.run_opts.ui_mode = turborepo_types::UIMode::Stream;
     let dispatches = Arc::new(AtomicUsize::new(0));
+    // Installed before the client so the client's own sinks cannot take the
+    // global slot: the run announces its task lists to every sink, and this is
+    // the one that checks the order they arrive in.
+    let task_events = Arc::new(TaskEventRecorder::default());
+    turborepo_log::init(Logger::new(vec![Box::new(task_events.clone())]))
+        .expect("the watch tests install the global logger first");
     let mut client = WatchClient::new(
         RunBuilderInput {
             repo_root: root,
@@ -231,6 +268,30 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
         }
         if dispatches.load(Ordering::SeqCst) != initial_dispatches + 1 {
             return Err("expected exactly one follow-up run dispatch".into());
+        }
+        let announced = task_events.task_lists();
+        let expected = [
+            TaskEvent::Planned {
+                tasks: vec!["a#build".to_string()],
+            },
+            TaskEvent::Restarted {
+                tasks: vec!["a#build".to_string()],
+            },
+        ];
+        if announced != expected {
+            return Err(format!(
+                "task-list changes did not reach sinks in dispatch order: {announced:?}"
+            ));
+        }
+        let mut lists_announced = 0;
+        for event in task_events.received() {
+            match event {
+                TaskEvent::Planned { .. } | TaskEvent::Restarted { .. } => lists_announced += 1,
+                TaskEvent::Started { task, .. } if lists_announced == 0 => {
+                    return Err(format!("{task} started before its run announced the task list"));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
 use turborepo_task_id::TaskId;
-use turborepo_types::{EngineInfo, EnvMode, HashTrackerInfo, TaskDefinition, TaskDefinitionExt};
+use turborepo_types::{EngineInfo, EnvMode, HashTrackerInfo, TaskDefinition};
 
 use crate::{
     SummaryConfig, TaskExecutionSummary,
@@ -141,15 +141,10 @@ where
         let (dependencies, dependents) = self.dependencies_and_dependents(task_id, display_task);
 
         let log_file = if task_definition.cache {
-            let relative_log_file = TaskDefinition::workspace_relative_log_file(
-                task_id.task(),
-                package_context.log_namespace(),
-            );
             Some(
                 package_context
-                    .directory()
-                    .to_owned()
-                    .join(&relative_log_file)
+                    .task_log(task_id.task())
+                    .disk_path()
                     .to_string(),
             )
         } else {
@@ -1240,18 +1235,8 @@ mod tests {
             assert_eq!(plan["cache"]["status"], "MISS");
             assert_eq!(plan["resolvedTaskDefinition"]["cache"], *cache);
             assert_eq!(plan["cliArguments"], json!(["--verbose"]));
-            let expected_log = match (*pkg, *task) {
-                ("app", "build") => Some("crates/app/.turbo/turbo-build.log"),
-                ("acme", "test") => Some(".turbo/turbo-test-acme-c7aba2810dce6e39.log"),
-                ("acme", "check") => Some(".turbo/turbo-check-acme-45f6384ef100a60b.log"),
-                ("web", "build") => Some("packages/web/.turbo/turbo-build.log"),
-                _ => None,
-            };
-            assert_eq!(
-                plan["logFile"],
-                json!(expected_log.map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR))),
-                "{id}"
-            );
+            let expected_log = (*cache).then(|| context.task_log(task).disk_path().to_string());
+            assert_eq!(plan["logFile"], json!(expected_log), "{id}");
             if *pkg == "acme" {
                 assert_eq!(context.log_namespace(), Some("acme"));
             }
@@ -1502,16 +1487,13 @@ mod tests {
                 format!("{}-closure", task.package())
             );
             if task.package() == "py-app" {
+                let py_ctx = graph
+                    .package_task_context(&PackageName::from("py-app"))
+                    .unwrap();
                 assert_eq!(
                     summary["logFile"],
                     if cache {
-                        json!(
-                            format!(
-                                "packages/py-app/.turbo/turbo-{}.log",
-                                task.task().replace(':', "$colon$")
-                            )
-                            .replace('/', std::path::MAIN_SEPARATOR_STR)
-                        )
+                        json!(py_ctx.task_log(task.task()).disk_path().to_string())
                     } else {
                         json!(null)
                     }
@@ -1557,10 +1539,15 @@ mod tests {
             summary.shared.directory.as_deref().map(Path::new),
             Some(app_directory.as_path())
         );
-        let app_log = app_directory.join(".turbo").join("turbo-build.log");
+        let app_log = graph
+            .package_task_context(&app)
+            .unwrap()
+            .task_log("build")
+            .disk_path()
+            .to_string();
         assert_eq!(
             summary.shared.log_file.as_deref().map(Path::new),
-            Some(app_log.as_path())
+            Some(Path::new(&app_log))
         );
         assert_eq!(
             summary.shared.hash_of_external_dependencies,

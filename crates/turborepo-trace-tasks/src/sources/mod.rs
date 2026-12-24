@@ -36,8 +36,10 @@ pub mod make;
 pub mod native;
 pub mod npm;
 pub mod nx;
+#[cfg(feature = "python")]
 pub mod pypackaging;
 pub mod taskfile;
+#[cfg(feature = "python")]
 pub mod tox;
 pub mod turbo;
 
@@ -693,9 +695,11 @@ pub fn sources() -> &'static [&'static dyn TaskSource] {
         v.extend(nx::sources());
         v.extend(just::sources());
         v.extend(taskfile::sources());
+        #[cfg(feature = "python")]
         v.extend(tox::sources());
         v.extend(cargo_alias::sources());
         v.extend(gha::sources());
+        #[cfg(feature = "python")]
         v.extend(pypackaging::sources());
         v.extend(gogenerate::sources());
         v
@@ -713,9 +717,11 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     v.extend(nx::recognizers());
     v.extend(just::recognizers());
     v.extend(taskfile::recognizers());
+    #[cfg(feature = "python")]
     v.extend(tox::recognizers());
     v.extend(cargo_alias::recognizers());
     v.extend(gha::recognizers());
+    #[cfg(feature = "python")]
     v.extend(pypackaging::recognizers());
     v
 }

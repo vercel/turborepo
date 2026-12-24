@@ -1292,7 +1292,7 @@ impl RunBuilder {
         } else {
             RepoType::Monorepo
         });
-        if let Some(package_manager) = pkg_dep_graph.package_manager() {
+        if let Some(package_manager) = pkg_dep_graph.javascript().package_manager() {
             repo_telemetry.track_package_manager(package_manager.name().to_string());
         }
         repo_telemetry.track_size(pkg_dep_graph.len());
@@ -3268,7 +3268,7 @@ mod origins_match_tests {
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
         package_manager::PackageManager,
     };
-    use turborepo_run_opts::{ExecutionSelector, RunSelector};
+    use turborepo_run_opts::{Ambient, RunInvocation};
 
     use super::*;
 
@@ -3585,16 +3585,15 @@ mod origins_match_tests {
     }
 
     fn affected_opts(repo_root: &AbsoluteSystemPathBuf, filters: &[&str]) -> Opts {
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let mut opts = Opts::new(
             repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = filters.iter().map(|filter| filter.to_string()).collect();
@@ -3649,16 +3648,15 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -3713,13 +3711,11 @@ mod origins_match_tests {
             .create_with_contents("go 1.22\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector::default();
         let mut opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &RunInvocation::default(),
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["api".to_string()];
@@ -3755,13 +3751,11 @@ mod origins_match_tests {
             .create_with_contents("[tool.uv.workspace]\nmembers = ['packages/*']\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector::default();
         let mut opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &RunInvocation::default(),
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["py-app".to_string()];
@@ -3881,16 +3875,15 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         let builder = RunBuilder::new(

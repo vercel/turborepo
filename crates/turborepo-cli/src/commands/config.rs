@@ -3,12 +3,12 @@ use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
 use turborepo_repository::package_graph::PackageGraph;
-use turborepo_turbo_json::RawTurboJson;
+use turborepo_turbo_json::RootConfig;
 use turborepo_types::{EnvMode, UIMode};
 
 use crate::{
     Args,
-    cli::{self, resolve_configuration_from_args},
+    cli::{self, resolve_configuration_from_args_and_root},
 };
 
 #[derive(Debug, Serialize)]
@@ -41,10 +41,10 @@ pub async fn run(
     args: Args,
     env: &crate::Env,
 ) -> Result<(), cli::Error> {
-    let config = resolve_configuration_from_args(&repo_root, &args, env)?;
-    let root_turbo_json_path = config.root_turbo_json_path(&repo_root)?;
-    let future_flags = RawTurboJson::read(&repo_root, &root_turbo_json_path, true)?
-        .and_then(|raw| raw.future_flags.map(|flags| flags.into_inner()))
+    let (config, root_config) = resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
+    let future_flags = root_config
+        .as_ref()
+        .map(RootConfig::future_flags)
         .unwrap_or_default();
     let features = RepositoryGraphFeatures::new(&future_flags);
     let root_package_json = features.load_root_package_json(&repo_root)?;
@@ -53,7 +53,10 @@ pub async fn run(
         .with_allow_no_package_manager(config.allow_no_package_manager());
     let package_graph = features.configure(builder).build().await?;
 
-    let package_manager = package_graph.package_manager().map(|pm| pm.name());
+    let package_manager = package_graph
+        .javascript()
+        .package_manager()
+        .map(|pm| pm.name());
 
     turborepo_stdio::stdoutln!(
         "{}",
@@ -78,4 +81,65 @@ pub async fn run(
         })?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_turbo_json::RootConfig;
+
+    use crate::{Args, Env, cli::resolve_configuration_from_args_and_root};
+
+    #[test]
+    fn config_command_resolution_reuses_root_config_and_honors_custom_path_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(r#"{"futureFlags": {"experimentalCargoWorkspaces": false}}"#)
+            .unwrap();
+        let custom = root.join_component("custom.json");
+        custom
+            .create_with_contents(
+                r#"{"futureFlags": {"experimentalCargoWorkspaces": true}, "daemon": false}"#,
+            )
+            .unwrap();
+
+        let args = Args::parse_args(
+            ["turbo", "--root-turbo-json", custom.as_str(), "config"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .unwrap();
+        let (config, root_config) =
+            resolve_configuration_from_args_and_root(&root, &args, &Env::default()).unwrap();
+        let flags = root_config
+            .as_ref()
+            .map(RootConfig::future_flags)
+            .unwrap_or_default();
+        assert_eq!(root_config.unwrap().path, custom);
+        assert!(flags.experimental_cargo_workspaces);
+        assert_eq!(config.daemon, Some(false));
+    }
+
+    #[test]
+    fn config_command_resolution_reports_invalid_root_config() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(r#"{"futureFlags": {"notARealFlag": true}}"#)
+            .unwrap();
+
+        let args = Args::parse_args(
+            ["turbo", "config"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .unwrap();
+        assert!(resolve_configuration_from_args_and_root(&root, &args, &Env::default()).is_err());
+    }
 }

@@ -4,6 +4,7 @@
 //! freshly revalidated overrides onto each probe or task `Command`.
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -16,7 +17,7 @@ use turborepo_setup::{
     lock::{self, Ecosystems},
 };
 use turborepo_shim::capabilities::Requirement;
-use turborepo_turbo_json::{FutureFlags, RawTurboJson, SetupPolicy};
+use turborepo_turbo_json::{FutureFlags, RootConfig, SetupPolicy};
 
 use crate::commands::setup::{
     authorization::{self, Authorization},
@@ -113,6 +114,7 @@ pub(crate) fn select_tools(
     ManagedTools::inspect_tools(
         base.repo_root.as_std_path(),
         base.opts.repo_opts.root_turbo_json_path.as_std_path(),
+        base.root_config(),
         true,
         None,
         &base.env,
@@ -142,6 +144,7 @@ impl ManagedTools {
         Self::inspect_tools(
             root,
             config,
+            None,
             enabled,
             store,
             &crate::Env::capture(),
@@ -158,6 +161,7 @@ impl ManagedTools {
     pub(crate) fn inspect_tools(
         root: &Path,
         config: &Path,
+        root_config: Option<&RootConfig>,
         enabled: bool,
         store: Option<&Path>,
         env: &crate::Env,
@@ -201,7 +205,7 @@ impl ManagedTools {
             Authorization::inspect_clone_local(&canonical, store, context()?)
         } else {
             // Same guidance as an invalid declaration in the captured sources.
-            let ecosystems = ecosystems(&canonical, config).map_err(|error| {
+            let ecosystems = ecosystems(&canonical, config, root_config).map_err(|error| {
                 format!("tool declarations are invalid ({error}); fix them, then run turbo setup")
             })?;
             Authorization::inspect(&canonical, store, context()?, ecosystems)
@@ -290,14 +294,32 @@ fn guidance(error: &authorization::Error, ci: bool, clone_local: bool) -> String
 
 /// Setup's ecosystems from the root configuration's flags and `setup` policy.
 /// The snapshot's CAS covers the configuration, so a later edit is drift.
-fn ecosystems(root: &Path, config: &Path) -> Result<Ecosystems, String> {
-    let path = |path| turbopath::AbsoluteSystemPath::from_std_path(path).map_err(|e| e.to_string());
-    let raw = RawTurboJson::read(path(root)?, path(config)?, true)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let flags = raw.future_flags.map(|f| *f.as_inner()).unwrap_or_default();
-    let policy = SetupPolicy::from_raw(raw.setup.as_ref(), &flags).map_err(|e| e.to_string())?;
-    Ok(effective::ecosystems(&flags, &policy))
+fn ecosystems(
+    root: &Path,
+    config: &Path,
+    root_config: Option<&RootConfig>,
+) -> Result<Ecosystems, String> {
+    let loaded = match root_config.filter(|loaded| loaded.path.as_std_path() == config) {
+        Some(loaded) => Some(Cow::Borrowed(loaded)),
+        None => {
+            let path = |path| {
+                turbopath::AbsoluteSystemPath::from_std_path(path).map_err(|e| e.to_string())
+            };
+            RootConfig::read(path(root)?, path(config)?)
+                .map_err(|e| e.to_string())?
+                .map(Cow::Owned)
+        }
+    };
+    let (flags, policy) = match loaded.as_deref() {
+        Some(loaded) => (loaded.future_flags(), loaded.setup_policy()),
+        None => {
+            return Ok(effective::ecosystems(
+                &FutureFlags::default(),
+                &SetupPolicy::default(),
+            ));
+        }
+    };
+    Ok(effective::ecosystems(&flags, policy))
 }
 
 impl ManagedEnvironment for ManagedTools {
@@ -402,6 +424,58 @@ mod discovery_tests {
             flags.experimental_setup = false;
             assert!(!super::discovery_probes_tools(&flags), "{flags:?}");
         }
+    }
+
+    #[test]
+    fn ecosystems_reuses_matching_root_config_and_reloads_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let config_path = root.join_component("turbo.json");
+        let loaded = turborepo_turbo_json::RootConfig::load(
+            &root,
+            &config_path,
+            r#"{
+                "futureFlags": {
+                    "experimentalSetup": true,
+                    "experimentalCargoWorkspaces": true,
+                    "experimentalPythonWorkspaces": true
+                },
+                "setup": {
+                    "tools": "managed",
+                    "python": { "tools": "skip" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Corrupt disk after loading to prove preloaded RootConfig is reused
+        // without re-reading disk.
+        config_path.create_with_contents("{broken").unwrap();
+        let reused =
+            super::ecosystems(root.as_std_path(), config_path.as_std_path(), Some(&loaded))
+                .unwrap();
+        assert!(reused.rust);
+        assert!(!reused.python);
+
+        // Watch reruns pass `None` and must observe the edited file on disk.
+        let reloaded_err =
+            super::ecosystems(root.as_std_path(), config_path.as_std_path(), None).unwrap_err();
+        assert!(!reloaded_err.is_empty());
+
+        config_path
+            .create_with_contents(
+                r#"{
+                    "futureFlags": {
+                        "experimentalSetup": true,
+                        "experimentalPythonWorkspaces": true
+                    }
+                }"#,
+            )
+            .unwrap();
+        let reloaded =
+            super::ecosystems(root.as_std_path(), config_path.as_std_path(), None).unwrap();
+        assert!(!reloaded.rust);
+        assert!(reloaded.python);
     }
 }
 

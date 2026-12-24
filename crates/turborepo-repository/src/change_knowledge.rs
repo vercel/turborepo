@@ -388,6 +388,29 @@ mod tests {
     }
 
     #[test]
+    fn aube_with_pnpm_lockfile_watches_the_pnpm_workspace_file_it_reads() {
+        let knowledge = javascript_repository();
+        let change = ChangeKnowledge::build(
+            &knowledge,
+            Some(&PackageManager::Aube {
+                lockfile: Box::new(PackageManager::Pnpm9),
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let watch = change.to_watch_spec();
+        assert!(
+            watch
+                .definition_paths
+                .iter()
+                .any(|path| path.contains("pnpm-workspace")),
+            "{:?}",
+            watch.definition_paths
+        );
+    }
+
+    #[test]
     fn package_json_change_facts_ignore_producer_identity() {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();

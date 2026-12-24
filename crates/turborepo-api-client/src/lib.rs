@@ -37,9 +37,14 @@ mod error;
 mod retry;
 mod shared_http_client;
 pub mod telemetry;
+mod vercel_url;
 pub use bytes::Bytes;
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
+pub use vercel_url::{
+    DEFAULT_API_URL, is_approved_vercel_destination, is_vercel_origin, is_vercel_url,
+    validate_credential_destination,
+};
 
 /// Reusable transports for generic requests and destination-restricted
 /// credentials.
@@ -87,23 +92,6 @@ impl std::ops::Deref for HttpClient {
     fn deref(&self) -> &Self::Target {
         &self.normal
     }
-}
-
-/// Only these exact HTTPS origins may receive automatically loaded Vercel
-/// credentials.
-pub fn is_approved_vercel_destination(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && matches!(url.host_str(), Some("vercel.com" | "api.vercel.com"))
-}
-
-pub fn validate_credential_destination(credential: &Credential, url: &Url) -> Result<()> {
-    if credential.is_saved_vercel() && !is_approved_vercel_destination(url) {
-        return Err(Error::SavedVercelCredentialDestination);
-    }
-    Ok(())
 }
 
 fn allows_authorization_header(allowed_headers: &str) -> bool {
@@ -310,11 +298,9 @@ impl Client for APIClient {
             .header("Content-Type", "application/json")
             .bearer_auth(token.expose());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -354,11 +340,9 @@ impl Client for APIClient {
             .query(&[("token", token.expose()), ("tokenName", token_name)])
             .header("User-Agent", self.user_agent.clone());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         let verification_response: VerificationResponse = response.json().await?;
 
@@ -438,13 +422,12 @@ impl APIClient {
             .bearer_auth(token.expose())
             .json(&serde_json::json!({ "hashes": hashes }));
         let request = Self::add_team_params(request, team_id, team_slug);
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
-        .await?
-        .into_response();
+        .await?;
         if response.status() == StatusCode::FORBIDDEN {
             return Err(Self::handle_403(response).await);
         }
@@ -490,13 +473,12 @@ impl CacheClient for APIClient {
             request_builder = request_builder.bearer_auth(token.expose());
         }
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
         .await?;
-        let response = response.into_response();
 
         match response.status() {
             StatusCode::FORBIDDEN => Err(Self::handle_403(response).await),
@@ -595,13 +577,12 @@ impl CacheClient for APIClient {
             request_builder = request_builder.header(ArtifactHeaders::DIRTY_HASH, dirty_hash);
         }
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Connection,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
-        .await?
-        .into_response();
+        .await?;
 
         if response.status() == StatusCode::FORBIDDEN {
             return Err(Self::handle_403(response).await);
@@ -629,13 +610,12 @@ impl CacheClient for APIClient {
 
         let request_builder = Self::add_team_params(request_builder, team_id, team_slug);
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
         .await?
-        .into_response()
         .error_for_status()?;
 
         Ok(response.json().await?)
@@ -877,21 +857,8 @@ impl APIClient {
             .header("Access-Control-Request-Headers", request_headers)
             .bearer_auth(token.expose());
 
-        let response = match rate_limit {
-            Some(rate_limit) => {
-                retry::make_rate_limited_request(
-                    request_builder,
-                    retry::RetryStrategy::Timeout,
-                    rate_limit,
-                )
-                .await?
-            }
-            None => {
-                retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                    .await?
-            }
-        }
-        .into_response();
+        let response =
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, rate_limit).await?;
 
         let headers = response.headers();
         let location = if let Some(location) = headers.get("Location") {
@@ -1033,11 +1000,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .form(&[("token", token.expose())]);
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -1092,9 +1057,7 @@ impl APIClient {
             .header("Content-Type", "application/json");
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         match status {
             StatusCode::OK => Ok(response.json::<Response>().await?.metadata),
@@ -1117,11 +1080,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .bearer_auth(token.expose());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         let UserinfoResponse {
             sub,
@@ -1155,11 +1116,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .bearer_auth(token.expose())
             .header("Content-Type", "application/json");
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -1187,9 +1146,7 @@ impl APIClient {
             .form(&[("token", token.expose()), ("client_id", &client_id)]);
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(response_error(response, status));
@@ -1208,9 +1165,7 @@ impl APIClient {
             .header("Content-Type", "application/json");
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         match status {
             StatusCode::OK => Ok(()),
@@ -1339,37 +1294,6 @@ mod test {
         );
         received.assert_calls_async(1).await;
         Ok(())
-    }
-
-    #[test]
-    fn saved_vercel_destinations_are_exact_https_origins() {
-        for approved in [
-            "https://vercel.com/api",
-            "https://api.vercel.com/login",
-            "https://vercel.com:443/path",
-        ] {
-            assert!(
-                super::is_approved_vercel_destination(&Url::parse(approved).unwrap()),
-                "{approved}"
-            );
-        }
-        for rejected in [
-            "http://vercel.com/api",
-            "https://vercel.com:8443",
-            "https://foo.vercel.com",
-            "https://vercel.com.evil.test",
-            "https://vercel.com@evil.test",
-            "https://user@vercel.com",
-            "https://:password@api.vercel.com",
-            "https://vercel.com.",
-            "https://127.0.0.1",
-            "ftp://vercel.com",
-        ] {
-            assert!(
-                !super::is_approved_vercel_destination(&Url::parse(rejected).unwrap()),
-                "{rejected}"
-            );
-        }
     }
 
     #[tokio::test]

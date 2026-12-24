@@ -12,7 +12,7 @@ use turbopath::{
 };
 
 use super::{Error, RestoreManifest, zstd_sink::ZstdSink};
-use crate::format::generate_temp_path;
+use crate::{ArchivePathRemap, format::generate_temp_path};
 
 /// Most worker threads zstd uses to compress one cache archive.
 const MAX_ZSTD_WORKERS: usize = 4;
@@ -383,36 +383,88 @@ impl<'a> CacheWriter<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn add_files(
         &mut self,
         anchor: &AbsoluteSystemPath,
         files: &[AnchoredSystemPathBuf],
     ) -> Result<RestoreManifest, Error> {
+        self.add_files_with_remap(anchor, files, &ArchivePathRemap::none())
+    }
+
+    pub(crate) fn add_files_with_remap(
+        &mut self,
+        anchor: &AbsoluteSystemPath,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
+    ) -> Result<RestoreManifest, Error> {
+        let mut pairs: Vec<(
+            &AnchoredSystemPath,
+            &AnchoredSystemPath,
+            turbopath::RelativeUnixPathBuf,
+        )> = files
+            .iter()
+            .map(|disk_path| {
+                let archive_path = remap
+                    .disk_to_archive(disk_path)
+                    .unwrap_or(disk_path.as_ref());
+                let archive_unix = archive_path.to_unix();
+                (disk_path.as_ref(), archive_path, archive_unix)
+            })
+            .collect();
+
+        if !remap.is_empty() {
+            pairs.sort_by(|a, b| a.2.as_str().cmp(b.2.as_str()));
+
+            for window in pairs.windows(2) {
+                if window[0].2 == window[1].2 {
+                    return Err(Error::DuplicateArchivePath(
+                        window[0].2.as_str().to_owned(),
+                        Backtrace::capture(),
+                    ));
+                }
+            }
+        }
+
         let mut manifest = RestoreManifest::new();
-        for file in files {
-            let entry = self.add_file(anchor, file)?;
-            let unix_path = file.to_unix();
+        for (disk_path, archive_path, archive_unix) in pairs {
+            let is_remapped = disk_path != archive_path;
+            let entry = self.add_file_remapped(anchor, disk_path, archive_path, is_remapped)?;
+            let disk_unix = disk_path.to_unix().into_inner();
             match entry {
                 ArchivedEntry::File(metadata) => {
-                    let _ = manifest.record_file_metadata(unix_path.as_str().to_owned(), &metadata);
+                    let _ = manifest.record_file_metadata(disk_unix.clone(), &metadata);
                 }
                 ArchivedEntry::Directory => {
-                    manifest.record_dir(unix_path.as_str().to_owned());
+                    manifest.record_dir(disk_unix.clone());
                 }
                 ArchivedEntry::Symlink(target) => {
-                    manifest.record_symlink(unix_path.as_str().to_owned(), target.as_str());
+                    manifest.record_symlink(disk_unix.clone(), target.as_str());
                 }
                 ArchivedEntry::Other => {}
+            }
+            if is_remapped {
+                manifest.record_remap(archive_unix.into_inner(), disk_unix);
             }
         }
         Ok(manifest)
     }
 
-    // Adds a user-cached item to the tar
+    #[cfg(test)]
     fn add_file(
         &mut self,
         anchor: &AbsoluteSystemPath,
         file_path: &AnchoredSystemPath,
+    ) -> Result<ArchivedEntry, Error> {
+        self.add_file_remapped(anchor, file_path, file_path, false)
+    }
+
+    fn add_file_remapped(
+        &mut self,
+        anchor: &AbsoluteSystemPath,
+        disk_path: &AnchoredSystemPath,
+        archive_path: &AnchoredSystemPath,
+        is_remapped: bool,
     ) -> Result<ArchivedEntry, Error> {
         #[cfg(unix)]
         let source = {
@@ -420,13 +472,21 @@ impl<'a> CacheWriter<'a> {
             let Some(archive_anchor) = self.anchor.as_ref() else {
                 unreachable!("archive anchor must be initialized")
             };
-            archive_source(archive_anchor, &mut self.dir_stack, file_path)?
+            archive_source(archive_anchor, &mut self.dir_stack, disk_path)?
         };
         #[cfg(windows)]
-        let source = archive_source(self.windows_archive_anchor(anchor)?, file_path)?;
+        let source = archive_source(self.windows_archive_anchor(anchor)?, disk_path)?;
         #[cfg(not(any(unix, windows)))]
-        let source = archive_source(anchor, file_path)?;
-        let mut file_path = file_path.to_unix();
+        let source = archive_source(anchor, disk_path)?;
+
+        if is_remapped && !matches!(source, ArchiveSource::Regular { .. }) {
+            return Err(Error::MappedNonRegularEntry(
+                disk_path.to_string(),
+                Backtrace::capture(),
+            ));
+        }
+
+        let mut tar_path = archive_path.to_unix();
 
         match source {
             ArchiveSource::Regular {
@@ -434,22 +494,22 @@ impl<'a> CacheWriter<'a> {
                 file_info,
                 mut header,
             } => {
-                file_path.make_canonical_for_tar(false);
-                self.append_data(&mut header, file_path.as_str(), file)?;
+                tar_path.make_canonical_for_tar(false);
+                self.append_data(&mut header, tar_path.as_str(), file)?;
                 Ok(ArchivedEntry::File(file_info))
             }
             ArchiveSource::Symlink { target, mut header } => {
-                file_path.make_canonical_for_tar(false);
+                tar_path.make_canonical_for_tar(false);
                 // We convert to a Unix path because all paths in tar should be
                 // Unix-style. This will get restored to a system path.
                 let target = target.into_unix();
-                self.append_link(&mut header, file_path.as_str(), &target)?;
+                self.append_link(&mut header, tar_path.as_str(), &target)?;
                 Ok(ArchivedEntry::Symlink(target))
             }
             ArchiveSource::Other { mut header } => {
                 let is_dir = matches!(header.entry_type(), EntryType::Directory);
-                file_path.make_canonical_for_tar(is_dir);
-                self.append_data(&mut header, file_path.as_str(), &mut std::io::empty())?;
+                tar_path.make_canonical_for_tar(is_dir);
+                self.append_data(&mut header, tar_path.as_str(), &mut std::io::empty())?;
                 Ok(if is_dir {
                     ArchivedEntry::Directory
                 } else {

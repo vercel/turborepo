@@ -83,6 +83,15 @@ fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
         .collect()
 }
 
+/// The graph adapters this build compiles in, by id. Part of the graph's
+/// identity ([`crate::build::build_id`]): a build without one, such as pytest
+/// without the `python` feature, records fewer framework inputs in the same
+/// tree, so the two builds must not reuse each other's graph.
+pub fn support_key() -> String {
+    let ids: Vec<&'static str> = adapters().iter().map(|(f, _)| f.id()).collect();
+    ids.join(",")
+}
+
 /// Config file names of the graph frameworks (except `package.json`, a package
 /// manifest keyed per package), sorted.
 fn config_names() -> Vec<&'static str> {

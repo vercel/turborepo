@@ -20,18 +20,10 @@ use crate::AuthPaths;
 
 const CSRF_STATE_LENGTH: usize = 32;
 
-/// Whether `url` is served by Vercel, where the account API `turbo link` reads
-/// teams from lives.
-pub fn is_vercel(url: &str) -> bool {
-    Url::parse(url)
-        .ok()
-        .is_some_and(|url| is_trusted_vercel_origin(&url))
-}
-
 pub(crate) fn ensure_trusted_vercel_api<T: Client>(api_client: &T) -> Result<(), Error> {
     let api_url = api_client.make_url("")?;
 
-    if is_trusted_vercel_origin(&api_url) {
+    if turborepo_api_client::is_vercel_origin(&api_url) {
         return Ok(());
     }
 
@@ -55,7 +47,9 @@ pub(crate) fn ensure_non_vercel_redirect_allowed<T: Client>(
     }
 
     let api_url = api_client.make_url("")?;
-    if !is_trusted_vercel_origin(&api_url) && !is_user_controlled_url_source(api_url_source) {
+    if !turborepo_api_client::is_vercel_origin(&api_url)
+        && !is_user_controlled_url_source(api_url_source)
+    {
         return Err(Error::UntrustedNonVercelApiUrlSource {
             url_source: api_url_source,
         });
@@ -119,16 +113,6 @@ pub(crate) fn should_skip_existing_token_for_login(
 
 fn looks_like_vercel_substring(login_url: &str) -> bool {
     login_url.to_ascii_lowercase().contains("vercel.com")
-}
-
-fn is_trusted_vercel_origin(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.port().is_none_or(|port| port == 443)
-        && url.host_str().is_some_and(is_vercel_host)
-}
-
-fn is_vercel_host(host: &str) -> bool {
-    host == "vercel.com" || host.ends_with(".vercel.com")
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -621,7 +605,7 @@ mod tests {
 
     use super::{
         AuthFileState, ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
-        get_token_with_refresh, has_vercel_dpop_login_in_dir, is_vercel, load_auth_tokens,
+        get_token_with_refresh, has_vercel_dpop_login_in_dir, load_auth_tokens,
         load_legacy_auth_tokens, read_auth_file_state, recover_token_after_forbidden,
         should_skip_existing_token_for_login,
     };
@@ -1392,21 +1376,6 @@ mod tests {
         };
 
         assert!(!can_refresh_token(&auth_tokens));
-    }
-
-    #[test]
-    fn test_is_vercel() {
-        assert!(is_vercel("https://vercel.com"));
-        assert!(is_vercel("https://api.vercel.com"));
-        assert!(is_vercel("https://vercel.com/api"));
-        assert!(is_vercel("https://preview.vercel.com/login"));
-        assert!(!is_vercel("https://my-cache.example.com"));
-        assert!(!is_vercel("http://localhost:3000"));
-        assert!(!is_vercel("http://vercel.com"));
-        assert!(!is_vercel("https://notvercel.com"));
-        assert!(!is_vercel("https://vercel.com.attacker.test"));
-        assert!(!is_vercel("https://attacker.test/vercel.com"));
-        assert!(!is_vercel("https://api.vercel.com:444"));
     }
 
     #[test]

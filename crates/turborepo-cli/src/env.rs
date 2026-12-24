@@ -11,11 +11,13 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_ci::is_ci_in;
+use turborepo_ci::{Vendor, is_ci_in};
+use turborepo_run_opts::Ambient;
 
 /// Short-circuits `turbo login`, `link` and `unlink`, and makes `turbo setup`
 /// refuse, without touching the network or the store.
 pub const TEST_RUN_ENV_VAR: &str = "TURBO_TEST_RUN";
+const TURBO_TOKEN_ENV_VAR: &str = "TURBO_TOKEN";
 const TERM_ENV_VAR: &str = "TERM";
 const TERM_PROGRAM_ENV_VAR: &str = "TERM_PROGRAM";
 const TERM_PROGRAM_VERSION_ENV_VAR: &str = "TERM_PROGRAM_VERSION";
@@ -103,6 +105,25 @@ impl Env {
         is_ci_in(|name| self.var(name).map(str::to_owned))
     }
 
+    /// The detected CI vendor, when running under a recognized CI provider.
+    pub fn ci_vendor(&self) -> Option<&'static Vendor> {
+        Vendor::infer_in(|name| self.var(name).map(str::to_owned))
+    }
+
+    /// Whether `TURBO_TOKEN` is set to a non-empty value.
+    pub fn has_turbo_token(&self) -> bool {
+        self.var(TURBO_TOKEN_ENV_VAR)
+            .is_some_and(|value| !value.is_empty())
+    }
+
+    /// Ambient environment facts passed into run option resolution.
+    pub fn ambient(&self) -> Ambient {
+        Ambient {
+            has_turbo_token: self.has_turbo_token(),
+            ci_vendor_constant: self.ci_vendor().map(|vendor| vendor.constant),
+        }
+    }
+
     /// Whether the test-run trigger is set.
     pub fn test_run(&self) -> bool {
         self.is_set(TEST_RUN_ENV_VAR)
@@ -165,10 +186,44 @@ mod tests {
     }
 
     #[test]
+    fn ambient_reads_turbo_token_and_ci_vendor_from_snapshot() {
+        assert_eq!(
+            env(&[]).ambient(),
+            turborepo_run_opts::Ambient {
+                has_turbo_token: false,
+                ci_vendor_constant: None,
+            }
+        );
+        assert_eq!(
+            env(&[("TURBO_TOKEN", ""), ("GITHUB_ACTIONS", "")]).ambient(),
+            turborepo_run_opts::Ambient {
+                has_turbo_token: false,
+                ci_vendor_constant: None,
+            }
+        );
+        assert_eq!(
+            env(&[("TURBO_TOKEN", "sentinel"), ("GITHUB_ACTIONS", "true")]).ambient(),
+            turborepo_run_opts::Ambient {
+                has_turbo_token: true,
+                ci_vendor_constant: Some("GITHUB_ACTIONS"),
+            }
+        );
+        assert_eq!(
+            env(&[("VERCEL", "1")]).ambient(),
+            turborepo_run_opts::Ambient {
+                has_turbo_token: false,
+                ci_vendor_constant: Some("VERCEL"),
+            }
+        );
+    }
+
+    #[test]
     fn case_insensitive_mode_matches_mixed_case_names_for_windows() {
         let env = Env::from_vars_with_case(
             [
                 (OsString::from("ci"), OsString::from("1")),
+                (OsString::from("turbo_token"), OsString::from("sentinel")),
+                (OsString::from("github_actions"), OsString::from("true")),
                 (OsString::from("Term"), OsString::from("dumb")),
                 (
                     OsString::from("term_program"),
@@ -178,6 +233,13 @@ mod tests {
             true,
         );
         assert!(env.ci());
+        assert_eq!(
+            env.ambient(),
+            turborepo_run_opts::Ambient {
+                has_turbo_token: true,
+                ci_vendor_constant: Some("GITHUB_ACTIONS"),
+            }
+        );
         assert_eq!(env.term(), Some("dumb"));
         assert_eq!(env.term_program(), Some("Windows_Terminal"));
     }

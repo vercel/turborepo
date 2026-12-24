@@ -10,6 +10,7 @@ use std::backtrace::Backtrace;
 
 pub use create::CacheWriter;
 pub use restore::CacheReader;
+pub(crate) use restore_directory::validate_restore_path;
 pub use restore_manifest::RestoreManifest;
 use thiserror::Error;
 
@@ -45,4 +46,12 @@ pub enum Error {
     InvalidManifest(String),
     #[error("Invalid file path: {0}")]
     Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    #[error("invalid archive path remap: {0}")]
+    InvalidRemapPath(String, #[backtrace] Backtrace),
+    #[error("duplicate archive path in cache archive: {0}")]
+    DuplicateArchivePath(String, #[backtrace] Backtrace),
+    #[error("remapped archive entry must be a regular file: {0}")]
+    MappedNonRegularEntry(String, #[backtrace] Backtrace),
+    #[error("conflicting restore destination in cache archive: {0}")]
+    ConflictingRestoreDestination(String, #[backtrace] Backtrace),
 }

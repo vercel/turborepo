@@ -2,14 +2,14 @@
 
 use miette::Diagnostic;
 use thiserror::Error;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_repository::{
     bootstrap::{BootstrapError, BootstrapWorkspace, Registry},
     package_json::PackageJson,
     package_manager::PackageManager,
     repo_files::RepoFiles,
 };
-use turborepo_turbo_json::{FutureFlags, RawTurboJson, SetupPolicy};
+use turborepo_turbo_json::{FutureFlags, RawPackageTurboJson, RootConfig, SetupPolicy};
 
 mod discovery;
 pub(super) use discovery::{Discovery, UncommittedLock};
@@ -108,7 +108,7 @@ fn infer(
         })
         .collect();
 
-    let (path, raw, selected_config) = if let Some(config) = config {
+    let (path, root_config, selected_config) = if let Some(config) = config {
         let config = config.to_realpath()?;
         let root = config.parent().ok_or_else(|| {
             marker_error(
@@ -119,17 +119,17 @@ fn infer(
         if !cwd.starts_with(root) {
             return Err(Error::Outside { cwd, config });
         }
-        let raw = RawTurboJson::read(&cwd, &config, true)?.unwrap_or_default();
-        (root.to_owned(), raw, Some(config))
+        let root_config = RootConfig::read(&cwd, &config)?;
+        (root.to_owned(), root_config, Some(config))
     } else {
         let mut selected: Option<(
             AbsoluteSystemPathBuf,
-            RawTurboJson,
+            Option<RootConfig>,
             Option<AbsoluteSystemPathBuf>,
         )> = None;
         for dir in &directories {
             let config = turborepo_config::resolve_turbo_config_path(dir)?;
-            let Some(raw) = read_root_config(&cwd, &config)? else {
+            let Some(root_config) = read_root_config(&cwd, &config)? else {
                 continue;
             };
             if let Some((near, _, _)) = &selected {
@@ -138,7 +138,7 @@ fn infer(
                     outer: dir.clone(),
                 });
             }
-            selected = Some((dir.clone(), raw, Some(config)));
+            selected = Some((dir.clone(), Some(root_config), Some(config)));
             if explicit_cwd && dir == &cwd {
                 break;
             }
@@ -151,14 +151,16 @@ fn infer(
                 .find(|dir| dir.join_component("package.json").exists())
                 .unwrap_or(&cwd)
                 .clone();
-            (path, RawTurboJson::default(), None)
+            (path, None, None)
         })
     };
-    let flags = raw
-        .future_flags
-        .map(|flags| *flags.as_inner())
-        .unwrap_or_default();
-    let policy = SetupPolicy::from_raw(raw.setup.as_ref(), &flags)?;
+    let (flags, policy) = match root_config {
+        Some(root_config) => (
+            root_config.future_flags(),
+            root_config.setup_policy().clone(),
+        ),
+        None => (FutureFlags::default(), SetupPolicy::default()),
+    };
     if flags.experimental_setup {
         let Ok(serde_json::Value::Object(serialized_flags)) = serde_json::to_value(flags) else {
             unreachable!("FutureFlags serializes to a JSON object");
@@ -201,18 +203,27 @@ fn infer(
 fn read_root_config(
     cwd: &AbsoluteSystemPath,
     config: &AbsoluteSystemPath,
-) -> Result<Option<RawTurboJson>, Error> {
+) -> Result<Option<RootConfig>, Error> {
     // Anchor diagnostics at the invocation directory, not each ancestor. Errors
     // outside that directory retain their full path instead of just turbo.json.
     // Package configurations inherit a root, rather than defining one.
-    if RawTurboJson::read(cwd, config, false)
+    let Some(contents) = config
+        .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+        .map_err(turborepo_turbo_json::Error::from)?
+    else {
+        return Ok(None);
+    };
+    let anchored = cwd.anchor(config).map_or_else(
+        |_| config.as_str().to_owned(),
+        |relative| relative.to_string(),
+    );
+    if RawPackageTurboJson::parse(&contents, &anchored)
         .ok()
-        .flatten()
         .is_some_and(|raw| raw.extends.is_some())
     {
         return Ok(None);
     }
-    Ok(RawTurboJson::read(cwd, config, true)?)
+    Ok(Some(RootConfig::load(cwd, config, &contents)?))
 }
 
 fn marker_error(path: &AbsoluteSystemPath, reason: impl std::fmt::Display) -> Error {
@@ -580,5 +591,58 @@ mod tests {
         let link = neighbor.join_component("linked-src");
         std::os::unix::fs::symlink(target.join_component("src"), &link).unwrap();
         assert_eq!(infer(&link, true, None).unwrap().path, target);
+    }
+
+    #[test]
+    fn setup_discovery_skips_package_config_validates_policy_and_anchors_diagnostics() {
+        use turborepo_repository::toolchain::ToolchainId;
+        use turborepo_turbo_json::{DependencyPolicy, ToolPolicy};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": {
+                        "experimentalSetup": true,
+                        "experimentalCargoWorkspaces": true
+                    },
+                    "setup": {
+                        "tools": "managed",
+                        "rust": { "dependencies": "skip" }
+                    }
+                }"#,
+            )
+            .unwrap();
+        let pkg = root.join_components(&["packages", "web"]);
+        pkg.create_dir_all().unwrap();
+        pkg.join_component("turbo.json")
+            .create_with_contents(r#"{"extends": ["//"], "tasks": {"build": {}}}"#)
+            .unwrap();
+
+        let inferred = infer(&pkg, false, None).unwrap();
+        assert_eq!(inferred.path, root);
+        assert_eq!(
+            inferred.policy.toolchain(&ToolchainId::RUST).tools,
+            Some(ToolPolicy::Managed)
+        );
+        assert_eq!(
+            inferred.policy.toolchain(&ToolchainId::RUST).dependencies,
+            Some(DependencyPolicy::Skip)
+        );
+
+        // An invalid root config returns a TurboJson diagnostic anchored outside `pkg`.
+        let root_config_path = root.join_component("turbo.json");
+        root_config_path
+            .create_with_contents(r#"{"setup": {"tools": "managed"}}"#)
+            .unwrap();
+        let err = infer(&pkg, false, None).err().unwrap();
+        assert!(matches!(
+            err,
+            Error::TurboJson(turborepo_turbo_json::Error::SetupRequiresFlag { .. })
+        ));
     }
 }

@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use camino::Utf8PathBuf;
-use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath};
+use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
 use turborepo_turbo_json::{
     RawExperimentalObservability, RawObservabilityOtel, RawRemoteCacheOptions, RawTurboJson,
     RootConfig,
@@ -12,10 +12,6 @@ use crate::{
     ExperimentalOtelOptions, ExperimentalOtelProtocol, ExperimentalOtelRunAttributesOptions,
     ExperimentalOtelTaskAttributesOptions,
 };
-
-pub struct TurboJsonReader<'a> {
-    repo_root: &'a AbsoluteSystemPath,
-}
 
 impl From<&RawRemoteCacheOptions> for ConfigurationOptions {
     fn from(remote_cache_opts: &RawRemoteCacheOptions) -> Self {
@@ -49,125 +45,113 @@ impl From<&RawRemoteCacheOptions> for ConfigurationOptions {
     }
 }
 
-impl<'a> TurboJsonReader<'a> {
-    pub fn new(repo_root: &'a AbsoluteSystemPath) -> Self {
-        Self { repo_root }
-    }
+/// Derives settings from a borrowed root configuration, cloning only the
+/// small fields settings read rather than the whole value (for example the
+/// task pipeline). The root is already flattened by [`RootConfig::load`],
+/// so the `global` key has been resolved into the top-level fields.
+fn turbo_json_to_config_options(turbo_json: &RawTurboJson) -> Result<ConfigurationOptions, Error> {
+    let mut opts = if let Some(remote_cache_options) = &turbo_json.remote_cache {
+        remote_cache_options.into()
+    } else {
+        ConfigurationOptions::default()
+    };
 
-    /// Derives settings from a borrowed root configuration, cloning only the
-    /// small fields settings read rather than the whole value (for example the
-    /// task pipeline). The root is already flattened by [`RootConfig::load`],
-    /// so the `global` key has been resolved into the top-level fields.
-    fn turbo_json_to_config_options(
-        turbo_json: &RawTurboJson,
-    ) -> Result<ConfigurationOptions, Error> {
-        let mut opts = if let Some(remote_cache_options) = &turbo_json.remote_cache {
-            remote_cache_options.into()
-        } else {
-            ConfigurationOptions::default()
+    let cache_dir = if let Some(cache_dir) = &turbo_json.cache_dir {
+        let cache_dir_str: &str = cache_dir;
+        let cache_dir_unix = RelativeUnixPath::new(cache_dir_str).map_err(|_| {
+            let (span, text) = cache_dir.span_and_text("turbo.json");
+            Error::TurboJsonError(turborepo_turbo_json::Error::AbsoluteCacheDir { span, text })
+        })?;
+        // Convert the relative unix path to an anchored system path
+        // For unix/macos this is a no-op
+        let cache_dir_system = cache_dir_unix.to_anchored_system_path_buf();
+        Some(Utf8PathBuf::from(cache_dir_system.to_string()))
+    } else {
+        None
+    };
+
+    // Don't allow token to be set for shared config.
+    opts.token = None;
+    opts.ui = turbo_json.ui.as_ref().map(|ui| *ui.as_inner());
+    opts.allow_no_package_manager = turbo_json
+        .allow_no_package_manager
+        .as_ref()
+        .map(|allow| *allow.as_inner());
+    opts.daemon = turbo_json.daemon.as_ref().map(|daemon| *daemon.as_inner());
+    opts.env_mode = turbo_json.env_mode.as_ref().map(|mode| *mode.as_inner());
+    opts.no_update_notifier = turbo_json
+        .no_update_notifier
+        .as_ref()
+        .map(|flag| *flag.as_inner());
+    opts.cache_dir = cache_dir;
+    opts.cache_max_age = turbo_json
+        .cache_max_age
+        .clone()
+        .map(|age| age.into_inner().to_string());
+    opts.cache_max_size = turbo_json
+        .cache_max_size
+        .clone()
+        .map(|size| size.into_inner().to_string());
+    opts.concurrency = turbo_json
+        .concurrency
+        .as_ref()
+        .map(|c| c.as_inner().clone());
+    opts.agent_guidance = turbo_json
+        .agent_guidance
+        .as_ref()
+        .map(|enabled| *enabled.as_inner());
+
+    opts.future_flags = turbo_json.future_flags.as_ref().map(|f| *f.as_inner());
+
+    if let Some(raw_observability) = turbo_json.experimental_observability.clone() {
+        let otel_enabled = opts
+            .future_flags
+            .map(|f| f.experimental_observability)
+            .unwrap_or(false);
+
+        let converted = convert_raw_observability(raw_observability)?;
+
+        let effective = ExperimentalObservabilityOptions {
+            otel: if otel_enabled { converted.otel } else { None },
         };
 
-        let cache_dir = if let Some(cache_dir) = &turbo_json.cache_dir {
-            let cache_dir_str: &str = cache_dir;
-            let cache_dir_unix = RelativeUnixPath::new(cache_dir_str).map_err(|_| {
-                let (span, text) = cache_dir.span_and_text("turbo.json");
-                Error::TurboJsonError(turborepo_turbo_json::Error::AbsoluteCacheDir { span, text })
-            })?;
-            // Convert the relative unix path to an anchored system path
-            // For unix/macos this is a no-op
-            let cache_dir_system = cache_dir_unix.to_anchored_system_path_buf();
-            Some(Utf8PathBuf::from(cache_dir_system.to_string()))
-        } else {
-            None
-        };
-
-        // Don't allow token to be set for shared config.
-        opts.token = None;
-        opts.ui = turbo_json.ui.as_ref().map(|ui| *ui.as_inner());
-        opts.allow_no_package_manager = turbo_json
-            .allow_no_package_manager
-            .as_ref()
-            .map(|allow| *allow.as_inner());
-        opts.daemon = turbo_json.daemon.as_ref().map(|daemon| *daemon.as_inner());
-        opts.env_mode = turbo_json.env_mode.as_ref().map(|mode| *mode.as_inner());
-        opts.no_update_notifier = turbo_json
-            .no_update_notifier
-            .as_ref()
-            .map(|flag| *flag.as_inner());
-        opts.cache_dir = cache_dir;
-        opts.cache_max_age = turbo_json
-            .cache_max_age
-            .clone()
-            .map(|age| age.into_inner().to_string());
-        opts.cache_max_size = turbo_json
-            .cache_max_size
-            .clone()
-            .map(|size| size.into_inner().to_string());
-        opts.concurrency = turbo_json
-            .concurrency
-            .as_ref()
-            .map(|c| c.as_inner().clone());
-        opts.agent_guidance = turbo_json
-            .agent_guidance
-            .as_ref()
-            .map(|enabled| *enabled.as_inner());
-
-        opts.future_flags = turbo_json.future_flags.as_ref().map(|f| *f.as_inner());
-
-        if let Some(raw_observability) = turbo_json.experimental_observability.clone() {
-            let otel_enabled = opts
-                .future_flags
-                .map(|f| f.experimental_observability)
-                .unwrap_or(false);
-
-            let converted = convert_raw_observability(raw_observability)?;
-
-            let effective = ExperimentalObservabilityOptions {
-                otel: if otel_enabled { converted.otel } else { None },
-            };
-
-            if effective.otel.is_some() {
-                opts.experimental_observability = Some(effective);
-            }
+        if effective.otel.is_some() {
+            opts.experimental_observability = Some(effective);
         }
-
-        Ok(opts)
     }
 
-    /// Loads the root configuration using the already-merged higher-priority
-    /// settings to resolve the config path, returning `None` when no root
-    /// configuration file exists at that path.
-    ///
-    /// The config path is resolved from `existing_config` rather than the
-    /// repository root alone, so a `--root-turbo-json` flag or
-    /// `TURBO_ROOT_TURBO_JSON` environment variable is honored before the file
-    /// is read.
-    pub fn load_root_config(
-        &self,
-        existing_config: &ConfigurationOptions,
-    ) -> Result<Option<RootConfig>, Error> {
-        let turbo_json_path = existing_config.root_turbo_json_path(self.repo_root)?;
-        let Some(contents) =
-            turbo_json_path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(RootConfig::load(
-            self.repo_root,
-            &turbo_json_path,
-            &contents,
-        )?))
-    }
+    Ok(opts)
+}
 
-    /// Derives configuration options from a previously loaded root config,
-    /// falling back to defaults when no root config is present.
-    pub fn configuration_options_from_root(
-        root: Option<&RootConfig>,
-    ) -> Result<ConfigurationOptions, Error> {
-        match root {
-            Some(root) => Self::turbo_json_to_config_options(&root.raw),
-            None => Self::turbo_json_to_config_options(&RawTurboJson::default()),
-        }
+/// Loads the root configuration using the already-merged higher-priority
+/// settings to resolve the config path, returning `None` when no root
+/// configuration file exists at that path.
+///
+/// The config path is resolved from `existing_config` rather than the
+/// repository root alone, so a `--root-turbo-json` flag or
+/// `TURBO_ROOT_TURBO_JSON` environment variable is honored before the file
+/// is read.
+pub(crate) fn load_root_config(
+    repo_root: &AbsoluteSystemPath,
+    existing_config: &ConfigurationOptions,
+) -> Result<Option<RootConfig>, Error> {
+    let turbo_json_path = existing_config.root_turbo_json_path(repo_root)?;
+    match RootConfig::read(repo_root, &turbo_json_path) {
+        Ok(root) => Ok(root),
+        // Preserve config's IO error variant for read failures.
+        Err(turborepo_turbo_json::Error::Io(error)) => Err(Error::Io(error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Derives configuration options from a previously loaded root config,
+/// falling back to defaults when no root config is present.
+pub(crate) fn configuration_options_from_root(
+    root: Option<&RootConfig>,
+) -> Result<ConfigurationOptions, Error> {
+    match root {
+        Some(root) => turbo_json_to_config_options(&root.raw),
+        None => turbo_json_to_config_options(&RawTurboJson::default()),
     }
 }
 
@@ -228,6 +212,7 @@ mod test {
     use serde_json::json;
     use tempfile::tempdir;
     use test_case::test_case;
+    use turbopath::MAX_CONFIG_FILE_BYTES;
     use turborepo_turbo_json::RawRootTurboJson;
 
     use super::*;
@@ -251,9 +236,8 @@ mod test {
             )
             .unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let root = reader.load_root_config(&existing_config).unwrap();
-        let config = TurboJsonReader::configuration_options_from_root(root.as_ref()).unwrap();
+        let root = load_root_config(repo_root, &existing_config).unwrap();
+        let config = configuration_options_from_root(root.as_ref()).unwrap();
         // The raw field is populated from turbo.json
         assert_eq!(config.daemon, Some(false));
         // But the getter always returns None since daemon is deprecated for turbo run
@@ -284,9 +268,8 @@ mod test {
             )
             .unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let root = reader.load_root_config(&existing_config).unwrap();
-        let config = TurboJsonReader::configuration_options_from_root(root.as_ref()).unwrap();
+        let root = load_root_config(repo_root, &existing_config).unwrap();
+        let config = configuration_options_from_root(root.as_ref()).unwrap();
         // The raw field is populated from the custom turbo.json path
         assert_eq!(config.daemon, Some(false));
         // But the getter always returns None since daemon is deprecated for turbo run
@@ -298,14 +281,11 @@ mod test {
         let tmpdir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let root = reader
-            .load_root_config(&ConfigurationOptions::default())
-            .unwrap();
+        let root = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap();
         assert!(root.is_none());
 
         // A missing root falls back to defaults rather than erroring.
-        let config = TurboJsonReader::configuration_options_from_root(root.as_ref()).unwrap();
+        let config = configuration_options_from_root(root.as_ref()).unwrap();
         assert_eq!(config.daemon, None);
     }
 
@@ -316,15 +296,13 @@ mod test {
         let path = repo_root.join_component(CONFIG_FILE);
         path.create_with_contents(r#"{"daemon": false}"#).unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let root = reader
-            .load_root_config(&ConfigurationOptions::default())
+        let root = load_root_config(repo_root, &ConfigurationOptions::default())
             .unwrap()
             .expect("expected a root config");
         assert_eq!(root.path, path);
 
         // Deriving options from the loaded value reuses the parse.
-        let config = TurboJsonReader::configuration_options_from_root(Some(&root)).unwrap();
+        let config = configuration_options_from_root(Some(&root)).unwrap();
         assert_eq!(config.daemon, Some(false));
     }
 
@@ -337,10 +315,7 @@ mod test {
             .create_with_contents("{ not valid json")
             .unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let err = reader
-            .load_root_config(&ConfigurationOptions::default())
-            .unwrap_err();
+        let err = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to parse turbo.json"),
             "unexpected error: {err}"
@@ -356,10 +331,7 @@ mod test {
         // config::Error::Io rather than being rewritten into a parse error.
         std::fs::write(path.as_std_path(), [0xFF, 0xFE, 0x80]).unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let err = reader
-            .load_root_config(&ConfigurationOptions::default())
-            .unwrap_err();
+        let err = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap_err();
         assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
     }
 
@@ -371,10 +343,7 @@ mod test {
         let padding = " ".repeat(MAX_CONFIG_FILE_BYTES as usize + 1);
         std::fs::write(path.as_std_path(), format!("{{{padding}}}")).unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let err = reader
-            .load_root_config(&ConfigurationOptions::default())
-            .unwrap_err();
+        let err = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap_err();
         assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
     }
 
@@ -387,14 +356,11 @@ mod test {
             .create_with_contents(r#"{"concurrency": "4"}"#)
             .unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let root = reader
-            .load_root_config(&ConfigurationOptions::default())
-            .unwrap();
+        let root = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap();
         // Deriving twice from the same loaded root yields identical options and
         // never touches the file again.
-        let first = TurboJsonReader::configuration_options_from_root(root.as_ref()).unwrap();
-        let second = TurboJsonReader::configuration_options_from_root(root.as_ref()).unwrap();
+        let first = configuration_options_from_root(root.as_ref()).unwrap();
+        let second = configuration_options_from_root(root.as_ref()).unwrap();
         assert_eq!(first.concurrency, second.concurrency);
         assert_eq!(first.concurrency.as_deref(), Some("4"));
     }
@@ -427,7 +393,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert!(config.enabled());
         assert_eq!(config.timeout(), timeout);
         assert_eq!(config.upload_timeout(), upload_timeout);
@@ -459,7 +425,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert_eq!(config.allow_no_package_manager(), expected);
     }
 
@@ -475,7 +441,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
 
         assert!(config.no_update_notifier());
     }
@@ -486,7 +452,7 @@ mod test {
             .unwrap()
             .try_into()
             .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
 
         assert!(!config.agent_guidance());
     }
@@ -506,11 +472,8 @@ mod test {
             .create_with_contents(contents)
             .unwrap();
 
-        let reader = TurboJsonReader::new(repo_root);
-        let root = reader
-            .load_root_config(&ConfigurationOptions::default())
-            .unwrap();
-        let config = TurboJsonReader::configuration_options_from_root(root.as_ref()).unwrap();
+        let root = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap();
+        let config = configuration_options_from_root(root.as_ref()).unwrap();
         assert!(!config.agent_guidance());
     }
 
@@ -534,7 +497,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         // Should be None because future flag is disabled
         assert_eq!(config.experimental_observability(), None);
     }
@@ -568,7 +531,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         let observability_config = config.experimental_observability();
         assert!(observability_config.is_some());
         let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
@@ -602,7 +565,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         // Should be None because future flag is not set (defaults to false)
         assert_eq!(config.experimental_observability(), None);
     }
@@ -635,7 +598,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         let observability_config = config.experimental_observability();
         assert!(observability_config.is_some());
         let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
@@ -707,7 +670,7 @@ mod test {
                 .try_into()
                 .unwrap();
 
-        let config = TurboJsonReader::turbo_json_to_config_options(&reparsed).unwrap();
+        let config = turbo_json_to_config_options(&reparsed).unwrap();
         let otel = config
             .experimental_observability()
             .and_then(|obs| obs.otel.as_ref())
@@ -732,7 +695,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert_eq!(config.cache_max_age(), Some("7d"));
     }
 
@@ -755,7 +718,7 @@ mod test {
         .unwrap();
         // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert_eq!(config.cache_max_age(), Some("24h"));
     }
 
@@ -768,7 +731,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert_eq!(config.cache_max_age(), None);
     }
 
@@ -784,7 +747,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert_eq!(config.cache_max_size(), Some("10GB"));
     }
 
@@ -807,7 +770,7 @@ mod test {
         .unwrap();
         // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
-        let config = TurboJsonReader::turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = turbo_json_to_config_options(&turbo_json).unwrap();
         assert_eq!(config.cache_max_size(), Some("5GB"));
     }
 }

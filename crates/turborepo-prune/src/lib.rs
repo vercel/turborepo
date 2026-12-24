@@ -10,6 +10,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     io::{self, ErrorKind, Write},
@@ -40,7 +41,7 @@ use turborepo_repository::{
 };
 use turborepo_style::{BOLD, ColorConfig};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_turbo_json::{FutureFlags, RawRootTurboJson, RawTurboJson, RootConfig};
+use turborepo_turbo_json::{FutureFlags, RootConfig};
 
 pub const DEFAULT_OUTPUT_DIR: &str = "out";
 
@@ -326,6 +327,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     let excluded_dev_workspaces = if prune.production
         && prune
             .package_graph
+            .javascript()
             .package_manager()
             .is_some_and(PackageManager::requires_dev_workspaces_on_install)
     {
@@ -350,7 +352,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     };
     // The JS lockfile subgraph only exists when there is a JavaScript package
     // manager. Native external identities never leak into its keys.
-    let lockfile_keys = if prune.package_graph.package_manager().is_some() {
+    let lockfile_keys = if prune.package_graph.javascript().package_manager().is_some() {
         prune.lockfile_keys(&selection.javascript_workspaces)?
     } else {
         Vec::new()
@@ -359,10 +361,11 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     // repository and is independent of the files copied below, so it runs
     // alongside the copies instead of after them.
     let planned_domains = std::thread::scope(|scope| -> Result<HashSet<PruneDomainId>, Error> {
-        let render = match prune.package_graph.package_manager() {
+        let render = match prune.package_graph.javascript().package_manager() {
             Some(package_manager) => {
                 let original_lockfile = prune
                     .package_graph
+                    .javascript()
                     .lockfile()
                     .ok_or(Error::MissingLockfile)?;
                 let root_definition = prune
@@ -508,8 +511,16 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             prune.copy_directory(&path, *required_for_install)?;
         }
 
-        prune.copy_turbo_json(&workspace_names, managed_setup.enabled())?;
-        prune.copy_global_dependencies()?;
+        let root_turbo_json = prune.root_turbo_json()?;
+        if let Some((root_config, turbo_json_name)) = root_turbo_json.as_ref() {
+            prune.copy_turbo_json(
+                root_config,
+                turbo_json_name,
+                &workspace_names,
+                managed_setup.enabled(),
+            )?;
+            prune.copy_global_dependencies(root_config)?;
+        }
 
         // Distinct JavaScript rendering + materialization: core already selected
         // closures and laid out packages. Format rewriting lives entirely in
@@ -523,7 +534,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             prune.materialize_javascript_render(root_definition, &rendered)?;
         }
 
-        if let Some(package_manager) = prune.package_graph.package_manager() {
+        if let Some(package_manager) = prune.package_graph.javascript().package_manager() {
             let repo_files = RepoFiles::new();
             for workspace_config_path in
                 package_manager.workspace_configuration_paths(&prune.root, &repo_files)?
@@ -835,6 +846,7 @@ struct Prune {
     scope: Vec<PackageName>,
     use_gitignore: bool,
     uses_per_workspace_lockfiles: bool,
+    root_config: Option<RootConfig>,
     /// The contents of the package directories being copied, resolved by a
     /// single walk of the repository. See [`Prune::plan_package_copies`].
     copy_plan: OnceLock<copy::CopyPlan>,
@@ -947,11 +959,14 @@ impl Prune {
         // A JavaScript project must have a lockfile to subgraph. A pure Cargo
         // workspace has no JavaScript package manager and no JS lockfile; its
         // Cargo.lock is pruned by the Cargo toolchain's prune plan.
-        if package_graph.package_manager().is_some() && package_graph.lockfile().is_none() {
+        if package_graph.javascript().package_manager().is_some()
+            && package_graph.javascript().lockfile().is_none()
+        {
             return Err(Error::MissingLockfile);
         }
 
         let uses_per_workspace_lockfiles = package_graph
+            .javascript()
             .package_manager()
             .is_some_and(|pm| pm.is_pnpm_family())
             && NpmRc::from_file(&input.repo_root)
@@ -978,6 +993,7 @@ impl Prune {
             scope,
             use_gitignore: input.use_gitignore,
             uses_per_workspace_lockfiles,
+            root_config: input.root_config.clone(),
             copy_plan: OnceLock::new(),
         })
     }
@@ -1344,6 +1360,7 @@ impl Prune {
             // is always present here.
             if let Some(package_manager) = self
                 .package_graph
+                .javascript()
                 .package_manager()
                 .filter(|_| self.uses_per_workspace_lockfiles)
             {
@@ -1471,7 +1488,7 @@ impl Prune {
         selection: &PruneSelectionPlan,
         known: &[PackageName],
     ) -> Result<Vec<PackageName>, Error> {
-        let Some(lockfile) = self.package_graph.lockfile() else {
+        let Some(lockfile) = self.package_graph.javascript().lockfile() else {
             return Ok(Vec::new());
         };
         let linked = lockfile.linked_workspaces(&selection.javascript_paths)?;
@@ -1530,6 +1547,7 @@ impl Prune {
 
         let lockfile = self
             .package_graph
+            .javascript()
             .lockfile()
             .ok_or(Error::MissingLockfile)?;
 
@@ -1566,29 +1584,13 @@ impl Prune {
     }
 
     /// Copy files matched by `globalDependencies` globs when the
-    /// `pruneGlobalDependencies` future flag is enabled.
-    fn copy_global_dependencies(&self) -> Result<(), Error> {
-        let Some((mut turbo_json, _)) = self
-            .get_turbo_json(turbo_json())
-            .transpose()
-            .or_else(|| self.get_turbo_json(turbo_jsonc()).transpose())
-            .transpose()?
-        else {
-            return Ok(());
-        };
-
-        let prune_enabled = turbo_json
-            .future_flags
-            .as_ref()
-            .map(|ff| ff.value.prune_includes_global_files)
-            .unwrap_or(false);
-        if !prune_enabled {
+    /// `pruneIncludesGlobalFiles` future flag is enabled.
+    fn copy_global_dependencies(&self, root_config: &RootConfig) -> Result<(), Error> {
+        if !root_config.future_flags().prune_includes_global_files {
             return Ok(());
         }
 
-        turbo_json.resolve_global_config();
-
-        let Some(global_deps) = &turbo_json.global_dependencies else {
+        let Some(global_deps) = &root_config.raw.global_dependencies else {
             return Ok(());
         };
 
@@ -1626,16 +1628,13 @@ impl Prune {
         Ok(())
     }
 
-    fn copy_turbo_json(&self, workspaces: &[String], managed_setup: bool) -> Result<(), Error> {
-        let Some((turbo_json, turbo_json_name)) = self
-            .get_turbo_json(turbo_json())
-            .transpose()
-            .or_else(|| self.get_turbo_json(turbo_jsonc()).transpose())
-            .transpose()?
-        else {
-            return Ok(());
-        };
-
+    fn copy_turbo_json(
+        &self,
+        root_config: &RootConfig,
+        turbo_json_name: &AnchoredSystemPath,
+        workspaces: &[String],
+        managed_setup: bool,
+    ) -> Result<(), Error> {
         // A retained package can have both a shared definition and a more
         // specific toolchain override, regardless of its current graph ID.
         let selectors = workspaces
@@ -1647,7 +1646,7 @@ impl Prune {
             })
             .flatten()
             .collect::<Vec<_>>();
-        let pruned_turbo_json = turbo_json.prune_tasks(&selectors);
+        let pruned_turbo_json = root_config.prune_tasks(&selectors);
         let new_turbo_path = self.full_directory.resolve(turbo_json_name);
         new_turbo_path.create_with_contents(serde_json::to_string_pretty(&pruned_turbo_json)?)?;
         if self.docker && managed_setup {
@@ -1660,18 +1659,32 @@ impl Prune {
         Ok(())
     }
 
+    fn root_turbo_json(
+        &self,
+    ) -> Result<Option<(Cow<'_, RootConfig>, &'static AnchoredSystemPath)>, Error> {
+        self.get_turbo_json(turbo_json())
+            .transpose()
+            .or_else(|| self.get_turbo_json(turbo_jsonc()).transpose())
+            .transpose()
+    }
+
     fn get_turbo_json<'b>(
         &self,
         turbo_json_name: &'b AnchoredSystemPath,
-    ) -> Result<Option<(RawTurboJson, &'b AnchoredSystemPath)>, Error> {
+    ) -> Result<Option<(Cow<'_, RootConfig>, &'b AnchoredSystemPath)>, Error> {
         let original_turbo_path = self.root.resolve(turbo_json_name);
-        let Some(turbo_json_contents) = original_turbo_path.read_existing_to_string()? else {
+        if let Some(root_config) = self
+            .root_config
+            .as_ref()
+            .filter(|root| root.path == original_turbo_path)
+        {
+            return Ok(Some((Cow::Borrowed(root_config), turbo_json_name)));
+        }
+
+        let Some(root_config) = RootConfig::read(&self.root, &original_turbo_path)? else {
             return Ok(None);
         };
-
-        let turbo_json =
-            RawRootTurboJson::parse(&turbo_json_contents, turbo_json_name.as_str())?.try_into()?;
-        Ok(Some((turbo_json, turbo_json_name)))
+        Ok(Some((Cow::Owned(root_config), turbo_json_name)))
     }
 }
 
@@ -2040,6 +2053,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         }
     }
@@ -2255,6 +2269,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
         let mut closure = prune.internal_dependencies(&[]).unwrap();
@@ -2409,6 +2424,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
         let invalid_config = root.join_components(&["packages", "web", "turbo.json"]);
@@ -2571,6 +2587,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
 
@@ -2632,6 +2649,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
 
@@ -2771,6 +2789,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
 
@@ -2850,6 +2869,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
 
@@ -2930,6 +2950,7 @@ mod tests {
             scope,
             use_gitignore: false,
             uses_per_workspace_lockfiles: false,
+            root_config: None,
             copy_plan: OnceLock::new(),
         };
 
@@ -3284,6 +3305,94 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_reuses_root_config_preserves_global_block_and_copies_global_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                r#"{"name": "root", "packageManager": "pnpm@9.0.0", "private": true}"#,
+            )
+            .unwrap();
+        root.join_component("pnpm-workspace.yaml")
+            .create_with_contents("packages:\n  - 'apps/*'\n")
+            .unwrap();
+        root.join_component("pnpm-lock.yaml")
+            .create_with_contents(
+                "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n  apps/web:\n    \
+                 dependencies: {}\n  apps/api:\n    dependencies: {}\n",
+            )
+            .unwrap();
+        root.join_component("global.txt")
+            .create_with_contents("shared")
+            .unwrap();
+        let turbo_json_path = root.join_component("turbo.json");
+        let loaded_root = turborepo_turbo_json::RootConfig::load(
+            &root,
+            &turbo_json_path,
+            r#"{
+                "futureFlags": {
+                    "globalConfiguration": true,
+                    "pruneIncludesGlobalFiles": true
+                },
+                "global": {
+                    "inputs": ["global.txt"]
+                },
+                "tasks": {
+                    "web#build": {},
+                    "api#build": {}
+                }
+            }"#,
+        )
+        .unwrap();
+        // Write invalid JSON on disk so prune fails if it re-reads instead of
+        // reusing the supplied RootConfig.
+        turbo_json_path
+            .create_with_contents("not valid json")
+            .unwrap();
+
+        for name in ["web", "api"] {
+            let app = root.join_components(&["apps", name]);
+            app.create_dir_all().unwrap();
+            app.join_component("package.json")
+                .create_with_contents(format!(r#"{{"name": "{name}", "version": "1.0.0"}}"#))
+                .unwrap();
+        }
+
+        let input = PruneInput {
+            repo_root: root.clone(),
+            scope: vec!["web".to_string()],
+            docker: false,
+            output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+            use_gitignore: false,
+            production: false,
+            allow_missing_package_manager: false,
+            future_flags: loaded_root.future_flags(),
+            color_config: ColorConfig::new(true),
+            root_turbo_json_path: turbo_json_path,
+            root_config: Some(loaded_root),
+        };
+        crate::prune(input, CommandEventBuilder::new("prune"))
+            .await
+            .unwrap();
+
+        let pruned_json = root
+            .join_components(&["out", "turbo.json"])
+            .read_to_string()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&pruned_json).unwrap();
+        assert_eq!(parsed["global"]["inputs"][0], "global.txt");
+        assert!(parsed.get("globalDependencies").is_none());
+        assert!(parsed["tasks"].get("web#build").is_some());
+        assert!(parsed["tasks"].get("api#build").is_none());
+        assert_eq!(
+            root.join_components(&["out", "global.txt"])
+                .read_to_string()
+                .unwrap(),
+            "shared"
         );
     }
 }

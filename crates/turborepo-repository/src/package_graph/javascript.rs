@@ -1301,11 +1301,12 @@ impl PackageGraph {
         previous_lockfile_contents: &[u8],
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let package_manager = self
+            .javascript()
             .package_manager()
             .ok_or(ChangedPackagesError::NoLockfile)?;
         let root_package_json = self
-            .root_package_json
-            .as_ref()
+            .javascript()
+            .root_package_json()
             .ok_or(ChangedPackagesError::NoLockfile)?;
         let format = LockfileFormat::from(package_manager);
         let yarnrc = format.read_yarnrc(self.repo_root())?;
@@ -1321,8 +1322,12 @@ impl PackageGraph {
         &self,
         previous_lockfile: &dyn Lockfile,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let current_lockfile = self.lockfile().ok_or(ChangedPackagesError::NoLockfile)?;
-        self.package_manager()
+        let current_lockfile = self
+            .javascript()
+            .lockfile()
+            .ok_or(ChangedPackagesError::NoLockfile)?;
+        self.javascript()
+            .package_manager()
             .ok_or(ChangedPackagesError::NoLockfile)?;
         let previous_resolution = turborepo_rayon_compat::block_in_place(|| {
             lockfile_identity_resolution(

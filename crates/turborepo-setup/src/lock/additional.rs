@@ -16,11 +16,12 @@
 //! still reused. Projection also reports it as incomplete, so that
 //! `turbo setup --update-lock` can resolve it again.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
+use turbopath::AbsoluteSystemPath;
 use turborepo_turbo_json::{
-    AdditionalToolSource, ArtifactFormat, ArtifactPlatform, RawRootTurboJson, RawTurboJson,
-    SetupPolicy, SetupRegistry, command_name, derived_artifact_violation, registry_package,
+    AdditionalToolSource, ArtifactFormat, ArtifactPlatform, RootConfig, SetupRegistry,
+    command_name, derived_artifact_violation, registry_package,
 };
 
 use super::{Artifact, Declaration, Format, Installation, Lock, Platform, Tool};
@@ -168,11 +169,17 @@ pub(super) struct Projection {
     pub incomplete: BTreeMap<String, CatalogRequest>,
 }
 
-pub(super) fn project(file: &str, bytes: &[u8], previous: Option<&Lock>) -> Option<Projection> {
+pub(super) fn project(
+    root: &Path,
+    file: &str,
+    bytes: &[u8],
+    previous: Option<&Lock>,
+) -> Option<Projection> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let raw: RawTurboJson = RawRootTurboJson::parse(text, file).ok()?.try_into().ok()?;
-    let flags = raw.future_flags.as_ref().map(|flags| *flags.as_inner());
-    let policy = SetupPolicy::from_raw(raw.setup.as_ref(), &flags.unwrap_or_default()).ok()?;
+    let root = AbsoluteSystemPath::from_std_path(root).ok()?;
+    let path = root.join_component(file);
+    let config = RootConfig::load(root, &path, text).ok()?;
+    let policy = config.setup_policy();
     let mut projection = Projection {
         registries: policy.registries().to_vec(),
         ..Projection::default()

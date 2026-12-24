@@ -6,9 +6,7 @@ use std::{
 use std::{io, io::Read};
 
 use tar::Entry;
-#[cfg(not(any(unix, windows)))]
-use turbopath::AnchoredSystemPath;
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 
 use super::Error;
 use crate::cache_archive::restore_directory::CachedDirTree;
@@ -26,15 +24,15 @@ pub fn restore_regular(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<impl Read>,
+    dest_path: &AnchoredSystemPath,
     manifest: Option<&super::restore_manifest::RestoreManifest>,
 ) -> Result<(AnchoredSystemPathBuf, RegularRestore), Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
-    let resolved_path = anchor.resolve(&processed_name);
+    let resolved_path = anchor.resolve(dest_path);
 
     // Check if the file on disk already matches the manifest entry.
     // If so, skip the write and just advance the tar stream. Only a regular
     // file entry can vouch for a regular file in the archive.
-    let key = processed_name.to_unix();
+    let key = dest_path.to_unix();
     if let Some(manifest) = manifest
         && manifest
             .files
@@ -43,21 +41,21 @@ pub fn restore_regular(
         && manifest.file_matches(key.as_str(), &resolved_path)
     {
         io::copy(entry, &mut io::sink())?;
-        return Ok((processed_name, RegularRestore::Skipped));
+        return Ok((dest_path.to_owned(), RegularRestore::Skipped));
     }
 
     #[cfg(any(unix, windows))]
     let metadata = {
         let mode = sanitized_mode(entry.header().mode()?);
-        let destination = dir_cache.destination(&processed_name)?;
+        let destination = dir_cache.destination(dest_path)?;
         let metadata = destination.write_regular(entry, mode)?;
-        dir_cache.forget_symlink(&processed_name)?;
+        dir_cache.forget_symlink(dest_path)?;
         metadata
     };
 
     #[cfg(not(any(unix, windows)))]
     {
-        dir_cache.safe_mkdir_file(anchor, &processed_name)?;
+        dir_cache.safe_mkdir_file(anchor, dest_path)?;
         if let Ok(metadata) = resolved_path.symlink_metadata()
             && metadata.is_symlink()
         {
@@ -70,7 +68,7 @@ pub fn restore_regular(
     #[cfg(not(any(unix, windows)))]
     let metadata = None;
 
-    Ok((processed_name, RegularRestore::Written(metadata)))
+    Ok((dest_path.to_owned(), RegularRestore::Written(metadata)))
 }
 
 #[cfg(unix)]
