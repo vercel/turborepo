@@ -5,7 +5,11 @@ use std::{
 };
 
 use sysinfo::{RefreshKind, System, SystemExt};
-use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
+    package_json::PackageJson,
+    repo_files::RepoFiles,
+};
 
 use super::CommandBase;
 use crate::{DaemonConnector, DaemonConnectorError};
@@ -30,9 +34,14 @@ pub async fn run(base: CommandBase) {
     let package_manager = PackageJson::load(&base.repo_root.join_component("package.json"))
         .ok()
         .and_then(|package_json| {
-            PackageManager::read_or_detect_package_manager_info(&package_json, &base.repo_root)
-                .ok()
-                .map(|info| info.to_string())
+            JavaScriptWorkspace::resolve(
+                &base.repo_root,
+                &package_json,
+                &RepoFiles::new(),
+                PackageManagerFallback::InvalidDeclaration,
+            )
+            .ok()
+            .map(|resolved| resolved.package_manager_display())
         })
         .unwrap_or_else(|| "Not found".to_owned());
 

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use node_semver::{Range, Version};
@@ -212,21 +212,28 @@ pub fn link_workspace_packages(
 pub fn link_workspace_packages_from_path(
     pnpm_version: PnpmVersion,
     repo_root: &AbsoluteSystemPath,
-    workspace_configuration_path: &str,
-    repo_files: &RepoFiles,
+    workspace_configuration_path: &'static str,
+    _repo_files: &RepoFiles,
+) -> bool {
+    let workspace = matches!(pnpm_version, PnpmVersion::Pnpm9)
+        .then(|| read_workspace_file(repo_root, workspace_configuration_path))
+        .flatten();
+    link_workspace_packages_resolved(pnpm_version, repo_root, workspace.as_ref())
+}
+
+/// Whether pnpm links workspace packages, using a `pnpm-workspace.yaml`
+/// already read by resolution instead of reading it again.
+pub(crate) fn link_workspace_packages_resolved(
+    pnpm_version: PnpmVersion,
+    repo_root: &AbsoluteSystemPath,
+    workspace: Option<&PnpmWorkspaceFile>,
 ) -> bool {
     let npmrc_config = npmrc::NpmRc::from_file(repo_root)
         .inspect_err(|e| debug!("unable to read npmrc: {e}"))
         .unwrap_or_default();
     let workspace_config = matches!(pnpm_version, PnpmVersion::Pnpm9)
-        .then(|| {
-            repo_files
-                .pnpm_workspace(repo_root, workspace_configuration_path)
-                .inspect_err(|e| debug!("unable to read {workspace_configuration_path}: {e}"))
-                .ok()
-        })
-        .flatten()
-        .and_then(|config| config.link_workspace_packages());
+        .then(|| workspace.and_then(PnpmWorkspaceFile::link_workspace_packages))
+        .flatten();
     workspace_config
         .or(npmrc_config.link_workspace_packages)
         // The default for pnpm 9 is false if not explicitly set
@@ -246,17 +253,10 @@ pub fn get_configured_workspace_globs(
 
 pub fn get_configured_workspace_globs_from_path(
     repo_root: &AbsoluteSystemPath,
-    workspace_configuration_path: &str,
-    repo_files: &RepoFiles,
+    workspace_configuration_path: &'static str,
+    _repo_files: &RepoFiles,
 ) -> Option<Vec<String>> {
-    let pnpm_workspace = repo_files
-        .pnpm_workspace(repo_root, workspace_configuration_path)
-        .ok()?;
-    if pnpm_workspace.packages.is_empty() {
-        None
-    } else {
-        Some(pnpm_workspace.packages.clone())
-    }
+    read_workspace_file(repo_root, workspace_configuration_path)?.packages()
 }
 
 pub fn get_default_exclusions() -> &'static [&'static str] {
@@ -344,38 +344,63 @@ enum LinkWorkspacePackages {
     Str(String),
 }
 
-/// The most recently parsed `pnpm-workspace.yaml`, keyed by its contents.
+/// A parsed `pnpm-workspace.yaml` and the file it came from.
 ///
-/// A single command reads the workspace file several times: repository
-/// inference, workspace discovery, and the catalog and `linkWorkspacePackages`
-/// lookups. The file is still read every time, so a change on disk is always
-/// picked up, but identical contents are parsed only once. Parse errors are
-/// not cached.
-#[derive(Debug, Default)]
-pub(crate) struct PnpmWorkspaceCache {
-    last: Mutex<Option<(String, Arc<PnpmWorkspace>)>>,
+/// A resolution reads this file once and passes the parsed settings on, so
+/// workspace globs, `linkWorkspacePackages`, and catalogs all come from the
+/// same read.
+#[derive(Debug, Clone)]
+pub(crate) struct PnpmWorkspaceFile {
+    path: &'static str,
+    workspace: Arc<PnpmWorkspace>,
 }
 
-impl PnpmWorkspaceCache {
-    pub(crate) fn parse(
-        &self,
-        repo_root: &AbsoluteSystemPath,
-        workspace_configuration_path: &str,
-    ) -> Result<Arc<PnpmWorkspace>, Error> {
-        let workspace_yaml_path = repo_root.join_component(workspace_configuration_path);
+impl PnpmWorkspaceFile {
+    pub(crate) fn read(repo_root: &AbsoluteSystemPath, path: &'static str) -> Result<Self, Error> {
+        let workspace_yaml_path = repo_root.join_component(path);
         let workspace_yaml = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
-        if let Ok(last) = self.last.lock()
-            && let Some((contents, workspace)) = last.as_ref()
-            && *contents == workspace_yaml
-        {
-            return Ok(Arc::clone(workspace));
-        }
-        let workspace: Arc<PnpmWorkspace> = Arc::new(serde_yaml_ng::from_str(&workspace_yaml)?);
-        if let Ok(mut last) = self.last.lock() {
-            *last = Some((workspace_yaml, Arc::clone(&workspace)));
-        }
-        Ok(workspace)
+        let workspace = serde_yaml_ng::from_str(&workspace_yaml)?;
+        Ok(Self {
+            path,
+            workspace: Arc::new(workspace),
+        })
     }
+
+    pub(crate) fn path(&self) -> &'static str {
+        self.path
+    }
+
+    pub(crate) fn packages(&self) -> Option<Vec<String>> {
+        if self.workspace.packages.is_empty() {
+            None
+        } else {
+            Some(self.workspace.packages.clone())
+        }
+    }
+
+    pub(crate) fn link_workspace_packages(&self) -> Option<bool> {
+        self.workspace.link_workspace_packages()
+    }
+
+    pub(crate) fn catalogs(&self) -> Option<PnpmCatalogs> {
+        if self.workspace.catalog.is_empty() && self.workspace.catalogs.is_empty() {
+            return None;
+        }
+        Some(PnpmCatalogs {
+            default: self.workspace.catalog.clone(),
+            named: self.workspace.catalogs.clone(),
+            alias_default_name: true,
+        })
+    }
+}
+
+pub(crate) fn read_workspace_file(
+    repo_root: &AbsoluteSystemPath,
+    path: &'static str,
+) -> Option<PnpmWorkspaceFile> {
+    PnpmWorkspaceFile::read(repo_root, path)
+        .inspect_err(|e| debug!("unable to read {path}: {e}"))
+        .ok()
 }
 
 impl PnpmWorkspace {
@@ -399,21 +424,10 @@ pub fn read_catalogs(
 
 pub fn read_catalogs_from_path(
     repo_root: &AbsoluteSystemPath,
-    workspace_configuration_path: &str,
-    repo_files: &RepoFiles,
+    workspace_configuration_path: &'static str,
+    _repo_files: &RepoFiles,
 ) -> Option<PnpmCatalogs> {
-    let workspace = repo_files
-        .pnpm_workspace(repo_root, workspace_configuration_path)
-        .inspect_err(|e| debug!("unable to read {workspace_configuration_path}: {e}"))
-        .ok()?;
-    if workspace.catalog.is_empty() && workspace.catalogs.is_empty() {
-        return None;
-    }
-    Some(PnpmCatalogs {
-        default: workspace.catalog.clone(),
-        named: workspace.catalogs.clone(),
-        alias_default_name: true,
-    })
+    read_workspace_file(repo_root, workspace_configuration_path)?.catalogs()
 }
 
 /// Resolved catalog definitions from `pnpm-workspace.yaml` or `vlt.json`.

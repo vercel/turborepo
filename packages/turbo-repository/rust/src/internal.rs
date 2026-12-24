@@ -8,6 +8,7 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPathBuf, PathError};
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
     package_graph::{PackageGraph, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
@@ -355,18 +356,19 @@ impl Workspace {
         // `--dangerously-allow-missing-package-manager` behavior. If detection
         // also fails, surface the original declaration error below.
         if javascript.package_manager.is_err()
-            && let Ok(detected) =
-                package_manager::PackageManager::detect_package_manager(&workspace_state.root)
+            && let Ok(resolved) = JavaScriptWorkspace::resolve(
+                &workspace_state.root,
+                &javascript.package_json,
+                &RepoFiles::new(),
+                PackageManagerFallback::DetectKeepingDeclaration,
+            )
         {
             // Unresolved JavaScript workspace globs can promote the inferred
             // mode, but must not erase an already recognized native workspace.
-            if detected
-                .get_workspace_globs(&workspace_state.root, &RepoFiles::new())
-                .is_ok()
-            {
+            if resolved.workspace_globs().is_some() {
                 workspace_state.mode = WorkspaceType::MultiPackage;
             }
-            javascript.package_manager = Ok(detected);
+            javascript.package_manager = Ok(resolved.package_manager().clone());
         }
         let is_multi_package = workspace_state.mode == WorkspaceType::MultiPackage;
         let root_package_json = javascript.package_json.clone();
