@@ -1022,7 +1022,10 @@ impl WatchClient {
                 let reusable_graph = self.shared_pkg_graph.clone().filter(|graph| {
                     !package_graph_invalidated(
                         &changed_files,
-                        graph.package_manager().map(|pm| pm.lockfile_name()),
+                        graph
+                            .javascript()
+                            .package_manager()
+                            .map(|pm| pm.lockfile_name()),
                         &graph.active_watch_spec(),
                     )
                 });

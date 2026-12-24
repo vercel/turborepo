@@ -10,7 +10,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf
 use turborepo_lockfiles::Lockfile;
 
 use super::{
-    ExternalResolutionKnowledge, PackageGraph, PackageName, PackageNode,
+    ExternalResolutionKnowledge, JavaScriptFacts, PackageGraph, PackageName, PackageNode,
     dep_splitter::{ManifestRelationshipClassifier, WorkspaceNameIndex, WorkspacePathIndex},
     javascript,
 };
@@ -1649,9 +1649,11 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             root_node_index,
             root_workspace_index,
             node_lookup,
-            root_package_json,
-            lockfile,
-            package_manager,
+            javascript: JavaScriptFacts {
+                root_package_json,
+                package_manager,
+                lockfile,
+            },
             knowledge,
             relationship_knowledge,
             external_declarations: std::sync::OnceLock::new(),
@@ -2031,9 +2033,11 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             root_node_index,
             root_workspace_index,
             node_lookup,
-            root_package_json,
-            package_manager,
-            lockfile: arc_lockfile,
+            javascript: JavaScriptFacts {
+                root_package_json,
+                package_manager,
+                lockfile: arc_lockfile,
+            },
             knowledge,
             relationship_knowledge,
             external_declarations: std::sync::OnceLock::new(),
@@ -2112,7 +2116,10 @@ mod test {
             .build()
             .await
             .unwrap();
-        assert_eq!(graph.package_manager(), Some(&PackageManager::Pnpm6));
+        assert_eq!(
+            graph.javascript().package_manager(),
+            Some(&PackageManager::Pnpm6)
+        );
         assert!(
             graph
                 .package_task_context(&PackageName::Other("selected".into()))
@@ -4437,7 +4444,7 @@ mod test {
                 .build()
                 .await
                 .unwrap();
-            assert_eq!(graph.package_manager(), Some(&authoritative));
+            assert_eq!(graph.javascript().package_manager(), Some(&authoritative));
             assert!(
                 graph
                     .repository_knowledge()

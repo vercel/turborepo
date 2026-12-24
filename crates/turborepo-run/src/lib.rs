@@ -1377,7 +1377,7 @@ impl Run {
                                 .unwrap_or_default();
                             global_file_result = Some(collect_global_file_hash_inputs(
                                 self.repo_root(),
-                                self.pkg_dep_graph().package_manager(),
+                                self.pkg_dep_graph().javascript().package_manager(),
                                 &resolution_file_fallback,
                                 self.root_turbo_json().global_deps_for_hash(),
                                 &self.execution.env_at_execution_start,

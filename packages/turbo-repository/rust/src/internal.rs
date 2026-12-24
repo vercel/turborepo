@@ -757,7 +757,7 @@ mod tests {
 
         // The graph owns the parsed lockfile...
         let graph = workspace.graph.as_ref().expect("graph built");
-        assert!(graph.lockfile().is_some());
+        assert!(graph.javascript().lockfile().is_some());
         // ...and the direct read was transferred, not duplicated.
         assert!(matches!(
             workspace.lockfile.lockfile,

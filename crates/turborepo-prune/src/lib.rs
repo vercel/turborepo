@@ -327,6 +327,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     let excluded_dev_workspaces = if prune.production
         && prune
             .package_graph
+            .javascript()
             .package_manager()
             .is_some_and(PackageManager::requires_dev_workspaces_on_install)
     {
@@ -351,7 +352,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     };
     // The JS lockfile subgraph only exists when there is a JavaScript package
     // manager. Native external identities never leak into its keys.
-    let lockfile_keys = if prune.package_graph.package_manager().is_some() {
+    let lockfile_keys = if prune.package_graph.javascript().package_manager().is_some() {
         prune.lockfile_keys(&selection.javascript_workspaces)?
     } else {
         Vec::new()
@@ -360,10 +361,11 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     // repository and is independent of the files copied below, so it runs
     // alongside the copies instead of after them.
     let planned_domains = std::thread::scope(|scope| -> Result<HashSet<PruneDomainId>, Error> {
-        let render = match prune.package_graph.package_manager() {
+        let render = match prune.package_graph.javascript().package_manager() {
             Some(package_manager) => {
                 let original_lockfile = prune
                     .package_graph
+                    .javascript()
                     .lockfile()
                     .ok_or(Error::MissingLockfile)?;
                 let root_definition = prune
@@ -532,7 +534,7 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             prune.materialize_javascript_render(root_definition, &rendered)?;
         }
 
-        if let Some(package_manager) = prune.package_graph.package_manager() {
+        if let Some(package_manager) = prune.package_graph.javascript().package_manager() {
             let repo_files = RepoFiles::new();
             for workspace_config_path in
                 package_manager.workspace_configuration_paths(&prune.root, &repo_files)?
@@ -957,11 +959,14 @@ impl Prune {
         // A JavaScript project must have a lockfile to subgraph. A pure Cargo
         // workspace has no JavaScript package manager and no JS lockfile; its
         // Cargo.lock is pruned by the Cargo toolchain's prune plan.
-        if package_graph.package_manager().is_some() && package_graph.lockfile().is_none() {
+        if package_graph.javascript().package_manager().is_some()
+            && package_graph.javascript().lockfile().is_none()
+        {
             return Err(Error::MissingLockfile);
         }
 
         let uses_per_workspace_lockfiles = package_graph
+            .javascript()
             .package_manager()
             .is_some_and(|pm| pm.is_pnpm_family())
             && NpmRc::from_file(&input.repo_root)
@@ -1355,6 +1360,7 @@ impl Prune {
             // is always present here.
             if let Some(package_manager) = self
                 .package_graph
+                .javascript()
                 .package_manager()
                 .filter(|_| self.uses_per_workspace_lockfiles)
             {
@@ -1482,7 +1488,7 @@ impl Prune {
         selection: &PruneSelectionPlan,
         known: &[PackageName],
     ) -> Result<Vec<PackageName>, Error> {
-        let Some(lockfile) = self.package_graph.lockfile() else {
+        let Some(lockfile) = self.package_graph.javascript().lockfile() else {
             return Ok(Vec::new());
         };
         let linked = lockfile.linked_workspaces(&selection.javascript_paths)?;
@@ -1541,6 +1547,7 @@ impl Prune {
 
         let lockfile = self
             .package_graph
+            .javascript()
             .lockfile()
             .ok_or(Error::MissingLockfile)?;
 
