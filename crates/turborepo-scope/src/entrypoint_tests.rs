@@ -21,7 +21,7 @@ use turborepo_repository::{
 use turborepo_types::{FilterMode, ScopeOpts};
 
 use crate::{
-    GitChangeDetector, GitRange, ResolutionError, parse_target_selectors,
+    GitChangeDetector, GitRange, ResolutionError, Selection, parse_target_selectors,
     resolve_packages_with_change_detector,
 };
 
@@ -38,7 +38,8 @@ fn resolve_scope<T: GitChangeDetector>(
     ResolutionError,
 > {
     let selectors = parse_target_selectors(opts.get_filters()).expect("valid test selector");
-    resolve_packages_with_change_detector(opts, &selectors, root, graph, change_detector)
+    let selection = Selection::from_scope_opts(opts, selectors);
+    resolve_packages_with_change_detector(&selection, root, graph, change_detector)
 }
 
 type Call = GitRange;
