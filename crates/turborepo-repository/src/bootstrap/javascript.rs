@@ -210,7 +210,7 @@ impl JavaScriptBootstrap {
             dir,
             &package_json,
             repo_files,
-            PackageManagerFallback::DeclarationOnly,
+            PackageManagerFallback::InvalidDeclaration,
         );
         let (package_manager, resolved) = match resolution {
             Ok(resolved) => (Ok(resolved.package_manager().clone()), Some(resolved)),

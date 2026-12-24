@@ -295,7 +295,18 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
         };
         let (package_manager, resolved) = match (self.package_manager, self.resolved_javascript) {
             (Some(package_manager), resolved) => (package_manager, resolved),
-            (None, Some(resolved)) => (resolved.package_manager().clone(), Some(resolved)),
+            (None, Some(resolved)) => {
+                if self.allow_missing_package_manager {
+                    (resolved.package_manager().clone(), Some(resolved))
+                } else {
+                    let package_json = self.package_json.map(Ok).unwrap_or_else(|| {
+                        PackageJson::load(&self.repo_root.join_component("package.json"))
+                    })?;
+                    let strict =
+                        PackageManager::get_package_manager(&self.repo_root, &package_json)?;
+                    (strict, Some(resolved))
+                }
+            }
             (None, None) => {
                 let package_json = self.package_json.map(Ok).unwrap_or_else(|| {
                     PackageJson::load(&self.repo_root.join_component("package.json"))
