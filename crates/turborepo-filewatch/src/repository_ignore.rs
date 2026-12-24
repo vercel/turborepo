@@ -4,9 +4,10 @@ use std::{
     collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
 };
 
+use tokio::sync::Mutex;
 #[cfg(target_os = "macos")]
 use tracing::warn;
 #[cfg(windows)]
@@ -35,6 +36,14 @@ struct RepositoryState {
     tracked_ancestors: HashSet<PathBuf>,
     control_paths: HashSet<PathBuf>,
     derived_controls: HashSet<PathBuf>,
+}
+
+/// The repository-ignore outcome of one event's paths.
+pub(crate) struct RepositoryRefresh {
+    /// Whether consumers cannot infer the change from the event alone.
+    pub(crate) invalidates_consumers: bool,
+    /// The control paths before a refresh ran, when the event required one.
+    pub(crate) previous_controls: Option<Vec<PathBuf>>,
 }
 
 /// Where git reports the files that decide which ignore rules apply. Writing to
@@ -70,15 +79,14 @@ impl RepositoryIgnore {
     /// sources or worktree root, or a tracked path whose ignore relevance
     /// flipped.
     pub fn refresh(&self) -> bool {
-        self.refresh_with(|| RepositoryState::load(&self.match_root, self.git.as_deref()))
+        self.refresh_with(|| self.load_snapshot())
     }
 
-    fn refresh_with(&self, load: impl FnOnce() -> RepositoryState) -> bool {
-        let _refresh = self
-            .refresh_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let replacement = load();
+    fn load_snapshot(&self) -> RepositoryState {
+        RepositoryState::load(&self.match_root, self.git.as_deref())
+    }
+
+    fn install_snapshot(&self, replacement: RepositoryState) -> bool {
         let mut state = self
             .state
             .write()
@@ -95,6 +103,49 @@ impl RepositoryIgnore {
             });
         *state = replacement;
         sources_changed || worktree_changed || tracked_relevance_changed
+    }
+
+    fn refresh_with(&self, load: impl FnOnce() -> RepositoryState) -> bool {
+        let _refresh = self.refresh_lock.blocking_lock();
+        let replacement = load();
+        self.install_snapshot(replacement)
+    }
+
+    async fn refresh_with_async(
+        &self,
+        load: impl FnOnce() -> RepositoryState + Send + 'static,
+    ) -> Result<(Vec<PathBuf>, bool), tokio::task::JoinError> {
+        let _refresh = self.refresh_lock.lock().await;
+        let previous_controls = self.control_paths();
+        let snapshot = tokio::task::spawn_blocking(load).await?;
+        let changed = self.install_snapshot(snapshot);
+        Ok((previous_controls, changed))
+    }
+
+    /// Classify one event's paths and refresh the snapshot when they touch
+    /// ignore rules or their controls.
+    ///
+    /// The new snapshot loads on a blocking thread and is installed here on
+    /// the awaiting event loop.
+    pub(crate) async fn refresh_for_event(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<RepositoryRefresh, tokio::task::JoinError> {
+        let invalidates_consumers = paths.iter().any(|path| self.invalidates_consumers(path));
+        if !paths.iter().any(|path| self.should_refresh(path)) {
+            return Ok(RepositoryRefresh {
+                invalidates_consumers,
+                previous_controls: None,
+            });
+        }
+        let repository_ignore = self.clone();
+        let (previous_controls, changed) = self
+            .refresh_with_async(move || repository_ignore.load_snapshot())
+            .await?;
+        Ok(RepositoryRefresh {
+            invalidates_consumers: invalidates_consumers || changed,
+            previous_controls: Some(previous_controls),
+        })
     }
 
     pub fn is_gitignore(path: &Path) -> bool {
@@ -403,7 +454,7 @@ mod tests {
         fs,
         path::{Path, PathBuf},
         process::Command,
-        sync::{TryLockError, mpsc},
+        sync::{Arc, Mutex, mpsc},
         thread,
     };
 
@@ -714,7 +765,7 @@ mod tests {
         older_entered_rx.recv().unwrap();
 
         assert!(
-            matches!(model.refresh_lock.try_lock(), Err(TryLockError::WouldBlock)),
+            model.refresh_lock.try_lock().is_err(),
             "the refresh lock must cover state loading"
         );
 
@@ -722,6 +773,104 @@ mod tests {
         older.join().unwrap();
         model.refresh_with(|| state(temp.path(), newer_control.clone()));
         assert_eq!(model.control_paths(), vec![newer_control]);
+    }
+
+    #[tokio::test]
+    async fn event_refresh_loads_snapshot_on_blocking_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "before.txt\n").unwrap();
+
+        let model = RepositoryIgnore::new(&root);
+        let caller = thread::current().id();
+        let observed = Arc::new(Mutex::new(None));
+        let observed_in_load = observed.clone();
+        let loader = model.clone();
+        let (previous_controls, changed) = model
+            .refresh_with_async(move || {
+                *observed_in_load.lock().unwrap() = Some(thread::current().id());
+                loader.load_snapshot()
+            })
+            .await
+            .unwrap();
+
+        assert_ne!(
+            observed.lock().unwrap().unwrap(),
+            caller,
+            "the snapshot must load on a blocking thread"
+        );
+        assert!(
+            !changed,
+            "an unchanged repository must not report a refresh change"
+        );
+        assert!(
+            previous_controls
+                .iter()
+                .any(|path| path.ends_with(".gitignore")),
+            "the refresh must capture previous control paths: {previous_controls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_for_event_updates_ignored_paths_and_skips_ordinary_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        git(&root, &["init", "-q"]);
+        let gitignore = root.join(".gitignore");
+        fs::write(&gitignore, "before.txt\n").unwrap();
+        fs::write(root.join("before.txt"), "before").unwrap();
+        fs::write(root.join("after.txt"), "after").unwrap();
+
+        let model = RepositoryIgnore::new(&root);
+        assert!(!model.is_relevant(&root.join("before.txt"), false));
+        assert!(model.is_relevant(&root.join("after.txt"), false));
+
+        let ordinary = model
+            .refresh_for_event(&[root.join("src/main.rs")])
+            .await
+            .unwrap();
+        assert!(!ordinary.invalidates_consumers);
+        assert!(
+            ordinary.previous_controls.is_none(),
+            "ordinary paths must not refresh the snapshot"
+        );
+
+        fs::write(&gitignore, "after.txt\n").unwrap();
+        let refresh = model.refresh_for_event(&[gitignore]).await.unwrap();
+        assert!(
+            !refresh.invalidates_consumers,
+            "an in-root .gitignore is an ordinary scoped event"
+        );
+        assert!(refresh.previous_controls.is_some());
+        assert!(model.is_relevant(&root.join("before.txt"), false));
+        assert!(!model.is_relevant(&root.join("after.txt"), false));
+    }
+
+    #[tokio::test]
+    async fn inherited_gitignore_event_refreshes_snapshot_and_invalidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("worktree");
+        let root = worktree.join("nested/turbo");
+        fs::create_dir_all(&root).unwrap();
+        git(&worktree, &["init", "-q"]);
+        let inherited = worktree.join("nested/.gitignore");
+        fs::write(&inherited, "before.txt\n").unwrap();
+        fs::write(root.join("before.txt"), "before").unwrap();
+        fs::write(root.join("after.txt"), "after").unwrap();
+
+        let model = RepositoryIgnore::new(&root);
+        assert!(!model.is_relevant(&root.join("before.txt"), false));
+        assert!(model.is_relevant(&root.join("after.txt"), false));
+
+        fs::write(&inherited, "after.txt\n").unwrap();
+        let refresh = model.refresh_for_event(&[inherited]).await.unwrap();
+        assert!(refresh.invalidates_consumers);
+        assert!(refresh.previous_controls.is_some());
+        assert!(model.is_relevant(&root.join("before.txt"), false));
+        assert!(!model.is_relevant(&root.join("after.txt"), false));
     }
 
     #[test]
