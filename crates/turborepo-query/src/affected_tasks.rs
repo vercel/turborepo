@@ -78,6 +78,7 @@ fn package_manager_lockfile_changed(
 ) -> bool {
     run.repo_context()
         .pkg_dep_graph()
+        .javascript()
         .package_manager()
         .map(|package_manager| package_manager.lockfile_name())
         .is_some_and(|lockfile| {
