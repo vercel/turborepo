@@ -1351,14 +1351,33 @@ fn retain_uncertainty<V: GraphView>(
         .into_iter()
         .filter(|(set, _)| !set.is_empty())
         .flat_map(|(set, runtime_only)| {
-            let task_mode = set.iter().any(|n| g.task(n).is_some());
-            engine.uncertainty_paths(
-                &sites.ordinary,
-                &sites.test_only,
-                set,
-                task_mode,
-                runtime_only,
-            )
+            let tasks =
+                NodeSet::from_iter_in(g.node_count(), set.iter().filter(|&n| g.task(n).is_some()));
+            let tests =
+                NodeSet::from_iter_in(g.node_count(), set.iter().filter(|&n| g.task(n).is_none()));
+            let task_paths = (!tasks.is_empty()).then(|| {
+                engine.uncertainty_paths(
+                    &sites.ordinary,
+                    &sites.test_only,
+                    &tasks,
+                    true,
+                    runtime_only,
+                )
+            });
+            let test_paths = (!tests.is_empty()).then(|| {
+                engine.uncertainty_paths(
+                    &sites.ordinary,
+                    &sites.test_only,
+                    &tests,
+                    false,
+                    runtime_only,
+                )
+            });
+            task_paths
+                .into_iter()
+                .flatten()
+                .chain(test_paths.into_iter().flatten())
+                .collect::<Vec<_>>()
         });
     let present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
     let mut extra = Vec::new();
