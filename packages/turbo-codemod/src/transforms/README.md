@@ -8,11 +8,11 @@ Add new transformers using the [plopjs](https://github.com/plopjs/plop) template
 pnpm add-transformer
 ```
 
-New Transformers will be automatically surfaced to the `transform` CLI command and used by the `migrate` CLI command when appropriate.
+Add each new transformer to the `TRANSFORMS` list in [`load-transformers.ts`](../utils/load-transformers.ts) so it is surfaced to the `transform` CLI command and used by the `migrate` CLI command when appropriate.
 
 ## How it works
 
-Transformers are loaded automatically from the `src/transforms/` directory via the [`loadTransformers`](../utils/load-transformers.ts) function.
+Transformers are statically imported and listed in `TRANSFORMS` in [`load-transformers.ts`](../utils/load-transformers.ts). A transform that cannot be loaded fails the build.
 
 All new transformers must contain a default export that matches the [`Transformer`](../types.ts) type:
 
