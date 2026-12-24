@@ -32,6 +32,7 @@ pub mod parser;
 pub mod processed;
 pub mod raw;
 pub mod setup;
+pub mod task_fields;
 pub mod validator;
 
 pub use boundaries::{BoundariesConfig, Permissions, Rule, RulesMap};
@@ -43,9 +44,9 @@ pub use loader::{
 };
 pub use parser::{BiomeParseError, parse_turbo_json};
 pub use processed::{
-    ProcessedCommand, ProcessedDependsOn, ProcessedEnv, ProcessedGlob, ProcessedInputs,
-    ProcessedOutputs, ProcessedPassThroughEnv, ProcessedTags, ProcessedTaskDefinition,
-    ProcessedWith, duplicate_startup_error,
+    ProcessedCommand, ProcessedDependsOn, ProcessedEnv, ProcessedInputs, ProcessedOutputs,
+    ProcessedPassThroughEnv, ProcessedTags, ProcessedTaskDefinition, ProcessedWith,
+    duplicate_startup_error,
 };
 pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
@@ -59,6 +60,7 @@ pub use setup::{
     RawSetupRegistryDeclaration, RawToolchainSetupPolicy, SetupMirrors, SetupPolicy, SetupRegistry,
     ToolPolicy, ToolchainSetupPolicy, command_name, derived_artifact_violation, registry_package,
 };
+pub use task_fields::{DependsOnEntry, EnvPattern, Glob};
 pub use validator::{TOPOLOGICAL_PIPELINE_DELIMITER, Validator};
 
 /// Constant for environment variable delimiter in pipeline dependencies
@@ -339,9 +341,12 @@ impl TurboJson {
 
         let with_tasks = task_definition.as_inner_mut().with.get_or_insert_default();
 
-        if !with_tasks.iter().any(|t| t.as_str() == "$TURBO_EXTENDS$") {
+        if !with_tasks
+            .iter()
+            .any(|t| t.as_str() == crate::task_fields::TURBO_EXTENDS)
+        {
             with_tasks.push(Spanned::new(UnescapedString::from(
-                "$TURBO_EXTENDS$".to_string(),
+                crate::task_fields::TURBO_EXTENDS.to_string(),
             )));
         }
         with_tasks.push(Spanned::new(UnescapedString::from(with.to_string())))
@@ -356,26 +361,12 @@ impl TurboJson {
 }
 
 fn gather_env_vars(
-    vars: Vec<Spanned<impl Into<String>>>,
+    vars: Vec<Spanned<UnescapedString>>,
     key: &str,
     into: &mut HashSet<String>,
 ) -> Result<(), Error> {
     for value in vars {
-        let value: Spanned<String> = value.map(|v| v.into());
-        if value.starts_with(ENV_PIPELINE_DELIMITER) {
-            let (span, text) = value.span_and_text("turbo.json");
-            // Hard error to help people specify this correctly during migration.
-            // TODO: Remove this error after we have run summary.
-            return Err(Error::InvalidEnvPrefix(Box::new(InvalidEnvPrefixError {
-                key: key.to_string(),
-                value: value.into_inner(),
-                span,
-                text,
-                env_pipeline_delimiter: ENV_PIPELINE_DELIMITER,
-            })));
-        }
-
-        into.insert(value.into_inner());
+        into.insert(EnvPattern::parse(value, key)?.into_inner());
     }
 
     Ok(())
@@ -408,7 +399,7 @@ impl TaskInputsFromProcessed for turborepo_types::TaskInputs {
         }
 
         // Resolve all globs with the turbo_root path
-        // Absolute path validation was already done during ProcessedGlob creation
+        // Absolute path validation was already done during glob parsing
         let globs = inputs.resolve(turbo_root_path);
         let default = inputs.default;
         let jit_globs = inputs.resolve_jit(turbo_root_path);
@@ -451,7 +442,7 @@ pub fn task_outputs_from_processed(
     let mut exclusions = Vec::new();
 
     // Resolve all globs with the turbo_root path
-    // Absolute path validation was already done during ProcessedGlob creation
+    // Absolute path validation was already done during glob parsing
     let resolved = outputs.resolve(turbo_root_path);
 
     for glob_str in resolved {
@@ -1016,11 +1007,14 @@ mod tests {
     ) -> Result<()> {
         let raw_task_outputs: Vec<UnescapedString> = serde_json::from_str(task_outputs_str)?;
         let turbo_root = RelativeUnixPath::new("../..")?;
-        let processed_outputs = ProcessedOutputs::new(
-            raw_task_outputs.into_iter().map(Spanned::new).collect(),
-            &FutureFlags::default(),
-        )
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let processed_outputs = ProcessedOutputs {
+            globs: raw_task_outputs
+                .into_iter()
+                .map(|glob| Glob::parse_output(Spanned::new(glob)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow::anyhow!("{}", e))?,
+            extends: false,
+        };
         let task_outputs = task_outputs_from_processed(processed_outputs, turbo_root)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         assert_eq!(task_outputs, expected_task_outputs);
