@@ -121,7 +121,7 @@ impl FromStr for CacheConfig {
                     seen_local = true;
                     cache.local = CacheActions::from_str(value).map_err(|err| {
                         err.add_text(s)
-                            .add_span(SourceSpan::new((idx + key.len() + 1).into(), key.len()))
+                            .add_span(SourceSpan::new((idx + key.len() + 1).into(), value.len()))
                     })?;
                 }
                 "remote" => {
@@ -223,11 +223,26 @@ mod test {
     )]
     #[test_case("local:r,local:w", Err(Error::DuplicateKeys { text: "local:r,local:w".to_string(), key: "local", span: Some(SourceSpan::new(8_usize.into(), 5_usize)) }) ; "duplicate local key"
     )]
-    #[test_case("local:rr", Err(Error::DuplicateActions { text: "local:rr".to_string(), action: "r (read)", span: Some(SourceSpan::new(6_usize.into(), 5_usize)) }) ; "duplicate action")]
+    #[test_case("local:rr", Err(Error::DuplicateActions { text: "local:rr".to_string(), action: "r (read)", span: Some(SourceSpan::new(6_usize.into(), 2_usize)) }) ; "duplicate action")]
     #[test_case("remote:r,local=rx", Err(Error::InvalidCacheTypeAndAction { text: "remote:r,local=rx".to_string(), pair: "local=rx".to_string(), span: Some(SourceSpan::new(9_usize.into(), 8_usize)) }) ; "invalid key action pair")]
-    #[test_case("local:rx", Err(Error::InvalidCacheAction { c: 'x', text: "local:rx".to_string(), span: Some(SourceSpan::new(6_usize.into(), 5_usize)) }) ; "invalid action")]
+    #[test_case("local:rx", Err(Error::InvalidCacheAction { c: 'x', text: "local:rx".to_string(), span: Some(SourceSpan::new(6_usize.into(), 2_usize)) }) ; "invalid action")]
     #[test_case("file:r", Err(Error::InvalidCacheType { s: "file".to_string(), text: "file:r".to_string(), span: Some(SourceSpan::new(0_usize.into(), 4_usize)) }) ; "invalid cache type")]
     fn test_cache_config(s: &str, expected: Result<CacheConfig, Error>) {
         assert_eq!(CacheConfig::from_str(s), expected);
+    }
+
+    #[test]
+    fn test_local_action_span_points_at_value() {
+        let input = "local:rx";
+        let Error::InvalidCacheAction {
+            span: Some(span), ..
+        } = CacheConfig::from_str(input).unwrap_err()
+        else {
+            panic!("expected InvalidCacheAction with a span");
+        };
+
+        assert_eq!(span.offset(), 6);
+        assert_eq!(span.len(), 2);
+        assert_eq!(&input[span.offset()..span.offset() + span.len()], "rx");
     }
 }

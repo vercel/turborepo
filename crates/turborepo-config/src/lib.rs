@@ -2089,9 +2089,14 @@ mod test {
         let err = crate::Error::Cache(cache_err);
 
         assert!(err.source_code().is_some());
-        assert!(
-            err.labels()
-                .is_some_and(|mut labels| labels.next().is_some())
+        let labels = err
+            .labels()
+            .expect("cache diagnostic should have a label")
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(
+            &"local:rx"[labels[0].offset()..labels[0].offset() + labels[0].len()],
+            "rx"
         );
     }
 }
