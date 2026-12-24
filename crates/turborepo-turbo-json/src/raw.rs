@@ -1257,8 +1257,8 @@ pub struct RootConfig {
     /// The parsed root configuration with any `global` block flattened into
     /// top-level fields for reading paths.
     pub raw: RawTurboJson,
-    setup_policy: SetupPolicy,
-    unflattened_global: Option<Spanned<RawGlobalConfig>>,
+    setup_policy: Box<SetupPolicy>,
+    unflattened_global: Option<Box<Spanned<RawGlobalConfig>>>,
 }
 
 impl RootConfig {
@@ -1300,8 +1300,8 @@ impl RootConfig {
         Ok(RootConfig {
             path: path.to_owned(),
             raw,
-            setup_policy,
-            unflattened_global,
+            setup_policy: Box::new(setup_policy),
+            unflattened_global: unflattened_global.map(Box::new),
         })
     }
 
@@ -1327,7 +1327,7 @@ impl RootConfig {
     pub fn prune_tasks<S: AsRef<str>>(&self, workspaces: &[S]) -> RawTurboJson {
         let mut pruned = self.raw.prune_tasks(workspaces);
         if let Some(global) = &self.unflattened_global {
-            pruned.global = Some(global.clone());
+            pruned.global = Some((**global).clone());
             pruned.clear_flattened_global_fields();
         }
         pruned
