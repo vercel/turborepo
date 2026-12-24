@@ -912,4 +912,4 @@ if (jsonOut) {
   fs.writeFileSync(jsonOut, JSON.stringify({ total, findings, cases: byShape }, null, 1));
 }
 if (!flag('--keep')) for (const r of Object.keys(RUNNER)) fs.rmSync(path.join(WORK, r), { recursive: true, force: true });
-process.exit(total.findings > 0 || total.graphFindings > 0 || singleMismatch > 0 ? 1 : 0);
+process.exit(total.findings > 0 || total.graphFindings > 0 || total.crashed > 0 || singleMismatch > 0 ? 1 : 0);
