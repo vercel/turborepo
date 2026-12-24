@@ -50,18 +50,18 @@ function getLockFileName({
 /**
  * Check if a given project is using bun workspaces
  * Verify by checking for the existence of:
- *  1. bun.lock or bun.lockb
- *  2. Package manager declaration in package.json
+ *  1. Package manager declaration in package.json, which decides on its own
+ *  2. bun.lock or bun.lockb when nothing is declared
  */
 // eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
 async function detect(args: DetectArgs): Promise<boolean> {
   const packageManager = getWorkspacePackageManager({
     workspaceRoot: args.workspaceRoot
   });
-  return (
-    getLockFileName(args) !== undefined ||
-    packageManager === PACKAGE_MANAGER_DETAILS.name
-  );
+  if (packageManager) {
+    return packageManager === PACKAGE_MANAGER_DETAILS.name;
+  }
+  return getLockFileName(args) !== undefined;
 }
 
 /**
