@@ -151,8 +151,9 @@ mod test {
 
     #[test]
     fn json_keeps_a_configured_log_file_alongside_the_terminal_stream() {
-        let path = AbsoluteSystemPathBuf::new("/repo/.turbo/logs/run.json".to_string())
-            .expect("absolute log file path");
+        let repo_root = AbsoluteSystemPathBuf::try_from(std::env::current_dir().unwrap())
+            .expect("current directory is absolute");
+        let path = repo_root.join_components(&[".turbo", "logs", "run.json"]);
         let plan = OutputPlan::resolve(OutputRequest {
             json: true,
             log_file: Some(&path),
