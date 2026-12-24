@@ -521,6 +521,9 @@ impl<'g, G: GraphView> Engine<'g, G> {
             (&[][..], test_sites)
         };
         let mut filter = self.opts.traversal.for_uncertainty();
+        if task_mode {
+            filter = crate::taskmode::filter(filter);
+        }
         if runtime_only {
             filter = filter.without_flags(RefFlags::TYPE_ONLY);
         }
