@@ -152,6 +152,7 @@ pub enum Error {
     #[error("Globbing error: {0}")]
     Wax(Box<wax::BuildError>),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageJson(#[from] package_json::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
@@ -2690,5 +2691,21 @@ mod tests {
         };
 
         assert!(package_manager.link_workspace_packages(repo_root, &RepoFiles::new()));
+    }
+    #[test]
+    fn test_package_json_error_forwards_parse_diagnostic() {
+        let inner = PackageJson::load_from_str("{", "package.json").unwrap_err();
+        let err = Error::from(inner);
+
+        assert!(matches!(err, Error::PackageJson(_)));
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("package_json_parse_error".to_string())
+        );
+        assert!(
+            err.related()
+                .is_some_and(|mut related| related.next().is_some())
+        );
+        assert_eq!(err.to_string(), "Unable to parse package.json.");
     }
 }

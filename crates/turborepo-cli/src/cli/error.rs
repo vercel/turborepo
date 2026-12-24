@@ -49,6 +49,7 @@ pub enum Error {
     #[error(transparent)]
     Auth(#[from] turborepo_auth::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     Daemon(#[from] DaemonError),
     #[error(transparent)]
     Docs(#[from] docs::Error),
@@ -67,8 +68,10 @@ pub enum Error {
     #[diagnostic(transparent)]
     Prune(#[from] prune::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageJson(#[from] turborepo_repository::package_json::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageManager(#[from] turborepo_repository::package_manager::Error),
     #[error(transparent)]
     #[diagnostic(transparent)]
@@ -79,6 +82,7 @@ pub enum Error {
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     TurboJson(#[from] turborepo_turbo_json::Error),
     #[error(transparent)]
     #[diagnostic(transparent)]
@@ -230,5 +234,63 @@ mod tests {
             }
             _ => panic!("Expected GetMfePort error variant"),
         }
+    }
+    #[test]
+    fn test_wrapped_diagnostics_are_forwarded() {
+        use miette::{Diagnostic, NamedSource, SourceSpan};
+
+        let err = Error::Daemon(DaemonError::VersionMismatch("0.1.0".to_string()));
+        assert_eq!(
+            err.help().map(|help| help.to_string()),
+            Some("try restarting the daemon with `turbo daemon restart`.".to_string())
+        );
+
+        let parse_err =
+            turborepo_repository::package_json::PackageJson::load_from_str("{", "package.json")
+                .unwrap_err();
+        let err = Error::PackageJson(parse_err);
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("package_json_parse_error".to_string())
+        );
+        assert!(
+            err.related()
+                .is_some_and(|mut related| related.next().is_some())
+        );
+
+        let manager_err = turborepo_repository::package_manager::Error::InvalidPackageManager {
+            pattern: "^\\d+$".to_string(),
+            span: Some(SourceSpan::new(1.into(), 3)),
+            text: NamedSource::new("package.json", "{\"packageManager\":\"bad\"}".to_string()),
+        };
+        let err = Error::PackageManager(manager_err);
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("invalid_package_manager_field".to_string())
+        );
+        assert!(
+            err.labels()
+                .is_some_and(|mut labels| labels.next().is_some())
+        );
+
+        let turbo_err = turborepo_turbo_json::Error::InvalidEnvPrefix(Box::new(
+            turborepo_turbo_json::InvalidEnvPrefixError {
+                value: "TURBO_FOO".to_string(),
+                key: "env".to_string(),
+                text: NamedSource::new("turbo.json", "{\"env\":[\"TURBO_FOO\"]}".to_string()),
+                span: Some(SourceSpan::new(8.into(), 9)),
+                env_pipeline_delimiter: "_",
+            },
+        ));
+        let err = Error::TurboJson(turbo_err);
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("invalid_env_prefix".to_string())
+        );
+        assert!(err.url().is_some());
+        assert!(
+            err.labels()
+                .is_some_and(|mut labels| labels.next().is_some())
+        );
     }
 }
