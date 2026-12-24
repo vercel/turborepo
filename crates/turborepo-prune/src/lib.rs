@@ -289,9 +289,6 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     // Domains report those as extra packages; they join the seeds until the
     // selection holds everything every domain asks to keep.
     let mut linked_workspaces = Vec::new();
-    let options = PruneOptions {
-        production: prune.production,
-    };
     let (selection, plans) = loop {
         let mut workspaces = prune.internal_dependencies(&linked_workspaces)?;
         if input.future_flags.affected_using_task_inputs {
@@ -303,6 +300,14 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             )?;
         }
         let selection = PruneSelectionPlan::new(&prune.package_graph, workspaces, prune.docker)?;
+        let options = PruneOptions {
+            production: prune.production,
+            retained_packages: selection
+                .workspaces
+                .iter()
+                .map(|package| package.as_str().to_string())
+                .collect(),
+        };
         let plans = plan_domains(&prune.package_graph, &selection.domains, &options)?;
         let mut missing = plans
             .iter()

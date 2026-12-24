@@ -546,14 +546,17 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             extra_packages.dedup();
         }
 
-        // Linked workspaces join the output even when their defining domain
-        // did not pass them in, so treat them as retained for every pruning
-        // decision below.
-        let retained: HashSet<String> = kept_packages
-            .iter()
-            .cloned()
-            .chain(extra_packages.iter().cloned())
-            .collect();
+        // Exclusion decisions use the complete retained selection, including
+        // package.json scopes owned by another prune domain.
+        let retained: HashSet<String> = if options.retained_packages.is_empty() {
+            kept_packages
+                .iter()
+                .cloned()
+                .chain(extra_packages.iter().cloned())
+                .collect()
+        } else {
+            options.retained_packages.iter().cloned().collect()
+        };
 
         let lockfile = self
             .lockfile
@@ -677,7 +680,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
 
         if !excluded_dev_workspaces.is_empty() {
             for package in &self.packages {
-                if package.identity == "//" || !retained.contains(package.identity.as_str()) {
+                if package.identity == "//" || !kept.contains(package.identity.as_str()) {
                     continue;
                 }
                 let contents = package
@@ -712,7 +715,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             for package in &self.packages {
                 if package.identity == "//"
                     || package.directory.is_empty()
-                    || !retained.contains(package.identity.as_str())
+                    || !kept.contains(package.identity.as_str())
                 {
                     continue;
                 }
@@ -1238,7 +1241,10 @@ mod tests {
             manifests,
         );
         let kept = ["//".into(), "app".into()];
-        let options = PruneOptions { production: true };
+        let options = PruneOptions {
+            production: true,
+            retained_packages: kept.to_vec(),
+        };
         let first = graph
             .prune_plan(&PRUNE_DOMAIN, &kept, &options)
             .unwrap()
@@ -1264,5 +1270,88 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn production_preserves_dev_dependency_on_another_contracts_retained_package() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                json!({
+                    "name": "repo",
+                    "packageManager": "vlt@1.9.0",
+                    "workspaces": ["packages/*"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        root.join_component("vlt-lock.json")
+            .create_with_contents(
+                r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {
+    "~npm~is-odd@3.0.1": [0,"is-odd"]
+  },
+  "edges": {
+    "workspace~packages+app tools": "dev ^1.0.0 workspace~packages+tools",
+    "workspace~packages+app is-odd": "prod ^3.0.1 ~npm~is-odd@3.0.1",
+    "~npm~is-odd@3.0.1 tools": "prod ^1.0.0 workspace~packages+tools"
+  }
+}
+"#,
+            )
+            .unwrap();
+        let mut manifests = HashMap::new();
+        for (name, fields) in [
+            (
+                "app",
+                json!({
+                    "dependencies": {"is-odd": "^3.0.1"},
+                    "devDependencies": {"tools": "^1.0.0"}
+                }),
+            ),
+            ("tools", json!({})),
+        ] {
+            let dir = root.join_components(&["packages", name]);
+            dir.create_dir_all().unwrap();
+            let mut manifest = json!({"name": name, "version": "1.0.0"});
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let path = dir.join_component("package.json");
+            path.create_with_contents(manifest.to_string()).unwrap();
+            manifests.insert(path, PackageJson::from_value(manifest).unwrap());
+        }
+        let graph = graph_with_manifests(
+            &root,
+            PackageManager::Vlt,
+            json!({
+                "name": "repo",
+                "packageManager": "vlt@1.9.0",
+                "workspaces": ["packages/*"]
+            }),
+            manifests,
+        );
+
+        let plan = graph
+            .prune_plan(
+                &PRUNE_DOMAIN,
+                &["//".into(), "app".into()],
+                &PruneOptions {
+                    production: true,
+                    retained_packages: vec!["//".into(), "app".into(), "tools".into()],
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            plan.files
+                .iter()
+                .all(|file| file.path != "packages/app/package.json"),
+            "retained tools must keep app's devDependency declaration"
+        );
     }
 }

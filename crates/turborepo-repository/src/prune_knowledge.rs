@@ -34,10 +34,13 @@ impl std::fmt::Display for PruneDomainId {
 }
 
 /// Inputs every ecosystem sees when planning a prune.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneOptions {
     /// Whether development-only dependencies were excluded from the closure.
     pub production: bool,
+    /// Every package identity retained by the prune selection, including
+    /// packages owned by other prune domains.
+    pub retained_packages: Vec<String>,
 }
 
 /// Which output layers receive a planned file.
