@@ -120,6 +120,27 @@ fn what_only_the_tests_of_a_library_have_selects_only_them() {
 }
 
 #[test]
+fn an_oversized_manifest_read_only_in_unit_tests_does_not_reach_consumers() {
+    let r = repo();
+    r.write("crates/parser/pnpm-lock.yaml", &"x".repeat(300_000));
+    let original = std::fs::read_to_string(r.root.join(PARSER)).unwrap()
+        + "\npub fn read(p: &str) { let _ = std::fs::read(p); }\n";
+    r.write(
+        PARSER,
+        &format!(
+            "{original}\n#[cfg(test)] mod check {{ const LOCK: &str = \
+             include_str!(\"../pnpm-lock.yaml\"); }}\n"
+        ),
+    );
+    assert_eq!(r.affected("docs/notes.md"), [PARSER]);
+    r.write(
+        PARSER,
+        &format!("{original}\npub const LOCK: &str = include_str!(\"../pnpm-lock.yaml\");\n"),
+    );
+    assert_eq!(r.affected("docs/notes.md"), [APP, PARSER, PARSER_API]);
+}
+
+#[test]
 fn the_toolchain_and_the_configuration_of_the_runner_select_every_test() {
     let r = repo();
     let all = [APP, PARSER, PARSER_API, TESTKIT];

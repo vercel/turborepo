@@ -10,8 +10,8 @@ use turborepo_config::{CONFIG_FILE, CacheDirResult, ConfigurationOptions};
 use turborepo_turbo_json::FutureFlags;
 use turborepo_types::{
     APIClientOpts, ContinueMode, DryRunMode, EnvMode, GraphOpts, LogOrder, LogPrefix,
-    OutputLogsMode, RepoOpts, ResolvedLogOrder, ResolvedLogPrefix, RunCacheOpts, ScopeOpts,
-    TaskArgs, TuiOpts, UIMode,
+    OutputLogsMode, OutputPlan, OutputRequest, RepoOpts, ResolvedLogOrder, ResolvedLogPrefix,
+    RunCacheOpts, ScopeOpts, TaskArgs, TuiOpts,
 };
 
 pub const DEFAULT_CACHE_WORKERS: u32 = 10;
@@ -164,12 +164,6 @@ pub struct Opts {
     /// If remote caching is disabled, this captures the reason.
     /// `None` means remote caching is enabled (by local config).
     pub remote_cache_disabled_reason: Option<RemoteCacheDisabledReason>,
-    /// Resolved log file path, if enabled via `--log-file`, `logFile` in
-    /// turbo.json, or `TURBO_LOG_FILE` env var.
-    #[serde(skip)]
-    pub log_file_path: Option<AbsoluteSystemPathBuf>,
-    /// Whether JSON output mode is enabled (`--json`).
-    pub json: bool,
 }
 
 impl Opts {
@@ -264,6 +258,8 @@ impl Opts {
 
         let scm_base = config.scm_base().map(str::to_owned);
         let scm_head = config.scm_head().map(str::to_owned);
+        let log_file_path =
+            resolve_log_file_path(repo_root, invocation.log_file.as_ref(), config.log_file());
         let inputs = OptsInputs {
             repo_root,
             invocation,
@@ -271,6 +267,7 @@ impl Opts {
             api_auth: &api_auth,
             ambient,
             cache_dir_result: &cache_dir_result,
+            log_file_path: log_file_path.as_deref(),
         };
         let run_opts = RunOpts::try_from(inputs)?;
         let cache_opts = CacheOpts::try_from(inputs)?;
@@ -316,14 +313,6 @@ impl Opts {
             None
         };
 
-        let json = invocation.json;
-
-        let log_file_path = resolve_log_file_path(
-            repo_root,
-            invocation.log_file.as_ref(),
-            inputs.config.log_file(),
-        );
-
         Ok(Self {
             repo_opts,
             run_opts,
@@ -339,8 +328,6 @@ impl Opts {
             git_root: cache_dir_result.git_root,
             experimental_observability,
             remote_cache_disabled_reason,
-            log_file_path,
-            json,
         })
     }
 }
@@ -452,6 +439,9 @@ struct OptsInputs<'a> {
     /// spawning. This is computed once in `Opts::new()` and shared by
     /// `RunOpts` and `CacheOpts`.
     cache_dir_result: &'a CacheDirResult,
+    /// Resolved log file path, if enabled via `--log-file`, `logFile` in
+    /// turbo.json, or `TURBO_LOG_FILE` env var.
+    log_file_path: Option<&'a AbsoluteSystemPath>,
 }
 
 impl<'a> From<OptsInputs<'a>> for RunCacheOpts {
@@ -480,10 +470,10 @@ pub struct RunOpts {
     pub graph: Option<GraphOpts>,
     pub single_package: bool,
     pub log_prefix: ResolvedLogPrefix,
-    pub log_order: ResolvedLogOrder,
     pub summarize: bool,
     pub is_github_actions: bool,
-    pub ui_mode: UIMode,
+    /// How this run's output reaches the screen and its log files.
+    pub output: OutputPlan,
 }
 
 impl RunOpts {
@@ -551,17 +541,21 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             ),
         };
 
-        // --json forces stream order — no grouping.
-        let log_order = if inputs.invocation.json {
-            ResolvedLogOrder::Stream
-        } else {
-            log_order
-        };
+        // A run's output is resolved once, so the `--json` overrides of the
+        // log order and the presenter live in one place rather than here and
+        // at the sink call sites.
+        let output = OutputPlan::resolve(OutputRequest {
+            json: inputs.invocation.json,
+            dry_run: inputs.invocation.dry_run,
+            graph: graph.as_ref(),
+            presenter: inputs.config.ui(),
+            log_order,
+            log_file: inputs.log_file_path,
+        });
 
         Ok(Self {
             tasks: inputs.invocation.tasks.clone(),
             log_prefix,
-            log_order,
             summarize: inputs.config.run_summary(),
             framework_inference: inputs.invocation.framework_inference.unwrap_or(true),
             concurrency,
@@ -575,12 +569,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             env_mode: inputs.config.env_mode(),
             is_shared_worktree_cache: inputs.cache_dir_result.is_shared_worktree,
             is_github_actions,
-            // --json disables the TUI and forces stream mode.
-            ui_mode: if inputs.invocation.json {
-                UIMode::Stream
-            } else {
-                inputs.config.ui()
-            },
+            output,
         })
     }
 }
@@ -792,8 +781,8 @@ mod test {
     };
 
     use super::{
-        APIClientOpts, Ambient, Opts, RemoteCacheDisabledReason, RepoOpts, RunCacheOpts,
-        RunInvocation, RunOpts, ScopeOpts, TuiOpts,
+        APIClientOpts, Ambient, Opts, OutputPlan, OutputRequest, RemoteCacheDisabledReason,
+        RepoOpts, RunCacheOpts, RunInvocation, RunOpts, ScopeOpts, TuiOpts,
     };
 
     #[derive(Default)]
@@ -1051,10 +1040,16 @@ mod test {
             only: opts_input.only,
             dry_run: opts_input.dry_run,
             graph: None,
-            ui_mode: UIMode::Stream,
             single_package: false,
             log_prefix: ResolvedLogPrefix::Task,
-            log_order: ResolvedLogOrder::Stream,
+            output: OutputPlan::resolve(OutputRequest {
+                json: false,
+                dry_run: None,
+                graph: None,
+                presenter: UIMode::Stream,
+                log_order: ResolvedLogOrder::Stream,
+                log_file: None,
+            }),
             summarize: false,
             is_github_actions: false,
         };
@@ -1116,8 +1111,6 @@ mod test {
             experimental_observability: None,
             git_root: None,
             remote_cache_disabled_reason: None,
-            log_file_path: None,
-            json: false,
         };
         let synthesized = opts.synthesize_command();
         assert_eq!(synthesized, expected);
@@ -1137,7 +1130,10 @@ mod test {
             Ambient::default(),
         )
         .unwrap()
-        .log_file_path
+        .run_opts
+        .output
+        .structured
+        .file
         .expect("log file path is resolved")
     }
 
@@ -1613,7 +1609,7 @@ mod test {
         .unwrap();
         assert!(auto_default_prefix.run_opts.is_github_actions);
         assert_eq!(
-            auto_default_prefix.run_opts.log_order,
+            auto_default_prefix.run_opts.output.log_order,
             ResolvedLogOrder::Grouped
         );
         assert!(matches!(
@@ -1633,7 +1629,7 @@ mod test {
         .unwrap();
         assert!(auto_task_prefix.run_opts.is_github_actions);
         assert_eq!(
-            auto_task_prefix.run_opts.log_order,
+            auto_task_prefix.run_opts.output.log_order,
             ResolvedLogOrder::Grouped
         );
         assert!(matches!(
@@ -1652,7 +1648,10 @@ mod test {
         )
         .unwrap();
         assert!(!explicit_stream.run_opts.is_github_actions);
-        assert_eq!(explicit_stream.run_opts.log_order, ResolvedLogOrder::Stream);
+        assert_eq!(
+            explicit_stream.run_opts.output.log_order,
+            ResolvedLogOrder::Stream
+        );
 
         let explicit_grouped = Opts::new(
             &repo_root,
@@ -1666,7 +1665,7 @@ mod test {
         .unwrap();
         assert!(!explicit_grouped.run_opts.is_github_actions);
         assert_eq!(
-            explicit_grouped.run_opts.log_order,
+            explicit_grouped.run_opts.output.log_order,
             ResolvedLogOrder::Grouped
         );
 
@@ -1680,8 +1679,20 @@ mod test {
             gha,
         )
         .unwrap();
-        assert_eq!(json_mode.run_opts.log_order, ResolvedLogOrder::Stream);
-        assert_eq!(json_mode.run_opts.ui_mode, UIMode::Stream);
+        assert_eq!(
+            json_mode.run_opts.output.log_order,
+            ResolvedLogOrder::Stream
+        );
+        assert_eq!(json_mode.run_opts.output.presenter, UIMode::Stream);
+        assert!(
+            json_mode.run_opts.output.stdout_reserved,
+            "--json keeps stdout for the NDJSON a script parses"
+        );
+        assert!(
+            json_mode.run_opts.output.structured.terminal,
+            "--json gives the structured sink the terminal"
+        );
+        assert!(json_mode.run_opts.output.structured.file.is_none());
 
         let other_ci = Opts::new(
             &repo_root,
@@ -1694,7 +1705,7 @@ mod test {
         )
         .unwrap();
         assert!(!other_ci.run_opts.is_github_actions);
-        assert_eq!(other_ci.run_opts.log_order, ResolvedLogOrder::Stream);
+        assert_eq!(other_ci.run_opts.output.log_order, ResolvedLogOrder::Stream);
         assert!(matches!(
             other_ci.run_opts.log_prefix,
             ResolvedLogPrefix::Task
@@ -1708,6 +1719,96 @@ mod test {
         )
         .unwrap();
         assert!(!no_ci.run_opts.is_github_actions);
-        assert_eq!(no_ci.run_opts.log_order, ResolvedLogOrder::Stream);
+        assert_eq!(no_ci.run_opts.output.log_order, ResolvedLogOrder::Stream);
+    }
+
+    #[test]
+    fn machine_output_flags_each_reserve_stdout_through_one_plan() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let opts_for = |invocation: RunInvocation| {
+            Opts::new(
+                &repo_root,
+                &invocation,
+                ConfigurationOptions::default(),
+                Ambient::default(),
+            )
+            .unwrap()
+        };
+
+        let json = opts_for(RunInvocation {
+            json: true,
+            ..Default::default()
+        });
+        assert!(json.run_opts.output.stdout_reserved);
+        assert_eq!(json.run_opts.output.presenter, UIMode::Stream);
+        assert!(json.run_opts.output.structured.terminal);
+
+        let dry_json = opts_for(RunInvocation {
+            dry_run: Some(DryRunMode::Json),
+            ..Default::default()
+        });
+        assert!(
+            dry_json.run_opts.output.stdout_reserved,
+            "a JSON dry run writes its report to stdout"
+        );
+        assert!(
+            !dry_json.run_opts.output.structured.terminal,
+            "only --json gives the structured sink the terminal"
+        );
+
+        let graph_to_stdout = opts_for(RunInvocation {
+            graph: Some(String::new()),
+            ..Default::default()
+        });
+        assert!(
+            graph_to_stdout.run_opts.output.stdout_reserved,
+            "--graph writes its graph to stdout"
+        );
+
+        let graph_to_file = opts_for(RunInvocation {
+            graph: Some("graph.svg".to_string()),
+            ..Default::default()
+        });
+        assert!(
+            !graph_to_file.run_opts.output.stdout_reserved,
+            "a graph written to a file leaves stdout to the user"
+        );
+
+        let logging = opts_for(RunInvocation::default());
+        assert!(!logging.run_opts.output.stdout_reserved);
+        assert_eq!(logging.run_opts.output.log_order, ResolvedLogOrder::Stream);
+        assert!(!logging.run_opts.output.structured.is_enabled());
+    }
+
+    #[test]
+    fn json_keeps_the_configured_log_file_in_the_plan() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+
+        let opts = Opts::new(
+            &repo_root,
+            &RunInvocation {
+                json: true,
+                log_file: Some(Some("run.json".to_string())),
+                ..Default::default()
+            },
+            ConfigurationOptions::default(),
+            Ambient::default(),
+        )
+        .unwrap();
+
+        let structured = &opts.run_opts.output.structured;
+        assert!(
+            structured.terminal,
+            "--json keeps the NDJSON terminal stream"
+        );
+        assert!(
+            structured
+                .file
+                .as_ref()
+                .is_some_and(|file| file.as_str().ends_with("run.json")),
+            "the configured log file survives the --json overrides"
+        );
     }
 }

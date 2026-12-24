@@ -617,7 +617,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("daemon").with_parent(&root_telemetry);
             event.track_call();
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             match command {
                 Some(command) => {
@@ -675,7 +675,7 @@ async fn run_main(
 
             event.track_call();
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             info::run(base).await;
             Ok(0)
@@ -685,7 +685,7 @@ async fn run_main(
             event.track_call();
             let mut base =
                 CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
             let child_event = event.child();
             telemetry::configure(command, &mut base, child_event);
             Ok(0)
@@ -715,7 +715,7 @@ async fn run_main(
             let output = *output;
             let packages = packages.clone();
             let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
             ls::run(base, packages, event, output, query_server.as_ref()).await?;
 
             Ok(0)
@@ -741,7 +741,7 @@ async fn run_main(
             let yes = *yes;
             let scope = scope.clone();
             let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             link::link(&mut base, scope, modify_gitignore, yes).await?;
 
@@ -753,7 +753,7 @@ async fn run_main(
             let invalidate = *invalidate;
 
             let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
             let event_child = event.child();
 
             logout::logout(&mut base, invalidate.unwrap_or(true), event_child).await?;
@@ -777,7 +777,7 @@ async fn run_main(
             let manual = *manual;
 
             let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
             let event_child = event.child();
 
             login::login(&mut base, event_child, sso_team.as_deref(), force, manual).await?;
@@ -793,7 +793,7 @@ async fn run_main(
             }
 
             let mut base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             unlink::unlink(&mut base)?;
 
@@ -810,7 +810,7 @@ async fn run_main(
                 let _span = tracing::info_span!("command_base_new").entered();
                 CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?
             };
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             if execution_args.tasks.is_empty() {
                 if !picker::interactive(env) {
@@ -904,7 +904,7 @@ async fn run_main(
             event.track_call();
 
             let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             let query = query::run(
                 base,
@@ -926,7 +926,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("watch").with_parent(&root_telemetry);
             event.track_call();
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
 
             if execution_args.tasks.is_empty() {
                 print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
@@ -991,7 +991,7 @@ async fn run_main(
             let output_dir = output_dir.clone();
             let use_gitignore = use_gitignore.unwrap_or(true);
             let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
-            event.track_ui_mode(base.opts.run_opts.ui_mode);
+            event.track_ui_mode(base.opts.run_opts.output.presenter);
             let event_child = event.child();
             prune::prune(
                 &base,

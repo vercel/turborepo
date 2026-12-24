@@ -12,11 +12,14 @@
 //! - [`EngineInfo`]: Provides access to task definitions and dependencies
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
+pub mod output_plan;
 pub mod task_input_matching;
+
 use std::{fmt, str::FromStr, sync::Arc};
 
 use biome_deserialize_macros::Deserializable;
 use globwalk::{GlobError, ValidatedGlob};
+pub use output_plan::{OutputPlan, OutputRequest, StructuredOutput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -11,6 +11,7 @@ mod log_sinks;
 mod managed;
 mod microfrontends_proxy;
 pub mod opts;
+mod plan;
 
 pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
@@ -628,11 +629,11 @@ impl Run {
     }
 
     pub fn has_tui(&self) -> bool {
-        self.execution.opts.run_opts.ui_mode.use_tui()
+        self.execution.opts.run_opts.output.presenter.use_tui()
     }
 
     pub fn should_start_ui(&self) -> Result<bool, Error> {
-        Ok(self.execution.opts.run_opts.ui_mode.use_tui()
+        Ok(self.execution.opts.run_opts.output.presenter.use_tui()
             && self.execution.opts.run_opts.dry_run.is_none()
             && tui::terminal_big_enough()?)
     }
@@ -641,7 +642,7 @@ impl Run {
         self: &Arc<Self>,
         terminal_sink: Arc<TerminalSink>,
     ) -> UIResult<TuiSender> {
-        match self.execution.opts.run_opts.ui_mode {
+        match self.execution.opts.run_opts.output.presenter {
             UIMode::Tui => self.start_terminal_ui(terminal_sink).await,
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
@@ -936,11 +937,11 @@ impl Run {
             concurrency: run_opts.concurrency,
             env_mode: run_opts.env_mode,
             continue_on_error: run_opts.continue_on_error,
-            log_order: run_opts.log_order,
+            log_order: run_opts.output.log_order,
             log_prefix: run_opts.log_prefix,
             single_package: run_opts.single_package,
             is_github_actions: run_opts.is_github_actions,
-            ui_mode: run_opts.ui_mode,
+            ui_mode: run_opts.output.presenter,
         };
 
         let pane_size_rx = ui_sender

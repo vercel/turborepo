@@ -88,7 +88,9 @@ impl<W: WatchHandle> RecursiveStarted<W> {
                         &mut self.watched,
                         self.policy,
                         event,
-                    ) {
+                    )
+                    .await
+                    {
                         route_fatal_driver_error(
                             &self.registry,
                             "failed to refresh Git control watches",
@@ -269,7 +271,7 @@ fn route_direct_event(
     }
 }
 
-pub(crate) fn route_driver_event<W: WatchHandle>(
+pub(crate) async fn route_driver_event<W: WatchHandle>(
     watch_root: &AbsoluteSystemPath,
     registry: &SubscriptionRegistry,
     repository_ignore: &RepositoryIgnore,
@@ -280,20 +282,16 @@ pub(crate) fn route_driver_event<W: WatchHandle>(
 ) -> Result<(), WatchError> {
     match event {
         Ok(mut event) => {
-            let repository_state_changed = event
-                .paths
-                .iter()
-                .any(|path| repository_ignore.should_refresh(path));
-            let mut git_control_changed = event
-                .paths
-                .iter()
-                .any(|path| repository_ignore.invalidates_consumers(path));
-            if repository_state_changed {
-                let previous_controls = repository_ignore.control_paths();
-                git_control_changed |= repository_ignore.refresh();
+            let refresh = repository_ignore
+                .refresh_for_event(&event.paths)
+                .await
+                .map_err(|error| {
+                    WatchError::Setup(format!("repository ignore refresh task failed: {error}"))
+                })?;
+            if let Some(previous_controls) = refresh.previous_controls.as_deref() {
                 reconcile_control_watches(
                     watch_root.as_std_path(),
-                    &previous_controls,
+                    previous_controls,
                     &repository_ignore.control_paths(),
                     watcher,
                     watched,
@@ -309,7 +307,7 @@ pub(crate) fn route_driver_event<W: WatchHandle>(
                 ancestors::filter_relevant(watch_root, &mut event);
             }
 
-            if git_control_changed {
+            if refresh.invalidates_consumers {
                 route_event(
                     registry,
                     Err(NotifyError::invalidation(
