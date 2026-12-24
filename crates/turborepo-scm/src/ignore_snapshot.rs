@@ -283,10 +283,11 @@ impl IgnoreSnapshot {
     /// `info/exclude` and the global excludes file.
     pub fn is_ignored_path(&self, path: &Path, is_dir: bool) -> bool {
         // Callers may hand over a path without Windows' verbatim prefix (for
-        // example one produced by `dunce`). Normalize it so ancestor and
-        // matcher lookups use the same spelling as `self.root`.
+        // example one produced by `dunce`). Align the spelling lexically so
+        // ancestor and matcher lookups match `self.root` without resolving
+        // symlinks in caller-supplied paths.
         #[cfg(windows)]
-        let normalized = normalize_path(path);
+        let normalized = align_windows_path_spelling(path, &self.root);
         #[cfg(windows)]
         let path = normalized.as_path();
 
@@ -607,6 +608,23 @@ fn build_matcher(base: &Path, path: &Path) -> Option<Arc<Gitignore>> {
 
 fn matcher_at(base: &Path, path: Option<&Path>) -> Option<Arc<Gitignore>> {
     path.and_then(|path| build_matcher(base, path))
+}
+
+#[cfg(windows)]
+fn align_windows_path_spelling(path: &Path, root: &Path) -> PathBuf {
+    use std::ffi::OsString;
+
+    const VERBATIM_PREFIX: &str = r"\\?\";
+
+    let root_is_verbatim = root.to_string_lossy().starts_with(VERBATIM_PREFIX);
+    let path_is_verbatim = path.to_string_lossy().starts_with(VERBATIM_PREFIX);
+    if root_is_verbatim && !path_is_verbatim {
+        let mut prefixed = OsString::from(VERBATIM_PREFIX);
+        prefixed.push(path.as_os_str());
+        PathBuf::from(prefixed)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// The first matcher with a verdict decides, and no verdict means git does not
