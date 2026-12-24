@@ -732,6 +732,20 @@ function getUnderlyingLockfileManager({
   return "npm";
 }
 
+/**
+ * bun 1.2 replaced the binary bun.lockb with the text-based bun.lock as the
+ * default lockfile, and reads bun.lock when both exist
+ */
+function getBunLockfileName({
+  workspaceRoot
+}: {
+  workspaceRoot: string;
+}): string {
+  return existsSync(path.join(workspaceRoot, "bun.lock"))
+    ? "bun.lock"
+    : "bun.lockb";
+}
+
 function getUnderlyingLockfileName({
   workspaceRoot
 }: {
@@ -741,10 +755,7 @@ function getUnderlyingLockfileName({
 
   switch (manager) {
     case "bun": {
-      if (existsSync(path.join(workspaceRoot, "bun.lock"))) {
-        return "bun.lock";
-      }
-      return "bun.lockb";
+      return getBunLockfileName({ workspaceRoot });
     }
     case "pnpm": {
       return (
@@ -840,6 +851,13 @@ async function bunLockToYarnLock({
   project: Project;
   options?: Options;
 }) {
+  // bun can only print bun.lockb as a yarn lockfile. `bun bun.lock` succeeds
+  // without printing anything, so there is nothing to convert
+  if (path.basename(project.paths.lockfile) !== "bun.lockb") {
+    removeLockFile({ project, options });
+    return;
+  }
+
   if (!options?.dry && existsSync(project.paths.lockfile)) {
     try {
       const { stdout } = await execa("bun", ["bun.lockb"], {
@@ -874,6 +892,7 @@ export {
   writeVltJsonSafe,
   removeVltJsonSafe,
   getVltWorkspaces,
+  getBunLockfileName,
   getUnderlyingLockfileManager,
   getUnderlyingLockfileName,
   directoryInfo,
