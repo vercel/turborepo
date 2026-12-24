@@ -1447,13 +1447,8 @@ impl RunBuilder {
                 needs_all_packages,
             })
             .await?;
-        let settled = self.select_tasks(
-            settled,
-            selection,
-            root_turbo_json,
-            turbo_json_loader,
-            scm,
-        )?;
+        let settled =
+            self.select_tasks(settled, selection, root_turbo_json, turbo_json_loader, scm)?;
         self.finalize_engine(&settled, root_turbo_json, scm, untracked_scan_scope_tx)?;
         let SettledEngine {
             pkg_dep_graph,

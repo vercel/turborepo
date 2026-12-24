@@ -64,11 +64,10 @@ impl SelectionStrategy {
         let has_selectors = !selectors.is_empty();
         let has_affected = scope.affected_range.is_some();
 
-        let use_task_level_filter = has_tag_filter
-            || (flags.filter_using_tasks && (has_selectors || has_affected));
-        let use_task_level_affected = !use_task_level_filter
-            && has_affected
-            && flags.affected_using_task_inputs;
+        let use_task_level_filter =
+            has_tag_filter || (flags.filter_using_tasks && (has_selectors || has_affected));
+        let use_task_level_affected =
+            !use_task_level_filter && has_affected && flags.affected_using_task_inputs;
 
         let watch = if has_changed_files && flags.watch_using_task_inputs {
             WatchSelection::ByChangedFiles
@@ -210,8 +209,9 @@ impl SelectionStrategy {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use turbopath::AnchoredSystemPathBuf;
+
+    use super::*;
 
     fn include_selector() -> TargetSelector {
         TargetSelector {
@@ -260,7 +260,7 @@ mod tests {
             ..Default::default()
         };
         let scope = ScopeOpts {
-            affected_range: affected.then(|| (None, None)),
+            affected_range: affected.then_some((None, None)),
             pkg_inference_root: inference
                 .then(|| AnchoredSystemPathBuf::from_raw("packages/app").unwrap()),
             ..Default::default()
@@ -313,14 +313,13 @@ mod tests {
                                                 let use_task_level_filter = has_tag_filter
                                                     || (filter_using_tasks
                                                         && (has_selectors || affected));
-                                                let use_task_level_affected =
-                                                    !use_task_level_filter
-                                                        && affected
-                                                        && affected_using_task_inputs;
+                                                let use_task_level_affected = !use_task_level_filter
+                                                    && affected
+                                                    && affected_using_task_inputs;
                                                 let package_scope = use_task_level_affected
                                                     && (has_selectors || inference);
-                                                let watch_filter = changed_files
-                                                    && watch_using_task_inputs;
+                                                let watch_filter =
+                                                    changed_files && watch_using_task_inputs;
                                                 let needs_all = use_task_level_affected
                                                     || use_task_level_filter
                                                     || watch_filter
@@ -378,8 +377,7 @@ mod tests {
                                                     selection.needs_task_graph_for_scope(),
                                                     (filter_using_tasks
                                                         && (has_selectors || affected))
-                                                        || (affected_using_task_inputs
-                                                            && affected)
+                                                        || (affected_using_task_inputs && affected)
                                                         || has_tag_filter
                                                 );
                                             }
@@ -398,7 +396,16 @@ mod tests {
     fn strategies_name_their_modes() {
         assert!(matches!(
             resolve(
-                false, false, false, false, &[], false, false, false, false, false
+                false,
+                false,
+                false,
+                false,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false
             ),
             SelectionStrategy::Packages { .. }
         ));
@@ -419,25 +426,61 @@ mod tests {
         ));
         assert!(matches!(
             resolve(
-                false, true, false, false, &[], true, false, false, false, false
+                false,
+                true,
+                false,
+                false,
+                &[],
+                true,
+                false,
+                false,
+                false,
+                false
             ),
             SelectionStrategy::AffectedTaskInputs { .. }
         ));
         assert!(matches!(
             resolve(
-                false, false, false, false, &[], false, false, true, false, false
+                false,
+                false,
+                false,
+                false,
+                &[],
+                false,
+                false,
+                true,
+                false,
+                false
             ),
             SelectionStrategy::WatchByPackage { .. }
         ));
         assert!(matches!(
             resolve(
-                false, false, false, true, &[], false, false, false, true, false
+                false,
+                false,
+                false,
+                true,
+                &[],
+                false,
+                false,
+                false,
+                true,
+                false
             ),
             SelectionStrategy::WatchByChangedFiles { .. }
         ));
         assert!(matches!(
             resolve(
-                false, false, false, false, &[], false, false, false, false, true
+                false,
+                false,
+                false,
+                false,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                true
             ),
             SelectionStrategy::Everything { .. }
         ));
