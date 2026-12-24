@@ -33,6 +33,7 @@ mod agent_guidance;
 mod args;
 mod configuration;
 mod error;
+mod flag_names;
 mod observability;
 mod picker;
 #[cfg(test)]
