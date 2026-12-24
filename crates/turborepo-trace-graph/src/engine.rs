@@ -985,7 +985,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 deferred = crate::barrel::defer(&mut seeds, &rest_seeds, cands);
             }
         }
-        self.attr_record(opts, filter, entries, &seeds, deferred.iter().map(|d| d.0));
         let mut results = Vec::new();
         let mut is_affected = NodeSet::new(g.node_count());
 
