@@ -523,10 +523,17 @@ fn test_cargo_packages_in_task_graph() {
         app_build["directory"].as_str().map(Path::new),
         Some(app_directory.as_path())
     );
-    let app_log = app_directory.join(".turbo").join("turbo-build.log");
+    let app_log = turborepo_types::TaskLogSpec::new(
+        "app",
+        turbopath::AnchoredSystemPath::new("crates/app").unwrap(),
+        "build",
+        None,
+    )
+    .disk_path()
+    .to_string();
     assert_eq!(
         app_build["logFile"].as_str().map(Path::new),
-        Some(app_log.as_path())
+        Some(Path::new(&app_log))
     );
     // Unfiltered builds select entrypoint crates, but the configured ^build
     // dependency must still include the library task.
@@ -1619,10 +1626,17 @@ fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
         app_build["directory"].as_str().map(Path::new),
         Some(app_directory.as_path())
     );
-    let app_log = app_directory.join(".turbo").join("turbo-build.log");
+    let app_log = turborepo_types::TaskLogSpec::new(
+        "app",
+        turbopath::AnchoredSystemPath::new("crates/app").unwrap(),
+        "build",
+        None,
+    )
+    .disk_path()
+    .to_string();
     assert_eq!(
         app_build["logFile"].as_str().map(Path::new),
-        Some(app_log.as_path())
+        Some(Path::new(&app_log))
     );
     assert_eq!(
         json["packages"],
@@ -2057,10 +2071,17 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
         .expect("aggregate task in dry-run");
     assert_eq!(task["command"], "cargo test --workspace --locked");
     assert_eq!(task["directory"], "");
-    let expected_log = Path::new(".turbo").join("turbo-test-acme-c7aba2810dce6e39.log");
+    let expected_log = turborepo_types::TaskLogSpec::new(
+        "acme",
+        turbopath::AnchoredSystemPath::empty(),
+        "test",
+        Some("acme"),
+    )
+    .disk_path()
+    .to_string();
     assert_eq!(
         task["logFile"].as_str().map(Path::new),
-        Some(expected_log.as_path())
+        Some(Path::new(&expected_log))
     );
 }
 

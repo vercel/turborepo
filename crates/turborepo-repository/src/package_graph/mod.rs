@@ -336,6 +336,15 @@ impl<'a> PackageTaskContext<'a> {
         self.directory_is_shared.then(|| self.package.as_str())
     }
 
+    pub fn task_log(&self, task_name: &str) -> turborepo_types::TaskLogSpec {
+        turborepo_types::TaskLogSpec::new(
+            self.package.as_str(),
+            self.directory,
+            task_name,
+            self.log_namespace(),
+        )
+    }
+
     /// Shared execution directories in this inventory. Cache output filtering
     /// uses their physical identities, even when another scope captures them.
     pub fn shared_physical_directories(&self) -> Arc<HashSet<std::path::PathBuf>> {
