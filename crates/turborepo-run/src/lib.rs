@@ -8,31 +8,28 @@ pub mod builder;
 pub mod engine_loader;
 mod error;
 mod managed;
+mod microfrontends_proxy;
 pub mod opts;
 
 pub use managed::ManagedRun;
+pub use shutdown::RunStopper;
 pub use turborepo_task_executor::ManagedEnvironment;
 pub(crate) mod scope;
+mod shutdown;
 #[cfg(test)]
 mod task_definition_test;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    future::Future,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     process::Command,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, OnceLock, atomic::AtomicBool},
 };
 
 use chrono::{DateTime, Local};
-use itertools::Itertools;
 use shared_child::SharedChild;
-use tokio::{pin, select, task::JoinHandle};
-use tracing::{Instrument, debug, error, info, instrument, warn};
+use tokio::task::JoinHandle;
+use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::APIAuth;
 
@@ -53,7 +50,6 @@ use turborepo_ci::Vendor;
 use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
-use turborepo_microfrontends_proxy::ProxyServer;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
 use turborepo_repository::{
@@ -67,8 +63,8 @@ use turborepo_run_summary::{
     SummaryConfig,
 };
 use turborepo_scm::{RepoGitIndex, SCM};
-use turborepo_signals::{ShutdownReason, SignalHandler};
-use turborepo_style::{ColorConfig, LIGHT_GREY};
+use turborepo_signals::SignalHandler;
+use turborepo_style::ColorConfig;
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{ExecConfig, Visitor};
 use turborepo_task_hash::{
@@ -307,20 +303,6 @@ type UIResult<T> = Result<Option<(T, JoinHandle<()>)>, Error>;
 
 type TuiResult = UIResult<TuiSender>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ForceShutdownReason {
-    Signal,
-    Timeout,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CacheShutdownOutcome {
-    Complete,
-    ForcedShutdown,
-}
-
-const SLOW_SHUTDOWN_STATUS_INTERVAL: Duration = Duration::from_secs(2);
-
 fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (String, bool) {
     match status {
         RemoteCacheStatus::Enabled => ("Remote caching enabled".to_string(), false),
@@ -459,200 +441,6 @@ fn summarize_global_hash<'a>(
 }
 
 impl Run {
-    fn shutdown_started_message(force_shutdown_timeout: Option<Duration>) -> String {
-        #[cfg(windows)]
-        let message = {
-            let _ = force_shutdown_timeout;
-            "Shutting down Turborepo tasks..."
-        };
-
-        #[cfg(not(windows))]
-        let message = match force_shutdown_timeout {
-            Some(_) => "Shutting down Turborepo tasks...",
-            None => " - Shutting down Turborepo tasks...Press CTRL+C again to exit forcefully.",
-        };
-
-        LIGHT_GREY.apply_to(message).to_string()
-    }
-
-    pub fn force_shutdown_timeout() -> Option<Duration> {
-        (!std::io::stdin().is_terminal()).then_some(Duration::from_secs(10))
-    }
-
-    fn emit_shutdown_started(force_shutdown_timeout: Option<Duration>) {
-        turborepo_log::info(
-            turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
-            Self::shutdown_started_message(force_shutdown_timeout),
-        )
-        .emit();
-    }
-
-    fn emit_shutdown_started_once(
-        shutdown_started_emitted: &AtomicBool,
-        force_shutdown_timeout: Option<Duration>,
-    ) {
-        if shutdown_started_emitted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            Self::emit_shutdown_started(force_shutdown_timeout);
-        }
-    }
-
-    pub fn emit_shutdown_started_once_for_run(&self, force_shutdown_timeout: Option<Duration>) {
-        Self::emit_shutdown_started_once(
-            self.services.shutdown_started_emitted.as_ref(),
-            force_shutdown_timeout,
-        );
-    }
-
-    fn emit_shutdown_status(task_names: &[String]) {
-        if task_names.is_empty() {
-            return;
-        }
-
-        let task_description = match task_names.len() {
-            1 => "1 task".to_string(),
-            count => format!("{count} tasks"),
-        };
-        turborepo_log::info(
-            turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
-            LIGHT_GREY
-                .apply_to(format!("{task_description} shutting down..."))
-                .to_string(),
-        )
-        .emit();
-    }
-
-    fn emit_force_shutdown_message(
-        reason: ForceShutdownReason,
-        is_interactive: bool,
-        task_names: &[String],
-    ) {
-        let message = match (reason, task_names.is_empty()) {
-            (ForceShutdownReason::Signal, false) if is_interactive => {
-                format!(" - Force killed Turborepo tasks: {}", task_names.join(", "))
-            }
-            (ForceShutdownReason::Signal, false) => {
-                format!("Force killed Turborepo tasks: {}", task_names.join(", "))
-            }
-            (ForceShutdownReason::Timeout, false) => format!(
-                "Graceful shutdown timed out. Force killed Turborepo tasks: {}",
-                task_names.join(", ")
-            ),
-            (ForceShutdownReason::Signal, true) if is_interactive => {
-                " - Force killed remaining Turborepo tasks...".to_string()
-            }
-            (ForceShutdownReason::Signal, true) => {
-                "Force killed remaining Turborepo tasks...".to_string()
-            }
-            (ForceShutdownReason::Timeout, true) => {
-                "Graceful shutdown timed out. Force killed remaining Turborepo tasks...".to_string()
-            }
-        };
-        turborepo_log::info(
-            turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
-            LIGHT_GREY.apply_to(message).to_string(),
-        )
-        .emit();
-    }
-
-    async fn wait_for_forced_shutdown(
-        force_shutdown_timeout: Option<Duration>,
-        signals: Option<tokio::sync::watch::Receiver<u64>>,
-    ) -> ForceShutdownReason {
-        let signal = async move {
-            let Some(mut signals) = signals else {
-                std::future::pending::<()>().await;
-                return;
-            };
-
-            loop {
-                if *signals.borrow_and_update() > 1 {
-                    return;
-                }
-                if signals.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        };
-        pin!(signal);
-
-        match force_shutdown_timeout {
-            Some(timeout) => {
-                select! {
-                    _ = tokio::time::sleep(timeout) => ForceShutdownReason::Timeout,
-                    _ = &mut signal => ForceShutdownReason::Signal,
-                }
-            }
-            None => {
-                signal.await;
-                ForceShutdownReason::Signal
-            }
-        }
-    }
-
-    async fn wait_for_cache_shutdown<FClosed, FProgress>(
-        shutdown_reason: Option<ShutdownReason>,
-        force_shutdown_timeout: Option<Duration>,
-        signals: Option<tokio::sync::watch::Receiver<u64>>,
-        closed: FClosed,
-        progress: FProgress,
-    ) -> CacheShutdownOutcome
-    where
-        FClosed: Future<Output = ()> + Send,
-        FProgress: Future<Output = ()> + Send,
-    {
-        if shutdown_reason == Some(ShutdownReason::Signal) {
-            select! {
-                _ = closed => CacheShutdownOutcome::Complete,
-                _ = progress => CacheShutdownOutcome::Complete,
-                _ = Self::wait_for_forced_shutdown(force_shutdown_timeout, signals) => {
-                    CacheShutdownOutcome::ForcedShutdown
-                }
-            }
-        } else {
-            select! {
-                _ = closed => CacheShutdownOutcome::Complete,
-                _ = progress => CacheShutdownOutcome::Complete,
-            }
-        }
-    }
-
-    async fn wait_for_process_manager_shutdown<F>(
-        process_manager: ProcessManager,
-        force_shutdown_timeout: Option<Duration>,
-        signals: Option<tokio::sync::watch::Receiver<u64>>,
-        graceful_shutdown: F,
-    ) where
-        F: Future<Output = ()> + Send,
-    {
-        let is_interactive = force_shutdown_timeout.is_none();
-        let mut shutdown_status = tokio::time::interval_at(
-            tokio::time::Instant::now() + SLOW_SHUTDOWN_STATUS_INTERVAL,
-            SLOW_SHUTDOWN_STATUS_INTERVAL,
-        );
-        shutdown_status.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let force_shutdown = Self::wait_for_forced_shutdown(force_shutdown_timeout, signals);
-        pin!(graceful_shutdown, force_shutdown);
-
-        loop {
-            select! {
-                _ = &mut graceful_shutdown => break,
-                _ = shutdown_status.tick() => {
-                    let tasks = process_manager.running_task_ids();
-                    Self::emit_shutdown_status(&tasks);
-                }
-                reason = &mut force_shutdown => {
-                    let tasks = process_manager.running_task_ids();
-                    Self::emit_force_shutdown_message(reason, is_interactive, &tasks);
-                    process_manager.kill_all().await;
-                    break;
-                }
-            }
-        }
-    }
-
     /// Emit run prelude through `turborepo_log`. In stream mode,
     /// `TerminalSink` writes these to stdout; in TUI mode, `TuiSink`
     /// captures them for the log panel.
@@ -911,385 +699,6 @@ impl Run {
         });
 
         Ok(Some((sender, handle)))
-    }
-
-    /// Returns a handle that can be used to stop a run
-    pub fn stopper(&self) -> RunStopper {
-        RunStopper {
-            manager: self.services.processes.clone(),
-            run_cache: self.services.run_cache.clone(),
-            skip_cache_writes: self.execution.opts.cache_opts.cache.skip_writes(),
-        }
-    }
-
-    async fn start_proxy_if_needed(
-        &self,
-        register_shutdown_handler: bool,
-    ) -> Result<
-        Option<(
-            tokio::sync::broadcast::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-        Error,
-    > {
-        let Some(mfe_configs) = &self.execution.micro_frontend_configs else {
-            return Ok(None);
-        };
-
-        if !mfe_configs.should_use_turborepo_proxy()
-            || !mfe_configs.has_dev_task(self.execution.engine.task_ids())
-        {
-            return Ok(None);
-        }
-
-        info!("Starting Turborepo microfrontends proxy");
-
-        let config = self.load_proxy_config(mfe_configs).await?;
-        let (mut server, shutdown_handle) = self.start_proxy_server(config).await?;
-
-        let signal_handler_complete_rx = self.setup_shutdown_handlers(
-            &mut server,
-            shutdown_handle.clone(),
-            register_shutdown_handler,
-        );
-
-        tokio::spawn(async move {
-            if let Err(e) = server.run().await {
-                error!("Turborepo proxy error: {}", e);
-            }
-        });
-
-        info!("Turborepo proxy started successfully");
-        Ok(Some((shutdown_handle, signal_handler_complete_rx)))
-    }
-
-    async fn load_proxy_config(
-        &self,
-        mfe_configs: &MicrofrontendsConfigs,
-    ) -> Result<turborepo_microfrontends::Config, Error> {
-        let config_path = mfe_configs
-            .configs()
-            .sorted_by(|(a, _), (b, _)| a.cmp(b))
-            .find_map(|(pkg, _tasks)| mfe_configs.config_filename(pkg));
-
-        let Some(config_path) = config_path else {
-            return Err(Error::Proxy(
-                "No microfrontends config file found".to_string(),
-            ));
-        };
-
-        let full_path = self.repo_root().join_unix_path(config_path);
-        let contents = std::fs::read_to_string(&full_path).map_err(|e| {
-            Error::Proxy(format!("Failed to read microfrontends config file: {}", e))
-        })?;
-
-        let config = turborepo_microfrontends::TurborepoMfeConfig::from_str(
-            &contents,
-            full_path.as_str(),
-        )
-        .map_err(|e| Error::Proxy(format!("Failed to parse microfrontends config: {}", e)))?;
-
-        Ok(config.into_config())
-    }
-
-    async fn start_proxy_server(
-        &self,
-        config: turborepo_microfrontends::Config,
-    ) -> Result<(ProxyServer, tokio::sync::broadcast::Sender<()>), Error> {
-        let server = ProxyServer::new(config)
-            .map_err(|e| Error::Proxy(format!("Failed to create Turborepo proxy: {}", e)))?;
-
-        if !server.check_port_available().await {
-            return Err(Error::Proxy("Port is not available.".to_string()));
-        }
-
-        let shutdown_handle = server.shutdown_handle();
-        Ok((server, shutdown_handle))
-    }
-
-    fn setup_shutdown_handlers(
-        &self,
-        server: &mut ProxyServer,
-        shutdown_handle: tokio::sync::broadcast::Sender<()>,
-        register_signal_handler: bool,
-    ) -> tokio::sync::oneshot::Receiver<()> {
-        let (proxy_shutdown_complete_tx, proxy_shutdown_complete_rx) =
-            tokio::sync::oneshot::channel();
-        let (cleanup_complete_tx, cleanup_complete_rx) = tokio::sync::oneshot::channel();
-        let (signal_handler_complete_tx, signal_handler_complete_rx) = register_signal_handler
-            .then(tokio::sync::oneshot::channel)
-            .map(|(tx, rx)| (Some(tx), Some(rx)))
-            .unwrap_or((None, None));
-
-        server.set_shutdown_complete_tx(proxy_shutdown_complete_tx);
-
-        tokio::spawn(async move {
-            if proxy_shutdown_complete_rx.await.is_ok() {
-                let _ = cleanup_complete_tx.send(());
-                if let Some(signal_handler_complete_tx) = signal_handler_complete_tx {
-                    let _ = signal_handler_complete_tx.send(());
-                }
-            }
-        });
-
-        if let Some(signal_handler_complete_rx) = signal_handler_complete_rx {
-            self.register_proxy_signal_handler(shutdown_handle, signal_handler_complete_rx);
-        }
-
-        cleanup_complete_rx
-    }
-
-    fn register_proxy_signal_handler(
-        &self,
-        shutdown_handle: tokio::sync::broadcast::Sender<()>,
-        shutdown_complete_rx: tokio::sync::oneshot::Receiver<()>,
-    ) {
-        if let Some(subscriber) = self.services.signal_handler.subscribe() {
-            let signal_handler = self.services.signal_handler.clone();
-            let process_manager = self.services.processes.clone();
-            let force_shutdown_timeout = Self::force_shutdown_timeout();
-            let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
-            tokio::spawn(async move {
-                info!("Proxy signal handler registered and waiting");
-                let Ok(guard) = subscriber.listen().await else {
-                    debug!("proxy signal handler exited before notifying subscriber");
-                    return;
-                };
-
-                if guard.signal().is_none() {
-                    let _ = shutdown_handle.send(());
-                    let _ = tokio::time::timeout(Duration::from_millis(1000), shutdown_complete_rx)
-                        .await;
-                    process_manager.stop().await;
-                    debug!("Child processes stopped");
-                    return;
-                }
-
-                Self::emit_shutdown_started_once(
-                    shutdown_started_emitted.as_ref(),
-                    force_shutdown_timeout,
-                );
-
-                let graceful_process_manager = process_manager.clone();
-                let graceful_shutdown = async move {
-                    info!("Signal received! Shutting down proxy BEFORE process manager stops");
-                    let _ = shutdown_handle.send(());
-                    debug!(
-                        "Proxy shutdown signal sent, waiting for shutdown completion notification"
-                    );
-
-                    match tokio::time::timeout(
-                        tokio::time::Duration::from_millis(1000),
-                        shutdown_complete_rx,
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {
-                            info!("Proxy websocket close complete, now stopping child processes");
-                        }
-                        Ok(Err(_)) => {
-                            warn!("Proxy shutdown notification channel closed unexpectedly");
-                        }
-                        Err(_) => {
-                            info!("Proxy shutdown notification timed out after 1000 milliseconds");
-                        }
-                    }
-
-                    graceful_process_manager.shutdown(None).await;
-                };
-                Self::wait_for_process_manager_shutdown(
-                    process_manager.clone(),
-                    force_shutdown_timeout,
-                    Some(signal_handler.subscribe_signals()),
-                    graceful_shutdown,
-                )
-                .await;
-
-                debug!("Child processes stopped");
-            });
-        } else {
-            warn!("Could not subscribe to signal handler for proxy shutdown");
-        }
-    }
-
-    fn setup_cache_shutdown_handler(&self) {
-        let skip_cache_writes = self.execution.opts.cache_opts.cache.skip_writes();
-        if skip_cache_writes {
-            return;
-        }
-
-        let Some(subscriber) = self.services.signal_handler.subscribe() else {
-            return;
-        };
-
-        let run_cache = self.services.run_cache.clone();
-        let signal_handler = self.services.signal_handler.clone();
-        let force_shutdown_timeout = Self::force_shutdown_timeout();
-        let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
-        let color_config = self.color_config();
-        let use_tui = self.execution.opts.run_opts.ui_mode.use_tui();
-        tokio::spawn(async move {
-            let Ok(guard) = subscriber.listen().await else {
-                tracing::debug!(
-                    "signal handler exited before cache shutdown subscriber was notified"
-                );
-                return;
-            };
-            let shutdown_reason = guard.signal().map(|_| ShutdownReason::Signal);
-
-            if shutdown_reason == Some(ShutdownReason::Signal) {
-                Self::emit_shutdown_started_once(
-                    shutdown_started_emitted.as_ref(),
-                    force_shutdown_timeout,
-                );
-            }
-
-            let spinner = (!use_tui).then(|| {
-                turborepo_style::start_spinner(&color_config, "...Finishing writing to cache...")
-            });
-            if use_tui {
-                turborepo_log::info(
-                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
-                    "Finishing writing to cache...",
-                )
-                .emit();
-            }
-
-            if let Ok((status, closed)) = run_cache.shutdown_cache().await {
-                let fut = async {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-                        let (bytes_per_second, bytes_uploaded, bytes_total) = {
-                            let status = status
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let total_bps: f64 =
-                                status.values().filter_map(|task| task.average_bps()).sum();
-                            let bytes_uploaded: usize =
-                                status.values().filter_map(|task| task.bytes()).sum();
-                            let bytes_total: usize = status
-                                .iter()
-                                .filter(|(_hash, task)| !task.done())
-                                .filter_map(|(_hash, task)| task.size())
-                                .sum();
-                            (total_bps, bytes_uploaded, bytes_total)
-                        };
-
-                        if bytes_total == 0 {
-                            continue;
-                        }
-
-                        let mut formatter = human_format::Formatter::new();
-                        let formatter = formatter.with_decimals(2).with_separator("");
-                        let bytes_per_second = formatter.with_units("B/s").format(bytes_per_second);
-                        let bytes_remaining = formatter
-                            .with_units("B")
-                            .format(bytes_total.saturating_sub(bytes_uploaded) as f64);
-
-                        if let Some(spinner) = spinner.as_ref() {
-                            spinner.set_message(format!(
-                                "...Finishing writing to cache... ({bytes_remaining} remaining, \
-                                 {bytes_per_second})"
-                            ));
-                        }
-                    }
-                };
-
-                if Self::wait_for_cache_shutdown(
-                    shutdown_reason,
-                    force_shutdown_timeout,
-                    Some(signal_handler.subscribe_signals()),
-                    async {
-                        let _ = closed.await;
-                    },
-                    fut,
-                )
-                .await
-                    == CacheShutdownOutcome::ForcedShutdown
-                {
-                    tracing::debug!("received force shutdown while flushing cache, exiting");
-                }
-            } else {
-                tracing::warn!("could not start shutdown, exiting");
-            }
-            if let Some(spinner) = spinner {
-                spinner.finish_and_clear();
-            }
-        });
-    }
-
-    fn setup_process_manager_shutdown_handler(&self) {
-        let Some(subscriber) = self.services.signal_handler.subscribe() else {
-            return;
-        };
-
-        let signal_handler = self.services.signal_handler.clone();
-        let process_manager = self.services.processes.clone();
-        let force_shutdown_timeout = Self::force_shutdown_timeout();
-        let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
-        tokio::spawn(async move {
-            let Ok(guard) = subscriber.listen().await else {
-                debug!("signal handler exited before process manager subscriber was notified");
-                return;
-            };
-
-            if guard.signal().is_none() {
-                process_manager.stop().await;
-                debug!("Child processes stopped");
-                return;
-            }
-
-            Self::emit_shutdown_started_once(
-                shutdown_started_emitted.as_ref(),
-                force_shutdown_timeout,
-            );
-            debug!("Signal received, stopping child processes");
-            let graceful_process_manager = process_manager.clone();
-            let graceful_shutdown = async move {
-                graceful_process_manager.shutdown(None).await;
-            };
-            Self::wait_for_process_manager_shutdown(
-                process_manager.clone(),
-                force_shutdown_timeout,
-                Some(signal_handler.subscribe_signals()),
-                graceful_shutdown,
-            )
-            .await;
-
-            debug!("Child processes stopped");
-        });
-    }
-
-    async fn cleanup_proxy(
-        &self,
-        proxy_shutdown: Option<(
-            tokio::sync::broadcast::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    ) {
-        let Some((shutdown_tx, shutdown_complete_rx)) = proxy_shutdown else {
-            return;
-        };
-
-        info!("Shutting down Turborepo proxy gracefully BEFORE stopping child processes");
-        let _ = shutdown_tx.send(());
-        debug!("Sent shutdown signal to proxy, waiting for completion signal");
-
-        match tokio::time::timeout(tokio::time::Duration::from_secs(2), shutdown_complete_rx).await
-        {
-            Ok(Ok(())) => {
-                info!("Proxy shutdown completed successfully");
-            }
-            Ok(Err(_)) => {
-                warn!("Proxy shutdown channel closed unexpectedly");
-            }
-            Err(_) => {
-                warn!("Proxy shutdown timed out after 2 seconds");
-            }
-        }
-
-        info!("Proxy shutdown complete, proceeding with visitor cleanup");
     }
 
     /// The run's pre-execution hash inputs, computed on first use.
@@ -1693,71 +1102,6 @@ fn spawn_pty_resize_listener(
             }
         }
     })
-}
-
-#[derive(Clone)]
-pub struct RunStopper {
-    manager: ProcessManager,
-    run_cache: Arc<RunCache>,
-    skip_cache_writes: bool,
-}
-
-impl RunStopper {
-    pub async fn stop(&self) {
-        self.manager.stop().await;
-    }
-
-    pub async fn shutdown(
-        &self,
-        force_shutdown_timeout: Option<Duration>,
-        signals: Option<tokio::sync::watch::Receiver<u64>>,
-    ) {
-        let process_manager = self.manager.clone();
-        let graceful_process_manager = process_manager.clone();
-        let graceful_shutdown = async move {
-            graceful_process_manager.shutdown(None).await;
-        };
-        Run::wait_for_process_manager_shutdown(
-            process_manager,
-            force_shutdown_timeout,
-            signals,
-            graceful_shutdown,
-        )
-        .await;
-    }
-
-    pub async fn shutdown_cache(
-        &self,
-        shutdown_reason: Option<ShutdownReason>,
-        force_shutdown_timeout: Option<Duration>,
-        signals: Option<tokio::sync::watch::Receiver<u64>>,
-    ) {
-        if self.skip_cache_writes {
-            return;
-        }
-
-        let shutdown = async {
-            if let Ok((_status, closed)) = self.run_cache.shutdown_cache().await {
-                let _ = closed.await;
-            }
-        };
-        if shutdown_reason == Some(ShutdownReason::Signal) {
-            select! {
-                _ = shutdown => {}
-                _ = Run::wait_for_forced_shutdown(force_shutdown_timeout, signals) => {}
-            }
-        } else {
-            shutdown.await;
-        }
-    }
-
-    pub fn cache_writes_enabled(&self) -> bool {
-        !self.skip_cache_writes
-    }
-
-    pub async fn stop_tasks(&self, task_ids: &[turborepo_task_id::TaskId<'static>]) {
-        self.manager.stop_tasks(task_ids).await;
-    }
 }
 
 // Graph visualizer helper types and functions
@@ -2184,21 +1528,18 @@ fn emit_graphviz_warning() -> Result<(), io::Error> {
 mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
-        future::pending,
         time::Duration,
     };
 
     use turbopath::RelativeUnixPathBuf;
     use turborepo_env::EnvironmentVariableMap;
     use turborepo_process::Command;
-    use turborepo_signals::ShutdownReason;
     use turborepo_task_hash::{GlobalConfig, GlobalFileHashInputs, GlobalInputs};
     use turborepo_types::EnvMode;
 
     use super::{
-        CacheShutdownOutcome, ForceShutdownReason, ProcessManager, RemoteCacheStatus,
-        RemoteCacheUnavailableReason, Run, remote_cache_status_message, spawn_pty_resize_listener,
-        summarize_global_hash, tui,
+        ProcessManager, RemoteCacheStatus, RemoteCacheUnavailableReason,
+        remote_cache_status_message, spawn_pty_resize_listener, summarize_global_hash, tui,
     };
     use crate::opts::RemoteCacheDisabledReason;
 
@@ -2362,67 +1703,6 @@ mod tests {
                 true,
             )
         );
-    }
-
-    #[tokio::test]
-    async fn cache_shutdown_close_does_not_arm_force_timeout() {
-        let result = tokio::time::timeout(
-            Duration::from_millis(30),
-            Run::wait_for_cache_shutdown(
-                Some(ShutdownReason::Close),
-                Some(Duration::from_millis(10)),
-                None,
-                pending::<()>(),
-                pending::<()>(),
-            ),
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "close-driven cache shutdown should not be cut off by the force timeout"
-        );
-    }
-
-    #[tokio::test]
-    async fn cache_shutdown_signal_uses_force_timeout() {
-        let result = Run::wait_for_cache_shutdown(
-            Some(ShutdownReason::Signal),
-            Some(Duration::from_millis(10)),
-            None,
-            pending::<()>(),
-            pending::<()>(),
-        )
-        .await;
-
-        assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
-    }
-
-    #[tokio::test]
-    async fn forced_shutdown_accepts_retained_second_signal_before_timeout() {
-        let (tx, rx) = tokio::sync::watch::channel(1);
-        tx.send(2).unwrap();
-
-        let result = Run::wait_for_forced_shutdown(Some(Duration::from_secs(60)), Some(rx)).await;
-
-        assert_eq!(result, ForceShutdownReason::Signal);
-    }
-
-    #[tokio::test]
-    async fn cache_shutdown_accepts_retained_second_signal() {
-        let (tx, rx) = tokio::sync::watch::channel(1);
-        tx.send(2).unwrap();
-
-        let result = Run::wait_for_cache_shutdown(
-            Some(ShutdownReason::Signal),
-            Some(Duration::from_secs(60)),
-            Some(rx),
-            pending::<()>(),
-            pending::<()>(),
-        )
-        .await;
-
-        assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
     }
 
     /// A rerun reuses the terminal UI without starting it again, so the size
