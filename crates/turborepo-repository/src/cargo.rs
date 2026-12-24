@@ -60,7 +60,9 @@ use crate::{
     },
     package_graph::{ChangedPackagesError, ROOT_PKG_NAME},
     package_json::DependencyKind,
-    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
+    prune_knowledge::{
+        PruneDomain, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
+    },
     relationships::Relationship,
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
@@ -1479,6 +1481,7 @@ impl PruneDomain for CargoPruneKnowledge {
     fn plan(
         &self,
         kept_packages: &[String],
+        _options: &PruneOptions,
     ) -> Result<Option<PrunePlan>, crate::prune_knowledge::Error> {
         if kept_packages.is_empty() {
             return Ok(None);
@@ -1509,19 +1512,20 @@ impl PruneDomain for CargoPruneKnowledge {
             prune_root_manifest(&self.root_manifest, &kept_dirs).map_err(failed)?;
         Ok(Some(PrunePlan {
             extra_packages,
-            root_files: vec![
-                (CARGO_LOCK.to_string(), pruned_lock.lockfile),
-                (CARGO_TOML.to_string(), pruned_manifest),
+            files: vec![
+                PruneFile::text(CARGO_LOCK, pruned_lock.lockfile, PruneFileTarget::Project),
+                PruneFile::text(CARGO_TOML, pruned_manifest, PruneFileTarget::Project),
             ],
-            copy_paths: [
+            copies: [
                 "rust-toolchain.toml",
                 "rust-toolchain",
                 ".cargo/config.toml",
                 ".cargo/config",
             ]
             .into_iter()
-            .map(str::to_string)
+            .map(|path| crate::prune_knowledge::PruneCopy::new(path, PruneFileTarget::Project))
             .collect(),
+            patches: Vec::new(),
         }))
     }
 
@@ -5308,7 +5312,14 @@ release: 1.96.0-nightly\n",
                 .iter()
                 .any(|path| path.as_str().ends_with(CARGO_TOML))
         );
-        assert!(prune_domains[0].plan(&["app".to_string()]).is_err());
+        assert!(
+            prune_domains[0]
+                .plan(
+                    &["app".to_string()],
+                    &crate::prune_knowledge::PruneOptions::default()
+                )
+                .is_err()
+        );
     }
 
     async fn assert_cargo_lockfile_fallback(root: &AbsoluteSystemPathBuf, original_lock: &str) {
@@ -5409,22 +5420,25 @@ release: 1.96.0-nightly\n",
         assert_eq!(changes.len(), 1);
         assert_eq!(prune_domains.len(), 1);
         let prune_plan = prune_domains[0]
-            .plan(&["app".to_string()])
+            .plan(
+                &["app".to_string()],
+                &crate::prune_knowledge::PruneOptions::default(),
+            )
             .unwrap()
             .expect("a retained Cargo crate produces a prune plan");
         assert_eq!(
             prune_plan
-                .root_files
+                .files
                 .iter()
-                .map(|(path, _)| path.as_str())
+                .map(|file| file.path.as_str())
                 .collect::<Vec<_>>(),
             [CARGO_LOCK, CARGO_TOML]
         );
         assert!(
             prune_plan
-                .copy_paths
+                .copies
                 .iter()
-                .any(|path| path == ".cargo/config")
+                .any(|copy| copy.path == ".cargo/config")
         );
         assert_eq!(resolutions[0].definition_sources()[0].as_str(), CARGO_LOCK);
         let ExternalResolutionData::Resolved {

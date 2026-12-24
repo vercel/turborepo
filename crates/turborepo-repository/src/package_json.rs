@@ -67,6 +67,20 @@ pub enum Error {
 /// can inject another loader without replacing workspace discovery.
 pub trait PackageJsonLoader: Send + Sync {
     fn load(&self, path: &AbsoluteSystemPath) -> Result<PackageJson, Error>;
+
+    /// Load the manifest and return the contents it was parsed from.
+    ///
+    /// Loaders backed by memory can serialize the parsed manifest. The
+    /// production filesystem loader overrides this to read the file once and
+    /// preserve its original text.
+    fn load_with_contents(
+        &self,
+        path: &AbsoluteSystemPath,
+    ) -> Result<(PackageJson, String), Error> {
+        let package_json = self.load(path)?;
+        let contents = serde_json::to_string(&package_json)?;
+        Ok((package_json, contents))
+    }
 }
 
 impl<F> PackageJsonLoader for F
@@ -85,6 +99,16 @@ pub struct FileSystemPackageJsonLoader;
 impl PackageJsonLoader for FileSystemPackageJsonLoader {
     fn load(&self, path: &AbsoluteSystemPath) -> Result<PackageJson, Error> {
         PackageJson::load(path)
+    }
+
+    fn load_with_contents(
+        &self,
+        path: &AbsoluteSystemPath,
+    ) -> Result<(PackageJson, String), Error> {
+        tracing::trace!("loading package.json from {}", path);
+        let contents = path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let package_json = PackageJson::load_from_str(&contents, path.as_str())?;
+        Ok((package_json, contents))
     }
 }
 

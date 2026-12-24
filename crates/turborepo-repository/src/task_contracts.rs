@@ -49,7 +49,6 @@ impl TaskEnvironmentRequirement {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrunePackageMode {
-    JavaScript,
     NativeCopy,
     NativeDomain(crate::prune_knowledge::PruneDomainId),
 }
@@ -168,7 +167,9 @@ impl ScopeTaskContract {
             toolchain: Some(ToolchainId::JAVASCRIPT),
             command_map_key: Some(ToolchainId::JAVASCRIPT.into_command_map_key()),
             entrypoint_domain: None,
-            prune_package_mode: Some(PrunePackageMode::JavaScript),
+            prune_package_mode: Some(PrunePackageMode::NativeDomain(
+                crate::package_graph::PRUNE_DOMAIN.clone(),
+            )),
             dependency_source_inputs: DependencySourceInputs::Exclude,
             dynamic: None,
             static_defaults: BTreeMap::new(),

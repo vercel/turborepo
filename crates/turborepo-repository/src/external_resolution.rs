@@ -479,6 +479,12 @@ impl PackageResolution {
         }
     }
 
+    /// Share this package's immutable, sorted identity list without copying
+    /// its identity keys.
+    pub(crate) fn shared_identities(&self) -> Arc<[ExternalPackageIdentity]> {
+        Arc::clone(&self.identities)
+    }
+
     pub(crate) fn with_file_inputs(mut self, files: Arc<ExternalFileHashes>) -> Self {
         if !files.is_empty() {
             self.file_inputs = Some(files);

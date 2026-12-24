@@ -31,12 +31,16 @@ use crate::{
 pub mod builder;
 pub(crate) mod dep_splitter;
 pub(crate) mod javascript;
+pub(crate) mod javascript_prune;
 pub mod lockfile_closure;
 mod lockfile_snapshot;
 mod projections;
 
 pub use builder::{Error, LazyPackageGraph, LazyPlan, PackageGraphBuilder};
 pub use javascript::ChangedPackagesError;
+pub use javascript_prune::{
+    PRUNE_DOMAIN, PatchPathError, resolve_patch_source_path as resolve_prune_patch_source_path,
+};
 pub use projections::{
     AffectedRelationships, FilteringRelationships, HashRelationships, OrderingRelationships,
     PruneDependencyMode, PruneRelationships, RelationshipProjectionError,
@@ -985,8 +989,9 @@ impl PackageGraph {
         &self,
         domain: &crate::prune_knowledge::PruneDomainId,
         kept_packages: &[String],
+        options: &crate::prune_knowledge::PruneOptions,
     ) -> Result<Option<crate::prune_knowledge::PrunePlan>, crate::prune_knowledge::Error> {
-        self.prune_knowledge.plan(domain, kept_packages)
+        self.prune_knowledge.plan(domain, kept_packages, options)
     }
 
     pub fn finalize_prune(
@@ -5195,7 +5200,11 @@ checksum = "reg-b-1.0.0"
         );
         assert!(graph.package_resolution_states().contains_key("rust:app"));
         let plan = graph
-            .prune_plan(&crate::cargo::PRUNE_DOMAIN, &["rust:app".into()])
+            .prune_plan(
+                &crate::cargo::PRUNE_DOMAIN,
+                &["rust:app".into()],
+                &crate::prune_knowledge::PruneOptions::default(),
+            )
             .unwrap()
             .unwrap();
         assert!(plan.extra_packages.contains(&"rust:lib-a".to_owned()));

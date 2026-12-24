@@ -103,3 +103,39 @@ impl Relationship {
         self.orders_tasks
     }
 }
+
+/// The internal targets that task ordering follows from a package's
+/// relationships. The first declaration of each name wins, peers do not order
+/// tasks, and duplicate targets keep the first dependency kind.
+pub(crate) fn internal_task_dependencies(
+    relationships: &[Relationship],
+) -> Vec<(&str, DependencyKind)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut internal = std::collections::HashMap::new();
+    for relationship in relationships {
+        if !relationship.orders_tasks() {
+            continue;
+        }
+        if !seen.insert(relationship.declaration_name()) {
+            continue;
+        }
+        match (relationship.kind(), relationship.target()) {
+            (DependencyKind::Peer { .. }, _) => {}
+            (
+                DependencyKind::Production | DependencyKind::Optional | DependencyKind::Development,
+                RelationshipTarget::Internal(target),
+            ) => {
+                let kind = match relationship.kind() {
+                    DependencyKind::Optional => DependencyKind::Production,
+                    kind => kind,
+                };
+                internal.entry(target.as_str()).or_insert(kind);
+            }
+            (
+                DependencyKind::Production | DependencyKind::Optional | DependencyKind::Development,
+                RelationshipTarget::UnresolvedExternal { .. },
+            ) => {}
+        }
+    }
+    internal.into_iter().collect()
+}

@@ -35,7 +35,9 @@ use crate::{
     native_tasks::{
         NativeTaskContract, PassThroughPlacement, TaskEntrypoint, WorkingDirectoryPolicy,
     },
-    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
+    prune_knowledge::{
+        PruneDomain, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
+    },
     relationships::{DependencyKind, Relationship, RelationshipTarget},
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
@@ -1069,6 +1071,7 @@ impl PruneDomain for GoPruneKnowledge {
     fn plan(
         &self,
         kept_packages: &[String],
+        _options: &PruneOptions,
     ) -> Result<Option<PrunePlan>, crate::prune_knowledge::Error> {
         if kept_packages.is_empty() {
             return Ok(None);
@@ -1116,17 +1119,22 @@ impl PruneDomain for GoPruneKnowledge {
             .filter(|name| !requested.contains(name.as_str()))
             .cloned()
             .collect();
-        let mut copy_paths = vec![GO_WORK_SUM.to_string()];
-        copy_paths.extend(
-            directories
-                .iter()
-                .map(|directory| format!("{directory}/{GO_SUM}")),
-        );
+        let mut copies = vec![crate::prune_knowledge::PruneCopy::new(
+            GO_WORK_SUM,
+            PruneFileTarget::Project,
+        )];
+        copies.extend(directories.iter().map(|directory| {
+            crate::prune_knowledge::PruneCopy::new(
+                format!("{directory}/{GO_SUM}"),
+                PruneFileTarget::Project,
+            )
+        }));
 
         Ok(Some(PrunePlan {
             extra_packages,
-            root_files: vec![(GO_WORK.to_string(), go_work)],
-            copy_paths,
+            files: vec![PruneFile::text(GO_WORK, go_work, PruneFileTarget::Project)],
+            copies,
+            patches: Vec::new(),
         }))
     }
 }
@@ -2959,22 +2967,26 @@ mod tests {
         };
 
         let plan = knowledge
-            .plan(&["api".to_string()])
+            .plan(
+                &["api".to_string()],
+                &crate::prune_knowledge::PruneOptions::default(),
+            )
             .unwrap()
             .expect("kept Go modules produce a plan");
         assert_eq!(plan.extra_packages, ["lib"]);
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].path, GO_WORK);
         assert_eq!(
-            plan.root_files,
-            [(
-                GO_WORK.to_string(),
-                "go 1.22\n\ntoolchain go1.22.0\n\nuse \
-                 (\n\t./apps/api\n\t./packages/lib\n)\n\nreplace (\n\texample.net/local => \
-                 ./packages/lib\n\texample.net/remote v1.0.0 => example.net/fork v1.0.1\n)\n"
-                    .to_string()
-            )]
+            String::from_utf8(plan.files[0].contents.clone()).unwrap(),
+            "go 1.22\n\ntoolchain go1.22.0\n\nuse (\n\t./apps/api\n\t./packages/lib\n)\n\nreplace \
+             (\n\texample.net/local => ./packages/lib\n\texample.net/remote v1.0.0 => \
+             example.net/fork v1.0.1\n)\n"
         );
         assert_eq!(
-            plan.copy_paths,
+            plan.copies
+                .iter()
+                .map(|copy| copy.path.as_str())
+                .collect::<Vec<_>>(),
             ["go.work.sum", "apps/api/go.sum", "packages/lib/go.sum"]
         );
     }
@@ -5307,20 +5319,24 @@ mod tests {
         // dependencies, and drops unrequested workspace members.
         assert_eq!(prune_domains.len(), 1);
         let plan = prune_domains[0]
-            .plan(&["api".to_string()])
+            .plan(
+                &["api".to_string()],
+                &crate::prune_knowledge::PruneOptions::default(),
+            )
             .unwrap()
             .expect("a requested Go scope has a prune plan");
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].path, GO_WORK);
         assert_eq!(
-            plan.root_files,
-            [(
-                GO_WORK.to_string(),
-                "go 1.22\n\ntoolchain go1.24.0\n\nuse (\n\t./apps/api\n\t./packages/lib\n)\n"
-                    .to_string()
-            )]
+            String::from_utf8(plan.files[0].contents.clone()).unwrap(),
+            "go 1.22\n\ntoolchain go1.24.0\n\nuse (\n\t./apps/api\n\t./packages/lib\n)\n"
         );
         assert_eq!(plan.extra_packages, ["lib"]);
         assert_eq!(
-            plan.copy_paths,
+            plan.copies
+                .iter()
+                .map(|copy| copy.path.as_str())
+                .collect::<Vec<_>>(),
             [GO_WORK_SUM, "apps/api/go.sum", "packages/lib/go.sum"]
         );
     }
