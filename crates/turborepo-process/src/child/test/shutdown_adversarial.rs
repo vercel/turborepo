@@ -48,7 +48,7 @@ use crate::{
     Child, Command, PtySize,
     child::{
         ChildExit, ShutdownStyle,
-        handle::{GracefulDescendant, descendants_needing_fallback, mark_group_targets},
+        process_scope::{GracefulDescendant, descendants_needing_fallback, mark_group_targets},
     },
 };
 
@@ -315,7 +315,7 @@ async fn wait_for_worker_ack(state_dir: &Path, limit: Duration) -> bool {
 
 /// True once no live process remains in the group.
 fn process_group_gone(pgid: libc::pid_t) -> bool {
-    !crate::child::handle::has_live_member_in_process_group(pgid)
+    !crate::child::process_scope::has_live_member_in_process_group(pgid)
 }
 
 fn fixture_args(spec: FixtureSpec, state_dir: &Path) -> Vec<OsString> {
