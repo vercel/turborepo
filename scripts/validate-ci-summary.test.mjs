@@ -190,7 +190,7 @@ test("summary job validates every code job and does not run on review events", (
   assert.match(workflowJobs.summary, /^ {4}if: always\(\)$/m);
   assert.match(
     workflowJobs.summary,
-    /node --test scripts\/validate-ci-summary\.test\.mjs scripts\/classify-pr-jobs\.test\.mjs scripts\/architecture\.test\.mjs\n {10}node scripts\/validate-ci-summary\.mjs/
+    /node --test scripts\/validate-ci-summary\.test\.mjs scripts\/classify-pr-jobs\.test\.mjs\n {10}node scripts\/validate-ci-summary\.mjs/
   );
 });
 

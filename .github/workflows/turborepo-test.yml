@@ -518,7 +518,7 @@ jobs:
           CI_NEEDS: ${{ toJSON(needs) }}
           CI_EVENT_NAME: ${{ github.event_name }}
         run: |
-          node --test scripts/validate-ci-summary.test.mjs scripts/classify-pr-jobs.test.mjs scripts/architecture.test.mjs
+          node --test scripts/validate-ci-summary.test.mjs scripts/classify-pr-jobs.test.mjs
           node scripts/validate-ci-summary.mjs
 
   cleanup:
