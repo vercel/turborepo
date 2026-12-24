@@ -141,6 +141,11 @@ impl IgnoreSnapshot {
             }
         };
         let global_exclude_path = global_exclude_path.filter(|path| keep_global_exclude(path));
+        // Compare the caller's logical spelling with the canonical walk root
+        // after aligning Windows' verbatim prefix, so an ordinary path does
+        // not trigger the symlink-root scans below.
+        #[cfg(windows)]
+        let logical_walk_root = align_windows_path_spelling(&logical_walk_root, &worktree_root);
 
         let mut snapshot = Self {
             info_exclude: matcher_at(&worktree_root, info_exclude_path.as_deref()),
