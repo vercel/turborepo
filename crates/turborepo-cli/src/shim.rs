@@ -113,7 +113,7 @@ impl TurboRunner for TurboCliRunner<'_> {
             ui,
             self.query_server.clone(),
             self.env,
-            self.invocation,
+            self.invocation.clone(),
         )
     }
 }
@@ -276,7 +276,7 @@ impl ChildSpawner for TurboChildSpawner {
 /// binary.
 ///
 /// The execution flow matches the original shim behavior exactly:
-/// 1. Parse command-line arguments
+/// 1. Build the startup arguments from the scanned command line
 /// 2. Create TurboSubscriber with verbosity and color config
 /// 3. Create runtime with trait implementations
 /// 4. Execute shim logic (miette hook setup, repo inference, turbo execution)
@@ -289,8 +289,16 @@ pub fn run(
     env: &Env,
     invocation: Invocation<'_>,
 ) -> Result<i32, Error> {
-    // Parse args to get verbosity and color config for the subscriber
-    let args = ShimArgs::parse().map_err(turborepo_shim::Error::from)?;
+    // The startup arguments come from the one scan of the command line, so
+    // verbosity and color are read from the same grammar the CLI parses with.
+    let invocation_dir = AbsoluteSystemPathBuf::cwd().map_err(turborepo_shim::Error::from)?;
+    let args = ShimArgs::new(
+        invocation_dir,
+        invocation.globals(),
+        invocation.words(),
+        invocation.tail(),
+    )
+    .map_err(turborepo_shim::Error::from)?;
 
     // Setup and the shell hook must not write profiles, even for help or
     // rejected task-only flags.
@@ -338,10 +346,14 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
     use tempfile::TempDir;
-    use turbopath::AbsoluteSystemPathBuf;
+    use test_case::test_case;
+    use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+    use turborepo_shim::ShimArgs;
 
     use super::{discovers_only, managed_run_args, read_no_update_notifier_from_turbo_json};
+    use crate::invocation::Invocation;
 
     fn words(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
@@ -508,6 +520,320 @@ mod tests {
             .unwrap();
 
         assert!(read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    /// The startup arguments a command line resolves to, from the one scan of
+    /// it through the grammar and the shim's reading of the words that scan
+    /// left it.
+    fn startup_args(
+        invocation_dir: &AbsoluteSystemPath,
+        args: &[&str],
+    ) -> Result<ShimArgs, String> {
+        let words: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        let invocation = Invocation::scan(&words);
+        ShimArgs::new(
+            invocation_dir.to_owned(),
+            invocation.globals(),
+            invocation.words(),
+            invocation.tail(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[derive(Default)]
+    struct ExpectedArgs {
+        pub skip_infer: bool,
+        pub verbosity: usize,
+        pub force_update_check: bool,
+        pub remaining_turbo_args: &'static [&'static str],
+        pub forwarded_args: &'static [&'static str],
+        pub color: bool,
+        pub no_color: bool,
+        pub relative_cwd: Option<&'static [&'static str]>,
+        pub relative_root_turbo_json: Option<&'static str>,
+        pub heap: Option<&'static str>,
+    }
+
+    impl ExpectedArgs {
+        fn build(self, invocation_dir: &AbsoluteSystemPath) -> ShimArgs {
+            let Self {
+                skip_infer,
+                verbosity,
+                force_update_check,
+                remaining_turbo_args,
+                forwarded_args,
+                color,
+                no_color,
+                relative_cwd,
+                relative_root_turbo_json,
+                heap,
+            } = self;
+            ShimArgs {
+                cwd: relative_cwd.map_or_else(
+                    || invocation_dir.to_owned(),
+                    |components| invocation_dir.join_components(components),
+                ),
+                invocation_dir: invocation_dir.to_owned(),
+                remaining_turbo_args: remaining_turbo_args
+                    .iter()
+                    .map(|arg| arg.to_string())
+                    .collect(),
+                forwarded_args: forwarded_args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect(),
+                skip_infer,
+                verbosity,
+                force_update_check,
+                color,
+                no_color,
+                root_turbo_json: relative_root_turbo_json
+                    .map(|path| AbsoluteSystemPathBuf::from_unknown(invocation_dir, path)),
+                profile: None,
+                anon_profile: None,
+                heap: heap.map(str::to_string),
+            }
+        }
+    }
+
+    #[test_case(
+        &["turbo"],
+        ExpectedArgs {
+            ..Default::default()
+        }
+        ; "no args"
+    )]
+    #[test_case(
+        &["turbo", "-v"],
+        ExpectedArgs {
+            verbosity: 1,
+            remaining_turbo_args: &["-v"],
+            ..Default::default()
+        }
+        ; "verbosity count 1"
+    )]
+    #[test_case(
+        &["turbo", "-vv"],
+        ExpectedArgs {
+            verbosity: 2,
+            remaining_turbo_args: &["-vv"],
+            ..Default::default()
+        }
+        ; "verbosity count 2"
+    )]
+    #[test_case(
+        &["turbo", "--verbosity", "3"],
+        ExpectedArgs {
+            verbosity: 3,
+            remaining_turbo_args: &["--verbosity", "3"],
+            ..Default::default()
+        }
+        ; "verbosity flag 3"
+    )]
+    #[test_case(
+        &["turbo", "--verbosity=3"],
+        ExpectedArgs {
+            verbosity: 3,
+            remaining_turbo_args: &["--verbosity=3"],
+            ..Default::default()
+        }
+        ; "verbosity equals 3"
+    )]
+    // `--verbosity` wins over `-v` because the CLI's own `Verbosity` says so,
+    // so the subscription that renders a parse error reads the same level the
+    // parse did. The shim used to read whichever spelling came last.
+    #[test_case(
+        &["turbo", "--verbosity=3", "-vv"],
+        ExpectedArgs {
+            verbosity: 3,
+            remaining_turbo_args: &["--verbosity=3", "-vv"],
+            ..Default::default()
+        }
+        ; "multi verbosity"
+    )]
+    #[test_case(
+        &["turbo", "--color"],
+        ExpectedArgs {
+            color: true,
+            ..Default::default()
+        }
+        ; "color"
+    )]
+    #[test_case(
+        &["turbo", "--no-color"],
+        ExpectedArgs {
+            no_color: true,
+            ..Default::default()
+        }
+        ; "no color"
+    )]
+    #[test_case(
+        &["turbo", "--no-color", "--color"],
+        ExpectedArgs {
+            color: true,
+            no_color: true,
+            ..Default::default()
+        }
+        ; "confused color"
+    )]
+    #[test_case(
+        &["turbo", "--skip-infer"],
+        ExpectedArgs {
+            skip_infer: true,
+            ..Default::default()
+        }
+        ; "skip infer"
+    )]
+    #[test_case(
+        &["turbo", "--", "another", "--skip-infer"],
+        ExpectedArgs {
+            forwarded_args: &["another", "--skip-infer"],
+            ..Default::default()
+        }
+        ; "forwarded args"
+    )]
+    #[test_case(
+        &["turbo", "--check-for-update"],
+        ExpectedArgs {
+            force_update_check: true,
+            ..Default::default()
+        }
+        ; "check for update"
+    )]
+    // The grammar drops a value attached to a switch, so it reads the switch as
+    // set, and the word travels on for the parse that rejects it.
+    #[test_case(
+        &["turbo", "--check-for-update=true"],
+        ExpectedArgs {
+            force_update_check: true,
+            remaining_turbo_args: &["--check-for-update=true"],
+            ..Default::default()
+        }
+        ; "check for update value"
+    )]
+    #[test_case(
+        &["turbo", "--cwd", "another-dir"],
+        ExpectedArgs {
+            relative_cwd: Some(&["another-dir"]),
+            ..Default::default()
+        }
+        ; "cwd value"
+    )]
+    #[test_case(
+        &["turbo", "--cwd=another-dir"],
+        ExpectedArgs {
+            relative_cwd: Some(&["another-dir"]),
+            ..Default::default()
+        }
+        ; "cwd equals"
+    )]
+    #[test_case(
+        &["turbo", "--root-turbo-json", "path/to/turbo.json"],
+        ExpectedArgs {
+            relative_root_turbo_json: Some("path/to/turbo.json"),
+            ..Default::default()
+        }
+        ; "root turbo json value"
+    )]
+    #[test_case(
+        &["turbo", "--root-turbo-json=path/to/turbo.json"],
+        ExpectedArgs {
+            relative_root_turbo_json: Some("path/to/turbo.json"),
+            ..Default::default()
+        }
+        ; "root turbo json equals"
+    )]
+    #[test_case(
+        &["turbo", "--root-turbo-json", "/absolute/path/to/turbo.json"],
+        ExpectedArgs {
+            relative_root_turbo_json: Some("/absolute/path/to/turbo.json"),
+            ..Default::default()
+        }
+        ; "root turbo json absolute path"
+    )]
+    #[test_case(
+        &["turbo", "--heap", "heap.json", "run", "build"],
+        ExpectedArgs {
+            heap: Some("heap.json"),
+            remaining_turbo_args: &["--heap", "heap.json", "run", "build"],
+            ..Default::default()
+        }
+        ; "heap value"
+    )]
+    #[test_case(
+        &["turbo", "--heap=heap.json", "run", "build"],
+        ExpectedArgs {
+            heap: Some("heap.json"),
+            remaining_turbo_args: &["--heap=heap.json", "run", "build"],
+            ..Default::default()
+        }
+        ; "heap equals"
+    )]
+    fn shim_args(table: &[&str], expected: ExpectedArgs) -> Result<(), Box<dyn std::error::Error>> {
+        let invocation_dir = AbsoluteSystemPathBuf::new(if cfg!(windows) {
+            "Z:\\some\\dir"
+        } else {
+            "/some/dir"
+        })?;
+        let expected = expected.build(&invocation_dir);
+        let actual = startup_args(&invocation_dir, table)?;
+        assert_eq!(expected, actual);
+        Ok(())
+    }
+
+    #[test]
+    fn every_flag_start_up_answers_is_declared_once_by_the_grammar() {
+        let root = crate::cli::flag_names::root();
+        let declared = |name: &str| {
+            root.flags
+                .iter()
+                .find(|flag| flag.flag.longs.contains(&name))
+                .unwrap_or_else(|| panic!("`--{name}` is no longer a flag of the grammar"))
+        };
+        for name in turborepo_shim::STARTUP_SWITCHES {
+            assert!(
+                !declared(name).flag.takes_value,
+                "`--{name}` takes a value, so start-up would drop it"
+            );
+        }
+        for name in turborepo_shim::STARTUP_PATHS {
+            assert!(
+                declared(name).flag.takes_value,
+                "`--{name}` takes no value, so start-up would resolve nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_start_up_writes_is_found_for_every_placement_the_parse_reads() {
+        let invocation_dir = AbsoluteSystemPathBuf::new(if cfg!(windows) {
+            "Z:\\some\\dir"
+        } else {
+            "/some/dir"
+        })
+        .unwrap();
+        for (line, expected) in [
+            (
+                &["turbo", "run", "build", "--profile=out.trace"][..],
+                Some(("out.trace".to_string(), true)),
+            ),
+            (
+                &["turbo", "--profile=out.trace", "build"],
+                Some(("out.trace".to_string(), true)),
+            ),
+            (
+                &["turbo", "run", "build", "--anon-profile=anon.trace"],
+                Some(("anon.trace".to_string(), false)),
+            ),
+            // After `--` it belongs to the tasks.
+            (
+                &["turbo", "run", "build", "--", "--profile=out.trace"],
+                None,
+            ),
+        ] {
+            let args = startup_args(&invocation_dir, line).unwrap();
+            assert_eq!(args.profile_file_and_include_args(), expected, "{line:?}");
+        }
     }
 
     #[test]

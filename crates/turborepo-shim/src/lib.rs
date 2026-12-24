@@ -11,22 +11,21 @@
 //! The crate uses trait-based dependency injection to avoid circular
 //! dependencies with `turborepo-cli`.
 
+mod args;
 pub mod capabilities;
 mod local_turbo_config;
 mod local_turbo_state;
 pub mod managed_run;
-mod parser;
 pub mod run;
 mod turbo_state;
 
 use std::process::ExitStatus;
 
 // Re-exports
+pub use args::{GlobalFlags, STARTUP_PATHS, STARTUP_SWITCHES, ShimArgs};
 pub use local_turbo_state::turbo_version_has_shim;
-pub use parser::ShimArgs;
 pub use run::{
-    Error, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, ShimResult, ShimRuntime, run,
-    run_with_args,
+    Error, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, ShimResult, ShimRuntime, run_with_args,
 };
 pub use turbo_state::TurboState;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};

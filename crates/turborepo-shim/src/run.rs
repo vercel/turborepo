@@ -22,9 +22,9 @@ use which::which;
 
 use crate::{
     ChildSpawner, ConfigProvider, Handoff, ShimConfigurationOptions, TurboRunner, VersionProvider,
+    args::ShimArgs,
     local_turbo_config::LocalTurboConfig,
     local_turbo_state::{LocalTurboState, turbo_version_has_shim},
-    parser::ShimArgs,
 };
 
 const TURBO_GLOBAL_WARNING_DISABLED: &str = "TURBO_GLOBAL_WARNING_DISABLED";
@@ -94,7 +94,7 @@ pub enum Error {
     /// Error from argument parsing
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Args(#[from] crate::parser::Error),
+    Args(#[from] crate::args::Error),
 
     /// Error from repository inference
     #[error(transparent)]
@@ -141,36 +141,6 @@ pub enum ShimResult<E> {
     ShimError(Error),
     /// CLI-level error (from the TurboRunner)
     CliError(E),
-}
-
-/// Main entry point for the shim with injected dependencies.
-///
-/// This function handles the complete shim logic including arg parsing:
-/// 1. Parses command-line arguments
-/// 2. Sets up error reporting
-/// 3. Determines whether to run local or global turbo
-/// 4. Executes the appropriate turbo binary
-///
-/// # Arguments
-///
-/// * `runtime` - The runtime container with all injected dependencies
-///
-/// # Returns
-///
-/// A `ShimResult` containing either the exit code, a shim error, or a CLI
-/// error.
-pub fn run<R, C, S, V>(runtime: &ShimRuntime<R, C, S, V>) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-    V: VersionProvider,
-{
-    let args = match ShimArgs::parse() {
-        Ok(args) => args,
-        Err(e) => return ShimResult::ShimError(e.into()),
-    };
-    run_with_args(runtime, args)
 }
 
 /// Main entry point for the shim with injected dependencies and pre-parsed
@@ -813,7 +783,7 @@ mod tests {
                 &runtime,
                 &turborepo_dirs::ConfigDirs::default(),
                 state,
-                boundary_args(&root, &[]),
+                boundary_args(&root, None, None),
                 ColorConfig::new(true),
             );
             match case {
@@ -878,9 +848,12 @@ mod tests {
             Some(root.join_component("turbo-config").to_string()),
             Some(root.join_component("vercel-config").to_string()),
         );
-        for (extra, expected) in [
-            (&[][..], None),
-            (&["--cwd", "apps"][..], Some(root.join_component("apps"))),
+        for (cwd, expected) in [
+            (root.clone(), None),
+            (
+                root.join_component("apps"),
+                Some(root.join_component("apps")),
+            ),
         ] {
             let runtime = ShimRuntime::new(
                 Unmanaged,
@@ -888,12 +861,7 @@ mod tests {
                 Recording(Default::default()),
                 MockVersionProvider,
             );
-            let words = ["turbo", "exec", "--no-update-notifier"]
-                .iter()
-                .chain(extra)
-                .chain(&["--", "node", "--cwd", "elsewhere"])
-                .map(|word| word.to_string());
-            let args = ShimArgs::parse_from_iter(root.clone(), words).unwrap();
+            let args = boundary_args(&root, Some(&cwd), None);
             let state = RepoState::infer_with_config(&root, None).unwrap();
             let result =
                 run_correct_turbo(&runtime, &config_dirs, state, args, ColorConfig::new(true));
@@ -1017,20 +985,34 @@ mod tests {
         )
     }
 
-    fn boundary_args(invocation_dir: &AbsoluteSystemPathBuf, extra: &[&str]) -> ShimArgs {
-        ShimArgs::parse_from_iter(
-            invocation_dir.clone(),
-            ["turbo", "run", "build", "--no-update-notifier"]
-                .into_iter()
-                .chain(extra.iter().copied())
-                .map(str::to_owned),
-        )
-        .unwrap()
+    /// The startup arguments of `turbo run build --no-update-notifier`, in the
+    /// directory `cwd` with `root_turbo_json` naming the config file.
+    fn boundary_args(
+        invocation_dir: &AbsoluteSystemPathBuf,
+        cwd: Option<&AbsoluteSystemPathBuf>,
+        root_turbo_json: Option<&AbsoluteSystemPathBuf>,
+    ) -> ShimArgs {
+        ShimArgs {
+            cwd: cwd.cloned().unwrap_or_else(|| invocation_dir.clone()),
+            invocation_dir: invocation_dir.clone(),
+            skip_infer: false,
+            verbosity: 0,
+            force_update_check: false,
+            remaining_turbo_args: ["run", "build", "--no-update-notifier"]
+                .map(str::to_owned)
+                .into(),
+            forwarded_args: Vec::new(),
+            color: false,
+            no_color: false,
+            root_turbo_json: root_turbo_json.cloned(),
+            profile: None,
+            anon_profile: None,
+            heap: None,
+        }
     }
 
-    #[test_case::test_case(&["--root-turbo-json", "turbo.jsonc"] ; "separate value")]
-    #[test_case::test_case(&["--root-turbo-json=turbo.jsonc"] ; "equals value")]
-    fn local_handoff_preserves_resolved_config_before_forwarded_arguments(extra: &[&str]) {
+    #[test]
+    fn local_handoff_preserves_resolved_config_before_forwarded_arguments() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         root.join_component("package.json")
@@ -1040,7 +1022,8 @@ mod tests {
             .create_with_contents(b"{}")
             .unwrap();
         let state = RepoState::infer_with_config(&root, None).unwrap();
-        let mut args = boundary_args(&root, extra);
+        let config = root.join_component("turbo.jsonc");
+        let mut args = boundary_args(&root, None, Some(&config));
         args.forwarded_args = vec![
             "--root-turbo-json=task-value".into(),
             "argument with spaces".into(),
@@ -1074,7 +1057,7 @@ mod tests {
 
         let runtime = inference_runtime(Some(root.clone()));
         assert!(matches!(
-            run_with_args(&runtime, boundary_args(&root, &[])),
+            run_with_args(&runtime, boundary_args(&root, None, None)),
             ShimResult::Ok(0)
         ));
         assert_eq!(
@@ -1086,9 +1069,8 @@ mod tests {
         );
     }
 
-    #[test_case::test_case(&["--cwd", "native", "--root-turbo-json", "custom.json"] ; "separate values")]
-    #[test_case::test_case(&["--cwd=native", "--root-turbo-json=custom.json"] ; "equals values")]
-    fn custom_config_is_resolved_from_invocation_not_cwd(extra: &[&str]) {
+    #[test]
+    fn a_config_path_beside_the_cwd_resolves_from_the_invocation_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let invocation_dir = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         let root = invocation_dir.join_component("native");
@@ -1103,7 +1085,7 @@ mod tests {
         config
             .create_with_contents(br#"{"futureFlags":{"experimentalCargoWorkspaces":true}}"#)
             .unwrap();
-        let args = boundary_args(&invocation_dir, extra);
+        let args = boundary_args(&invocation_dir, Some(&root), Some(&config));
         assert_eq!(args.cwd, root);
         assert_eq!(args.root_turbo_json.as_ref(), Some(&config));
 
@@ -1124,7 +1106,7 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         let runtime = inference_runtime(None);
         assert!(matches!(
-            run_with_args(&runtime, boundary_args(&root, &[])),
+            run_with_args(&runtime, boundary_args(&root, None, None)),
             ShimResult::Ok(0)
         ));
         assert_eq!(
@@ -1136,14 +1118,14 @@ mod tests {
         );
     }
 
-    #[test_case::test_case("turbo.json", b"{", b"[workspace]\nmembers = []\n", &[] ; "malformed config")]
-    #[test_case::test_case("custom.json", b"{", b"[workspace]\nmembers = []\n", &["--root-turbo-json=custom.json"] ; "malformed custom config")]
-    #[test_case::test_case("turbo.json", br#"{"futureFlags":{"experimentalCargoWorkspaces":true}}"#, b"[workspace", &[] ; "malformed native manifest")]
+    #[test_case::test_case("turbo.json", b"{", b"[workspace]\nmembers = []\n", None ; "malformed config")]
+    #[test_case::test_case("custom.json", b"{", b"[workspace]\nmembers = []\n", Some("custom.json") ; "malformed custom config")]
+    #[test_case::test_case("turbo.json", br#"{"futureFlags":{"experimentalCargoWorkspaces":true}}"#, b"[workspace", None ; "malformed native manifest")]
     fn malformed_inference_does_not_run_cli(
         config_name: &str,
         config: &[u8],
         manifest: &[u8],
-        extra: &[&str],
+        root_turbo_json: Option<&str>,
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
@@ -1154,7 +1136,8 @@ mod tests {
             .create_with_contents(manifest)
             .unwrap();
         let runtime = inference_runtime(None);
-        match run_with_args(&runtime, boundary_args(&root, extra)) {
+        let config = root_turbo_json.map(|name| root.join_component(name));
+        match run_with_args(&runtime, boundary_args(&root, None, config.as_ref())) {
             ShimResult::ShimError(Error::Inference(err)) => {
                 assert!(!matches!(
                     err,
@@ -1302,9 +1285,7 @@ mod tests {
             MockVersionProvider,
         );
         assert_eq!(runtime.version_provider.get_version(), "2.0.0");
-        let mut args = ShimArgs::parse().unwrap();
-        args.skip_infer = false;
-        args.force_update_check = false;
+        let mut args = boundary_args(&AbsoluteSystemPathBuf::cwd().unwrap(), None, None);
         args.remaining_turbo_args = vec!["--help".into()];
         assert!(RepoState::infer(&args.cwd).is_ok());
         assert!(matches!(run_with_args(&runtime, args), ShimResult::Ok(0)));
@@ -1388,7 +1369,7 @@ mod tests {
 
         let runtime = warning_runtime();
         assert!(matches!(
-            run_with_args(&runtime, boundary_args(&root, &[])),
+            run_with_args(&runtime, boundary_args(&root, None, None)),
             ShimResult::Ok(0)
         ));
         let warning = runtime
