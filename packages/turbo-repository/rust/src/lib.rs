@@ -483,13 +483,10 @@ impl Workspace {
         // Every changed resolution file contributes. A semantically unchanged
         // JavaScript lockfile must not hide a native lockfile change.
         let changed: Vec<AnchoredSystemPathBuf> = graph
-            .change_knowledge()
-            .resolution_paths()
+            .resolution_files()
             .iter()
-            .filter_map(|path| {
-                let path = AnchoredSystemPath::new(path).ok()?;
-                changed_files.contains(path).then_some(path.to_owned())
-            })
+            .filter(|file| changed_files.contains(file.path()))
+            .map(|file| file.path().to_owned())
             .collect();
         if changed.is_empty() {
             return LockfileContents::Unchanged;
@@ -556,11 +553,9 @@ impl Workspace {
         let lockfile_contents = if let Some(base) = base {
             Self::get_lockfile_contents(graph, &changed_files, workspace_root, base)
         } else if graph
-            .change_knowledge()
-            .resolution_paths()
+            .resolution_files()
             .iter()
-            .filter_map(|path| AnchoredSystemPath::new(path).ok())
-            .any(|path| changed_files.contains(path))
+            .any(|file| changed_files.contains(file.path()))
         {
             LockfileContents::UnknownChange
         } else {

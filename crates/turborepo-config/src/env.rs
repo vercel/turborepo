@@ -6,6 +6,7 @@ use std::{
 use tracing::warn;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_cache::CacheConfig;
+use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_types::{EnvMode, LogOrder, UIMode};
 
 use crate::{
@@ -302,7 +303,10 @@ impl ResolvedConfigurationOptions for EnvVars {
             login_url_source: None,
             team_slug: self.output_map.get("team_slug").cloned(),
             team_id: self.output_map.get("team_id").cloned(),
-            token: self.output_map.get("token").cloned().map(Into::into),
+            token: self.output_map.get("token").cloned().map(|token| {
+                Credential::from(token)
+                    .with_origin(CredentialOrigin::EnvironmentVariable("TURBO_TOKEN"))
+            }),
             scm_base: self.output_map.get("scm_base").cloned(),
             scm_head: self.output_map.get("scm_head").cloned(),
             concurrency,

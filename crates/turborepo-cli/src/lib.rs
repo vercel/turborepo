@@ -34,8 +34,7 @@ pub mod test_support {
 
 // Re-export daemon types from the new crate location
 pub use turborepo_daemon::{
-    DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, DaemonPackageDiscovery,
-    Paths as DaemonPaths,
+    DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, Paths as DaemonPaths,
 };
 pub use turborepo_query_api::QueryServer;
 

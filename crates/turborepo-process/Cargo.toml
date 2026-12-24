@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Starting, tracking, and stopping child processes, with pseudoterminals and process-tree cleanup."
+
 [dev-dependencies]
 tempfile = { workspace = true }
 test-case = { workspace = true }

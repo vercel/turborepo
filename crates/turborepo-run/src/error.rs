@@ -1,6 +1,5 @@
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_daemon::{DaemonConnectorError, DaemonError};
 use turborepo_engine::{BuilderError, GraphVisualizerError, ValidateError};
 use turborepo_repository::package_graph;
 use turborepo_run_opts::Error as OptsError;
@@ -37,8 +36,6 @@ pub enum Error {
     #[diagnostic(transparent)]
     PackageGraphBuilder(#[from] package_graph::builder::Error),
     #[error(transparent)]
-    DaemonConnector(#[from] DaemonConnectorError),
-    #[error(transparent)]
     Cache(#[from] turborepo_cache::CacheError),
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
@@ -55,8 +52,6 @@ pub enum Error {
     Visitor(#[from] VisitorError),
     #[error(transparent)]
     SignalHandler(#[from] turborepo_signals::listeners::Error),
-    #[error(transparent)]
-    Daemon(#[from] DaemonError),
     #[error(transparent)]
     UI(#[from] turborepo_ui::Error),
     #[error(transparent)]

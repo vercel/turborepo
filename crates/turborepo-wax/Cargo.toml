@@ -10,6 +10,9 @@ license = "MIT"
 keywords = ["glob", "pattern", "regex"]
 categories = ["filesystem"]
 
+[package.metadata]
+concept = "The glob pattern language: parse, match, and walk. A fork kept in this repository."
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

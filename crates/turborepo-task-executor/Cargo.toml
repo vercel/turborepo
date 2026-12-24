@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Running one task: its command, cache check, process, output, and cache save."
+
 [lints]
 workspace = true
 
@@ -23,9 +26,6 @@ turborepo-microfrontends-config = { path = "../turborepo-microfrontends-config" 
 # Cache
 turborepo-cache = { path = "../turborepo-cache" }
 turborepo-run-cache = { path = "../turborepo-run-cache" }
-
-# UI
-turborepo-ui = { path = "../turborepo-ui", features = ["tui"] }
 
 # Command execution
 shell-words = { workspace = true }
@@ -69,3 +69,5 @@ which = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 turborepo-microfrontends = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-style = { workspace = true }

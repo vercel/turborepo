@@ -23,7 +23,6 @@
 mod command;
 mod exec;
 mod managed;
-mod output;
 
 pub use managed::ManagedEnvironment;
 mod visitor;
@@ -36,7 +35,6 @@ pub use exec::{
     CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskErrorCollector,
     TaskExecutor, TaskWarningCollector,
 };
-pub use output::{StdWriter, TaskOutput};
 use turbopath::AbsoluteSystemPathBuf;
 pub use visitor::{
     EngineExecutor, EngineMessage, EngineProvider, TaskCallback, command_invokes_turbo,

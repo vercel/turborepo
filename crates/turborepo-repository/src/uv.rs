@@ -3026,9 +3026,9 @@ fn uv_change_observation(
 ) -> ChangeObservation {
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(PYPROJECT_TOML)
-        .with_resolution_path(UV_LOCK)
-        .with_resolution_path(".python-version")
-        .with_resolution_path("uv.toml")
+        .with_resolution_file(UV_LOCK, RESOLUTION_DOMAIN.clone())
+        .with_resolution_file(".python-version", RESOLUTION_DOMAIN.clone())
+        .with_resolution_file("uv.toml", RESOLUTION_DOMAIN.clone())
         .with_ignore_prefix(".venv")
         .with_ignore_prefix("dist");
     for name in ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"] {
@@ -6504,9 +6504,9 @@ version = "0.1.0"
             uv_change_observation(&root, &["packages/app".to_string()], &ProbeEnv::default());
         let expected = ChangeObservation::new()
             .with_rediscovery_file_name(PYPROJECT_TOML)
-            .with_resolution_path(UV_LOCK)
-            .with_resolution_path(".python-version")
-            .with_resolution_path("uv.toml")
+            .with_resolution_file(UV_LOCK, RESOLUTION_DOMAIN.clone())
+            .with_resolution_file(".python-version", RESOLUTION_DOMAIN.clone())
+            .with_resolution_file("uv.toml", RESOLUTION_DOMAIN.clone())
             .with_ignore_prefix(".venv")
             .with_ignore_prefix("dist");
         let expected = ["", "packages/app"]

@@ -102,7 +102,7 @@ pub trait Resolver: Send + Sync {
     /// and `GOROOT`, the cargo registry and git checkouts. Files below them
     /// are reported per root instead of with
     /// one [`crate::UncertaintyKind::OutsideBase`] record per file (see
-    /// [`crate::Trace::environment_roots`]). Called once, when the tracer is
+    /// `Trace::environment_roots`). Called once, when the tracer is
     /// built. Default: none.
     fn environment_roots(&self) -> Vec<EnvRoot> {
         Vec::new()

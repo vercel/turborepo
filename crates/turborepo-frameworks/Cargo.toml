@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Detects a package's framework and the environment variables that framework implies."
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

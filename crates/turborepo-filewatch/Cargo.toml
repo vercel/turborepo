@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "File events from the operating system, in a consistent order on every platform."
+
 [lints]
 workspace = true
 
@@ -23,23 +26,12 @@ turborepo-scm = { workspace = true }
 walkdir = "2.3.3"
 wax = { workspace = true }
 
-[target."cfg(target_os=\"macos\")".dependencies.fsevent-sys]
-optional = true
-version = "4"
-
-[dependencies.bitflags]
-version = "1.0.4"
-
-[dependencies.libc]
-version = "0.2.4"
+[target.'cfg(target_os = "macos")'.dependencies]
+bitflags = "1.0.4"
+fsevent-sys = "4"
+libc = "0.2.4"
 
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio-scoped = "0.2.0"
 tracing-test = "0.2.4"
-
-[features]
-default = ["macos_fsevent"]
-macos_fsevent = ["fsevent-sys"]
-manual_recursive_watch = []
-watch_ancestors = []

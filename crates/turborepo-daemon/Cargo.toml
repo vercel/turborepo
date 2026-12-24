@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "The background process: its protocol, server, client, and start and stop commands."
+
 [lints]
 workspace = true
 
@@ -38,10 +41,8 @@ turborepo-dirs = { path = "../turborepo-dirs" }
 turborepo-filewatch = { path = "../turborepo-filewatch" }
 turborepo-repository = { path = "../turborepo-repository" }
 turborepo-scm = { workspace = true }
-turborepo-types = { workspace = true }
 
 # Client dependencies
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 miette = { workspace = true, features = ["fancy"] }
 serde_json = { workspace = true }
 

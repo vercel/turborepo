@@ -9,6 +9,9 @@ publish = false
 # `tests/` is a module of it, not a program of its own.
 autotests = false
 
+[package.metadata]
+concept = "The on-disk shard formats of the graph and their composition into one graph."
+
 [lib]
 name = "turborepo_trace_store"
 bench = false

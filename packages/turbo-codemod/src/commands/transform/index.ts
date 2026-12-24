@@ -1,7 +1,7 @@
 import picocolors from "picocolors";
 import { input, select } from "@inquirer/prompts";
 import { logger } from "@turbo/utils";
-import { loadTransformers } from "../../utils/load-transformers";
+import { TRANSFORMS } from "../../utils/load-transformers";
 import { checkGitStatus } from "../../utils/check-git-status";
 import { directoryInfo } from "../../utils/directory-info";
 import { Runner } from "../../runner";
@@ -15,7 +15,7 @@ export async function transform(
   directory: TransformCommandArgument,
   options: TransformCommandOptions
 ) {
-  const transforms = loadTransformers();
+  const transforms = TRANSFORMS;
   if (options.list) {
     logger.log(
       transforms.map((t) => `- ${picocolors.cyan(t.name)}`).join("\n")

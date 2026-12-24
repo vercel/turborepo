@@ -421,7 +421,7 @@ struct BuiltRunServices {
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
 use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
 use turborepo_task_access::TaskAccess;
-use turborepo_turbo_json::{TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
 use crate::{
     Error, ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason,
@@ -501,6 +501,7 @@ pub struct RunBuilder {
     /// The run's parsed repository files, shared by graph construction,
     /// global hashing, and change detection.
     repo_files: RepoFiles,
+    root_config: Option<RootConfig>,
 }
 
 impl RunBuilder {
@@ -524,6 +525,7 @@ impl RunBuilder {
             opts,
             version,
             managed_environment,
+            root_config,
         } = input;
 
         let api_auth = opts.api_auth.clone();
@@ -550,6 +552,7 @@ impl RunBuilder {
             managed_environment,
             affected_tests: None,
             repo_files: RepoFiles::new(),
+            root_config,
         })
     }
 
@@ -1191,8 +1194,9 @@ impl RunBuilder {
         run_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
 
         // The daemon is no longer used for `turbo run`. It provided no measurable
-        // performance benefit and added IPC overhead. The daemon is still used by
-        // `turbo watch` which connects independently.
+        // performance benefit and added IPC overhead. `turbo watch` does not use it
+        // either, because it watches files in process. The daemon remains for the
+        // language server and the `turbo daemon` commands.
         run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
 
         if self.should_initialize_http_client() {
@@ -1554,7 +1558,6 @@ impl RunBuilder {
         micro_frontend_configs: &Option<MicrofrontendsConfigs>,
     ) -> Result<(UnifiedTurboJsonLoader, bool), Error> {
         let root_turbo_json_path = self.opts.repo_opts.root_turbo_json_path.clone();
-        let future_flags = self.opts.future_flags;
         let root_native_tasks = pkg_dep_graph
             .package_task_context(&PackageName::Root)
             .map(|context| context.native_tasks());
@@ -1562,7 +1565,8 @@ impl RunBuilder {
             && root_native_tasks
                 .is_some_and(|tasks| TaskAccess::check_enabled(&self.repo_root, tasks));
 
-        let reader = TurboJsonReader::new(self.repo_root.clone()).with_future_flags(future_flags);
+        let reader =
+            TurboJsonReader::new(self.repo_root.clone()).with_root_config(self.root_config.clone());
 
         // The loader captures topology-stable inputs from the graph — scope
         // directories and root scripts — and reads package configs lazily per
@@ -1598,7 +1602,9 @@ impl RunBuilder {
                     root_turbo_json_path.clone(),
                     root_scripts,
                 )
-            } else if !root_turbo_json_path.exists() &&
+            } else if self.root_config.is_none()
+                && !root_turbo_json_path.exists()
+                &&
             // Infer a turbo.json if allowing no turbo.json is explicitly allowed or if MFE configs are discovered
             (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some())
             {
@@ -3603,6 +3609,7 @@ mod origins_match_tests {
                 opts: affected_opts(repo_root, filters),
                 version: "test",
                 managed_environment: None,
+                root_config: None,
             },
             None,
         )
@@ -3893,6 +3900,7 @@ mod origins_match_tests {
                 opts,
                 version: "test",
                 managed_environment: None,
+                root_config: None,
             },
             None,
         )

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "One function that adds `.turbo` to the repository's `.gitignore`."
+
 [dependencies]
 turbopath = { workspace = true }
 

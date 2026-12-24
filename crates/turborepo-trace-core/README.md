@@ -3,6 +3,13 @@
 The data model, scheduler, file system cache, graph types and outputs shared by the
 `turbo trace` crates (`crates/turborepo-trace*`).
 
+## File-following trace mode (`trace-mode`)
+
+`turbo` builds its graph through `Tracer::analyze`. The file-following traversal
+(`Tracer::trace`, `Trace`, its parallel scheduler, and the five output formats written from a
+`Trace`) lives behind the `trace-mode` cargo feature, which is off by default and enabled only
+by tests and `turborepo-trace-testkit`.
+
 ## Debug switches
 
 `TURBO_TRACE_DEBUG_<NAME>` environment variables switch one rule of the selection off for an

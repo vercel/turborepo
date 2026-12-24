@@ -1,29 +1,32 @@
-import path from "node:path";
-import fs from "fs-extra";
 import type { Transformer } from "../types";
+import addPackageManager from "../transforms/add-package-manager";
+import addPackageNames from "../transforms/add-package-names";
+import cleanGlobs from "../transforms/clean-globs";
+import createTurboConfig from "../transforms/create-turbo-config";
+import migrateDotEnv from "../transforms/migrate-dot-env";
+import migrateEnvVarDependencies from "../transforms/migrate-env-var-dependencies";
+import renameOutputMode from "../transforms/rename-output-mode";
+import renamePipeline from "../transforms/rename-pipeline";
+import setDefaultOutputs from "../transforms/set-default-outputs";
+import stabilizeEnvMode from "../transforms/stabilize-env-mode";
+import stabilizeUi from "../transforms/stabilize-ui";
+import transformEnvLiteralsToWildcards from "../transforms/transform-env-literals-to-wildcards";
+import updateSchemaJsonUrl from "../transforms/update-schema-json-url";
+import updateVersionedSchemaJson from "../transforms/update-versioned-schema-json";
 
-// transforms/ is a sibling when built in dist/
-export const transformerDirectory =
-  process.env.NODE_ENV === "test"
-    ? path.join(__dirname, "../transforms")
-    : path.join(__dirname, "./transforms");
-
-export function loadTransformers(): Array<Transformer> {
-  const transformerFiles = fs.readdirSync(transformerDirectory);
-  return transformerFiles
-    .map((transformerFilename) => {
-      const transformerPath = path.join(
-        transformerDirectory,
-        transformerFilename
-      );
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires -- dynamic import
-        const transform = require(transformerPath) as { default: Transformer };
-        return transform.default;
-      } catch (e) {
-        // we ignore this error because it's likely that the file is not a transformer (README, etc)
-        return undefined;
-      }
-    })
-    .filter(Boolean) as Array<Transformer>;
-}
+export const TRANSFORMS: Array<Transformer> = [
+  addPackageManager,
+  addPackageNames,
+  cleanGlobs,
+  createTurboConfig,
+  migrateDotEnv,
+  migrateEnvVarDependencies,
+  renameOutputMode,
+  renamePipeline,
+  setDefaultOutputs,
+  stabilizeEnvMode,
+  stabilizeUi,
+  transformEnvLiteralsToWildcards,
+  updateSchemaJsonUrl,
+  updateVersionedSchemaJson
+];

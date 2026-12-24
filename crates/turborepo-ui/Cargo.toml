@@ -5,6 +5,10 @@ edition = { workspace = true }
 license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "How a run's output reaches the screen and the log files, from the stream sink and per-resource colors to the terminal UI."
+
 [dev-dependencies]
 anyhow = { workspace = true }
 serial_test = "3.0"

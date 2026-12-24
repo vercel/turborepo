@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task-aware caching for Turborepo runs"
 
+[package.metadata]
+concept = "What a task saves to the cache and how a cache hit is replayed."
+
 [lints]
 workspace = true
 
@@ -25,7 +28,7 @@ turborepo-style = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-types = { workspace = true }
-turborepo-ui = { workspace = true, features = ["tui"] }
+turborepo-ui = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::{LogEvent, Logger, OutputChannel};
+use crate::{CacheResult, LogEvent, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult};
 
 /// Whether task output is streamed immediately or buffered for atomic flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,12 +142,58 @@ impl TaskHandle {
         }
     }
 
-    /// Complete this task, flushing any buffered output.
+    /// Report that the task's command started to every sink.
+    ///
+    /// Dispatched immediately, never through the grouped buffer, so sinks
+    /// such as the terminal UI mark the task as running while its process
+    /// runs.
+    pub fn started(&self, output_logs: OutputLogs) {
+        self.layer.logger.task_event(&TaskEvent::Started {
+            task: self.task_id.clone(),
+            output_logs,
+        });
+    }
+
+    /// Offer this task's stdin handle to the sinks.
+    ///
+    /// Returns `None` when a sink kept the handle, or `Some(stdin)` when no
+    /// sink wanted it so the caller can hold it open for the life of the task.
+    pub fn offer_stdin(
+        &self,
+        stdin: Box<dyn std::io::Write + Send>,
+    ) -> Option<Box<dyn std::io::Write + Send>> {
+        self.layer.logger.offer_stdin(&self.task_id, stdin)
+    }
+
+    /// Report the task's cache outcome to every sink.
+    ///
+    /// Dispatched to the sinks immediately, never through the grouped
+    /// buffer: a cache status describes a decision that has already
+    /// happened, and holding it back until the task ends would show the user
+    /// the reason for a hit only after its output.
+    pub fn cache_status(
+        &self,
+        status: impl Into<String>,
+        result: CacheResult,
+        output_logs: OutputLogs,
+    ) {
+        self.layer.logger.task_event(&TaskEvent::CacheStatus {
+            task: self.task_id.clone(),
+            status: status.into(),
+            result,
+            output_logs,
+        });
+    }
+
+    /// Complete this task, flushing any buffered output and reporting the
+    /// terminal result to every sink.
     ///
     /// In grouped mode, acquires the flush lock to prevent interleaving
     /// with other tasks, then replays all buffered events and output
-    /// through the logger bracketed by `begin/end_task_group` calls.
-    pub fn finish(self, is_error: bool) {
+    /// through the logger bracketed by `begin/end_task_group` calls before
+    /// emitting [`TaskEvent::Finished`].
+    pub fn finish(self, result: TaskResult) {
+        let is_error = matches!(result, TaskResult::Failure);
         if let Some(buffer) = self.buffer
             && !buffer.is_empty()
         {
@@ -176,6 +222,11 @@ impl TaskHandle {
                 .logger
                 .end_task_group(&self.display_label, is_error);
         }
+
+        self.layer.logger.task_event(&TaskEvent::Finished {
+            task: self.task_id,
+            result,
+        });
     }
 
     /// Create a writer that forwards to [`task_output`](Self::task_output).
@@ -222,6 +273,7 @@ mod tests {
     /// Test sink that records all calls for assertions.
     struct RecordingSink {
         events: Mutex<Vec<LogEvent>>,
+        task_events: Mutex<Vec<TaskEvent>>,
         output_chunks: Mutex<Vec<(String, OutputChannel, Vec<u8>)>>,
         group_begins: Mutex<Vec<(String, bool)>>,
         group_ends: Mutex<Vec<(String, bool)>>,
@@ -231,6 +283,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 events: Mutex::new(Vec::new()),
+                task_events: Mutex::new(Vec::new()),
                 output_chunks: Mutex::new(Vec::new()),
                 group_begins: Mutex::new(Vec::new()),
                 group_ends: Mutex::new(Vec::new()),
@@ -248,6 +301,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task.to_string(), channel, bytes.to_vec()));
+        }
+
+        fn task_event(&self, event: &TaskEvent) {
+            self.task_events.lock().unwrap().push(event.clone());
         }
 
         fn begin_task_group(&self, task: &str, is_error: bool) {
@@ -287,11 +344,18 @@ mod tests {
         handle.task_output(OutputChannel::Stdout, b"hello\n");
         assert_eq!(sink.output_chunks.lock().unwrap().len(), 1);
 
-        handle.finish(false);
+        handle.finish(TaskResult::Success);
 
         // No group markers in passthrough
         assert!(sink.group_begins.lock().unwrap().is_empty());
         assert!(sink.group_ends.lock().unwrap().is_empty());
+        assert_eq!(
+            *sink.task_events.lock().unwrap(),
+            vec![TaskEvent::Finished {
+                task: "web#build".to_string(),
+                result: TaskResult::Success,
+            }]
+        );
     }
 
     #[test]
@@ -307,7 +371,7 @@ mod tests {
         assert!(sink.events.lock().unwrap().is_empty());
         assert!(sink.output_chunks.lock().unwrap().is_empty());
 
-        handle.finish(false);
+        handle.finish(TaskResult::Success);
 
         // Now everything flushed
         assert_eq!(sink.events.lock().unwrap().len(), 1);
@@ -324,12 +388,220 @@ mod tests {
     }
 
     #[test]
+    fn cache_status_skips_the_grouped_buffer() {
+        let (sink, layer) = setup(GroupingMode::Grouped);
+        let mut handle = layer.task("web#build");
+
+        handle.task_output(OutputChannel::Stdout, b"building...\n");
+        handle.cache_status(
+            "cache hit, replaying logs",
+            CacheResult::Hit,
+            OutputLogs::Full,
+        );
+
+        // The status reaches the sink before the task's output does, so a
+        // grouped run does not report a cache hit only once it finished.
+        {
+            let task_events = sink.task_events.lock().unwrap();
+            assert_eq!(task_events.len(), 1);
+            assert_eq!(
+                task_events[0],
+                TaskEvent::CacheStatus {
+                    task: "web#build".to_string(),
+                    status: "cache hit, replaying logs".to_string(),
+                    result: CacheResult::Hit,
+                    output_logs: OutputLogs::Full,
+                }
+            );
+            assert!(sink.output_chunks.lock().unwrap().is_empty());
+        }
+
+        handle.finish(TaskResult::CacheHit);
+        assert_eq!(sink.output_chunks.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cache_status_uses_the_task_output_identifier() {
+        let (sink, layer) = setup(GroupingMode::Passthrough);
+        let handle = layer.task_with_label("web#build", "web:build");
+
+        handle.cache_status(
+            "cache miss, executing abc123",
+            CacheResult::Miss,
+            OutputLogs::HashOnly,
+        );
+
+        let task_events = sink.task_events.lock().unwrap();
+        assert!(matches!(
+            &task_events[0],
+            TaskEvent::CacheStatus { task, result, output_logs, .. }
+                if task == "web#build"
+                    && *result == CacheResult::Miss
+                    && *output_logs == OutputLogs::HashOnly
+        ));
+    }
+
+    #[test]
+    fn started_skips_the_grouped_buffer_and_uses_task_id() {
+        let (sink, layer) = setup(GroupingMode::Grouped);
+        let mut handle = layer.task_with_label("web#build", "web:build");
+
+        handle.task_output(OutputChannel::Stdout, b"status\n");
+        handle.started(OutputLogs::ErrorsOnly);
+
+        {
+            let task_events = sink.task_events.lock().unwrap();
+            assert_eq!(
+                *task_events,
+                vec![TaskEvent::Started {
+                    task: "web#build".to_string(),
+                    output_logs: OutputLogs::ErrorsOnly,
+                }]
+            );
+            assert!(sink.output_chunks.lock().unwrap().is_empty());
+        }
+
+        handle.finish(TaskResult::Success);
+        assert_eq!(sink.output_chunks.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finish_flushes_grouped_output_before_finished_event() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Call {
+            TaskEvent(TaskEvent),
+            BeginGroup(String, bool),
+            Log(String),
+            Output(String, Vec<u8>),
+            EndGroup(String, bool),
+        }
+
+        struct TraceSink(Mutex<Vec<Call>>);
+        impl LogSink for TraceSink {
+            fn emit(&self, event: &LogEvent) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(Call::Log(event.message().to_string()));
+            }
+            fn task_output(&self, task: &str, _channel: OutputChannel, bytes: &[u8]) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(Call::Output(task.to_string(), bytes.to_vec()));
+            }
+            fn task_event(&self, event: &TaskEvent) {
+                self.0.lock().unwrap().push(Call::TaskEvent(event.clone()));
+            }
+            fn begin_task_group(&self, task: &str, is_error: bool) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(Call::BeginGroup(task.to_string(), is_error));
+            }
+            fn end_task_group(&self, task: &str, is_error: bool) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(Call::EndGroup(task.to_string(), is_error));
+            }
+        }
+
+        let sink = Arc::new(TraceSink(Mutex::new(Vec::new())));
+        let logger = Arc::new(Logger::new(vec![Box::new(sink.clone())]));
+        let layer = GroupingLayer::new(logger, GroupingMode::Grouped);
+
+        let mut handle = layer.task_with_label("web#build", "web:build");
+        handle.started(OutputLogs::Full);
+        handle.task_output(OutputChannel::Stdout, b"hello\n");
+        handle.emit(make_event("warn"));
+        handle.finish(TaskResult::Failure);
+
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![
+                Call::TaskEvent(TaskEvent::Started {
+                    task: "web#build".to_string(),
+                    output_logs: OutputLogs::Full,
+                }),
+                Call::BeginGroup("web:build".to_string(), true),
+                Call::Output("web#build".to_string(), b"hello\n".to_vec()),
+                Call::Log("warn".to_string()),
+                Call::EndGroup("web:build".to_string(), true),
+                Call::TaskEvent(TaskEvent::Finished {
+                    task: "web#build".to_string(),
+                    result: TaskResult::Failure,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn offer_stdin_uses_task_id_and_returns_unclaimed_handle() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropTracked(Arc<AtomicBool>);
+        impl std::io::Write for DropTracked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for DropTracked {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Unclaimed stdin comes back alive.
+        let (_sink, layer) = setup(GroupingMode::Passthrough);
+        let handle = layer.task_with_label("web#dev", "web:dev");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let returned = handle
+            .offer_stdin(Box::new(DropTracked(dropped.clone())))
+            .expect("unclaimed stdin must be returned");
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(returned);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // Claimed stdin records the canonical task_id, not the display label.
+        struct ClaimSink(Mutex<Option<(String, Box<dyn std::io::Write + Send>)>>);
+        impl LogSink for ClaimSink {
+            fn emit(&self, _event: &LogEvent) {}
+            fn offer_stdin(
+                &self,
+                task: &str,
+                stdin: Box<dyn std::io::Write + Send>,
+            ) -> Option<Box<dyn std::io::Write + Send>> {
+                *self.0.lock().unwrap() = Some((task.to_string(), stdin));
+                None
+            }
+        }
+
+        let claim = Arc::new(ClaimSink(Mutex::new(None)));
+        let logger = Arc::new(Logger::new(vec![Box::new(claim.clone())]));
+        let layer = GroupingLayer::new(logger, GroupingMode::Passthrough);
+        let handle = layer.task_with_label("web#dev", "web:dev");
+        let dropped = Arc::new(AtomicBool::new(false));
+        assert!(
+            handle
+                .offer_stdin(Box::new(DropTracked(dropped.clone())))
+                .is_none()
+        );
+        assert!(!dropped.load(Ordering::SeqCst));
+        let stored = claim.0.lock().unwrap();
+        assert_eq!(stored.as_ref().unwrap().0, "web#dev");
+    }
+
+    #[test]
     fn grouped_error_task_passes_is_error() {
         let (sink, layer) = setup(GroupingMode::Grouped);
         let mut handle = layer.task("web#build");
 
         handle.task_output(OutputChannel::Stdout, b"fail\n");
-        handle.finish(true);
+        handle.finish(TaskResult::Failure);
 
         let begins = sink.group_begins.lock().unwrap();
         assert!(begins[0].1);
@@ -339,15 +611,22 @@ mod tests {
     }
 
     #[test]
-    fn grouped_empty_buffer_skips_group_markers() {
+    fn grouped_empty_buffer_skips_group_markers_and_still_finishes() {
         let (sink, layer) = setup(GroupingMode::Grouped);
         let handle = layer.task("web#build");
 
         // Finish without emitting anything
-        handle.finish(false);
+        handle.finish(TaskResult::CacheHit);
 
         assert!(sink.group_begins.lock().unwrap().is_empty());
         assert!(sink.group_ends.lock().unwrap().is_empty());
+        assert_eq!(
+            *sink.task_events.lock().unwrap(),
+            vec![TaskEvent::Finished {
+                task: "web#build".to_string(),
+                result: TaskResult::CacheHit,
+            }]
+        );
     }
 
     #[test]
@@ -359,7 +638,7 @@ mod tests {
         handle.emit(make_event("mid-stream warning"));
         handle.task_output(OutputChannel::Stdout, b"B");
 
-        handle.finish(false);
+        handle.finish(TaskResult::Success);
 
         let chunks = sink.output_chunks.lock().unwrap();
         assert_eq!(chunks[0].2, b"A");
@@ -414,8 +693,8 @@ mod tests {
         h2.task_output(OutputChannel::Stdout, b"b-output");
 
         // Finish sequentially to verify lock serialization
-        h1.finish(false);
-        h2.finish(false);
+        h1.finish(TaskResult::Success);
+        h2.finish(TaskResult::Success);
 
         let log = sink.log.lock().unwrap();
         assert_eq!(log.len(), 4);

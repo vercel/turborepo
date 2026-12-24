@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Parses `microfrontends.json`, the part Turborepo needs to run a local proxy."
+
 [dependencies]
 biome_deserialize = { workspace = true }
 biome_deserialize_macros = { workspace = true }

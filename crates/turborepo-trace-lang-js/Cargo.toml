@@ -6,6 +6,9 @@ license = "MIT"
 description = "Js language plugin for `turbo trace`"
 publish = false
 
+[package.metadata]
+concept = "JavaScript and TypeScript for the tracer: lexing, static evaluation, and module resolution."
+
 [dependencies]
 dashmap = { workspace = true }
 memchr = { workspace = true }
@@ -32,6 +35,7 @@ oxc_syntax = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 turborepo-trace-testkit = { workspace = true }
 
 [lints]

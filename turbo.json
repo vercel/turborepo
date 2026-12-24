@@ -97,10 +97,24 @@
       "command": ["cargo", "lint"],
       "tags": ["ci", "ci:cpus:16"]
     },
-    // Preserve the all-features coverage of cargo-deny-action.
+    // Preserve the all-features coverage of cargo-deny-action. Hide the
+    // inclusion graphs so each duplicate-version warning stays one line.
     "turborepo-crates#check:licenses": {
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/deny.toml"],
-      "command": ["cargo", "deny", "--all-features", "check", "licenses"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/deny.toml",
+        "$TURBO_ROOT$/Cargo.lock"
+      ],
+      "command": [
+        "cargo",
+        "deny",
+        "--all-features",
+        "check",
+        "bans",
+        "licenses",
+        "sources",
+        "--hide-inclusion-graph"
+      ],
       "tags": ["ci"]
     },
 

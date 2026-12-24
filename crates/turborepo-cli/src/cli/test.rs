@@ -16,7 +16,7 @@ use crate::{
     invocation::Invocation,
 };
 
-fn parse_args<I, S>(args: I) -> Result<Args, String>
+fn parse_args<I, S>(args: I) -> Result<Args, super::ParseError>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
@@ -357,7 +357,9 @@ fn verbose_is_setup_only_and_points_other_commands_at_verbosity() {
     ] {
         let error = parse_args(words.iter().copied()).unwrap_err();
         assert!(
-            error.contains("The --verbose flag is not supported. Please use --verbosity instead."),
+            error
+                .to_string()
+                .contains("The --verbose flag is not supported. Please use --verbosity instead."),
             "{words:?}: {error}"
         );
     }
@@ -424,7 +426,10 @@ fn setup_explicit_conflicts_are_order_independent() {
     ] {
         for flags in [[a, b], [b, a]] {
             let error = parse_args(["turbo", "setup", flags[0], flags[1]]).unwrap_err();
-            assert!(error.contains("cannot be used"), "{flags:?}: {error}");
+            assert!(
+                error.to_string().contains("cannot be used"),
+                "{flags:?}: {error}"
+            );
         }
     }
 }
@@ -602,7 +607,7 @@ fn exec_rejects_missing_programs_and_turbo_controls() {
         ),
     ] {
         let error = parse_args(["turbo", "exec"].into_iter().chain(tail.clone())).unwrap_err();
-        assert!(error.contains(expected), "{tail:?}: {error}");
+        assert!(error.to_string().contains(expected), "{tail:?}: {error}");
     }
     for tail in [
         // No setup, installation, or lock controls.
@@ -1770,7 +1775,7 @@ fn test_parse_watch(args: &[&str], expected: Args) {
 fn test_parse_run_failures(args: &[&str], expected: &str) {
     assert_matches!(
         parse_args(args),
-        Err(err) if err.contains(expected)
+        Err(err) if err.to_string().contains(expected)
     );
 }
 
@@ -2684,7 +2689,7 @@ fn test_set_single_package() {
 fn test_no_run_args_outside_of_run(args: &[&str]) {
     let os_args = args.iter().map(|s| OsString::from(*s)).collect();
     let err = Args::parse_args(os_args).unwrap_err();
-    assert_snapshot!(args.join("-").as_str(), err);
+    assert_snapshot!(args.join("-").as_str(), err.to_string());
 }
 
 #[test_case::test_case(&["turbo", "--filter=foo", "run", "build"], false; "execution args")]
@@ -2698,7 +2703,7 @@ fn test_no_run_args_before_run(args: &[&str], is_okay: bool) {
         cli.unwrap();
     } else {
         let err = cli.unwrap_err();
-        assert_snapshot!(args.join("-").as_str(), err);
+        assert_snapshot!(args.join("-").as_str(), err.to_string());
     }
 }
 
@@ -2711,7 +2716,7 @@ fn test_no_run_args_before_boundaries(args: &[&str], is_okay: bool) {
         cli.unwrap();
     } else {
         let err = cli.unwrap_err();
-        assert_snapshot!(args.join("-").as_str(), err);
+        assert_snapshot!(args.join("-").as_str(), err.to_string());
     }
 }
 
@@ -2727,7 +2732,7 @@ fn test_boundaries(args: &[&str], is_okay: bool) {
         cli.unwrap();
     } else {
         let err = cli.unwrap_err();
-        assert_snapshot!(args.join("-").as_str(), err);
+        assert_snapshot!(args.join("-").as_str(), err.to_string());
     }
 }
 
@@ -2914,20 +2919,22 @@ fn duplicate_flag_diagnostic_renders_only_the_duplicated_flag_names() {
         "--concurrency=second-concurrency-value",
         "--",
         "--forwarded-token-value",
+        "--concurrency=forwarded-concurrency-value",
     ]
     .into_iter()
     .map(OsString::from)
     .collect();
 
-    let error = super::args::duplicate_argument(
-        &argv,
-        "error: the argument '--concurrency' cannot be used multiple times",
-    )
-    .expect("argv repeats --concurrency");
+    let error = super::args::duplicate_argument(&argv, "--concurrency")
+        .expect("argv repeats --concurrency");
     let rendered = format!("{:?}", miette::Report::new(error));
 
     assert!(
         rendered.contains("--concurrency --concurrency"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("--concurrency --concurrency --concurrency"),
         "{rendered}"
     );
     assert!(rendered.contains("first flag declared here"), "{rendered}");
@@ -2941,7 +2948,155 @@ fn duplicate_flag_diagnostic_renders_only_the_duplicated_flag_names() {
         "first-concurrency-value",
         "second-concurrency-value",
         "forwarded-token-value",
+        "forwarded-concurrency-value",
     ] {
         assert!(!rendered.contains(value), "{value} leaked into {rendered}");
+    }
+}
+
+#[test]
+fn parse_failures_are_typed_and_keep_their_messages() {
+    assert_eq!(
+        parse_args(["turbo", "--concurrency=1", "--concurrency=2", "build"]).unwrap_err(),
+        super::ParseError::DuplicateFlag {
+            flag: "--concurrency".into()
+        }
+    );
+    assert_eq!(
+        parse_args(["turbo", "build", "--preflight=true"]).unwrap_err(),
+        super::ParseError::UnexpectedSwitchValue {
+            switch: "--preflight".into()
+        }
+    );
+    assert_eq!(
+        parse_args(["turbo", "setup", "--plan=true"]).unwrap_err(),
+        super::ParseError::UnexpectedSwitchValue {
+            switch: "--plan".into()
+        }
+    );
+    assert_eq!(
+        parse_args(["turbo", "build", "--verbose"]).unwrap_err(),
+        super::ParseError::VerboseOutsideSetup
+    );
+    assert_eq!(
+        parse_args(["turbo", "exec", "--", ""]).unwrap_err(),
+        super::ParseError::ExecRequiresCommand
+    );
+    assert_matches!(
+        parse_args(["turbo", "build", "--bad-flag"]).unwrap_err(),
+        super::ParseError::Usage(message) if message.contains("unexpected argument '--bad-flag' found")
+    );
+}
+
+#[test]
+fn every_flag_that_collects_values_may_be_given_twice() {
+    let mut checked = 0;
+    super::flag_names::each_flag(&mut |path, flag| {
+        if !flag.repeatable && !flag.flag.variadic {
+            return;
+        }
+        for long in flag.flag.longs {
+            let switch = format!("--{long}");
+            let words = ["turbo"].into_iter().chain(path.iter().copied()).chain([
+                switch.as_str(),
+                "a=b",
+                switch.as_str(),
+                "b=c",
+            ]);
+            assert!(
+                parse_args(words).is_ok(),
+                "turbo {path:?}: {switch} refused a second time"
+            );
+            checked += 1;
+        }
+    });
+    assert!(checked >= 8, "the walk found {checked} list flags");
+}
+
+#[test]
+fn a_switch_refuses_a_value_wherever_it_is_declared() {
+    for words in [
+        vec!["turbo", "--color=true", "build"],
+        vec!["turbo", "--no-color=false", "build"],
+        vec!["turbo", "--preflight=true", "build"],
+        vec!["turbo", "--skip-infer=true", "build"],
+        vec!["turbo", "--no-update-notifier=false", "build"],
+        vec!["turbo", "setup", "--plan=true"],
+        vec!["turbo", "setup", "--verbose=true"],
+    ] {
+        assert!(
+            matches!(
+                parse_args(words.iter().copied()).unwrap_err(),
+                super::ParseError::UnexpectedSwitchValue { .. }
+            ),
+            "{words:?}"
+        );
+    }
+    // A flag that reads a value keeps reading it.
+    for words in [
+        vec!["turbo", "run", "build", "--force=false"],
+        vec!["turbo", "run", "build", "--framework-inference=false"],
+        vec!["turbo", "setup", "--plan"],
+    ] {
+        assert!(parse_args(words.iter().copied()).is_ok(), "{words:?}");
+    }
+}
+
+#[test]
+fn the_config_word_asks_for_configuration_only_when_the_run_configures() {
+    for words in [
+        vec!["turbo", "--cache=local:w", "config"],
+        vec!["turbo", "--cache-dir=.turbo", "config"],
+        vec!["turbo", "--concurrency=5", "config"],
+        vec!["turbo", "--daemon", "config"],
+        vec!["turbo", "--env-mode=loose", "config"],
+        vec!["turbo", "--force", "config"],
+        vec!["turbo", "--log-order=stream", "config"],
+        vec!["turbo", "--no-daemon", "config"],
+        vec!["turbo", "--remote-cache-read-only", "config"],
+        vec!["turbo", "--remote-only", "config"],
+        vec!["turbo", "--summarize", "config"],
+    ] {
+        assert_eq!(
+            parse_args(words.iter().copied()).unwrap().command,
+            Some(Command::Config),
+            "{words:?}"
+        );
+    }
+    // A run flag that selects tasks leaves `config` the task name it is.
+    for words in [
+        vec!["turbo", "build", "config"],
+        vec!["turbo", "build", "--filter", "web", "config"],
+        vec!["turbo", "build", "--dry=json", "config"],
+        vec!["turbo", "build", "--parallel", "config"],
+    ] {
+        assert!(
+            matches!(
+                parse_args(words.iter().copied()).unwrap().command,
+                Some(Command::Run { execution_args: ExecutionArgs { ref tasks, .. }, .. })
+                    if tasks == &["build", "config"]
+            ),
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn a_forwarded_switch_keeps_its_value() {
+    for (words, forwarded) in [
+        (vec!["test", "--", "--color=always"], vec!["--color=always"]),
+        (vec!["test", "--", "--color=true"], vec!["--color=true"]),
+        (
+            vec!["run", "test", "--", "--skip-infer=true"],
+            vec!["--skip-infer=true"],
+        ),
+        (
+            vec!["test", "--", "--parallel", "--no-daemon=true"],
+            vec!["--parallel", "--no-daemon=true"],
+        ),
+    ] {
+        let args = parse_args(["turbo"].into_iter().chain(words.iter().copied())).unwrap();
+        let execution_args = args.execution_args().expect("run arguments");
+        assert_eq!(execution_args.pass_through_args, forwarded, "{words:?}");
     }
 }

@@ -203,7 +203,6 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             assert!(
                 task.restore_outputs(
                     &mut handle,
-                    None,
                     &PackageTaskEventBuilder::new(NAMES[index], "build")
                 )
                 .await
@@ -237,7 +236,6 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
                 assert!(
                     task.restore_outputs(
                         &mut handle,
-                        None,
                         &PackageTaskEventBuilder::new(NAMES[index], "build")
                     )
                     .await
@@ -437,7 +435,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         std::fs::remove_file(&notes).unwrap();
         let (sink, mut handle) = recording_task_handle();
         assert!(
-            task.restore_outputs(&mut handle, None, &telemetry)
+            task.restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap()
                 .is_some()
@@ -465,7 +463,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         std::fs::remove_file(&paths[0]).unwrap();
         let (_, mut handle) = recording_task_handle();
         assert!(
-            task.restore_outputs(&mut handle, None, &telemetry)
+            task.restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap()
                 .is_some()
@@ -672,7 +670,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     let (sink, mut handle) = recording_task_handle();
     assert!(
         task_a
-            .restore_outputs(&mut handle, None, &telemetry)
+            .restore_outputs(&mut handle, &telemetry)
             .await
             .unwrap()
             .is_some()
@@ -691,7 +689,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     let (sink, mut handle) = recording_task_handle();
     assert!(
         task_a
-            .restore_outputs(&mut handle, None, &telemetry)
+            .restore_outputs(&mut handle, &telemetry)
             .await
             .unwrap()
             .is_some()
@@ -724,7 +722,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     ] {
         let (sink, mut handle) = recording_task_handle();
         assert!(
-            task.restore_outputs(&mut handle, None, &telemetry)
+            task.restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap()
                 .is_some()
@@ -822,7 +820,7 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     let (_, mut handle) = recording_task_handle();
     assert!(
         root_task
-            .restore_outputs(&mut handle, None, &telemetry)
+            .restore_outputs(&mut handle, &telemetry)
             .await
             .unwrap()
             .is_some()
@@ -866,7 +864,7 @@ async fn scoped_errors_only_logs_remain_isolated_without_caching() {
         writer.flush().unwrap();
         drop(writer);
         let (sink, mut handle) = recording_task_handle();
-        task.on_error(&mut handle, None).unwrap();
+        task.on_error(&mut handle).unwrap();
         assert!(sink.output_string().contains(&format!("error from {name}")));
         assert!(task.exists().await.unwrap().is_none());
     }

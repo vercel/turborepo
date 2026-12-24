@@ -1,8 +1,10 @@
+import os from "node:os";
 import path from "node:path";
+import execa from "execa";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
 import type { PackageJson } from "@turbo/utils";
-import { describe, it, expect, jest } from "@jest/globals";
+import { beforeEach, describe, it, expect, jest } from "@jest/globals";
 import { Logger } from "../src/logger";
 import { MANAGERS } from "../src/managers";
 import {
@@ -25,6 +27,24 @@ type PackageJsonWithDevEngines = PackageJson & {
     [key: string]: unknown;
   };
 };
+
+function makeWorkspace(files: Record<string, unknown>): string {
+  const workspaceRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "turbo-workspaces-managers-")
+  );
+
+  for (const [filePath, content] of Object.entries(files)) {
+    const absolutePath = path.join(workspaceRoot, filePath);
+    fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+    if (typeof content === "string") {
+      fs.writeFileSync(absolutePath, content);
+    } else {
+      fs.writeJsonSync(absolutePath, content);
+    }
+  }
+
+  return workspaceRoot;
+}
 
 describe("managers", () => {
   const { useFixture } = setupTestFixtures({
@@ -486,5 +506,76 @@ describe("managers", () => {
         }
       }
     );
+  });
+
+  describe("convertLock from bun to yarn", () => {
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    const bunWorkspace = (lockfile: "bun.lock" | "bun.lockb") =>
+      makeWorkspace({
+        "package.json": {
+          name: "bun-project",
+          packageManager: "bun@1.2.0",
+          workspaces: ["packages/*"]
+        },
+        [lockfile]: ""
+      });
+
+    const convertLock = async (root: string) => {
+      const project = await MANAGERS.bun.read({ workspaceRoot: root });
+      await MANAGERS.yarn.convertLock({
+        project,
+        to: { name: "yarn", version: "1.22.19" },
+        logger: new Logger({ interactive: false }),
+        options: { interactive: false }
+      });
+    };
+
+    it("drops a text bun.lock without running the binary converter", async () => {
+      jest.mocked(execa).mockResolvedValue({ stdout: "" } as never);
+      const root = bunWorkspace("bun.lock");
+
+      await convertLock(root);
+
+      expect(execa).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(root, "bun.lock"))).toEqual(false);
+      expect(fs.existsSync(path.join(root, "yarn.lock"))).toEqual(false);
+    });
+
+    it("keeps everything on a dry run", async () => {
+      const root = bunWorkspace("bun.lock");
+      const project = await MANAGERS.bun.read({ workspaceRoot: root });
+
+      await MANAGERS.yarn.convertLock({
+        project,
+        to: { name: "yarn", version: "1.22.19" },
+        logger: new Logger({ interactive: false }),
+        options: { interactive: false, dry: true }
+      });
+
+      expect(execa).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(root, "bun.lock"))).toEqual(true);
+    });
+
+    it("converts a binary bun.lockb into yarn.lock", async () => {
+      jest
+        .mocked(execa)
+        .mockResolvedValue({ stdout: "# yarn lockfile v1\n" } as never);
+      const root = bunWorkspace("bun.lockb");
+
+      await convertLock(root);
+
+      expect(execa).toHaveBeenCalledWith(
+        "bun",
+        ["bun.lockb"],
+        expect.objectContaining({ cwd: root })
+      );
+      expect(fs.readFileSync(path.join(root, "yarn.lock"), "utf8")).toEqual(
+        "# yarn lockfile v1\n"
+      );
+      expect(fs.existsSync(path.join(root, "bun.lockb"))).toEqual(false);
+    });
   });
 });

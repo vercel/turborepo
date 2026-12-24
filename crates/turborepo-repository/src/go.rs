@@ -2027,14 +2027,16 @@ fn go_change_observation(
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(GO_WORK)
         .with_rediscovery_file_name(GO_MOD)
-        .with_resolution_path(GO_WORK_SUM);
+        .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone());
     for module in modules {
         let manifest = AnchoredSystemPathBuf::new(repo_root, &module.manifest_path)?;
         let directory = manifest.parent().ok_or_else(|| Error::MissingGoMod {
             path: module.manifest_path.to_string(),
         })?;
-        observation = observation
-            .with_resolution_path(directory.join_component(GO_SUM).to_unix().to_string());
+        observation = observation.with_resolution_file(
+            directory.join_component(GO_SUM).to_unix().to_string(),
+            RESOLUTION_DOMAIN.clone(),
+        );
     }
     for prefix in cache_prefixes {
         observation = observation.with_ignore_prefix(prefix.clone());
@@ -4837,8 +4839,8 @@ mod tests {
             ChangeObservation::new()
                 .with_rediscovery_file_name(GO_WORK)
                 .with_rediscovery_file_name(GO_MOD)
-                .with_resolution_path(GO_WORK_SUM)
-                .with_resolution_path("apps/api/go.sum")
+                .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
+                .with_resolution_file("apps/api/go.sum", RESOLUTION_DOMAIN.clone())
                 .with_ignore_prefix(".cache/go-build")
         );
     }
@@ -5294,9 +5296,9 @@ mod tests {
             &ChangeObservation::new()
                 .with_rediscovery_file_name(GO_WORK)
                 .with_rediscovery_file_name(GO_MOD)
-                .with_resolution_path(GO_WORK_SUM)
-                .with_resolution_path("apps/api/go.sum")
-                .with_resolution_path("packages/lib/go.sum")
+                .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
+                .with_resolution_file("apps/api/go.sum", RESOLUTION_DOMAIN.clone())
+                .with_resolution_file("packages/lib/go.sum", RESOLUTION_DOMAIN.clone())
                 .with_ignore_prefix(".cache/go-build")
                 .with_ignore_prefix(".cache/go-mod")
         );
@@ -5654,7 +5656,7 @@ mod tests {
                 ChangeObservation::new()
                     .with_rediscovery_file_name(GO_WORK)
                     .with_rediscovery_file_name(GO_MOD)
-                    .with_resolution_path(GO_WORK_SUM)
+                    .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
                     .with_ignore_prefix(".cache/build")
                     .with_ignore_prefix(".cache/mod")
             ]
@@ -5714,8 +5716,8 @@ mod tests {
                 ChangeObservation::new()
                     .with_rediscovery_file_name(GO_WORK)
                     .with_rediscovery_file_name(GO_MOD)
-                    .with_resolution_path(GO_WORK_SUM)
-                    .with_resolution_path("apps/api/go.sum")
+                    .with_resolution_file(GO_WORK_SUM, RESOLUTION_DOMAIN.clone())
+                    .with_resolution_file("apps/api/go.sum", RESOLUTION_DOMAIN.clone())
                     .with_ignore_prefix(".cache/build")
                     .with_ignore_prefix(".cache/mod")
             ]

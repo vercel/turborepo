@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Package-level change detection for Turborepo repositories"
 
+[package.metadata]
+concept = "Turns file events into \"this package changed\"."
+
 [lints]
 workspace = true
 
