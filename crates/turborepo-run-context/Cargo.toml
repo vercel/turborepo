@@ -12,7 +12,6 @@ concept = "The discovered repository that a run and a query both read."
 workspace = true
 
 [dependencies]
-serde = { workspace = true, features = ["derive"] }
 turbopath = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { workspace = true }

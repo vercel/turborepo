@@ -905,10 +905,6 @@ impl Run {
             .ok_or(Error::MissingRootWorkspace)?;
 
         let hash_inputs = self.hash_inputs().await?;
-        // `hash_inputs` waits for the untracked-file scan, so the index the
-        // visitor needs is already resolved; this call reuses that result.
-        let repo_index_arc = self.services.repo_index.get().await;
-        let repo_index = repo_index_arc.as_ref().as_ref();
 
         if let Some(tools) = &self.execution.managed_environment {
             tools.revalidate().map_err(Error::ManagedTools)?;
@@ -959,7 +955,6 @@ impl Run {
             &self.execution.env_at_execution_start,
             &hash_inputs.global_hashes,
             self.services.processes.clone(),
-            repo_index,
             hash_inputs.task_env.clone(),
             &hash_inputs.global.env,
             is_watch,

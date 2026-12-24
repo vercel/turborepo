@@ -31,7 +31,7 @@ use turborepo_run_context::RepoContext;
 use turborepo_run_summary::{
     self as summary, GlobalHashSummary, RunTracker, SummaryConfig, TaskTracker,
 };
-use turborepo_scm::{OidHash, RepoGitIndex};
+use turborepo_scm::OidHash;
 use turborepo_task_hash::{
     DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
     PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -61,7 +61,6 @@ pub struct Visitor<'a, A> {
     run_tracker: RunTracker,
     task_access: &'a A,
     hash_plan: HashPlan<'a>,
-    _repo_index: Option<&'a RepoGitIndex>,
     is_watch: bool,
     warnings: TaskWarningCollector,
     micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
@@ -241,7 +240,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         env_at_execution_start: &'a EnvironmentVariableMap,
         global_hashes: &'a GlobalHashes,
         manager: ProcessManager,
-        repo_index: Option<&'a RepoGitIndex>,
         global_env: EnvironmentVariableMap,
         global_env_patterns: &'a [String],
         is_watch: bool,
@@ -293,7 +291,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             run_tracker,
             task_access,
             hash_plan: HashPlan::new(task_hasher, &repo.pkg_dep_graph, &repo.scm, exec.env_mode),
-            _repo_index: repo_index,
             is_watch,
             warnings: Default::default(),
             managed_environment: None,

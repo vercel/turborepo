@@ -24,8 +24,6 @@ pub struct ExecContextFactory<'a, A> {
     visitor: &'a Visitor<'a, A>,
     errors: TaskErrorCollector,
     manager: ProcessManager,
-    #[allow(dead_code)]
-    engine: &'a Arc<Engine>,
     command_factory: CommandFactory<'a>,
 }
 
@@ -85,7 +83,6 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
             visitor,
             errors,
             manager,
-            engine,
             command_factory,
         })
     }
