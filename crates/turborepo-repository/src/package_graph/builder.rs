@@ -15,7 +15,10 @@ use super::{
     javascript,
 };
 use crate::{
-    bootstrap::{ContributorOptions, ContributorPlan, Registry},
+    bootstrap::{
+        ContributorOptions, ContributorPlan, Registry,
+        javascript::{JavaScriptWorkspace, PackageManagerFallback, ResolvedJavaScript},
+    },
     discovery::{
         self, CachingPackageDiscovery, LocalPackageDiscoveryBuilder, PackageDiscovery,
         PackageDiscoveryBuilder,
@@ -52,6 +55,7 @@ pub struct PackageGraphBuilder<'a, T> {
     load_lockfile: bool,
     package_discovery: T,
     package_manager: Option<PackageManager>,
+    resolved_javascript: Option<ResolvedJavaScript>,
     /// Toolchains registered in addition to JavaScript (e.g. Cargo when
     /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
     /// are discovered alongside JavaScript packages.
@@ -266,6 +270,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
             lockfile: None,
             load_lockfile: true,
             package_manager: None,
+            resolved_javascript: None,
             extra_contributors: Vec::new(),
             extra_resolution_diffs: Vec::new(),
             bootstrap_registries: Vec::new(),
@@ -298,6 +303,32 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
 }
 
 impl<'a, P> PackageGraphBuilder<'a, P> {
+    /// Use the workspace resolution already performed for this repository
+    /// instead of resolving its package manager and workspace configuration
+    /// again.
+    pub fn with_resolved_javascript(mut self, resolved: Option<ResolvedJavaScript>) -> Self {
+        self.resolved_javascript = resolved;
+        self
+    }
+
+    fn resolve_javascript(&mut self) -> Option<ResolvedJavaScript> {
+        if self.package_manager.is_some() {
+            self.resolved_javascript = None;
+            return None;
+        }
+        if let Some(resolved) = self.resolved_javascript.take() {
+            return Some(resolved);
+        }
+        let root_package_json = self.root_package_json.as_ref()?;
+        JavaScriptWorkspace::resolve(
+            self.repo_root,
+            root_package_json,
+            &self.repo_files,
+            PackageManagerFallback::DeclarationOnly,
+        )
+        .ok()
+    }
+
     pub fn with_single_package_mode(mut self, is_single: bool) -> Self {
         self.is_single_package = is_single;
         self
@@ -434,6 +465,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
             load_lockfile: self.load_lockfile,
             package_discovery: discovery,
             package_manager: self.package_manager,
+            resolved_javascript: self.resolved_javascript,
             extra_contributors: self.extra_contributors,
             extra_resolution_diffs: self.extra_resolution_diffs,
             bootstrap_registries: self.bootstrap_registries,
@@ -462,18 +494,21 @@ where
         // Resolve the package manager once so the JavaScript contributor does
         // not re-run discovery for it. A pure Cargo workspace has no root
         // package.json and therefore no JavaScript package manager.
+        let resolved_javascript = self.resolve_javascript();
         let known_pm = self
             .package_manager
             .take()
             .or_else(|| {
-                self.root_package_json
+                resolved_javascript
                     .as_ref()
-                    .and_then(|root_package_json| {
-                        PackageManager::get_package_manager(self.repo_root, root_package_json).ok()
-                    })
+                    .map(|resolved| resolved.package_manager().clone())
             })
             .map(|pm| pm.with_resolved_nub_lockfile(self.repo_root));
         self.package_manager.clone_from(&known_pm);
+        self.package_discovery = self
+            .package_discovery
+            .with_resolved_javascript(resolved_javascript.clone());
+        self.resolved_javascript = resolved_javascript;
 
         let state = BuildState::new(self)?;
 
@@ -523,6 +558,7 @@ where
             root_package_json,
             package_discovery,
             package_manager,
+            resolved_javascript,
             extra_contributors,
             extra_resolution_diffs,
             lockfile,
@@ -535,19 +571,37 @@ where
 
         // Resolve the package manager up front exactly as `build` does, so the
         // typed JavaScript contributor never re-runs discovery for it.
+        let resolved_javascript = if package_manager.is_some() {
+            None
+        } else if let Some(resolved) = resolved_javascript {
+            Some(resolved)
+        } else {
+            root_package_json.as_ref().and_then(|root_package_json| {
+                JavaScriptWorkspace::resolve(
+                    repo_root,
+                    root_package_json,
+                    &repo_files,
+                    PackageManagerFallback::DeclarationOnly,
+                )
+                .ok()
+            })
+        };
         let known_pm = package_manager
             .or_else(|| {
-                root_package_json.as_ref().and_then(|root_package_json| {
-                    PackageManager::get_package_manager(repo_root, root_package_json).ok()
-                })
+                resolved_javascript
+                    .as_ref()
+                    .map(|resolved| resolved.package_manager().clone())
             })
             .map(|pm| pm.with_resolved_nub_lockfile(repo_root));
+        let package_discovery =
+            package_discovery.with_resolved_javascript(resolved_javascript.clone());
 
         let (javascript, extra_contributors) = build_contributors(
             repo_root,
             &root_package_json,
             package_discovery,
             known_pm.clone(),
+            resolved_javascript.clone(),
             package_json_loader,
             extra_contributors,
             repo_files.clone(),
@@ -611,6 +665,7 @@ where
             root_package_json,
             load_lockfile,
             package_manager: known_pm,
+            resolved_javascript,
             javascript,
             extra_contributors,
             extra_resolution_diffs,
@@ -732,6 +787,7 @@ pub struct LazyPlan<P> {
     root_package_json: Option<PackageJson>,
     load_lockfile: bool,
     package_manager: Option<PackageManager>,
+    resolved_javascript: Option<ResolvedJavaScript>,
     javascript: Option<Arc<JavaScriptContributor<P>>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
@@ -784,6 +840,7 @@ impl<P> LazyPlan<P> {
             root_package_json: None,
             load_lockfile: false,
             package_manager: None,
+            resolved_javascript: None,
             javascript: None,
             extra_contributors: Vec::new(),
             extra_resolution_diffs: Vec::new(),
@@ -870,6 +927,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             lockfile: None,
             load_lockfile: self.load_lockfile,
             package_manager: self.package_manager.clone(),
+            resolved_javascript: self.resolved_javascript.clone(),
             package_jsons: None,
             state: std::marker::PhantomData,
             javascript: self.javascript.clone(),
@@ -902,6 +960,7 @@ struct BuildState<'a, S, T> {
     lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
     package_manager: Option<PackageManager>,
+    resolved_javascript: Option<ResolvedJavaScript>,
     package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
     state: std::marker::PhantomData<S>,
     /// The JavaScript contributor, kept typed: it reads the lockfile and
@@ -1097,6 +1156,7 @@ where
             load_lockfile,
             package_discovery,
             package_manager,
+            resolved_javascript,
             extra_contributors,
             extra_resolution_diffs,
             bootstrap_registries: _,
@@ -1116,6 +1176,7 @@ where
             &root_package_json,
             package_discovery,
             package_manager,
+            resolved_javascript.clone(),
             package_json_loader,
             extra_contributors,
             repo_files.clone(),
@@ -1140,6 +1201,7 @@ where
             lockfile,
             load_lockfile,
             package_manager: None,
+            resolved_javascript,
             package_jsons,
             root_package_json,
             state: std::marker::PhantomData,
@@ -1168,6 +1230,7 @@ fn build_contributors<T>(
     root_package_json: &Option<PackageJson>,
     package_discovery: T,
     package_manager: Option<PackageManager>,
+    resolved_javascript: Option<ResolvedJavaScript>,
     package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     repo_files: RepoFiles,
@@ -1193,6 +1256,7 @@ where
             root_package_json.clone(),
         )
         .with_repo_files(repo_files)
+        .with_resolved_javascript(resolved_javascript)
         .with_external_dependencies(load_lockfile)
         .with_lockfile(lockfile);
         if let Some(loader) = package_json_loader {
@@ -1449,6 +1513,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             lockfile,
             load_lockfile,
             package_manager,
+            resolved_javascript,
             javascript,
             extra_contributors,
             unloaded_scopes,
@@ -1472,6 +1537,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             lockfile,
             load_lockfile,
             package_manager,
+            resolved_javascript,
             javascript,
             extra_contributors,
             package_jsons: None,
@@ -1691,10 +1757,32 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
         let name_index =
             WorkspaceNameIndex::from_knowledge(knowledge, &self.assembler.javascript_manifests);
         // Compute once — for pnpm/Berry this reads a config file from disk.
-        let link_workspace_packages = package_manager
-            .is_some_and(|pm| pm.link_workspace_packages(self.repo_root, &self.repo_files));
-        let catalogs =
-            package_manager.and_then(|pm| pm.read_catalogs(self.repo_root, &self.repo_files));
+        let (link_workspace_packages, catalogs) = match (&self.resolved_javascript, package_manager)
+        {
+            (Some(resolved), Some(pm)) => {
+                let settings = resolved.pnpm_settings();
+                (
+                    pm.link_workspace_packages_resolved(self.repo_root, settings),
+                    pm.read_catalogs_resolved(self.repo_root, settings),
+                )
+            }
+            (Some(resolved), None) => {
+                let settings = resolved.pnpm_settings();
+                (
+                    resolved
+                        .package_manager()
+                        .link_workspace_packages_resolved(self.repo_root, settings),
+                    resolved
+                        .package_manager()
+                        .read_catalogs_resolved(self.repo_root, settings),
+                )
+            }
+            (None, Some(pm)) => (
+                pm.link_workspace_packages(self.repo_root, &self.repo_files),
+                pm.read_catalogs(self.repo_root, &self.repo_files),
+            ),
+            (None, None) => (false, None),
+        };
         // Lockfile workspace links are a JavaScript package-manager fact: apply
         // them to the authored `package.json` scopes that may name a workspace
         // dependency.
@@ -1856,6 +1944,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             load_lockfile,
             javascript,
             extra_contributors,
+            resolved_javascript,
             unloaded_scopes,
             repo_files,
             ..
@@ -1878,6 +1967,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             lockfile,
             load_lockfile,
             package_manager,
+            resolved_javascript,
             package_jsons: None,
             state: std::marker::PhantomData,
             javascript,

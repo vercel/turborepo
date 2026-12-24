@@ -21,7 +21,7 @@ use super::{
     pnpm::{self, PnpmVersion},
     vlt, yarn, yarnrc,
 };
-use crate::{package_json::PackageJson, repo_files::RepoFiles};
+use crate::{package_json::PackageJson, repo_files::RepoFiles, workspaces::WorkspaceGlobs};
 
 /// Which lockfile a package manager reads, parses, and prunes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,9 +88,20 @@ impl LockfileFormat {
         root_package_json: &PackageJson,
         repo_files: &RepoFiles,
     ) -> Result<Box<dyn Lockfile>, Error> {
+        self.read_lockfile_with_globs(root_path, root_package_json, repo_files, None)
+    }
+
+    #[tracing::instrument(skip(self, root_package_json, repo_files, globs))]
+    pub(crate) fn read_lockfile_with_globs(
+        self,
+        root_path: &AbsoluteSystemPath,
+        root_package_json: &PackageJson,
+        repo_files: &RepoFiles,
+        globs: Option<&WorkspaceGlobs>,
+    ) -> Result<Box<dyn Lockfile>, Error> {
         if let LockfileFormat::Pnpm(version) = self
             && let Some(lockfile) =
-                self.try_read_pnpm_per_workspace_lockfiles(version, root_path, repo_files)?
+                self.try_read_pnpm_per_workspace_lockfiles(version, root_path, repo_files, globs)?
         {
             return Ok(lockfile);
         }
@@ -183,6 +194,7 @@ impl LockfileFormat {
         version: PnpmVersion,
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
+        globs: Option<&WorkspaceGlobs>,
     ) -> Result<Option<Box<dyn Lockfile>>, Error> {
         let npmrc = npmrc::NpmRc::from_file(root_path)
             .inspect_err(|e| tracing::debug!("unable to read npmrc: {e}"))
@@ -205,12 +217,17 @@ impl LockfileFormat {
 
         let mut lockfile = turborepo_lockfiles::PnpmLockfile::from_bytes(&root_contents)?;
 
-        let pnpm_manager = match version {
-            PnpmVersion::Pnpm6 => PackageManager::Pnpm6,
-            PnpmVersion::Pnpm7And8 => PackageManager::Pnpm,
-            PnpmVersion::Pnpm9 => PackageManager::Pnpm9,
+        let globs = match globs {
+            Some(globs) => globs.clone(),
+            None => {
+                let pnpm_manager = match version {
+                    PnpmVersion::Pnpm6 => PackageManager::Pnpm6,
+                    PnpmVersion::Pnpm7And8 => PackageManager::Pnpm,
+                    PnpmVersion::Pnpm9 => PackageManager::Pnpm9,
+                };
+                pnpm_manager.get_workspace_globs(root_path, repo_files)?
+            }
         };
-        let globs = pnpm_manager.get_workspace_globs(root_path, repo_files)?;
         let workspace_package_jsons: Vec<_> = globs.get_package_jsons(root_path)?.collect();
 
         let mut workspace_lockfile_data: Vec<(String, Vec<u8>)> = Vec::new();
@@ -365,6 +382,14 @@ pub struct WorkspaceSource {
     files: &'static [WorkspaceFile],
 }
 
+/// One read of a workspace source: the configured workspace globs and any
+/// `pnpm-workspace.yaml` that read.
+#[derive(Debug)]
+pub(crate) struct WorkspaceRead {
+    pub globs: Result<Option<Vec<String>>, Error>,
+    pub pnpm: Option<pnpm::PnpmWorkspaceFile>,
+}
+
 impl WorkspaceSource {
     const PACKAGE_JSON: Self = Self {
         files: &[WorkspaceFile::PackageJson],
@@ -459,30 +484,57 @@ impl WorkspaceSource {
             .collect()
     }
 
+    /// Read this source once: the configured workspace globs and the parsed
+    /// pnpm workspace file when one was read.
+    pub(crate) fn read(
+        self,
+        root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> WorkspaceRead {
+        for file in self.files {
+            match file {
+                WorkspaceFile::PackageJson => {
+                    return WorkspaceRead {
+                        globs: package_json_globs(root_path),
+                        pnpm: None,
+                    };
+                }
+                WorkspaceFile::PnpmWorkspace(path) => {
+                    if root_path.join_component(path).exists() {
+                        let pnpm = pnpm::read_workspace_file(root_path, path);
+                        let globs = Ok(pnpm.as_ref().and_then(pnpm::PnpmWorkspaceFile::packages));
+                        return WorkspaceRead { globs, pnpm };
+                    }
+                }
+                WorkspaceFile::Vlt => {
+                    return match vlt::get_configured_workspaces_with_pnpm(root_path, repo_files) {
+                        Ok((workspaces, pnpm)) => WorkspaceRead {
+                            globs: Ok(workspaces
+                                .map(|workspaces| workspaces.globs)
+                                .filter(|globs| !globs.is_empty())),
+                            pnpm,
+                        },
+                        Err(error) => WorkspaceRead {
+                            globs: Err(error),
+                            pnpm: None,
+                        },
+                    };
+                }
+            }
+        }
+        WorkspaceRead {
+            globs: Ok(None),
+            pnpm: None,
+        }
+    }
+
     /// The globs this source declares, or `None` when it declares none.
     pub fn configured_globs(
         self,
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Result<Option<Vec<String>>, Error> {
-        for file in self.files {
-            match file {
-                WorkspaceFile::PackageJson => return package_json_globs(root_path),
-                WorkspaceFile::PnpmWorkspace(path) => {
-                    if root_path.join_component(path).exists() {
-                        return Ok(pnpm::get_configured_workspace_globs_from_path(
-                            root_path, path, repo_files,
-                        ));
-                    }
-                }
-                WorkspaceFile::Vlt => {
-                    return Ok(vlt::get_configured_workspaces(root_path, repo_files)?
-                        .map(|workspaces| workspaces.globs)
-                        .filter(|globs| !globs.is_empty()));
-                }
-            }
-        }
-        Ok(None)
+        self.read(root_path, repo_files).globs
     }
 }
 
@@ -575,14 +627,29 @@ impl JsPackageManager {
         root_package_json: &PackageJson,
         repo_files: &RepoFiles,
     ) -> Result<Box<dyn Lockfile>, Error> {
+        self.read_lockfile_with_globs(root_path, root_package_json, repo_files, None)
+    }
+
+    #[tracing::instrument(skip(self, root_package_json, repo_files, globs))]
+    pub(crate) fn read_lockfile_with_globs(
+        &self,
+        root_path: &AbsoluteSystemPath,
+        root_package_json: &PackageJson,
+        repo_files: &RepoFiles,
+        globs: Option<&WorkspaceGlobs>,
+    ) -> Result<Box<dyn Lockfile>, Error> {
         if let Some(native_lockfile) = self.native_lockfile_path(root_path) {
             let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
             return self
                 .lockfile_format
                 .parse_lockfile(root_package_json, &contents, None);
         }
-        self.lockfile_format
-            .read_lockfile(root_path, root_package_json, repo_files)
+        self.lockfile_format.read_lockfile_with_globs(
+            root_path,
+            root_package_json,
+            repo_files,
+            globs,
+        )
     }
 }
 

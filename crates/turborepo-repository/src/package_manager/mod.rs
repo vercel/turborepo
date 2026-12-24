@@ -67,6 +67,26 @@ pub enum PackageManager {
     },
 }
 
+/// How a workspace resolves a package manager when its `package.json`
+/// declaration is missing or cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageManagerFallback {
+    /// Use the declaration only; an unusable declaration is an error.
+    DeclarationOnly,
+    /// A malformed legacy `packageManager` declaration falls back to lockfile
+    /// detection. A missing declaration stays an error.
+    InvalidDeclaration,
+    /// Any declaration error falls back to lockfile detection; a detection
+    /// error surfaces.
+    Detect,
+    /// Any declaration error falls back to lockfile detection. When detection
+    /// also fails, keep the declaration error, except for a declaration whose
+    /// own fallback already failed and surfaced its detection error.
+    DetectKeepingDeclaration,
+    /// Any declaration error falls back to lockfile detection, then to npm.
+    DetectOrNpm,
+}
+
 #[derive(Debug)]
 pub struct MissingWorkspaceError {
     package_manager: PackageManager,
@@ -254,6 +274,12 @@ impl Display for PackageManagerInfo<'_> {
     }
 }
 
+impl<'a> PackageManagerInfo<'a> {
+    pub(crate) fn into_manager_and_version(self) -> (PackageManager, Option<&'a str>) {
+        (self.manager, self.declared_version)
+    }
+}
+
 impl PackageManager {
     /// Returns the package manager responsible for lockfile operations.
     pub fn lockfile_manager(&self) -> &PackageManager {
@@ -331,8 +357,31 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Result<WorkspaceGlobs, Error> {
-        let (inclusions, mut exclusions) =
-            self.get_configured_workspace_globs(root_path, repo_files)?;
+        let globs = WorkspaceSource::from(self).read(root_path, repo_files);
+        self.workspace_globs_from_configured(globs.globs)
+    }
+
+    /// Compiles the configured workspace globs for this package manager,
+    /// including its default exclusions.
+    pub(crate) fn workspace_globs_from_configured(
+        &self,
+        configured: Result<Option<Vec<String>>, Error>,
+    ) -> Result<WorkspaceGlobs, Error> {
+        let globs = configured?
+            .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?;
+        // Normalize globs by stripping leading "./" since paths are relative to the
+        // root anyway and other parts of the codebase don't include the "./"
+        // prefix. See https://github.com/vercel/turborepo/issues/8599
+        let (inclusions, mut exclusions): (Vec<String>, Vec<String>) =
+            globs.into_iter().partition_map(|glob| {
+                if let Some(exclusion) = glob.strip_prefix('!') {
+                    let exclusion = exclusion.strip_prefix("./").unwrap_or(exclusion);
+                    Either::Right(exclusion.to_string())
+                } else {
+                    let glob = glob.strip_prefix("./").unwrap_or(&glob);
+                    Either::Left(glob.to_string())
+                }
+            });
         exclusions.extend(self.get_default_exclusions());
 
         // Yarn appends node_modules to every other glob specified
@@ -342,7 +391,7 @@ impl PackageManager {
                 .for_each(|inclusion| exclusions.push(format!("{inclusion}/node_modules/**")));
         }
 
-        let globs = repo_files.workspace_globs(inclusions, exclusions)?;
+        let globs = WorkspaceGlobs::new(inclusions, exclusions)?;
         Ok(globs)
     }
 
@@ -360,31 +409,6 @@ impl PackageManager {
             PackageManager::Yarn => [].as_slice(), // yarn does its own handling above
         };
         ignores.iter().map(|s| s.to_string())
-    }
-
-    fn get_configured_workspace_globs(
-        &self,
-        root_path: &AbsoluteSystemPath,
-        repo_files: &RepoFiles,
-    ) -> Result<(Vec<String>, Vec<String>), Error> {
-        let globs = WorkspaceSource::from(self)
-            .configured_globs(root_path, repo_files)?
-            .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?;
-
-        // Normalize globs by stripping leading "./" since paths are relative to the
-        // root anyway and other parts of the codebase don't include the "./"
-        // prefix. See https://github.com/vercel/turborepo/issues/8599
-        let (inclusions, exclusions) = globs.into_iter().partition_map(|glob| {
-            if let Some(exclusion) = glob.strip_prefix('!') {
-                let exclusion = exclusion.strip_prefix("./").unwrap_or(exclusion);
-                Either::Right(exclusion.to_string())
-            } else {
-                let glob = glob.strip_prefix("./").unwrap_or(&glob);
-                Either::Left(glob.to_string())
-            }
-        });
-
-        Ok((inclusions, exclusions))
     }
 
     pub fn workspace_glob_source(
@@ -420,6 +444,62 @@ impl PackageManager {
         LockfileFormat::from(self).requires_dev_workspaces_on_install()
     }
 
+    /// Resolve the package manager from the declaration, falling back
+    /// according to `fallback`. This is the one policy owner for declaration
+    /// fallback; `JavaScriptWorkspace::resolve` and the legacy detection
+    /// helpers both call it.
+    pub(crate) fn resolve_package_manager<'a>(
+        repo_root: &AbsoluteSystemPath,
+        package_json: &'a PackageJson,
+        fallback: PackageManagerFallback,
+    ) -> Result<PackageManagerInfo<'a>, Error> {
+        let error = match Self::read_package_manager(repo_root, package_json) {
+            Ok(info) => return Ok(info),
+            Err(error) => error,
+        };
+        let narrow = matches!(
+            error,
+            Error::NoPackageManager(_)
+                | Error::InvalidPackageManager { .. }
+                | Error::InvalidVersion { .. }
+        );
+        let detect = match fallback {
+            PackageManagerFallback::DeclarationOnly => false,
+            PackageManagerFallback::InvalidDeclaration => narrow,
+            PackageManagerFallback::Detect
+            | PackageManagerFallback::DetectKeepingDeclaration
+            | PackageManagerFallback::DetectOrNpm => true,
+        };
+        if !detect {
+            return Err(error);
+        }
+        match Self::detect_package_manager(repo_root) {
+            Ok(manager) => Ok(PackageManagerInfo {
+                manager,
+                declared_version: None,
+            }),
+            Err(detected_error) => match fallback {
+                PackageManagerFallback::Detect | PackageManagerFallback::InvalidDeclaration => {
+                    Err(detected_error)
+                }
+                PackageManagerFallback::DetectOrNpm => Ok(PackageManagerInfo {
+                    manager: PackageManager::Npm,
+                    declared_version: None,
+                }),
+                PackageManagerFallback::DetectKeepingDeclaration => {
+                    if narrow {
+                        Err(detected_error)
+                    } else {
+                        Err(error)
+                    }
+                }
+                PackageManagerFallback::DeclarationOnly => {
+                    unreachable!("declaration only does not detect")
+                }
+            },
+        }
+    }
+
     /// Try to extract the package manager from package.json.
     /// Package Manager will be read from package.json only using the file
     /// system if the version is a URL and we need to invoke the binary it
@@ -431,7 +511,7 @@ impl PackageManager {
         Self::read_package_manager(repo_root, package_json).map(|info| info.manager)
     }
 
-    fn read_package_manager<'a>(
+    pub(crate) fn read_package_manager<'a>(
         repo_root: &AbsoluteSystemPath,
         pkg: &'a PackageJson,
     ) -> Result<PackageManagerInfo<'a>, Error> {
@@ -962,17 +1042,11 @@ impl PackageManager {
         package_json: &'a PackageJson,
         repo_root: &AbsoluteSystemPath,
     ) -> Result<PackageManagerInfo<'a>, Error> {
-        Self::read_package_manager(repo_root, package_json).or_else(|err| match err {
-            Error::NoPackageManager(_)
-            | Error::InvalidPackageManager { .. }
-            | Error::InvalidVersion { .. } => {
-                Self::detect_package_manager(repo_root).map(|manager| PackageManagerInfo {
-                    manager,
-                    declared_version: None,
-                })
-            }
-            err => Err(err),
-        })
+        Self::resolve_package_manager(
+            repo_root,
+            package_json,
+            PackageManagerFallback::InvalidDeclaration,
+        )
     }
 
     /// Try to extract package manager from package.json, otherwise detect based
@@ -1059,6 +1133,21 @@ impl PackageManager {
         repo_files: &RepoFiles,
     ) -> Result<Box<dyn Lockfile>, Error> {
         JsPackageManager::from(self).read_lockfile(root_path, root_package_json, repo_files)
+    }
+
+    pub(crate) fn read_lockfile_with_globs(
+        &self,
+        root_path: &AbsoluteSystemPath,
+        root_package_json: &PackageJson,
+        repo_files: &RepoFiles,
+        globs: Option<&WorkspaceGlobs>,
+    ) -> Result<Box<dyn Lockfile>, Error> {
+        JsPackageManager::from(self).read_lockfile_with_globs(
+            root_path,
+            root_package_json,
+            repo_files,
+            globs,
+        )
     }
 
     pub fn parse_lockfile(
@@ -1192,6 +1281,86 @@ impl PackageManager {
             }
             // Berry catalogs are handled during lockfile parsing, not here.
             // Bun catalogs are handled during lockfile parsing, not here.
+            _ => None,
+        }
+    }
+
+    /// Whether pnpm links workspace packages, using the settings a resolution
+    /// already read from `pnpm-workspace.yaml`.
+    #[expect(
+        clippy::expect_used,
+        reason = "only pnpm variants are converted to PnpmVersion"
+    )]
+    pub(crate) fn link_workspace_packages_resolved(
+        &self,
+        repo_root: &AbsoluteSystemPath,
+        pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
+    ) -> bool {
+        let pnpm_version = |manager: &PackageManager| {
+            pnpm::PnpmVersion::try_from(manager)
+                .expect("attempted to extract pnpm version from non-pnpm package manager")
+        };
+        match self {
+            PackageManager::Berry => berry::link_workspace_packages(repo_root),
+            PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
+                pnpm::link_workspace_packages_resolved(pnpm_version(self), repo_root, pnpm_file)
+            }
+            PackageManager::Yarn
+            | PackageManager::Bun
+            | PackageManager::Npm
+            | PackageManager::Vlt
+            | PackageManager::Nub { .. } => true,
+            PackageManager::Aube { lockfile } => match lockfile.as_ref() {
+                PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
+                    if repo_root
+                        .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
+                        .exists()
+                    {
+                        let aube_file = pnpm_file
+                            .filter(|file| file.path() == aube::WORKSPACE_CONFIGURATION_PATH);
+                        pnpm::link_workspace_packages_resolved(
+                            pnpm_version(lockfile),
+                            repo_root,
+                            aube_file,
+                        )
+                    } else {
+                        let pnpm_workspace = pnpm_file
+                            .filter(|file| file.path() == pnpm::WORKSPACE_CONFIGURATION_PATH);
+                        pnpm::link_workspace_packages_resolved(
+                            pnpm_version(lockfile),
+                            repo_root,
+                            pnpm_workspace,
+                        )
+                    }
+                }
+                _ => lockfile.link_workspace_packages_resolved(repo_root, pnpm_file),
+            },
+        }
+    }
+
+    /// Catalog definitions from the settings a resolution already read.
+    pub(crate) fn read_catalogs_resolved(
+        &self,
+        repo_root: &AbsoluteSystemPath,
+        pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
+    ) -> Option<pnpm::PnpmCatalogs> {
+        match self.lockfile_manager() {
+            PackageManager::Vlt => vlt::read_catalogs(repo_root),
+            PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
+                if matches!(self, PackageManager::Aube { .. })
+                    && repo_root
+                        .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
+                        .exists()
+                {
+                    pnpm_file
+                        .filter(|file| file.path() == aube::WORKSPACE_CONFIGURATION_PATH)
+                        .and_then(pnpm::PnpmWorkspaceFile::catalogs)
+                } else {
+                    pnpm_file
+                        .filter(|file| file.path() == pnpm::WORKSPACE_CONFIGURATION_PATH)
+                        .and_then(pnpm::PnpmWorkspaceFile::catalogs)
+                }
+            }
             _ => None,
         }
     }

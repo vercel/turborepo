@@ -15,6 +15,7 @@ use tracing::Instrument;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
 use crate::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback, ResolvedJavaScript},
     package_json::PackageJson,
     package_manager::{self, PackageManager},
     repo_files::RepoFiles,
@@ -72,6 +73,21 @@ impl WorkspaceData {
 pub struct DiscoveryResponse {
     pub workspaces: Vec<WorkspaceData>,
     pub package_manager: PackageManager,
+}
+
+#[derive(Debug)]
+struct SharedPackageManagerError(std::sync::Arc<package_manager::Error>);
+
+impl std::fmt::Display for SharedPackageManagerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SharedPackageManagerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -175,11 +191,21 @@ pub trait PackageDiscoveryBuilder {
     type Error: std::error::Error;
 
     fn build(self) -> Result<Self::Output, Self::Error>;
+
+    /// Share a workspace resolution already performed for this graph, so
+    /// discovery does not resolve the package manager or globs again.
+    fn with_resolved_javascript(self, _resolved: Option<ResolvedJavaScript>) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
 }
 
 pub struct LocalPackageDiscovery {
     repo_root: AbsoluteSystemPathBuf,
     package_manager: PackageManager,
+    resolved: Option<ResolvedJavaScript>,
     discover_turbo_json: bool,
     repo_files: RepoFiles,
 }
@@ -189,8 +215,22 @@ impl LocalPackageDiscovery {
         Self {
             repo_root,
             package_manager,
+            resolved: None,
             discover_turbo_json: true,
             repo_files: RepoFiles::new(),
+        }
+    }
+
+    /// The workspace globs this discovery resolved, or reads them from the
+    /// package manager when the discovery was built without a resolution.
+    pub fn workspace_globs(&self) -> Result<crate::workspaces::WorkspaceGlobs, String> {
+        match self.resolved.as_ref().map(ResolvedJavaScript::globs) {
+            Some(Ok(globs)) => Ok(globs.clone()),
+            Some(Err(error)) => Err(error.to_string()),
+            None => self
+                .package_manager
+                .get_workspace_globs(&self.repo_root, &self.repo_files)
+                .map_err(|error| error.to_string()),
         }
     }
 }
@@ -198,6 +238,7 @@ impl LocalPackageDiscovery {
 pub struct LocalPackageDiscoveryBuilder {
     repo_root: AbsoluteSystemPathBuf,
     package_manager: Option<PackageManager>,
+    resolved_javascript: Option<ResolvedJavaScript>,
     package_json: Option<PackageJson>,
     allow_missing_package_manager: bool,
     discover_turbo_json: bool,
@@ -213,6 +254,7 @@ impl LocalPackageDiscoveryBuilder {
         Self {
             repo_root,
             package_manager,
+            resolved_javascript: None,
             package_json,
             allow_missing_package_manager: false,
             discover_turbo_json: true,
@@ -246,27 +288,40 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
     type Error = package_manager::Error;
 
     fn build(self) -> Result<Self::Output, Self::Error> {
-        let package_manager = match self.package_manager {
-            Some(pm) => pm,
-            None => {
+        let fallback = if self.allow_missing_package_manager {
+            PackageManagerFallback::Detect
+        } else {
+            PackageManagerFallback::DeclarationOnly
+        };
+        let (package_manager, resolved) = match (self.package_manager, self.resolved_javascript) {
+            (Some(package_manager), resolved) => (package_manager, resolved),
+            (None, Some(resolved)) => (resolved.package_manager().clone(), Some(resolved)),
+            (None, None) => {
                 let package_json = self.package_json.map(Ok).unwrap_or_else(|| {
                     PackageJson::load(&self.repo_root.join_component("package.json"))
                 })?;
-                if self.allow_missing_package_manager {
-                    PackageManager::get_package_manager(&self.repo_root, &package_json)
-                        .or_else(|_| PackageManager::detect_package_manager(&self.repo_root))?
-                } else {
-                    PackageManager::get_package_manager(&self.repo_root, &package_json)?
-                }
+                let resolved = JavaScriptWorkspace::resolve(
+                    &self.repo_root,
+                    &package_json,
+                    &self.repo_files,
+                    fallback,
+                )?;
+                (resolved.package_manager().clone(), Some(resolved))
             }
         };
 
         Ok(LocalPackageDiscovery {
             repo_root: self.repo_root,
             package_manager,
+            resolved,
             discover_turbo_json: self.discover_turbo_json,
             repo_files: self.repo_files,
         })
+    }
+
+    fn with_resolved_javascript(mut self, resolved: Option<ResolvedJavaScript>) -> Self {
+        self.resolved_javascript = resolved;
+        self
     }
 }
 
@@ -279,20 +334,43 @@ impl PackageDiscovery for LocalPackageDiscovery {
         tracing::debug!("discovering packages using local strategy");
 
         let glob_span = tracing::info_span!("workspace_glob_walk").entered();
-        let package_paths = match self
-            .package_manager
-            .get_package_jsons(&self.repo_root, &self.repo_files)
-        {
-            Ok(packages) => packages,
-            // if there is not a list of workspaces, it is not necessarily an error. just report no
-            // workspaces
-            Err(package_manager::Error::Workspace(_)) => {
-                return Ok(DiscoveryResponse {
-                    workspaces: vec![],
-                    package_manager: self.package_manager.clone(),
-                });
-            }
-            Err(e) => return Err(Error::Failed(Box::new(e))),
+        let package_paths = match self.resolved.as_ref().map(ResolvedJavaScript::globs) {
+            Some(Ok(globs)) => match globs.get_package_jsons(&self.repo_root) {
+                Ok(packages) => packages.collect::<Vec<_>>(),
+                Err(error) => {
+                    return Err(Error::Failed(Box::new(
+                        package_manager::Error::WorkspaceGlob(error),
+                    )));
+                }
+            },
+            Some(Err(error)) => match error.as_ref() {
+                // if there is not a list of workspaces, it is not necessarily an error. just report
+                // no workspaces
+                package_manager::Error::Workspace(_) => {
+                    return Ok(DiscoveryResponse {
+                        workspaces: vec![],
+                        package_manager: self.package_manager.clone(),
+                    });
+                }
+                _ => {
+                    return Err(Error::Failed(Box::new(SharedPackageManagerError(
+                        std::sync::Arc::clone(error),
+                    ))));
+                }
+            },
+            None => match self
+                .package_manager
+                .get_package_jsons(&self.repo_root, &self.repo_files)
+            {
+                Ok(packages) => packages.collect::<Vec<_>>(),
+                Err(package_manager::Error::Workspace(_)) => {
+                    return Ok(DiscoveryResponse {
+                        workspaces: vec![],
+                        package_manager: self.package_manager.clone(),
+                    });
+                }
+                Err(e) => return Err(Error::Failed(Box::new(e))),
+            },
         };
 
         drop(glob_span);

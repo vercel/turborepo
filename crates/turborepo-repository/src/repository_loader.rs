@@ -11,6 +11,7 @@ use turborepo_lockfiles::Lockfile;
 use crate::{
     bootstrap::{
         ContributorPlan, Registry, RepositoryBootstrap, RootObservation, RootObservationError,
+        javascript::ResolvedJavaScript,
     },
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery, LocalPackageDiscoveryBuilder},
     package_graph::{self, LazyPackageGraph, PackageGraph, PackageGraphBuilder},
@@ -73,12 +74,18 @@ impl LoadOptions {
     }
 }
 
+#[derive(Clone)]
+struct LoadedRoot {
+    plan: ContributorPlan,
+    javascript: Option<ResolvedJavaScript>,
+}
+
 #[derive(Clone, Default)]
 pub struct RepositoryLoader {
     registry: Registry,
     // Compatibility for load_root_package_json -> configure callers. Explicit
     // run/watch paths move the observation directly instead. Each load revalidates.
-    loaded_plans: Arc<Mutex<HashMap<AbsoluteSystemPathBuf, ContributorPlan>>>,
+    loaded_plans: Arc<Mutex<HashMap<AbsoluteSystemPathBuf, LoadedRoot>>>,
     probe_env: ProbeEnv,
 }
 
@@ -139,11 +146,13 @@ impl RepositoryLoader {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(repo_root);
-        let (package_json, plan) = self.observe_root(repo_root)?.into_graph_parts()?;
+        let (package_json, javascript, plan) = self
+            .observe_root(repo_root)?
+            .into_graph_parts_with_javascript()?;
         self.loaded_plans
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(repo_root.to_owned(), plan);
+            .insert(repo_root.to_owned(), LoadedRoot { plan, javascript });
         Ok(package_json)
     }
 
@@ -186,7 +195,9 @@ impl RepositoryLoader {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match plans.get(builder.repository_root()) {
-            Some(plan) => builder.with_bootstrap_plan(plan),
+            Some(loaded) => builder
+                .with_bootstrap_plan(&loaded.plan)
+                .with_resolved_javascript(loaded.javascript.clone()),
             None => builder.with_bootstrap_registry(&self.registry),
         }
     }
@@ -201,8 +212,9 @@ impl RepositoryLoader {
         observation: RootObservation,
         options: LoadOptions,
     ) -> Result<PackageGraph, package_graph::Error> {
-        let (root_package_json, plan) = observation.into_graph_parts()?;
-        self.builder_from_plan(&plan, root_package_json, options)
+        let (root_package_json, resolved_javascript, plan) =
+            observation.into_graph_parts_with_javascript()?;
+        self.builder_from_plan(&plan, root_package_json, resolved_javascript, options)
             .build()
             .await
     }
@@ -221,8 +233,9 @@ impl RepositoryLoader {
         LazyPackageGraph<CachingPackageDiscovery<LocalPackageDiscovery>>,
         package_graph::Error,
     > {
-        let (root_package_json, plan) = observation.into_graph_parts()?;
-        self.builder_from_plan(&plan, root_package_json, options)
+        let (root_package_json, resolved_javascript, plan) =
+            observation.into_graph_parts_with_javascript()?;
+        self.builder_from_plan(&plan, root_package_json, resolved_javascript, options)
             .build_lazy()
             .await
     }
@@ -231,6 +244,7 @@ impl RepositoryLoader {
         &self,
         plan: &'a ContributorPlan,
         root_package_json: Option<PackageJson>,
+        resolved_javascript: Option<ResolvedJavaScript>,
         options: LoadOptions,
     ) -> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
         let LoadOptions {
@@ -244,6 +258,7 @@ impl RepositoryLoader {
         } = options;
         let mut builder = PackageGraphBuilder::new_optional(plan.root(), root_package_json)
             .with_repo_files(repo_files)
+            .with_resolved_javascript(resolved_javascript)
             .with_allow_no_package_manager(allow_no_package_manager)
             .with_single_package_mode(single_package);
         if let Some(package_manager) = package_manager {
@@ -582,6 +597,44 @@ mod tests {
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn root_resolution_is_passed_to_graph_construction() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root","packageManager":"nonsense","workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+        root.join_component("package-lock.json")
+            .create_with_contents("{}")
+            .unwrap();
+        let member = root.join_components(&["packages", "a"]);
+        member.create_dir_all().unwrap();
+        member
+            .join_component("package.json")
+            .create_with_contents(r#"{"name":"a"}"#)
+            .unwrap();
+
+        let features = RepositoryLoader::new(&FutureFlags::default());
+        let package_json = features.load_root_package_json(root).unwrap();
+        assert!(package_json.is_some());
+        let observation = features.observe_root(root).unwrap();
+        let graph = features
+            .load(observation, LoadOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            graph.javascript().package_manager(),
+            Some(&crate::package_manager::PackageManager::Npm)
+        );
+        assert!(
+            graph
+                .package_task_contexts()
+                .any(|context| context.package().as_str() == "a")
+        );
     }
 
     #[test]
