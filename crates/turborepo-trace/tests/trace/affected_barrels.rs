@@ -369,6 +369,26 @@ fn used_names_select() {
 }
 
 #[test]
+fn namespace_reads_follow_the_imported_binding_not_a_shadow() {
+    let d = repo(&[
+        (
+            "test/shadow.test.ts",
+            "import * as api from '../src'; function local(api: { b: number }) { return api.b; } \
+             test('a', () => expect(api.a()).toBe(local({ b: 1 })));",
+        ),
+        (
+            "test/escaped.test.ts",
+            r"import * as api from '../src'; test('b', () => expect(api.\u0062).toBe(2));",
+        ),
+    ]);
+    write(d.path(), "src/b.ts", "export const b = 3;");
+    assert_eq!(
+        affected(d.path()),
+        ["test/b.test.ts", "test/escaped.test.ts"]
+    );
+}
+
+#[test]
 fn whole_module_imports_select() {
     for (name, test) in [
         (

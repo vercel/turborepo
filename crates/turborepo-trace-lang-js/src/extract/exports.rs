@@ -3,8 +3,8 @@
 //! export-level tracing through barrel files in `turbo trace affected`
 //! (`turborepo_trace_graph::barrel`).
 //!
-//! Oxc supplies the declared names. The lexer of [`crate::lexer`] makes
-//! two linear passes over the tokens:
+//! Oxc supplies static module declarations and resolves namespace references.
+//! The lexer handles CommonJS, test-runner mocks and load-time effects:
 //!
 //! 1. **Module syntax.** Top-level `import` / `export` statements,
 //!    `require('x')` calls and test-runner mock calls:
@@ -14,12 +14,11 @@
 //!      `import` / `require` keyword) and the specifier. `import {a, b as c}`
 //!      uses `a` and `b`, a default import uses `default`, `import 'x'` uses
 //!      nothing, `import * as ns` uses the static members accessed on `ns`
-//!      (`ns.a`) or everything when `ns` is used any other way (or the file has
-//!      JSX, whose tag names the lexer skips). `const {a, b: c} = require('x')`
-//!      uses `a` and `b`, `require('x').a` uses `a`, any other `require('x')`
-//!      everything. Dynamic `import()`, `require.resolve()` and every other
-//!      reference are not listed: callers treat references without an entry as
-//!      using everything.
+//!      (`ns.a`) or everything when `ns` escapes, or JSX or direct eval may use
+//!      it implicitly. `const {a, b: c} = require('x')` uses `a` and `b`,
+//!      `require('x').a` uses `a`, any other `require('x')` everything. Dynamic
+//!      `import()`, `require.resolve()` and every other reference are not
+//!      listed: callers treat references without an entry as using everything.
 //!    - [`Shape::reexports`]: `export * from`, `export * as ns from`, `export
 //!      {a as b} from`, also keyed by the start of the `export` keyword.
 //!    - [`Shape::exports`]: names declared by the file itself, types included
@@ -68,9 +67,17 @@
 //! pure-expression nesting past [`MAX_NESTING`] conservatively clears
 //! [`Shape::side_effect_free`].
 
-use std::collections::{HashMap, HashSet};
+use std::{cell::LazyCell, collections::HashSet};
 
-use oxc_syntax::module_record::{ExportExportName, ModuleRecord};
+use oxc_ast::{
+    AstKind,
+    ast::{
+        Declaration, ImportDeclarationSpecifier, ModuleExportName, Statement, TSModuleReference,
+    },
+};
+use oxc_semantic::Semantic;
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::module_record::ExportExportName;
 
 use crate::lexer::{Dialect, ESCAPES, Jsx, Kw, Lexer, NEWLINE_BEFORE, TokKind, Token};
 
@@ -256,45 +263,226 @@ pub fn scan_shape<'s>(path: &str, src: &'s str) -> Option<(Shape<'s>, Vec<String
     }
     let sem = oxc_semantic::SemanticBuilder::new()
         .with_check_syntax_error(true)
+        .with_build_nodes(true)
         .build(&ret.program);
     if !sem.diagnostics.is_empty() || crate::symbols::import_redeclared(sem.semantic.scoping()) {
         return None;
     }
     let mut shape = scan_tokens(src.as_bytes(), dialect);
-    shape.add_declarations(src, record);
+    shape.add_declarations(src, &ret, &sem.semantic);
+    shape.finish();
     Some((shape, runtime.into_iter().map(str::to_owned).collect()))
 }
 
-impl<'s> Shape<'s> {
-    pub(crate) fn add_declarations(&mut self, src: &'s str, record: &ModuleRecord<'_>) {
-        if !self.understood {
-            return;
-        }
-        // Local export lists are also collected by the lexer: Oxc moves a
-        // re-export of an imported binding into its indirect entries.
-        for entry in &record.local_export_entries {
-            match &entry.export_name {
-                ExportExportName::Default(_) => self.exports.push("default"),
-                ExportExportName::Name(n) => {
-                    let raw = n.span.source_text(src);
-                    // Quoted aliases are already in the export list. An escaped
-                    // identifier cannot be borrowed as its decoded spelling.
-                    if raw == n.name.as_str() {
-                        self.exports.push(raw);
-                    } else if !raw.starts_with(['\'', '"']) {
-                        self.exports_open = true;
-                    }
-                }
-                ExportExportName::Null => self.exports_open = true,
-            }
-        }
-        self.exports.sort_unstable();
-        self.exports.dedup();
+/// A name or module specifier we can borrow directly from the source. Keep
+/// escaped forms opaque rather than comparing their raw spelling to a binding.
+fn plain(src: &str, span: Span) -> Option<&str> {
+    let raw = span.source_text(src);
+    if raw.contains('\\') {
+        return None;
+    }
+    if raw.starts_with(['\'', '"']) {
+        raw.get(1..raw.len() - 1)
+    } else {
+        Some(raw)
     }
 }
 
-/// Runtime references and effects only. Complete with `add_declarations`
-/// before using the export set.
+/// Only static properties of the actual namespace binding narrow the import.
+/// Passing the namespace as a value, indexing it dynamically, or using it as
+/// an implicit JSX factory can observe any export.
+fn namespace_members<'s>(
+    src: &'s str,
+    semantic: &Semantic<'_>,
+    binding: &oxc_ast::ast::BindingIdentifier<'_>,
+    names: &mut Vec<&'s str>,
+) -> Option<()> {
+    let scoping = semantic.scoping();
+    if scoping.root_scope_flags().contains_direct_eval() {
+        return None;
+    }
+    for r in scoping.get_resolved_references(binding.symbol_id.get()?) {
+        let span = semantic.reference_span(r);
+        let member = match semantic.nodes().parent_kind(r.node_id()) {
+            AstKind::StaticMemberExpression(m) if m.object.span() == span => m.property.span,
+            AstKind::TSQualifiedName(q) if q.left.span() == span => q.right.span,
+            _ => return None,
+        };
+        names.push(plain(src, member)?);
+    }
+    Some(())
+}
+
+impl<'s> Shape<'s> {
+    pub(crate) fn add_declarations(
+        &mut self,
+        src: &'s str,
+        parsed: &oxc_parser::ParserReturn<'_>,
+        semantic: &Semantic<'_>,
+    ) {
+        if !self.understood {
+            return;
+        }
+        if self.declarations(src, parsed, semantic).is_none() {
+            self.exports_open = true;
+            self.uses_all = true;
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.exports.sort_unstable();
+        self.exports.dedup();
+        self.uses.sort_unstable_by_key(|u| u.start);
+        self.mocked.sort_unstable();
+        self.mocked.dedup();
+        for u in &mut self.uses {
+            if self.mocked.binary_search(&u.spec).is_ok() {
+                u.names = Names::All;
+            } else if let Names::Some(names) = &mut u.names {
+                names.sort_unstable();
+                names.dedup();
+            }
+        }
+    }
+
+    fn declarations(
+        &mut self,
+        src: &'s str,
+        parsed: &oxc_parser::ParserReturn<'_>,
+        semantic: &Semantic<'_>,
+    ) -> Option<()> {
+        let name = |n: &ModuleExportName<'_>| plain(src, n.span());
+        for entry in &parsed.module_record.local_export_entries {
+            match &entry.export_name {
+                ExportExportName::Default(_) => self.exports.push("default"),
+                ExportExportName::Name(n) => self.exports.push(plain(src, n.span)?),
+                ExportExportName::Null => return None,
+            }
+        }
+        let has_jsx = LazyCell::new(|| {
+            semantic
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.kind(), AstKind::JSXElement(_) | AstKind::JSXFragment(_)))
+        });
+        let mut equals = HashSet::new();
+        for stmt in &parsed.program.body {
+            let assignment = match stmt {
+                Statement::TSImportEqualsDeclaration(d) => Some(d),
+                Statement::ExportDeclaration(d) => match &d.declaration {
+                    Declaration::TSImportEqualsDeclaration(d) => Some(d),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(d) = assignment
+                && let TSModuleReference::ExternalModuleReference(r) = &d.module_reference
+            {
+                let spec = plain(src, r.expression.span)?;
+                let type_only = d.import_kind.is_type();
+                equals.insert(r.span.start);
+                self.uses.push(Use {
+                    start: d.span.start,
+                    spec,
+                    type_only,
+                    names: Names::All,
+                    namespace: false,
+                });
+                if !type_only {
+                    self.executes.push(spec);
+                }
+                continue;
+            }
+            let start = stmt.span().start;
+            let (source, type_only, kind) = match stmt {
+                Statement::ImportDeclaration(d) => {
+                    let spec = plain(src, d.source.span)?;
+                    let type_only = d.import_kind.is_type();
+                    let mut names = Vec::new();
+                    let mut namespace = false;
+                    let mut all = d.phase.is_some();
+                    for item in d.specifiers.iter().flatten() {
+                        match item {
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                                names.push("default")
+                            }
+                            ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                names.push(name(&s.imported)?)
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                                namespace = true;
+                                all |= *has_jsx
+                                    || namespace_members(src, semantic, &s.local, &mut names)
+                                        .is_none();
+                            }
+                        }
+                    }
+                    self.uses.push(Use {
+                        start,
+                        spec,
+                        type_only,
+                        namespace,
+                        names: if all { Names::All } else { Names::Some(names) },
+                    });
+                    if !type_only {
+                        self.executes.push(spec);
+                    }
+                    continue;
+                }
+                Statement::ExportAllDeclaration(d) => {
+                    let kind = match &d.exported {
+                        Some(n) => ReExportKind::Namespace(name(n)?),
+                        None => {
+                            self.exports_open = true;
+                            ReExportKind::Star
+                        }
+                    };
+                    (&d.source, d.export_kind.is_type(), kind)
+                }
+                Statement::ExportFromDeclaration(d) => {
+                    let mut pairs = Vec::new();
+                    for sp in &d.specifiers {
+                        pairs.push((name(&sp.local)?, name(&sp.exported)?));
+                    }
+                    (
+                        &d.source,
+                        d.export_kind.is_type(),
+                        ReExportKind::Named(pairs),
+                    )
+                }
+                Statement::ExportNamedDeclaration(d) => {
+                    // Oxc records exports of imported bindings as indirect entries.
+                    for sp in &d.specifiers {
+                        self.exports.push(name(&sp.exported)?);
+                    }
+                    continue;
+                }
+                Statement::TSExportAssignment(_) | Statement::TSNamespaceExportDeclaration(_) => {
+                    return None;
+                }
+                _ => continue,
+            };
+            let spec = plain(src, source.span)?;
+            self.reexports.push(ReExport {
+                start,
+                spec,
+                kind,
+                type_only,
+            });
+            if !type_only {
+                self.executes.push(spec);
+            }
+        }
+        // An import assignment has one edge at `import`, not also at `require`.
+        if !equals.is_empty() {
+            self.uses.retain(|u| !equals.contains(&u.start));
+        }
+        Some(())
+    }
+}
+
+/// Scan runtime calls and effects. Add module declarations from Oxc when
+/// available, then call `Shape::finish` to merge both sets of uses.
 pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
     let mut lx = Lexer::new(src, dialect);
     let mut toks = lex_all(&mut lx);
@@ -312,7 +500,6 @@ pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
     let Some(mate) = (!error).then(|| mates(&toks)).flatten() else {
         return Shape::default();
     };
-    let has_jsx = dialect.jsx == Jsx::On || toks.iter().any(|t| t.kind == TokKind::Jsx);
     let mut s = Scanner {
         src,
         ts: dialect.ts,
@@ -322,8 +509,6 @@ pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
             understood: true,
             ..Shape::default()
         },
-        namespaces: Vec::new(),
-        has_jsx,
         locals: HashSet::new(),
         prims: HashSet::new(),
         fns: HashSet::new(),
@@ -333,7 +518,6 @@ pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
     };
     s.module_pass();
     s.shape.side_effect_free = s.sef_pass();
-    s.finish();
     s.shape
 }
 
@@ -396,9 +580,6 @@ struct Scanner<'s> {
     t: Vec<Token>,
     mate: Vec<u32>,
     shape: Shape<'s>,
-    /// `import * as ns` bindings: (use index, binding token index).
-    namespaces: Vec<(usize, usize)>,
-    has_jsx: bool,
     // Side-effect pass state.
     /// Top-level runtime bindings declared so far.
     locals: HashSet<&'s str>,
@@ -517,10 +698,10 @@ impl<'s> Scanner<'s> {
         matches!(self.kind(i), TokKind::Str | TokKind::Template)
     }
 
-    /// A module export name: identifier or (escape-free) string.
+    /// A CommonJS property name whose spelling matches its value.
     fn name(&self, i: usize) -> Option<&'s str> {
         match self.kind(i) {
-            TokKind::Ident => self.ident_str(i),
+            TokKind::Ident => self.ident_str(i).filter(|s| !s.contains('\\')),
             TokKind::Str => self.literal(i),
             _ => None,
         }
@@ -531,24 +712,20 @@ impl<'s> Scanner<'s> {
     // ---------------------------------------------------------------------------------
 
     fn module_pass(&mut self) {
-        let n = self.t.len();
-        let mut i = 0;
-        while i < n {
+        for i in 0..self.t.len() {
             let t = self.t[i];
             if t.kind != TokKind::Ident {
-                i += 1;
                 continue;
             }
             let after_dot = i > 0 && matches!(self.t[i - 1].kind, TokKind::Dot | TokKind::OptChain);
             match t.kw {
-                Kw::Import if t.depth == 0 => {
-                    i = self.import_decl(i);
-                    continue;
+                Kw::Import
+                    if t.depth == 0
+                        && !matches!(self.kind(i + 1), TokKind::LParen | TokKind::Dot) =>
+                {
+                    self.shape.module_syntax = true
                 }
-                Kw::Export if t.depth == 0 => {
-                    i = self.export_decl(i);
-                    continue;
-                }
+                Kw::Export if t.depth == 0 => self.shape.module_syntax = true,
                 Kw::Require
                     if !after_dot
                         && self.kind(i + 1) == TokKind::LParen
@@ -578,151 +755,7 @@ impl<'s> Scanner<'s> {
                     }
                 }
             }
-            i += 1;
         }
-    }
-
-    fn record_use(&mut self, start: u32, spec: &'s str, names: Names<'s>, type_only: bool) {
-        self.shape.uses.push(Use {
-            start,
-            spec,
-            names,
-            type_only,
-            namespace: false,
-        });
-    }
-
-    /// `import ...` at the top level; returns the index to continue at.
-    fn import_decl(&mut self, i: usize) -> usize {
-        let start = self.t[i].start;
-        let mut j = i + 1;
-        match self.kind(j) {
-            // Dynamic import / import.meta: not a declaration.
-            TokKind::LParen | TokKind::Dot => return i + 1,
-            _ => {}
-        }
-        self.shape.module_syntax = true;
-        if self.is_literal_tok(j) {
-            if let Some(spec) = self.literal(j) {
-                self.record_use(start, spec, Names::Some(Vec::new()), false);
-                self.shape.executes.push(spec);
-            }
-            return j + 1;
-        }
-        let mut type_only = false;
-        if (self.is(j, b"type") || self.is(j, b"typeof"))
-            && !(self.tok(j + 1).kw == Kw::From && self.is_literal_tok(j + 2))
-            && self.kind(j + 1) != TokKind::Comma
-            && self.kind(j + 1) != TokKind::Assign
-        {
-            type_only = true;
-            j += 1;
-        }
-        let mut all = false;
-        if (self.is(j, b"defer") || self.is(j, b"source"))
-            && matches!(self.kind(j + 1), TokKind::Star | TokKind::Ident)
-            && self.tok(j + 1).kw != Kw::From
-        {
-            all = true;
-            j += 1;
-        }
-        let mut names: Vec<&'s str> = Vec::new();
-        let mut ns: Option<usize> = None;
-        if self.kind(j) == TokKind::Ident
-            && !(self.tok(j).kw == Kw::From && self.is_literal_tok(j + 1))
-        {
-            // Default binding, or TS `import x = ...`.
-            if self.kind(j + 1) == TokKind::Assign {
-                return self.import_equals(i, j, type_only);
-            }
-            names.push("default");
-            j += 1;
-            if self.kind(j) == TokKind::Comma {
-                j += 1;
-            }
-        }
-        match self.kind(j) {
-            TokKind::Star => {
-                if self.tok(j + 1).kw != Kw::As || self.kind(j + 2) != TokKind::Ident {
-                    return j;
-                }
-                ns = Some(j + 2);
-                j += 3;
-            }
-            TokKind::LBrace => {
-                let Some(end) = self.after_group(j) else {
-                    return j + 1;
-                };
-                let close = end - 1;
-                let mut k = j + 1;
-                while k < close {
-                    let first = k;
-                    while k < close && self.kind(k) != TokKind::Comma {
-                        k += 1;
-                    }
-                    // Specifier tokens first..k: [type] name [as local].
-                    let len = k - first;
-                    let mut a = first;
-                    if len >= 2
-                        && self.is(first, b"type")
-                        && !(len == 3 && self.tok(first + 1).kw == Kw::As)
-                    {
-                        a += 1;
-                    }
-                    if a < k {
-                        match self.name(a) {
-                            Some(n) => names.push(n),
-                            None => all = true,
-                        }
-                    }
-                    k += 1;
-                }
-                j = end;
-            }
-            _ => {}
-        }
-        if self.tok(j).kw != Kw::From || !self.is_literal_tok(j + 1) {
-            return j.max(i + 1);
-        }
-        let Some(spec) = self.literal(j + 1) else {
-            return j + 2;
-        };
-        let names = if all {
-            Names::All
-        } else if let Some(b) = ns {
-            self.namespaces.push((self.shape.uses.len(), b));
-            Names::Some(names)
-        } else {
-            Names::Some(names)
-        };
-        self.record_use(start, spec, names, type_only);
-        if ns.is_some()
-            && let Some(u) = self.shape.uses.last_mut()
-        {
-            u.namespace = true;
-        }
-        if !type_only {
-            self.shape.executes.push(spec);
-        }
-        j + 2
-    }
-
-    /// TS `import x = require('y')` (`j` is the index of `x`).
-    fn import_equals(&mut self, i: usize, j: usize, type_only: bool) -> usize {
-        if self.tok(j + 2).kw == Kw::Require
-            && self.kind(j + 3) == TokKind::LParen
-            && self.is_literal_tok(j + 4)
-            && self.kind(j + 5) == TokKind::RParen
-        {
-            if let Some(spec) = self.literal(j + 4) {
-                self.record_use(self.t[i].start, spec, Names::All, type_only);
-                if !type_only {
-                    self.shape.executes.push(spec);
-                }
-            }
-            return j + 6;
-        }
-        j + 2
     }
 
     /// `require('x')` at `i` (`(` literal `)` follow).
@@ -734,7 +767,7 @@ impl<'s> Scanner<'s> {
         let names = if matches!(self.kind(after), TokKind::Dot | TokKind::OptChain)
             && self.kind(after + 1) == TokKind::Ident
         {
-            self.ident_str(after + 1)
+            self.name(after + 1)
                 .map(|n| Names::Some(vec![n]))
                 .unwrap_or(Names::All)
         } else if i >= 2
@@ -754,7 +787,13 @@ impl<'s> Scanner<'s> {
         } else {
             Names::All
         };
-        self.record_use(self.t[i].start, spec, names, false);
+        self.shape.uses.push(Use {
+            start: self.t[i].start,
+            spec,
+            names,
+            type_only: false,
+            namespace: false,
+        });
     }
 
     /// Property names read by an object destructuring pattern `{ ... }`
@@ -871,210 +910,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// `export ...` at the top level; returns the index to continue at.
-    fn export_decl(&mut self, i: usize) -> usize {
-        self.shape.module_syntax = true;
-        let start = self.t[i].start;
-        let mut j = i + 1;
-        let mut type_only = false;
-        if self.tok(j).kw == Kw::Type && matches!(self.kind(j + 1), TokKind::LBrace | TokKind::Star)
-        {
-            type_only = true;
-            j += 1;
-        }
-        match self.kind(j) {
-            TokKind::Star => {
-                let mut kind = ReExportKind::Star;
-                let mut k = j + 1;
-                if self.tok(k).kw == Kw::As {
-                    match self.name(k + 1) {
-                        Some(n) => kind = ReExportKind::Namespace(n),
-                        None => {
-                            self.shape.exports_open = true;
-                            return k + 1;
-                        }
-                    }
-                    k += 2;
-                }
-                if self.tok(k).kw == Kw::From && self.is_literal_tok(k + 1) {
-                    match self.literal(k + 1) {
-                        Some(spec) => {
-                            if matches!(kind, ReExportKind::Star) {
-                                self.shape.exports_open = true;
-                            }
-                            self.shape.reexports.push(ReExport {
-                                start,
-                                spec,
-                                kind,
-                                type_only,
-                            });
-                            if !type_only {
-                                self.shape.executes.push(spec);
-                            }
-                        }
-                        None => self.shape.exports_open = true,
-                    }
-                    return k + 2;
-                }
-                self.shape.exports_open = true;
-                k
-            }
-            TokKind::LBrace => {
-                let Some(end) = self.after_group(j) else {
-                    self.shape.exports_open = true;
-                    return j + 1;
-                };
-                let close = end - 1;
-                let mut pairs: Vec<(&'s str, &'s str)> = Vec::new();
-                let mut ok = true;
-                let mut k = j + 1;
-                while k < close {
-                    let first = k;
-                    while k < close && self.kind(k) != TokKind::Comma {
-                        k += 1;
-                    }
-                    let mut a = first;
-                    let len = k - first;
-                    if len >= 2
-                        && self.is(first, b"type")
-                        && !(len == 3 && self.tok(first + 1).kw == Kw::As)
-                    {
-                        a += 1;
-                    }
-                    let n = k - a;
-                    match n {
-                        0 => {}
-                        1 => match self.name(a) {
-                            Some(x) => pairs.push((x, x)),
-                            None => ok = false,
-                        },
-                        3 if self.tok(a + 1).kw == Kw::As => match (self.name(a), self.name(a + 2))
-                        {
-                            (Some(x), Some(y)) => pairs.push((x, y)),
-                            _ => ok = false,
-                        },
-                        _ => ok = false,
-                    }
-                    k += 1;
-                }
-                if self.tok(end).kw == Kw::From && self.is_literal_tok(end + 1) {
-                    match (ok, self.literal(end + 1)) {
-                        (true, Some(spec)) => {
-                            self.shape.reexports.push(ReExport {
-                                start,
-                                spec,
-                                kind: ReExportKind::Named(pairs),
-                                type_only,
-                            });
-                            if !type_only {
-                                self.shape.executes.push(spec);
-                            }
-                        }
-                        _ => self.shape.exports_open = true,
-                    }
-                    return end + 2;
-                }
-                if !ok {
-                    self.shape.exports_open = true;
-                }
-                for (_, to) in pairs {
-                    self.shape.exports.push(to);
-                }
-                end
-            }
-            TokKind::Assign => {
-                self.shape.exports_open = true;
-                j + 1
-            }
-            _ => j,
-        }
-    }
-
-    // ---------------------------------------------------------------------------------
-    // Namespace member analysis, mocks, export bookkeeping
-    // ---------------------------------------------------------------------------------
-
-    fn finish(&mut self) {
-        if !self.namespaces.is_empty() {
-            self.namespace_members();
-        }
-        if !self.shape.mocked.is_empty() {
-            let mocked: HashSet<&str> = self.shape.mocked.iter().copied().collect();
-            for u in &mut self.shape.uses {
-                if mocked.contains(u.spec) {
-                    u.names = Names::All;
-                }
-            }
-        }
-        for u in &mut self.shape.uses {
-            if let Names::Some(v) = &mut u.names {
-                v.sort_unstable();
-                v.dedup();
-            }
-        }
-        self.shape.mocked.sort_unstable();
-        self.shape.mocked.dedup();
-    }
-
-    /// Resolves `import * as ns` uses to the static members accessed on `ns`.
-    fn namespace_members(&mut self) {
-        let mut by_name: HashMap<&'s [u8], Vec<(usize, usize)>> = HashMap::new();
-        for &(u, b) in &self.namespaces {
-            by_name.entry(self.text(b)).or_default().push((u, b));
-        }
-        let mut all: HashSet<usize> = HashSet::new();
-        let mut members: HashMap<usize, Vec<&'s str>> = HashMap::new();
-        // A binding declared twice is a syntax error; keep the scan linear.
-        by_name.retain(|_, list| {
-            if list.len() > 1 {
-                all.extend(list.iter().map(|&(u, _)| u));
-                false
-            } else {
-                true
-            }
-        });
-        if self.has_jsx {
-            // JSX tag names (`<ns.Comp />`) are not tokens.
-            all.extend(self.namespaces.iter().map(|&(u, _)| u));
-        } else {
-            for i in 0..self.t.len() {
-                if self.t[i].kind != TokKind::Ident {
-                    continue;
-                }
-                let Some(list) = by_name.get(self.text(i)) else {
-                    continue;
-                };
-                if list.iter().any(|&(_, b)| b == i) {
-                    continue;
-                }
-                if i > 0 && matches!(self.t[i - 1].kind, TokKind::Dot | TokKind::OptChain) {
-                    continue; // a property of something else
-                }
-                let member = (matches!(self.kind(i + 1), TokKind::Dot | TokKind::OptChain)
-                    && self.kind(i + 2) == TokKind::Ident)
-                    .then(|| self.ident_str(i + 2))
-                    .flatten();
-                for &(u, _) in list {
-                    match member {
-                        Some(m) => members.entry(u).or_default().push(m),
-                        None => {
-                            all.insert(u);
-                        }
-                    }
-                }
-            }
-        }
-        for &(u, _) in &self.namespaces {
-            let use_ = &mut self.shape.uses[u];
-            if all.contains(&u) {
-                use_.names = Names::All;
-            } else if let Names::Some(v) = &mut use_.names {
-                v.extend(members.remove(&u).unwrap_or_default());
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------------------------
     // Pass 2: side effects
     // ---------------------------------------------------------------------------------
 
