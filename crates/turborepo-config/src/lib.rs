@@ -1081,7 +1081,7 @@ mod test {
             .unwrap();
 
         let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert("turbo_log_order".into(), "grouped".into());
+        env.insert("turbo_log_order".into(), "GrOuPeD".into());
 
         let builder = TurborepoConfigBuilder {
             repo_root,

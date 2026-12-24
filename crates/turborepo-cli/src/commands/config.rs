@@ -1,7 +1,7 @@
 use camino::Utf8Path;
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_repository::{package_graph::PackageGraph, repository_loader::RepositoryLoader};
+use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_turbo_json::RootConfig;
 use turborepo_types::{EnvMode, UIMode};
 
@@ -46,11 +46,13 @@ pub async fn run(
         .map(RootConfig::future_flags)
         .unwrap_or_default();
     let features = RepositoryLoader::new(&future_flags);
-    let root_package_json = features.load_root_package_json(&repo_root)?;
-
-    let builder = PackageGraph::builder_optional(&repo_root, root_package_json)
-        .with_allow_no_package_manager(config.allow_no_package_manager());
-    let package_graph = features.configure(builder).build().await?;
+    let observation = features.observe_root(&repo_root)?;
+    let package_graph = features
+        .load(
+            observation,
+            LoadOptions::new().with_allow_no_package_manager(config.allow_no_package_manager()),
+        )
+        .await?;
 
     let package_manager = package_graph
         .javascript()

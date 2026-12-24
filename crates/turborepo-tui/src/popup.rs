@@ -70,7 +70,7 @@ pub fn popup(area: Rect) -> List<'static> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tui::{event::Event, keymap::bound_hint_events};
+    use crate::{event::Event, keymap::bound_hint_events};
 
     #[test]
     fn test_help_lines_name_bound_keys() {

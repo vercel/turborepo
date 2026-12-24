@@ -234,12 +234,7 @@ impl ResolvedConfigurationOptions for EnvVars {
         let env_mode = self
             .output_map
             .get("env_mode")
-            .map(|s| s.as_str())
-            .and_then(|s| match s {
-                "strict" => Some(EnvMode::Strict),
-                "loose" => Some(EnvMode::Loose),
-                _ => None,
-            });
+            .and_then(|s| s.parse::<EnvMode>().ok());
 
         let cache_dir = self.output_map.get("cache_dir").map(|s| s.clone().into());
         let cache_max_age = self.output_map.get("cache_max_age").cloned();
@@ -256,11 +251,9 @@ impl ResolvedConfigurationOptions for EnvVars {
             .output_map
             .get("log_order")
             .filter(|s| !s.is_empty())
-            .map(|s| match s.to_ascii_lowercase().as_str() {
-                "auto" => Ok(LogOrder::Auto),
-                "stream" => Ok(LogOrder::Stream),
-                "grouped" => Ok(LogOrder::Grouped),
-                _ => Err(Error::InvalidLogOrder("auto, stream, grouped".into())),
+            .map(|s| {
+                s.parse::<LogOrder>()
+                    .map_err(|_| Error::InvalidLogOrder("auto, stream, grouped".into()))
             })
             .transpose()?;
 
@@ -477,6 +470,22 @@ mod test {
             .unwrap();
 
         assert_eq!(config.log_order(), LogOrder::Stream);
+    }
+
+    #[test]
+    fn test_log_order_invalid_env_setting_is_rejected() {
+        let mut env: HashMap<OsString, OsString> = HashMap::new();
+        env.insert("turbo_log_order".into(), "sideways".into());
+
+        let error = EnvVars::new(&env)
+            .unwrap()
+            .get_configuration_options(&ConfigurationOptions::default())
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "TURBO_LOG_ORDER should be one of: auto, stream, grouped"
+        );
     }
 
     #[test]

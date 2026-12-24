@@ -1,5 +1,8 @@
 import type { SchemaV1 } from "@turbo/types";
-import { getTurboConfigs, resolveTurboConfigPath } from "@turbo/utils";
+import {
+  getTurboConfigs,
+  resolveTurboConfigPath
+} from "@turbo/utils/get-turbo-configs";
 import type { TransformerArgs, Transformer } from "../types";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";

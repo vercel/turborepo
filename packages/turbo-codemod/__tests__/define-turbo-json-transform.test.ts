@@ -1,7 +1,7 @@
 import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import fs from "fs-extra";
-import type { TurboJsonEdit } from "@turbo/utils";
+import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import {
   defineTurboJsonTransform,
   type TurboJsonTransform,

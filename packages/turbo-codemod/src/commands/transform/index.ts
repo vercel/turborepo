@@ -1,6 +1,6 @@
 import picocolors from "picocolors";
 import { input, select } from "@inquirer/prompts";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { TRANSFORMS } from "../../utils/load-transformers";
 import { checkGitStatus } from "../../utils/check-git-status";
 import { directoryInfo } from "../../utils/directory-info";

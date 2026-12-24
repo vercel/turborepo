@@ -5,13 +5,12 @@ use insta::assert_snapshot;
 use itertools::Itertools;
 use pretty_assertions::assert_eq;
 use turborepo_run::opts::RunInvocation;
-use turborepo_types::{ContinueMode, DryRunMode, LogOrder, LogPrefix, OutputLogsMode};
+use turborepo_types::{ContinueMode, DryRunMode, EnvMode, LogOrder, LogPrefix, OutputLogsMode};
 
 use crate::{
     cli::{
-        ContinueModeArg, DryRunModeArg, EnvModeArg, ExecutionArgs, GenerateCommand,
-        GeneratorCustomArgs, GraphOutput, LogOrderArg, LogPrefixArg, NonEmptyPath,
-        OutputLogsModeArg, PrintEnv, RunArgs, should_maintain_agent_guidance,
+        ExecutionArgs, GenerateCommand, GeneratorCustomArgs, GraphOutput, NonEmptyPath, PrintEnv,
+        RunArgs, should_maintain_agent_guidance,
     },
     invocation::Invocation,
 };
@@ -41,6 +40,32 @@ fn get_subcommand(name: &str) -> &'static usage::Command<'static> {
 }
 
 #[test]
+fn log_order_flag_is_case_insensitive_and_rejects_unknown_values() {
+    let args = parse_args(["turbo", "run", "build", "--log-order", "StReAm"]).unwrap();
+    assert_eq!(
+        args.execution_args().unwrap().log_order,
+        Some(LogOrder::Stream)
+    );
+    assert_matches!(
+        parse_args(["turbo", "run", "build", "--log-order", "sideways"]),
+        Err(err) if err.to_string().contains("invalid log order: sideways")
+    );
+}
+
+#[test]
+fn ui_flag_accepts_every_shared_ui_mode() {
+    let args = parse_args([
+        "turbo",
+        "--ui",
+        "stream-with-experimental-timestamps",
+        "run",
+        "build",
+    ])
+    .unwrap();
+    assert_eq!(args.ui, Some(turborepo_types::UIMode::StreamWithTimestamps));
+}
+
+#[test]
 fn default_run_invocation_matches_default_arguments() {
     let args = Args {
         command: Some(Command::Run {
@@ -58,19 +83,20 @@ fn run_invocation_converts_run_command_arguments() {
     let run_args = RunArgs {
         graph: Some(GraphOutput("graph.svg".into())),
         parallel: true,
-        dry_run: Some(DryRunModeArg::Json),
+        profile: Some("profile.json".into()),
+        dry_run: Some(DryRunMode::Json),
         no_cache: true,
         cache_workers: 20,
         ..Default::default()
     };
     let execution_args = ExecutionArgs {
-        output_logs: Some(OutputLogsModeArg::ErrorsOnly),
-        log_prefix: LogPrefixArg::None,
+        output_logs: Some(OutputLogsMode::ErrorsOnly),
+        log_prefix: LogPrefix::None,
         json: true,
         log_file: Some(Some("turbo.log".into())),
         tasks: vec!["build".into()],
         framework_inference: Some(false),
-        continue_execution: ContinueModeArg::Always,
+        continue_execution: ContinueMode::Always,
         pass_through_args: vec!["--watch".into()],
         only: true,
         single_package: true,
@@ -310,7 +336,7 @@ fn config_accepts_run_configuration_flags_before_command() {
     assert_eq!(args.command, Some(Command::Config));
     let execution_args = args.execution_args().unwrap();
     assert_eq!(execution_args.concurrency.as_deref(), Some("5"));
-    assert_eq!(execution_args.env_mode, Some(EnvModeArg::Loose));
+    assert_eq!(execution_args.env_mode, Some(EnvMode::Loose));
     assert_eq!(
         execution_args
             .cache_dir
@@ -1013,7 +1039,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                env_mode: Some(EnvModeArg::Strict),
+                env_mode: Some(EnvMode::Strict),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1028,7 +1054,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                env_mode: Some(EnvModeArg::Loose),
+                env_mode: Some(EnvMode::Loose),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1043,7 +1069,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                env_mode: Some(EnvModeArg::Strict),
+                env_mode: Some(EnvMode::Strict),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1119,7 +1145,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                continue_execution: ContinueModeArg::Always,
+                continue_execution: ContinueMode::Always,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1134,7 +1160,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                continue_execution: ContinueModeArg::Always,
+                continue_execution: ContinueMode::Always,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1149,7 +1175,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                continue_execution: ContinueModeArg::DependenciesSuccessful,
+                continue_execution: ContinueMode::DependenciesSuccessful,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1167,7 +1193,7 @@ use crate::cli::{Args, Command};
                 ..get_default_execution_args()
             },
             run_args: RunArgs {
-                dry_run: Some(DryRunModeArg::Text),
+                dry_run: Some(DryRunMode::Text),
                 ..get_default_run_args()
             }
         }),
@@ -1184,7 +1210,7 @@ use crate::cli::{Args, Command};
                 ..get_default_execution_args()
             },
             run_args: RunArgs {
-                dry_run: Some(DryRunModeArg::Json),
+                dry_run: Some(DryRunMode::Json),
                 ..get_default_run_args()
             }
         }),
@@ -1405,7 +1431,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                output_logs: Some(OutputLogsModeArg::Full),
+                output_logs: Some(OutputLogsMode::Full),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1420,7 +1446,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                output_logs: Some(OutputLogsModeArg::None),
+                output_logs: Some(OutputLogsMode::None),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1435,7 +1461,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                output_logs: Some(OutputLogsModeArg::HashOnly),
+                output_logs: Some(OutputLogsMode::HashOnly),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1450,7 +1476,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_order: Some(LogOrderArg::Stream),
+                log_order: Some(LogOrder::Stream),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1465,7 +1491,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_order: Some(LogOrderArg::Grouped),
+                log_order: Some(LogOrder::Grouped),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1480,7 +1506,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_prefix: LogPrefixArg::Auto,
+                log_prefix: LogPrefix::Auto,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1495,7 +1521,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_prefix: LogPrefixArg::None,
+                log_prefix: LogPrefix::None,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1510,7 +1536,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                  tasks: vec!["build".to_string()],
-                 log_prefix: LogPrefixArg::Task,
+                 log_prefix: LogPrefix::Task,
                  ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -3018,6 +3044,106 @@ fn every_flag_that_collects_values_may_be_given_twice() {
         }
     });
     assert!(checked >= 8, "the walk found {checked} list flags");
+}
+
+const NPM_WRAPPER: &str = include_str!("../../../../packages/turbo/bin/turbo");
+
+fn npm_wrapper_flag_set(name: &str) -> std::collections::BTreeSet<String> {
+    let marker = format!("const {name} = new Set([");
+    let (_, after) = NPM_WRAPPER
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("the npm wrapper does not declare {name}"));
+    let body = after
+        .split_once("]);")
+        .unwrap_or_else(|| panic!("the npm wrapper does not close {name}"))
+        .0;
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Default)]
+struct WrapperFlagCategories {
+    switches: std::collections::BTreeSet<String>,
+    value: std::collections::BTreeSet<String>,
+    optional_value: std::collections::BTreeSet<String>,
+}
+
+impl WrapperFlagCategories {
+    fn from_flags(flags: impl IntoIterator<Item = usage::spec::FlagMeta<'static>>) -> Self {
+        let mut categories = Self::default();
+        for meta in flags {
+            let flag = meta.flag;
+            if flag.takes_value && !flag.require_equals {
+                let set = if flag.value_optional {
+                    &mut categories.optional_value
+                } else {
+                    &mut categories.value
+                };
+                set.extend(flag.longs.iter().map(|long| format!("--{long}")));
+                set.extend(
+                    flag.shorts
+                        .iter()
+                        .map(|short| format!("-{}", char::from(*short))),
+                );
+            } else {
+                categories
+                    .switches
+                    .extend(flag.longs.iter().map(|long| format!("--{long}")));
+            }
+        }
+        categories
+    }
+}
+
+#[test]
+fn the_npm_wrapper_reads_its_flag_sets_from_the_same_grammar() {
+    use usage::spec::CommandArgs;
+
+    let global = WrapperFlagCategories::from_flags(super::flag_names::root().flags.iter().copied());
+    assert_eq!(
+        npm_wrapper_flag_set("GLOBAL_VALUE_FLAGS"),
+        global.value,
+        "GLOBAL_VALUE_FLAGS drifted from the root grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("GLOBAL_OPTIONAL_VALUE_FLAGS"),
+        global.optional_value,
+        "GLOBAL_OPTIONAL_VALUE_FLAGS drifted from the root grammar"
+    );
+    assert!(
+        npm_wrapper_flag_set("GLOBAL_VALUE_FLAGS")
+            .is_disjoint(&npm_wrapper_flag_set("GLOBAL_OPTIONAL_VALUE_FLAGS"))
+    );
+
+    let run_flags: Vec<_> = [RunArgs::META, ExecutionArgs::META]
+        .iter()
+        .flat_map(|meta| meta.flags.iter().copied())
+        .collect();
+    let mut run = WrapperFlagCategories::from_flags(run_flags.iter().copied());
+    // Native parsing strips `--single-package` before identifying a command, so
+    // the wrapper must not treat a bare `--single-package` as selecting `run`.
+    assert!(
+        run.switches.remove("--single-package"),
+        "`--single-package` is no longer a run switch; revisit the npm wrapper's omission"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_BOOL_FLAGS"),
+        run.switches,
+        "RUN_BOOL_FLAGS drifted from the run grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_VALUE_FLAGS"),
+        run.value,
+        "RUN_VALUE_FLAGS drifted from the run grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_OPTIONAL_VALUE_FLAGS"),
+        run.optional_value,
+        "RUN_OPTIONAL_VALUE_FLAGS drifted from the run grammar"
+    );
 }
 
 #[test]

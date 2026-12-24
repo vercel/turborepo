@@ -167,7 +167,7 @@ impl RepositoryTask {
             None => self
                 .package
                 .run()
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_task_context(self.package.get_name())
                 .is_some_and(|context| context.native_tasks().defines(&self.name)),
@@ -186,7 +186,7 @@ impl RepositoryTask {
             None => self
                 .package
                 .run()
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_task_context(self.package.get_name())
                 .and_then(|context| context.native_tasks().get(&self.name))
@@ -274,7 +274,7 @@ impl RepositoryTask {
         }
 
         let package_context = run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_task_context(self.package.get_name())?;
         Some(package_context.task_log(&self.name).disk_path().to_string())

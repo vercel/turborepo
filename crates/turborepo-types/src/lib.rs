@@ -82,6 +82,18 @@ impl fmt::Display for EnvMode {
     }
 }
 
+impl FromStr for EnvMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "loose" => Ok(Self::Loose),
+            "strict" => Ok(Self::Strict),
+            _ => Err("expected one of: loose, strict".into()),
+        }
+    }
+}
+
 /// Signals that task execution should stop.
 ///
 /// This is used to communicate back to the engine whether dependent tasks
@@ -138,6 +150,21 @@ impl fmt::Display for OutputLogsMode {
     }
 }
 
+impl FromStr for OutputLogsMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "full" => Ok(Self::Full),
+            "none" => Ok(Self::None),
+            "hash-only" => Ok(Self::HashOnly),
+            "new-only" => Ok(Self::NewOnly),
+            "errors-only" => Ok(Self::ErrorsOnly),
+            _ => Err(format!("invalid output logs mode: {value}")),
+        }
+    }
+}
+
 /// Dry run output mode.
 ///
 /// Controls the format of dry run output:
@@ -155,6 +182,18 @@ impl fmt::Display for DryRunMode {
             DryRunMode::Text => "text",
             DryRunMode::Json => "json",
         })
+    }
+}
+
+impl FromStr for DryRunMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("invalid dry-run mode: {value}")),
+        }
     }
 }
 
@@ -201,6 +240,19 @@ impl fmt::Display for UIMode {
     }
 }
 
+impl FromStr for UIMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "tui" => Ok(Self::Tui),
+            "stream" => Ok(Self::Stream),
+            "stream-with-experimental-timestamps" => Ok(Self::StreamWithTimestamps),
+            _ => Err(format!("invalid UI mode: {value}")),
+        }
+    }
+}
+
 impl UIMode {
     pub fn use_tui(&self) -> bool {
         matches!(self, Self::Tui)
@@ -231,6 +283,19 @@ impl fmt::Display for LogOrder {
             LogOrder::Stream => "stream",
             LogOrder::Grouped => "grouped",
         })
+    }
+}
+
+impl FromStr for LogOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "stream" => Ok(Self::Stream),
+            "grouped" => Ok(Self::Grouped),
+            _ => Err(format!("invalid log order: {value}")),
+        }
     }
 }
 
@@ -267,6 +332,19 @@ impl fmt::Display for ContinueMode {
     }
 }
 
+impl FromStr for ContinueMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "never" => Ok(Self::Never),
+            "dependencies-successful" => Ok(Self::DependenciesSuccessful),
+            "always" => Ok(Self::Always),
+            _ => Err(format!("invalid continue mode: {value}")),
+        }
+    }
+}
+
 /// Log prefix mode for task output.
 ///
 /// Controls how task output lines are prefixed:
@@ -291,6 +369,19 @@ impl fmt::Display for LogPrefix {
             LogPrefix::None => "none",
             LogPrefix::Task => "task",
         })
+    }
+}
+
+impl FromStr for LogPrefix {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "none" => Ok(Self::None),
+            "task" => Ok(Self::Task),
+            _ => Err(format!("invalid log prefix: {value}")),
+        }
     }
 }
 
@@ -670,6 +761,73 @@ mod tests {
     #[test]
     fn env_mode_default() {
         assert_eq!(EnvMode::default(), EnvMode::Strict);
+    }
+
+    #[test]
+    fn enums_parse_known_values_and_reject_unknown() {
+        assert_eq!("never".parse(), Ok(ContinueMode::Never));
+        assert_eq!(
+            "dependencies-successful".parse(),
+            Ok(ContinueMode::DependenciesSuccessful)
+        );
+        assert_eq!("always".parse(), Ok(ContinueMode::Always));
+        assert_eq!(
+            "sometimes".parse::<ContinueMode>(),
+            Err("invalid continue mode: sometimes".into())
+        );
+
+        assert_eq!("loose".parse(), Ok(EnvMode::Loose));
+        assert_eq!("strict".parse(), Ok(EnvMode::Strict));
+        assert_eq!(
+            "unknown".parse::<EnvMode>(),
+            Err("expected one of: loose, strict".into())
+        );
+
+        assert_eq!("auto".parse(), Ok(LogOrder::Auto));
+        assert_eq!("stream".parse(), Ok(LogOrder::Stream));
+        assert_eq!("grouped".parse(), Ok(LogOrder::Grouped));
+        assert_eq!("StReAm".parse(), Ok(LogOrder::Stream));
+        assert_eq!("GROUPED".parse(), Ok(LogOrder::Grouped));
+        assert_eq!(
+            "sideways".parse::<LogOrder>(),
+            Err("invalid log order: sideways".into())
+        );
+
+        assert_eq!("auto".parse(), Ok(LogPrefix::Auto));
+        assert_eq!("none".parse(), Ok(LogPrefix::None));
+        assert_eq!("task".parse(), Ok(LogPrefix::Task));
+        assert_eq!(
+            "blah".parse::<LogPrefix>(),
+            Err("invalid log prefix: blah".into())
+        );
+
+        assert_eq!("full".parse(), Ok(OutputLogsMode::Full));
+        assert_eq!("none".parse(), Ok(OutputLogsMode::None));
+        assert_eq!("hash-only".parse(), Ok(OutputLogsMode::HashOnly));
+        assert_eq!("new-only".parse(), Ok(OutputLogsMode::NewOnly));
+        assert_eq!("errors-only".parse(), Ok(OutputLogsMode::ErrorsOnly));
+        assert_eq!(
+            "everything".parse::<OutputLogsMode>(),
+            Err("invalid output logs mode: everything".into())
+        );
+
+        assert_eq!("tui".parse(), Ok(UIMode::Tui));
+        assert_eq!("stream".parse(), Ok(UIMode::Stream));
+        assert_eq!(
+            "stream-with-experimental-timestamps".parse(),
+            Ok(UIMode::StreamWithTimestamps)
+        );
+        assert_eq!(
+            "fancy".parse::<UIMode>(),
+            Err("invalid UI mode: fancy".into())
+        );
+
+        assert_eq!("text".parse(), Ok(DryRunMode::Text));
+        assert_eq!("json".parse(), Ok(DryRunMode::Json));
+        assert_eq!(
+            "yaml".parse::<DryRunMode>(),
+            Err("invalid dry-run mode: yaml".into())
+        );
     }
 
     #[test]

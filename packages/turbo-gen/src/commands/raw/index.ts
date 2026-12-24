@@ -1,4 +1,5 @@
-import { convertCase, logger } from "@turbo/utils";
+import { convertCase } from "@turbo/utils/convert-case";
+import * as logger from "@turbo/utils/logger";
 import { workspace, type TurboGeneratorCLIOptions } from "../workspace";
 import { run, type CustomGeneratorCLIOptions } from "../run";
 

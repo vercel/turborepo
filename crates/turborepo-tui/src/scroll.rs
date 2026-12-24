@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::tui::event::Direction;
+use crate::event::Direction;
 
 /// The maximum number of lines that can be scrolled per event.
 /// Increase for a higher top speed; decrease for a lower top speed.

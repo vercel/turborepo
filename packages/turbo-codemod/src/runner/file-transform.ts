@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
-import { logger, readTurboJson } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { readTurboJson } from "@turbo/utils/turbo-json";
 import picocolors from "picocolors";
 import type { Change } from "diff";
 import { diffLines, diffJson } from "diff";

@@ -25,12 +25,9 @@ use tonic::{server::NamedService, transport::Server};
 use tower::ServiceBuilder;
 use tracing::{info, trace, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_filewatch::{
-    FileSystemWatcher, WatchError, WatchScope, cookies::CookieWriter, hash_watcher::HashWatcher,
-    package_watcher::PackageWatcher,
-};
+use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchScope, WatchStack};
 use turborepo_repository::package_manager;
-use turborepo_scm::SCM;
+use turborepo_scm::FileHashMode;
 
 use super::{bump_timeout::BumpTimeout, endpoint::SocketOpenError, proto};
 use crate::{
@@ -55,10 +52,8 @@ pub enum CloseReason {
 /// a general API and close this up.
 pub struct FileWatching<W: PackageChangesWatcher + 'static> {
     repo_root: AbsoluteSystemPathBuf,
-    watcher: Arc<FileSystemWatcher>,
-    pub package_watcher: Arc<PackageWatcher>,
+    stack: WatchStack,
     pub package_changes_watcher: OnceLock<Arc<W>>,
-    pub hash_watcher: Arc<HashWatcher>,
     custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
     allow_no_package_manager: bool,
     package_changes_watcher_factory: Arc<dyn Fn(PackageChangesWatcherArgs) -> W + Send + Sync>,
@@ -77,10 +72,8 @@ impl<W: PackageChangesWatcher + 'static> Clone for FileWatching<W> {
 
         Self {
             repo_root: self.repo_root.clone(),
-            watcher: self.watcher.clone(),
-            package_watcher: self.package_watcher.clone(),
+            stack: self.stack.clone(),
             package_changes_watcher: new_package_changes_watcher,
-            hash_watcher: self.hash_watcher.clone(),
             custom_turbo_json_path: self.custom_turbo_json_path.clone(),
             allow_no_package_manager: self.allow_no_package_manager,
             package_changes_watcher_factory: self.package_changes_watcher_factory.clone(),
@@ -104,37 +97,17 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
     where
         F: Fn(PackageChangesWatcherArgs) -> W + Send + Sync + 'static,
     {
-        let watcher = Arc::new(FileSystemWatcher::new_with_default_cookie_dir(&repo_root)?);
-        let source = watcher.source();
-
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            source.clone(),
-        );
-        let package_watcher = Arc::new(
-            PackageWatcher::new(
-                repo_root.clone(),
-                source.clone(),
-                cookie_writer,
-                allow_no_package_manager,
-            )
-            .map_err(|e| WatchError::Setup(format!("{e:?}")))?,
-        );
-        let scm = SCM::new(&repo_root);
-        let hash_watcher = Arc::new(HashWatcher::new(
+        let stack = WatchStack::start(
             repo_root.clone(),
-            package_watcher.watch_discovery(),
-            source,
-            scm,
-        ));
+            allow_no_package_manager,
+            FileHashMode::ContentOnly,
+            false,
+        )?;
 
         Ok(FileWatching {
             repo_root,
-            watcher,
-            package_watcher,
+            stack,
             package_changes_watcher: OnceLock::new(),
-            hash_watcher,
             custom_turbo_json_path,
             allow_no_package_manager,
             package_changes_watcher_factory: Arc::new(package_changes_watcher_factory),
@@ -146,9 +119,9 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
             .get_or_init(|| {
                 let args = PackageChangesWatcherArgs {
                     repo_root: self.repo_root.clone(),
-                    file_events: self.watcher.source(),
-                    package_discovery: self.package_watcher.watch_discovery(),
-                    hash_watcher: self.hash_watcher.clone(),
+                    file_events: self.stack.source(),
+                    package_discovery: self.stack.package_watcher().watch_discovery(),
+                    hash_watcher: self.stack.hash_watcher().clone(),
                     custom_turbo_json_path: self.custom_turbo_json_path.clone(),
                     allow_no_package_manager: self.allow_no_package_manager,
                 };
@@ -159,7 +132,7 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
 
     /// Get the file system watcher
     pub fn file_watcher(&self) -> &Arc<FileSystemWatcher> {
-        &self.watcher
+        self.stack.watcher()
     }
 }
 
@@ -405,7 +378,7 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
 ) -> Result<(), WatchError> {
     let watched_root = root.clone();
     let mut recv_events = filewatching_access
-        .watcher
+        .stack
         .source()
         .subscribe(WatchScope::predicate(move |path| {
             path == watched_root.as_std_path()

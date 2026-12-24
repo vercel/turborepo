@@ -6,7 +6,9 @@ import type { Project } from "@turbo/workspaces";
 import type { NodePlopAPI, PlopGenerator } from "node-plop";
 import nodePlop from "node-plop";
 import { Separator } from "@inquirer/prompts";
-import { searchUp, getTurboConfigs, logger } from "@turbo/utils";
+import { searchUp } from "@turbo/utils/search-up";
+import { getTurboConfigs } from "@turbo/utils/get-turbo-configs";
+import * as logger from "@turbo/utils/logger";
 import { build as esbuild } from "esbuild";
 import { GeneratorError } from "./error";
 

@@ -282,6 +282,16 @@ impl RootObservation {
         }
         Ok(false)
     }
+    /// The root manifest `into_graph_parts` passes to graph construction:
+    /// present unless a native workspace makes incidental JavaScript metadata
+    /// non-participating.
+    pub fn root_package_json(&self) -> Option<&crate::package_json::PackageJson> {
+        let has_native_workspace = !self.plan.native_workspaces.is_empty();
+        self.javascript
+            .as_ref()
+            .filter(|workspace| !has_native_workspace || workspace.participates_in_graph())
+            .map(javascript::JavaScriptWorkspace::package_json)
+    }
     pub fn into_javascript(self) -> Option<javascript::JavaScriptRoot> {
         self.javascript
             .map(javascript::JavaScriptWorkspace::into_root)

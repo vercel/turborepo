@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runtime oracle for the bound on reads whose path cannot be evaluated
-// (crates/query/src/names.rs, crates/lang-js/src/names.rs).
+// (crates/turborepo-trace-graph/src/names.rs, crates/turborepo-trace-lang-js/src/names.rs).
 //
 // The claim under test: a read with a computed path can only read a repository file that a
 // string or a file location of the code loaded with it names (or that a reference, a

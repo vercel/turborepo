@@ -2,12 +2,10 @@ import path from "node:path";
 import fs from "node:fs";
 import type { Rule } from "eslint";
 import type { Node, MemberExpression } from "estree";
-import {
-  type PackageJson,
-  logger,
-  searchUp,
-  clearConfigCaches
-} from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
+import * as logger from "@turbo/utils/logger";
+import { searchUp } from "@turbo/utils/search-up";
+import { clearConfigCaches } from "@turbo/utils/get-turbo-configs";
 import { frameworks } from "@turbo/types";
 import { RULES } from "../constants";
 import { Project, getWorkspaceFromFilePath } from "../utils/calculate-inputs";

@@ -802,11 +802,14 @@ impl Prune {
 
         let features =
             turborepo_repository::repository_loader::RepositoryLoader::new(&input.future_flags);
-        let root_package_json = features.load_root_package_json(&input.repo_root)?;
-
-        let graph_builder = PackageGraph::builder_optional(&input.repo_root, root_package_json)
-            .with_allow_no_package_manager(input.allow_missing_package_manager);
-        let package_graph = features.configure(graph_builder).build().await?;
+        let observation = features.observe_root(&input.repo_root)?;
+        let package_graph = features
+            .load(
+                observation,
+                turborepo_repository::repository_loader::LoadOptions::new()
+                    .with_allow_no_package_manager(input.allow_missing_package_manager),
+            )
+            .await?;
 
         let out_directory =
             AbsoluteSystemPathBuf::from_unknown(&input.repo_root, &input.output_dir);

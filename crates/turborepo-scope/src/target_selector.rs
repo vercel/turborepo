@@ -53,6 +53,20 @@ pub struct TargetSelector {
     pub raw: String,
 }
 
+/// Parse a list of `--filter` patterns into target selectors.
+pub fn parse_target_selectors<I, S>(
+    patterns: I,
+) -> Result<Vec<TargetSelector>, InvalidSelectorError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    patterns
+        .into_iter()
+        .map(|pattern| TargetSelector::from_str(pattern.as_ref()))
+        .collect()
+}
+
 impl FromStr for TargetSelector {
     type Err = InvalidSelectorError;
 
