@@ -330,6 +330,17 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_invocation_named_config_scans_to_nothing() {
+        // `exec -a config turbo` names the program `config` and passes nothing
+        // else, which the scan must read rather than index past.
+        let args = words(&["config"]);
+        let invocation = Invocation::scan(&args);
+        assert_eq!(invocation.command(), None);
+        assert!(invocation.words().is_empty());
+        assert_eq!(invocation.tail(), None);
+    }
+
+    #[test]
     fn an_empty_command_line_scans_to_nothing() {
         let invocation = Invocation::scan(&[]);
         assert_eq!(invocation.command(), None);

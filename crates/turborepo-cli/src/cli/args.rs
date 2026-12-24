@@ -925,11 +925,16 @@ impl Args {
         // `turbo --concurrency=5 config` asks for the configuration the run
         // would use. The word `config` is set aside before the parse so a flag
         // that reads a value cannot take it, and a flag that only selects tasks
-        // leaves the line a run of a task named `config`.
+        // leaves the line a run of a task named `config`. A line whose only word
+        // is the program name has nothing to ask, and a program can be named
+        // `config`.
+        let flags = words
+            .get(1..words.len().saturating_sub(1))
+            .unwrap_or_default();
         let trailing_config = command != Some("exec")
             && words.last().is_some_and(|word| word == "config")
             && command != Some("setup")
-            && words[1..words.len() - 1].iter().any(|word| {
+            && flags.iter().any(|word| {
                 word.to_str().is_some_and(|word| {
                     let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
                     flag.strip_prefix("--")

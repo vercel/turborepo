@@ -34,6 +34,28 @@ fn a_successful_invocation_answers_on_stdout_and_exits_zero() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_bare_invocation_named_config_reports_help_instead_of_crashing() {
+    use std::os::unix::process::CommandExt;
+
+    // `exec -a config turbo` hands the binary one word, its own program name,
+    // and no arguments. The trailing `config` question needs a word before it.
+    let tempdir = tempfile::tempdir().unwrap();
+    let mut command = turborepo_testkit::turbo_command(tempdir.path()).unwrap();
+    command.arg0("config");
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!combined.contains("crashed"), "{combined}");
+    assert!(combined.contains("Usage: turbo"), "{combined}");
+}
+
 #[test]
 fn test_cwd_no_value() {
     let tempdir = tempfile::tempdir().unwrap();

@@ -2630,6 +2630,16 @@ fn test_single_package_removal(test: SinglePackageTestCase) {
 }
 
 #[test]
+fn a_program_named_config_has_no_configuration_question() {
+    // `exec -a config turbo` hands one word: the program name. The trailing
+    // `config` question needs a word before it, and start-up must answer that
+    // rather than indexing past the end of the line.
+    let normalized = Args::normalized_words(vec![OsString::from("config")]);
+    assert!(!normalized.trailing_config);
+    assert_eq!(normalized.words, [OsString::from("config")]);
+}
+
+#[test]
 fn test_set_single_package() {
     let inferred_run = Args::parse_args(
         ["turbo", "--single-package", "build"]
