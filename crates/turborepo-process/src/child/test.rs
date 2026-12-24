@@ -1069,21 +1069,27 @@ async fn test_resize_during_graceful_shutdown_keeps_timeout(use_pty: bool) {
     .unwrap();
 
     let mut readiness = Vec::new();
+    let mut byte = [0u8; 1];
     match child.outputs().unwrap() {
         ChildOutput::Std { mut stdout, .. } => {
-            let mut buf = [0; 4];
-            stdout.read_exact(&mut buf).await.unwrap();
-            readiness.extend_from_slice(&buf);
+            while !readiness.ends_with(b"here") {
+                stdout.read_exact(&mut byte).await.unwrap();
+                if byte[0].is_ascii_graphic() {
+                    readiness.push(byte[0]);
+                }
+            }
         }
         ChildOutput::Pty(mut stdout) => {
-            // A pseudoterminal turns the line ending into `\r\n`, so read it too.
-            let mut buf = [0; 6];
-            stdout.read_exact(&mut buf).unwrap();
-            readiness.extend_from_slice(&buf);
+            while !readiness.ends_with(b"here") {
+                stdout.read_exact(&mut byte).unwrap();
+                if byte[0].is_ascii_graphic() {
+                    readiness.push(byte[0]);
+                }
+            }
         }
     };
     assert_eq!(
-        String::from_utf8_lossy(&readiness).replace(['\r', '\n'], ""),
+        String::from_utf8_lossy(&readiness),
         "here",
         "the child prints its readiness line before the shutdown"
     );
