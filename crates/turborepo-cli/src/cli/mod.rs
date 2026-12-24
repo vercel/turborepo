@@ -5,9 +5,10 @@ pub use error::Error;
 use tracing::{debug, error, log::warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
+use turborepo_build_info::TurboState;
 use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
-use turborepo_shim::{Handoff, TurboState};
+use turborepo_shim::Handoff;
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{

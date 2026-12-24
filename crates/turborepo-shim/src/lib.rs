@@ -17,7 +17,6 @@ mod local_turbo_config;
 mod local_turbo_state;
 pub mod managed_run;
 pub mod run;
-mod turbo_state;
 
 use std::process::ExitStatus;
 
@@ -27,7 +26,6 @@ pub use local_turbo_state::turbo_version_has_shim;
 pub use run::{
     Error, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, ShimResult, ShimRuntime, run_with_args,
 };
-pub use turbo_state::TurboState;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_dirs::ConfigDirs;
 use turborepo_repository::inference::RepoState;
