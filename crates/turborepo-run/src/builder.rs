@@ -2053,7 +2053,7 @@ impl RunBuilder {
                             &pkg_dep_graph,
                             scm,
                             &self.repo_root,
-                            &root_turbo_json.global_deps,
+                            root_turbo_json.global_deps_for_hash(),
                             managed_setup,
                         )?)
                     } else {
@@ -2115,7 +2115,7 @@ impl RunBuilder {
                 scm,
                 &self.repo_root,
                 &turborepo_task_filter::TaskSelectorContext {
-                    global_deps: &root_turbo_json.global_deps,
+                    global_deps: root_turbo_json.global_deps_for_hash(),
                     managed_setup,
                     package_has_tag: &package_has_tag,
                     package_selections: &package_selections,
@@ -2605,7 +2605,7 @@ impl RunBuilder {
                     &engine,
                     pkg_dep_graph,
                     &changed_files,
-                    &root_turbo_json.global_deps,
+                    root_turbo_json.global_deps_for_hash(),
                     managed_setup,
                     || {
                         change_detector.lockfile_contents(
@@ -2897,7 +2897,7 @@ impl RunBuilder {
                     pkg_dep_graph,
                     &self.repo_root,
                     changed_files,
-                    &root_turbo_json.global_deps,
+                    root_turbo_json.global_deps_for_hash(),
                 );
                 tracing::info!(
                     total_tasks = engine.task_ids().count(),

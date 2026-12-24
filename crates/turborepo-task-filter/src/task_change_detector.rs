@@ -27,7 +27,7 @@ use crate::Engine;
 /// with `watchUsingTaskInputs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchTaskFilterResult {
-    /// Changed files that still exist on disk.
+    /// Changed files that still exist on disk, plus tracked deletions.
     pub existing_files: HashSet<AnchoredSystemPathBuf>,
     /// Tasks whose `inputs` directly match the changed files.
     pub directly_affected: HashSet<TaskId<'static>>,
@@ -60,20 +60,34 @@ pub fn resolve_watch_task_filter(
     }
 }
 
-/// Filters changed files to those that still exist on disk.
+/// Filters changed files to those that can still affect a task: paths that
+/// exist on disk, plus tracked deletions.
 ///
 /// Editor temp files (vim 4913, *~ backups, etc.) are created and deleted
-/// within the same watcher batch. The hash algorithm only sees files that
-/// exist, so input matching should too.
+/// within the same watcher batch. They are untracked and gone, so the hash
+/// algorithm never sees them and input matching should not either. A tracked
+/// input deleted from the working tree is different: its removal changes the
+/// task's inputs even though the path no longer exists, so a deletion-only
+/// batch still selects the tasks that included it.
 pub fn filter_existing_changed_files(
     repo_root: &AbsoluteSystemPath,
     changed_files: &HashSet<AnchoredSystemPathBuf>,
 ) -> HashSet<AnchoredSystemPathBuf> {
-    changed_files
+    let mut kept: HashSet<AnchoredSystemPathBuf> = changed_files
         .iter()
         .filter(|f| repo_root.resolve(f).exists())
         .cloned()
-        .collect()
+        .collect();
+    let missing: HashSet<AnchoredSystemPathBuf> =
+        changed_files.difference(&kept).cloned().collect();
+    if !missing.is_empty() {
+        kept.extend(
+            turborepo_scm::SCM::new(repo_root)
+                .tracked_or_deleted_changed_files(repo_root, &missing)
+                .unwrap_or_default(),
+        );
+    }
+    kept
 }
 
 /// Determines which tasks are directly affected by the given set of changed
@@ -910,6 +924,53 @@ mod tests {
 
         let result = affected_task_ids(&engine, &pkg_graph, &changed(&["file.txt"]), &[]);
         assert_eq!(result, HashSet::from([task, unaffected]));
+    }
+
+    #[test]
+    fn tracked_deletion_is_kept_but_untracked_missing_temp_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("config.txt"), "v1").unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "--", "config.txt"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        std::fs::remove_file(tmp.path().join("config.txt")).unwrap();
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "delete config",
+        ]);
+
+        let filtered = filter_existing_changed_files(root, &changed(&["config.txt", "editor.tmp"]));
+        assert_eq!(
+            filtered,
+            changed(&["config.txt"]),
+            "a tracked deletion still affects its task, an untracked temp file does not"
+        );
     }
 
     #[tokio::test]
