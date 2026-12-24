@@ -1,3 +1,5 @@
+//! The options of one run, resolved from flags, environment, and configuration.
+
 use camino::Utf8PathBuf;
 use serde::Serialize;
 use thiserror::Error;

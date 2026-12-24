@@ -78,7 +78,7 @@ async fn get_port_for_current_package_at(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use turborepo_run_opts::{Ambient, Opts};
+    use turborepo_run::opts::{Ambient, Opts};
     use turborepo_style::ColorConfig;
 
     use super::*;

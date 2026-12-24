@@ -12,7 +12,7 @@ use std::{
 };
 
 use turborepo_ci::{Vendor, is_ci_in};
-use turborepo_run_opts::Ambient;
+use turborepo_run::opts::Ambient;
 
 /// Short-circuits `turbo login`, `link` and `unlink`, and makes `turbo setup`
 /// refuse, without touching the network or the store.
@@ -189,28 +189,28 @@ mod tests {
     fn ambient_reads_turbo_token_and_ci_vendor_from_snapshot() {
         assert_eq!(
             env(&[]).ambient(),
-            turborepo_run_opts::Ambient {
+            turborepo_run::opts::Ambient {
                 has_turbo_token: false,
                 ci_vendor_constant: None,
             }
         );
         assert_eq!(
             env(&[("TURBO_TOKEN", ""), ("GITHUB_ACTIONS", "")]).ambient(),
-            turborepo_run_opts::Ambient {
+            turborepo_run::opts::Ambient {
                 has_turbo_token: false,
                 ci_vendor_constant: None,
             }
         );
         assert_eq!(
             env(&[("TURBO_TOKEN", "sentinel"), ("GITHUB_ACTIONS", "true")]).ambient(),
-            turborepo_run_opts::Ambient {
+            turborepo_run::opts::Ambient {
                 has_turbo_token: true,
                 ci_vendor_constant: Some("GITHUB_ACTIONS"),
             }
         );
         assert_eq!(
             env(&[("VERCEL", "1")]).ambient(),
-            turborepo_run_opts::Ambient {
+            turborepo_run::opts::Ambient {
                 has_turbo_token: false,
                 ci_vendor_constant: Some("VERCEL"),
             }
@@ -235,7 +235,7 @@ mod tests {
         assert!(env.ci());
         assert_eq!(
             env.ambient(),
-            turborepo_run_opts::Ambient {
+            turborepo_run::opts::Ambient {
                 has_turbo_token: true,
                 ci_vendor_constant: Some("GITHUB_ACTIONS"),
             }

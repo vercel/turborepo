@@ -2,11 +2,12 @@ use miette::Diagnostic;
 use thiserror::Error;
 use turborepo_engine::{BuilderError, GraphVisualizerError, ValidateError};
 use turborepo_repository::package_graph;
-use turborepo_run_opts::Error as OptsError;
 use turborepo_scope::filter::ResolutionError;
 use turborepo_task_executor::VisitorError;
 use turborepo_task_hash::{Error as TaskHashError, global_hash};
 use turborepo_ui::tui;
+
+use crate::opts::Error as OptsError;
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {

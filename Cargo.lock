@@ -8152,7 +8152,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-run",
  "turborepo-run-context",
- "turborepo-run-opts",
  "turborepo-secret",
  "turborepo-setup",
  "turborepo-setup-catalog",
@@ -8855,15 +8854,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "biome_json_parser",
+ "camino",
  "chrono",
  "futures",
  "human_format",
+ "insta",
  "itertools 0.14.0",
  "miette",
  "pretty_assertions",
  "rayon",
  "reqwest",
+ "serde",
+ "serde_json",
  "shared_child",
+ "temp-env",
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
@@ -8893,7 +8897,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-run-cache",
  "turborepo-run-context",
- "turborepo-run-opts",
  "turborepo-run-summary",
  "turborepo-scm",
  "turborepo-scope",
@@ -8952,31 +8955,6 @@ dependencies = [
  "turborepo-scm",
  "turborepo-style",
  "turborepo-turbo-json",
-]
-
-[[package]]
-name = "turborepo-run-opts"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "camino",
- "insta",
- "serde",
- "serde_json",
- "temp-env",
- "tempfile",
- "test-case",
- "thiserror 2.0.18",
- "tracing",
- "turbopath",
- "turborepo-api-client",
- "turborepo-cache",
- "turborepo-config",
- "turborepo-log",
- "turborepo-secret",
- "turborepo-task-id",
- "turborepo-turbo-json",
- "turborepo-types",
 ]
 
 [[package]]
@@ -9778,7 +9756,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-run",
  "turborepo-run-cache",
- "turborepo-run-opts",
  "turborepo-scm",
  "turborepo-scope",
  "turborepo-shim",

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::APIClient;
-use turborepo_run_opts::Opts;
+use turborepo_run::opts::Opts;
 use turborepo_style::ColorConfig;
 use turborepo_turbo_json::RootConfig;
 
@@ -180,7 +180,7 @@ mod tests {
 
     use tempfile::TempDir;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_run_opts::RemoteCacheDisabledReason;
+    use turborepo_run::opts::RemoteCacheDisabledReason;
     use turborepo_style::ColorConfig;
     use turborepo_types::{ResolvedLogOrder, ResolvedLogPrefix};
 

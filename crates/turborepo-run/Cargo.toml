@@ -16,6 +16,7 @@ rustls-tls = ["turborepo-api-client/rustls-tls", "turborepo-cache/rustls-tls"]
 workspace = true
 
 [dependencies]
+camino = { workspace = true, features = ["serde1"] }
 chrono = { workspace = true }
 futures = { workspace = true }
 human_format = "1.1.0"
@@ -23,6 +24,7 @@ itertools = { workspace = true }
 miette = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
+serde = { workspace = true, features = ["derive"] }
 shared_child = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
@@ -50,7 +52,6 @@ turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-run-cache = { workspace = true }
 turborepo-run-context = { workspace = true }
-turborepo-run-opts = { workspace = true }
 turborepo-run-summary = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-scope = { workspace = true }
@@ -76,7 +77,10 @@ url = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
 biome_json_parser = { workspace = true }
+insta = { workspace = true }
 pretty_assertions = { workspace = true }
+serde_json = { workspace = true }
+temp-env = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 turborepo-hash = { workspace = true }
