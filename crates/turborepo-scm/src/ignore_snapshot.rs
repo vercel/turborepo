@@ -376,25 +376,27 @@ fn worktree_root(git: &GitCli) -> Option<PathBuf> {
 /// Ask git for the global excludes file (`core.excludesFile`). Git resolves a
 /// relative answer against the top of the worktree.
 ///
-/// When `core.excludesFile` is unset, git falls back to the default ignore
-/// file the ignore crate locates (`$XDG_CONFIG_HOME/git/ignore`, else
+/// When git reports the setting unset, it falls back to the default ignore file
+/// the ignore crate locates (`$XDG_CONFIG_HOME/git/ignore`, else
 /// `~/.config/git/ignore`), so this does too. That path is named whether or not
 /// the file exists, and normalized like the configured answer, so a caller can
 /// compare it with an event path and watch for the file to appear.
+///
+/// A setting git answers with an empty value is not unset: git reads no global
+/// excludes file at all, which is how a user turns the default file off.
 fn global_excludes_path(git: &GitCli, worktree_root: &Path) -> Option<PathBuf> {
-    let configured = git
-        .output(["config", "--path", "--null", "--get", "core.excludesFile"])
-        .ok()
-        .and_then(|stdout| resolve_path(worktree_root, stdout.split(|byte| *byte == 0).next()?));
-    configured.or_else(|| {
-        let default = ignore::gitignore::gitconfig_excludes_path()?;
-        let default = if default.is_absolute() {
-            default
-        } else {
-            worktree_root.join(default)
-        };
-        Some(normalize_path(&default))
-    })
+    match git.output(["config", "--path", "--null", "--get", "core.excludesFile"]) {
+        Ok(stdout) => resolve_path(worktree_root, stdout.split(|byte| *byte == 0).next()?),
+        Err(_) => {
+            let default = ignore::gitignore::gitconfig_excludes_path()?;
+            let default = if default.is_absolute() {
+                default
+            } else {
+                worktree_root.join(default)
+            };
+            Some(normalize_path(&default))
+        }
+    }
 }
 
 /// `base` followed by each directory on the way down to `descendant`.
@@ -530,6 +532,56 @@ mod tests {
         let declined = IgnoreSnapshot::load_with(Some(&cli), &root, |_| false);
         assert_eq!(declined.global_exclude_path(), None);
         assert!(!declined.is_ignored_path(&root.join("value.global"), false));
+    }
+
+    #[test]
+    fn empty_core_excludes_file_reads_no_global_ignore_file() {
+        // The default global ignore file needs XDG_CONFIG_HOME of its own, so
+        // assert in a child process rather than mutating this one.
+        if let Some(root) = std::env::var_os("TURBO_EMPTY_EXCLUDES_TEST_ROOT") {
+            let root = PathBuf::from(root);
+            let default = fs::canonicalize(root.join("git/ignore")).unwrap();
+
+            let disabled = root.join("disabled");
+            let cli = GitCli::new(&disabled).unwrap();
+            let snapshot = IgnoreSnapshot::load(Some(&cli), &disabled);
+            assert_eq!(
+                snapshot.global_exclude_path(),
+                None,
+                "an empty core.excludesFile reads no global ignore file"
+            );
+            assert!(!snapshot.is_ignored_path(&disabled.join("notes.log"), false));
+
+            let enabled = root.join("enabled");
+            let cli = GitCli::new(&enabled).unwrap();
+            let snapshot = IgnoreSnapshot::load(Some(&cli), &enabled);
+            assert_eq!(snapshot.global_exclude_path(), Some(default.as_path()));
+            assert!(snapshot.is_ignored_path(&enabled.join("notes.log"), false));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("git")).unwrap();
+        fs::write(root.join("git/ignore"), "*.log\n").unwrap();
+        for name in ["disabled", "enabled"] {
+            let repo = root.join(name);
+            fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            fs::write(repo.join("notes.log"), "log").unwrap();
+        }
+        git(&root.join("disabled"), &["config", "core.excludesFile", ""]);
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("empty_core_excludes_file_reads_no_global_ignore_file")
+            .env("TURBO_EMPTY_EXCLUDES_TEST_ROOT", &root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
