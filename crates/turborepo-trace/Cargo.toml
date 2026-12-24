@@ -9,6 +9,9 @@ publish = false
 # `tests/` is a module of it, not a program of its own.
 autotests = false
 
+[package.metadata]
+concept = "The `turbo trace` API for Turborepo and the adapters that feed the engine."
+
 [lib]
 bench = false
 

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Js language plugin for `turbo trace`"
 publish = false
 
+[package.metadata]
+concept = "JavaScript and TypeScript for the tracer: lexing, static evaluation, and module resolution."
+
 [dependencies]
 dashmap = { workspace = true }
 memchr = { workspace = true }

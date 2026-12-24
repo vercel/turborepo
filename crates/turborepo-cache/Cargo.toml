@@ -5,6 +5,10 @@ license = "MIT"
 edition = { workspace = true }
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Stores and fetches task outputs, locally and through the Remote Cache."
+
 [features]
 native-tls = ["turborepo-api-client/native-tls"]
 rustls-tls = ["turborepo-api-client/rustls-tls"]

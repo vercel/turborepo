@@ -6,6 +6,9 @@ license = "MIT"
 description = "Core data model, scheduler, fs cache, graph and outputs for `turbo trace`"
 publish = false
 
+[package.metadata]
+concept = "The language-independent reference model, the language plugin traits, and the per-file tracer."
+
 [features]
 # The `TURBO_TRACE_DEBUG_*` switches (`debug`, listed in the README): timings, dumps and
 # A/B switches for measurements and tests. Off, every switch reads as unset (its default).

@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Decides which environment variables a task sees and which enter its hash."
+
 [lints]
 workspace = true
 

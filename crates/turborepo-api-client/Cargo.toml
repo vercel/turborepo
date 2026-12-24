@@ -5,6 +5,10 @@ edition = { workspace = true }
 license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Calls the Vercel and Remote Cache API: each endpoint, its credentials, and its response types."
+
 [features]
 native-tls = ["reqwest/native-tls"]
 rustls-tls = ["turborepo-http/rustls-tls"]

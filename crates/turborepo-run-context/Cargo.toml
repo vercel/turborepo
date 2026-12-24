@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Shared repository context for Turborepo runs"
 
+[package.metadata]
+concept = "The discovered repository that a run and a query both read."
+
 [lints]
 workspace = true
 

@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task-level filtering and affected detection for Turborepo"
 
+[package.metadata]
+concept = "Task selection: apply the same selectors to a built task graph."
+
 [lints]
 workspace = true
 

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Go language plugin for `turbo trace`"
 publish = false
 
+[package.metadata]
+concept = "Go for the tracer: references in Go files, resolved as `cmd/go` would."
+
 [lib]
 bench = false
 

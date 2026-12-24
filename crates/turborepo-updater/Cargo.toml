@@ -6,6 +6,9 @@ description = "Minimal wrapper around update-informer to provide npm registry su
 license = "MIT"
 publish = false
 
+[package.metadata]
+concept = "The notice that tells a user a newer `turbo` version exists."
+
 [features]
 # Allows configuring a specific tls backend for reqwest.
 # See top level Cargo.toml for more details.
