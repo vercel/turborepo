@@ -3,7 +3,7 @@
 //! export-level tracing through barrel files in `turbo trace affected`
 //! (`turborepo_trace_graph::barrel`).
 //!
-//! [`scan_shape`] lexes the file once (the lexer of [`crate::lexer`]) and makes
+//! Oxc supplies the declared names. The lexer of [`crate::lexer`] makes
 //! two linear passes over the tokens:
 //!
 //! 1. **Module syntax.** Top-level `import` / `export` statements,
@@ -27,7 +27,7 @@
 //!      {a as b}`, `export default` as `default`). [`Shape::exports_open`] is
 //!      set when the export set is not fully known from the file itself:
 //!      `export * from`, CommonJS `module.exports` / `exports.x`, `export =`,
-//!      destructuring exports, unrecognized forms.
+//!      unrecognized forms. Oxc supplies the bindings of declarations.
 //!    - [`Shape::mocked`]: specifiers passed to `jest.mock`, `vi.mock`,
 //!      `jest.requireActual` and friends. Uses of a mocked specifier use
 //!      everything; a mock call whose target is not a literal sets
@@ -66,9 +66,11 @@
 //! Lexer errors, failed heuristic JSX and statement nesting past
 //! [`MAX_NESTING`] make the whole shape unknown ([`Shape::understood`] false);
 //! pure-expression nesting past [`MAX_NESTING`] conservatively clears
-//! [`Shape::side_effect_free`]. Linear time; never panics.
+//! [`Shape::side_effect_free`].
 
 use std::collections::{HashMap, HashSet};
+
+use oxc_syntax::module_record::{ExportExportName, ModuleRecord};
 
 use crate::lexer::{Dialect, ESCAPES, Jsx, Kw, Lexer, NEWLINE_BEFORE, TokKind, Token};
 
@@ -220,8 +222,80 @@ const MODIFIERS: &[&str] = &[
 
 const NONE: u32 = u32::MAX;
 
-/// Scans the module shape of `src`. Linear time; never panics.
-pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
+/// Read the shape and the sorted, non-type names used to check module linking.
+/// Only use the record if Oxc also accepts the file's syntax and bindings.
+pub fn scan_shape<'s>(path: &str, src: &'s str) -> Option<(Shape<'s>, Vec<String>)> {
+    let dialect = Dialect::from_path(std::path::Path::new(path));
+    if !crate::flow::shallow_enough(src.as_bytes(), dialect) {
+        return None;
+    }
+    let alloc = oxc_allocator::Allocator::default();
+    let st = oxc_span::SourceType::from_path(path).ok()?;
+    let ret = oxc_parser::Parser::new(&alloc, src, st).parse();
+    if ret.fatal_error || !ret.diagnostics.is_empty() || ret.is_flow_language {
+        return None;
+    }
+    let record = &ret.module_record;
+    // Oxc permits duplicate names in TypeScript. A value and a type may
+    // share a name, but two value exports can fail during transformation.
+    let mut runtime = std::collections::BTreeSet::new();
+    for e in record
+        .local_export_entries
+        .iter()
+        .chain(&record.indirect_export_entries)
+        .filter(|e| !e.is_type)
+    {
+        let name = match &e.export_name {
+            ExportExportName::Default(_) => "default",
+            ExportExportName::Name(n) => n.name.as_str(),
+            ExportExportName::Null => continue,
+        };
+        if !runtime.insert(name) {
+            return None;
+        }
+    }
+    let sem = oxc_semantic::SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&ret.program);
+    if !sem.diagnostics.is_empty() || crate::symbols::import_redeclared(sem.semantic.scoping()) {
+        return None;
+    }
+    let mut shape = scan_tokens(src.as_bytes(), dialect);
+    shape.add_declarations(src, record);
+    Some((shape, runtime.into_iter().map(str::to_owned).collect()))
+}
+
+impl<'s> Shape<'s> {
+    pub(crate) fn add_declarations(&mut self, src: &'s str, record: &ModuleRecord<'_>) {
+        if !self.understood {
+            return;
+        }
+        // Local export lists are also collected by the lexer: Oxc moves a
+        // re-export of an imported binding into its indirect entries.
+        for entry in &record.local_export_entries {
+            match &entry.export_name {
+                ExportExportName::Default(_) => self.exports.push("default"),
+                ExportExportName::Name(n) => {
+                    let raw = n.span.source_text(src);
+                    // Quoted aliases are already in the export list. An escaped
+                    // identifier cannot be borrowed as its decoded spelling.
+                    if raw == n.name.as_str() {
+                        self.exports.push(raw);
+                    } else if !raw.starts_with(['\'', '"']) {
+                        self.exports_open = true;
+                    }
+                }
+                ExportExportName::Null => self.exports_open = true,
+            }
+        }
+        self.exports.sort_unstable();
+        self.exports.dedup();
+    }
+}
+
+/// Runtime references and effects only. Complete with `add_declarations`
+/// before using the export set.
+pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
     let mut lx = Lexer::new(src, dialect);
     let mut toks = lex_all(&mut lx);
     let mut dialect = dialect;
@@ -254,8 +328,6 @@ pub fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
         prims: HashSet::new(),
         fns: HashSet::new(),
         pending: Vec::new(),
-        exporting: false,
-        decl_exports: Vec::new(),
         stmt_nesting: 0,
         nesting: 0,
     };
@@ -337,12 +409,6 @@ struct Scanner<'s> {
     /// Names referenced before their declaration: must turn out to be function
     /// declarations.
     pending: Vec<&'s str>,
-    /// Inside `export <declaration>`.
-    exporting: bool,
-    /// Names of exported `const` / `let` / `var` declarators, as the
-    /// side-effect pass parsed them (cross-checked against
-    /// [`Shape::exports`]).
-    decl_exports: Vec<&'s str>,
     /// Current nesting of the statements the side-effect checker follows.
     stmt_nesting: u32,
     /// Current nesting of the pure expressions it follows.
@@ -393,16 +459,6 @@ fn ends_expr(t: &Token) -> bool {
         _ => false,
     }
 }
-
-/// Tokens that may pass after an open `<` before it is read as a comparison
-/// rather than as the start of a type-argument list.
-///
-/// A type-argument list closes within a statement, and its arguments count one
-/// token each however deep their own brackets go, so a real list stays far
-/// inside this. The `,` and newline rules of
-/// [`Scanner::skip_expr_until_decl_end`] wait for the angle to close: a `<`
-/// that never closes makes every declarator's scan run to the end of the file.
-const ANGLE_LIMIT: usize = 256;
 
 impl<'s> Scanner<'s> {
     #[inline]
@@ -930,134 +986,7 @@ impl<'s> Scanner<'s> {
                 self.shape.exports_open = true;
                 j + 1
             }
-            _ => {
-                self.export_declaration(j);
-                j
-            }
-        }
-    }
-
-    /// `export <declaration>` with the declaration at `j`.
-    fn export_declaration(&mut self, mut j: usize) {
-        if self.tok(j).kw == Kw::Default {
-            self.shape.exports.push("default");
-            return;
-        }
-        if self.is(j, b"declare") {
-            j += 1;
-        }
-        let t = self.tok(j);
-        let name_at = match t.kw {
-            Kw::Const | Kw::Let | Kw::Var => {
-                if t.kw == Kw::Const && self.is(j + 1, b"enum") {
-                    j + 2
-                } else {
-                    self.export_vars(j + 1);
-                    return;
-                }
-            }
-            Kw::Function => {
-                if self.kind(j + 1) == TokKind::Star {
-                    j + 2
-                } else {
-                    j + 1
-                }
-            }
-            Kw::Class | Kw::Type | Kw::Module => j + 1,
-            // `export import A = B.C`
-            Kw::Import => j + 1,
-            _ => {
-                let w = self.text(j);
-                if w == b"async" && self.tok(j + 1).kw == Kw::Function {
-                    if self.kind(j + 2) == TokKind::Star {
-                        j + 3
-                    } else {
-                        j + 2
-                    }
-                } else if w == b"abstract" && self.tok(j + 1).kw == Kw::Class {
-                    j + 2
-                } else if matches!(w, b"enum" | b"interface" | b"namespace") {
-                    j + 1
-                } else {
-                    self.shape.exports_open = true;
-                    return;
-                }
-            }
-        };
-        match self.ident_str(name_at) {
-            Some(n) => self.shape.exports.push(n),
-            None => self.shape.exports_open = true,
-        }
-    }
-
-    /// Names of `export const a = ..., b = ...` (starting at the first
-    /// binding).
-    fn export_vars(&mut self, mut k: usize) {
-        loop {
-            match self.ident_str(k) {
-                Some(n) if self.kind(k) == TokKind::Ident => self.shape.exports.push(n),
-                _ => {
-                    self.shape.exports_open = true;
-                    return;
-                }
-            }
-            k += 1;
-            // Skip the type annotation and initializer up to a comma at this level or the
-            // end of the statement.
-            match self.skip_expr_until_decl_end(k) {
-                Some(e) if self.kind(e) == TokKind::Comma => k = e + 1,
-                Some(_) => return,
-                None => {
-                    self.shape.exports_open = true;
-                    return;
-                }
-            }
-        }
-    }
-
-    /// From inside a declarator, the index of the `,` separating it from the
-    /// next one, or of the token ending the statement. `None` when the end is
-    /// not known: the `<` being inside may be a comparison.
-    fn skip_expr_until_decl_end(&self, mut k: usize) -> Option<usize> {
-        let mut angle = 0u32;
-        let mut opened = 0usize;
-        let start = k;
-        loop {
-            let t = self.tok(k);
-            match t.kind {
-                TokKind::Eof
-                | TokKind::Semi
-                | TokKind::RParen
-                | TokKind::RBracket
-                | TokKind::RBrace => {
-                    return Some(k);
-                }
-                TokKind::Comma if angle == 0 => return Some(k),
-                TokKind::Lt => {
-                    if angle == 0 {
-                        opened = k;
-                    }
-                    angle += 1;
-                }
-                TokKind::Gt => angle = angle.saturating_sub(1),
-                TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
-                    k = self.after_group(k)?;
-                    continue;
-                }
-                _ => {}
-            }
-            if angle > 0 && k - opened > ANGLE_LIMIT {
-                return None;
-            }
-            if k > start
-                && t.flags & NEWLINE_BEFORE != 0
-                && angle == 0
-                && ends_expr(&self.tok(k - 1))
-                && !continues(&t, self.text(k))
-            {
-                return Some(k);
-            }
-            k += 1;
+            _ => j,
         }
     }
 
@@ -1082,16 +1011,6 @@ impl<'s> Scanner<'s> {
                 v.sort_unstable();
                 v.dedup();
             }
-        }
-        self.shape.exports.sort_unstable();
-        self.shape.exports.dedup();
-        // Exported declarators as the exact parse saw them must all be listed.
-        if self
-            .decl_exports
-            .iter()
-            .any(|n| self.shape.exports.binary_search(n).is_err())
-        {
-            self.shape.exports_open = true;
         }
         self.shape.mocked.sort_unstable();
         self.shape.mocked.dedup();
@@ -1332,10 +1251,7 @@ impl<'s> Scanner<'s> {
                             return None;
                         }
                         // A declaration.
-                        self.exporting = true;
-                        let r = self.statement(j);
-                        self.exporting = false;
-                        match r {
+                        match self.statement(j) {
                             Some(e) if e > j => Some(e),
                             _ => None,
                         }
@@ -1370,15 +1286,11 @@ impl<'s> Scanner<'s> {
     /// `const` / `let` / `var` at `i`.
     fn var_decl(&mut self, i: usize, runtime: bool) -> Option<usize> {
         let mut j = i + 1;
-        let exported = std::mem::take(&mut self.exporting);
         loop {
             if self.kind(j) != TokKind::Ident {
                 return None; // destructuring
             }
             let name = self.ident_str(j)?;
-            if exported {
-                self.decl_exports.push(name);
-            }
             j += 1;
             if self.kind(j) == TokKind::Bang {
                 j += 1;
