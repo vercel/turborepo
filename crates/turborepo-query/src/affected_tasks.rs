@@ -46,7 +46,9 @@ pub struct AffectedTask {
 ///
 /// 1. **All-packages check**: If `calculate_affected_packages` reports a global
 ///    change (lockfile, global dep, missing git ref), every task in the engine
-///    is returned immediately with the corresponding reason.
+///    is returned immediately with the corresponding reason. A global dep is
+///    not a global change when `globalConfiguration` puts `global.inputs` in
+///    each task's inputs.
 ///
 /// 2. **Resolution fallback**: A changed file the global hash covers as a
 ///    conservative external-resolution fallback — the root manifest of a
@@ -78,8 +80,21 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     head: Option<String>,
     affected_packages: &HashMap<PackageName, PackageInclusionReason>,
 ) -> Result<Vec<AffectedTask>, Error> {
-    // Check if this is an "all packages changed" scenario
+    // Check if this is an "all packages changed" scenario. With
+    // `globalConfiguration`, `global.inputs` are prepended to each task's
+    // inputs, so a global input change is not a global change: each task's own
+    // inputs decide, and a task's negation glob can exclude the file.
+    let global_deps_are_task_inputs = run
+        .repo_context()
+        .root_turbo_json()
+        .future_flags
+        .global_configuration;
     let all_packages_reason = affected_packages.values().find_map(|reason| match reason {
+        PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged { .. })
+            if global_deps_are_task_inputs =>
+        {
+            None
+        }
         PackageInclusionReason::All(all_reason) => Some(all_reason.clone()),
         _ => None,
     });

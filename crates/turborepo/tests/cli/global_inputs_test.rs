@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use std::fs;
+use std::{collections::HashSet, fs, path::Path};
 
 use crate::common::{
     combined_output, git, git_commit_staged_if_changed, run_turbo, run_turbo_with_env, setup,
@@ -18,6 +18,23 @@ const TURBO_JSON_GLOBAL_DEPS: &str = r#"{
 
 const TURBO_JSON_GLOBAL_INPUTS: &str = r#"{
   "futureFlags": { "globalConfiguration": true },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}
+"#;
+
+const TURBO_JSON_GLOBAL_INPUTS_TASK_INPUTS: &str = r#"{
+  "futureFlags": {
+    "globalConfiguration": true,
+    "affectedUsingTaskInputs": true,
+    "filterUsingTasks": true
+  },
   "global": {
     "inputs": ["config.txt"]
   },
@@ -337,5 +354,100 @@ fn test_global_inputs_invalidate_jit_only_task() {
     assert!(
         combined.contains("cache miss"),
         "expected cache miss after changing a global input, got: {combined}"
+    );
+}
+
+fn head_sha(dir: &Path) -> String {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn dry_run_task_ids(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> HashSet<String> {
+    let output = run_turbo_with_env(dir, args, env);
+    assert!(
+        output.status.success(),
+        "turbo {args:?} failed: {}",
+        combined_output(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .map(|task| task["taskId"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A task's negation glob on a `global.inputs` file must hold in every
+/// path that resolves affectedness against task inputs, not only in hashing:
+/// with `globalConfiguration`, `config.txt` is app-b#build's excluded input,
+/// so only app-a#build is affected by changing it.
+#[test]
+fn test_global_input_exclusions_apply_to_task_level_affected_paths() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_fixture(tempdir.path(), TURBO_JSON_GLOBAL_INPUTS_TASK_INPUTS);
+    let base = head_sha(tempdir.path());
+
+    fs::write(tempdir.path().join("config.txt"), "changed value").unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(
+        tempdir.path(),
+        &["commit", "-m", "change global input", "--quiet"],
+    );
+
+    let expected: HashSet<String> = HashSet::from(["app-a#build".to_string()]);
+
+    let affected = dry_run_task_ids(
+        tempdir.path(),
+        &["build", "--affected", "--dry=json"],
+        &[("TURBO_SCM_BASE", &base), ("TURBO_SCM_HEAD", "HEAD")],
+    );
+    assert_eq!(
+        affected, expected,
+        "--affected must apply app-b#build's exclusion of config.txt"
+    );
+
+    let filtered = dry_run_task_ids(
+        tempdir.path(),
+        &["build", &format!("--filter=[{base}]"), "--dry=json"],
+        &[],
+    );
+    assert_eq!(
+        filtered, expected,
+        "--filter=[<ref>] must apply app-b#build's exclusion of config.txt"
+    );
+
+    let query = format!(
+        "query {{ affectedTasks(base: \"{base}\") {{ items {{ fullName reason {{ __typename }} }} \
+         }} }}"
+    );
+    let output = run_turbo(tempdir.path(), &["query", &query]);
+    assert!(
+        output.status.success(),
+        "affected query failed: {}",
+        combined_output(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["data"]["affectedTasks"]["items"].as_array().unwrap();
+    let queried: HashSet<&str> = items
+        .iter()
+        .map(|item| item["fullName"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        queried,
+        HashSet::from(["app-a#build"]),
+        "affectedTasks must apply app-b#build's exclusion of config.txt"
+    );
+    let app_a = items
+        .iter()
+        .find(|item| item["fullName"] == "app-a#build")
+        .expect("app-a#build should be affected");
+    assert_eq!(
+        app_a["reason"]["__typename"], "TaskFileChanged",
+        "config.txt is app-a#build's input file, not a global dependency: {items:?}"
     );
 }

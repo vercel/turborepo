@@ -470,13 +470,21 @@ fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
 
 impl RepoState {
     fn get_change_mapper(&self) -> Option<ChangeMapper<'_, GlobalDepsPackageChangeMapper<'_>>> {
-        let Ok(package_change_mapper) = GlobalDepsPackageChangeMapper::new(
-            &self.pkg_dep_graph,
-            self.root_turbo_json
-                .iter()
-                .flat_map(|turbo| turbo.global_deps.iter())
-                .map(|s| s.as_str()),
-        ) else {
+        // With `watchUsingTaskInputs`, global inputs are each task's inputs, so
+        // a global input change must reach the task filter with its changed
+        // files rather than rediscovering every package.
+        let global_deps = self.root_turbo_json.iter().flat_map(|turbo| {
+            if turbo.future_flags.watch_using_task_inputs {
+                turbo.global_deps_for_hash()
+            } else {
+                turbo.global_deps.as_slice()
+            }
+            .iter()
+            .map(String::as_str)
+        });
+        let Ok(package_change_mapper) =
+            GlobalDepsPackageChangeMapper::new(&self.pkg_dep_graph, global_deps)
+        else {
             tracing::debug!("package change mapper not available, package watcher not available");
             return None;
         };
