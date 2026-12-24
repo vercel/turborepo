@@ -161,8 +161,7 @@ function deleteValue(text: string, edit: DeleteEdit): string {
     throw editFailure(edit, "the file has nothing at that path");
   }
 
-  const siblings = found.parent.children ?? [];
-  const previous = siblings[found.index - 1];
+  const previous = found.parent.children?.[found.index - 1];
   const commaBefore =
     previous === undefined
       ? undefined
@@ -172,15 +171,8 @@ function deleteValue(text: string, edit: DeleteEdit): string {
       ? found.parent.offset + 1
       : (commaBefore ?? previous.offset + previous.length) + 1;
 
-  // Keep the line the previous value ends on, so a trailing comment written
-  // there survives, and keep the break before a value that closes its container
-  // so the closing brace stays on its own line.
-  const isLast = found.index === siblings.length - 1;
   const between = text.slice(afterPrevious, found.child.offset);
-  const lineBreak = between.indexOf("\n");
-  const keepBreak = previous === undefined || isLast || hasComment(between);
-  const start =
-    afterPrevious + (keepBreak && lineBreak !== -1 ? lineBreak + 1 : 0);
+  const start = afterPrevious + leadingSkip(between);
 
   const afterChild = found.child.offset + found.child.length;
   const commaAfter = commaAt(text, afterChild);
@@ -198,8 +190,42 @@ function deleteValue(text: string, edit: DeleteEdit): string {
   return applyEdits(text, edits);
 }
 
-function hasComment(text: string): boolean {
-  return text.includes("//") || text.includes("/*");
+/**
+ * How much of the trivia above a value a deletion keeps. A line break that no
+ * comment spans is a clean cut, and it leaves the previous value on its own
+ * line. When every break belongs to a block comment, the cut goes after the
+ * last comment instead, so the comment stays whole and its text stays readable.
+ */
+function leadingSkip(between: string): number {
+  const lineBreak = firstLineBreakOutsideComments(between);
+  if (lineBreak !== -1) {
+    return lineBreak + 1;
+  }
+  const commentEnd = between.lastIndexOf("*/");
+  return commentEnd === -1 ? 0 : commentEnd + 2;
+}
+
+function firstLineBreakOutsideComments(text: string): number {
+  let index = 0;
+  while (index < text.length) {
+    if (text.startsWith("//", index)) {
+      const end = text.indexOf("\n", index);
+      return end === -1 ? -1 : end;
+    }
+    if (text.startsWith("/*", index)) {
+      const end = text.indexOf("*/", index + 2);
+      if (end === -1) {
+        return -1;
+      }
+      index = end + 2;
+      continue;
+    }
+    if (text[index] === "\n") {
+      return index;
+    }
+    index += 1;
+  }
+  return -1;
 }
 
 /** Offset of the comma that starts at `offset`, once trivia is skipped. */

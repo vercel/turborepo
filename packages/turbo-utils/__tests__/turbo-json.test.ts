@@ -219,15 +219,46 @@ describe("editTurboJson", () => {
 }`);
   });
 
+  it("deletes a middle key without joining the lines around it", () => {
+    const config = read(`{
+  "cache": false,
+  "tasks": {},
+  "globalEnv": ["CI"]
+}`);
+
+    expect(editTurboJson(config, [{ kind: "delete", path: ["tasks"] }])).toBe(`{
+  "cache": false,
+  "globalEnv": ["CI"]
+}`);
+  });
+
   it("deletes an element from an array", () => {
     const config = read(`{
-  "globalEnv": ["CI", "UNORDERED", "CI_2"]
+  "globalEnv": [
+    "CI",
+    "UNORDERED",
+    "CI_2"
+  ]
 }`);
 
     expect(editTurboJson(config, [{ kind: "delete", path: ["globalEnv", 1] }]))
       .toBe(`{
-  "globalEnv": ["CI", "CI_2"]
+  "globalEnv": [
+    "CI",
+    "CI_2"
+  ]
 }`);
+  });
+
+  it("keeps a block comment that runs past the line before the deleted key", () => {
+    const config = read(`{ "cache": false, /* retained
+setting explanation */ "tasks": {} }`);
+
+    const edited = editTurboJson(config, [{ kind: "delete", path: ["tasks"] }]);
+
+    expect(edited).toBe(`{ "cache": false /* retained
+setting explanation */ }`);
+    expect(read(edited).value).toEqual({ cache: false });
   });
 
   it("replaces a value in place", () => {
