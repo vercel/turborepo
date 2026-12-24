@@ -27,7 +27,10 @@ fn source(crate_name: &str, file: &str, module_path: &[&str], code: &str) -> Sou
 #[test]
 fn workspace_diagnostic_report() -> Result<(), String> {
     let report = check_workspace(&workspace_root())?;
-    report.evaluate(CheckPolicy::report_only())?;
+    report.evaluate(CheckPolicy {
+        enforce_missing_diagnostic_forwarding: true,
+        ..CheckPolicy::report_only()
+    })?;
 
     assert!(report.files_scanned > 0, "expected workspace files scanned");
     assert!(
@@ -222,6 +225,50 @@ fn transitive_forwarding_propagates_through_fixed_point() -> Result<(), String> 
             .map(|info| info.data_kind),
         Some(DiagnosticDataKind::Forwarded)
     );
+    Ok(())
+}
+
+#[test]
+fn enforcing_forwarding_accepts_non_diagnostic_and_explicit_variants() -> Result<(), String> {
+    let sources = vec![source(
+        "forwarding_crate",
+        "forwarding_crate/src/lib.rs",
+        &[],
+        r#"
+        use miette::{Diagnostic, SourceSpan};
+        use thiserror::Error;
+
+        #[derive(Debug, Error)]
+        #[error("plain error")]
+        pub struct PlainError;
+
+        #[derive(Debug, Error, Diagnostic)]
+        #[error("bad syntax")]
+        pub struct RichError {
+            #[label("here")]
+            span: SourceSpan,
+        }
+
+        #[derive(Debug, Error, Diagnostic)]
+        pub enum OuterError {
+            #[error(transparent)]
+            Plain(#[from] PlainError),
+            #[error(transparent)]
+            #[diagnostic(transparent)]
+            Forwarded(#[from] RichError),
+            #[error(transparent)]
+            #[diagnostic(code("outer::rich"))]
+            Explicit(#[from] RichError),
+        }
+        "#,
+    )];
+
+    let report = check_sources(&sources)?;
+    report.evaluate(CheckPolicy {
+        enforce_missing_diagnostic_forwarding: true,
+        ..CheckPolicy::report_only()
+    })?;
+    assert!(report.missing_forwarding_to_diagnostic().is_empty());
     Ok(())
 }
 

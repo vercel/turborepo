@@ -143,7 +143,6 @@ pub enum Error {
     #[error("Failed to start GraphQL server.")]
     Server(#[from] io::Error),
     #[error(transparent)]
-    #[diagnostic(transparent)]
     Path(#[from] turbopath::PathError),
     #[error("Failed to calculate affected packages: {0}")]
     AffectedPackages(#[from] AffectedPackagesError),
