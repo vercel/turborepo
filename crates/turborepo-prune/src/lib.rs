@@ -800,9 +800,8 @@ impl Prune {
             return Err(Error::NoWorkspaceSpecified);
         }
 
-        let features = turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
-            &input.future_flags,
-        );
+        let features =
+            turborepo_repository::repository_loader::RepositoryLoader::new(&input.future_flags);
         let root_package_json = features.load_root_package_json(&input.repo_root)?;
 
         let graph_builder = PackageGraph::builder_optional(&input.repo_root, root_package_json)
