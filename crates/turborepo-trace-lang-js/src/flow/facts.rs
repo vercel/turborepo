@@ -89,21 +89,8 @@ pub(crate) fn extract(
     file_name: Option<&str>,
     sites: &[SiteIn],
 ) -> Option<FileFacts> {
-    if src.len() > super::MAX_BYTES || dialect.dts {
-        return None;
-    }
-    let text = std::str::from_utf8(src).ok()?;
-    if !super::shallow_enough(src, dialect) {
-        return None;
-    }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("turbo-trace-facts".into())
-            .stack_size(super::STACK_BYTES)
-            .spawn_scoped(scope, || analyze(text, dialect, file_name, sites))
-            .ok()?
-            .join()
-            .ok()?
+    super::guarded_parse(src, dialect, |text| {
+        analyze(text, dialect, file_name, sites)
     })
 }
 

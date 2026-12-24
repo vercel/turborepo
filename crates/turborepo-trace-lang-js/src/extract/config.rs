@@ -814,6 +814,89 @@ impl ConfigHost for NoLoad {
     }
 }
 
+/// The config evaluator copies object values. Consumers that rely on a setting
+/// to *exclude* work must not trust a copy if the module could mutate an alias.
+/// Accept only immutable declarations and a plain export of data.
+pub fn declarative_config(src: &[u8]) -> bool {
+    crate::flow::guarded_parse(src, Dialect::JS, |text| {
+        Some(declarative_config_shallow(text))
+    })
+    .unwrap_or(false)
+}
+
+fn declarative_config_shallow(text: &str) -> bool {
+    use oxc_ast::ast::*;
+    fn value(e: &Expression<'_>, depth: u8) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let plain = |e: &Expression<'_>| value(e, depth);
+        match e.get_inner_expression() {
+            Expression::Identifier(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_)
+            | Expression::NumericLiteral(_) | Expression::NullLiteral(_) | Expression::RegExpLiteral(_) => true,
+            Expression::ArrayExpression(a) => a.elements.iter().all(|e| e.as_expression().is_some_and(plain)),
+            Expression::ObjectExpression(o) => o.properties.iter().all(|p| matches!(p,
+                ObjectPropertyKind::ObjectProperty(p) if !p.computed && !p.method && plain(&p.value))),
+            Expression::StaticMemberExpression(m) => plain(&m.object),
+            Expression::BinaryExpression(b) => plain(&b.left) && plain(&b.right),
+            Expression::CallExpression(c) => {
+                let require = |e: &Expression<'_>| matches!(e, Expression::Identifier(i) if i.name == "require");
+                (require(&c.callee) || matches!(&c.callee, Expression::StaticMemberExpression(m)
+                    if require(&m.object) && m.property.name == "resolve"))
+                    && matches!(c.arguments.first(), Some(Argument::StringLiteral(_)))
+                    && c.arguments.iter().all(|a| a.as_expression().is_some_and(plain))
+            }
+            _ => false,
+        }
+    }
+    let alloc = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&alloc, text, oxc_span::SourceType::unambiguous()).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let Some((export, declarations)) = parsed.program.body.split_last() else {
+        return false;
+    };
+    const MAX_DEPTH: u8 = 32;
+    for statement in declarations {
+        let Statement::VariableDeclaration(decl) = statement else {
+            return false;
+        };
+        if decl.kind != VariableDeclarationKind::Const {
+            return false;
+        }
+        for binding in &decl.declarations {
+            let BindingPattern::BindingIdentifier(name) = &binding.id else {
+                return false;
+            };
+            if matches!(name.name.as_str(), "require" | "module")
+                || !binding.init.as_ref().is_some_and(|e| value(e, MAX_DEPTH))
+            {
+                return false;
+            }
+        }
+    }
+    match export {
+        Statement::ExportDefaultDeclaration(d) => d
+            .declaration
+            .as_expression()
+            .is_some_and(|e| value(e, MAX_DEPTH)),
+        Statement::ExpressionStatement(s) => {
+            let Expression::AssignmentExpression(a) = &s.expression else {
+                return false;
+            };
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+                return false;
+            };
+            a.operator == oxc_syntax::operator::AssignmentOperator::Assign
+                && m.property.name == "exports"
+                && matches!(&m.object, Expression::Identifier(i) if i.name == "module")
+                && value(&a.right, MAX_DEPTH)
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates the config module `src`, located at the absolute path `file`
 /// (`/`-separated).
 pub fn eval_config(
@@ -5721,5 +5804,30 @@ mod tests {
             "{:?}",
             m.notes
         );
+    }
+
+    /// `declarative_config` parses with Oxc: a config whose unused initializer
+    /// is nested past the analysis guard must be declined instead of parsed
+    /// on the caller's stack. The guard accepts ordinary declarative
+    /// configs.
+    #[test]
+    fn declarative_config_rejects_deep_source_before_parsing() {
+        let n = 200_000;
+        let parens = format!(
+            "const unused = {}1{};\nmodule.exports = {{ transform: {{ '^.+\\.tsx?$': ['ts-jest', \
+             {{ isolatedModules: true }}] }} }};\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        );
+        assert!(!declarative_config(parens.as_bytes()));
+        let chain = format!(
+            "const unused = c{};\nmodule.exports = {{}};\n",
+            " ? a : c".repeat(4000)
+        );
+        assert!(!declarative_config(chain.as_bytes()));
+        assert!(declarative_config(
+            b"const cfg = { transform: { '^.+\\\\.tsx?$': ['ts-jest', { isolatedModules: true }] \
+              } };\nmodule.exports = cfg;\n"
+        ));
     }
 }

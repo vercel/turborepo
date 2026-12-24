@@ -1517,6 +1517,8 @@ pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeI
     // Config files per runner: jest, vitest (`None`: not a test of that runner).
     let mut configs: [Option<Vec<NodeId>>; 2] = [None, None];
     let mut ts_jest = false;
+    let mut isolated_transform = false;
+    let mut ts_jest_29 = false;
     for e in g.out_edges(entry) {
         let spec = e.specifier.unwrap_or("");
         if spec.contains("ts-jest")
@@ -1537,6 +1539,24 @@ pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeI
         let (role, request) = rest.split_once(' ').unwrap_or((rest, ""));
         match role {
             "config" => own.extend(e.to),
+            // The transform option is deprecated in ts-jest 29. Do not infer its
+            // behavior for other versions or an unresolved package.
+            "transform" if fw == "jest" && request == "ts-jest" => {
+                if let Some(t) = e.to {
+                    let pkg = g.package_info(g.package(t));
+                    if pkg.name == "ts-jest" && pkg.version.as_str().starts_with("29.") {
+                        ts_jest_29 = true;
+                    }
+                }
+            }
+            "isolated-transform"
+                if fw == "jest"
+                    && e.kind() == crate::RefKind::Manifest
+                    && e.to.is_none()
+                    && e.line == 0 =>
+            {
+                isolated_transform = true
+            }
             // A transform that may type-check: anything but a known transpiler package,
             // next's SWC transformer, or a file of the repository that only wraps such
             // compilers ([`only_transpiles`]).
@@ -1554,7 +1574,7 @@ pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeI
     let text = |n: NodeId| source.text(g.path(n));
     let [jest, vitest] = configs;
     let jest = jest.map(|configs| {
-        if !ts_jest {
+        if !ts_jest || (isolated_transform && ts_jest_29) {
             return Runner::Isolated;
         }
         let mut isolated = false;

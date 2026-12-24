@@ -21,9 +21,8 @@ use oxc_span::Span;
 
 #[cfg(test)]
 use super::{
-    MAX_BYTES, STACK_BYTES,
     engine::Engine,
-    shallow_enough, source_types,
+    guarded_parse, source_types,
     value::{FnRef, V, join},
 };
 use crate::extract::config::ConfigModule;
@@ -60,22 +59,7 @@ pub(crate) fn module_exports(
     file: &str,
     host: &mut dyn ModuleHost,
 ) -> Option<ConfigModule> {
-    if src.len() > MAX_BYTES || dialect.dts {
-        return None;
-    }
-    let text = std::str::from_utf8(src).ok()?;
-    if !shallow_enough(src, dialect) {
-        return None;
-    }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("turbo-trace-module".into())
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || analyze(text, dialect, file, host))
-            .ok()?
-            .join()
-            .ok()?
-    })
+    guarded_parse(src, dialect, |text| analyze(text, dialect, file, host))
 }
 
 /// A top-level export expression or symbol.

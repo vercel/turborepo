@@ -702,6 +702,40 @@ fn merge_preset(cfg: &ConfigVal, preset: &ConfigVal) -> ConfigVal {
     ConfigVal::Obj(out)
 }
 
+/// Only a closed transform table with one unambiguous ts-jest tuple proves
+/// isolation. A second transform or legacy globals can change which options
+/// win.
+fn isolated_ts_jest(value: &ConfigVal) -> bool {
+    let ConfigVal::Obj(config) = value else {
+        return false;
+    };
+    if config.open.is_some() || config.get("globals").is_some() || config.get("preset").is_some() {
+        return false;
+    }
+    let Some(ConfigVal::Obj(table)) = config.get("transform") else {
+        return false;
+    };
+    let [(_, ConfigVal::Arr(tuple))] = table.entries.as_slice() else {
+        return false;
+    };
+    let [module, ConfigVal::Obj(opts)] = tuple.as_slice() else {
+        return false;
+    };
+    let is_module = |value: &ConfigVal, expected: &str| match value {
+        ConfigVal::Str(name) => name.as_str() == Some(expected),
+        ConfigVal::Resolve { spec, .. } => spec == expected,
+        _ => false,
+    };
+    is_module(module, "ts-jest")
+        && opts
+            .get("compiler")
+            .is_none_or(|v| is_module(v, "typescript"))
+        && table.open.is_none()
+        && opts.open.is_none()
+        && opts.get("astTransformers").is_none()
+        && matches!(opts.get("isolatedModules"), Some(ConfigVal::Bool(true)))
+}
+
 /// The preset file for `preset` from `root`: a local path, or
 /// `node_modules/<preset>/jest-preset.*` found walking up.
 fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
@@ -873,6 +907,17 @@ fn build_project(
         ..GlobalInputs::default()
     };
     let mut extra_unc = Vec::new();
+    // An environment-dependent option such as `verbose` need not hide a
+    // literal transform. The check below rejects unknown transform options.
+    let known_config = |loaded: &Loaded| {
+        loaded.files.len() == 1
+            && turborepo_trace_lang_js::extract::config::declarative_config(&loaded.src)
+            && loaded
+                .uncertainties
+                .iter()
+                .all(|u| u.kind == UncertaintyKind::EnvDependent)
+    };
+    global.isolated_ts_jest = isolated_ts_jest(&r.cfg) && known_config(loaded);
     // Preset.
     if let Some(preset) = r.string("preset") {
         let preset = replace_root_dir(&preset, &root);
@@ -880,6 +925,13 @@ fn build_project(
             Some(f) => {
                 let pl = jsconfig::load(&f, LoadOptions::default());
                 if let Some(pv) = &pl.value {
+                    global.isolated_ts_jest = matches!(&r.cfg, ConfigVal::Obj(o) if o.open.is_none())
+                        && r.get("transform").is_none()
+                        && r.get("globals").is_none()
+                        && matches!(r.get("preset"), Some(ConfigVal::Str(v)) if v.is_known())
+                        && isolated_ts_jest(pv)
+                        && known_config(loaded)
+                        && known_config(&pl);
                     r.cfg = merge_preset(&r.cfg, pv);
                 }
                 preset_file = Some(f.clone());

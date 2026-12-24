@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-22";
+pub const INTEGRATION_VERSION: &str = "frameworks-24";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -1754,6 +1754,12 @@ impl<'a> Fw<'a> {
             cwds.sort();
             cwds.dedup();
             out.tests.push((fw.id(), cwds));
+            if fw.id() == "jest"
+                && let [pi] = matched.as_slice()
+                && l.inputs.projects[*pi].global.isolated_ts_jest
+            {
+                edges.push(marker("jest:isolated-transform".into()));
+            }
             obs.extend_from(cobs);
             // What the file does with the mock APIs is a fact of its extraction (none: it
             // uses none of them): the adapter does not scan the source for it again.

@@ -331,6 +331,136 @@ fn tests_that_read_the_file_as_text_select() {
 }
 
 #[test]
+fn jest_config_binding_keeps_type_edges_when_isolation_is_unknown() {
+    for (isolation, type_checked) in [("true", false), ("process.env.ISOLATED", true)] {
+        let config = format!(
+            r#"const settings = {{
+            transform: {{ '^.+\\.ts$': ['ts-jest', {{ isolatedModules: {isolation} }}] }}
+        }};
+        module.exports = settings;"#
+        );
+        let d = repo(&[
+            (
+                "node_modules/ts-jest/package.json",
+                r#"{"name":"ts-jest","version":"29.0.0","main":"index.js"}"#,
+            ),
+            ("node_modules/ts-jest/index.js", "module.exports = {};"),
+            ("jest.config.js", &config),
+        ]);
+        let r = d.path();
+        write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
+        let files = affected(r);
+        assert_eq!(
+            files.contains(&"test/view.test.ts".to_owned()),
+            type_checked,
+            "{config}: {files:?}"
+        );
+    }
+}
+
+#[test]
+fn mutating_a_transform_options_alias_keeps_the_type_import() {
+    let d = repo(&[
+        (
+            "node_modules/ts-jest/package.json",
+            r#"{"name":"ts-jest","version":"29.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/ts-jest/index.js", "module.exports = {};"),
+        (
+            "jest.config.js",
+            r#"const options = {isolatedModules: true};
+const config = { transform: { '^.+[.]ts$': ['ts-jest', options] } };
+options.isolatedModules = false;
+module.exports = config;"#,
+        ),
+    ]);
+    let r = d.path();
+    write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
+    assert_eq!(affected(r), ["test/model.test.ts", "test/view.test.ts"]);
+}
+
+#[test]
+fn shared_jest_test_does_not_borrow_another_projects_transform_version() {
+    let d = repo(&[
+        (
+            "node_modules/ts-jest/package.json",
+            r#"{"name":"ts-jest","version":"29.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/ts-jest/index.js", "module.exports = {};"),
+        (
+            "older/node_modules/ts-jest/package.json",
+            r#"{"name":"ts-jest","version":"28.0.0","main":"index.js"}"#,
+        ),
+        (
+            "older/node_modules/ts-jest/index.js",
+            "module.exports = {};",
+        ),
+        (
+            "jest.config.js",
+            r#"module.exports = {projects:['<rootDir>/new/jest.config.js', '<rootDir>/older/jest.config.js']};"#,
+        ),
+        (
+            "new/jest.config.js",
+            r#"const config = { rootDir: '..', testMatch: ['**/test/**/*.test.ts'], transform: { '^.+[.]ts$': [require.resolve('ts-jest'), {isolatedModules: true}] } }; module.exports = config;"#,
+        ),
+        (
+            "older/jest.config.js",
+            r#"const config = { rootDir: '..', testMatch: ['**/test/**/*.test.ts'], transform: { '^.+[.]ts$': [require.resolve('ts-jest'), {isolatedModules: true}] } }; module.exports = config;"#,
+        ),
+    ]);
+    let r = d.path();
+    write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
+
+    assert_eq!(affected(r), ["test/model.test.ts", "test/view.test.ts"]);
+}
+
+#[test]
+fn shared_jest_preset_supplies_isolation_unless_the_project_overrides_it() {
+    let preset = r#"const compiler = require.resolve('typescript', { paths: [__dirname] });
+module.exports = {
+        transform: { '^.+\\.ts$': [require.resolve('ts-jest'), { compiler: compiler, isolatedModules: true }] }
+    };"#;
+    let custom = preset.replace("'typescript'", "'other-compiler'");
+    for (preset, project, version, isolated) in [
+        (preset, "", "29.0.0", true),
+        (custom.as_str(), "", "29.0.0", false),
+        (preset, "", "30.0.0", false),
+        (
+            preset,
+            r#"transform: { '^.+\\.ts$': ['ts-jest', { isolatedModules: false }] },"#,
+            "29.0.0",
+            false,
+        ),
+    ] {
+        let config = format!(
+            "const config = {{ preset: './jest-preset.js', {project} verbose: process.env.DEBUG \
+             === '1' }}; module.exports = config;"
+        );
+        let d = repo(&[
+            (
+                "node_modules/ts-jest/package.json",
+                &format!(r#"{{"name":"ts-jest","version":"{version}","main":"index.js"}}"#),
+            ),
+            ("node_modules/ts-jest/index.js", "module.exports = {};"),
+            ("jest-preset.js", preset),
+            ("jest.config.js", &config),
+        ]);
+        let r = d.path();
+        write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
+        let files = affected(r);
+        assert!(
+            files.contains(&"test/model.test.ts".to_owned()),
+            "{files:?}"
+        );
+        assert_eq!(
+            files.contains(&"test/view.test.ts".to_owned()),
+            !isolated,
+            "{config}: {files:?}"
+        );
+    }
+}
+
+#[test]
 fn type_checking_runners_select() {
     let d = repo(&[
         (
