@@ -10,7 +10,7 @@ use turborepo_repository::{
     package_graph::{PackageGraph, RepositoryDiscoverySnapshot},
     repository_loader::{LoadOptions, RepositoryLoader},
 };
-use turborepo_turbo_json::{RootConfig, TurboJson};
+use turborepo_turbo_json::RootConfig;
 
 use crate::{
     PackageChangeEvent, PackageChangesWatcher, PackageChangesWatcherArgs, RepositoryDiscoveryError,
@@ -79,24 +79,17 @@ async fn repository_graph(
         None => resolve_turbo_config_path(repo_root)
             .unwrap_or_else(|_| repo_root.join_component(CONFIG_FILE)),
     };
-    let root_config = match RootConfig::read(repo_root, &config_path) {
-        Ok(Some(root)) => match TurboJson::try_from(&root) {
-            Ok(_) => Some(root),
-            Err(error) => {
-                tracing::debug!(?error, "root turbo config unavailable to daemon discovery");
-                return None;
-            }
-        },
-        Ok(None) => None,
+    let future_flags = match RootConfig::read(repo_root, &config_path) {
+        Ok(Some(root)) => root.future_flags(),
+        Ok(None) => Default::default(),
         Err(error) => {
-            tracing::debug!(?error, "root turbo config unavailable to daemon discovery");
-            return None;
+            tracing::debug!(
+                ?error,
+                "root turbo config unavailable to daemon discovery; using default future flags"
+            );
+            Default::default()
         }
     };
-    let future_flags = root_config
-        .as_ref()
-        .map(RootConfig::future_flags)
-        .unwrap_or_default();
     let graph_features = RepositoryLoader::new(&future_flags);
     let observation = match graph_features.observe_root(repo_root) {
         Ok(observation) => observation,
@@ -221,11 +214,11 @@ mod tests {
         write(
             &root,
             "turbo.json",
-            r#"{"futureFlags":{"experimentalCargoWorkspaces":true}}"#,
+            r#"{"globalEnv":["$FOO"],"futureFlags":{"experimentalCargoWorkspaces":true}}"#,
         );
         let enabled = super::repository_graph(&root, None, false)
             .await
-            .expect("enabled Cargo workspace loads");
+            .expect("unrelated root config errors must not block discovery");
         let enabled = packages(enabled);
         assert!(
             enabled.contains("web"),
@@ -233,7 +226,23 @@ mod tests {
         );
         assert!(
             enabled.contains("native-app") && enabled.contains("native"),
-            "enabled Cargo workspace must include its packages: {enabled:?}"
+            "future flags still apply when unrelated config fields are invalid: {enabled:?}"
+        );
+
+        root.join_component("turbo.json")
+            .create_with_contents("{")
+            .unwrap();
+        let malformed = super::repository_graph(&root, None, false)
+            .await
+            .expect("malformed turbo.json must not block package discovery");
+        let malformed = packages(malformed);
+        assert!(
+            malformed.contains("web"),
+            "JavaScript member missing with malformed root config: {malformed:?}"
+        );
+        assert!(
+            !malformed.contains("native-app") && !malformed.contains("native"),
+            "malformed root config must use default flags: {malformed:?}"
         );
     }
 
