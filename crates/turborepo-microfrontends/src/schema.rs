@@ -171,13 +171,6 @@ impl TurborepoConfig {
         let (_, app) = self.find_application(name)?;
         app.fallback()
     }
-
-    pub fn root_route_app(&self) -> Option<(&str, &str)> {
-        self.applications
-            .iter()
-            .find(|(_, app)| app.routing.is_none())
-            .map(|(app_name, app)| (app_name.as_str(), app.package_name(app_name)))
-    }
 }
 
 impl TurborepoApplication {
@@ -339,20 +332,6 @@ mod test {
     #[test]
     fn test_port_generation() {
         assert_eq!(generate_port_from_name("test-450"), 7724);
-    }
-
-    #[test]
-    fn test_root_route_app() {
-        let input = r#"{
-        "applications": {
-          "web": {},
-          "docs": {"routing": [{"paths": ["/docs"]}]}
-        }
-    }"#;
-        let config = TurborepoConfig::from_str(input, "somewhere").unwrap();
-        let (app, pkg) = config.root_route_app().expect("should find root app");
-        assert_eq!(app, "web");
-        assert_eq!(pkg, "web");
     }
 
     #[test]
