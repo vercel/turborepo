@@ -8,7 +8,7 @@ use std::{
 };
 
 use ignore::{
-    Match,
+    DirEntry, Match, WalkBuilder, WalkParallel,
     gitignore::{Gitignore, GitignoreBuilder},
 };
 use tracing::warn;
@@ -123,10 +123,50 @@ impl IgnoreSnapshot {
         snapshot
     }
 
+    /// A snapshot with no ignore rules, for a walk that does not apply them.
+    pub fn empty(root: &Path) -> Self {
+        Self {
+            root: normalize_path(root),
+            matchers: HashMap::new(),
+            info_exclude: None,
+            global_exclude: None,
+            info_exclude_path: None,
+            global_exclude_path: None,
+        }
+    }
+
     /// The directory the ancestor chain stops at: the worktree root for
     /// [`Self::load`] and the git root for [`Self::build`].
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Walk `root` with this snapshot as the only source of ignore rules.
+    ///
+    /// The walker does not read ignore files from disk: `.gitignore`,
+    /// `info/exclude`, and the global excludes file come from the snapshot.
+    /// Hidden files are yielded and `.git` metadata is skipped, matching the
+    /// repository contents Git reports.
+    pub fn walk(&self, root: impl AsRef<Path>) -> IgnoreWalk {
+        let root = root.as_ref().to_path_buf();
+        // Keep the caller's spelling when it already lives under the snapshot
+        // root, as `build` does not normalize its root. Otherwise normalize so
+        // a symlinked path (such as `/var` on macOS) still matches the loaded
+        // matchers.
+        let match_root = if root.starts_with(&self.root) {
+            root.clone()
+        } else {
+            normalize_path(&root)
+        };
+        IgnoreWalk {
+            snapshot: self.clone(),
+            root,
+            match_root,
+            apply_rules: true,
+            follow_links: false,
+            sort_by_file_name: false,
+            filter: None,
+        }
     }
 
     /// Where `info/exclude` lives, whether or not it exists.
@@ -248,6 +288,11 @@ impl IgnoreSnapshot {
             .chain(self.global_exclude.as_deref())
     }
 
+    fn is_root_ignored(&self, match_root: &Path, root: &Path) -> bool {
+        let is_dir = fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
+        self.is_ignored_path(match_root, is_dir)
+    }
+
     /// Add the matcher for one `.gitignore` file, once per path.
     fn add_gitignore(&mut self, path: &Path, loaded: &mut HashSet<PathBuf>) {
         if !loaded.insert(path.to_path_buf()) || !path.is_file() {
@@ -292,6 +337,120 @@ impl IgnoreSnapshot {
                     .filter(|child| !self.is_ignored(&chain, child, true)),
             );
         }
+    }
+}
+
+type EntryFilter = Arc<dyn Fn(&DirEntry) -> bool + Send + Sync + 'static>;
+
+/// A directory walk whose ignore rules come from an [`IgnoreSnapshot`].
+///
+/// Builder options cover only traversal and entry selection. Ignore-rule policy
+/// stays with the snapshot.
+pub struct IgnoreWalk {
+    snapshot: IgnoreSnapshot,
+    root: PathBuf,
+    match_root: PathBuf,
+    apply_rules: bool,
+    follow_links: bool,
+    sort_by_file_name: bool,
+    filter: Option<EntryFilter>,
+}
+
+impl IgnoreWalk {
+    /// Whether to follow symbolic links. Disabled by default.
+    pub fn follow_links(mut self, yes: bool) -> Self {
+        self.follow_links = yes;
+        self
+    }
+
+    /// Order each directory's entries by file name. Disabled by default.
+    pub fn sort_by_file_name(mut self) -> Self {
+        self.sort_by_file_name = true;
+        self
+    }
+
+    /// Whether the snapshot's ignore rules apply. Enabled by default; disabling
+    /// them leaves only traversal settings.
+    pub fn ignore_rules(mut self, yes: bool) -> Self {
+        self.apply_rules = yes;
+        self
+    }
+
+    /// Add an entry filter that runs alongside the snapshot's rules.
+    pub fn filter_entry<F>(mut self, filter: F) -> Self
+    where
+        F: Fn(&DirEntry) -> bool + Send + Sync + 'static,
+    {
+        self.filter = Some(Arc::new(filter));
+        self
+    }
+
+    /// Build a single-threaded walk.
+    pub fn build(self) -> ignore::Walk {
+        if self.apply_rules && self.snapshot.is_root_ignored(&self.match_root, &self.root) {
+            return WalkBuilder::empty().build();
+        }
+        self.builder().build()
+    }
+
+    /// Build a parallel walk.
+    pub fn build_parallel(self) -> WalkParallel {
+        if self.apply_rules && self.snapshot.is_root_ignored(&self.match_root, &self.root) {
+            return WalkBuilder::empty().build_parallel();
+        }
+        self.builder().build_parallel()
+    }
+
+    fn builder(&self) -> WalkBuilder {
+        let mut builder = WalkBuilder::new(&self.root);
+        builder
+            .hidden(false)
+            .ignore(false)
+            .git_ignore(false)
+            .git_exclude(false)
+            .git_global(false)
+            .parents(false)
+            .require_git(false);
+        if self.follow_links {
+            builder.follow_links(true);
+        }
+        if self.sort_by_file_name {
+            builder.sort_by_file_name(|left, right| left.cmp(right));
+        }
+
+        let snapshot = self.snapshot.clone();
+        let root = self.root.clone();
+        let match_root = self.match_root.clone();
+        let apply_rules = self.apply_rules;
+        let filter = self.filter.clone();
+        builder.filter_entry(move |entry| {
+            if entry.file_name() == ".git" {
+                return false;
+            }
+            if let Some(filter) = filter.as_ref()
+                && !filter(entry)
+            {
+                return false;
+            }
+            if !apply_rules {
+                return true;
+            }
+            let relative = match entry.path().strip_prefix(&root) {
+                Ok(relative) => relative,
+                Err(_) => entry.path(),
+            };
+            let path = if relative.as_os_str().is_empty() {
+                match_root.clone()
+            } else {
+                match_root.join(relative)
+            };
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let parent = path.parent().unwrap_or(match_root.as_path());
+            let mut chain = Vec::new();
+            snapshot.ancestor_chain(parent, &mut chain);
+            !snapshot.is_ignored(&chain, &path, is_dir)
+        });
+        builder
     }
 }
 
@@ -505,6 +664,58 @@ mod tests {
 
         assert!(snapshot.is_ignored_path(&root, true));
         assert!(snapshot.is_ignored_path(&root.join("src/index.ts"), false));
+        assert_eq!(snapshot.walk(&root).build().count(), 0);
+    }
+
+    fn walked_paths(snapshot: &IgnoreSnapshot, root: &Path) -> Vec<String> {
+        let mut paths: Vec<String> = snapshot
+            .walk(root)
+            .build()
+            .map(|entry| {
+                let Ok(entry) = entry else {
+                    panic!("walk failed");
+                };
+                match entry.path().strip_prefix(root) {
+                    Ok(relative) => relative.to_string_lossy().into_owned(),
+                    Err(_) => panic!("walked path outside root: {}", entry.path().display()),
+                }
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn walk_applies_snapshot_rules_and_skips_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("ignored")).unwrap();
+        fs::create_dir_all(root.join("kept")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.tmp\n!kept/kept.tmp\nignored/\n").unwrap();
+        fs::write(root.join(".ignore"), "kept/visible.txt\n").unwrap();
+        fs::write(root.join("kept/visible.txt"), "visible").unwrap();
+        fs::write(root.join("kept/kept.tmp"), "kept").unwrap();
+        fs::write(root.join("kept/drop.tmp"), "drop").unwrap();
+        fs::write(root.join("ignored/nested.txt"), "nested").unwrap();
+        fs::write(root.join("top.txt"), "top").unwrap();
+
+        let snapshot = IgnoreSnapshot::load(None, &root);
+        let paths = walked_paths(&snapshot, &root);
+
+        assert!(paths.contains(&".gitignore".to_string()));
+        assert!(paths.contains(&".ignore".to_string()));
+        assert!(paths.contains(&"kept/visible.txt".to_string()));
+        assert!(paths.contains(&"kept/kept.tmp".to_string()));
+        assert!(paths.contains(&"top.txt".to_string()));
+        assert!(!paths.contains(&"kept/drop.tmp".to_string()));
+        assert!(!paths.iter().any(|path| path.starts_with("ignored/")));
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path == ".git" || path.starts_with(".git/"))
+        );
     }
 
     #[test]

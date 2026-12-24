@@ -54,7 +54,7 @@ mod test_utils;
 pub use file_hash_mode::FileHashMode;
 pub use git_cli::GitCli;
 pub use git_state::{GitState, LazyGitState};
-pub use ignore_snapshot::IgnoreSnapshot;
+pub use ignore_snapshot::{IgnoreSnapshot, IgnoreWalk};
 pub use oid_hash::OidHash;
 pub use package_deps::FileHashMethod;
 pub use repo_index::{RepoGitIndex, walk_candidate_files};

@@ -14,8 +14,8 @@ use std::{
 
 // `fs_err` preserves paths in the error messages unlike `std::fs`
 use fs_err as fs;
-use ignore::WalkBuilder;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turborepo_scm::{GitCli, IgnoreSnapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -56,15 +56,27 @@ enum PlannedEntryKind {
 pub struct CopyPlan {
     use_gitignore: bool,
     gitignore_root: Option<AbsoluteSystemPathBuf>,
+    ignore: Option<Arc<IgnoreSnapshot>>,
     planned: HashMap<AbsoluteSystemPathBuf, Vec<PlannedEntry>>,
+}
+
+fn load_ignore_snapshot(root: &AbsoluteSystemPath) -> Arc<IgnoreSnapshot> {
+    let git = GitCli::new(root.as_std_path()).ok();
+    Arc::new(IgnoreSnapshot::load(git.as_ref(), root.as_std_path()))
 }
 
 impl CopyPlan {
     /// A plan that walks every source on demand.
     pub fn unplanned(use_gitignore: bool, gitignore_root: Option<&AbsoluteSystemPath>) -> Self {
+        let ignore = if use_gitignore {
+            gitignore_root.map(load_ignore_snapshot)
+        } else {
+            None
+        };
         Self {
             use_gitignore,
             gitignore_root: gitignore_root.map(|root| root.to_owned()),
+            ignore,
             planned: HashMap::new(),
         }
     }
@@ -94,7 +106,22 @@ impl CopyPlan {
             .collect();
 
         if !shared.is_empty() {
-            collect_entries(root, &shared, use_gitignore, true, &mut plan.planned)?;
+            let empty;
+            let snapshot = match plan.ignore.as_deref() {
+                Some(snapshot) => snapshot,
+                None => {
+                    empty = IgnoreSnapshot::empty(root.as_std_path());
+                    &empty
+                }
+            };
+            collect_entries(
+                root,
+                &shared,
+                use_gitignore,
+                true,
+                snapshot,
+                &mut plan.planned,
+            )?;
         }
 
         Ok(plan)
@@ -119,8 +146,20 @@ impl CopyPlan {
         }
 
         let walk_root = walk_root_for(src, self.use_gitignore, self.gitignore_root.as_deref());
+        let snapshot = match (&self.ignore, self.use_gitignore) {
+            (Some(snapshot), true) => snapshot.clone(),
+            (None, true) => load_ignore_snapshot(walk_root),
+            _ => Arc::new(IgnoreSnapshot::empty(walk_root.as_std_path())),
+        };
         let mut entries = HashMap::new();
-        collect_entries(walk_root, &[src], self.use_gitignore, false, &mut entries)?;
+        collect_entries(
+            walk_root,
+            &[src],
+            self.use_gitignore,
+            false,
+            snapshot.as_ref(),
+            &mut entries,
+        )?;
         match entries.get(src) {
             Some(entries) => copy_entries(src, dst, entries),
             None => Ok(()),
@@ -160,18 +199,14 @@ fn collect_entries(
     srcs: &[&AbsoluteSystemPath],
     use_gitignore: bool,
     parallel: bool,
+    snapshot: &IgnoreSnapshot,
     out: &mut HashMap<AbsoluteSystemPathBuf, Vec<PlannedEntry>>,
 ) -> Result<(), Error> {
     let walk_from_root = !(srcs.len() == 1 && srcs[0] == walk_root);
 
-    let mut builder = WalkBuilder::new(walk_root.as_path());
-    builder
-        .hidden(false)
-        .parents(false)
-        .require_git(false)
-        .git_ignore(use_gitignore)
-        .git_global(false)
-        .git_exclude(use_gitignore);
+    let mut walk = snapshot
+        .walk(walk_root.as_path())
+        .ignore_rules(use_gitignore);
 
     let sources: Arc<HashSet<PathBuf>> = Arc::new(
         srcs.iter()
@@ -192,7 +227,7 @@ fn collect_entries(
         }
 
         let filter_sources = sources.clone();
-        builder.filter_entry(move |entry| {
+        walk = walk.filter_entry(move |entry| {
             let path = entry.path();
             if owning_sources(&filter_sources, path).next().is_some() {
                 return true;
@@ -205,7 +240,7 @@ fn collect_entries(
     }
 
     if !parallel {
-        for entry in builder.build() {
+        for entry in walk.build() {
             if let Some((path, kind)) = classify_entry(&sources, entry)? {
                 record_entry(&sources, &path, kind, out)?;
             }
@@ -215,7 +250,7 @@ fn collect_entries(
 
     let found = Mutex::new(HashMap::new());
     let first_error = Mutex::new(None);
-    builder.build_parallel().visit(&mut CollectVisitorBuilder {
+    walk.build_parallel().visit(&mut CollectVisitorBuilder {
         sources: &sources,
         found: &found,
         first_error: &first_error,
@@ -547,7 +582,7 @@ fn copy_file_with_type(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, process::Command};
 
     use test_case::test_case;
     use turbopath::AbsoluteSystemPathBuf;
@@ -1059,6 +1094,61 @@ mod tests {
                 .exists()
         );
         assert!(nested_dst.join_component("package.json").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_plan_uses_shared_git_ignore_rules() -> Result<(), Error> {
+        let (_root_tmp, root) = tmp_dir()?;
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root.as_std_path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+
+        let excludes = root.join_component("global-excludes");
+        excludes.create_with_contents("global-excluded.txt\n")?;
+        git(&[
+            "config",
+            "core.excludesFile",
+            excludes.as_std_path().to_str().unwrap(),
+        ]);
+        root.join_components(&[".git", "info", "exclude"])
+            .create_with_contents("info-excluded.txt\n")?;
+        root.join_component(".gitignore")
+            .create_with_contents("gitignored.txt\n")?;
+
+        let web = root.join_components(&["apps", "web"]);
+        web.create_dir_all()?;
+        web.join_component("package.json")
+            .create_with_contents("{}")?;
+        web.join_component("keep.txt")
+            .create_with_contents("keep")?;
+        web.join_component(".ignore")
+            .create_with_contents("keep.txt\nignore-only.txt\n")?;
+        web.join_component("ignore-only.txt")
+            .create_with_contents("keep")?;
+        for ignored in ["gitignored.txt", "info-excluded.txt", "global-excluded.txt"] {
+            web.join_component(ignored).create_with_contents("drop")?;
+        }
+
+        let (_dst_tmp, dst_dir) = tmp_dir()?;
+        CopyPlan::unplanned(true, Some(&root)).copy(&web, &dst_dir)?;
+
+        assert!(dst_dir.join_component("keep.txt").exists());
+        assert!(dst_dir.join_component("ignore-only.txt").exists());
+        for ignored in ["gitignored.txt", "info-excluded.txt", "global-excluded.txt"] {
+            assert!(
+                !dst_dir.join_component(ignored).exists(),
+                "{ignored} should be ignored"
+            );
+        }
 
         Ok(())
     }

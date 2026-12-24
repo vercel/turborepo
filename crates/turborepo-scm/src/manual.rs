@@ -1,14 +1,13 @@
 use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 
 use globwalk::{PackageInput, fix_glob_pattern};
-use ignore::WalkBuilder;
 use tracing::info;
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, IntoUnix,
 };
 use wax::{Glob, Program, any};
 
-use crate::{Error, GitHashes, OidHash, package_deps::InputSelection};
+use crate::{Error, GitCli, GitHashes, IgnoreSnapshot, OidHash, package_deps::InputSelection};
 
 fn to_glob(input: &str) -> Result<Glob<'static>, Error> {
     let glob = fix_glob_pattern(input).into_unix();
@@ -354,17 +353,22 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     // this walk honors ignore files even when the task has inputs of its own:
     // an exclusion is still an input. Files an explicit inclusion pulled out
     // of an ignored path are already in `hashes` from the glob walk above.
-    let walker = WalkBuilder::new(&full_package_path)
+    let git = GitCli::new(git_root.unwrap_or(turbo_root).as_std_path()).ok();
+    let ignore_root = if git_root.is_some() {
+        full_package_path.as_std_path()
+    } else {
+        turbo_root.as_std_path()
+    };
+    let ignore_snapshot = IgnoreSnapshot::load(git.as_ref(), ignore_root);
+    let walker = ignore_snapshot
+        .walk(&full_package_path)
+        .follow_links(true)
+        .sort_by_file_name()
         .filter_entry(bounded_entry_filter(
             &full_package_path,
             turbo_root,
             Some(git_metadata_path),
         ))
-        .follow_links(true)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .git_ignore(true)
-        .require_git(false)
-        .hidden(false) // this results in yielding hidden files (e.g. .gitignore)
         .build();
 
     for dirent in walker {
@@ -858,6 +862,53 @@ mod tests {
         .unwrap();
 
         assert_eq!(hashes, expected);
+    }
+
+    #[test]
+    fn test_ignore_file_does_not_hide_manual_inputs() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_dir = turbo_root.resolve(&pkg_path);
+        pkg_dir.create_dir_all().unwrap();
+        pkg_dir
+            .join_component("package.json")
+            .create_with_contents("{}")
+            .unwrap();
+        pkg_dir
+            .join_component("visible.txt")
+            .create_with_contents("visible")
+            .unwrap();
+        pkg_dir
+            .join_component(".ignore")
+            .create_with_contents("visible.txt\nignored-by-git.txt\n")
+            .unwrap();
+        pkg_dir
+            .join_component("ignored-by-git.txt")
+            .create_with_contents("drop")
+            .unwrap();
+        turbo_root
+            .join_component(".gitignore")
+            .create_with_contents("ignored-by-git.txt\n")
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &pkg_path,
+            &[],
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hashes.contains_key(&RelativeUnixPathBuf::new("visible.txt").unwrap()),
+            ".ignore must not hide manual hashing inputs"
+        );
+        assert!(
+            !hashes.contains_key(&RelativeUnixPathBuf::new("ignored-by-git.txt").unwrap()),
+            "git ignore rules still apply"
+        );
     }
 
     #[test]
