@@ -701,6 +701,23 @@ impl PatternSet {
     }
 }
 
+/// The spelling the walker matches for a pattern: it joins the pattern onto
+/// the base path and collapses `.` and `..` segments, so the matcher collapses
+/// the same relative segments and drops leading slashes before compiling.
+/// `wax` treats `.` as a literal segment, which would make `./pkg/src/**` miss
+/// every path the walker yields. A pattern that climbs above the root is left
+/// as written; the walker drops it, and it matches no repo-relative path.
+fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
+    let trimmed = pattern.trim_start_matches('/');
+    if trimmed.len() == pattern.len() && !needs_path_cleaning(pattern) {
+        return Cow::Borrowed(pattern);
+    }
+    match collapse_path(&format!("/{trimmed}")) {
+        Some((collapsed, _)) => Cow::Owned(collapsed.trim_start_matches('/').to_owned()),
+        None => Cow::Borrowed(pattern),
+    }
+}
+
 /// Tests whether a repo-root-relative, Unix-separated path is selected by a
 /// [`PatternSet`], without reading the disk. A path [`PatternSet::walk`]
 /// yields is always matched.
@@ -719,15 +736,17 @@ impl Matcher {
     fn compile(include: &[String], exclude: &[String]) -> Result<Self, WalkError> {
         let mut include_patterns = Vec::with_capacity(include.len() * 2);
         for pattern in include {
-            include_patterns.push(MatcherPattern::compile(pattern)?);
-            if let Some(tree) = directory_inclusion_tree(pattern) {
+            let pattern = normalize_matcher_pattern(pattern);
+            include_patterns.push(MatcherPattern::compile(&pattern)?);
+            if let Some(tree) = directory_inclusion_tree(&pattern) {
                 include_patterns.push(MatcherPattern::compile(&tree)?);
             }
         }
 
         let mut exclude_patterns = Vec::with_capacity(exclude.len() * 2);
         for pattern in exclude {
-            for variant in walk_exclusion_patterns(pattern) {
+            let pattern = normalize_matcher_pattern(pattern);
+            for variant in walk_exclusion_patterns(&pattern) {
                 exclude_patterns.push(MatcherPattern::compile(&variant)?);
             }
         }
@@ -5115,6 +5134,10 @@ mod pattern_set_test {
         (&["pkg/package.json"], &[]),
         (&["pkg/package.json/**/*"], &["missing/**/*"]),
         (&["pkg"], &["pkg/empty"]),
+        (&["./pkg/src/**"], &[]),
+        (&["./pkg/src/**/*.ts"], &["./pkg/src/inner"]),
+        (&["/pkg/src/**"], &["./pkg/dist"]),
+        (&["pkg/./src/**"], &[]),
     ];
 
     #[test]
