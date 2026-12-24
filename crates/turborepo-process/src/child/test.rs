@@ -480,6 +480,111 @@ async fn test_graceful_shutdown_drains_final_output(use_pty: bool) {
     }
 }
 
+/// A command that a graceful wait ignores must not cancel the deadline of the
+/// drain phase either, and the deadline must still terminate the surviving
+/// descendants after the direct child exits.
+#[cfg(unix)]
+#[test_case(false)]
+#[test_case(TEST_PTY)]
+#[tokio::test]
+#[traced_test]
+async fn test_drain_phase_keeps_timeout_and_terminates_descendants(use_pty: bool) {
+    let state = tempfile::TempDir::new().expect("failed to create fixture directory");
+    let script = r#"
+state="$1"
+trap 'echo "wrapper exiting"; exit 0' INT
+( trap '' HUP INT TERM; : > "$state/descendant-1"; while true; do sleep 0.2; done ) &
+( trap '' HUP INT TERM; : > "$state/descendant-2"; while true; do sleep 0.2; done ) &
+while [ ! -e "$state/descendant-1" ] || [ ! -e "$state/descendant-2" ]; do sleep 0.01; done
+echo "startup complete"
+while true; do sleep 0.2; done
+"#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script, "sh", state.path().to_str().unwrap()]);
+    cmd.open_stdin();
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_millis(1500))),
+        use_pty.then(PtySize::default),
+    )
+    .unwrap();
+    let pgid = child.pid().expect("child pid") as libc::pid_t;
+
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader
+        .wait_for("startup complete", Duration::from_secs(10))
+        .await;
+    assert!(
+        crate::child::handle::has_live_member_in_process_group(pgid),
+        "descendants should be alive before shutdown"
+    );
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move { shutdown_child.stop().await });
+
+    reader
+        .wait_for("wrapper exiting", Duration::from_secs(5))
+        .await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown should be draining the surviving descendants"
+    );
+    assert!(
+        crate::child::handle::has_live_member_in_process_group(pgid),
+        "a surviving descendant should remain while draining"
+    );
+
+    child.resize(30, 100);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "a resize should not end a deadline-bound drain"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("drain should still reach its deadline")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Killed));
+
+    let output_exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("output drain should finish")
+        .unwrap();
+    assert_eq!(output_exit, Some(ChildExit::Killed));
+
+    let output = reader.snapshot();
+    let startup_pos = output
+        .find("startup complete")
+        .unwrap_or_else(|| panic!("missing startup line in output:\n{output}"));
+    let exiting_pos = output
+        .find("wrapper exiting")
+        .unwrap_or_else(|| panic!("missing wrapper exit line in output:\n{output}"));
+    assert!(
+        startup_pos < exiting_pos,
+        "output arrived out of order:\n{output}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && crate::child::handle::has_live_member_in_process_group(pgid)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !crate::child::handle::has_live_member_in_process_group(pgid),
+        "surviving descendants were not terminated"
+    );
+}
+
 // Regression test: a wrapper process (simulating npm/pnpm) forwards SIGINT
 // to its child. PTY children are signaled through the direct PID only so the
 // wrapped child does not receive both a process-group signal and a forwarded
