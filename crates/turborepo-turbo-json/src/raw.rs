@@ -934,22 +934,20 @@ impl HasConfigBeyondExtends for RawTaskDefinition {
     }
 }
 
-impl TryFrom<RawRootTurboJson> for RawTurboJson {
-    type Error = Error;
-
-    fn try_from(root: RawRootTurboJson) -> Result<Self, Error> {
+impl RawTurboJson {
+    fn from_root(root: RawRootTurboJson) -> Result<(Self, SetupPolicy), Error> {
         let future_flags = root
             .future_flags
             .as_ref()
             .map(|ff| *ff.as_inner())
             .unwrap_or_default();
-        SetupPolicy::from_raw(root.setup.as_ref(), &future_flags)?;
+        let setup_policy = SetupPolicy::from_raw(root.setup.as_ref(), &future_flags)?;
         let global_config_enabled = future_flags.global_configuration;
 
-        if global_config_enabled {
+        let raw = if global_config_enabled {
             validate_no_top_level_global_keys(&root)?;
 
-            Ok(RawTurboJson {
+            RawTurboJson {
                 span: root.span,
                 schema: root.schema,
                 agent_guidance: root.agent_guidance,
@@ -962,7 +960,6 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 setup: root.setup,
                 _comment: root._comment,
                 extends: None,
-                // All global fields are None — they live in `global`
                 global_dependencies: None,
                 global_env: None,
                 global_pass_through_env: None,
@@ -977,14 +974,14 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 no_update_notifier: None,
                 concurrency: None,
                 experimental_observability: None,
-            })
+            }
         } else {
             if let Some(global) = &root.global {
                 let (span, text) = global.span_and_text("turbo.json");
                 return Err(Error::GlobalKeyWithoutFlag { span, text });
             }
 
-            Ok(RawTurboJson {
+            RawTurboJson {
                 span: root.span,
                 schema: root.schema,
                 agent_guidance: root.agent_guidance,
@@ -1011,8 +1008,35 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 _comment: root._comment,
                 extends: None,
                 global: None,
-            })
-        }
+            }
+        };
+
+        Ok((raw, setup_policy))
+    }
+
+    fn clear_flattened_global_fields(&mut self) {
+        self.global_dependencies = None;
+        self.global_env = None;
+        self.global_pass_through_env = None;
+        self.ui = None;
+        self.allow_no_package_manager = None;
+        self.daemon = None;
+        self.env_mode = None;
+        self.cache_dir = None;
+        self.cache_max_age = None;
+        self.cache_max_size = None;
+        self.no_update_notifier = None;
+        self.concurrency = None;
+        self.remote_cache = None;
+        self.experimental_observability = None;
+    }
+}
+
+impl TryFrom<RawRootTurboJson> for RawTurboJson {
+    type Error = Error;
+
+    fn try_from(root: RawRootTurboJson) -> Result<Self, Error> {
+        Self::from_root(root).map(|(raw, _)| raw)
     }
 }
 
@@ -1159,7 +1183,7 @@ impl RawTurboJson {
         );
 
         Ok(Some(if is_root() {
-            RawRootTurboJson::parse(&contents, &root_relative_path)?.try_into()?
+            RootConfig::load(repo_root, path, &contents)?.raw
         } else {
             RawTurboJson::from(RawPackageTurboJson::parse(&contents, &root_relative_path)?)
         }))
@@ -1230,8 +1254,11 @@ impl RawTurboJson {
 pub struct RootConfig {
     /// Absolute path of the root configuration file as read from disk.
     pub path: AbsoluteSystemPathBuf,
-    /// The parsed root configuration.
+    /// The parsed root configuration with any `global` block flattened into
+    /// top-level fields for reading paths.
     pub raw: RawTurboJson,
+    setup_policy: Box<SetupPolicy>,
+    unflattened_global: Option<Box<Spanned<RawGlobalConfig>>>,
 }
 
 impl RootConfig {
@@ -1262,8 +1289,9 @@ impl RootConfig {
             |relative| relative.to_string(),
         );
 
-        let mut raw =
-            RawTurboJson::try_from(RawRootTurboJson::parse(contents, &root_relative_path)?)?;
+        let (mut raw, setup_policy) =
+            RawTurboJson::from_root(RawRootTurboJson::parse(contents, &root_relative_path)?)?;
+        let unflattened_global = raw.global.clone();
         // Flatten the `global` key into the top-level fields once at load time,
         // so settings derivation reads the flattened fields directly. This is a
         // reading path; a later call is a no-op.
@@ -1272,6 +1300,8 @@ impl RootConfig {
         Ok(RootConfig {
             path: path.to_owned(),
             raw,
+            setup_policy: Box::new(setup_policy),
+            unflattened_global: unflattened_global.map(Box::new),
         })
     }
 
@@ -1283,6 +1313,24 @@ impl RootConfig {
             .as_ref()
             .map(|flags| *flags.as_inner())
             .unwrap_or_default()
+    }
+
+    /// Returns the validated `setup` policy declared in this root
+    /// configuration.
+    pub fn setup_policy(&self) -> &SetupPolicy {
+        &self.setup_policy
+    }
+
+    /// Produces a serializable `RawTurboJson` without tasks referencing
+    /// workspaces outside `workspaces`, preserving the `global` block format
+    /// when `futureFlags.globalConfiguration` is enabled.
+    pub fn prune_tasks<S: AsRef<str>>(&self, workspaces: &[S]) -> RawTurboJson {
+        let mut pruned = self.raw.prune_tasks(workspaces);
+        if let Some(global) = &self.unflattened_global {
+            pruned.global = Some((**global).clone());
+            pruned.clear_flattened_global_fields();
+        }
+        pruned
     }
 }
 
@@ -1335,6 +1383,100 @@ mod test {
         assert_eq!(
             config.raw.daemon.map(|daemon| *daemon.as_inner()),
             Some(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_validates_setup_policy_and_preserves_toolchain_precedence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use turborepo_repository::toolchain::ToolchainId;
+
+        use crate::setup::{DependencyPolicy, ToolPolicy};
+
+        let dir = TempDir::with_prefix("turbo_root_config_setup")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+
+        let valid = RootConfig::load(
+            root,
+            &path,
+            r#"{
+                "futureFlags": {
+                    "experimentalSetup": true,
+                    "experimentalCargoWorkspaces": true
+                },
+                "setup": {
+                    "tools": "managed",
+                    "dependencies": "locked",
+                    "rust": { "dependencies": "skip" }
+                }
+            }"#,
+        )?;
+        let js = valid.setup_policy().toolchain(&ToolchainId::JAVASCRIPT);
+        assert_eq!(js.tools, Some(ToolPolicy::Managed));
+        assert_eq!(js.dependencies, Some(DependencyPolicy::Locked));
+        let rust = valid.setup_policy().toolchain(&ToolchainId::RUST);
+        assert_eq!(rust.tools, Some(ToolPolicy::Managed));
+        assert_eq!(rust.dependencies, Some(DependencyPolicy::Skip));
+
+        let invalid = RootConfig::load(root, &path, r#"{"setup": {"tools": "managed"}}"#);
+        assert!(matches!(
+            invalid,
+            Err(crate::Error::SetupRequiresFlag { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_prune_tasks_preserves_global_block_format()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_root_config_prune")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+
+        let config = RootConfig::load(
+            root,
+            &path,
+            r#"{
+                "futureFlags": { "globalConfiguration": true },
+                "global": {
+                    "inputs": ["global.txt"],
+                    "noUpdateNotifier": true
+                },
+                "tasks": {
+                    "web#build": {},
+                    "api#build": {}
+                }
+            }"#,
+        )?;
+        assert_eq!(
+            config
+                .raw
+                .no_update_notifier
+                .as_ref()
+                .map(|flag| *flag.as_inner()),
+            Some(true)
+        );
+
+        let pruned = config.prune_tasks(&["web"]);
+        let serialized = serde_json::to_string_pretty(&pruned)?;
+        let value: serde_json::Value = serde_json::from_str(&serialized)?;
+        assert_eq!(value["global"]["inputs"][0], "global.txt");
+        assert_eq!(value["global"]["noUpdateNotifier"], true);
+        assert!(value.get("globalDependencies").is_none());
+        assert!(value.get("noUpdateNotifier").is_none());
+        assert!(value["tasks"].get("web#build").is_some());
+        assert!(value["tasks"].get("api#build").is_none());
+
+        let reloaded = RootConfig::load(root, &path, &serialized)?;
+        assert_eq!(
+            reloaded
+                .raw
+                .no_update_notifier
+                .as_ref()
+                .map(|flag| *flag.as_inner()),
+            Some(true)
         );
         Ok(())
     }

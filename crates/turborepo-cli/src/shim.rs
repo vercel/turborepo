@@ -231,23 +231,16 @@ fn read_no_update_notifier_from_turbo_json(
         return false;
     };
 
-    let contents = match path.read_existing_to_string() {
-        Ok(Some(contents)) => contents,
-        Ok(None) => return false,
-        Err(e) => {
-            tracing::debug!("Failed to read {path} for noUpdateNotifier fallback: {e}");
-            return false;
-        }
-    };
-
-    let file_path = path.file_name().unwrap_or("turbo.json");
-    match turborepo_turbo_json::RawRootTurboJson::parse(&contents, file_path) {
-        Ok(raw) => raw
+    match turborepo_turbo_json::RootConfig::read(root, &path) {
+        Ok(Some(config)) => config
+            .raw
             .no_update_notifier
+            .as_ref()
             .map(|v| *v.as_inner())
             .unwrap_or(false),
+        Ok(None) => false,
         Err(e) => {
-            tracing::debug!("Failed to parse {file_path} for noUpdateNotifier fallback: {e}");
+            tracing::debug!("Failed to read {path} for noUpdateNotifier fallback: {e}");
             false
         }
     }
@@ -515,5 +508,84 @@ mod tests {
             .unwrap();
 
         assert!(read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    #[test]
+    fn fallback_reads_no_update_notifier_from_global_block() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": { "globalConfiguration": true },
+                    "global": { "noUpdateNotifier": true }
+                }"#,
+            )
+            .unwrap();
+
+        assert!(read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    #[test]
+    fn fallback_rejects_invalid_global_configuration_placement() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        // `global` without `futureFlags.globalConfiguration` is invalid.
+        root.join_component("turbo.json")
+            .create_with_contents(r#"{"global": {"noUpdateNotifier": true}}"#)
+            .unwrap();
+        assert!(!read_no_update_notifier_from_turbo_json(&root, None));
+
+        // Top-level `noUpdateNotifier` with `futureFlags.globalConfiguration` is
+        // invalid.
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": { "globalConfiguration": true },
+                    "noUpdateNotifier": true
+                }"#,
+            )
+            .unwrap();
+        assert!(!read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    #[test]
+    fn shim_config_provider_honors_env_precedence_and_falls_back_on_broken_global_config() {
+        use turborepo_shim::ConfigProvider;
+
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": { "globalConfiguration": true },
+                    "global": { "noUpdateNotifier": true }
+                }"#,
+            )
+            .unwrap();
+
+        let config_dir = root.join_component("cfg");
+        config_dir.create_dir_all().unwrap();
+        let env_override = crate::Env::from_vars([
+            ("TURBO_CONFIG_DIR_PATH".into(), config_dir.as_str().into()),
+            ("TURBO_NO_UPDATE_NOTIFIER".into(), "0".into()),
+        ]);
+        let provider = super::TurboConfigProvider { env: &env_override };
+        assert!(!provider.get_config(&root, None).no_update_notifier());
+
+        // Break the global config file so the pipeline errors and falls back to
+        // reading root turbo.json via RootConfig.
+        let global_dir = config_dir.join_component("turborepo");
+        global_dir.create_dir_all().unwrap();
+        global_dir
+            .join_component("config.json")
+            .create_with_contents("{broken")
+            .unwrap();
+        let env_broken_global =
+            crate::Env::from_vars([("TURBO_CONFIG_DIR_PATH".into(), config_dir.as_str().into())]);
+        let provider = super::TurboConfigProvider {
+            env: &env_broken_global,
+        };
+        assert!(provider.get_config(&root, None).no_update_notifier());
     }
 }
