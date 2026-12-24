@@ -492,8 +492,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         engine.reserve(traversal_queue.len() * 2);
         let mut turbo_json_chain_cache: FxHashMap<PackageName, definitions::PackageFacts<'a>> =
             FxHashMap::default();
-        let mut task_def_memo: FxHashMap<definitions::TaskDefMemoKey, TaskDefinition> =
-            FxHashMap::default();
 
         while let Some(task_id) = traversal_queue.pop_front() {
             // A dependency edge reached an inventory-only scope: its native
@@ -580,12 +578,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 )));
             }
 
-            let mut task_definition = self.task_definition_cached(
+            let mut task_definition = self.task_definition(
                 turbo_json_loader,
                 &task_id,
                 &task_id.as_non_workspace_task_name(),
                 &mut turbo_json_chain_cache,
-                &mut task_def_memo,
             )?;
 
             // Expand authored references once. Traversal, lazy loading and
