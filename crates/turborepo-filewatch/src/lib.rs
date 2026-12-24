@@ -51,10 +51,12 @@ mod package_changes;
 pub mod package_watcher;
 mod repository_ignore;
 mod scm_resource;
+mod watch_stack;
 
 pub use optional_watch::OptionalWatch;
 pub use package_changes::{PackageChangeEvent, PackageChangesWatcher, RepositoryDiscoveryError};
 pub use repository_ignore::RepositoryIgnore;
+pub use watch_stack::{WatchStack, WatchStackError};
 
 type EventResult = Result<Event, notify::Error>;
 

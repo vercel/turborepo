@@ -115,8 +115,16 @@ fn counted_none<T, E>(calls: Arc<AtomicUsize>) -> impl Fn() -> Result<Option<T>,
     }
 }
 
-#[tokio::test]
-async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
+#[test]
+fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
     let settled = Arc::new(AtomicUsize::new(0));
     let _trace = tracing::subscriber::set_default(CoordinatorTrace(settled.clone()));
     let fixture = tempfile::tempdir().unwrap();
@@ -302,4 +310,9 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
     assert!(client.lifecycle.active_runs.is_empty());
     assert!(client.lifecycle.background_stoppers.is_empty());
     result.unwrap();
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
