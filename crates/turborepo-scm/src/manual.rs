@@ -1456,6 +1456,104 @@ mod tests {
         );
     }
 
+    /// An ignored directory link must not consume the deduplication slot for
+    /// its target before the ignore rule rejects it.
+    #[cfg(unix)]
+    #[test]
+    fn test_ignored_directory_link_does_not_consume_deduplication() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let shared = turbo_root.join_component("shared");
+        shared.join_component("file.txt").ensure_dir().unwrap();
+        shared
+            .join_component("file.txt")
+            .create_with_contents("shared")
+            .unwrap();
+        let src = package.join_component("src");
+        src.create_dir_all().unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("src/ignored-link\n")
+            .unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("ignored-link")).unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("visible-link")).unwrap();
+
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &["!**/*.md"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hashes.contains_key(&RelativeUnixPathBuf::new("src/visible-link/file.txt").unwrap()),
+            "the visible link still hashes, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !hashes
+                .keys()
+                .any(|key| key.as_str().contains("ignored-link")),
+            "the ignored link is pruned, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// A followed directory link still applies the `.gitignore` that lives in
+    /// the linked directory.
+    #[cfg(unix)]
+    #[test]
+    fn test_followed_directory_link_applies_its_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let shared = turbo_root.join_component("shared");
+        shared.create_dir_all().unwrap();
+        shared
+            .join_component(".gitignore")
+            .create_with_contents("generated/\n")
+            .unwrap();
+        shared
+            .join_component("kept.txt")
+            .create_with_contents("kept")
+            .unwrap();
+        shared
+            .join_components(&["generated", "out.txt"])
+            .ensure_dir()
+            .unwrap();
+        shared
+            .join_components(&["generated", "out.txt"])
+            .create_with_contents("generated")
+            .unwrap();
+        let src = package.join_component("src");
+        src.create_dir_all().unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("shared")).unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            hashes.contains_key(&RelativeUnixPathBuf::new("src/shared/kept.txt").unwrap()),
+            "the linked directory is hashed, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !hashes
+                .contains_key(&RelativeUnixPathBuf::new("src/shared/generated/out.txt").unwrap()),
+            "the linked directory's .gitignore applies, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
     /// A directory link back to an ancestor is skipped instead of failing the
     /// walk.
     #[cfg(unix)]

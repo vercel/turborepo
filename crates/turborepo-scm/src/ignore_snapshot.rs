@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use ignore::{
@@ -76,8 +76,9 @@ impl IgnoreSnapshot {
     /// worktree root down to `root`, every nested `.gitignore` below `root`
     /// that git would read, `info/exclude`, and the global excludes file.
     ///
-    /// Pass `None` for `git` outside a repository: the snapshot then holds the
-    /// `.gitignore` files under `root` alone.
+    /// Pass `None` for `git` when the git executable is unavailable: the
+    /// nearest `.git` directory and the default global excludes file are then
+    /// located from the filesystem instead of asking git.
     pub fn load(git: Option<&GitCli>, root: &Path) -> Self {
         Self::load_with(git, root, |_| true)
     }
@@ -95,11 +96,24 @@ impl IgnoreSnapshot {
         // walk starts from and the paths checked against the snapshot have to
         // agree on how they spell a directory.
         let root = normalize_path(root);
-        let worktree_root = git.and_then(worktree_root).unwrap_or_else(|| root.clone());
-        let info_exclude_path = git.and_then(|git| git.git_path("info/exclude"));
-        let global_exclude_path = git
-            .and_then(|git| global_excludes_path(git, &worktree_root))
-            .filter(|path| keep_global_exclude(path));
+        let (worktree_root, info_exclude_path, global_exclude_path) = match git {
+            Some(git) => {
+                let worktree_root = worktree_root(git).unwrap_or_else(|| root.clone());
+                let info_exclude_path = git.git_path("info/exclude");
+                let global_exclude_path = global_excludes_path(git, &worktree_root);
+                (worktree_root, info_exclude_path, global_exclude_path)
+            }
+            None => {
+                let (worktree_root, git_dir) = match discover_git_dir(&root) {
+                    Some((worktree_root, git_dir)) => (worktree_root, Some(git_dir)),
+                    None => (root.clone(), None),
+                };
+                let info_exclude_path = git_dir.map(|git_dir| git_dir.join("info").join("exclude"));
+                let global_exclude_path = default_global_excludes_path(&worktree_root);
+                (worktree_root, info_exclude_path, global_exclude_path)
+            }
+        };
+        let global_exclude_path = global_exclude_path.filter(|path| keep_global_exclude(path));
 
         let mut snapshot = Self {
             info_exclude: matcher_at(&worktree_root, info_exclude_path.as_deref()),
@@ -193,10 +207,21 @@ impl IgnoreSnapshot {
     /// Collect the matchers applicable to entries of `dir`, ordered deepest
     /// first, into `chain` (cleared first).
     pub fn ancestor_chain(&self, dir: &Path, chain: &mut Vec<Arc<Gitignore>>) {
+        self.ancestor_chain_with(dir, None, chain);
+    }
+
+    fn ancestor_chain_with(
+        &self,
+        dir: &Path,
+        extra: Option<&HashMap<PathBuf, Arc<Gitignore>>>,
+        chain: &mut Vec<Arc<Gitignore>>,
+    ) {
         chain.clear();
         let mut current = dir;
         loop {
             if let Some(matcher) = self.matchers.get(current) {
+                chain.push(matcher.clone());
+            } else if let Some(matcher) = extra.and_then(|extra| extra.get(current)) {
                 chain.push(matcher.clone());
             }
             if current == self.root {
@@ -238,7 +263,7 @@ impl IgnoreSnapshot {
         // ignored ancestor settles the path.
         let mut current = path.parent();
         while let Some(directory) = current {
-            if directory == self.root {
+            if directory == self.root || !directory.starts_with(&self.root) {
                 break;
             }
             if self.is_ignored_by_ancestors(directory, true) {
@@ -268,6 +293,9 @@ impl IgnoreSnapshot {
     fn is_ignored_by_ancestors(&self, path: &Path, is_dir: bool) -> bool {
         let mut current = path.parent();
         while let Some(directory) = current {
+            if !directory.starts_with(&self.root) {
+                break;
+            }
             if let Some(matcher) = self.matchers.get(directory)
                 && let Some(ignored) = verdict(matcher, path, is_dir)
             {
@@ -422,18 +450,19 @@ impl IgnoreWalk {
         let root = self.root.clone();
         let match_root = self.match_root.clone();
         let apply_rules = self.apply_rules;
+        let follow_links = self.follow_links;
         let filter = self.filter.clone();
+        let extra_matchers = Arc::new(Mutex::new(HashMap::<PathBuf, Arc<Gitignore>>::new()));
+        if apply_rules && follow_links {
+            let mut extra = extra_matchers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            load_linked_gitignore(&snapshot, &match_root, &mut extra);
+        }
+        let extra_matchers_for_filter = extra_matchers.clone();
         builder.filter_entry(move |entry| {
             if entry.file_name() == ".git" {
                 return false;
-            }
-            if let Some(filter) = filter.as_ref()
-                && !filter(entry)
-            {
-                return false;
-            }
-            if !apply_rules {
-                return true;
             }
             let relative = match entry.path().strip_prefix(&root) {
                 Ok(relative) => relative,
@@ -445,12 +474,53 @@ impl IgnoreWalk {
                 match_root.join(relative)
             };
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            let parent = path.parent().unwrap_or(match_root.as_path());
-            let mut chain = Vec::new();
-            snapshot.ancestor_chain(parent, &mut chain);
-            !snapshot.is_ignored(&chain, &path, is_dir)
+            if apply_rules {
+                let parent = path.parent().unwrap_or(match_root.as_path());
+                let chain = {
+                    let extra = extra_matchers_for_filter
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut chain = Vec::new();
+                    snapshot.ancestor_chain_with(parent, Some(&extra), &mut chain);
+                    chain
+                };
+                if snapshot.is_ignored(&chain, &path, is_dir) {
+                    return false;
+                }
+            }
+            if let Some(filter) = filter.as_ref()
+                && !filter(entry)
+            {
+                return false;
+            }
+            if apply_rules && follow_links && is_dir {
+                let mut extra = extra_matchers_for_filter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                load_linked_gitignore(&snapshot, &path, &mut extra);
+            }
+            true
         });
         builder
+    }
+}
+
+/// Load the `.gitignore` of a directory reached through a followed link when
+/// the snapshot did not already read it from that logical path.
+fn load_linked_gitignore(
+    snapshot: &IgnoreSnapshot,
+    directory: &Path,
+    extra: &mut HashMap<PathBuf, Arc<Gitignore>>,
+) {
+    if snapshot.matcher_for_dir(directory).is_some() || extra.contains_key(directory) {
+        return;
+    }
+    let path = directory.join(".gitignore");
+    if !path.is_file() {
+        return;
+    }
+    if let Some((directory, matcher)) = gitignore_matcher(&path) {
+        extra.insert(directory, matcher);
     }
 }
 
@@ -532,6 +602,67 @@ fn worktree_root(git: &GitCli) -> Option<PathBuf> {
     resolve_path(git.root(), stdout.split(|byte| *byte == b'\n').next()?)
 }
 
+/// Locate the nearest `.git` directory above `root` without invoking git,
+/// returning the worktree root and the common git directory that holds
+/// `info/exclude`. Supports both a `.git` directory and a linked worktree's
+/// `.git` file with a `commondir` pointer.
+fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut current = Some(root);
+    while let Some(directory) = current {
+        let dot_git = directory.join(".git");
+        match fs::metadata(&dot_git) {
+            Ok(metadata) if metadata.is_dir() => {
+                return Some((normalize_path(directory), normalize_path(&dot_git)));
+            }
+            Ok(metadata) if metadata.is_file() => {
+                let contents = read_regular_file_bounded(&dot_git, MAX_CONFIG_FILE_BYTES).ok()?;
+                let line = contents.lines().next()?.strip_prefix("gitdir:")?.trim();
+                let git_dir = if Path::new(line).is_absolute() {
+                    PathBuf::from(line)
+                } else {
+                    directory.join(line)
+                };
+                let git_dir = normalize_path(&git_dir);
+                let common_dir = fs::read_to_string(git_dir.join("commondir"))
+                    .ok()
+                    .and_then(|contents| {
+                        contents
+                            .lines()
+                            .next()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(|line| {
+                                if Path::new(line).is_absolute() {
+                                    PathBuf::from(line)
+                                } else {
+                                    git_dir.join(line)
+                                }
+                            })
+                    })
+                    .map(|path| normalize_path(&path))
+                    .unwrap_or(git_dir);
+                return Some((normalize_path(directory), common_dir));
+            }
+            _ => {}
+        }
+        current = directory.parent();
+    }
+    None
+}
+
+/// The default global excludes file the ignore crate locates
+/// (`$XDG_CONFIG_HOME/git/ignore`, else `~/.config/git/ignore`, or a global
+/// config `core.excludesFile`).
+fn default_global_excludes_path(worktree_root: &Path) -> Option<PathBuf> {
+    let default = ignore::gitignore::gitconfig_excludes_path()?;
+    let default = if default.is_absolute() {
+        default
+    } else {
+        worktree_root.join(default)
+    };
+    Some(normalize_path(&default))
+}
+
 /// Ask git for the global excludes file (`core.excludesFile`). Git resolves a
 /// relative answer against the top of the worktree.
 ///
@@ -546,15 +677,7 @@ fn worktree_root(git: &GitCli) -> Option<PathBuf> {
 fn global_excludes_path(git: &GitCli, worktree_root: &Path) -> Option<PathBuf> {
     match git.output(["config", "--path", "--null", "--get", "core.excludesFile"]) {
         Ok(stdout) => resolve_path(worktree_root, stdout.split(|byte| *byte == 0).next()?),
-        Err(_) => {
-            let default = ignore::gitignore::gitconfig_excludes_path()?;
-            let default = if default.is_absolute() {
-                default
-            } else {
-                worktree_root.join(default)
-            };
-            Some(normalize_path(&default))
-        }
+        Err(_) => default_global_excludes_path(worktree_root),
     }
 }
 
@@ -716,6 +839,76 @@ mod tests {
                 .iter()
                 .any(|path| path == ".git" || path.starts_with(".git/"))
         );
+    }
+
+    #[test]
+    fn walk_at_snapshot_root_stops_ignore_checks_at_the_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("blocked-checkout");
+        let root = outer.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        let global = temp.path().join("global-ignore");
+        fs::write(&global, "blocked-checkout/\n").unwrap();
+        git(
+            &root,
+            &["config", "core.excludesFile", global.to_str().unwrap()],
+        );
+
+        let root = fs::canonicalize(&root).unwrap();
+        let snapshot = IgnoreSnapshot::load(Some(&GitCli::new(&root).unwrap()), &root);
+
+        assert!(!snapshot.is_ignored_path(&root, true));
+        assert!(
+            walked_paths(&snapshot, &root).contains(&"keep.txt".to_string()),
+            "the walk starts at the snapshot root even with a matching ancestor"
+        );
+    }
+
+    #[test]
+    fn load_without_git_reads_info_exclude_and_default_global_exclude() {
+        // Isolate HOME and XDG_CONFIG_HOME in a child process so the default
+        // global ignore file is under our control.
+        if let Some(root) = std::env::var_os("TURBO_NO_GIT_EXCLUDES_TEST_ROOT") {
+            let root = PathBuf::from(root);
+            let repo = root.join("repo");
+            let snapshot = IgnoreSnapshot::load(None, &repo);
+            assert_eq!(
+                snapshot.info_exclude_path(),
+                Some(repo.join(".git/info/exclude").as_path())
+            );
+            assert_eq!(
+                snapshot.global_exclude_path(),
+                Some(root.join("git/ignore").as_path())
+            );
+            assert!(snapshot.is_ignored_path(&repo.join("secret.txt"), false));
+            assert!(snapshot.is_ignored_path(&repo.join("notes.log"), false));
+            assert!(!snapshot.is_ignored_path(&repo.join("keep.txt"), false));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("git")).unwrap();
+        fs::write(root.join("git/ignore"), "*.log\n").unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "secret.txt\n").unwrap();
+        for name in ["secret.txt", "notes.log", "keep.txt"] {
+            fs::write(repo.join(name), "content").unwrap();
+        }
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("load_without_git_reads_info_exclude_and_default_global_exclude")
+            .env("TURBO_NO_GIT_EXCLUDES_TEST_ROOT", &root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
