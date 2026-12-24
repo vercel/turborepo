@@ -8,7 +8,7 @@ use turborepo_run::{self as run, LogSinks, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_types::{DryRunMode, GraphOpts};
+use turborepo_types::{OutputPlan, StructuredOutput};
 
 use crate::commands::{CommandBase, managed};
 
@@ -60,22 +60,21 @@ pub async fn run(
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
-    let stdout_reserved = matches!(base.opts.run_opts.graph, Some(GraphOpts::Stdout))
-        || matches!(base.opts.run_opts.dry_run, Some(DryRunMode::Json))
-        || base.opts.json;
-    let mut sinks = LogSinks::with_stdout_reserved(base.color_config, stdout_reserved);
+    let output = base.opts.run_opts.output.clone();
+    let mut sinks = LogSinks::with_stdout_reserved(base.color_config, output.stdout_reserved);
 
     // Set up structured logging before initializing the global logger so
     // turbo messages during build() are also captured.
-    let structured_sink = create_structured_sink(base.opts.log_file_path.as_ref(), base.opts.json);
+    let structured_sink = create_structured_sink(&output.structured);
     if let Some(ref sink) = structured_sink {
         sinks.with_structured_sink(sink.clone());
     }
 
-    // In --json mode, omit TerminalSink and TuiSink from the logger so ALL
-    // messages (including the shim warning below) go exclusively through
-    // the StructuredLogSink.
-    if base.opts.json {
+    // When the structured sink writes the NDJSON stream, it takes the
+    // terminal's place: omitting TerminalSink and TuiSink from the logger sends
+    // ALL messages (including the shim warning below) exclusively through the
+    // StructuredLogSink.
+    if output.structured.terminal {
         sinks.without_terminal();
     }
 
@@ -116,7 +115,7 @@ pub async fn run(
         crate::commands::affected_tests::CargoAffectedTests,
     ));
 
-    let result = execute_run(run_builder, &handler, telemetry, sinks, subscriber).await;
+    let result = execute_run(run_builder, &handler, telemetry, sinks, output, subscriber).await;
 
     {
         let _span = tracing::info_span!("log_flush").entered();
@@ -130,9 +129,17 @@ async fn execute_run(
     handler: &SignalHandler,
     telemetry: CommandEventBuilder,
     mut sinks: LogSinks,
+    output: OutputPlan,
     subscriber: &TurboSubscriber,
 ) -> Result<i32, run::Error> {
-    let run_fut = run_with_ui(run_builder, handler, telemetry, &mut sinks, subscriber);
+    let run_fut = run_with_ui(
+        run_builder,
+        handler,
+        telemetry,
+        &mut sinks,
+        &output,
+        subscriber,
+    );
 
     match wait_for_run_cleanup_on_signal(handler, run_fut).await {
         RunOutcome::Completed(result) | RunOutcome::Interrupted(result) => result,
@@ -144,14 +151,13 @@ async fn run_with_ui(
     handler: &SignalHandler,
     telemetry: CommandEventBuilder,
     sinks: &mut LogSinks,
+    output: &OutputPlan,
     subscriber: &TurboSubscriber,
 ) -> Result<i32, run::Error> {
     let (run, analytics_handle) = {
         let (run, analytics_handle) = run_builder.build(handler, telemetry).await?;
         (Arc::new(run), analytics_handle)
     };
-
-    let json_mode = run.opts().json;
 
     // Emit the prelude before TUI startup so it lands in the main terminal
     // buffer (survives TUI alternate-screen). TuiSink buffers these events and
@@ -179,7 +185,7 @@ async fn run_with_ui(
         }
     } else {
         sinks.enable_for_stream();
-        if !json_mode && subscriber.stderr_redirect_path().is_some() {
+        if !output.structured.terminal && subscriber.stderr_redirect_path().is_some() {
             subscriber.restore_stderr();
         }
     }
@@ -203,7 +209,13 @@ async fn run_with_ui(
 
     if let Some(path) = subscriber.stderr_redirect_path() {
         subscriber.restore_stderr();
-        turborepo_stdio::stdoutln!("Verbose logs written to {path}");
+        // The note is for the person watching, so it takes the same stream as
+        // Turbo's own info lines: stderr while stdout carries machine data.
+        if output.stdout_reserved {
+            turborepo_stdio::stderrln!("Verbose logs written to {path}");
+        } else {
+            turborepo_stdio::stdoutln!("Verbose logs written to {path}");
+        }
     }
 
     // `turbo run` ends the process right after this returns (see
@@ -218,17 +230,14 @@ async fn run_with_ui(
     result
 }
 
-fn create_structured_sink(
-    file_path: Option<&turbopath::AbsoluteSystemPathBuf>,
-    terminal: bool,
-) -> Option<Arc<StructuredLogSink>> {
-    if file_path.is_none() && !terminal {
+fn create_structured_sink(output: &StructuredOutput) -> Option<Arc<StructuredLogSink>> {
+    if !output.is_enabled() {
         return None;
     }
 
     let mut builder = StructuredLogSink::builder();
 
-    if let Some(path) = file_path {
+    if let Some(path) = &output.file {
         builder = builder.file_path(path.as_std_path());
         // Warn that structured logs capture ALL output including potential secrets.
         // This fires before the logger is initialized so we write to stderr directly.
@@ -238,7 +247,7 @@ fn create_structured_sink(
         );
     }
 
-    if terminal {
+    if output.terminal {
         builder = builder.terminal(true);
     }
 
