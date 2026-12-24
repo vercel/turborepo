@@ -99,7 +99,7 @@ fn touches_root_internal_dependency(
     changed_files: &turborepo_types::TaskInputChanges,
 ) -> bool {
     let dependency_paths = run
-        .repo_context()
+        .workspace()
         .pkg_dep_graph()
         .root_internal_package_dependencies_paths();
     changed_files.files.iter().any(|file| {
@@ -123,7 +123,7 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     // inputs, so a global input change is not a global change: each task's own
     // inputs decide, and a task's negation glob can exclude the file.
     let global_deps_are_task_inputs = run
-        .repo_context()
+        .workspace()
         .root_turbo_json()
         .future_flags
         .global_configuration;
@@ -203,7 +203,7 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     // comparison, so select every task rather than drop a task whose hash
     // changed.
     if global_deps_reason_skipped
-        && resolution_file_changed(run.repo_context().pkg_dep_graph(), &changed_files)
+        && resolution_file_changed(run.workspace().pkg_dep_graph(), &changed_files)
     {
         return Ok(run
             .task_ids()
@@ -221,7 +221,7 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     // lockfile the root manifest stands in for external resolution, so its
     // change moves every task hash even though no lockfile path changed.
     if let Some(fallback) = run
-        .repo_context()
+        .workspace()
         .pkg_dep_graph()
         .changed_external_resolution_fallback(&changed_files.files)
     {
@@ -268,7 +268,7 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     // changed.
     let inheriting_root_dependencies: HashSet<String> =
         if global_deps_reason_skipped && touches_root_internal_dependency(run, &changed_files) {
-            run.repo_context()
+            run.workspace()
                 .pkg_dep_graph()
                 .packages_with_root_dependency_inputs()
                 .map(|package| package.to_string())
@@ -383,7 +383,7 @@ mod tests {
         package_json::PackageJson,
         package_manager::PackageManager,
     };
-    use turborepo_run_context::RepoContext;
+    use turborepo_run_context::Workspace;
     use turborepo_scm::SCM;
     use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
@@ -461,16 +461,16 @@ mod tests {
         engine.seal()
     }
 
-    fn make_repo_context(
+    fn make_workspace(
         repo_root: &AbsoluteSystemPath,
         pkg_dep_graph: PackageGraph,
         root_turbo_json: TurboJson,
-    ) -> RepoContext {
+    ) -> Workspace {
         let turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([(
             PackageName::Root,
             root_turbo_json.clone(),
         )]));
-        RepoContext {
+        Workspace {
             repo_root: repo_root.to_owned(),
             color_config: ColorConfig::new(true),
             version: "test",
@@ -503,19 +503,19 @@ mod tests {
 
     struct MockQueryRun {
         engine: turborepo_engine::Engine<turborepo_engine::Built, TaskDefinition>,
-        repo_context: RepoContext,
+        workspace: Workspace,
         affected_packages: HashMap<PackageName, PackageInclusionReason>,
         changed_files: HashSet<AnchoredSystemPathBuf>,
         recorded_calls: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl QueryRun for MockQueryRun {
-        fn repo_context(&self) -> &RepoContext {
-            &self.repo_context
+        fn workspace(&self) -> &Workspace {
+            &self.workspace
         }
 
         fn package_tags(&self, package: &PackageName) -> Vec<String> {
-            self.repo_context
+            self.workspace
                 .turbo_json_loader
                 .load(package)
                 .ok()
@@ -626,7 +626,7 @@ mod tests {
         ) -> Result<HashMap<QueryTaskId, String>, AffectedPackagesError> {
             turborepo_engine::match_tasks_against_changed_files(
                 &self.engine,
-                self.repo_context.pkg_dep_graph(),
+                self.workspace.pkg_dep_graph(),
                 changed_files,
             )
             .map(|matched| {
@@ -711,7 +711,7 @@ mod tests {
         Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, pkg_dep_graph, root_turbo_json),
+            workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
             affected_packages,
             changed_files: files
                 .iter()
@@ -854,7 +854,7 @@ mod tests {
         );
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             engine,
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
             recorded_calls: Default::default(),
@@ -1009,7 +1009,7 @@ mod tests {
         .unwrap();
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             engine: make_engine(&[]),
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
             recorded_calls: Default::default(),
@@ -1117,7 +1117,7 @@ mod tests {
         );
         Arc::new(MockQueryRun {
             engine,
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
             recorded_calls: Default::default(),
@@ -1254,7 +1254,7 @@ mod tests {
             .unwrap();
         let mut run = MockQueryRun {
             engine: make_engine(&[]),
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: Default::default(),
             changed_files: Default::default(),
             recorded_calls: Default::default(),
@@ -1289,8 +1289,8 @@ mod tests {
             ));
             config
         };
-        run.repo_context.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
-            (PackageName::Root, run.repo_context.root_turbo_json.clone()),
+        run.workspace.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
+            (PackageName::Root, run.workspace.root_turbo_json.clone()),
             (
                 PackageName::from("app-a"),
                 config(&["application", "shared"]),
@@ -1341,8 +1341,8 @@ mod tests {
             ));
             config
         };
-        run.repo_context.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
-            (PackageName::Root, run.repo_context.root_turbo_json.clone()),
+        run.workspace.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
+            (PackageName::Root, run.workspace.root_turbo_json.clone()),
             (
                 PackageName::from("app-a"),
                 config(&["application", "shared"]),
@@ -1483,7 +1483,7 @@ mod tests {
         );
         let run = Arc::new(MockQueryRun {
             engine,
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::from([(
                 PackageName::from("app"),
                 PackageInclusionReason::FileChanged {
@@ -1756,7 +1756,7 @@ mod tests {
             .collect::<Vec<_>>();
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             engine: make_engine(&tasks),
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::from([(
                 PackageName::from("app"),
                 PackageInclusionReason::FileChanged {
@@ -1827,7 +1827,7 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let mut run = affected_packages_query_run(root, true, false, &[]).await;
         let mock = Arc::get_mut(&mut run).unwrap();
-        mock.repo_context
+        mock.workspace
             .root_turbo_json
             .future_flags
             .global_configuration = true;
@@ -1908,7 +1908,7 @@ mod tests {
         root_turbo_json.future_flags.global_configuration = true;
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             engine,
-            repo_context: make_repo_context(root, pkg_dep_graph, root_turbo_json),
+            workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
             // The mapper returns this reason before it projects root dependency
             // affectedness for `packages/tools/index.js`.
             affected_packages: HashMap::from([(
@@ -2093,7 +2093,7 @@ mod tests {
         );
         let run = Arc::new(MockQueryRun {
             engine,
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
             recorded_calls: Default::default(),
@@ -2150,7 +2150,7 @@ mod tests {
         ]);
         let run = Arc::new(MockQueryRun {
             engine,
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
             recorded_calls: Default::default(),
@@ -2280,7 +2280,7 @@ mod tests {
             .collect::<Vec<_>>();
         Arc::new(MockQueryRun {
             engine: make_engine(&tasks),
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
             recorded_calls: Default::default(),
@@ -2308,7 +2308,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let run = cargo_query_run(root, false).await;
-        assert!(!run.repo_context.pkg_dep_graph().has_root_javascript_scope());
+        assert!(!run.workspace.pkg_dep_graph().has_root_javascript_scope());
 
         for (package, expected) in [
             (
@@ -2692,7 +2692,7 @@ mod tests {
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            workspace: make_workspace(root, pkg_graph, TurboJson::default()),
             affected_packages,
             changed_files,
         });
@@ -2741,7 +2741,7 @@ mod tests {
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            workspace: make_workspace(root, pkg_graph, TurboJson::default()),
             affected_packages,
             changed_files,
         });
@@ -2843,7 +2843,7 @@ mod tests {
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            workspace: make_workspace(root, pkg_graph, TurboJson::default()),
             affected_packages,
             changed_files,
         });
@@ -2893,7 +2893,7 @@ mod tests {
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            workspace: make_workspace(root, pkg_graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
         });
@@ -3088,7 +3088,7 @@ mod tests {
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            workspace: make_workspace(root, graph, TurboJson::default()),
             affected_packages: HashMap::new(),
             changed_files: HashSet::new(),
         });
@@ -3200,7 +3200,7 @@ mod tests {
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
             engine,
-            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            workspace: make_workspace(root, pkg_graph, TurboJson::default()),
             affected_packages,
             changed_files,
         });

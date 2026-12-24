@@ -1,4 +1,4 @@
-//! Shared repository context for Turborepo runs.
+//! The discovered repository shared by Turborepo runs and queries.
 
 use std::sync::Arc;
 
@@ -9,9 +9,10 @@ use turborepo_scm::SCM;
 use turborepo_style::ColorConfig;
 use turborepo_turbo_json::TurboJson;
 
-/// Repository data shared throughout a Turborepo run.
+/// A discovered repository: its graph, configuration, and source control
+/// handle.
 #[derive(Clone)]
-pub struct RepoContext {
+pub struct Workspace {
     pub repo_root: AbsoluteSystemPathBuf,
     pub color_config: ColorConfig,
     pub version: &'static str,
@@ -21,7 +22,7 @@ pub struct RepoContext {
     pub root_turbo_json: TurboJson,
 }
 
-impl RepoContext {
+impl Workspace {
     pub fn repo_root(&self) -> &turbopath::AbsoluteSystemPath {
         &self.repo_root
     }

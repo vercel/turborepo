@@ -27,7 +27,7 @@ use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
 use turborepo_repository::package_graph::{PackageName, PackageTaskContext, ROOT_PKG_NAME};
 use turborepo_run_cache::{RunCache, TaskCacheContext};
-use turborepo_run_context::RepoContext;
+use turborepo_run_context::Workspace;
 use turborepo_run_summary::{
     self as summary, GlobalHashSummary, RunTracker, SummaryConfig, TaskTracker,
 };
@@ -54,7 +54,7 @@ pub struct Visitor<'a, A> {
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
     manager: ProcessManager,
-    repo: &'a RepoContext,
+    repo: &'a Workspace,
     exec: ExecConfig<'a>,
     summary: SummaryConfig,
     run_cache: Arc<RunCache>,
@@ -229,7 +229,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
     // together
     #[expect(clippy::too_many_arguments)]
     pub async fn new(
-        repo: &'a RepoContext,
+        repo: &'a Workspace,
         run_cache: Arc<RunCache>,
         run_tracker: RunTracker,
         task_access: &'a A,

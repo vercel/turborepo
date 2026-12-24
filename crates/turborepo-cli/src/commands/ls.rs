@@ -177,7 +177,7 @@ pub async fn run(
                 let valid_count = packages
                     .iter()
                     .position(|package| {
-                        run.repo_context()
+                        run.workspace()
                             .pkg_dep_graph()
                             .package_view(&PackageName::from(package.as_str()))
                             .is_none()
@@ -260,7 +260,7 @@ async fn query_package_details(
 ) -> Result<Vec<PackageDetailsDisplay>, cli::Error> {
     for package in packages {
         if run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_view(&PackageName::from(package.as_str()))
             .is_none()
