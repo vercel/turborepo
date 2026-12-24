@@ -1292,7 +1292,7 @@ impl RunBuilder {
         } else {
             RepoType::Monorepo
         });
-        if let Some(package_manager) = pkg_dep_graph.package_manager() {
+        if let Some(package_manager) = pkg_dep_graph.javascript().package_manager() {
             repo_telemetry.track_package_manager(package_manager.name().to_string());
         }
         repo_telemetry.track_size(pkg_dep_graph.len());

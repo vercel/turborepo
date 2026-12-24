@@ -141,6 +141,7 @@ pub async fn run(
     // A pure Cargo workspace has no JavaScript package manager to display.
     let package_manager_name = run
         .pkg_dep_graph()
+        .javascript()
         .package_manager()
         .map(|pm| pm.name().to_string())
         .unwrap_or_default();

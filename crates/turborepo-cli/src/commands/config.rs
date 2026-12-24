@@ -53,7 +53,10 @@ pub async fn run(
         .with_allow_no_package_manager(config.allow_no_package_manager());
     let package_graph = features.configure(builder).build().await?;
 
-    let package_manager = package_graph.package_manager().map(|pm| pm.name());
+    let package_manager = package_graph
+        .javascript()
+        .package_manager()
+        .map(|pm| pm.name());
 
     turborepo_stdio::stdoutln!(
         "{}",
