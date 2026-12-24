@@ -5,7 +5,7 @@ use std::{
 };
 
 use tracing::warn;
-use turborepo_api_client::{Client, TokenClient};
+use turborepo_api_client::{Client, TokenClient, is_vercel_url};
 use turborepo_secret::Credential;
 use turborepo_style::{ColorConfig, start_spinner};
 use url::Url;
@@ -15,8 +15,8 @@ use crate::{
     Error, LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::TokenSet,
     error,
@@ -178,7 +178,7 @@ pub async fn sso_login<T: Client + TokenClient>(
     } = *options;
 
     let sso_team = sso_team.ok_or(Error::EmptySSOTeam)?;
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
     let remote_cache_hint =
         RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {

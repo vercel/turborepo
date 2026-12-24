@@ -37,9 +37,14 @@ mod error;
 mod retry;
 mod shared_http_client;
 pub mod telemetry;
+mod vercel_url;
 pub use bytes::Bytes;
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
+pub use vercel_url::{
+    DEFAULT_API_URL, is_approved_vercel_destination, is_vercel_origin, is_vercel_url,
+    validate_credential_destination,
+};
 
 /// Reusable transports for generic requests and destination-restricted
 /// credentials.
@@ -87,23 +92,6 @@ impl std::ops::Deref for HttpClient {
     fn deref(&self) -> &Self::Target {
         &self.normal
     }
-}
-
-/// Only these exact HTTPS origins may receive automatically loaded Vercel
-/// credentials.
-pub fn is_approved_vercel_destination(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && matches!(url.host_str(), Some("vercel.com" | "api.vercel.com"))
-}
-
-pub fn validate_credential_destination(credential: &Credential, url: &Url) -> Result<()> {
-    if credential.is_saved_vercel() && !is_approved_vercel_destination(url) {
-        return Err(Error::SavedVercelCredentialDestination);
-    }
-    Ok(())
 }
 
 fn allows_authorization_header(allowed_headers: &str) -> bool {
@@ -1306,37 +1294,6 @@ mod test {
         );
         received.assert_calls_async(1).await;
         Ok(())
-    }
-
-    #[test]
-    fn saved_vercel_destinations_are_exact_https_origins() {
-        for approved in [
-            "https://vercel.com/api",
-            "https://api.vercel.com/login",
-            "https://vercel.com:443/path",
-        ] {
-            assert!(
-                super::is_approved_vercel_destination(&Url::parse(approved).unwrap()),
-                "{approved}"
-            );
-        }
-        for rejected in [
-            "http://vercel.com/api",
-            "https://vercel.com:8443",
-            "https://foo.vercel.com",
-            "https://vercel.com.evil.test",
-            "https://vercel.com@evil.test",
-            "https://user@vercel.com",
-            "https://:password@api.vercel.com",
-            "https://vercel.com.",
-            "https://127.0.0.1",
-            "ftp://vercel.com",
-        ] {
-            assert!(
-                !super::is_approved_vercel_destination(&Url::parse(rejected).unwrap()),
-                "{rejected}"
-            );
-        }
     }
 
     #[tokio::test]

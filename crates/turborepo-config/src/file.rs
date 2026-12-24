@@ -202,7 +202,7 @@ impl ResolvedConfigurationOptions for AuthFile {
         }
 
         let vercel_dpop_login_detected = existing_config.credential().is_none()
-            && turborepo_auth::is_vercel(existing_config.api_url())
+            && turborepo_api_client::is_vercel_url(existing_config.api_url())
             && self
                 .legacy_path
                 .as_deref()
