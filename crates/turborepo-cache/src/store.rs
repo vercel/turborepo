@@ -3,7 +3,7 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 
 use crate::{
-    CacheActions, CacheError, CacheHitMetadata,
+    ArchivePathRemap, CacheActions, CacheError, CacheHitMetadata,
     artifact_body::{Artifact, ArtifactBody},
     cache_archive::RestoreManifest,
 };
@@ -86,6 +86,7 @@ pub(crate) trait ArtifactStore: Send + Sync {
         &'a self,
         anchor: &'a AbsoluteSystemPath,
         key: &'a str,
+        remap: &'a ArchivePathRemap,
     ) -> StoreFuture<'a, Result<Option<StoreGet>, CacheError>>;
 
     fn on_archive_restored(&self, _key: &str, _artifact: &Artifact, _metadata: &CacheHitMetadata) {}
@@ -102,20 +103,23 @@ pub(crate) trait ArtifactStore: Send + Sync {
         dirty_hash: Option<&'a str>,
     ) -> StoreFuture<'a, Result<(), CacheError>>;
 
+    #[allow(clippy::too_many_arguments)]
     fn put_files<'a>(
         &'a self,
         anchor: &'a AbsoluteSystemPath,
         key: &'a str,
         files: &'a [AnchoredSystemPathBuf],
+        remap: &'a ArchivePathRemap,
         duration: u64,
         sha: Option<&'a str>,
         dirty_hash: Option<&'a str>,
     ) -> StoreFuture<'a, Result<(), CacheError>> {
         let anchor = anchor.to_owned();
         let files = files.to_vec();
+        let remap = remap.clone();
         Box::pin(async move {
             let artifact = tokio::task::spawn_blocking(move || {
-                Artifact::from_files(&anchor, &files).map(Arc::new)
+                Artifact::from_files_with_remap(&anchor, &files, &remap).map(Arc::new)
             })
             .await??;
             self.put(key, &artifact, duration, sha, dirty_hash).await

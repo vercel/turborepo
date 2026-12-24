@@ -30,6 +30,7 @@ mod http;
 /// cache.
 mod multiplexer;
 mod outage_breaker;
+mod path_remap;
 /// Cache signature authentication lets users provide a private key to sign
 /// their cache payloads.
 mod signature_authentication;
@@ -46,6 +47,7 @@ pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
 pub use format::{EntryFile, EntryFileKind, EntryPaths, parse_entry_file_name};
 pub use http::UploadMap;
+pub use path_remap::ArchivePathRemap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

@@ -1059,6 +1059,7 @@ impl ArtifactStore for HTTPCache {
         &'a self,
         _anchor: &'a AbsoluteSystemPath,
         key: &'a str,
+        _remap: &'a crate::ArchivePathRemap,
     ) -> StoreFuture<'a, Result<Option<StoreGet>, CacheError>> {
         Box::pin(async move {
             let Some(DownloadedArtifact {
