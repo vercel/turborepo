@@ -22,6 +22,10 @@ use tokio::{
     },
 };
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_filewatch::{
+    SubscribeError, WatchScope, WatchSource, WatchSubscription,
+    cookies::{CookieRegister, CookieWriter, CookiedOptionalWatch},
+};
 use turborepo_repository::{
     discovery::{
         DiscoveryResponse, LocalPackageDiscoveryBuilder, PackageDiscovery, PackageDiscoveryBuilder,
@@ -32,11 +36,7 @@ use turborepo_repository::{
     workspaces::WorkspaceGlobs,
 };
 
-use crate::{
-    SubscribeError, WatchScope, WatchSource, WatchSubscription,
-    cookies::{CookieRegister, CookieWriter, CookiedOptionalWatch},
-    debouncer::Debouncer,
-};
+use crate::debouncer::Debouncer;
 
 #[derive(Debug, Error)]
 enum PackageWatcherProcessError {
@@ -98,8 +98,8 @@ impl PackageWatcher {
         let source = source.into();
         let (exit_tx, exit_rx) = oneshot::channel();
         let repository_ignore = source
-            .repository_ignore()
-            .unwrap_or_else(|| crate::RepositoryIgnore::new(root.as_std_path()));
+            .repository_ignore::<crate::RepositoryIgnore>()
+            .unwrap_or_else(|| Arc::new(crate::RepositoryIgnore::new(root.as_std_path())));
         let subscriber = Subscriber::new(
             root,
             cookie_writer,
@@ -286,7 +286,7 @@ impl Subscriber {
         repo_root: AbsoluteSystemPathBuf,
         writer: CookieWriter,
         allow_no_package_manager: bool,
-        repository_ignore: crate::RepositoryIgnore,
+        repository_ignore: Arc<crate::RepositoryIgnore>,
     ) -> Result<Self, package_manager::Error> {
         let cookie_root = writer.root().to_owned();
         let (package_discovery_tx, cookie_tx, package_discovery_lazy) =
@@ -743,18 +743,23 @@ async fn discover_packages(
 
 #[cfg(test)]
 mod test {
-    use std::{collections::HashMap, time::Duration};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
 
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_filewatch::{FileSystemWatcher, WatchSource, cookies::CookieWriter};
     use turborepo_repository::{
         discovery::WorkspaceData, package_manager::PackageManager, workspaces::WorkspaceGlobs,
     };
 
-    use crate::{
-        FileSystemWatcher,
-        cookies::CookieWriter,
-        package_watcher::{PackageWatcher, workspace_path_for_event},
-    };
+    use crate::package_watcher::{PackageWatcher, workspace_path_for_event};
+
+    fn fs_watcher(root: &AbsoluteSystemPathBuf) -> FileSystemWatcher {
+        FileSystemWatcher::new_with_default_cookie_dir(
+            root,
+            Arc::new(crate::RepositoryIgnore::new(root.as_std_path())),
+        )
+        .unwrap()
+    }
 
     /// Invalidations arriving while a discovery is already running must not
     /// launch overlapping discoveries: one in-flight scan plus exactly one
@@ -769,7 +774,6 @@ mod test {
         use tokio::sync::{mpsc, oneshot};
 
         use super::{PackageState, State, Subscriber};
-        use crate::WatchSource;
 
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
@@ -817,7 +821,7 @@ mod test {
             repo_root.clone(),
             cookie_writer,
             false,
-            crate::RepositoryIgnore::new(repo_root.as_std_path()),
+            Arc::new(crate::RepositoryIgnore::new(repo_root.as_std_path())),
         )
         .unwrap();
         subscriber.discovery_hook = Some(hook);
@@ -962,7 +966,7 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1005,7 +1009,7 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1074,7 +1078,7 @@ mod test {
             )
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1187,7 +1191,7 @@ mod test {
             )
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1302,7 +1306,7 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1372,7 +1376,7 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1443,7 +1447,7 @@ mod test {
         let pnpm_lock_file = repo_root.join_component("pnpm-lock.yaml");
         pnpm_lock_file.create_with_contents("").unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1504,7 +1508,7 @@ mod test {
             .create_with_contents("")
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),

@@ -14,16 +14,12 @@ workspace = true
 
 [dependencies]
 futures = { workspace = true }
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 ignore = { workspace = true }
 notify = { workspace = true }
-radix_trie = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
-turborepo-repository = { version = "0.1.0", path = "../turborepo-repository" }
-turborepo-scm = { workspace = true }
 walkdir = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

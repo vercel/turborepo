@@ -8141,7 +8141,6 @@ dependencies = [
  "turborepo-log",
  "turborepo-microfrontends",
  "turborepo-microfrontends-config",
- "turborepo-package-watcher",
  "turborepo-platform",
  "turborepo-process",
  "turborepo-profile-md",
@@ -8150,6 +8149,7 @@ dependencies = [
  "turborepo-query-api",
  "turborepo-rayon-compat",
  "turborepo-repository",
+ "turborepo-repository-watcher",
  "turborepo-run",
  "turborepo-run-context",
  "turborepo-secret",
@@ -8247,6 +8247,7 @@ dependencies = [
  "turborepo-dirs",
  "turborepo-filewatch",
  "turborepo-repository",
+ "turborepo-repository-watcher",
  "turborepo-scm",
  "turborepo-stdio",
  "turborepo-turbo-json",
@@ -8271,6 +8272,7 @@ dependencies = [
  "turbopath",
  "turborepo-filewatch",
  "turborepo-repository",
+ "turborepo-repository-watcher",
 ]
 
 [[package]]
@@ -8373,11 +8375,9 @@ dependencies = [
  "bitflags 1.3.2",
  "fsevent-sys",
  "futures",
- "globwalk",
  "ignore",
  "libc",
  "notify",
- "radix_trie",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -8385,8 +8385,6 @@ dependencies = [
  "tracing",
  "tracing-test",
  "turbopath",
- "turborepo-repository",
- "turborepo-scm",
  "walkdir",
 ]
 
@@ -8658,26 +8656,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "turborepo-package-watcher"
-version = "0.1.0"
-dependencies = [
- "ignore",
- "notify",
- "radix_trie",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "turbopath",
- "turborepo-config",
- "turborepo-filewatch",
- "turborepo-microfrontends-config",
- "turborepo-repository",
- "turborepo-scm",
- "turborepo-turbo-json",
-]
-
-[[package]]
 name = "turborepo-platform"
 version = "0.1.0"
 dependencies = [
@@ -8848,6 +8826,29 @@ dependencies = [
  "wax",
  "which",
  "xxhash-rust",
+]
+
+[[package]]
+name = "turborepo-repository-watcher"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "globwalk",
+ "ignore",
+ "notify",
+ "radix_trie",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-test",
+ "turbopath",
+ "turborepo-config",
+ "turborepo-filewatch",
+ "turborepo-microfrontends-config",
+ "turborepo-repository",
+ "turborepo-scm",
+ "turborepo-turbo-json",
 ]
 
 [[package]]
@@ -9768,9 +9769,9 @@ dependencies = [
  "turborepo-engine",
  "turborepo-filewatch",
  "turborepo-log",
- "turborepo-package-watcher",
  "turborepo-query-api",
  "turborepo-repository",
+ "turborepo-repository-watcher",
  "turborepo-run",
  "turborepo-run-cache",
  "turborepo-scm",

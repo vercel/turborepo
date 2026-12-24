@@ -3,7 +3,6 @@ use std::{collections::HashSet, fs, sync::Arc};
 use serde_json::json;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_engine::Building;
-use turborepo_filewatch::PackageChangeEvent;
 use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},
@@ -15,6 +14,7 @@ use turborepo_repository::{
         WorkspaceRoot,
     },
 };
+use turborepo_repository_watcher::PackageChangeEvent;
 use turborepo_task_filter::Engine;
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskDefinition, TaskInputs};

@@ -15,7 +15,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use walkdir::WalkDir;
 
 use crate::{
-    EventResult, NotifyError, RepositoryIgnore, SubscriptionRegistry, WatchError, WatcherControl,
+    EventResult, NotifyError, SubscriptionRegistry, WatchError, WatchIgnore, WatcherControl,
     backend::{
         READINESS_COOKIE_TIMEOUT, WatchHandle, add_control_watches, allow_all_control_parents,
         ancestors, is_cookie_event, is_missing_watch, is_not_found, prepare_cookie_dir,
@@ -43,7 +43,7 @@ pub(crate) struct StartedWatcher {
     watch_control_rx: ControlReceiver,
     watched: HashSet<PathBuf>,
     explicit_watched: HashSet<PathBuf>,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
 }
 
 impl StartedWatcher {
@@ -67,7 +67,7 @@ impl StartedWatcher {
                             &mut self.watcher,
                             &mut self.watched,
                             &mut self.explicit_watched,
-                            &self.repository_ignore,
+                            self.repository_ignore.as_ref(),
                         ) {
                             warn!("failed to refresh explicit filesystem watches: {error}");
                             route_fatal_driver_error(
@@ -148,7 +148,7 @@ impl StartedWatcher {
                                     &self.registry.physical_paths(),
                                     &mut self.watcher,
                                     &mut self.watched,
-                                    &self.repository_ignore,
+                                    self.repository_ignore.as_ref(),
                                 )
                             {
                                 warn!("failed to reconcile git-aware filesystem watches: {error}");
@@ -172,7 +172,7 @@ impl StartedWatcher {
                                             &mut self.watcher,
                                             &mut self.watched,
                                             &mut self.explicit_watched,
-                                            &self.repository_ignore,
+                                            self.repository_ignore.as_ref(),
                                         ) {
                                             warn!(
                                                 "failed to refresh materialized explicit filesystem watches: {error}"
@@ -196,7 +196,7 @@ impl StartedWatcher {
                                             &mut self.watcher,
                                             &mut self.watched,
                                             Some(&self.registry),
-                                            &self.repository_ignore,
+                                            self.repository_ignore.as_ref(),
                                         );
                                         if let Err(err) = result {
                                             match err {
@@ -243,7 +243,7 @@ impl StartedWatcher {
 pub(crate) async fn start(
     watch_root: AbsoluteSystemPathBuf,
     cookie_dir: AbsoluteSystemPathBuf,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
     registry: Arc<SubscriptionRegistry>,
     mut watch_control_rx: ControlReceiver,
 ) -> Result<StartedWatcher, WatchError> {
@@ -259,7 +259,7 @@ pub(crate) async fn start(
             let _ = send_file_events.send(event);
         })?;
         let mut watched = HashSet::new();
-        watch_recursively(&task_root, &mut watcher, &mut watched, &task_ignore)?;
+        watch_recursively(&task_root, &mut watcher, &mut watched, task_ignore.as_ref())?;
         add_control_watches(
             task_root.as_std_path(),
             &task_ignore.control_paths(),
@@ -303,7 +303,7 @@ pub(crate) async fn start(
         &mut watcher,
         &mut watched,
         &mut explicit_watched,
-        &repository_ignore,
+        repository_ignore.as_ref(),
     )?;
     for acknowledgement in acknowledgements {
         let _ = acknowledgement.send(());
@@ -388,7 +388,7 @@ fn watch_recursively<W: WatchHandle>(
     root: &AbsoluteSystemPath,
     watcher: &mut W,
     watched: &mut HashSet<PathBuf>,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
 ) -> Result<(), WatchError> {
     add_ordinary_watches(
         root.as_std_path(),
@@ -435,7 +435,7 @@ fn add_ordinary_watches<W: WatchHandle>(
     watcher: &mut W,
     watched: &mut HashSet<PathBuf>,
     registry: Option<&SubscriptionRegistry>,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
 ) -> Result<(), WatchError> {
     let mut paths: Vec<_> = ordinary_watch_paths(repo_root, subtree, repository_ignore)?
         .into_iter()
@@ -461,7 +461,7 @@ fn add_ordinary_watches<W: WatchHandle>(
 fn ordinary_watch_paths(
     repo_root: &Path,
     subtree: &Path,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
 ) -> Result<HashSet<PathBuf>, WatchError> {
     let subtree = subtree.to_owned();
     let mut paths = HashSet::new();
@@ -485,7 +485,7 @@ pub(crate) fn reconcile_ordinary_watches<W: WatchHandle>(
     explicit: &[PathBuf],
     watcher: &mut W,
     watched: &mut HashSet<PathBuf>,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
 ) -> Result<(), WatchError> {
     let desired = ordinary_watch_paths(repo_root, repo_root, repository_ignore)?;
     for path in &desired {
@@ -598,7 +598,7 @@ pub(crate) fn refresh_explicit_watches<W: WatchHandle>(
     watcher: &mut W,
     watched: &mut HashSet<PathBuf>,
     explicit_watched: &mut HashSet<PathBuf>,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
 ) -> Result<(), WatchError> {
     let desired = explicit_watch_paths(repo_root, interests)?;
     for path in desired.difference(explicit_watched) {

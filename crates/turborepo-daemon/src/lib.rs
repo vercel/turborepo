@@ -45,7 +45,7 @@ pub use package_changes_watcher::RediscoveringPackageChangesWatcher;
 pub use server::{CloseReason, FileWatching, TurboGrpcService};
 use sha2::{Digest, Sha256};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
-pub use turborepo_filewatch::{
+pub use turborepo_repository_watcher::{
     PackageChangeEvent, PackageChangesWatcher, RepositoryDiscoveryError,
 };
 
@@ -56,7 +56,7 @@ pub struct PackageChangesWatcherArgs {
     pub package_discovery: tokio::sync::watch::Receiver<
         Option<Result<turborepo_repository::discovery::DiscoveryResponse, String>>,
     >,
-    pub hash_watcher: std::sync::Arc<turborepo_filewatch::hash_watcher::HashWatcher>,
+    pub hash_watcher: std::sync::Arc<turborepo_repository_watcher::hash_watcher::HashWatcher>,
     pub custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
     pub allow_no_package_manager: bool,
 }

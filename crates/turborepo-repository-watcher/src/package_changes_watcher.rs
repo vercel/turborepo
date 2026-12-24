@@ -14,11 +14,7 @@ use radix_trie::{Trie, TrieCommon};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot, watch};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC, resolve_turbo_config_path};
-use turborepo_filewatch::{
-    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
-    RepositoryDiscoveryError, RepositoryIgnore, WatchScope, WatchSource,
-    hash_watcher::{Error as HashWatcherError, HashSpec, HashWatcher, InputGlobs},
-};
+use turborepo_filewatch::{WatchScope, WatchSource};
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::{
     change_mapper::{
@@ -32,6 +28,12 @@ use turborepo_repository::{
 };
 use turborepo_scm::GitHashes;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
+
+use crate::{
+    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
+    RepositoryDiscoveryError, RepositoryIgnore,
+    hash_watcher::{Error as HashWatcherError, HashSpec, HashWatcher, InputGlobs},
+};
 
 /// Watches for changes to a package's files and directories.
 pub struct PackageChangesWatcher {
@@ -181,7 +183,7 @@ struct Subscriber {
     package_discovery: watch::Receiver<Option<Result<DiscoveryResponse, String>>>,
     changed_files: Mutex<RefCell<ChangedFiles>>,
     repo_root: AbsoluteSystemPathBuf,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<RepositoryIgnore>,
     watch_spec: Arc<RwLock<WatchSpec>>,
     watch_spec_ready: Arc<AtomicBool>,
     package_change_events_tx: broadcast::Sender<PackageChangeEvent>,
@@ -565,8 +567,8 @@ impl Subscriber {
         });
 
         let repository_ignore = file_events
-            .repository_ignore()
-            .unwrap_or_else(|| RepositoryIgnore::new(repo_root.as_std_path()));
+            .repository_ignore::<RepositoryIgnore>()
+            .unwrap_or_else(|| Arc::new(RepositoryIgnore::new(repo_root.as_std_path())));
         Subscriber {
             repo_root,
             file_events,
@@ -1267,9 +1269,7 @@ mod test {
     use radix_trie::{Trie, TrieCommon};
     use tokio::sync::{broadcast, watch};
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-    use turborepo_filewatch::{
-        NotifyError, OptionalWatch, WatchEventSender, WatchSource, hash_watcher::HashWatcher,
-    };
+    use turborepo_filewatch::{NotifyError, OptionalWatch, WatchEventSender, WatchSource};
     use turborepo_repository::{
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
@@ -1286,6 +1286,11 @@ mod test {
         ancestors_is_ignored, baseline_matches, classify_changed_files, hash_scopes,
         initialize_package_graph, is_in_git_folder, publish_watch_spec,
     };
+    use crate::hash_watcher::HashWatcher;
+
+    fn channel_for_root(root: &std::path::Path) -> (WatchEventSender, WatchSource) {
+        WatchSource::channel_with_ignore(Arc::new(RepositoryIgnore::new(root)))
+    }
 
     fn anchored(s: &str) -> AnchoredSystemPathBuf {
         AnchoredSystemPathBuf::try_from(s).unwrap()
@@ -1370,9 +1375,9 @@ mod test {
         single_package: bool,
         cargo_enabled: bool,
     ) -> Subscriber {
-        let (_file_events_tx, file_events) = WatchSource::channel_for_root(repo_root.as_std_path());
+        let (_file_events_tx, file_events) = channel_for_root(repo_root.as_std_path());
         let (_discovery_tx, discovery_rx) = watch::channel(None);
-        let (_hash_events_tx, hash_events) = WatchSource::channel_for_root(repo_root.as_std_path());
+        let (_hash_events_tx, hash_events) = channel_for_root(repo_root.as_std_path());
         let future_flags = FutureFlags {
             experimental_cargo_workspaces: cargo_enabled,
             ..FutureFlags::default()
@@ -2485,14 +2490,14 @@ mod test {
         graph_features: RepositoryLoader,
         discovery: Option<Result<DiscoveryResponse, String>>,
     ) -> TestWatcherHandle {
-        let (file_events_tx, file_events) = WatchSource::channel_for_root(repo_root.as_std_path());
+        let (file_events_tx, file_events) = channel_for_root(repo_root.as_std_path());
         let (pkg_discovery_tx, pkg_discovery_rx) = watch::channel(discovery);
         let (hash_discovery_tx, hash_discovery_rx) = watch::channel(None);
 
         let scm = SCM::new(repo_root);
 
         // Keep hash events sender alive too
-        let (hash_events_tx, hash_events) = WatchSource::channel_for_root(repo_root.as_std_path());
+        let (hash_events_tx, hash_events) = channel_for_root(repo_root.as_std_path());
 
         let hash_watcher = Arc::new(HashWatcher::new(
             repo_root.clone(),
