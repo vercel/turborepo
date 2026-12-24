@@ -2,23 +2,22 @@
 
 ## Purpose
 
-Terminal UI library for Turborepo. Handles log output, task log files, and the interactive TUI mode. `turborepo-style` owns how `turbo` colors and styles its own text.
+Output library for Turborepo. Renders a run's output as a stream and handles task log files. `turborepo-style` owns how `turbo` colors and styles its own text, and `turborepo-tui` owns the interactive terminal UI.
 
 ## Architecture
 
 ```
 turborepo-ui
-    ├── PrefixedUI - Output with task prefixes
+    ├── TerminalSink - Streamed output with per-task prefixes
     ├── ColorSelector - Assign colors to concurrent tasks
-    ├── LogWriter - Task log handling
-    └── tui/ - Interactive terminal UI (ratatui)
+    └── LogWriter - Task log handling and replay
 ```
 
 Key components:
-- `OutputClient` - Manages where output goes
-- `TaskTable` - TUI task status display
+- `TerminalSink` - Renders log events and task output to stdout and stderr
+- `ColorSelector` - Assigns per-resource colors
 - Log replay for cached task output
 
 ## Notes
 
-Supports multiple output modes: streaming, grouped, and errors-only. The TUI mode provides an interactive view of task execution. Includes panic recovery to restore terminal state if something goes wrong.
+Supports multiple output modes: streaming, grouped, and errors-only.

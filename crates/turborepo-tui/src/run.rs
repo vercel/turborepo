@@ -13,6 +13,7 @@ use tracing::debug;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_stdio::Stdout;
 use turborepo_style::{ColorConfig, GREY};
+use turborepo_ui::{ScreenGuard, TerminalSink};
 
 use super::{
     AppReceiver, Debouncer, Error, Event, InputOptions,
@@ -23,7 +24,6 @@ use super::{
     update::update,
     view::view,
 };
-use crate::{ScreenGuard, TerminalSink};
 
 /// Maximum TUI render cadence. State changes still render on demand.
 pub const FRAMERATE: Duration = Duration::from_millis(16);
@@ -126,7 +126,7 @@ pub fn spawn_run_app(
     scrollback_len: u64,
     interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
     terminal_sink: Arc<TerminalSink>,
-) -> Result<tokio::task::JoinHandle<Result<(), crate::Error>>, Error> {
+) -> Result<tokio::task::JoinHandle<Result<(), Error>>, Error> {
     let screen = terminal_sink
         .try_acquire_screen()
         .ok_or(Error::ScreenAlreadyOwned)?;
@@ -152,10 +152,7 @@ pub fn spawn_run_app(
         .map_err(Error::ThreadSpawn)?;
 
     Ok(tokio::spawn(async move {
-        done_rx
-            .await
-            .map_err(|_| Error::ThreadJoin)?
-            .map_err(crate::Error::Tui)
+        done_rx.await.map_err(|_| Error::ThreadJoin)?
     }))
 }
 
@@ -662,7 +659,7 @@ mod test {
     use turborepo_style::ColorConfig;
 
     use super::*;
-    use crate::tui::{
+    use crate::{
         app::{App, mouse_event},
         event::{Event, OutputLogs, TaskResult},
         handle::TuiSender,
@@ -954,7 +951,7 @@ mod test {
     {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-        use crate::tui::{SizeInfo, event::PaneSize};
+        use crate::{SizeInfo, event::PaneSize};
 
         let repo_root_tmp = tempdir()?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())

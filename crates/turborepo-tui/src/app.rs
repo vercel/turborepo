@@ -4,6 +4,7 @@ use ratatui::widgets::TableState;
 use tokio::time::Instant;
 use tracing::{debug, trace};
 use turborepo_log::LogSink;
+use turborepo_ui::TerminalSink;
 
 use super::{
     Error, InputOptions, SizeInfo,
@@ -14,7 +15,6 @@ use super::{
     task::Tasks,
     term_output::TerminalOutput,
 };
-use crate::TerminalSink;
 
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How long the pane footer shows "Copied to clipboard" after a copy.
@@ -1069,7 +1069,7 @@ mod test {
     use turborepo_style::ColorConfig;
 
     use super::*;
-    use crate::tui::{event::CacheResult, task::TaskState};
+    use crate::{event::CacheResult, task::TaskState};
 
     fn count<W>(app: &App<W>, matches: impl Fn(TaskState) -> bool) -> usize {
         app.tasks
