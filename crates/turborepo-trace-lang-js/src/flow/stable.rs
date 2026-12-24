@@ -617,7 +617,7 @@ impl<'a, 's> Engine<'a, 's> {
             Some(false) => !nested(&v),
             None => false,
         };
-        let mut taint = exported && !frozen;
+        let mut taint = exported && !frozen && !self.module_mode;
         // `binding.sort()`, `binding.reverse()`, `binding.shift()`: positions change.
         let mut reordered = false;
         // Properties whose value is handed to code that is not evaluated.
@@ -906,7 +906,7 @@ impl<'a, 's> Engine<'a, 's> {
                 }) else {
                     return Use::Taint;
                 };
-                if self.pure_callee(c, index) {
+                if self.pure_callee(c, index) || self.module_mode {
                     return Use::Read;
                 }
                 // A function of the file: its parameter is an alias.
@@ -954,6 +954,9 @@ impl<'a, 's> Engine<'a, 's> {
             {
                 Use::Taint
             }
+            AstKind::ObjectProperty(_) | AstKind::ReturnStatement(_) if self.module_mode => {
+                Use::Read
+            }
             AstKind::IfStatement(_)
             | AstKind::WhileStatement(_)
             | AstKind::DoWhileStatement(_)
@@ -963,7 +966,9 @@ impl<'a, 's> Engine<'a, 's> {
             | AstKind::ExpressionStatement(_)
             | AstKind::TSTypeQuery(_)
             | AstKind::SwitchStatement(_) => Use::Read,
-            AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_) if frozen => {
+            AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_)
+                if frozen || self.module_mode =>
+            {
                 Use::Read
             }
             _ => Use::Taint,
