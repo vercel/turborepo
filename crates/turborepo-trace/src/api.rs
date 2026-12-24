@@ -422,7 +422,7 @@ pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests,
 }
 
 pub(crate) mod cargo;
-pub use cargo::{CargoTests, affected_cargo_packages};
+pub use cargo::{CargoSelection, CargoTests, affected_cargo_packages};
 
 /// Every test, each with `AllTestsChanged { description }`.
 fn everything(
