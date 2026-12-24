@@ -32,6 +32,10 @@ turborepo-types = { workspace = true }
 wax = { workspace = true }
 which = { workspace = true }
 
+[[bench]]
+name = "graph_resolution"
+harness = false
+
 [dev-dependencies]
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
