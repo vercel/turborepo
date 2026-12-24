@@ -117,8 +117,8 @@
       ],
       "tags": ["ci"]
     },
-    // The runtime oracles compare `affected` with real Node runs. CI runs the
-    // fixed cases; the optional generated sweeps stay manual.
+    // The runtime oracles compare `affected` with real Node runs. CI runs their
+    // hand-written cases; the generated sweeps stay manual.
     "turborepo-crates#trace-oracles": {
       "inputs": [
         "$TURBO_DEFAULT$",
