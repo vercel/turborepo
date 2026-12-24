@@ -719,3 +719,31 @@ fn cyclic_type_aliases_terminate_without_recursing_forever() -> Result<(), Strin
     assert!(report.missing_forwarding_to_diagnostic().is_empty());
     Ok(())
 }
+
+#[test]
+fn recognizes_renamed_thiserror_derive_in_bare_io_audit() -> Result<(), String> {
+    let sources = vec![source(
+        "renamed_crate",
+        "renamed_crate/src/lib.rs",
+        &[],
+        r#"
+        use std::io;
+        use thiserror::Error as ThisError;
+
+        #[derive(Debug, ThisError)]
+        pub enum PublicError {
+            #[error("io: {0}")]
+            Io(#[from] io::Error),
+        }
+        "#,
+    )];
+
+    let report = check_sources(&sources)?;
+    let variants: Vec<&str> = report
+        .bare_io_from_variants
+        .iter()
+        .map(|finding| finding.variant.as_str())
+        .collect();
+    assert_eq!(variants, vec!["Io"]);
+    Ok(())
+}

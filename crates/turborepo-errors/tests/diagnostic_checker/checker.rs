@@ -1086,6 +1086,7 @@ impl WorkspaceIndex {
         }
 
         let bare_diagnostic_is_non_miette = self.bare_diagnostic_imported_from_non_miette(&mod_key);
+        let thiserror_error_aliases = self.thiserror_error_derive_aliases(&mod_key);
 
         for item in items {
             match item {
@@ -1138,7 +1139,7 @@ impl WorkspaceIndex {
                         continue;
                     }
                     let enum_metas = flatten_metas(&item_enum.attrs);
-                    let derives_error = has_derive_error(&enum_metas);
+                    let derives_error = has_derive_error(&enum_metas, &thiserror_error_aliases);
                     let derives_diagnostic =
                         has_derive_diagnostic(&enum_metas, bare_diagnostic_is_non_miette);
                     let is_pub = matches!(item_enum.vis, Visibility::Public(_));
@@ -1302,6 +1303,26 @@ impl WorkspaceIndex {
                 _ => {}
             }
         }
+    }
+
+    fn thiserror_error_derive_aliases(&self, mod_key: &ModuleKey) -> BTreeSet<String> {
+        let Some(mod_data) = self.modules.get(mod_key) else {
+            return BTreeSet::new();
+        };
+        mod_data
+            .raw_uses
+            .iter()
+            .filter_map(|entry| {
+                let RawUseBinding::Named(name) = &entry.binding else {
+                    return None;
+                };
+                if name == "Error" {
+                    return None;
+                }
+                let segments: Vec<&str> = entry.segments.iter().map(String::as_str).collect();
+                matches!(segments.as_slice(), ["thiserror", "Error"]).then(|| name.clone())
+            })
+            .collect()
     }
 
     fn bare_diagnostic_imported_from_non_miette(&self, mod_key: &ModuleKey) -> bool {
@@ -2011,8 +2032,10 @@ fn has_derive_diagnostic(metas: &[Meta], bare_diagnostic_is_non_miette: bool) ->
     })
 }
 
-fn has_derive_error(metas: &[Meta]) -> bool {
-    has_derive_matching(metas, is_thiserror_error_path)
+fn has_derive_error(metas: &[Meta], thiserror_error_aliases: &BTreeSet<String>) -> bool {
+    has_derive_matching(metas, |path| {
+        is_thiserror_error_path(path, thiserror_error_aliases)
+    })
 }
 
 fn has_derive_matching(metas: &[Meta], predicate: impl Fn(&syn::Path) -> bool) -> bool {
@@ -2043,10 +2066,10 @@ fn is_miette_diagnostic_path(path: &syn::Path, bare_diagnostic_is_non_miette: bo
     }
 }
 
-fn is_thiserror_error_path(path: &syn::Path) -> bool {
+fn is_thiserror_error_path(path: &syn::Path, thiserror_error_aliases: &BTreeSet<String>) -> bool {
     let segs: Vec<&syn::Ident> = path.segments.iter().map(|s| &s.ident).collect();
     match segs.as_slice() {
-        [last] => *last == "Error",
+        [last] => *last == "Error" || thiserror_error_aliases.contains(&last.to_string()),
         [.., prev, last] => *prev == "thiserror" && *last == "Error",
         [] => false,
     }
