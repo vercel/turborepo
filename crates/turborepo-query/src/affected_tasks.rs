@@ -5,7 +5,7 @@ use std::{
 
 use turborepo_repository::{
     change_mapper::{AllPackageChangeReason, PackageInclusionReason},
-    package_graph::PackageName,
+    package_graph::{PackageGraph, PackageName},
 };
 
 use crate::{Error, QueryRun, QueryTaskId};
@@ -71,22 +71,22 @@ pub fn calculate_affected_tasks(
     calculate_affected_tasks_with_packages(run, base, head, &affected_packages)
 }
 
-/// Whether the run's package manager lockfile is one of the changed files.
-fn package_manager_lockfile_changed(
-    run: &Arc<dyn QueryRun>,
+/// Whether a changed file is one the graph compares for external resolution.
+///
+/// The change mapper returns the global-input reason before it compares
+/// resolution files, so a range that also changes one hides every package whose
+/// resolved dependencies moved. Every ecosystem's resolution file counts here,
+/// not only the JavaScript package manager lockfile.
+fn resolution_file_changed(
+    pkg_dep_graph: &PackageGraph,
     changed_files: &turborepo_types::TaskInputChanges,
 ) -> bool {
-    run.repo_context()
-        .pkg_dep_graph()
-        .javascript()
-        .package_manager()
-        .map(|package_manager| package_manager.lockfile_name())
-        .is_some_and(|lockfile| {
-            changed_files
-                .files
-                .iter()
-                .any(|file| file.as_str() == lockfile)
-        })
+    pkg_dep_graph.resolution_files().iter().any(|resolution| {
+        changed_files
+            .files
+            .iter()
+            .any(|file| file.as_str() == resolution.path().as_str())
+    })
 }
 
 /// Whether a changed file sits in a workspace the root package depends on.
@@ -197,11 +197,14 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
 
-    // The change mapper returns the global-input reason before it compares the
-    // lockfile, so a range that changes both hides every package whose resolved
-    // dependencies moved. Discarding the reason cannot recover that comparison,
-    // so select every task rather than drop a task whose hash changed.
-    if global_deps_reason_skipped && package_manager_lockfile_changed(run, &changed_files) {
+    // The change mapper returns the global-input reason before it compares
+    // resolution files, so a range that changes both hides every package whose
+    // resolved dependencies moved. Discarding the reason cannot recover that
+    // comparison, so select every task rather than drop a task whose hash
+    // changed.
+    if global_deps_reason_skipped
+        && resolution_file_changed(run.repo_context().pkg_dep_graph(), &changed_files)
+    {
         return Ok(run
             .task_ids()
             .into_iter()
@@ -1933,6 +1936,33 @@ mod tests {
             "app inherits the root's dependency on tools, so it stays affected when its inputs \
              exclude the file: {names:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn resolution_file_changed_follows_the_graphs_resolution_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let graph = make_pkg_graph(root, &["app-a"]).await;
+        let resolution = graph
+            .resolution_files()
+            .first()
+            .expect("the fixture writes the package manager lockfile")
+            .path()
+            .to_owned();
+        let changed = |files: &[&str]| {
+            turborepo_types::TaskInputChanges::from_tracked(
+                files
+                    .iter()
+                    .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                    .collect(),
+            )
+        };
+
+        assert!(resolution_file_changed(
+            &graph,
+            &changed(&[resolution.as_str()])
+        ));
+        assert!(!resolution_file_changed(&graph, &changed(&["config.txt"])));
     }
 
     #[derive(Default)]
