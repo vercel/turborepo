@@ -173,11 +173,28 @@ pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
     Some(normalize_path(&path))
 }
 
-/// Resolve symlinks and `.`/`..` when the path exists, and `.`/`..` alone
-/// otherwise, so a path that does not exist yet still compares with one that
-/// does.
+/// Resolve symlinks and `.`/`..` on the deepest existing ancestor, then append
+/// any still-missing components lexically. A path that does not exist yet then
+/// keeps the same spelling as when it appears, including symlinked parents.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
+    let mut suffix = Vec::new();
+    let mut ancestor = path;
+    loop {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            let mut normalized = canonical;
+            for component in suffix.iter().rev() {
+                normalized.push(component);
+            }
+            return normalize_lexically(&normalized);
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                suffix.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return normalize_lexically(path),
+        }
+    }
 }
 
 fn bytes_to_path(raw: &[u8]) -> PathBuf {

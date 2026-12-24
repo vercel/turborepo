@@ -290,9 +290,15 @@ fn global_exclude_is_watchable(root: &Path, global_exclude: &Path) -> bool {
 fn paths_share_device(left: &Path, right: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
+    fn device_of(path: &Path) -> Option<u64> {
+        path.ancestors()
+            .find_map(|candidate| fs::metadata(candidate).ok())
+            .map(|metadata| metadata.dev())
+    }
+
     matches!(
-        (fs::metadata(left), fs::metadata(right)),
-        (Ok(left), Ok(right)) if left.dev() == right.dev()
+        (device_of(left), device_of(right)),
+        (Some(left), Some(right)) if left == right
     )
 }
 
@@ -346,7 +352,24 @@ fn normalize_event_path(root: &Path, match_root: &Path, path: &Path) -> PathBuf 
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
+    let mut suffix = Vec::new();
+    let mut ancestor = path;
+    loop {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            let mut normalized = canonical;
+            for component in suffix.iter().rev() {
+                normalized.push(component);
+            }
+            return normalize_lexically(&normalized);
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                suffix.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return normalize_lexically(path),
+        }
+    }
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {

@@ -94,7 +94,7 @@ impl IgnoreSnapshot {
         // Every matcher is keyed by the directory it lives in, so the root the
         // walk starts from and the paths checked against the snapshot have to
         // agree on how they spell a directory.
-        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = normalize_path(root);
         let worktree_root = git.and_then(worktree_root).unwrap_or_else(|| root.clone());
         let info_exclude_path = git.and_then(|git| git.git_path("info/exclude"));
         let global_exclude_path = git
