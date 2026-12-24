@@ -184,6 +184,52 @@ describe("editTurboJson", () => {
 }`);
   });
 
+  it("keeps the comment that documents the key after the one it deletes", () => {
+    const config = read(`{
+  "tasks": {},
+  // Variables used by all tasks
+  "globalEnv": ["CI"]
+}`);
+
+    expect(editTurboJson(config, [{ kind: "delete", path: ["tasks"] }])).toBe(`{
+  // Variables used by all tasks
+  "globalEnv": ["CI"]
+}`);
+  });
+
+  it("keeps the trailing comment on the key before the one it deletes", () => {
+    const config = read(`{
+  "globalEnv": ["CI"], // Variables used by all tasks
+  "tasks": {}
+}`);
+
+    expect(editTurboJson(config, [{ kind: "delete", path: ["tasks"] }])).toBe(`{
+  "globalEnv": ["CI"] // Variables used by all tasks
+}`);
+  });
+
+  it("deletes the last key with the comma before it", () => {
+    const config = read(`{
+  "cache": false,
+  "tasks": {}
+}`);
+
+    expect(editTurboJson(config, [{ kind: "delete", path: ["tasks"] }])).toBe(`{
+  "cache": false
+}`);
+  });
+
+  it("deletes an element from an array", () => {
+    const config = read(`{
+  "globalEnv": ["CI", "UNORDERED", "CI_2"]
+}`);
+
+    expect(editTurboJson(config, [{ kind: "delete", path: ["globalEnv", 1] }]))
+      .toBe(`{
+  "globalEnv": ["CI", "CI_2"]
+}`);
+  });
+
   it("replaces a value in place", () => {
     const config = read(`{"cache": true}`);
 

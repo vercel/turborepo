@@ -1,6 +1,7 @@
 import type { Schema } from "@turbo/types";
 import {
   applyEdits,
+  createScanner,
   findNodeAtLocation,
   getNodeValue,
   modify,
@@ -8,6 +9,7 @@ import {
   parseTree,
   printParseErrorCode,
   stripComments,
+  type Edit,
   type FormattingOptions,
   type JSONPath,
   type Node,
@@ -47,7 +49,10 @@ export function readTurboJson<T = Schema>(filePath: string): TurboJson<T> {
 export type TurboJsonEdit =
   /** Set the value at `path`, creating the path when the file does not have it. */
   | { readonly kind: "set"; readonly path: JSONPath; readonly value: unknown }
-  /** Remove the value at `path` and the comment that documents it. */
+  /**
+   * Remove the value at `path`, with the comment lines that sit above it.
+   * Comments that belong to the keys around it stay.
+   */
   | { readonly kind: "delete"; readonly path: JSONPath }
   /** Rename the key at `path` to `to`, leaving it where it is. */
   | { readonly kind: "rename"; readonly path: JSONPath; readonly to: string };
@@ -67,21 +72,32 @@ export function editTurboJson(
   return edits.reduce((text, edit) => applyEdit(text, edit), file.text);
 }
 
-function applyEdit(text: string, edit: TurboJsonEdit): string {
-  if (edit.kind === "rename") {
-    return renameKey(text, edit.path, edit.to);
-  }
+type SetEdit = Extract<TurboJsonEdit, { kind: "set" }>;
+type DeleteEdit = Extract<TurboJsonEdit, { kind: "delete" }>;
+type RenameEdit = Extract<TurboJsonEdit, { kind: "rename" }>;
 
-  if (edit.kind === "set" && edit.value === undefined) {
+function applyEdit(text: string, edit: TurboJsonEdit): string {
+  switch (edit.kind) {
+    case "rename": {
+      return renameKey(text, edit);
+    }
+    case "delete": {
+      return deleteValue(text, edit);
+    }
+    case "set": {
+      return setValue(text, edit);
+    }
+  }
+}
+
+function setValue(text: string, edit: SetEdit): string {
+  if (edit.value === undefined) {
     throw editFailure(edit, "a value is required");
   }
 
-  const changes = modify(
-    text,
-    edit.path,
-    edit.kind === "set" ? edit.value : undefined,
-    { formattingOptions: formattingOptions(text) }
-  );
+  const changes = modify(text, edit.path, edit.value, {
+    formattingOptions: formattingOptions(text)
+  });
   if (changes.length === 0) {
     throw editFailure(edit, "the file has nothing at that path");
   }
@@ -93,62 +109,147 @@ function applyEdit(text: string, edit: TurboJsonEdit): string {
  * order of the keys, as it was. `modify` would move a renamed key to the end of
  * its object, which turns a one-word change into a whole-object diff.
  */
-function renameKey(text: string, path: JSONPath, to: string): string {
-  const from = path.at(-1);
+function renameKey(text: string, edit: RenameEdit): string {
+  const from = edit.path.at(-1);
   if (typeof from !== "string") {
+    throw editFailure(edit, "a rename needs the name of a key");
+  }
+
+  const found = locate(text, edit.path);
+  if (found === undefined) {
     throw editFailure(
-      { kind: "rename", path, to },
-      "a rename needs the name of a key"
+      edit,
+      `the file has no key named ${JSON.stringify(from)} there`
     );
   }
 
-  const errors: Array<ParseError> = [];
-  const root = parseTree(text, errors, PARSE_OPTIONS);
+  const siblings = found.parent.children ?? [];
+  if (
+    siblings.some(
+      (other) => other !== found.child && keyName(other) === edit.to
+    )
+  ) {
+    throw editFailure(
+      edit,
+      `${formatPath(edit.path.slice(0, -1))} already has a key named ${JSON.stringify(edit.to)}`
+    );
+  }
+
+  const keyNode = found.child.children?.[0];
+  if (keyNode === undefined) {
+    throw editFailure(edit, "the file has no key there");
+  }
+
+  return applyEdits(text, [
+    {
+      offset: keyNode.offset,
+      length: keyNode.length,
+      content: JSON.stringify(edit.to)
+    }
+  ]);
+}
+
+/**
+ * Remove one value and the comment lines that sit above it, and keep every
+ * comment that belongs to a key next to it. `modify` would take the whole span
+ * between the two neighbouring keys, which deletes the comment above the key
+ * that follows and the trailing comment on the key before.
+ */
+function deleteValue(text: string, edit: DeleteEdit): string {
+  const found = locate(text, edit.path);
+  if (found === undefined) {
+    throw editFailure(edit, "the file has nothing at that path");
+  }
+
+  const siblings = found.parent.children ?? [];
+  const previous = siblings[found.index - 1];
+  const commaBefore =
+    previous === undefined
+      ? undefined
+      : commaAt(text, previous.offset + previous.length);
+  const afterPrevious =
+    previous === undefined
+      ? found.parent.offset + 1
+      : (commaBefore ?? previous.offset + previous.length) + 1;
+
+  // Keep the line the previous value ends on, so a trailing comment written
+  // there survives, and keep the break before a value that closes its container
+  // so the closing brace stays on its own line.
+  const isLast = found.index === siblings.length - 1;
+  const between = text.slice(afterPrevious, found.child.offset);
+  const lineBreak = between.indexOf("\n");
+  const keepBreak = previous === undefined || isLast || hasComment(between);
+  const start =
+    afterPrevious + (keepBreak && lineBreak !== -1 ? lineBreak + 1 : 0);
+
+  const afterChild = found.child.offset + found.child.length;
+  const commaAfter = commaAt(text, afterChild);
+  const end =
+    commaAfter === undefined
+      ? afterChild + lineEndingLength(text, afterChild)
+      : commaAfter + 1 + lineEndingLength(text, commaAfter + 1);
+
+  const edits: Array<Edit> = [
+    { offset: start, length: end - start, content: "" }
+  ];
+  if (commaAfter === undefined && commaBefore !== undefined) {
+    edits.push({ offset: commaBefore, length: 1, content: "" });
+  }
+  return applyEdits(text, edits);
+}
+
+function hasComment(text: string): boolean {
+  return text.includes("//") || text.includes("/*");
+}
+
+/** Offset of the comma that starts at `offset`, once trivia is skipped. */
+function commaAt(text: string, offset: number): number | undefined {
+  const scanner = createScanner(text, true);
+  scanner.setPosition(offset);
+  scanner.scan();
+  const start = scanner.getTokenOffset();
+  return text.slice(start, start + scanner.getTokenLength()) === ","
+    ? start
+    : undefined;
+}
+
+/** Length of the line ending that starts at `offset`, zero when there is none. */
+function lineEndingLength(text: string, offset: number): number {
+  if (text.startsWith("\r\n", offset)) {
+    return 2;
+  }
+  return text.startsWith("\n", offset) ? 1 : 0;
+}
+
+interface Located {
+  readonly parent: Node;
+  readonly child: Node;
+  readonly index: number;
+}
+
+function locate(text: string, path: JSONPath): Located | undefined {
+  const root = parseTree(text, [], PARSE_OPTIONS);
+  if (root === undefined) {
+    return undefined;
+  }
+
   const parentPath = path.slice(0, -1);
   const parent =
-    root === undefined
-      ? undefined
-      : parentPath.length === 0
-        ? root
-        : findNodeAtLocation(root, parentPath);
-  const properties =
-    parent?.type === "object" ? (parent.children ?? []) : undefined;
-  if (!properties) {
-    throw editFailure(
-      { kind: "rename", path, to },
-      `the file has no object at ${formatPath(parentPath)}`
-    );
+    parentPath.length === 0 ? root : findNodeAtLocation(root, parentPath);
+  const children = parent?.children;
+  if (parent === undefined || children === undefined) {
+    return undefined;
   }
 
-  for (const property of properties) {
-    if (keyName(property) !== from) {
-      continue;
-    }
-    if (
-      properties.some((other) => other !== property && keyName(other) === to)
-    ) {
-      throw editFailure(
-        { kind: "rename", path, to },
-        `${formatPath(parentPath)} already has a key named ${JSON.stringify(to)}`
-      );
-    }
-    const keyNode = property.children?.[0];
-    if (keyNode !== undefined) {
-      return applyEdits(text, [
-        {
-          offset: keyNode.offset,
-          length: keyNode.length,
-          content: JSON.stringify(to)
-        }
-      ]);
-    }
-    break;
-  }
-
-  throw editFailure(
-    { kind: "rename", path, to },
-    `the file has no key named ${JSON.stringify(from)} there`
-  );
+  const key = path.at(-1);
+  const index =
+    parent.type === "object"
+      ? children.findIndex((child) => keyName(child) === key)
+      : typeof key === "number"
+        ? key
+        : -1;
+  const child = children[index];
+  return child === undefined ? undefined : { parent, child, index };
 }
 
 function keyName(property: Node): unknown {
