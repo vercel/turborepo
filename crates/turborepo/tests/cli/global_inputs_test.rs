@@ -451,3 +451,103 @@ fn test_global_input_exclusions_apply_to_task_level_affected_paths() {
         "config.txt is app-a#build's input file, not a global dependency: {items:?}"
     );
 }
+
+/// A task that excludes a `global.inputs` file still gets package-level
+/// lockfile affectedness: a range that changes both `config.txt` and one
+/// package's resolved dependencies must not let the global input discard the
+/// lockfile changes.
+#[test]
+fn test_global_input_exclusion_keeps_lockfile_affectedness() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = tempdir.path();
+    fs::create_dir_all(root.join("packages/a")).unwrap();
+    fs::create_dir_all(root.join("packages/b")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"pnpm@11.22.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - packages/*\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("turbo.json"),
+        TURBO_JSON_GLOBAL_INPUTS_TASK_INPUTS,
+    )
+    .unwrap();
+    fs::write(root.join("config.txt"), "v1\n").unwrap();
+    for (name, deps) in [("a", r#""foo":"^1.0.0""#), ("b", r#""bar":"1.0.0""#)] {
+        fs::write(
+            root.join("packages").join(name).join("package.json"),
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","dependencies":{{{deps}}},"scripts":{{"build":"echo build"}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("packages/b/turbo.json"),
+        r#"{"extends":["//"],"tasks":{"build":{"inputs":["$TURBO_DEFAULT$","!$TURBO_ROOT$/config.txt"]}}}"#,
+    )
+    .unwrap();
+    let lockfile = |bar: &str| {
+        format!(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\n  packages/a:\n    dependencies:\n      \
+             foo:\n        specifier: ^1.0.0\n        version: 1.0.0\n  packages/b:\n    \
+             dependencies:\n      bar:\n        specifier: 1.0.0\n        version: {bar}\npackages:\n  \
+             foo@1.0.0:\n    resolution: {{integrity: sha512-foo}}\n  bar@{bar}:\n    resolution: \
+             {{integrity: sha512-bar}}\nsnapshots:\n  foo@1.0.0: {{}}\n  bar@{bar}: {{}}\n"
+        )
+    };
+    fs::write(root.join("pnpm-lock.yaml"), lockfile("1.0.0")).unwrap();
+    git(root, &["init", "--quiet", "--initial-branch=main"]);
+    git(root, &["config", "user.email", "turbo-test@example.com"]);
+    git(root, &["config", "user.name", "Turbo Test"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_sha(root);
+
+    fs::write(root.join("config.txt"), "v2\n").unwrap();
+    fs::write(root.join("pnpm-lock.yaml"), lockfile("1.0.1")).unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "change global input and b resolution",
+        ],
+    );
+
+    let query = format!(
+        "query {{ affectedTasks(base: \"{base}\") {{ items {{ fullName reason {{ __typename }} }} \
+         }} }}"
+    );
+    let output = run_turbo(root, &["query", &query]);
+    assert!(
+        output.status.success(),
+        "affected query failed: {}",
+        combined_output(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["data"]["affectedTasks"]["items"].as_array().unwrap();
+    let queried: HashSet<&str> = items
+        .iter()
+        .map(|item| item["fullName"].as_str().unwrap())
+        .collect();
+    assert!(
+        queried.contains(&"a#build") && queried.contains(&"b#build"),
+        "a is affected by config.txt and b by its changed lockfile resolution: {items:?}"
+    );
+    let b = items
+        .iter()
+        .find(|item| item["fullName"] == "b#build")
+        .expect("b#build should be affected");
+    assert_eq!(
+        b["reason"]["__typename"], "TaskPackageDependencyChanged",
+        "b excludes config.txt, so its lockfile resolution is the reason: {items:?}"
+    );
+}
