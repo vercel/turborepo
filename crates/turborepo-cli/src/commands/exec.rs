@@ -274,9 +274,18 @@ mod tests {
     }
 
     fn tool(dir: &std::path::Path, name: &str, body: &str) {
+        use std::io::Write as _;
+
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut stub = tempfile::Builder::new()
+            .prefix(name)
+            .tempfile_in(dir)
+            .unwrap();
+        write!(stub, "#!/bin/sh\n{body}\n").unwrap();
+        stub.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        stub.persist(&path).unwrap();
     }
 
     fn fixture(stale: bool) -> (tempfile::TempDir, Tools) {
