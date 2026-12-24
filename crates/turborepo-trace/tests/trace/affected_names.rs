@@ -190,6 +190,33 @@ fn resolving_jest_does_not_load_manifest_strings_into_every_test() {
 }
 
 #[test]
+fn an_oversized_manifest_keeps_its_runtime_reader_selected_without_rust_tests() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        &format!(
+            r#"{{"name":"demo","padding":"{}","file":"data/input.txt"}}"#,
+            "x".repeat(300_000)
+        ),
+    );
+    write(r, "jest.config.js", "module.exports = {};");
+    write(r, "data/input.txt", "example");
+    write(
+        r,
+        "read.test.js",
+        "const pkg = require('./package.json');\nfunction read(p) { return \
+         require('fs').readFileSync(p); }\nread(pkg.file);",
+    );
+    write(r, "other.test.js", "test('unrelated', () => {});");
+    assert_eq!(
+        affected(r, &["--changed", "data/input.txt"]),
+        ["read.test.js"]
+    );
+}
+
+#[test]
 fn an_unrelated_change_selects_no_reader() {
     let d = repo();
     let r = d.path();

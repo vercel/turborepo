@@ -80,7 +80,7 @@ pub(crate) struct Layer {
     pub exhausted: bool,
     /// Source files that read runtime data whose names could not be read.
     /// Their computed reads stay open.
-    pub open_readers: Vec<NodeId>,
+    open_readers: OpenReaders,
 }
 
 /// Whether `path` is a manifest or configuration that tools read (the package
@@ -870,23 +870,10 @@ fn data_nodes<G: GraphView, E: GraphView>(g: &G, engine: &Engine<'_, E>) -> Vec<
     out
 }
 
-/// Source files that import or read `n` as runtime data.
-fn runtime_readers<G: GraphView, E: GraphView>(
-    g: &G,
-    engine: &Engine<'_, E>,
-    n: NodeId,
-) -> Vec<NodeId> {
-    let rev = engine.reverse();
-    let (srcs, attrs) = rev.neighbors(n);
-    srcs.iter()
-        .zip(attrs)
-        .filter_map(|(&s, &a)| {
-            let s = NodeId(s);
-            (turborepo_trace_graph::runtime_data_consumption(a)
-                && g.lang(s).is_some_and(|l| !l.starts_with("task")))
-            .then_some(s)
-        })
-        .collect()
+#[derive(Default)]
+struct OpenReaders {
+    ordinary: Vec<NodeId>,
+    test_only: Vec<NodeId>,
 }
 
 /// The names of the data files, from the cache where a file is unchanged.
@@ -895,7 +882,7 @@ fn data_facts<V: GraphView>(
     engine: &Engine<'_, V>,
     root: &Path,
     cache: &Path,
-) -> (Vec<DataEntry>, usize, Vec<NodeId>) {
+) -> (Vec<DataEntry>, usize, OpenReaders) {
     let key = graph_key(g);
     let cached = read_cache(cache);
     let fresh_list = cached.as_ref().is_none_or(|c| c.0 != key);
@@ -979,10 +966,22 @@ fn data_facts<V: GraphView>(
     if scanned > 0 || fresh_list {
         write_cache(g, cache, key, &entries);
     }
-    let mut open_readers = Vec::new();
+    let mut open_readers = OpenReaders::default();
     for e in &entries {
         if e.fact == UNANALYZED {
-            open_readers.extend(runtime_readers(g, engine, NodeId(e.node)));
+            let (sources, attrs) = engine.reverse().neighbors(NodeId(e.node));
+            for (&source, &attr) in sources.iter().zip(attrs) {
+                let reader = NodeId(source);
+                if turborepo_trace_graph::runtime_data_consumption(attr)
+                    && g.lang(reader).is_some_and(|l| !l.starts_with("task"))
+                {
+                    if attr.is_test() {
+                        open_readers.test_only.push(reader);
+                    } else {
+                        open_readers.ordinary.push(reader);
+                    }
+                }
+            }
         }
     }
     (entries, scanned, open_readers)
@@ -1022,7 +1021,7 @@ pub(crate) fn build<V: GraphView>(
             data_scanned: 0,
             elapsed: t.elapsed(),
             exhausted: true,
-            open_readers: Vec::new(),
+            open_readers: OpenReaders::default(),
         };
     }
     let mut index = NameIndex::new();
@@ -1188,7 +1187,10 @@ pub(crate) fn apply<V: GraphView>(
         return 0;
     }
     if layer.exhausted {
-        let sites = engine.named_sites(opts);
+        let sites = OpenReaders {
+            ordinary: engine.named_sites(opts),
+            test_only: Vec::new(),
+        };
         let added = retain_uncertainty(g, engine, &sites, entries, opts, report);
         if let Some((extra, into)) = also {
             retain_uncertainty(g, engine, &sites, extra, opts, into);
@@ -1203,6 +1205,10 @@ pub(crate) fn apply<V: GraphView>(
         engine.named_affected(index, changes, entries, Some(runtime), opts, &cwds, &tasks)
     };
     let pass = |entries: &NodeSet, runtime: &NodeSet| pass_with(&layer.index, entries, runtime);
+    let mut also = also;
+    if let Some((extra, into)) = &mut also {
+        retain_uncertainty(g, engine, &layer.open_readers, extra, opts, into);
+    }
     let added = match also {
         Some((extra, into)) if !extra.iter().any(|n| entries.contains(n)) => {
             let (mut all, mut runtime) = (entries.clone(), runtime_entries.clone());
@@ -1222,6 +1228,7 @@ pub(crate) fn apply<V: GraphView>(
         }
         None => merge(g, pass(entries, runtime_entries), report),
     };
+    let added = added + retain_uncertainty(g, engine, &layer.open_readers, entries, opts, report);
     if layer.scoped.is_empty() {
         return added;
     }
@@ -1306,7 +1313,7 @@ pub(crate) fn apply<V: GraphView>(
             );
         }
     }
-    added + scoped_added + retain_uncertainty(g, engine, &layer.open_readers, entries, opts, report)
+    added + scoped_added
 }
 
 /// Selects every entry that reaches one of `sites`, as an open uncertainty.
@@ -1314,7 +1321,7 @@ pub(crate) fn apply<V: GraphView>(
 fn retain_uncertainty<V: GraphView>(
     g: &Graph,
     engine: &Engine<'_, V>,
-    sites: &[NodeId],
+    sites: &OpenReaders,
     entries: &NodeSet,
     opts: &AffectedOptions,
     report: &mut AffectedReport,
@@ -1324,44 +1331,17 @@ fn retain_uncertainty<V: GraphView>(
         Policy::Affected => Verdict::Affected,
         Policy::Unknown => Verdict::Unknown,
     };
-    if sites.is_empty() {
+    if sites.ordinary.is_empty() && sites.test_only.is_empty() {
         return 0;
     }
-    let count = g.node_count() as usize;
-    let rev = engine.reverse();
-    let mut parent = vec![u32::MAX; count];
-    let mut queue = Vec::new();
-    for &s in sites {
-        if parent[s.index()] == u32::MAX {
-            parent[s.index()] = s.0;
-            queue.push(s.0);
-        }
-    }
-    let mut head = 0;
-    while head < queue.len() {
-        let n = queue[head];
-        head += 1;
-        let (srcs, _) = rev.neighbors(NodeId(n));
-        for &s in srcs {
-            if parent[s as usize] == u32::MAX {
-                parent[s as usize] = n;
-                queue.push(s);
-            }
-        }
-    }
-    let mut present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
+    let task_mode = entries.iter().any(|n| g.task(n).is_some());
+    let present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
     let mut extra = Vec::new();
-    for e in entries.iter() {
-        if parent[e.index()] == u32::MAX || !present.insert(e) {
+    for witness in engine.uncertainty_paths(&sites.ordinary, &sites.test_only, entries, task_mode) {
+        let Some(&e) = witness.last() else { continue };
+        if present.contains(&e) {
             continue;
         }
-        let mut witness = vec![e];
-        let mut n = e.0;
-        while parent[n as usize] != n && parent[n as usize] != u32::MAX && witness.len() <= count {
-            n = parent[n as usize];
-            witness.push(NodeId(n));
-        }
-        witness.reverse();
         let site = witness.first().copied().unwrap_or(e);
         extra.push(EntryResult {
             entry: e,
