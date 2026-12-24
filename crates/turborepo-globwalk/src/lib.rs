@@ -5300,6 +5300,7 @@ mod pattern_set_test {
         let root = AbsoluteSystemPathBuf::try_from(base.as_path()).unwrap();
         let cases: &[(&[&str], &[&str], bool)] = &[
             (&["../**"], &[], true),
+            (&["../**/*.ts"], &[], true),
             (&["../**/pkg/**"], &[], true),
             (&["**"], &["../**"], false),
         ];
