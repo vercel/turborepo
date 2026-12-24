@@ -2461,8 +2461,9 @@ mod tests {
         .expect("output reads");
         processes.stop().await;
 
+        let rendered = String::from_utf8_lossy(&output);
         assert_eq!(
-            String::from_utf8_lossy(&output).trim(),
+            rendered.trim_matches(|c: char| c.is_whitespace() || c.is_control()),
             "28 100",
             "task process did not start at the terminal UI pane size"
         );
