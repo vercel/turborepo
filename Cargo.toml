@@ -214,7 +214,10 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 ignore = "0.4.32"
 jsonc-parser = "0.23.0"
 libc = "0.2.146"
-lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.25.0", default-features = false, features = [
+  "std",
+  "xz",
+] }
 memchr = "2.8"
 mimalloc = "0.1.48"
 either = "1.9.0"
@@ -255,7 +258,10 @@ serial_test = "3.0"
 shared_child = "1.0.0"
 sysinfo = "0.27.7"
 tar = { version = "0.4.45", default-features = false }
-tokio-rustls = { version = "0.26.0", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.0", default-features = false, features = [
+  "ring",
+  "tls12",
+] }
 tokio-stream = "0.1.15"
 tonic = { version = "0.14", default-features = false }
 tracing-test = "0.2.4"
