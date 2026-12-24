@@ -150,6 +150,7 @@ impl PendingRepoIndex {
 pub(crate) struct ExecutionContext {
     pub(crate) start_at: DateTime<Local>,
     pub(crate) opts: Arc<Opts>,
+    pub(crate) filter_selectors: Arc<[turborepo_scope::TargetSelector]>,
     pub(crate) env_at_execution_start: EnvironmentVariableMap,
     pub(crate) managed_environment: Option<Arc<ManagedRun>>,
     pub(crate) filtered_pkgs: HashSet<PackageName>,
@@ -1417,6 +1418,7 @@ impl turborepo_query_api::QueryRun for Run {
         builder::RunBuilder::calculate_filtered_packages(
             self.repo_root(),
             &opts,
+            &self.execution.filter_selectors,
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),

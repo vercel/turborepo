@@ -27,6 +27,7 @@ use turborepo_repository::{
 use turborepo_scope::{
     GitChangeDetector, GitRange,
     filter::{FilterResolver, PackageInference, ResolutionError},
+    parse_target_selectors,
 };
 
 /// Native scopes observed in memory: `api` depends on `lib`, `service/v2` is a
@@ -228,7 +229,9 @@ fn filter_by_name_selects_only_the_go_module() {
     let graph = go_graph(&root);
     let resolver = filter_resolver(&graph, &root, HeadChanges(Vec::new()));
 
-    let (selected, _mode) = resolver.resolve(&None, &["lib".to_string()]).unwrap();
+    let (selected, _mode) = resolver
+        .resolve(&None, &parse_target_selectors(["lib"]).unwrap())
+        .unwrap();
 
     assert_eq!(
         names(selected),
@@ -244,7 +247,7 @@ fn filter_by_directory_selects_colocated_scopes() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(Vec::new()));
 
     let (selected, _mode) = resolver
-        .resolve(&None, &["./packages/lib".to_string()])
+        .resolve(&None, &parse_target_selectors(["./packages/lib"]).unwrap())
         .unwrap();
 
     assert_eq!(
