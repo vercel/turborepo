@@ -658,3 +658,47 @@ fn test_global_input_exclusion_keeps_root_dependency_affectedness() {
          packages/tools/**: {items:?}"
     );
 }
+
+/// `affectedUsingTaskInputs` alone does not turn a plain Git-range filter into
+/// task-input selection, so package-level filtering still treats
+/// `global.inputs` as affecting every package's hash.
+#[test]
+fn test_git_range_filter_keeps_global_inputs_without_filter_using_tasks() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_fixture(
+        tempdir.path(),
+        r#"{
+  "futureFlags": {
+    "globalConfiguration": true,
+    "affectedUsingTaskInputs": true
+  },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}"#,
+    );
+    let base = head_sha(tempdir.path());
+
+    fs::write(tempdir.path().join("config.txt"), "changed value").unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(
+        tempdir.path(),
+        &["commit", "-m", "change global input", "--quiet"],
+    );
+
+    let filtered = dry_run_task_ids(
+        tempdir.path(),
+        &["build", &format!("--filter=[{base}]"), "--dry=json"],
+        &[],
+    );
+    assert!(
+        filtered.contains("app-a#build") && filtered.contains("app-b#build"),
+        "Git-range filtering stays package-level, so app-b#build remains affected by config.txt: \
+         {filtered:?}"
+    );
+}
