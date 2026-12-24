@@ -356,7 +356,7 @@ impl Workspace {
     pub async fn packages_from_lockfile(&self) -> Result<Vec<String>, napi::Error> {
         let graph = self.graph()?;
         let identities = graph.javascript_external_package_identities();
-        if identities.is_empty() && graph.lockfile().is_none() {
+        if identities.is_empty() && graph.javascript().lockfile().is_none() {
             return Err(napi::Error::from_reason("No lockfile found"));
         }
 
@@ -396,6 +396,7 @@ impl Workspace {
         };
 
         let lockfile_version = graph
+            .javascript()
             .lockfile()
             .and_then(|lockfile| lockfile.format_version());
         let metadata = || LockfilePackagesMetadata {
@@ -414,6 +415,7 @@ impl Workspace {
                     match split_identity(identity.display_name()) {
                         Some((name, version)) => {
                             let source = graph
+                                .javascript()
                                 .lockfile()
                                 .map(|lockfile| {
                                     lockfile.package_source(&ResolvedPackage {
