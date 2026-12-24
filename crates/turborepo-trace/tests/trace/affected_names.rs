@@ -190,6 +190,48 @@ fn resolving_jest_does_not_load_manifest_strings_into_every_test() {
 }
 
 #[test]
+fn an_oversized_manifest_keeps_its_runtime_reader_selected_without_rust_tests() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        &format!(
+            r#"{{"name":"demo","padding":"{}","file":"data/input.txt"}}"#,
+            "x".repeat(300_000)
+        ),
+    );
+    write(
+        r,
+        "jest.config.js",
+        r#"module.exports = { transform: { '\\.tsx?$': ['ts-jest', { isolatedModules: true }] } };"#,
+    );
+    write(r, "data/input.txt", "example");
+    write(
+        r,
+        "reader.ts",
+        r#"export interface T { name: string }
+const pkg = require('./package.json');
+function read(p: string) { return require('fs').readFileSync(p); }
+export const data = read(pkg.file);"#,
+    );
+    write(
+        r,
+        "read.test.ts",
+        "import { data } from './reader'; test('data', () => expect(data).toBeDefined());",
+    );
+    write(
+        r,
+        "other.test.ts",
+        "import type { T } from './reader'; test('unrelated', () => {});",
+    );
+    assert_eq!(
+        affected(r, &["--changed", "data/input.txt"]),
+        ["read.test.ts"]
+    );
+}
+
+#[test]
 fn an_unrelated_change_selects_no_reader() {
     let d = repo();
     let r = d.path();

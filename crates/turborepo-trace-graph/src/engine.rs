@@ -414,7 +414,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
         q: &mut Vec<u32>,
         stop: impl FnMut(NodeId) -> bool,
     ) -> Option<NodeId> {
-        self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop, false)
+        self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop, false, &[])
     }
 
     /// [`Engine::bfs_parents`] over the edges `filter` accepts.
@@ -437,10 +437,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
         q: &mut Vec<u32>,
         mut stop: impl FnMut(NodeId) -> bool,
         own_tests: bool,
+        test_seeds: &[NodeId],
     ) -> Option<NodeId> {
         let all = filter.is_all();
         // The sources of test-only edges, with the node each was reached from.
-        let mut own: Vec<(u32, u32)> = Vec::new();
+        let mut own: Vec<(u32, u32)> = test_seeds.iter().map(|s| (s.0, s.0)).collect();
         for s in seeds {
             if parent[s.index()] == NONE {
                 parent[s.index()] = s.0;
@@ -499,6 +500,55 @@ impl<'g, G: GraphView> Engine<'g, G> {
             }
         }
         None
+    }
+
+    /// Paths from uncertain inputs to the entries they can reach. Use the same
+    /// test-only propagation as `affected`, including when the initial read
+    /// itself was inside `#[cfg(test)]`.
+    pub fn uncertainty_paths(
+        &self,
+        sites: &[NodeId],
+        test_sites: &[NodeId],
+        entries: &NodeSet,
+        task_mode: bool,
+        runtime_only: bool,
+    ) -> Vec<Vec<NodeId>> {
+        let mut parent = self.take_parents();
+        let mut q = self.take_queue();
+        let (ordinary, own) = if task_mode {
+            (test_sites, &[][..])
+        } else {
+            (&[][..], test_sites)
+        };
+        let mut filter = self.opts.traversal.for_uncertainty();
+        if task_mode {
+            filter = crate::taskmode::filter(filter);
+        }
+        if runtime_only {
+            filter = filter.without_flags(RefFlags::TYPE_ONLY);
+        }
+        self.bfs_parents_with(
+            self.reverse(),
+            filter,
+            sites.iter().chain(ordinary).copied(),
+            &mut parent,
+            &mut q,
+            |_| false,
+            !task_mode,
+            own,
+        );
+        let paths = entries
+            .iter()
+            .filter(|n| parent[n.index()] != NONE)
+            .map(|n| {
+                let mut path = Self::chain(&parent, n);
+                path.reverse();
+                path
+            })
+            .collect();
+        self.put_parents(parent, &q);
+        self.put_queue(q);
+        paths
     }
 
     fn chain(parent: &[u32], mut n: NodeId) -> Vec<NodeId> {
@@ -1001,6 +1051,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             &mut q,
             |_| false,
             own_tests,
+            &[],
         );
         let reached_count = q.len();
         let cause_of: HashMap<u32, &Cause> = seeds.iter().map(|(n, c)| (n.0, c)).collect();
@@ -1103,6 +1154,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     &mut q,
                     |_| false,
                     own_tests,
+                    &[],
                 );
                 for &n in &q {
                     let n = NodeId(n);
