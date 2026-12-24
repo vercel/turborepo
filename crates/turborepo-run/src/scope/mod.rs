@@ -24,16 +24,24 @@ pub fn change_detector<'a>(
     root_turbo_json: &'a TurboJson,
     repo_files: &RepoFiles,
 ) -> Result<ScopeChangeDetector<'a>, ResolutionError> {
-    // With `globalConfiguration`, `global.inputs` are task inputs, so they must
-    // not map a change to `All(GlobalDepsChanged)` here: that early return
-    // skips lockfile resolution, and tasks that exclude the global input still
-    // need their resolved dependency changes.
-    let global_deps = opts.global_deps.iter().map(String::as_str).chain(
-        root_turbo_json
-            .global_deps_for_hash()
-            .iter()
-            .map(String::as_str),
-    );
+    // With `globalConfiguration`, `global.inputs` are task inputs when task-level
+    // affectedness is active, so they must not map a change to
+    // `All(GlobalDepsChanged)` here: that early return skips lockfile and
+    // root-dependency resolution, and tasks that exclude the global input still
+    // need those changes. Without the task-level flags, package-level affected
+    // detection keeps its legacy all-packages behavior for global inputs.
+    let task_level_inputs = root_turbo_json.future_flags.affected_using_task_inputs
+        || root_turbo_json.future_flags.filter_using_tasks;
+    let root_global_deps = if task_level_inputs {
+        root_turbo_json.global_deps_for_hash()
+    } else {
+        root_turbo_json.global_deps.as_slice()
+    };
+    let global_deps = opts
+        .global_deps
+        .iter()
+        .map(String::as_str)
+        .chain(root_global_deps.iter().map(String::as_str));
     ScopeChangeDetector::new(
         turbo_root,
         scm,
