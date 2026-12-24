@@ -930,8 +930,7 @@ describe("defineTurboJsonTransform", () => {
         }),
         "turbo.json": rootBefore,
         "packages/broken/package.json": JSON.stringify({ name: "broken" }),
-        "packages/broken/turbo.json":
-          '{ "extends": ["//"], "pipeline": [ }'
+        "packages/broken/turbo.json": '{ "extends": ["//"], "pipeline": [ }'
       });
 
       const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
