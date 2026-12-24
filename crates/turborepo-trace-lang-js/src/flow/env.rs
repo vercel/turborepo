@@ -888,8 +888,8 @@ impl CallAlts {
 /// Collects assignment facts.
 struct Sets {
     facts: Vec<EnvFact>,
-    /// `(name, value)` already recorded.
-    seen: HashSet<(String, EnvValue)>,
+    /// A candidate call must not hide an explicit assignment of the same value.
+    seen: HashSet<(String, EnvValue, bool)>,
     count: usize,
     evals: usize,
     start_steps: u64,
@@ -918,7 +918,7 @@ impl Sets {
             alts: vec![EnvAlt::Unknown("too many assignments in one file".into())],
             calls: Vec::new(),
         };
-        if !self.seen.insert((name.to_owned(), value.clone())) {
+        if !self.seen.insert((name.to_owned(), value.clone(), false)) {
             return;
         }
         self.count += 1;
@@ -926,6 +926,7 @@ impl Sets {
             name: name.to_owned(),
             line: at,
             value,
+            candidate: false,
             at: expr.map(|s| [s.start, s.end]),
         });
     }
@@ -939,6 +940,7 @@ impl Sets {
         at: u32,
         alts: Vec<EnvAlt>,
         expr: Option<Span>,
+        candidate: bool,
     ) {
         if alts.is_empty() {
             return;
@@ -951,7 +953,10 @@ impl Sets {
         } else {
             state.finish(alts)
         };
-        if !self.seen.insert((name.to_owned(), value.clone())) {
+        if !self
+            .seen
+            .insert((name.to_owned(), value.clone(), candidate))
+        {
             return;
         }
         self.count += 1;
@@ -961,6 +966,7 @@ impl Sets {
             // The byte offset; `collect` turns it into a line.
             line: at,
             value,
+            candidate,
             at: expr.filter(|_| unknown).map(|s| [s.start, s.end]),
         });
     }
@@ -1056,6 +1062,7 @@ fn collect_call<'a>(engine: &mut Engine<'a, '_>, sets: &mut Sets, c: &'a CallExp
                     c.span.start,
                     vec![EnvAlt::Unknown("too many alternatives".into())],
                     None,
+                    true,
                 );
             }
         }
@@ -1068,7 +1075,7 @@ fn collect_call<'a>(engine: &mut Engine<'a, '_>, sets: &mut Sets, c: &'a CallExp
         }
         let only_at = (!entry.repeated).then_some(entry.first);
         let alts = pool.alts_excluding(only_at);
-        sets.push(&engine.env, entry.name, c.span.start, alts, None);
+        sets.push(&engine.env, entry.name, c.span.start, alts, None, true);
     }
 }
 
@@ -1118,7 +1125,14 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                     }
                     _ => alts.push(EnvAlt::Unknown(engine.text(a.span))),
                 }
-                sets.push(&engine.env, name, a.span.start, alts, Some(a.right.span()));
+                sets.push(
+                    &engine.env,
+                    name,
+                    a.span.start,
+                    alts,
+                    Some(a.right.span()),
+                    false,
+                );
             }
             AstKind::ObjectExpression(o) => {
                 let mut spread = false;
@@ -1152,7 +1166,14 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                     }
                     let mut alts = Vec::new();
                     sets.eval_assigned(engine, &p.value, false, &mut alts);
-                    sets.push(&engine.env, name, p.span.start, alts, Some(p.value.span()));
+                    sets.push(
+                        &engine.env,
+                        name,
+                        p.span.start,
+                        alts,
+                        Some(p.value.span()),
+                        false,
+                    );
                 }
             }
             AstKind::CallExpression(c) => collect_call(engine, &mut sets, c),
@@ -1162,7 +1183,14 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                     continue;
                 }
                 for (name, value, _) in command_assignments(v) {
-                    sets.push(&engine.env, name, s.span.start, shell_value(value), None);
+                    sets.push(
+                        &engine.env,
+                        name,
+                        s.span.start,
+                        shell_value(value),
+                        None,
+                        false,
+                    );
                 }
             }
             AstKind::TemplateLiteral(t) => {
@@ -1194,7 +1222,7 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                             (true, None) => {}
                             (false, _) => alts = shell_value(value),
                         }
-                        sets.push(&engine.env, name, t.span.start, alts, None);
+                        sets.push(&engine.env, name, t.span.start, alts, None, false);
                     }
                 }
             }

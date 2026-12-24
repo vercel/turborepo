@@ -95,7 +95,7 @@ pub mod affected {
         /// that are covered or ignored by default: JS/TS imports that
         /// don't resolve (covered by the paths their resolution
         /// probed), committed generated files, file reads whose path comes from
-        /// the environment or the command line, and code evaluation
+        /// the command line, and code evaluation
         /// (--strict-eval).
         #[usage(long)]
         pub strict: bool,

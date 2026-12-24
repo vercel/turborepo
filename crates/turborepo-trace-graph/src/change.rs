@@ -285,8 +285,7 @@ pub struct AffectedOptions {
     pub counted_kinds: u32,
     /// Count every record of a counted kind as open (`--strict`): unresolved
     /// specifiers, generated files, and reads of paths that come from the
-    /// environment or the command
-    /// line. See [`AffectedOptions::disposition`].
+    /// command line. See [`AffectedOptions::disposition`].
     pub strict: bool,
     /// The graph may reflect the state *after* the change (it was refreshed
     /// from the working tree), not only the state before it. By default the
@@ -498,7 +497,8 @@ impl AffectedOptions {
     /// | `unresolved_specifier` of a reference in a shell file | [`Disposition::Probed`] | the script names a literal path that is not in the tree (a build output, a file made at run time): only a file appearing at the path its resolution probed can make it resolve. A path with a part the shell computes is a `computed_specifier` and stays open, and so does a path a `source` takes relative to the working directory (origin `cwd`): the file may be where the script is started |
     /// | `eval_like` | [`Disposition::Ignored`] | `--strict-eval` counts it |
     /// | `generated_file` | [`Disposition::Ignored`] | the committed file is what runs; its generator's inputs matter only when a task regenerates it |
-    /// | a *read* (not a module load) whose path comes from the environment or the command line | [`Disposition::Ignored`] | the path is an input from outside the repository |
+    /// | an unresolved `env_dependent` read in JS/TS | [`Disposition::Open`] | an external variable can name a repository file |
+    /// | other reads from the environment or command line | [`Disposition::Ignored`] | assumed external |
     /// | with [`named`](AffectedOptions::named): a *read* in a JS/TS, Go or Rust file whose path is computed (`computed_specifier`), depends on the working directory (`cwd_dependent`) or is a pattern too broad to expand (`pattern_too_broad`) | [`Disposition::Named`] | a change to a path that the code loaded with it names selects the entry ([`crate::names`]) |
     /// | with [`loads_declared`](AffectedOptions::loads_declared): any other *module load* in a JS/TS file whose target is not known | [`Disposition::Declared`] | a change that affects a package the load can reach (its file's package or the entry's, and what they declare) selects the entries that reach it ([`crate::loads`]) |
     /// | anything else of a counted kind | [`Disposition::Open`] | triggers `--on-uncertain` |
@@ -559,6 +559,9 @@ impl AffectedOptions {
                 Disposition::Open
             }
             UncertaintyKind::GeneratedFile => Disposition::Ignored,
+            // The JS environment registry removes the reads it could resolve.
+            // The remaining paths can point inside the repository.
+            UncertaintyKind::EnvDependent if read && lang == Some("js") => Disposition::Open,
             UncertaintyKind::EnvDependent if read => Disposition::Ignored,
             UncertaintyKind::ComputedSpecifier
                 if read && matches!(u.origin, Origin::Env | Origin::Argv) =>
