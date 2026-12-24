@@ -1191,8 +1191,9 @@ impl RunBuilder {
         run_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
 
         // The daemon is no longer used for `turbo run`. It provided no measurable
-        // performance benefit and added IPC overhead. The daemon is still used by
-        // `turbo watch` which connects independently.
+        // performance benefit and added IPC overhead. `turbo watch` does not use it
+        // either, because it watches files in process. The daemon remains for the
+        // language server and the `turbo daemon` commands.
         run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
 
         if self.should_initialize_http_client() {
