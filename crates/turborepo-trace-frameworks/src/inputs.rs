@@ -81,6 +81,9 @@ impl Project {
 /// Inputs shared by every test of a project.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct GlobalInputs {
+    /// The merged Jest config uses a single, isolated ts-jest transform.
+    #[serde(skip)]
+    pub isolated_ts_jest: bool,
     /// Config files read: the config, local helpers it loads, a `package.json`
     /// holding the config. Changing any of them affects every test.
     pub config_files: Vec<PathBuf>,
