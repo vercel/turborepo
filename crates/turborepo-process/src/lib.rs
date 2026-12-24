@@ -529,7 +529,7 @@ mod test {
 
     #[cfg(unix)]
     fn process_exists(pid: libc::pid_t) -> bool {
-        crate::child::handle::is_pid_alive(pid)
+        crate::child::process_scope::is_pid_alive(pid)
     }
 
     #[cfg(unix)]

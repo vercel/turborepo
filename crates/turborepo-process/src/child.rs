@@ -18,6 +18,8 @@
 #[path = "child/io.rs"]
 mod child_io;
 pub(crate) mod handle;
+#[cfg(unix)]
+pub(crate) mod process_scope;
 mod shutdown;
 mod state;
 #[cfg(test)]
@@ -34,7 +36,7 @@ use tokio::sync::watch;
 use tracing::{debug, trace};
 
 #[cfg(unix)]
-use self::handle::{TargetIdentity, process_group_matches_identity, signal_process_group};
+use self::process_scope::{TargetIdentity, process_group_matches_identity, signal_process_group};
 #[cfg(test)]
 use self::test_guard::PtyTestGuard;
 pub use self::{
@@ -125,6 +127,8 @@ impl Child {
             handle: mut child,
             io: ChildIO { stdin, output },
             controller,
+            #[cfg(unix)]
+            target_identity,
             #[cfg(windows)]
             root_identity,
         } = if let Some(size) = pty_size {
@@ -141,8 +145,6 @@ impl Child {
         }?;
 
         let pid = child.pid();
-        #[cfg(unix)]
-        let target_identity = child.target_identity;
 
         let (command_tx, mut command_rx) = ChildCommandChannel::new();
 

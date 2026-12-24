@@ -523,7 +523,7 @@ while true; do sleep 0.2; done
         .wait_for("startup complete", Duration::from_secs(10))
         .await;
     assert!(
-        crate::child::handle::has_live_member_in_process_group(pgid),
+        crate::child::process_scope::has_live_member_in_process_group(pgid),
         "descendants should be alive before shutdown"
     );
 
@@ -538,7 +538,7 @@ while true; do sleep 0.2; done
         "shutdown should be draining the surviving descendants"
     );
     assert!(
-        crate::child::handle::has_live_member_in_process_group(pgid),
+        crate::child::process_scope::has_live_member_in_process_group(pgid),
         "a surviving descendant should remain while draining"
     );
 
@@ -575,13 +575,126 @@ while true; do sleep 0.2; done
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline
-        && crate::child::handle::has_live_member_in_process_group(pgid)
+        && crate::child::process_scope::has_live_member_in_process_group(pgid)
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        !crate::child::handle::has_live_member_in_process_group(pgid),
+        !crate::child::process_scope::has_live_member_in_process_group(pgid),
         "surviving descendants were not terminated"
+    );
+}
+
+/// A Kill or deadline during the descendant drain must terminate the whole
+/// scope, not only the descendants captured in the snapshot. An orphaned
+/// process in the same process group is not a descendant anymore, but the
+/// scope still owns it.
+#[cfg(unix)]
+#[tokio::test]
+#[traced_test]
+async fn test_scope_drain_deadline_kills_whole_process_group() {
+    struct GroupGuard(libc::pid_t);
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    let state = tempfile::TempDir::new().expect("failed to create fixture directory");
+    let script = r#"
+state="$1"
+sh -c '( trap "" HUP INT TERM; while :; do sleep 60; done ) & echo $! > "$1/orphan.pid"' sh "$state"
+while [ ! -e "$state/orphan.pid" ]; do sleep 0.01; done
+( trap '' HUP INT TERM; while :; do sleep 0.2; done ) &
+( trap '' HUP INT TERM; while :; do sleep 0.2; done ) &
+trap 'echo "wrapper exiting"; exit 0' INT
+echo "startup complete"
+while :; do sleep 0.2; done
+"#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script, "sh", state.path().to_str().unwrap()]);
+    cmd.open_stdin();
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_millis(1500))),
+        Some(PtySize::default()),
+    )
+    .unwrap();
+    let pgid = child.pid().expect("child pid") as libc::pid_t;
+    let _guard = GroupGuard(pgid);
+
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader
+        .wait_for("startup complete", Duration::from_secs(10))
+        .await;
+    let orphan_pid: libc::pid_t = std::fs::read_to_string(state.path().join("orphan.pid"))
+        .expect("orphan pid file")
+        .trim()
+        .parse()
+        .expect("orphan pid");
+    assert!(
+        crate::child::process_scope::is_pid_alive(orphan_pid),
+        "orphan should be alive before shutdown"
+    );
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move { shutdown_child.stop().await });
+
+    reader
+        .wait_for("wrapper exiting", Duration::from_secs(5))
+        .await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown should be draining the surviving descendants"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("drain should still reach its deadline")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Killed));
+
+    let output_exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("output drain should finish")
+        .unwrap();
+    assert_eq!(output_exit, Some(ChildExit::Killed));
+
+    let output = reader.snapshot();
+    let startup_pos = output
+        .find("startup complete")
+        .unwrap_or_else(|| panic!("missing startup line in output:\n{output}"));
+    let exiting_pos = output
+        .find("wrapper exiting")
+        .unwrap_or_else(|| panic!("missing wrapper exit line in output:\n{output}"));
+    assert!(
+        startup_pos < exiting_pos,
+        "output arrived out of order:\n{output}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && crate::child::process_scope::is_pid_alive(orphan_pid)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !crate::child::process_scope::is_pid_alive(orphan_pid),
+        "orphaned process group member was not terminated"
+    );
+    assert!(
+        !crate::child::process_scope::has_live_member_in_process_group(pgid),
+        "surviving process group members were not terminated"
     );
 }
 
@@ -1880,7 +1993,7 @@ async fn test_child_is_not_session_leader() {
 fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        crate::child::handle::is_pid_alive(pid as libc::pid_t)
+        crate::child::process_scope::is_pid_alive(pid as libc::pid_t)
     }
     #[cfg(windows)]
     {

@@ -68,8 +68,7 @@ impl ShutdownStyle {
                         return ChildExit::Interrupted;
                     };
 
-                    let pid = pid as libc::pid_t;
-                    child.send_graceful_interrupt(pid);
+                    child.interrupt_process_scope();
                     debug!("waiting for child {}", pid);
 
                     let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
@@ -90,27 +89,9 @@ impl ShutdownStyle {
                     };
 
                     if exit == ChildExit::Interrupted {
-                        if child.send_interrupt_to_remaining_descendants() {
-                            let descendant_exit = child
-                                .wait_for_remaining_descendants_exit(
-                                    deadline,
-                                    command_rx,
-                                    &mut command_rx_open,
-                                )
-                                .await;
-
-                            if descendant_exit != ChildExit::Interrupted {
-                                return descendant_exit;
-                            }
-                        }
-
+                        child.interrupt_scope_survivors();
                         child
-                            .wait_for_process_group_exit(
-                                pid,
-                                deadline,
-                                command_rx,
-                                &mut command_rx_open,
-                            )
+                            .wait_for_process_scope_exit(deadline, command_rx, &mut command_rx_open)
                             .await
                     } else {
                         exit
