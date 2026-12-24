@@ -48,11 +48,11 @@ fn summary(r: &Report) -> String {
 }
 
 fn stale_message(s: &Stale) -> String {
-    let n = match s.entry.count {
+    let n = match s.count {
         1 => String::new(),
         n => format!(" ({n} times)"),
     };
-    format!("{}  {}  {}{n}", s.entry.file, s.entry.rule, s.entry.key)
+    format!("{}  {}  {}{n}", s.file, s.rule, s.key)
 }
 
 /// `text` with its control characters escaped, and with workflow-command
@@ -239,10 +239,10 @@ pub fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
         .iter()
         .map(|s| {
             json!({
-                "rule": s.entry.rule,
-                "file": s.entry.file,
-                "key": s.entry.key,
-                "count": s.entry.count,
+                "rule": s.rule,
+                "file": s.file,
+                "key": s.key,
+                "count": s.count,
                 "severity": s.severity.as_str(),
             })
         })
@@ -321,7 +321,7 @@ pub fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for s in &r.stale {
-        let file = r.baseline.as_deref().unwrap_or(&s.entry.file);
+        let file = r.baseline.as_deref().unwrap_or(&s.file);
         writeln!(
             out,
             "::{} file={},title={}::{}",
@@ -340,10 +340,7 @@ pub fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::{Finding, baseline::Entry},
-        *,
-    };
+    use super::{super::Finding, *};
 
     #[test]
     fn escapes_workflow_commands() {
@@ -382,12 +379,10 @@ mod tests {
             }],
             stale: vec![Stale {
                 severity: Severity::Error,
-                entry: Entry {
-                    rule: "go-working-directory".to_owned(),
-                    file: "::error::stale.go".to_owned(),
-                    key: "pkg".to_owned(),
-                    count: 1,
-                },
+                rule: "go-working-directory".to_owned(),
+                file: "::error::stale.go".to_owned(),
+                key: "pkg".to_owned(),
+                count: 1,
             }],
             baseline: Some("::warning file=x::baseline.json".to_owned()),
             floor: None,

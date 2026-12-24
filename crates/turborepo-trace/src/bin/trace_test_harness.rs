@@ -487,6 +487,7 @@ pub mod lint {
                 exclude: c.exclude,
                 baseline: c.baseline,
                 no_baseline: c.no_baseline,
+                no_config: false,
                 update_baseline: c.update_baseline,
                 format: c.format.into(),
                 list_rules: c.list_rules,

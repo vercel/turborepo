@@ -8,7 +8,8 @@
 //! 1. drops findings in excluded files (`[lint] exclude`, `--exclude`);
 //! 2. applies inline suppressions ([`suppress`]): `// turbo-trace-ignore
 //!    <rule>: <reason>`;
-//! 3. matches the rest against the committed baseline ([`baseline`]);
+//! 3. matches the rest against the committed baseline, when the test harness's
+//!    `lint-harness` feature is on;
 //! 4. prints the report ([`output`]) and fails on a new error-level finding, a
 //!    stale baseline entry of an error-level rule, or an invalid suppression.
 //!
@@ -19,7 +20,9 @@
 //! the severity setting (`[lint.rules]`, `--rule`), excludes, suppressions, the
 //! baseline and the three output formats work on [`Finding`]s.
 
+#[cfg(feature = "lint-harness")]
 mod baseline;
+#[cfg(feature = "lint-harness")]
 mod config;
 mod cwdpaths;
 mod gocwd;
@@ -375,8 +378,14 @@ pub struct Item {
 /// A baseline entry (or part of its count) without a finding.
 #[derive(Clone, Debug)]
 pub struct Stale {
-    /// The entry; `count` is the number of findings that are gone.
-    pub entry: baseline::Entry,
+    /// Rule name.
+    pub rule: String,
+    /// Repo-relative file.
+    pub file: String,
+    /// What the baseline matches ([`Finding::key`]).
+    pub key: String,
+    /// Number of findings that are gone.
+    pub count: usize,
     /// The severity of its rule (`error` for a rule this binary does not know).
     pub severity: Severity,
 }
@@ -440,6 +449,9 @@ pub struct LintCmd {
     pub baseline: Option<PathBuf>,
     /// Ignore the baseline: every finding is new.
     pub no_baseline: bool,
+    /// Ignore `[lint]` in the configuration file: `turbo trace lint` reads
+    /// none, so only the defaults and the command line apply.
+    pub no_config: bool,
     /// Write the baseline from the current findings and exit with 0.
     pub update_baseline: bool,
     /// Output format. `github`: workflow commands that annotate the pull
@@ -463,6 +475,7 @@ impl Default for LintCmd {
             exclude: Default::default(),
             baseline: Default::default(),
             no_baseline: Default::default(),
+            no_config: Default::default(),
             update_baseline: Default::default(),
             format: LintFormat::Text,
             list_rules: Default::default(),
@@ -507,9 +520,15 @@ fn set_severity(
 }
 
 fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
-    let conf = config::load()?;
+    #[cfg(feature = "lint-harness")]
+    let conf = if cmd.no_config {
+        config::Config::default()
+    } else {
+        config::load()?
+    };
     let mut severity: BTreeMap<&'static str, Severity> =
         RULES.iter().map(|r| (r.name, r.default)).collect();
+    #[cfg(feature = "lint-harness")]
     for (name, value) in &conf.rules {
         set_severity(&mut severity, name, value, &conf.source)?;
     }
@@ -522,15 +541,25 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
     let tests = if !cmd.tests.is_empty() {
         cmd.tests.clone()
     } else {
-        conf.tests.clone().unwrap_or_else(|| vec!["all".to_owned()])
+        #[cfg(feature = "lint-harness")]
+        {
+            conf.tests.clone().unwrap_or_else(|| vec!["all".to_owned()])
+        }
+        #[cfg(not(feature = "lint-harness"))]
+        {
+            vec!["all".to_owned()]
+        }
     };
     let mut exclude = Vec::new();
-    for (g, source) in (conf.exclude.iter().map(|g| (g, conf.source.as_str())))
-        .chain(cmd.exclude.iter().map(|g| (g, "--exclude")))
-    {
+    #[cfg(feature = "lint-harness")]
+    let configured = conf.exclude.iter().map(|g| (g, conf.source.as_str()));
+    #[cfg(not(feature = "lint-harness"))]
+    let configured = std::iter::empty::<(&String, &str)>();
+    for (g, source) in configured.chain(cmd.exclude.iter().map(|g| (g, "--exclude"))) {
         let g = g.trim_start_matches("./");
         exclude.push(Glob::new(g).map_err(|e| anyhow!("{source}: exclude `{g}`: {e}"))?);
     }
+    #[cfg(feature = "lint-harness")]
     let baseline = if cmd.no_baseline {
         None
     } else if let Some(p) = &cmd.baseline {
@@ -544,6 +573,12 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
             .clone()
             .unwrap_or_else(|| baseline::DEFAULT_FILE.to_owned());
         Some((root.join(&name), name))
+    };
+    #[cfg(not(feature = "lint-harness"))]
+    let baseline = {
+        // `turbo trace lint` reads no baseline file and no configuration file.
+        let _ = root;
+        None
     };
     Ok(Settings {
         severity,
@@ -638,6 +673,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
             finding: f,
         });
     }
+    #[cfg(feature = "lint-harness")]
     let open_keys = |items: &[Item]| -> Vec<baseline::Key> {
         items
             .iter()
@@ -646,6 +682,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
             .collect()
     };
 
+    #[cfg(feature = "lint-harness")]
     if cmd.update_baseline {
         let Some((path, name)) = set.baseline.as_ref() else {
             bail!("--update-baseline cannot be combined with --no-baseline");
@@ -670,29 +707,40 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let mut stale = Vec::new();
-    if let Some((path, _)) = &set.baseline {
-        let b = baseline::Baseline::load(path)?;
-        // Entries of rules that did not run and of excluded files are not judged: the
-        // check did not look there.
-        let in_scope = |e: &baseline::Entry| {
-            rule(&e.rule).is_none_or(|r| set.severity[r.name] != Severity::Off)
-                && !set.exclude.iter().any(|g| g.matches(&e.file))
-        };
-        let m = b.matches(&open_keys(&items), &in_scope);
-        let mut hit = m.baselined.into_iter();
-        for i in items.iter_mut().filter(|i| i.status == Status::New) {
-            if hit.next().expect("one answer per open finding") {
-                i.status = Status::Baselined;
+    #[cfg(feature = "lint-harness")]
+    let stale = {
+        let mut stale = Vec::new();
+        if let Some((path, _)) = &set.baseline {
+            let b = baseline::Baseline::load(path)?;
+            // Entries of rules that did not run and of excluded files are not judged: the
+            // check did not look there.
+            let in_scope = |e: &baseline::Entry| {
+                rule(&e.rule).is_none_or(|r| set.severity[r.name] != Severity::Off)
+                    && !set.exclude.iter().any(|g| g.matches(&e.file))
+            };
+            let m = b.matches(&open_keys(&items), &in_scope);
+            let mut hit = m.baselined.into_iter();
+            for i in items.iter_mut().filter(|i| i.status == Status::New) {
+                if hit.next().expect("one answer per open finding") {
+                    i.status = Status::Baselined;
+                }
             }
+            stale = m
+                .stale
+                .into_iter()
+                .map(|entry| Stale {
+                    severity: rule(&entry.rule).map_or(Severity::Error, |r| set.severity[r.name]),
+                    rule: entry.rule,
+                    file: entry.file,
+                    key: entry.key,
+                    count: entry.count,
+                })
+                .collect();
         }
-        stale = (m.stale.into_iter())
-            .map(|entry| Stale {
-                severity: rule(&entry.rule).map_or(Severity::Error, |r| set.severity[r.name]),
-                entry,
-            })
-            .collect();
-    }
+        stale
+    };
+    #[cfg(not(feature = "lint-harness"))]
+    let stale: Vec<Stale> = Vec::new();
     // Problems with the suppression comments themselves: never suppressed or
     // baselined.
     for f in sup.meta {
