@@ -33,9 +33,7 @@ which = { workspace = true }
 
 [target."cfg(windows)".dependencies]
 clipboard-win = { version = "5.3.1" }
-windows-sys = { workspace = true, features = [
-  "Win32_System_Console",
-] }
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 serial_test = { workspace = true }
