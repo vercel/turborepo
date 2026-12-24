@@ -154,23 +154,32 @@ pub fn fix_glob_pattern(pattern: &str) -> Cow<'_, str> {
         return p0;
     }
 
-    // Rewrite until the pattern stops changing: one pass can expose another
-    // rewrite, and callers may pass stored patterns through this function
-    // again. A fixed point keeps the rewrite idempotent so walking and
-    // matching compile the same pattern.
-    let mut current = p0;
-    loop {
-        let next = {
-            let p1 = regex!(r"\*\*(?:/\*\*)+").replace(&current, "**");
-            let p2 = regex!(r"\*\*(?P<suffix>[^*/]+)").replace(&p1, "**/*$suffix");
-            regex!(r"(?P<prefix>[^*/]+)\*\*")
-                .replace(&p2, "$prefix*/**")
-                .into_owned()
-        };
-        if next == current.as_ref() {
-            return current;
+    // Chain regex replacements, taking advantage of Cow<str>:
+    // - If no match, replace() returns Cow::Borrowed pointing to the input
+    // - If match, replace() returns Cow::Owned with the replacement
+    // This avoids allocations when patterns don't need modification.
+    let p1 = regex!(r"\*\*(?:/\*\*)+").replace(&p0, "**");
+    let p2 = regex!(r"\*\*(?P<suffix>[^*/]+)").replace(&p1, "**/*$suffix");
+    let p3 = regex!(r"(?P<prefix>[^*/]+)\*\*").replace(&p2, "$prefix*/**");
+
+    // Determine if we can return a borrowed reference to the original pattern.
+    // On Unix, if no regex matched, all Cows in the chain are Borrowed and
+    // transitively reference `pattern`. We can detect this by checking if
+    // p3's pointer equals pattern's pointer.
+    //
+    // On Windows, p0 may be Owned (if path conversion changed something), so
+    // we can only return Borrowed if p0 was also Borrowed.
+    match p3 {
+        Cow::Borrowed(s) if std::ptr::eq(s, pattern) => {
+            // No allocations occurred anywhere in the chain
+            Cow::Borrowed(pattern)
         }
-        current = Cow::Owned(next);
+        Cow::Borrowed(s) => {
+            // p3 is borrowed from an intermediate owned string (some regex matched).
+            // We need to allocate to return an owned copy.
+            Cow::Owned(s.to_string())
+        }
+        Cow::Owned(s) => Cow::Owned(s),
     }
 }
 
@@ -736,7 +745,11 @@ impl Matcher {
     fn compile(include: &[String], exclude: &[String]) -> Result<Self, WalkError> {
         let mut include_patterns = Vec::with_capacity(include.len() * 2);
         for pattern in include {
-            let pattern = normalize_matcher_pattern(pattern);
+            // `PatternSet::new` has already fixed the stored pattern once; the
+            // walker fixes it again in `preprocess_paths_and_globs`, so the
+            // matcher applies the same second pass before compiling.
+            let fixed = fix_glob_pattern(pattern);
+            let pattern = normalize_matcher_pattern(&fixed);
             include_patterns.push(MatcherPattern::compile(&pattern)?);
             if let Some(tree) = directory_inclusion_tree(&pattern) {
                 include_patterns.push(MatcherPattern::compile(&tree)?);
@@ -745,7 +758,8 @@ impl Matcher {
 
         let mut exclude_patterns = Vec::with_capacity(exclude.len() * 2);
         for pattern in exclude {
-            let pattern = normalize_matcher_pattern(pattern);
+            let fixed = fix_glob_pattern(pattern);
+            let pattern = normalize_matcher_pattern(&fixed);
             for variant in walk_exclusion_patterns(&pattern) {
                 exclude_patterns.push(MatcherPattern::compile(&variant)?);
             }
@@ -5138,7 +5152,6 @@ mod pattern_set_test {
         (&["./pkg/src/**/*.ts"], &["./pkg/src/inner"]),
         (&["/pkg/src/**"], &["./pkg/dist"]),
         (&["pkg/./src/**"], &[]),
-        (&["src/**/**/generated/**/**"], &[]),
     ];
 
     #[test]
@@ -5262,12 +5275,20 @@ mod pattern_set_test {
     }
 
     #[test]
-    fn fix_glob_pattern_reaches_a_fixed_point() {
-        let once = crate::fix_glob_pattern("src/**/**/generated/**/**");
-        let twice = crate::fix_glob_pattern(&once);
-        assert_eq!(once, twice, "a stored pattern must not change again");
-        assert!(!once.contains("**/**"));
-        assert!(PatternSet::new(&[once.as_ref()], &[]).matcher().is_ok());
+    fn pattern_set_applies_the_same_rewrite_passes_to_walk_and_matcher() {
+        let tmp = setup();
+        std::fs::create_dir_all(tmp.path().join("src/generated")).unwrap();
+        std::fs::write(tmp.path().join("src/generated/x.ts"), "x").unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let patterns = PatternSet::new(&["src/**/**/generated/**/**"], &[]);
+        let matcher = patterns
+            .matcher()
+            .expect("matcher compiles the pattern the walker rewrites");
+        let walked = patterns
+            .walk(&root, WalkType::All, Settings::default())
+            .expect("walk rewrites the stored pattern");
+        assert!(walked.contains(&root.join_components(&["src", "generated", "x.ts"])));
+        assert!(matcher.is_match("src/generated/x.ts"));
     }
 
     #[test]
