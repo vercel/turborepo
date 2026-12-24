@@ -10,7 +10,7 @@ use std::{
     io::Write,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -33,42 +33,35 @@ use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageGraph, PackageGraphNodeKind, PackageName, PackageNode},
 };
+use turborepo_scm::{GitCli, IgnoreSnapshot};
 use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
 
 use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
 
-fn gitignore_walk(root: &Path) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .ignore(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(true)
-        .parents(true)
-        .require_git(false)
-        .follow_links(false);
-    builder
+fn load_ignore_snapshot(
+    root: &AbsoluteSystemPath,
+) -> Result<(AbsoluteSystemPathBuf, Arc<IgnoreSnapshot>), Error> {
+    let root = root.to_realpath()?;
+    let git = GitCli::new(root.as_std_path()).ok();
+    let snapshot = IgnoreSnapshot::load(git.as_ref(), root.as_std_path());
+    Ok((root, Arc::new(snapshot)))
 }
 
+fn gitignore_check(
+    root: AbsoluteSystemPathBuf,
+    snapshot: Arc<IgnoreSnapshot>,
+) -> impl Fn(&Path) -> bool + Sync {
+    // The resolver returns canonical paths, including for cross-package aliases.
+    move |path: &Path| path.starts_with(root.as_std_path()) && snapshot.is_ignored_path(path, false)
+}
+
+#[cfg(test)]
 fn declaration_gitignore(
     root: &AbsoluteSystemPath,
 ) -> Result<impl Fn(&Path) -> bool + Sync, Error> {
-    // The resolver returns canonical paths, including for cross-package aliases.
-    let root = root.to_realpath()?;
-    let matchers = OnceLock::new();
-    Ok(move |path: &Path| {
-        let Ok(relative) = path.strip_prefix(root.as_std_path()) else {
-            return false;
-        };
-        matchers
-            .get_or_init(|| Mutex::new(gitignore_walk(root.as_std_path()).build_matchers()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter_mut()
-            .any(|matcher| matcher.matched(relative, false).is_ignore())
-    })
+    let (root, snapshot) = load_ignore_snapshot(root)?;
+    Ok(gitignore_check(root, snapshot))
 }
 
 #[derive(Clone)]
@@ -725,7 +718,8 @@ impl BoundariesChecker {
             .map(|scope| (scope.name, scope.name_source, scope.directory))
             .collect();
 
-        let is_gitignored = declaration_gitignore(ctx.repo_root)?;
+        let (repo_root, ignore_snapshot) = load_ignore_snapshot(ctx.repo_root)?;
+        let is_gitignored = gitignore_check(repo_root, ignore_snapshot.clone());
         let progress = if show_progress {
             turborepo_stdio::stdoutln!("Checking packages...");
             ProgressBar::new(packages_to_check.len() as u64)
@@ -752,6 +746,7 @@ impl BoundariesChecker {
                             package_directory,
                             &rules_map,
                             &is_gitignored,
+                            ignore_snapshot.as_ref(),
                             &global_implicit_dependencies,
                             &workspace_packages,
                         );
@@ -795,6 +790,7 @@ impl BoundariesChecker {
         package_directory: &turbopath::AnchoredSystemPath,
         tag_rules: &Option<ProcessedRulesMap>,
         is_gitignored: &(dyn Fn(&Path) -> bool + Sync),
+        ignore_snapshot: &IgnoreSnapshot,
         global_implicit_dependencies: &HashMap<String, Spanned<()>>,
         workspace_packages: &HashSet<PackageName>,
     ) -> Result<BoundariesResult, Error>
@@ -811,6 +807,7 @@ impl BoundariesChecker {
             package_name,
             package_directory,
             is_gitignored,
+            ignore_snapshot,
             &implicit_dependencies,
             global_implicit_dependencies,
             workspace_packages,
@@ -835,11 +832,13 @@ impl BoundariesChecker {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_package_files<G, T>(
         ctx: &BoundariesContext<'_, G, T>,
         package_name: &PackageName,
         package_directory: &turbopath::AnchoredSystemPath,
         is_gitignored: &(dyn Fn(&Path) -> bool + Sync),
+        ignore_snapshot: &IgnoreSnapshot,
         implicit_dependencies: &HashMap<String, Spanned<()>>,
         global_implicit_dependencies: &HashMap<String, Spanned<()>>,
         workspace_packages: &HashSet<PackageName>,
@@ -885,7 +884,8 @@ impl BoundariesChecker {
         };
 
         if !files.is_empty() {
-            let unignored_files = gitignore_walk(package_root.as_std_path())
+            let unignored_files = ignore_snapshot
+                .walk(package_root.as_std_path())
                 .build()
                 .filter_map(|entry| match entry {
                     Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
