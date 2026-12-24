@@ -31,7 +31,7 @@ use chrono::{DateTime, Local};
 use itertools::Itertools;
 use shared_child::SharedChild;
 use tokio::{pin, select, task::JoinHandle};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{Instrument, debug, error, info, instrument, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::APIAuth;
 
@@ -840,17 +840,21 @@ impl Run {
             && tui::terminal_big_enough()?)
     }
 
-    pub fn start_ui(self: &Arc<Self>, terminal_sink: Arc<TerminalSink>) -> UIResult<UISender> {
+    pub async fn start_ui(
+        self: &Arc<Self>,
+        terminal_sink: Arc<TerminalSink>,
+    ) -> UIResult<UISender> {
         match self.execution.opts.run_opts.ui_mode {
             UIMode::Tui => self
                 .start_terminal_ui(terminal_sink)
+                .await
                 .map(|res| res.map(|(sender, handle)| (UISender::Tui(sender), handle))),
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
     }
 
     #[allow(clippy::type_complexity)]
-    fn start_terminal_ui(&self, terminal_sink: Arc<TerminalSink>) -> TuiResult {
+    async fn start_terminal_ui(&self, terminal_sink: Arc<TerminalSink>) -> TuiResult {
         if !self.should_start_ui()? {
             return Ok(None);
         }
@@ -879,6 +883,19 @@ impl Run {
             Some(interrupt),
             terminal_sink,
         )?;
+
+        // The terminal UI owns the pane size, so every task's pseudoterminal
+        // starts at it. Reading it here keeps the size in one place instead of
+        // asking the UI again from the code that visits the graph.
+        if let Some(pane_size) = sender
+            .pane_size()
+            .instrument(tracing::debug_span!("configure_pane_size"))
+            .await
+        {
+            self.services
+                .processes
+                .set_pty_size(pane_size.rows, pane_size.cols);
+        }
 
         // The TUI thread owns the `ScreenGuard` on `terminal_sink`, so normal
         // shutdown, render errors, and panics all drop the guard and restore
@@ -1287,7 +1304,6 @@ impl Run {
                 // hash error semantics are unchanged from when `Run`
                 // construction waited.
                 let repo_index_arc = {
-                    use tracing::Instrument;
                     self.services
                         .repo_index
                         .get()
@@ -1536,7 +1552,6 @@ impl Run {
             repo_index,
             hash_inputs.task_env.clone(),
             &hash_inputs.global.env,
-            ui_sender,
             is_watch,
             self.execution.micro_frontend_configs.as_ref(),
             hash_inputs.external_deps_hashes.clone(),

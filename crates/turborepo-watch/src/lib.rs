@@ -146,6 +146,17 @@ fn managed_identity(selection: Option<&Arc<run::ManagedRun>>) -> Option<&str> {
     selection.map(|tools| tools.snapshot().fingerprint())
 }
 
+/// Announce a change to the run's task list to every sink.
+///
+/// The terminal UI draws the list from the same event every other sink
+/// receives, so watch mode needs no channel of its own. A logger without sinks
+/// has nothing to tell.
+fn announce_task_list(event: turborepo_log::TaskEvent) {
+    if let Some(logger) = turborepo_log::global_logger() {
+        logger.task_event(&event);
+    }
+}
+
 pub struct WatchClient {
     run: Arc<Run>,
     select_managed: ManagedSelector,
@@ -592,7 +603,7 @@ impl WatchClient {
         // and flushes on connect().
         run.emit_run_prelude_logs();
 
-        let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone())?.unzip();
+        let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone()).await?.unzip();
 
         if let Some(UISender::Tui(ref tui_sender)) = ui_sender {
             sinks.tui.connect(tui_sender.clone());
@@ -1057,11 +1068,7 @@ impl WatchClient {
                     });
                 }
 
-                if let Some(sender) = &self.ui_sender
-                    && let Err(err) = sender.restart_tasks(task_names)
-                {
-                    tracing::warn!("failed to notify UI of restarted tasks: {err}");
-                }
+                announce_task_list(turborepo_log::TaskEvent::Restarted { tasks: task_names });
 
                 let ui_sender = self.ui_sender.clone();
                 Ok(RunHandle {
@@ -1098,15 +1105,11 @@ impl WatchClient {
 
                 self.watched_packages = self.run.get_relevant_packages();
 
-                if let Some(sender) = &self.ui_sender {
-                    let task_names = self
-                        .run
-                        .engine()
-                        .tasks_with_command(self.run.pkg_dep_graph());
-                    if let Err(err) = sender.update_tasks(task_names) {
-                        tracing::warn!("failed to notify UI of updated tasks: {err}");
-                    }
-                }
+                let task_names = self
+                    .run
+                    .engine()
+                    .tasks_with_command(self.run.pkg_dep_graph());
+                announce_task_list(turborepo_log::TaskEvent::Planned { tasks: task_names });
 
                 let ui_sender = self.ui_sender.clone();
                 let run = self.run.clone();
