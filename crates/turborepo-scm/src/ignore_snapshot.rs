@@ -112,6 +112,7 @@ impl IgnoreSnapshot {
         // walk starts from and the paths checked against the snapshot have to
         // agree on how they spell a directory.
         let root = normalize_path(root);
+        let logical_walk_root = walk_root.to_path_buf();
         let walk_root = normalize_path(walk_root);
         let (worktree_root, info_exclude_path, global_exclude_path) = match git {
             Some(git) => {
@@ -160,6 +161,15 @@ impl IgnoreSnapshot {
             snapshot.add_gitignore(&directory.join(".gitignore"), &mut loaded);
         }
         snapshot.add_nested_gitignores(&walk_root, &mut loaded);
+        if logical_walk_root != walk_root {
+            // A symlinked package root still walks with its logical path, so
+            // load the rules scoped to that path's ancestors and subtree as
+            // well as the physical target's.
+            for directory in directories_between(&worktree_root, &logical_walk_root) {
+                snapshot.add_gitignore(&directory.join(".gitignore"), &mut loaded);
+            }
+            snapshot.add_nested_gitignores(&logical_walk_root, &mut loaded);
+        }
         snapshot
     }
 
@@ -675,24 +685,25 @@ fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
                     directory.join(line)
                 };
                 let git_dir = normalize_path(&git_dir);
-                let common_dir = fs::read_to_string(git_dir.join("commondir"))
-                    .ok()
-                    .and_then(|contents| {
-                        contents
-                            .lines()
-                            .next()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(|line| {
-                                if Path::new(line).is_absolute() {
-                                    PathBuf::from(line)
-                                } else {
-                                    git_dir.join(line)
-                                }
-                            })
-                    })
-                    .map(|path| normalize_path(&path))
-                    .unwrap_or(git_dir);
+                let common_dir =
+                    read_regular_file_bounded(git_dir.join("commondir"), MAX_CONFIG_FILE_BYTES)
+                        .ok()
+                        .and_then(|contents| {
+                            contents
+                                .lines()
+                                .next()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(|line| {
+                                    if Path::new(line).is_absolute() {
+                                        PathBuf::from(line)
+                                    } else {
+                                        git_dir.join(line)
+                                    }
+                                })
+                        })
+                        .map(|path| normalize_path(&path))
+                        .unwrap_or(git_dir);
                 return Some((normalize_path(directory), common_dir));
             }
             _ => {}
