@@ -27,6 +27,16 @@ pub enum CargoTests {
     Integration(BTreeSet<String>),
 }
 
+/// Test targets and the package features Cargo enabled for them in the
+/// workspace.
+#[derive(Debug, Default)]
+pub struct CargoSelection {
+    /// Tests selected by package name.
+    pub packages: BTreeMap<String, CargoTests>,
+    /// Non-default features, qualified by package for Cargo's `--features`.
+    pub features: BTreeSet<String>,
+}
+
 /// `None` leaves the inferred `cargo test --workspace --locked` unchanged.
 /// Join Cargo's opaque package IDs to the workspace's existing metadata.
 pub fn affected_cargo_packages(
@@ -35,7 +45,7 @@ pub fn affected_cargo_packages(
     base: Option<String>,
     head: Option<String>,
     probe_env: &ProbeEnv,
-) -> Result<Option<BTreeMap<String, CargoTests>>, Error> {
+) -> Result<Option<CargoSelection>, Error> {
     if !cfg!(windows) {
         supported()?;
     }
@@ -84,7 +94,23 @@ pub fn affected_cargo_packages(
             selected.insert(name, CargoTests::Package);
         }
     }
-    Ok(Some(selected))
+    // Excluding a workspace member can silently remove #[cfg(feature)] tests in
+    // a package it depends on, even when the binary has no required-features.
+    let features = plan
+        .features
+        .into_iter()
+        .filter(|(package, _)| selected.contains_key(package))
+        .flat_map(|(package, features)| {
+            features
+                .into_iter()
+                .filter(|feature| feature != "default")
+                .map(move |feature| format!("{package}/{feature}"))
+        })
+        .collect();
+    Ok(Some(CargoSelection {
+        packages: selected,
+        features,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -100,6 +126,7 @@ struct Unit {
     target: Target,
     mode: String,
     dependencies: Vec<Dependency>,
+    features: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +171,7 @@ struct MetadataPackage {
 pub(crate) struct TestPlan {
     // Cargo can compile one source as several targets, even in different packages.
     roots: HashMap<String, Vec<TestRoot>>,
+    features: BTreeMap<String, BTreeSet<String>>,
     // The same source can be built in several modes. Keep ordinary and
     // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
@@ -227,11 +255,18 @@ impl TestPlan {
                 .get(&unit.pkg_id)
                 .is_some_and(|dir| src.starts_with(dir))
         };
+        let mut features = BTreeMap::new();
         for i in graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
             let name = members
                 .get(&unit.pkg_id)
                 .context("Cargo root missing from metadata")?;
+            if let Some(other) = features.insert(name.clone(), unit.features.clone()) {
+                ensure!(
+                    other == unit.features,
+                    "Cargo roots of {name} have different feature sets"
+                );
+            }
             let binary = (unit.mode == "test" && unit.target.kind == ["test"])
                 .then(|| unit.target.name.clone());
             roots.entry(path(unit)?).or_default().push(TestRoot {
@@ -258,7 +293,11 @@ impl TestPlan {
                 }
             }
         }
-        Ok(Self { roots, deps })
+        Ok(Self {
+            roots,
+            deps,
+            features,
+        })
     }
 
     /// Replace only workspace package links. In particular an `include_str!`

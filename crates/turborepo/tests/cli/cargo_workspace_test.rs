@@ -2750,6 +2750,47 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
 }
 
 #[test]
+fn test_inferred_workspace_test_keeps_features_enabled_by_an_excluded_member() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let lib = dir.join("crates/lib-a");
+    let manifest = lib.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[features]\nextra = []\n");
+    fs::write(manifest, text).unwrap();
+    let app = dir.join("crates/app/Cargo.toml");
+    let text = fs::read_to_string(&app).unwrap();
+    fs::write(
+        app,
+        text.replace(
+            r#"path = "../lib-a""#,
+            r#"path = "../lib-a", features = ["extra"]"#,
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(lib.join("tests")).unwrap();
+    let test = lib.join("tests/feature.rs");
+    fs::write(&test, "#[test] fn before() {}\n").unwrap();
+    commit_changes(dir);
+    fs::write(
+        test,
+        r#"#[cfg(feature = "extra")] #[test] fn gated() { println!("gated ran"); }"#,
+    )
+    .unwrap();
+
+    let output = inferred_test_run(dir, &["run", "acme#test", "--", "--nocapture"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("gated ran"),
+        "{output:?}"
+    );
+    let command = workspace_test_command(dir);
+    assert!(command.contains("--exclude app"), "{command}");
+    assert!(command.contains("--test feature"), "{command}");
+}
+
+#[test]
 fn test_inferred_workspace_test_uses_cargos_active_targets() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();

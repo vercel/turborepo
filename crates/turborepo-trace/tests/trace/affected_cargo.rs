@@ -119,6 +119,7 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
         &turborepo_repository::toolchain::ProbeEnv::default(),
     )
     .unwrap()
+    .map(|selection| selection.packages)
 }
 
 /// The committed workspace: `app` depends on `lib-a`, whose manifest is
