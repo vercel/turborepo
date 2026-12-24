@@ -18,9 +18,9 @@ futures = { workspace = true }
 human_format = "1.1.0"
 itertools = { workspace = true }
 miette = { workspace = true }
-rayon = "1.7.0"
+rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
-shared_child = "1.0.0"
+shared_child = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }

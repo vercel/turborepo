@@ -9,8 +9,8 @@ workspace = true
 
 [dependencies]
 dashmap = { workspace = true }
-futures-util = "0.3.31"
-http-body-util = "0.1"
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
 hyper = { version = "1.0", default-features = false, features = [
   "http1",
   "server",
@@ -20,12 +20,7 @@ hyper-rustls = { workspace = true, features = [
   "native-tokio",
   "ring",
 ] }
-hyper-util = { version = "0.1", default-features = false, features = [
-  "client-legacy",
-  "http1",
-  "http2",
-  "tokio",
-] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tokio-tungstenite = "0.26.2"
@@ -34,5 +29,5 @@ turborepo-microfrontends = { path = "../turborepo-microfrontends" }
 url = "2.2.2"
 
 [dev-dependencies]
-serial_test = "3.0"
+serial_test = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

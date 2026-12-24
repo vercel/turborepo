@@ -16,10 +16,7 @@ test-support = []
 [dependencies]
 hex = { workspace = true }
 reqwest = { workspace = true }
-rustls = { version = "0.23.36", default-features = false, features = [
-  "ring",
-  "std",
-] }
+rustls = { workspace = true, features = ["ring", "std"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
@@ -39,7 +36,4 @@ tokio = { workspace = true, features = [
   "io-util",
   "process",
 ] }
-tokio-rustls = { version = "0.26.0", default-features = false, features = [
-  "ring",
-  "tls12",
-] }
+tokio-rustls = { workspace = true }

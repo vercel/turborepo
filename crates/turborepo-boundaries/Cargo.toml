@@ -9,9 +9,9 @@ workspace = true
 
 [dependencies]
 biome_diagnostics = { workspace = true }
-camino = "1.1.4"
+camino = { workspace = true }
 globwalk = { path = "../turborepo-globwalk" }
-ignore = "0.4.32"
+ignore = { workspace = true }
 indicatif = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 oxc_allocator = { workspace = true }
@@ -19,7 +19,7 @@ oxc_ast = { workspace = true }
 oxc_parser = { workspace = true }
 oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 turbo-trace = { workspace = true }

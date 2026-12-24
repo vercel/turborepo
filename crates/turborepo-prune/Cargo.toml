@@ -9,11 +9,11 @@ description = "Language-agnostic pruned monorepo orchestration for Turborepo"
 workspace = true
 
 [dependencies]
-fs-err = "2.9.0"
+fs-err = { workspace = true }
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
-ignore = "0.4.24"
+ignore = { workspace = true }
 miette = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -31,7 +31,7 @@ turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-turbo-json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

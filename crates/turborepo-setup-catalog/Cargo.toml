@@ -14,7 +14,7 @@ test-support = ["turborepo-download/test-support"]
 [dependencies]
 # An internal component of mise; pinned exactly because its API is not stable.
 aqua-registry = "=2026.11.1"
-flate2 = "1.1.9"
+flate2 = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 # The YAML decoder that aqua-registry reads a registry with.
@@ -28,13 +28,9 @@ turborepo-turbo-json = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-lzma-rust2 = { version = "0.25.0", default-features = false, features = [
-  "std",
-  "xz",
-  "encoder",
-] }
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 sha2 = { workspace = true }
-tar = { version = "0.4.45", default-features = false }
+tar = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
 turborepo-download = { workspace = true, features = ["test-support"] }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }

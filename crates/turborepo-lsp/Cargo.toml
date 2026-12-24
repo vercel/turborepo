@@ -20,10 +20,10 @@ workspace = true
 
 [dependencies]
 crop = "0.4.0"
-go-parse-duration = "0.1.1"
-humantime = "2.1.0"
+go-parse-duration = { workspace = true }
+humantime = { workspace = true }
 itertools.workspace = true
-jsonc-parser = "0.23.0"
+jsonc-parser = { workspace = true }
 pidlock = { version = "0.1.4", path = "../turborepo-pidlock" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std"] }
@@ -36,7 +36,7 @@ turbopath = { version = "0.1.0", path = "../turborepo-paths" }
 turborepo-daemon = { workspace = true }
 turborepo-repository = { version = "0.1.0", path = "../turborepo-repository" }
 turborepo-stdio = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0" }
+usage = { workspace = true }
 wax.workspace = true
 
 [dev-dependencies]

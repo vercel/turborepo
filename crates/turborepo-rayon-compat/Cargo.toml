@@ -8,7 +8,7 @@ license = "MIT"
 workspace = true
 
 [dependencies]
-rayon = "1"
+rayon = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 
 [dev-dependencies]

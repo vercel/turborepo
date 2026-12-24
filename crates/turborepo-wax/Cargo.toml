@@ -25,9 +25,9 @@ walk = ["dep:walkdir"]
 workspace = true
 
 [dependencies]
-const_format = "^0.2.0"
+const_format = { workspace = true }
 itertools = { workspace = true }
-nom = "^7.0.0"
+nom = { workspace = true }
 pori = "=0.0.0"
 thiserror = { workspace = true }
 
@@ -51,11 +51,11 @@ thiserror = { workspace = true }
   version = "^0.2.0"
 
   [dependencies.walkdir]
+  workspace = true
   optional = true
-  version = "^2.4.0"
 
 [dev-dependencies]
 build-fs-tree = "^0.6.0"
 dunce = "^1.0.0"
-path-slash = "0.2.1"
+path-slash = { workspace = true }
 tempfile = "^3.8.0"

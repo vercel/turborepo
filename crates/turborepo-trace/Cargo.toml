@@ -78,8 +78,8 @@ turborepo-trace-lang-rust = { workspace = true, optional = true }
 turborepo-trace-lockfile = { workspace = true }
 turborepo-trace-store = { workspace = true }
 turborepo-trace-tasks = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0" }
-xxhash-rust = { workspace = true }
+usage = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

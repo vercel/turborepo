@@ -21,12 +21,12 @@ path = "tests/store/main.rs"
 
 [dependencies]
 dashmap = { workspace = true }
-ignore = "0.4"
+ignore = { workspace = true }
 memchr = { workspace = true }
 memmap2 = "0.9"
 rayon = { workspace = true }
 rkyv = "0.8"
-rustc-hash = "2"
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -40,11 +40,11 @@ turborepo-trace-graph = { workspace = true }
 turborepo-trace-lang-js = { workspace = true }
 turborepo-trace-lockfile = { workspace = true }
 turborepo-trace-tasks = { workspace = true }
-xxhash-rust = { workspace = true }
-zstd = { version = "0.13", default-features = false }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["process"] }
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

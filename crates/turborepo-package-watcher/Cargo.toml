@@ -23,6 +23,6 @@ turborepo-scm = { workspace = true }
 turborepo-turbo-json = { workspace = true }
 
 [dev-dependencies]
-ignore = "0.4.24"
+ignore = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

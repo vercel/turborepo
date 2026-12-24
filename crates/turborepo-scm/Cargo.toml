@@ -16,10 +16,10 @@ gix-index = { workspace = true, default-features = false }
 gix-object = { workspace = true, default-features = false }
 globwalk = { path = "../turborepo-globwalk" }
 hex = { workspace = true }
-ignore = "0.4.24"
+ignore = { workspace = true }
 
-nom = "7.1.3"
-rayon = "1"
+nom = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = "0.10.5"

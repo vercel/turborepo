@@ -9,7 +9,7 @@ description = "Task graph execution for Turborepo runs"
 workspace = true
 
 [dependencies]
-convert_case = "0.6.0"
+convert_case = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 miette = { workspace = true }

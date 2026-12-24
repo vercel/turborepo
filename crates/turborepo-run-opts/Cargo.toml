@@ -9,7 +9,7 @@ description = "Resolved options for Turborepo runs"
 workspace = true
 
 [dependencies]
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }

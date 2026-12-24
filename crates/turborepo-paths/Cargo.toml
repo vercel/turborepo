@@ -10,24 +10,21 @@ edition = { workspace = true }
 workspace = true
 
 [dependencies]
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 dunce = { workspace = true }
-fs-err = "2.9.0"
+fs-err = { workspace = true }
 miette = { workspace = true }
-path-clean = "1.0.1"
+path-clean = { workspace = true }
 # TODO: Make this a crate feature
 serde = { workspace = true }
 thiserror = { workspace = true }
 wax = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
-  "Win32_Foundation",
-  "Win32_Storage_FileSystem",
-] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
