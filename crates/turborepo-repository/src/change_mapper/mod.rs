@@ -206,12 +206,16 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         // when interpreting both current and historical lockfiles, so a root
         // `.yarnrc.yml` change (such as retargeting a catalog) must invalidate
         // every package conservatively.
-        let uses_yarnrc = self.pkg_graph.package_manager().is_some_and(|pm| {
-            matches!(
-                crate::package_manager::javascript::LockfileFormat::from(pm),
-                crate::package_manager::javascript::LockfileFormat::Berry
-            )
-        });
+        let uses_yarnrc = self
+            .pkg_graph
+            .javascript()
+            .package_manager()
+            .is_some_and(|pm| {
+                matches!(
+                    crate::package_manager::javascript::LockfileFormat::from(pm),
+                    crate::package_manager::javascript::LockfileFormat::Berry
+                )
+            });
         changed_files.iter().find(|f| {
             is_default_global_file(f.as_str(), self.managed_setup)
                 || (uses_yarnrc && f.as_str() == crate::package_manager::yarnrc::YARNRC_FILENAME)

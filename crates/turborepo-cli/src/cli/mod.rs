@@ -938,7 +938,9 @@ async fn run_main(
             // and reselect them for every rerun so drift fails with guidance.
             let input = base.managed_builder_input()?;
             let select_managed: turborepo_watch::ManagedSelector = {
-                let base = base.clone();
+                // Drop the startup RootConfig so watch reruns reload root
+                // configuration edits from disk.
+                let base = base.clone().with_root_config(None);
                 Box::new(move || managed::select(&base))
             };
             let verbosity: u8 = cli_args.verbosity.into();

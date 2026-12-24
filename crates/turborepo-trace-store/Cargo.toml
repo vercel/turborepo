@@ -55,6 +55,9 @@ proptest = { workspace = true }
 turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
 turborepo-trace-lang-go = { workspace = true }
 turborepo-trace-lang-rust = { workspace = true }
+# `cutoff::unclaimed_python` covers a Python project's packaging task: the
+# Python task support is on for the tests.
+turborepo-trace-tasks = { workspace = true, features = ["python"] }
 
 [lints]
 workspace = true

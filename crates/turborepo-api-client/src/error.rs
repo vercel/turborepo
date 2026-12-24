@@ -15,8 +15,6 @@ pub enum Error {
     ReqwestError(#[from] reqwest::Error),
     #[error("Skipping HTTP Request. Too many failures have occurred.\nLast error: {0}")]
     TooManyFailures(#[from] Box<reqwest::Error>),
-    #[error("Skipping HTTP Request. Too many failures have occurred without an error response.")]
-    RetryExhaustedWithoutError,
     #[error("Skipping artifact request: rate-limit wait exceeded the retry time budget.")]
     RateLimitWaitExceeded,
     #[error("Unable to set up TLS.")]
@@ -197,7 +195,6 @@ mod tests {
                 err: serde_json::from_str::<serde_json::Value>("not json").unwrap_err(),
                 text: "not json".into(),
             },
-            Error::RetryExhaustedWithoutError,
             Error::RateLimitWaitExceeded,
         ];
 

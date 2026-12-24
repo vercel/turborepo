@@ -31,7 +31,7 @@ use chrono::{DateTime, Local};
 use itertools::Itertools;
 use shared_child::SharedChild;
 use tokio::{pin, select, task::JoinHandle};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{Instrument, debug, error, info, instrument, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::APIAuth;
 
@@ -840,17 +840,21 @@ impl Run {
             && tui::terminal_big_enough()?)
     }
 
-    pub fn start_ui(self: &Arc<Self>, terminal_sink: Arc<TerminalSink>) -> UIResult<UISender> {
+    pub async fn start_ui(
+        self: &Arc<Self>,
+        terminal_sink: Arc<TerminalSink>,
+    ) -> UIResult<UISender> {
         match self.execution.opts.run_opts.ui_mode {
             UIMode::Tui => self
                 .start_terminal_ui(terminal_sink)
+                .await
                 .map(|res| res.map(|(sender, handle)| (UISender::Tui(sender), handle))),
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
     }
 
     #[allow(clippy::type_complexity)]
-    fn start_terminal_ui(&self, terminal_sink: Arc<TerminalSink>) -> TuiResult {
+    async fn start_terminal_ui(&self, terminal_sink: Arc<TerminalSink>) -> TuiResult {
         if !self.should_start_ui()? {
             return Ok(None);
         }
@@ -879,6 +883,19 @@ impl Run {
             Some(interrupt),
             terminal_sink,
         )?;
+
+        // The terminal UI owns the pane size, so every task's pseudoterminal
+        // starts at it. Reading it here keeps the size in one place instead of
+        // asking the UI again from the code that visits the graph.
+        if let Some(pane_size) = sender
+            .pane_size()
+            .instrument(tracing::debug_span!("configure_pane_size"))
+            .await
+        {
+            self.services
+                .processes
+                .set_pty_size(pane_size.rows, pane_size.cols);
+        }
 
         // The TUI thread owns the `ScreenGuard` on `terminal_sink`, so normal
         // shutdown, render errors, and panics all drop the guard and restore
@@ -1287,7 +1304,6 @@ impl Run {
                 // hash error semantics are unchanged from when `Run`
                 // construction waited.
                 let repo_index_arc = {
-                    use tracing::Instrument;
                     self.services
                         .repo_index
                         .get()
@@ -1361,7 +1377,7 @@ impl Run {
                                 .unwrap_or_default();
                             global_file_result = Some(collect_global_file_hash_inputs(
                                 self.repo_root(),
-                                self.pkg_dep_graph().package_manager(),
+                                self.pkg_dep_graph().javascript().package_manager(),
                                 &resolution_file_fallback,
                                 self.root_turbo_json().global_deps_for_hash(),
                                 &self.execution.env_at_execution_start,
@@ -1536,7 +1552,6 @@ impl Run {
             repo_index,
             hash_inputs.task_env.clone(),
             &hash_inputs.global.env,
-            ui_sender,
             is_watch,
             self.execution.micro_frontend_configs.as_ref(),
             hash_inputs.external_deps_hashes.clone(),
@@ -1646,14 +1661,20 @@ impl Run {
     }
 }
 
+/// Forward the terminal UI's pane size to a run's task processes.
+///
+/// The size the UI has already published is applied before this returns. A
+/// rerun reuses the UI without starting it again, so its tasks must not start
+/// at the whole terminal's size while the spawned task waits to be scheduled.
+/// Later changes are forwarded as they arrive.
 fn spawn_pty_resize_listener(
     processes: ProcessManager,
     mut pane_size_rx: tokio::sync::watch::Receiver<Option<tui::event::PaneSize>>,
 ) -> tokio::task::JoinHandle<()> {
+    if let Some(size) = *pane_size_rx.borrow_and_update() {
+        processes.set_pty_size(size.rows, size.cols);
+    }
     tokio::spawn(async move {
-        if let Some(size) = *pane_size_rx.borrow_and_update() {
-            processes.set_pty_size(size.rows, size.cols);
-        }
         loop {
             tokio::select! {
                 biased;
@@ -2168,6 +2189,7 @@ mod tests {
 
     use turbopath::RelativeUnixPathBuf;
     use turborepo_env::EnvironmentVariableMap;
+    use turborepo_process::Command;
     use turborepo_run_opts::RemoteCacheDisabledReason;
     use turborepo_signals::ShutdownReason;
     use turborepo_task_hash::{GlobalConfig, GlobalFileHashInputs, GlobalInputs};
@@ -2400,6 +2422,51 @@ mod tests {
         .await;
 
         assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
+    }
+
+    /// A rerun reuses the terminal UI without starting it again, so the size
+    /// the UI already published has to reach the run's process manager before a
+    /// task's process starts. This runtime is current-thread, so the spawned
+    /// listener cannot run before the child below reads the size.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_resize_listener_applies_the_pane_size_before_a_task_starts() {
+        let processes = ProcessManager::new(true);
+        let (pane_size_tx, pane_size_rx) = tokio::sync::watch::channel(None);
+        pane_size_tx
+            .send(Some(tui::event::PaneSize {
+                rows: 28,
+                cols: 100,
+            }))
+            .unwrap();
+        let _listener = spawn_pty_resize_listener(processes.clone(), pane_size_rx);
+
+        let mut stty = Command::new("sh");
+        stty.args(["-c", "stty size"]);
+        let mut child = processes
+            .spawn(
+                stty,
+                Duration::from_secs(5),
+                turborepo_task_id::TaskId::new("pkg", "build").into_owned(),
+            )
+            .expect("process manager is open")
+            .expect("sh spawns");
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            child.wait_with_piped_outputs(&mut output),
+        )
+        .await
+        .expect("sh exits")
+        .expect("output reads");
+        processes.stop().await;
+
+        let rendered = String::from_utf8_lossy(&output);
+        assert_eq!(
+            rendered.trim_matches(|c: char| c.is_whitespace() || c.is_control()),
+            "28 100",
+            "task process did not start at the terminal UI pane size"
+        );
     }
 
     #[tokio::test]

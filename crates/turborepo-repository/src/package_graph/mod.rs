@@ -98,6 +98,37 @@ impl ExternalResolutionKnowledge {
     }
 }
 
+/// JavaScript-only facts a completed package graph retains: the root manifest,
+/// the package manager it resolves with, and that manager's lockfile.
+///
+/// Core code reads these through [`PackageGraph::javascript`] rather than from
+/// separate graph fields, so every JavaScript question has one owner.
+#[derive(Debug)]
+pub struct JavaScriptFacts {
+    root_package_json: Option<PackageJson>,
+    package_manager: Option<PackageManager>,
+    lockfile: Option<Arc<dyn Lockfile>>,
+}
+
+impl JavaScriptFacts {
+    /// The root `package.json` captured at construction, when the repository
+    /// has one.
+    pub fn root_package_json(&self) -> Option<&PackageJson> {
+        self.root_package_json.as_ref()
+    }
+
+    /// The JavaScript package manager resolved at construction, when the
+    /// repository has one.
+    pub fn package_manager(&self) -> Option<&PackageManager> {
+        self.package_manager.as_ref()
+    }
+
+    /// The JavaScript lockfile read at construction, when it could be read.
+    pub fn lockfile(&self) -> Option<&dyn Lockfile> {
+        self.lockfile.as_deref()
+    }
+}
+
 #[derive(Debug)]
 pub struct PackageGraph {
     graph: petgraph::Graph<PackageNode, DependencyKind>,
@@ -105,10 +136,7 @@ pub struct PackageGraph {
     root_workspace_index: NodeIndex,
     #[allow(dead_code)]
     node_lookup: HashMap<PackageNode, petgraph::graph::NodeIndex>,
-    /// Immutable root package-manager configuration captured at construction.
-    root_package_json: Option<PackageJson>,
-    package_manager: Option<PackageManager>,
-    lockfile: Option<Arc<dyn Lockfile>>,
+    javascript: JavaScriptFacts,
     knowledge: Arc<RepositoryKnowledge>,
     /// The exact normalized relationship generation projected into `graph` and
     /// unresolved external declaration maps.
@@ -760,8 +788,9 @@ impl PackageGraph {
         false
     }
 
-    pub fn package_manager(&self) -> Option<&PackageManager> {
-        self.package_manager.as_ref()
+    /// The JavaScript-only facts this graph retained at construction.
+    pub fn javascript(&self) -> &JavaScriptFacts {
+        &self.javascript
     }
 
     /// Immutable, parser-neutral discovery facts suitable for sharing with
@@ -1240,10 +1269,6 @@ impl PackageGraph {
     pub fn is_aggregate_scope(&self, package: &PackageName) -> bool {
         self.package_view(package)
             .is_some_and(|view| view.kind() == PackageGraphNodeKind::Aggregate)
-    }
-
-    pub fn lockfile(&self) -> Option<&dyn Lockfile> {
-        self.lockfile.as_deref()
     }
 
     /// The changes a changed resolution file makes to the packages whose
@@ -1880,7 +1905,7 @@ impl PackageGraph {
     /// for both.
     pub fn external_resolution_fallback_inputs(&self) -> Option<Vec<AbsoluteSystemPathBuf>> {
         let Some(generation) = self.resolution_generation() else {
-            let package_manager = self.package_manager()?;
+            let package_manager = self.javascript().package_manager()?;
             let mut paths = vec![self.repo_root().join_component("package.json")];
             let lockfile_path = package_manager.lockfile_path(self.repo_root());
             if lockfile_path.exists() {
@@ -2386,6 +2411,13 @@ mod test {
 
             apply_patch(tempdir.path(), lockfile, dep_patch);
             let mut dep_graph = build_lockfile_aware_graph(&root, package_manager.clone());
+            let javascript = dep_graph.javascript();
+            assert_eq!(javascript.package_manager(), Some(&package_manager));
+            assert_eq!(javascript.root_package_json(), Some(&root_package_json));
+            assert!(
+                javascript.lockfile().is_some(),
+                "{pm_name}: the graph keeps the lockfile it resolved from"
+            );
             let mut dep_changed = dep_graph
                 .changed_packages_from_lockfile(previous.as_ref())
                 .unwrap();
@@ -2737,7 +2769,11 @@ snapshots:
             .unwrap();
             let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
             assert!(
-                !graph.lockfile().unwrap().global_change(previous.as_ref()),
+                !graph
+                    .javascript()
+                    .lockfile()
+                    .unwrap()
+                    .global_change(previous.as_ref()),
                 "{before:?} -> {after:?}: patch changes must not be global"
             );
             let mut changed = graph
@@ -2953,7 +2989,11 @@ snapshots:
         fs::write(tempdir.path().join("pnpm-lock.yaml"), after).unwrap();
         let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
         assert!(
-            !graph.lockfile().unwrap().global_change(previous.as_ref()),
+            !graph
+                .javascript()
+                .lockfile()
+                .unwrap()
+                .global_change(previous.as_ref()),
             "override changes must not be global:\n{after}"
         );
         let names = |changes: Vec<ExternalDependencyChange>| {
@@ -4632,7 +4672,7 @@ version = "0.1.0"
 
     /// A pure Cargo workspace has no root package.json and no JavaScript
     /// package manager: the graph is built entirely from the Cargo toolchain,
-    /// and `package_manager()` reports `None`.
+    /// and `javascript()` reports none of its facts.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_pure_cargo_workspace_has_no_javascript() {
         let (_tmp, root) = canonical_tempdir();
@@ -4773,8 +4813,16 @@ version = "0.1.0"
 
         // No JavaScript project: no package manager or root JavaScript scope.
         assert!(
-            pkg_graph.package_manager().is_none(),
+            pkg_graph.javascript().package_manager().is_none(),
             "a pure Cargo workspace has no JavaScript package manager"
+        );
+        assert!(
+            pkg_graph.javascript().lockfile().is_none(),
+            "a pure Cargo workspace has no JavaScript lockfile"
+        );
+        assert!(
+            pkg_graph.javascript().root_package_json().is_none(),
+            "a pure Cargo workspace has no root package.json"
         );
         assert!(!pkg_graph.has_root_javascript_scope());
 

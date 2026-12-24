@@ -367,3 +367,26 @@ fn python_packaging() {
             .any(|u| u.detail.contains("version"))
     );
 }
+
+/// Python task support is the Cargo feature `python`, which is off by default:
+/// its sources and recognizers are compiled in only when a build asks for
+/// them, so a build without it records none of the tasks above.
+#[test]
+fn python_support_follows_the_feature() {
+    let python = usize::from(cfg!(feature = "python"));
+    for id in ["tox", "nox", "pypackaging"] {
+        let n = turborepo_trace_tasks::sources::sources()
+            .iter()
+            .filter(|s| s.id() == id)
+            .count();
+        assert_eq!(n, python, "task source `{id}`");
+    }
+    for id in ["tox", "nox", "datamodel-codegen", "strawberry"] {
+        let n = turborepo_trace_tasks::registry::registry()
+            .recognizers()
+            .iter()
+            .filter(|r| r.id() == id)
+            .count();
+        assert_eq!(n, python, "recognizer `{id}`");
+    }
+}

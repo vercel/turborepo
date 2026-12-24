@@ -60,6 +60,7 @@ pub mod common;
 pub mod fsx;
 #[cfg(feature = "go")]
 pub mod gotest;
+#[cfg(feature = "python")]
 pub mod iniconf;
 pub mod inputs;
 pub mod jest;

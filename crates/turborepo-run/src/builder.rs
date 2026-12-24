@@ -1292,7 +1292,7 @@ impl RunBuilder {
         } else {
             RepoType::Monorepo
         });
-        if let Some(package_manager) = pkg_dep_graph.package_manager() {
+        if let Some(package_manager) = pkg_dep_graph.javascript().package_manager() {
             repo_telemetry.track_package_manager(package_manager.name().to_string());
         }
         repo_telemetry.track_size(pkg_dep_graph.len());
@@ -3268,7 +3268,7 @@ mod origins_match_tests {
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
         package_manager::PackageManager,
     };
-    use turborepo_run_opts::{ExecutionSelector, RunSelector};
+    use turborepo_run_opts::{Ambient, ExecutionSelector, RunSelector};
 
     use super::*;
 
@@ -3595,6 +3595,7 @@ mod origins_match_tests {
             &run_opts,
             &execution_opts,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = filters.iter().map(|filter| filter.to_string()).collect();
@@ -3659,6 +3660,7 @@ mod origins_match_tests {
             &run_opts,
             &execution_opts,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -3720,6 +3722,7 @@ mod origins_match_tests {
             &run_opts,
             &execution_opts,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["api".to_string()];
@@ -3762,6 +3765,7 @@ mod origins_match_tests {
             &run_opts,
             &execution_opts,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["py-app".to_string()];
@@ -3891,6 +3895,7 @@ mod origins_match_tests {
             &run_opts,
             &execution_opts,
             turborepo_config::ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap();
         let builder = RunBuilder::new(

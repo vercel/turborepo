@@ -182,6 +182,7 @@ echo "host-node-ran:$*"
     let managed_tools = ManagedTools::inspect_tools(
         root,
         &root.join("turbo.json"),
+        None,
         true,
         Some(f.owned.home()),
         &crate::Env::capture(),

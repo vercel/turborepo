@@ -60,7 +60,7 @@ impl PackageGraph {
         &self,
         read: impl Fn(&AbsoluteSystemPath) -> Option<Vec<u8>>,
     ) -> bool {
-        let Some(pm) = self.package_manager() else {
+        let Some(pm) = self.javascript().package_manager() else {
             return true;
         };
         let format = LockfileFormat::from(pm);
@@ -104,7 +104,10 @@ impl PackageGraph {
         }) {
             return Err(unavailable());
         }
-        let pm = self.package_manager().ok_or_else(unavailable)?;
+        let pm = self
+            .javascript()
+            .package_manager()
+            .ok_or_else(unavailable)?;
 
         // The existing splitter reads package-manager configuration from disk.
         // Reuse it only if that configuration is identical at the requested ref.
@@ -134,8 +137,8 @@ impl PackageGraph {
         let root = manifests.get(&PackageName::Root).ok_or_else(unavailable)?;
         if root.package_manager.as_ref().map(|value| value.as_str())
             != self
-                .root_package_json
-                .as_ref()
+                .javascript()
+                .root_package_json()
                 .and_then(|p| p.package_manager.as_ref())
                 .map(|value| value.as_str())
         {
@@ -322,7 +325,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        assert!(graph.package_manager().is_none());
+        assert!(graph.javascript().package_manager().is_none());
         // Even a head ref that lacks every file cannot differ in JavaScript
         // configuration, so an explicit head on a clean checkout keeps native
         // lockfile changes scoped.

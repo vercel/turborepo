@@ -131,7 +131,7 @@ impl Snapshot {
             tools: additional,
             unresolved,
             incomplete,
-        } = project_additional(&captured, previous.as_ref())?;
+        } = project_additional(&root, &captured, previous.as_ref())?;
         // Fail closed on a change observed during unlocked read-only capture.
         // Publication validates again under the stable writer guard.
         if same_file::Handle::from_path(&root)? != *root_identity
@@ -498,6 +498,7 @@ impl Snapshot {
 /// Additional tools come from the same captured root configuration and lock
 /// bytes as the CAS, never from a separate read of current disk state.
 fn project_additional(
+    root: &Path,
     inputs: &Inputs,
     previous: Option<&Lock>,
 ) -> Result<additional::Projection, StorageError> {
@@ -507,7 +508,7 @@ fn project_additional(
     match (configs.next(), configs.next()) {
         (None, _) => Ok(additional::Projection::default()),
         (Some((file, bytes)), None) => {
-            additional::project(file, bytes, previous).ok_or(StorageError::Declarations)
+            additional::project(root, file, bytes, previous).ok_or(StorageError::Declarations)
         }
         // turbo rejects ambiguous root configuration.
         (Some(_), Some(_)) => Err(StorageError::Declarations),

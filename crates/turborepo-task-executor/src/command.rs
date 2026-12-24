@@ -262,7 +262,7 @@ impl<'a> ToolchainCommandProvider<'a> {
         &self,
         environment: &EnvironmentVariableMap,
     ) -> Result<Option<&std::path::Path>, CommandProviderError> {
-        let Some(package_manager) = self.package_graph.package_manager() else {
+        let Some(package_manager) = self.package_graph.javascript().package_manager() else {
             return Ok(None);
         };
         match self
@@ -365,7 +365,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             turborepo_repository::native_tasks::resolve_task_command(
                 &package_context,
                 &native_task,
-                self.package_graph.package_manager(),
+                self.package_graph.javascript().package_manager(),
                 package_manager_binary,
                 tool_binary,
                 self.task_args.args_for_task(task_id),
@@ -611,6 +611,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for MicroFrontendProx
             debug!("MicroFrontendProxyProvider::command - using custom proxy script");
             let package_manager = self
                 .package_graph
+                .javascript()
                 .package_manager()
                 .ok_or(CommandProviderError::MissingPackageManager)?;
             let mut proxy_args: Vec<&str> = vec![mfe_path.as_str(), "--names"];
