@@ -43,7 +43,7 @@ pub use projections::{
 };
 pub use turborepo_task_id::{PackageName, ROOT_PKG_NAME};
 
-pub use crate::package_json::DependencyKind;
+pub use crate::{change_knowledge::ResolutionFile, package_json::DependencyKind};
 
 /// Outcome of reading the JavaScript external resolution (lockfile) domain.
 ///
@@ -900,6 +900,12 @@ impl PackageGraph {
     /// Foundational change knowledge for watch classification.
     pub fn change_knowledge(&self) -> &crate::change_knowledge::ChangeKnowledge {
         &self.change_knowledge
+    }
+
+    /// Every repository-root-relative resolution file known to this graph,
+    /// paired with the external-resolution domain that owns it.
+    pub fn resolution_files(&self) -> &[ResolutionFile] {
+        self.change_knowledge.resolution_files()
     }
 
     /// Watch classification facts retained by this graph generation.

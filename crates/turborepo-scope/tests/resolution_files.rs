@@ -12,7 +12,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::{
     bootstrap::{ContributorOptions, Registry, RepositoryBootstrap},
     change_mapper::PackageInclusionReason,
-    package_graph::{PackageGraph, PackageName},
+    package_graph::{PackageGraph, PackageName, PackageNode},
     repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
@@ -135,10 +135,7 @@ fn mixed_repository(dir: &Path) {
     write_file(dir, "Cargo.lock", &cargo_lock("1.0.0"));
 }
 
-async fn changed_packages_since(
-    root: &AbsoluteSystemPath,
-    from_ref: &str,
-) -> HashMap<PackageName, PackageInclusionReason> {
+async fn build_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     // Cargo contributes membership from its manifests alone; this test is about
     // change detection, not about running `cargo metadata`.
     let observation = RepositoryBootstrap::new(Registry::new([ToolchainId::RUST]))
@@ -155,7 +152,14 @@ async fn changed_packages_since(
     for diff in plan.resolution_diffs() {
         builder = builder.with_resolution_diff(diff);
     }
-    let graph = builder.build().await.unwrap();
+    builder.build().await.unwrap()
+}
+
+async fn changed_packages_since(
+    root: &AbsoluteSystemPath,
+    from_ref: &str,
+) -> HashMap<PackageName, PackageInclusionReason> {
+    let graph = build_mixed_graph(root).await;
 
     let scm = turborepo_scm::SCM::new(root);
     let detector = ScopeChangeDetector::new(
@@ -341,5 +345,178 @@ async fn a_javascript_lockfile_change_selects_only_its_affected_workspaces() {
     assert!(
         !changed.contains_key(&PackageName::from("leaf")),
         "a workspace whose closure did not change must not be affected: {changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn mixed_repository_exposes_resolution_files_membership_edges_and_selection() {
+    use std::collections::BTreeSet;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // Mixed npm + Cargo repository with internal dependency edges in both
+    // ecosystems: web -> shared (npm) and app -> lib (Cargo), plus acme -> {app,
+    // lib}.
+    npm_workspace(dir);
+    write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.0"));
+    write_file(
+        dir,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
+         \"acme\"\n",
+    );
+    write_file(
+        dir,
+        "crates/lib/Cargo.toml",
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nreg-a = \"1\"\n",
+    );
+    write_file(dir, "crates/lib/src/lib.rs", "");
+    write_file(
+        dir,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib = { path = \"../lib\" }\nreg-b = \"1\"\n",
+    );
+    write_file(dir, "crates/app/src/lib.rs", "");
+    let cargo_lock_with_edge = |reg_a_version: &str| {
+        format!(
+            r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["lib", "reg-b"]
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+dependencies = ["reg-a"]
+
+[[package]]
+name = "reg-a"
+version = "{reg_a_version}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "reg-a-{reg_a_version}"
+
+[[package]]
+name = "reg-b"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "reg-b-1.0.0"
+"#
+        )
+    };
+    write_file(dir, "Cargo.lock", &cargo_lock_with_edge("1.0.0"));
+
+    git(dir, &["init", "--quiet"]);
+    git(dir, &["config", "user.email", "turbo-test@example.com"]);
+    git(dir, &["config", "user.name", "Turbo Test"]);
+    commit(dir, "initial");
+
+    let root = AbsoluteSystemPathBuf::try_from(dir).unwrap();
+    let graph = build_mixed_graph(&root).await;
+
+    assert_eq!(
+        graph
+            .resolution_files()
+            .iter()
+            .map(|file| (file.path().to_unix().to_string(), file.domain().as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("package-lock.json".to_string(), "javascript"),
+            ("Cargo.lock".to_string(), "cargo"),
+        ]
+    );
+
+    let members: BTreeSet<String> = graph
+        .package_task_contexts()
+        .map(|ctx| ctx.package().as_str().to_string())
+        .collect();
+    assert_eq!(
+        members,
+        BTreeSet::from([
+            "//".to_string(),
+            "acme".to_string(),
+            "app".to_string(),
+            "leaf".to_string(),
+            "lib".to_string(),
+            "shared".to_string(),
+            "web".to_string(),
+        ])
+    );
+
+    let deps_of = |name: &str| -> BTreeSet<String> {
+        graph
+            .immediate_dependencies(&PackageNode::Workspace(PackageName::from(name)))
+            .unwrap()
+            .into_iter()
+            .filter_map(|node| match node {
+                PackageNode::Workspace(pkg) => Some(pkg.as_str().to_string()),
+                PackageNode::Root => None,
+            })
+            .collect()
+    };
+    assert_eq!(deps_of("web"), BTreeSet::from(["shared".to_string()]));
+    assert!(deps_of("shared").is_empty());
+    assert!(deps_of("leaf").is_empty());
+    assert_eq!(deps_of("app"), BTreeSet::from(["lib".to_string()]));
+    assert!(deps_of("lib").is_empty());
+    assert_eq!(
+        deps_of("acme"),
+        BTreeSet::from(["app".to_string(), "lib".to_string()])
+    );
+
+    let unchanged = changed_packages_since(&root, "HEAD").await;
+    assert!(unchanged.is_empty(), "unchanged range: {unchanged:?}");
+
+    write_file(dir, "Cargo.lock", &cargo_lock_with_edge("1.0.1"));
+    commit(dir, "bump reg-a");
+    let cargo_changed = changed_packages(&root).await;
+    assert_eq!(
+        cargo_changed.get(&PackageName::Root),
+        Some(&PackageInclusionReason::ConservativeRootLockfileChanged),
+        "Cargo.lock must mark Root with ConservativeRootLockfileChanged: {cargo_changed:?}"
+    );
+    let cargo_non_root: BTreeSet<String> = cargo_changed
+        .keys()
+        .filter(|name| **name != PackageName::Root)
+        .map(|name| name.as_str().to_string())
+        .collect();
+    assert_eq!(
+        cargo_non_root,
+        BTreeSet::from(["acme".to_string(), "app".to_string(), "lib".to_string()])
+    );
+
+    write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.1"));
+    commit(dir, "bump picocolors");
+    let js_changed = changed_packages(&root).await;
+    assert_eq!(
+        js_changed.get(&PackageName::Root),
+        Some(&PackageInclusionReason::ConservativeRootLockfileChanged),
+        "package-lock.json must mark Root with ConservativeRootLockfileChanged: {js_changed:?}"
+    );
+    let js_non_root: BTreeSet<String> = js_changed
+        .keys()
+        .filter(|name| **name != PackageName::Root)
+        .map(|name| name.as_str().to_string())
+        .collect();
+    assert_eq!(js_non_root, BTreeSet::from(["shared".to_string()]));
+
+    let combined = changed_packages_since(&root, "HEAD~2").await;
+    let combined_non_root: BTreeSet<String> = combined
+        .keys()
+        .filter(|name| **name != PackageName::Root)
+        .map(|name| name.as_str().to_string())
+        .collect();
+    assert_eq!(
+        combined_non_root,
+        BTreeSet::from([
+            "acme".to_string(),
+            "app".to_string(),
+            "lib".to_string(),
+            "shared".to_string(),
+        ])
     );
 }

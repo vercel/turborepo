@@ -1422,7 +1422,7 @@ fn cargo_change_observation(
 ) -> ChangeObservation {
     let mut observation = ChangeObservation::new()
         .with_rediscovery_file_name(CARGO_TOML)
-        .with_resolution_path(CARGO_LOCK);
+        .with_resolution_file(CARGO_LOCK, RESOLUTION_DOMAIN.clone());
     if let Some(prefix) = target_directory
         .and_then(|path| repo_root.anchor(path).ok())
         .filter(|path| path.components().next().is_some())
