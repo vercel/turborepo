@@ -11,7 +11,7 @@ concept = "How a run's output reaches the screen and the log files, from the str
 
 [dev-dependencies]
 anyhow = { workspace = true }
-serial_test = "3.0"
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 
@@ -25,7 +25,6 @@ tui = [
   "dep:base64",
   "dep:crossterm",
   "dep:futures",
-  "dep:nix",
   "dep:ratatui",
   "dep:tempfile",
   "dep:turborepo-ghostty",
@@ -36,11 +35,10 @@ tui = [
 
 [dependencies]
 async-graphql = { workspace = true, optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { workspace = true, optional = true }
 console = { workspace = true }
 crossterm = { version = "0.29", features = ["event-stream"], optional = true }
 futures = { workspace = true, optional = true }
-nix = { workspace = true, features = ["signal"], optional = true }
 ratatui = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -58,6 +56,6 @@ which = { workspace = true, optional = true }
 
 [target."cfg(windows)".dependencies]
 clipboard-win = { version = "5.3.1", optional = true }
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_System_Console",
 ], optional = true }

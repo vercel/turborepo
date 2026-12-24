@@ -621,7 +621,7 @@ impl TaskCache {
             {
                 Ok(changed_output_globs) => changed_output_globs.len(),
                 Err(err) => {
-                    telemetry.track_error(TrackedErrors::DaemonSkipOutputRestoreCheckFailed);
+                    telemetry.track_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
                     debug!(
                         "Failed to check if we can skip restoring outputs for {}: {}. Proceeding \
                          to check cache",
@@ -642,7 +642,7 @@ impl TaskCache {
                 {
                     Ok(changed) => !changed.is_empty(),
                     Err(error) => {
-                        telemetry.track_error(TrackedErrors::DaemonSkipOutputRestoreCheckFailed);
+                        telemetry.track_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
                         debug!(%error, "Failed to check scoped task log; restoring from cache");
                         true
                     }
@@ -705,7 +705,7 @@ impl TaskCache {
                     )
                     .await
                 {
-                    telemetry.track_error(TrackedErrors::DaemonFailedToMarkOutputsAsCached);
+                    telemetry.track_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
                     let task_id = &self.task_id;
                     debug!("Failed to mark outputs as cached for {task_id}: {err}");
                 }
@@ -883,7 +883,7 @@ impl TaskCache {
                 )
                 .await
             {
-                telemetry.track_error(TrackedErrors::DaemonFailedToMarkOutputsAsCached);
+                telemetry.track_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
                 let task_id = &self.task_id;
                 debug!("failed to mark outputs as cached for {task_id}: {err}");
             }

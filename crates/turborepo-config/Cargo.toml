@@ -8,7 +8,7 @@ license = "MIT"
 concept = "Resolves each setting from flags, environment, config files, and `turbo.json`, by precedence."
 
 [dependencies]
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 miette = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

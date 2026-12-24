@@ -15,7 +15,7 @@ rustls-tls = ["turborepo-http/rustls-tls"]
 
 [dev-dependencies]
 anyhow = { workspace = true }
-http = "1.1.0"
+http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
@@ -34,7 +34,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-stream = "0.1.15"
+tokio-stream = { workspace = true }
 tracing = { workspace = true }
 turborepo-ai-agents = { workspace = true }
 turborepo-ci = { workspace = true }

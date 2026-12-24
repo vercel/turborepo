@@ -10,8 +10,8 @@ license = "MIT"
 concept = "Where the user's config and cache directories are."
 
 [dependencies]
-camino = { workspace = true }
-dirs-next = "2.0.0"
+camino = { workspace = true, features = ["serde1"] }
+dirs-next = { workspace = true }
 thiserror.workspace = true
 turbopath = { workspace = true }
 

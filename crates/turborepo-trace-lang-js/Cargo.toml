@@ -17,7 +17,7 @@ smallvec = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-trace-core = { workspace = true }
 # Digests of the answers a binding run got (src/xfile/trace.rs).
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 # package.json fields read by special cases and --all-conditions.
 serde_json = { workspace = true }
 # The value-flow engine (src/flow): a real AST and scope analysis for files with dynamic

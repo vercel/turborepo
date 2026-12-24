@@ -8,7 +8,7 @@ license = "MIT"
 concept = "Follows JavaScript and TypeScript imports from a file, for `turbo query` and `turbo boundaries`."
 
 [dependencies]
-camino.workspace = true
+camino = { workspace = true, features = ["serde1"] }
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 miette = { workspace = true, features = ["fancy"] }
 oxc_allocator = { workspace = true }
@@ -25,7 +25,7 @@ tracing-subscriber = { workspace = true }
 turbopath = { workspace = true }
 turborepo-stdio = { workspace = true }
 unrs_resolver = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0" }
+usage = { workspace = true }
 
 [dev-dependencies]
 dunce = { workspace = true }
