@@ -842,14 +842,20 @@ async function bunLockToYarnLock({
 }) {
   if (!options?.dry && existsSync(project.paths.lockfile)) {
     try {
-      const { stdout } = await execa("bun", ["bun.lockb"], {
-        stdin: "ignore",
-        cwd: project.paths.root,
-        preferLocal: true,
-        shell: process.platform === "win32"
-      });
-      // write the yarn lockfile
-      await writeFile(path.join(project.paths.root, "yarn.lock"), stdout);
+      // `bun bun.lockb` reads the binary lockfile and prints a yarn.lock. It has
+      // nothing to read in a repository that only has the text `bun.lock`, so
+      // that lockfile is dropped below without a conversion, as it is when
+      // converting from npm or pnpm.
+      if (path.basename(project.paths.lockfile) === "bun.lockb") {
+        const { stdout } = await execa("bun", ["bun.lockb"], {
+          stdin: "ignore",
+          cwd: project.paths.root,
+          preferLocal: true,
+          shell: process.platform === "win32"
+        });
+        // write the yarn lockfile
+        await writeFile(path.join(project.paths.root, "yarn.lock"), stdout);
+      }
     } catch (err) {
       // do nothing
     } finally {
