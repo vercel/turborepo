@@ -58,10 +58,10 @@ impl ProperTaskGraphBuilder {
     /// Selects managed tools for turbo's own probes before the first build,
     /// like `turbo run`. Invalid configuration is left to that build.
     pub fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
-        let Ok((opts, _)) = self.resolve_opts() else {
+        let Ok((opts, root_config)) = self.resolve_opts() else {
             return Ok(());
         };
-        let managed = managed::select_for_discovery(&self.base(opts))?;
+        let managed = managed::select_for_discovery(&self.base(opts, root_config))?;
         self.managed = managed.map(|tools| tools.snapshot().fingerprint().to_owned());
         Ok(())
     }
@@ -69,8 +69,12 @@ impl ProperTaskGraphBuilder {
     /// Reselects managed tools for every build like a new command, so drift
     /// fails with `turbo setup` guidance instead of probing other tools. A
     /// different selection still asks for a restart, matching `turbo watch`.
-    fn reselect_managed(&self, opts: &Opts) -> Result<ProbeEnv, TaskGraphError> {
-        let current = managed::select_for_discovery(&self.base(opts.clone()))
+    fn reselect_managed(
+        &self,
+        opts: &Opts,
+        root_config: Option<&RootConfig>,
+    ) -> Result<ProbeEnv, TaskGraphError> {
+        let current = managed::select_for_discovery(&self.base(opts.clone(), root_config.cloned()))
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         if current.as_ref().map(|tools| tools.snapshot().fingerprint()) != self.managed.as_deref() {
             return Err(TaskGraphError::BuildError(
@@ -85,7 +89,7 @@ impl ProperTaskGraphBuilder {
         }
     }
 
-    fn base(&self, opts: Opts) -> CommandBase {
+    fn base(&self, opts: Opts, root_config: Option<RootConfig>) -> CommandBase {
         CommandBase::from_opts(
             opts,
             self.repo_root.clone(),
@@ -93,6 +97,7 @@ impl ProperTaskGraphBuilder {
             ColorConfig::new(true),
             self.env.clone(),
         )
+        .with_root_config(root_config)
     }
 
     fn resolve_opts(&self) -> Result<(Opts, Option<RootConfig>), TaskGraphError> {
@@ -281,7 +286,7 @@ impl ProperTaskGraphBuilder {
 
     async fn build_graph_data(&self) -> Result<GraphData, TaskGraphError> {
         let (opts, root_config) = self.resolve_opts()?;
-        let probe_env = self.reselect_managed(&opts)?;
+        let probe_env = self.reselect_managed(&opts, root_config.as_ref())?;
         let pkg_graph = self.build_package_graph(&opts, probe_env).await?;
         let package_graph = package_graph_to_data(&pkg_graph);
         let task_graph = self.build_engine_task_graph(&pkg_graph, &opts, root_config)?;

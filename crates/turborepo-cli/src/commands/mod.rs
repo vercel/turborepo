@@ -110,6 +110,11 @@ impl CommandBase {
         self.root_config.as_ref()
     }
 
+    pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
+        self.root_config = root_config;
+        self
+    }
+
     pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
         turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
