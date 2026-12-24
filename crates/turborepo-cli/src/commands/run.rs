@@ -264,9 +264,6 @@ mod tests {
 
     use super::{RunOutcome, wait_for_run_cleanup_on_signal};
 
-    #[cfg(windows)]
-    const DEFAULT_SIGNAL: Signal = Signal::CtrlC;
-    #[cfg(not(windows))]
     const DEFAULT_SIGNAL: Signal = Signal::Interrupt;
 
     #[tokio::test]

@@ -38,7 +38,7 @@ pub enum ShutdownReason {
 pub struct SignalHandler {
     state: Arc<Mutex<HandlerState>>,
     close: mpsc::Sender<()>,
-    in_process_signal: mpsc::UnboundedSender<()>,
+    in_process_signal: mpsc::UnboundedSender<Signal>,
     signals: watch::Receiver<u64>,
     shutdown_reason: Arc<AtomicU8>,
     started: Arc<Notify>,
@@ -46,11 +46,17 @@ pub struct SignalHandler {
 
 #[derive(Debug, Default)]
 struct HandlerState {
-    subscribers: Vec<oneshot::Sender<oneshot::Sender<Signal>>>,
+    subscribers: Vec<oneshot::Sender<Notification>>,
     is_closing: bool,
 }
 
-pub struct SignalSubscriber(oneshot::Receiver<oneshot::Sender<Signal>>);
+#[derive(Debug)]
+struct Notification {
+    signal: Option<Signal>,
+    guard: oneshot::Sender<()>,
+}
+
+pub struct SignalSubscriber(oneshot::Receiver<Notification>);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ListenError {
@@ -61,7 +67,16 @@ pub enum ListenError {
 /// SubscriberGuard should be kept until a subscriber is done processing the
 /// signal
 pub struct SubscriberGuard {
-    _guard: oneshot::Sender<Signal>,
+    signal: Option<Signal>,
+    _guard: oneshot::Sender<()>,
+}
+
+impl SubscriberGuard {
+    /// The signal that started shutdown, or `None` when shutdown started from
+    /// `close()` or the signal source ending without a signal.
+    pub fn signal(&self) -> Option<Signal> {
+        self.signal
+    }
 }
 
 impl SignalHandler {
@@ -76,28 +91,28 @@ impl SignalHandler {
         let started = Arc::new(Notify::new());
         let worker_started = started.clone();
         let (close, mut rx) = mpsc::channel::<()>(1);
-        let (in_process_signal, mut in_process_signal_rx) = mpsc::unbounded_channel::<()>();
+        let (in_process_signal, mut in_process_signal_rx) = mpsc::unbounded_channel::<Signal>();
         let (signal_tx, signals) = watch::channel(0u64);
         tokio::spawn(async move {
             pin!(signal_source);
-            let shutdown_reason = tokio::select! {
+            let (shutdown_reason, signal) = tokio::select! {
                 signal = signal_source.next() => match signal {
-                    Some(Some(_signal)) => {
+                    Some(Some(signal)) => {
                         signal_tx.send_modify(|count| *count = count.saturating_add(1));
-                        ShutdownReason::Signal
+                        (ShutdownReason::Signal, Some(signal))
                     }
-                    Some(None) | None => ShutdownReason::Close,
+                    Some(None) | None => (ShutdownReason::Close, None),
                 },
                 signal = in_process_signal_rx.recv() => match signal {
-                    Some(()) => {
+                    Some(signal) => {
                         signal_tx.send_modify(|count| *count = count.saturating_add(1));
-                        ShutdownReason::Signal
+                        (ShutdownReason::Signal, Some(signal))
                     }
-                    None => ShutdownReason::Close,
+                    None => (ShutdownReason::Close, None),
                 },
                 // We don't care if a close message was sent or if all handlers are dropped.
                 // Either way start the shutdown process.
-                _ = rx.recv() => ShutdownReason::Close,
+                _ = rx.recv() => (ShutdownReason::Close, None),
             };
             worker_shutdown_reason.store(shutdown_reason as u8, Ordering::Release);
             worker_started.notify_waiters();
@@ -113,9 +128,9 @@ impl SignalHandler {
                     .subscribers
                     .drain(..)
                     .filter_map(|callback| {
-                        let (tx, rx) = oneshot::channel();
+                        let (guard, rx) = oneshot::channel();
                         // If the subscriber is no longer around we don't wait for the callback
-                        callback.send(tx).ok()?;
+                        callback.send(Notification { signal, guard }).ok()?;
                         Some(rx)
                     })
                     .collect::<FuturesUnordered<_>>()
@@ -133,7 +148,7 @@ impl SignalHandler {
                         Some(None) | None => signal_source_open = false,
                     },
                     signal = in_process_signal_rx.recv(), if in_process_signal_open => match signal {
-                        Some(()) => {
+                        Some(_signal) => {
                             signal_tx.send_modify(|count| *count = count.saturating_add(1));
                         }
                         None => in_process_signal_open = false,
@@ -174,10 +189,9 @@ impl SignalHandler {
     }
 
     /// Notify subscribers that shutdown should start because of an in-process
-    /// signal source, such as the TUI consuming Ctrl-C while raw mode is
-    /// active.
+    /// Ctrl-C, such as the TUI consuming it while raw mode is active.
     pub fn notify_signal(&self) {
-        self.in_process_signal.send(()).ok();
+        self.in_process_signal.send(Signal::Interrupt).ok();
     }
 
     /// Subscribe to the retained count of OS and in-process signals.
@@ -224,13 +238,16 @@ impl SignalHandler {
 impl SignalSubscriber {
     /// Wait until signal is received by the signal handler
     pub async fn listen(self) -> Result<SubscriberGuard, ListenError> {
-        let _guard = self.0.await.map_err(|_| ListenError::WorkerExited)?;
-        Ok(SubscriberGuard { _guard })
+        let notification = self.0.await.map_err(|_| ListenError::WorkerExited)?;
+        Ok(SubscriberGuard {
+            signal: notification.signal,
+            _guard: notification.guard,
+        })
     }
 }
 
 impl HandlerState {
-    fn add_subscriber(&mut self) -> Option<oneshot::Receiver<oneshot::Sender<Signal>>> {
+    fn add_subscriber(&mut self) -> Option<oneshot::Receiver<Notification>> {
         (!self.is_closing).then(|| {
             let (tx, rx) = oneshot::channel();
             self.subscribers.push(tx);
@@ -247,9 +264,6 @@ mod test {
 
     use super::*;
 
-    #[cfg(windows)]
-    const DEFAULT_SIGNAL: Signal = Signal::CtrlC;
-    #[cfg(not(windows))]
     const DEFAULT_SIGNAL: Signal = Signal::Interrupt;
 
     #[tokio::test]
@@ -270,14 +284,15 @@ mod test {
             done.send(()).ok();
         });
 
-        let _guard = subscriber.listen().await;
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(DEFAULT_SIGNAL));
         assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
         assert_matches!(
             is_done.try_recv(),
             Err(oneshot::error::TryRecvError::Empty),
             "done shouldn't be finished"
         );
-        drop(_guard);
+        drop(guard);
         tokio::time::sleep(Duration::from_millis(5)).await;
         handler.done().await;
     }
@@ -288,6 +303,7 @@ mod test {
             SignalHandler::new(stream::iter([Some(DEFAULT_SIGNAL), Some(DEFAULT_SIGNAL)]));
         let subscriber = handler.subscribe().unwrap();
         let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(DEFAULT_SIGNAL));
         let mut signals = handler.subscribe_signals();
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -306,13 +322,12 @@ mod test {
     }
 
     /// COUNTER-CHARACTERIZATION, not a correctness proof: pins how the worker
-    /// currently folds an ordered SIGINT-then-SIGTERM sequence into the
+    /// currently folds an ordered Interrupt-then-Terminate sequence into the
     /// retained signal count while a shutdown guard is held. The count drops
-    /// signal type and source, so SIGINT+SIGTERM reaching the same threshold as
-    /// two SIGINTs is the observed behavior. This documents the input the
-    /// worker sees today; it does not assert that collapsing the two signals is
-    /// the desired OS signal policy.
-    #[cfg(not(windows))]
+    /// signal type and source, so Interrupt+Terminate reaching the same
+    /// threshold as two Interrupts is the observed behavior. This documents
+    /// the input the worker sees today; it does not assert that collapsing the
+    /// two signals is the desired OS signal policy.
     #[tokio::test]
     async fn test_followup_ordered_interrupt_then_terminate_is_retained() {
         // Gate the second signal on the test observing the first so delivery
@@ -334,6 +349,7 @@ mod test {
         }));
         let subscriber = handler.subscribe().unwrap();
         let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(Signal::Interrupt));
         let mut signals = handler.subscribe_signals();
 
         // Retain the first signal before allowing the second to be delivered.
@@ -388,14 +404,15 @@ mod test {
             close_done.send(()).ok();
         });
 
-        let _guard = subscriber.listen().await;
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), None);
         assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Close));
         assert_matches!(
             is_close_done.try_recv(),
             Err(oneshot::error::TryRecvError::Empty),
             "close shouldn't be finished"
         );
-        drop(_guard);
+        drop(guard);
         handler.done().await;
     }
 
@@ -410,10 +427,24 @@ mod test {
 
         handler.notify_signal();
 
-        let _guard = subscriber.listen().await.unwrap();
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(Signal::Interrupt));
         assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
-        drop(_guard);
+        drop(guard);
         handler.done().await;
+    }
+
+    #[tokio::test]
+    async fn test_subscriber_receives_each_signal_variant() {
+        for signal in [Signal::Interrupt, Signal::Terminate] {
+            let handler = SignalHandler::new(stream::iter([Some(signal)]));
+            let subscriber = handler.subscribe().unwrap();
+            let guard = subscriber.listen().await.unwrap();
+            assert_eq!(guard.signal(), Some(signal));
+            assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
+            drop(guard);
+            handler.done().await;
+        }
     }
 
     #[tokio::test]
@@ -432,9 +463,10 @@ mod test {
         let handler = SignalHandler::new(stream::iter([None]));
         let subscriber = handler.subscribe().unwrap();
 
-        let _guard = subscriber.listen().await;
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), None);
         assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Close));
-        drop(_guard);
+        drop(guard);
         handler.done().await;
     }
 
@@ -507,9 +539,10 @@ mod test {
             handler.subscribe().is_none(),
             "handler that has received a signal should not accept new subscribers"
         );
-        let _guard = subscriber.listen().await;
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(DEFAULT_SIGNAL));
         assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
-        drop(_guard);
+        drop(guard);
         handler.done().await;
     }
 }
