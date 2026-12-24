@@ -227,10 +227,9 @@ fn resolution_file_changed(
     pkg_dep_graph: &PackageGraph,
 ) -> bool {
     pkg_dep_graph
-        .change_knowledge()
-        .resolution_paths()
+        .resolution_files()
         .iter()
-        .any(|path| changed_files.iter().any(|file| file.as_str() == path))
+        .any(|file| changed_files.contains(file.path()))
 }
 
 /// Returns `None` when every package must be treated as changed.
@@ -911,5 +910,133 @@ mod tests {
 
         let result = affected_task_ids(&engine, &pkg_graph, &changed(&["file.txt"]), &[]);
         assert_eq!(result, HashSet::from([task, unaffected]));
+    }
+
+    #[tokio::test]
+    async fn resolution_files_gate_native_and_nested_lockfiles_only() {
+        use std::sync::Arc;
+
+        use turbopath::AbsoluteSystemPathBuf;
+        use turborepo_repository::{
+            change_knowledge::ChangeObservation,
+            external_resolution::ExternalResolutionDomainId,
+            toolchain::{
+                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+                WorkspaceRoot,
+            },
+        };
+
+        struct NativeContributor {
+            root: AbsoluteSystemPathBuf,
+        }
+        impl RepositoryContributor for NativeContributor {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::GO
+            }
+            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+                Box::pin(async move {
+                    let lib = DiscoveredPackage::package(
+                        Some("go-lib".to_string()),
+                        self.root.join_components(&["packages", "go-lib", "go.mod"]),
+                    );
+                    Ok(DiscoveredPackages::new(
+                        vec![lib],
+                        vec![WorkspaceRoot::new("go", self.root.clone())],
+                    )
+                    .with_change_observation(
+                        ChangeObservation::new()
+                            .with_resolution_file(
+                                "go.work.sum",
+                                ExternalResolutionDomainId::from_static("go"),
+                            )
+                            .with_resolution_file(
+                                "packages/go-lib/go.sum",
+                                ExternalResolutionDomainId::from_static("go"),
+                            ),
+                    ))
+                })
+            }
+            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+                Box::pin(async move {
+                    let discovered = self.discover_packages().await?;
+                    Ok(DiscoveredPackageScopes::from_full_observation(
+                        discovered.packages(),
+                        discovered.workspace_roots(),
+                    ))
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let manifest = root.join_components(&["packages", "web", "package.json"]);
+        manifest.ensure_dir().unwrap();
+        manifest.create_with_contents(r#"{"name":"web"}"#).unwrap();
+
+        let response = DiscoveryResponse {
+            workspaces: vec![WorkspaceData::new(manifest.clone(), None).unwrap()],
+            package_manager: PackageManager::Npm,
+        };
+        let pkg_graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(move || {
+                let response = response.clone();
+                async move { Ok(response) }
+            })
+            .with_package_jsons(Some(HashMap::from([(
+                manifest,
+                PackageJson {
+                    name: Some(Spanned::new("web".to_string())),
+                    ..Default::default()
+                },
+            )])))
+            .with_contributor(Arc::new(NativeContributor {
+                root: root.to_owned(),
+            }))
+            .without_external_dependencies()
+            .build()
+            .await
+            .unwrap();
+
+        let web_build = TaskId::new("web", "build");
+        let go_build = TaskId::new("go-lib", "build");
+        let engine = make_engine(
+            &[
+                (web_build.clone(), default_def()),
+                (go_build.clone(), default_def()),
+            ],
+            &[],
+        );
+
+        // Both root and nested native resolution files trigger lockfile analysis.
+        for file in [
+            "go.work.sum",
+            &["packages", "go-lib", "go.sum"].join(std::path::MAIN_SEPARATOR_STR),
+        ] {
+            let result = affected_task_ids_with_managed_setup(
+                &engine,
+                &pkg_graph,
+                &turborepo_types::TaskInputChanges::from_tracked(changed(&[file])),
+                &[],
+                false,
+                || lockfile_changed_for("go-lib"),
+            );
+            assert_eq!(
+                result,
+                HashSet::from([go_build.clone()]),
+                "native resolution file {file} must seed only affected tasks"
+            );
+        }
+
+        // An inactive JavaScript lockfile must not trigger lockfile analysis.
+        let inactive = affected_task_ids_with_managed_setup(
+            &engine,
+            &pkg_graph,
+            &turborepo_types::TaskInputChanges::from_tracked(changed(&["yarn.lock"])),
+            &[],
+            false,
+            || unreachable!("yarn.lock is not a resolution file of this npm graph"),
+        );
+        assert!(inactive.is_empty(), "{inactive:?}");
     }
 }

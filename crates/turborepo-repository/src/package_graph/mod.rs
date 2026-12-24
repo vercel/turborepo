@@ -43,7 +43,7 @@ pub use projections::{
 };
 pub use turborepo_task_id::{PackageName, ROOT_PKG_NAME};
 
-pub use crate::package_json::DependencyKind;
+pub use crate::{change_knowledge::ResolutionFile, package_json::DependencyKind};
 
 /// Outcome of reading the JavaScript external resolution (lockfile) domain.
 ///
@@ -900,6 +900,27 @@ impl PackageGraph {
     /// Foundational change knowledge for watch classification.
     pub fn change_knowledge(&self) -> &crate::change_knowledge::ChangeKnowledge {
         &self.change_knowledge
+    }
+
+    /// Every repository-root-relative resolution file known to this graph,
+    /// paired with the external-resolution domain that owns it.
+    pub fn resolution_files(&self) -> &[ResolutionFile] {
+        self.change_knowledge.resolution_files()
+    }
+
+    /// Whether this graph has a comparison adapter that diffs `file` when it
+    /// changes. JavaScript lockfiles always compare through the JavaScript
+    /// path; native resolution files are compared only when a
+    /// [`crate::resolution_diff::ResolutionDiff`] claims the file.
+    pub(crate) fn compares_resolution_file(
+        &self,
+        file: &crate::change_knowledge::ResolutionFile,
+    ) -> bool {
+        file.domain() == &javascript::RESOLUTION_DOMAIN
+            || self
+                .resolution_diffs
+                .iter()
+                .any(|diff| diff.resolution_file() == file.path().to_unix().as_str())
     }
 
     /// Watch classification facts retained by this graph generation.

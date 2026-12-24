@@ -9,9 +9,8 @@ use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_repository::{
     change_mapper::{
-        AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, DefaultPackageChangeMapper,
-        Error, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
-        PackageInclusionReason,
+        AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, Error,
+        GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges, PackageInclusionReason,
     },
     package_graph::{ExternalDependencyChange, PackageGraph, PackageName},
     repo_files::RepoFiles,
@@ -280,22 +279,11 @@ impl LockfileChangeReader<'_> {
         changed_files: &HashSet<AnchoredSystemPathBuf>,
     ) -> LockfileContents {
         let mut changed = Vec::new();
-        for path in self.pkg_graph.change_knowledge().resolution_paths() {
-            let Ok(relative) = turbopath::RelativeUnixPath::new(path) else {
-                continue;
-            };
-            let lockfile_path = self.turbo_root.join_unix_path(relative);
-            if !ChangeMapper::<DefaultPackageChangeMapper>::lockfile_changed(
-                self.turbo_root,
-                changed_files,
-                &lockfile_path,
-            ) {
+        for file in self.pkg_graph.resolution_files() {
+            if !changed_files.contains(file.path()) {
                 continue;
             }
-            let Ok(path) = self.turbo_root.anchor(&lockfile_path) else {
-                debug!("lockfile changed but was outside the repository");
-                return LockfileContents::UnknownChange;
-            };
+            let lockfile_path = self.turbo_root.resolve(file.path());
             // Read the base lockfile at the same revision the changed files
             // were diffed against; with a diverged base branch that is the
             // merge base, not the branch tip.
@@ -309,7 +297,7 @@ impl LockfileChangeReader<'_> {
             changed.push((
                 lockfile_path,
                 ChangedResolutionFile {
-                    path,
+                    path: file.path().to_owned(),
                     previous_contents,
                 },
             ));
