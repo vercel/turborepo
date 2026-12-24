@@ -105,21 +105,8 @@ impl<'a> Invocation<'a> {
                 Ok(usage::Event::Command(named)) => {
                     if scan.command.is_none() {
                         scan.command = Some(named.name);
-                        let start = parser.command_start();
-                        // A declared command consumed the word that named it, so
-                        // the word just before its start is the name or an alias.
-                        // The default command keeps that word for its first
-                        // argument.
-                        let named_explicitly = start
-                            .checked_sub(1)
-                            .and_then(|index| argv.get(index))
-                            .is_some_and(|word| {
-                                let word = word.as_encoded_bytes();
-                                word == named.name.as_bytes()
-                                    || named.aliases.iter().any(|alias| word == alias.as_bytes())
-                            });
-                        if !named_explicitly {
-                            scan.default_command_start = Some(start);
+                        if !names_command_explicitly(argv, named.name) {
+                            scan.default_command_start = Some(parser.command_start());
                         }
                     }
                 }
@@ -228,6 +215,27 @@ fn text(value: &[u8]) -> String {
     String::from_utf8_lossy(value).into_owned()
 }
 
+/// Whether `argv` names `command` explicitly rather than handing its first
+/// word to the default command. The same grammar is read with the default
+/// command removed, where only a declared command name produces a command
+/// event.
+fn names_command_explicitly(argv: &[&OsStr], command: &str) -> bool {
+    let root = Args::command();
+    let without_default = usage::Command {
+        default_subcommand: None,
+        ..*root
+    };
+    let mut parser = usage::Parser::new(&without_default, argv);
+    while let Some(event) = parser.next_event() {
+        match event {
+            Ok(usage::Event::Command(named)) => return named.name == command,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -264,6 +272,14 @@ mod tests {
         );
         assert_eq!(
             default_command_words(&["turbo", "--skip-infer", "__internal_lsp", "--probe", "--"]),
+            words(&["__internal_lsp", "--probe"])
+        );
+    }
+
+    #[test]
+    fn a_global_value_named_run_does_not_hide_the_default_command() {
+        assert_eq!(
+            default_command_words(&["turbo", "--cwd", "run", "__internal_lsp", "--probe"]),
             words(&["__internal_lsp", "--probe"])
         );
     }

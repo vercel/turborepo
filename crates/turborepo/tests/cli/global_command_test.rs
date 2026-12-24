@@ -81,6 +81,7 @@ fn the_lsp_probe_answers_before_cli_initialization() {
             "--probe",
         ],
         vec!["--cwd", "missing", "__internal_lsp", "--probe"],
+        vec!["--cwd", "run", "__internal_lsp", "--probe"],
     ] {
         let output = run_turbo(dir.path(), &args);
         assert_eq!(output.status.code(), Some(0), "{args:?}");
