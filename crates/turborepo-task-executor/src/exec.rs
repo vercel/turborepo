@@ -1248,7 +1248,7 @@ mod tests {
             let grouping = turborepo_log::grouping::GroupingLayer::new(logger, mode);
             let handle = grouping.task_with_label("//#build", "build");
 
-            let manager = ProcessManager::new(false);
+            let manager = ProcessManager::new(false, false);
             let mut executor = make_executor(
                 "build",
                 "hash-order",
@@ -1370,7 +1370,7 @@ mod tests {
             "build",
             "hash-cached",
             node_command(&repo_root, "process.stdout.write('cached-line\\n')"),
-            ProcessManager::new(false),
+            ProcessManager::new(false, false),
             false,
             first_cache,
         );
@@ -1408,7 +1408,7 @@ mod tests {
             "build",
             "hash-cached",
             node_command(&repo_root, "process.exit(99)"),
-            ProcessManager::new(false),
+            ProcessManager::new(false, false),
             false,
             second_cache,
         );
@@ -1497,7 +1497,7 @@ mod tests {
                 &repo_root,
                 "process.stdout.write('boom\\n'); process.exit(2)",
             ),
-            ProcessManager::new(false),
+            ProcessManager::new(false, false),
             false,
             task_cache,
         );
@@ -1574,7 +1574,7 @@ mod tests {
             logger,
             turborepo_log::grouping::GroupingMode::Passthrough,
         );
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut executor = make_executor(
             "dev",
             "hash-cancel",
@@ -1665,7 +1665,7 @@ mod tests {
                 "process.stdin.resume(); process.stdin.on('end', () => { \
                  process.stdout.write('stdin-closed\\n'); });",
             ),
-            ProcessManager::new(false),
+            ProcessManager::new(false, false),
             false,
             task_cache,
         );
@@ -1721,7 +1721,7 @@ mod tests {
             logger,
             turborepo_log::grouping::GroupingMode::Passthrough,
         );
-        let manager = ProcessManager::new(true);
+        let manager = ProcessManager::new(true, false);
         manager.set_pty_size(24, 80);
         let mut executor = make_executor(
             "dev",
@@ -1806,7 +1806,7 @@ mod tests {
             logger,
             turborepo_log::grouping::GroupingMode::Passthrough,
         );
-        let manager = ProcessManager::new(true);
+        let manager = ProcessManager::new(true, false);
         manager.set_pty_size(24, 80);
         let mut executor = make_executor(
             "dev",

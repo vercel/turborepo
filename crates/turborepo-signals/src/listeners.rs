@@ -1,8 +1,14 @@
 #![allow(clippy::disallowed_methods)]
 
+use std::ffi::OsStr;
+
 use futures::{Stream, stream};
 
 use crate::signals::Signal;
+
+/// The environment variable through which the Windows npm wrapper supplies the
+/// file descriptor it relays Ctrl-C over.
+pub const WINDOWS_CTRL_C_FD_ENV: &str = "__TURBO_WINDOWS_CTRL_C_FD";
 
 #[derive(Debug, thiserror::Error)]
 #[error("Failed to register signal handler: {0}")]
@@ -40,15 +46,40 @@ pub fn get_signal() -> Result<impl Stream<Item = Option<Signal>>, Error> {
 #[cfg(windows)]
 pub fn wrapper_ctrl_c()
 -> Result<Option<tokio::sync::mpsc::UnboundedReceiver<Option<Signal>>>, Error> {
-    Ok(
-        wrapper_ctrl_c_fd_from_env(std::env::var_os("__TURBO_WINDOWS_CTRL_C_FD"))
-            .map(wrapper_ctrl_c_receiver)
-            .transpose()?,
-    )
+    Ok(wrapper_ctrl_c_fd()
+        .map(wrapper_ctrl_c_receiver)
+        .transpose()?)
 }
 
 #[cfg(windows)]
-fn wrapper_ctrl_c_fd_from_env(value: Option<std::ffi::OsString>) -> Option<i32> {
+fn wrapper_ctrl_c_fd() -> Option<i32> {
+    static FD: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *FD.get_or_init(|| {
+        wrapper_ctrl_c_fd_from_env(std::env::var_os(WINDOWS_CTRL_C_FD_ENV).as_deref())
+    })
+}
+
+/// Whether a `__TURBO_WINDOWS_CTRL_C_FD` value names the npm wrapper's Ctrl-C
+/// relay pipe.
+pub fn wrapper_ctrl_c_enabled(value: Option<&OsStr>) -> bool {
+    wrapper_ctrl_c_fd_from_env(value).is_some()
+}
+
+/// Whether this process receives Ctrl-C through the npm wrapper's relay pipe.
+///
+/// The process environment is read once; callers pass the result as a flag.
+pub fn has_wrapper_ctrl_c() -> bool {
+    #[cfg(windows)]
+    {
+        wrapper_ctrl_c_fd().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn wrapper_ctrl_c_fd_from_env(value: Option<&OsStr>) -> Option<i32> {
     value.and_then(|fd| fd.to_str()?.parse::<i32>().ok())
 }
 
@@ -79,16 +110,27 @@ fn wrapper_ctrl_c_receiver(
     Ok(rx)
 }
 
-#[cfg(windows)]
 #[cfg(test)]
 mod tests {
-    use super::wrapper_ctrl_c_fd_from_env;
+    use std::ffi::OsStr;
+
+    use super::{wrapper_ctrl_c_enabled, wrapper_ctrl_c_fd_from_env};
 
     #[test]
     fn parses_wrapper_ctrl_c_fd() {
-        assert_eq!(wrapper_ctrl_c_fd_from_env(Some("3".into())), Some(3));
-        assert_eq!(wrapper_ctrl_c_fd_from_env(Some("not-a-fd".into())), None);
+        assert_eq!(wrapper_ctrl_c_fd_from_env(Some(OsStr::new("3"))), Some(3));
+        assert_eq!(
+            wrapper_ctrl_c_fd_from_env(Some(OsStr::new("not-a-fd"))),
+            None
+        );
         assert_eq!(wrapper_ctrl_c_fd_from_env(None), None);
+    }
+
+    #[test]
+    fn wrapper_relay_requires_a_parseable_fd() {
+        assert!(wrapper_ctrl_c_enabled(Some(OsStr::new("3"))));
+        assert!(!wrapper_ctrl_c_enabled(Some(OsStr::new("not-a-fd"))));
+        assert!(!wrapper_ctrl_c_enabled(None));
     }
 }
 

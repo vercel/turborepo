@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods)]
-
 use std::{io, time::Duration};
 
 use portable_pty::{Child as PtyChild, MasterPty as PtyController, native_pty_system};
@@ -38,6 +36,10 @@ pub(super) struct ChildHandle {
     /// never reach them on their own.
     #[cfg(windows)]
     pty_input: Option<SharedPtyInput>,
+    /// Whether the npm wrapper owns Ctrl-C, so Windows children need a
+    /// synthesized console event during graceful shutdown.
+    #[cfg(windows)]
+    wrapper_ctrl_c: bool,
 }
 
 #[cfg(windows)]
@@ -380,7 +382,9 @@ pub(crate) fn is_pid_alive(pid: libc::pid_t) -> bool {
 
 impl ChildHandle {
     #[tracing::instrument(skip(command))]
-    pub(super) fn spawn_normal(command: Command) -> io::Result<SpawnResult> {
+    pub(super) fn spawn_normal(command: Command, wrapper_ctrl_c: bool) -> io::Result<SpawnResult> {
+        #[cfg(not(windows))]
+        let _ = wrapper_ctrl_c;
         #[cfg(windows)]
         let command_for_fallback = command.clone();
 
@@ -401,9 +405,6 @@ impl ChildHandle {
                 None
             }
         };
-
-        #[cfg(windows)]
-        let wrapper_ctrl_c = std::env::var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some();
 
         #[cfg(windows)]
         use std::os::windows::process::CommandExt as _;
@@ -520,6 +521,8 @@ impl ChildHandle {
                 root_identity: root_identity.clone(),
                 #[cfg(windows)]
                 pty_input: None,
+                #[cfg(windows)]
+                wrapper_ctrl_c,
             },
             io: ChildIO {
                 stdin,
@@ -536,7 +539,10 @@ impl ChildHandle {
         command: Command,
         size: PtySize,
         #[cfg(unix)] pty_termios: Option<libc::termios>,
+        wrapper_ctrl_c: bool,
     ) -> io::Result<SpawnResult> {
+        #[cfg(not(windows))]
+        let _ = wrapper_ctrl_c;
         let keep_stdin_open = command.will_open_stdin();
 
         let command = portable_pty::CommandBuilder::from(command);
@@ -668,6 +674,8 @@ impl ChildHandle {
                 root_identity: root_identity.clone(),
                 #[cfg(windows)]
                 pty_input,
+                #[cfg(windows)]
+                wrapper_ctrl_c,
             },
             io: ChildIO { stdin, output },
             controller: Some(controller),
@@ -993,7 +1001,7 @@ impl ChildHandle {
     #[cfg(windows)]
     pub(super) fn send_graceful_interrupt(&self) -> bool {
         let Some(pty_input) = &self.pty_input else {
-            if std::env::var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some()
+            if self.wrapper_ctrl_c
                 && let Some(pid) = self.pid
             {
                 let sent = send_ctrl_c_to_child_console(pid);

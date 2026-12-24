@@ -87,7 +87,7 @@ impl Child {
         }
         #[cfg(not(unix))]
         {
-            Self::spawn_inner(command, shutdown_style, pty_size)
+            Self::spawn_inner(command, shutdown_style, pty_size, false)
         }
     }
 
@@ -98,7 +98,17 @@ impl Child {
         pty_size: Option<PtySize>,
         pty_termios: Option<libc::termios>,
     ) -> std::io::Result<Self> {
-        Self::spawn_inner(command, shutdown_style, pty_size, pty_termios)
+        Self::spawn_inner(command, shutdown_style, pty_size, pty_termios, false)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn spawn_with_wrapper(
+        command: Command,
+        shutdown_style: ShutdownStyle,
+        pty_size: Option<PtySize>,
+        wrapper_ctrl_c: bool,
+    ) -> std::io::Result<Self> {
+        Self::spawn_inner(command, shutdown_style, pty_size, wrapper_ctrl_c)
     }
 
     fn spawn_inner(
@@ -106,6 +116,7 @@ impl Child {
         shutdown_style: ShutdownStyle,
         pty_size: Option<PtySize>,
         #[cfg(unix)] pty_termios: Option<libc::termios>,
+        wrapper_ctrl_c: bool,
     ) -> std::io::Result<Self> {
         let label = command.label();
         #[cfg(test)]
@@ -119,14 +130,14 @@ impl Child {
         } = if let Some(size) = pty_size {
             #[cfg(unix)]
             {
-                ChildHandle::spawn_pty(command, size, pty_termios)
+                ChildHandle::spawn_pty(command, size, pty_termios, false)
             }
             #[cfg(not(unix))]
             {
-                ChildHandle::spawn_pty(command, size)
+                ChildHandle::spawn_pty(command, size, wrapper_ctrl_c)
             }
         } else {
-            ChildHandle::spawn_normal(command)
+            ChildHandle::spawn_normal(command, wrapper_ctrl_c)
         }?;
 
         let pid = child.pid();

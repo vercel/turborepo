@@ -520,6 +520,7 @@ impl RunBuilder {
             turborepo_stdio::stdout().is_terminal() &&
             // - if we're on windows, we're using the UI
             (!cfg!(windows) || matches!(input.opts.run_opts.ui_mode, UIMode::Tui)),
+            turborepo_signals::listeners::has_wrapper_ctrl_c(),
         );
 
         let RunBuilderInput {

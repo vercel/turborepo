@@ -2432,7 +2432,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pty_resize_listener_applies_the_pane_size_before_a_task_starts() {
-        let processes = ProcessManager::new(true);
+        let processes = ProcessManager::new(true, false);
         let (pane_size_tx, pane_size_rx) = tokio::sync::watch::channel(None);
         pane_size_tx
             .send(Some(tui::event::PaneSize {
@@ -2472,7 +2472,7 @@ mod tests {
 
     #[tokio::test]
     async fn pty_resize_listener_stops_when_process_manager_closes() {
-        let processes = ProcessManager::new(false);
+        let processes = ProcessManager::new(false, false);
         let (tx, rx) =
             tokio::sync::watch::channel(Some(tui::event::PaneSize { rows: 24, cols: 80 }));
 
@@ -2494,7 +2494,7 @@ mod tests {
 
     #[tokio::test]
     async fn pty_resize_listener_stops_when_tui_channel_closes() {
-        let processes = ProcessManager::new(false);
+        let processes = ProcessManager::new(false, false);
         let (tx, rx) = tokio::sync::watch::channel(None);
 
         let listener = spawn_pty_resize_listener(processes, rx);
