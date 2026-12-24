@@ -24,16 +24,14 @@ pub fn change_detector<'a>(
     root_turbo_json: &'a TurboJson,
     repo_files: &RepoFiles,
 ) -> Result<ScopeChangeDetector<'a>, ResolutionError> {
-    // With `globalConfiguration`, `global.inputs` are task inputs only when the
-    // current request uses task-input matching, so they must not map a change to
-    // `All(GlobalDepsChanged)` here: that early return skips lockfile and
-    // root-dependency resolution, and tasks that exclude the global input still
-    // need those changes. A plain Git-range filter with only
-    // `affectedUsingTaskInputs` set stays package-level and keeps the legacy
-    // all-packages behavior for global inputs.
-    let task_level_inputs = root_turbo_json.future_flags.filter_using_tasks
-        || (opts.affected_range.is_some()
-            && root_turbo_json.future_flags.affected_using_task_inputs);
+    // With `globalConfiguration`, `global.inputs` are task inputs only for an
+    // affected-range request that opted into task-input matching; package-level
+    // queries keep the legacy all-packages behavior even when `filterUsingTasks`
+    // is on. Without this, that early return skips lockfile and root-dependency
+    // resolution, and tasks that exclude the global input still need those
+    // changes.
+    let task_level_inputs =
+        opts.affected_range.is_some() && root_turbo_json.future_flags.affected_using_task_inputs;
     let root_global_deps = if task_level_inputs {
         root_turbo_json.global_deps_for_hash()
     } else {

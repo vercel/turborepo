@@ -745,3 +745,55 @@ fn test_affected_using_task_inputs_alone_applies_exclusions() {
         "affectedUsingTaskInputs alone must apply app-b#build's exclusion of config.txt"
     );
 }
+
+/// `filterUsingTasks` does not make `affectedPackages` task-input aware, so a
+/// global input change still selects every consuming workspace there.
+#[test]
+fn test_filter_using_tasks_keeps_package_level_affected_globals() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_fixture(
+        tempdir.path(),
+        r#"{
+  "futureFlags": {
+    "globalConfiguration": true,
+    "filterUsingTasks": true
+  },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}"#,
+    );
+    let base = head_sha(tempdir.path());
+
+    fs::write(tempdir.path().join("config.txt"), "changed value").unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(
+        tempdir.path(),
+        &["commit", "-m", "change global input", "--quiet"],
+    );
+
+    let query = format!("query {{ affectedPackages(base: \"{base}\") {{ items {{ name }} }} }}");
+    let output = run_turbo(tempdir.path(), &["query", &query]);
+    assert!(
+        output.status.success(),
+        "affected packages query failed: {}",
+        combined_output(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: HashSet<&str> = json["data"]["affectedPackages"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains("app-a") && names.contains("app-b"),
+        "package-level affectedPackages must keep global.inputs for every workspace with \
+         filterUsingTasks on: {names:?}"
+    );
+}
