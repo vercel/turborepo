@@ -180,9 +180,9 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             assert_eq!(path.read_to_string().unwrap(), *expected);
         }
         let log_dir = root.join_components(&["packages", "app", ".turbo"]);
-        // A user-owned .log in the reserved directory must not be mistaken for
-        // a managed digest-named task log when output globs are broad.
+        let centralized_dir = root.resolve(&turborepo_types::centralized_task_log_dir());
         let notes = log_dir.join_component("notes.log");
+        notes.ensure_dir().unwrap();
         notes.create_with_contents("user artifact\n").unwrap();
         for (index, task) in tasks.iter_mut().enumerate() {
             task.save_outputs(
@@ -198,7 +198,12 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         // Restore each archive into an empty log directory. Restoring all entries
         // together could hide an archive accidentally containing a peer's log.
         for (index, task) in tasks.iter_mut().enumerate() {
-            std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
+            if log_dir.exists() {
+                std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
+            }
+            if centralized_dir.exists() {
+                std::fs::remove_dir_all(centralized_dir.as_std_path()).unwrap();
+            }
             let (sink, mut handle) = recording_task_handle();
             assert!(
                 task.restore_outputs(
@@ -227,7 +232,9 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         if broad_outputs {
             continue;
         }
-        std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
+        if centralized_dir.exists() {
+            std::fs::remove_dir_all(centralized_dir.as_std_path()).unwrap();
+        }
         let mut restorations = tokio::task::JoinSet::new();
         for (index, mut task) in tasks.into_iter().enumerate() {
             let expected = contents[index].clone();
@@ -311,7 +318,7 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
         .map(|task| task.log_file_path.to_realpath().unwrap())
         .collect();
     assert_eq!(physical_paths.len(), NAMES.len());
-    let physical_log_dir = root.join_components(&["packages", "app", ".turbo"]);
+    let physical_log_dir = root.resolve(&turborepo_types::centralized_task_log_dir());
     for (name, task) in NAMES.iter().zip(&tasks) {
         let physical = task.log_file_path.to_realpath().unwrap();
         assert_eq!(
@@ -324,8 +331,8 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(turborepo_types::is_scoped_task_log_filename(filename));
-        assert!(filename.starts_with("turbo-build-"));
+        assert!(turborepo_types::is_centralized_task_log_filename(filename));
+        assert!(filename.starts_with("turbo-"));
         let digest = filename
             .strip_suffix(".log")
             .unwrap()
@@ -392,7 +399,10 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
                 .unwrap();
             let definition = TaskDefinition {
                 outputs: TaskOutputs {
-                    inclusions: vec!["logs".to_string(), format!("logs/{peer_filename}")],
+                    inclusions: vec![
+                        "logs".to_string(),
+                        format!("logs/task-logs/{peer_filename}"),
+                    ],
                     exclusions: Vec::new(),
                 },
                 ..definition
@@ -415,10 +425,10 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
             writer.flush().unwrap();
         }
         let app = root.join_components(&["packages", "app"]);
-        std::os::unix::fs::symlink(".turbo", app.join_component("logs")).unwrap();
+        std::os::unix::fs::symlink("../../.turbo", app.join_component("logs")).unwrap();
         // For the glob variant, a non-managed file proves that the symlink's
         // contents really are followed. The literal variant does not select it.
-        let notes = app.join_components(&[".turbo", "notes.log"]);
+        let notes = root.join_components(&[".turbo", "notes.log"]);
         notes.create_with_contents("user artifact\n").unwrap();
         let task = &mut tasks[0];
         let telemetry = PackageTaskEventBuilder::new(NAMES[0], "build");
@@ -520,7 +530,7 @@ impl SnapshotOutputWatcher {
                 WatchRegistration {
                     hash: task.hash.clone(),
                     inclusions: task
-                        .repo_relative_globs
+                        .user_output_globs
                         .inclusions
                         .iter()
                         .map(|glob| glob.replace('\\', "/"))
@@ -775,6 +785,7 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     let definition = TaskDefinition {
         outputs: TaskOutputs {
             inclusions: vec![
+                ".turbo/task-logs/**".to_string(),
                 "packages/app/.turbo/**".to_string(),
                 "packages/solo/.turbo/**".to_string(),
             ],
@@ -790,7 +801,6 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
             hash: "root-capture",
         })
         .unwrap();
-    assert!(root_task.scoped_log_glob().is_none());
     let mut writer = root_task.output_writer(std::io::sink()).unwrap();
     writeln!(writer, "root output").unwrap();
     writer.flush().unwrap();

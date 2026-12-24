@@ -324,23 +324,27 @@ fn colocated_task_logs_are_isolated_and_restored_with_stable_hashes() {
         );
         let path = log_file(current);
         assert!(paths.insert(path.clone()), "shared log path: {path}");
-        let legacy = format!("{directory}/.turbo/turbo-build.log");
-        if *directory == "packages/lib" {
-            assert_ne!(path, legacy, "co-located identities need namespaced logs");
-            let package_label = package.replace(['.', '/'], "-");
-            assert!(path.starts_with(&format!("{directory}/.turbo/turbo-build-{package_label}-")));
-            assert_eq!(
-                path.rsplit_once('/').unwrap().0,
-                "packages/lib/.turbo",
-                "scoped logs must not introduce another directory"
-            );
-            assert!(
-                !dir.join(legacy).exists(),
-                "no legacy shared log should be written"
-            );
-        } else {
-            assert_eq!(path, legacy, "non-shared directories keep legacy paths");
-        }
+        let log_namespace = (*directory == "packages/lib").then_some(*package);
+        let expected_spec = turborepo_types::TaskLogSpec::new(
+            package,
+            turbopath::AnchoredSystemPath::new(directory).unwrap(),
+            "build",
+            log_namespace,
+        );
+        assert_eq!(
+            path,
+            expected_spec.disk_unix_path().as_str(),
+            "all task logs live under .turbo/task-logs"
+        );
+        assert_eq!(
+            path.rsplit_once('/').unwrap().0,
+            ".turbo/task-logs",
+            "centralized task logs live flat under .turbo/task-logs"
+        );
+        assert!(
+            !dir.join(format!("{directory}/.turbo")).exists(),
+            "no per-package .turbo directory should be created for {package}"
+        );
         let hash = current["hash"].as_str().unwrap();
         assert!(!hash.is_empty());
         assert!(

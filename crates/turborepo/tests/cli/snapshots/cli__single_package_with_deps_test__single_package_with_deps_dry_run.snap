@@ -25,7 +25,7 @@ build
   Cached (Remote)                = false
   Command                        = echo building > foo.txt
   Outputs                        = foo.txt
-  Log File                       = .turbo/turbo-build.log
+  Log File                       = .turbo/task-logs/turbo-root-build-5bcd69802e725118.log
   Dependencies                   = 
   Dependents                     = test
   With                           = 
@@ -44,7 +44,7 @@ test
   Cached (Remote)                = false
   Command                        = cat foo.txt
   Outputs                        = 
-  Log File                       = .turbo/turbo-test.log
+  Log File                       = .turbo/task-logs/turbo-root-test-31aa1f9ee74199ff.log
   Dependencies                   = build
   Dependents                     = 
   With                           = 

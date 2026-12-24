@@ -51,10 +51,16 @@ fn test_log_prefix_modes() {
     assert!(stdout.contains("build-app-a"));
     assert!(!stdout.contains("app-a:build:"));
 
-    // Check cached log file doesn't have prefixes
-    let log = std::fs::read_to_string(tempdir.path().join("app-a/.turbo/turbo-build.log")).unwrap();
+    let log_spec = turborepo_types::TaskLogSpec::new(
+        "app-a",
+        turbopath::AnchoredSystemPath::new("app-a").unwrap(),
+        "build",
+        None,
+    );
+    let log = std::fs::read_to_string(tempdir.path().join(log_spec.disk_path().as_str())).unwrap();
     assert!(log.contains("build-app-a"));
     assert!(!log.contains("app-a:build:"));
+    assert!(!tempdir.path().join("app-a/.turbo").exists());
 
     let output = run_turbo(tempdir.path(), &["run", "build", "--log-prefix=none"]);
     let stdout = String::from_utf8_lossy(&output.stdout);

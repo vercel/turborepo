@@ -7,6 +7,7 @@ use std::{
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 
 use crate::{
+    ArchivePathRemap,
     cache_archive::{self, CacheReader, CacheWriter, RestoreManifest},
     signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
 };
@@ -17,12 +18,21 @@ pub(crate) struct Artifact {
 }
 
 impl Artifact {
+    #[cfg(test)]
     pub(crate) fn from_files(
         anchor: &AbsoluteSystemPath,
         files: &[AnchoredSystemPathBuf],
     ) -> Result<Self, cache_archive::Error> {
+        Self::from_files_with_remap(anchor, files, &ArchivePathRemap::none())
+    }
+
+    pub(crate) fn from_files_with_remap(
+        anchor: &AbsoluteSystemPath,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
+    ) -> Result<Self, cache_archive::Error> {
         let mut cache_archive = CacheWriter::spooled(ARTIFACT_MEMORY_THRESHOLD)?;
-        let manifest = cache_archive.add_files(anchor, files)?;
+        let manifest = cache_archive.add_files_with_remap(anchor, files, remap)?;
         let mut spool = cache_archive.finish_spooled()?;
         spool.seek(SeekFrom::Start(0))?;
         Ok(Self {
@@ -77,16 +87,18 @@ impl ArtifactBody {
         self: &Arc<Self>,
         anchor: &AbsoluteSystemPath,
     ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
-        self.restore_with_manifest(anchor, None)
+        self.restore_with_manifest(anchor, None, &ArchivePathRemap::none())
     }
 
     pub(crate) fn restore_with_manifest(
         self: &Arc<Self>,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
+        remap: &ArchivePathRemap,
     ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
         let mut cache_reader = CacheReader::from_reader(self.reader()?, true)?;
-        let (files, manifest) = cache_reader.restore(anchor, previous_manifest)?;
+        let (files, manifest) =
+            cache_reader.restore_with_remap(anchor, previous_manifest, remap)?;
         Ok((
             files,
             Artifact {

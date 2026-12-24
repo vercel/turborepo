@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_graphql::{Any, Enum, InputObject, Json, Object, SimpleObject, Value};
-use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskDefinitionExt};
+use turborepo_types::TaskCommandOverride;
 
 use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package};
 
@@ -277,17 +277,7 @@ impl RepositoryTask {
             .repo_context()
             .pkg_dep_graph()
             .package_task_context(self.package.get_name())?;
-        let relative_log_file = TaskDefinition::workspace_relative_log_file(
-            &self.name,
-            package_context.log_namespace(),
-        );
-        Some(
-            package_context
-                .directory()
-                .to_owned()
-                .join(&relative_log_file)
-                .to_string(),
-        )
+        Some(package_context.task_log(&self.name).disk_path().to_string())
     }
 
     /// The hash this task contributes to cache lookups, matching the hash
