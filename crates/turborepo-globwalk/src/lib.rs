@@ -5290,7 +5290,9 @@ mod pattern_set_test {
                 *expected,
                 "{include:?} !{exclude:?}"
             );
-            let walked = patterns.walk(&root, WalkType::All, Settings::default()).unwrap();
+            let walked = patterns
+                .walk(&root, WalkType::All, Settings::default())
+                .unwrap();
             let inside: HashSet<String> = walked
                 .iter()
                 .filter_map(|path| path.as_std_path().strip_prefix(root.as_std_path()).ok())
