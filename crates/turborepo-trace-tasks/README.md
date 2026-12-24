@@ -1,5 +1,23 @@
 # turborepo-trace-tasks
 
+## Python task support (`python`)
+
+The Python support lives behind the `python` cargo feature, which is off by default: the tox and
+nox task sources, the `py-dist` packaging task, first-party console scripts, the Python code
+generators, and the `pytest` adapter they feed (`turborepo-trace-frameworks/python`). A build
+without it reads no `tox.ini`, `noxfile.py`, `pyproject.toml`, `setup.py`, or `MANIFEST.in`. The
+trace crates' tests turn it on through their dev-dependencies. To build `turbo` with it:
+
+```sh
+cargo build -p turbo -p turborepo-trace-tasks --features turborepo-trace-tasks/python
+```
+
+A module that reads Python files belongs behind the same feature, in `Cargo.toml` and on its
+registration in `sources::sources()`, `sources::recognizers()` or `codegen::recognizers()`. Two
+readers stay outside it because Turborepo supports the input itself: `sources::native` reads
+`pyproject.toml` for uv workspaces, and the `pytest` recognizer in `recognizers::testrunners`
+still recognizes a `pytest` run without the adapter, reporting what the run reads as unknown.
+
 ## Adding a tool to the task recognizers
 
 Commands in package scripts, Makefiles and CI steps are matched against the tool registry (this crate). An unknown command is already sound: the task falls back to its whole package directory. A recognizer only buys precision. Pick the cheapest tier that fits:
