@@ -558,22 +558,22 @@ impl OutputWatcher for SnapshotOutputWatcher {
     fn get_changed_outputs(
         &self,
         hash: String,
-        output_globs: Vec<String>,
+        output_globs: PatternSet,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>> + Send>,
     > {
         self.checks.lock().unwrap().push(hash.clone());
+        let inclusions = output_globs.inclusions();
         let changed = if hash.ends_with("-task-log") {
-            assert_eq!(output_globs.len(), 1);
+            assert_eq!(inclusions.len(), 1);
             let snapshots = self.snapshots.lock().unwrap();
             let unchanged = snapshots.get(&hash).is_some_and(|snapshot| {
-                snapshot.glob == output_globs[0]
-                    && snapshot.bytes == self.read_log(&output_globs[0])
+                snapshot.glob == inclusions[0] && snapshot.bytes == self.read_log(&inclusions[0])
             });
             if unchanged {
                 HashSet::new()
             } else {
-                output_globs.into_iter().collect()
+                inclusions.iter().cloned().collect()
             }
         } else {
             HashSet::new()
@@ -584,28 +584,29 @@ impl OutputWatcher for SnapshotOutputWatcher {
     fn notify_outputs_written(
         &self,
         hash: String,
-        output_globs: Vec<String>,
-        output_exclusion_globs: Vec<String>,
+        output_globs: PatternSet,
         _time_saved: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>>
     {
+        let inclusions = output_globs.inclusions().to_vec();
+        let exclusions = output_globs.exclusions().to_vec();
         if hash.ends_with("-task-log") {
-            assert_eq!(output_globs.len(), 1);
-            assert!(output_exclusion_globs.is_empty());
+            assert_eq!(inclusions.len(), 1);
+            assert!(exclusions.is_empty());
             self.snapshots.lock().unwrap().insert(
                 hash.clone(),
                 LogSnapshot {
-                    glob: output_globs[0].clone(),
-                    bytes: self.read_log(&output_globs[0]),
+                    glob: inclusions[0].clone(),
+                    bytes: self.read_log(&inclusions[0]),
                 },
             );
         } else {
-            assert_eq!(output_exclusion_globs, vec!["packages/app/.turbo/**"]);
+            assert_eq!(exclusions, vec!["packages/app/.turbo/**"]);
         }
         self.registrations.lock().unwrap().push(WatchRegistration {
             hash,
-            inclusions: output_globs,
-            exclusions: output_exclusion_globs,
+            inclusions,
+            exclusions,
         });
         Box::pin(async { Ok(()) })
     }

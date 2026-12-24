@@ -699,6 +699,16 @@ impl PatternSet {
     pub fn matcher(&self) -> Result<Matcher, WalkError> {
         Matcher::compile(&self.include, &self.exclude)
     }
+
+    /// The include patterns, after [`fix_glob_pattern`].
+    pub fn inclusions(&self) -> &[String] {
+        &self.include
+    }
+
+    /// The exclude patterns, after [`fix_glob_pattern`].
+    pub fn exclusions(&self) -> &[String] {
+        &self.exclude
+    }
 }
 
 /// The spelling the walker matches for a pattern: it joins the pattern onto
@@ -736,6 +746,7 @@ fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
 /// directory's whole tree, while a matcher accepts the literal and its tree.
 /// That is the reading a caller comparing two revisions wants, since the path
 /// is a directory in only one of them.
+#[derive(Clone)]
 pub struct Matcher {
     include: Vec<MatcherPattern>,
     exclude: Vec<MatcherPattern>,
@@ -771,15 +782,20 @@ impl Matcher {
         })
     }
 
+    /// Whether the set excludes `path`, regardless of its inclusions.
+    pub fn is_excluded(&self, path: &str) -> bool {
+        self.exclude.iter().any(|pattern| pattern.is_match(path))
+    }
+
     /// Whether the set selects `path`.
     pub fn is_match(&self, path: &str) -> bool {
-        !self.exclude.iter().any(|pattern| pattern.is_match(path))
-            && self.include.iter().any(|pattern| pattern.is_match(path))
+        !self.is_excluded(path) && self.include.iter().any(|pattern| pattern.is_match(path))
     }
 }
 
 /// The shapes [`Matcher`] decides without wax. Everything else keeps a
 /// compiled glob, so the matcher selects exactly what wax's walk selects.
+#[derive(Clone)]
 enum MatcherPattern {
     Tree(String),
     Segment {

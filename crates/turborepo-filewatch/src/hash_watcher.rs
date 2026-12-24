@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use globwalk::{PatternSet, WalkError};
 use notify::Event;
 use radix_trie::{Trie, TrieCommon};
 use thiserror::Error;
@@ -20,11 +21,8 @@ use turborepo_repository::discovery::DiscoveryResponse;
 use turborepo_scm::{Error as SCMError, GitHashes, SCM};
 
 use crate::{
-    RepositoryIgnore, WatchInterest, WatchScope, WatchSource,
-    debouncer::Debouncer,
-    globwatcher::{GlobError, GlobSet},
-    package_watcher::DiscoveryData,
-    scm_resource::SCMResource,
+    RepositoryIgnore, WatchInterest, WatchScope, WatchSource, debouncer::Debouncer,
+    globwatcher::GlobSet, package_watcher::DiscoveryData, scm_resource::SCMResource,
 };
 
 pub struct HashWatcher {
@@ -42,11 +40,23 @@ pub enum InputGlobs {
 }
 
 impl InputGlobs {
-    pub fn from_raw(raw: Vec<String>, include_default: bool) -> Result<Self, GlobError> {
+    pub fn from_raw(raw: Vec<String>, include_default: bool) -> Result<Self, WalkError> {
         if raw.is_empty() {
             return Ok(Self::Default);
         }
-        let glob_set = GlobSet::from_raw_unfiltered(raw)?;
+        let (includes, excludes): (Vec<_>, Vec<_>) = {
+            let mut includes = vec![];
+            let mut excludes = vec![];
+            for pattern in raw {
+                if let Some(exclude) = pattern.strip_prefix('!') {
+                    excludes.push(exclude.to_string());
+                } else {
+                    includes.push(pattern);
+                }
+            }
+            (includes, excludes)
+        };
+        let glob_set = GlobSet::new(PatternSet::new(&includes, &excludes))?;
         if include_default {
             Ok(Self::DefaultWithExtras(glob_set))
         } else {
@@ -1082,6 +1092,10 @@ mod tests {
         package_watcher::PackageWatcher,
     };
 
+    fn make_glob_set(raw_includes: Vec<String>, raw_excludes: Vec<String>) -> GlobSet {
+        GlobSet::new(globwalk::PatternSet::new(&raw_includes, &raw_excludes)).unwrap()
+    }
+
     fn commit_all(repo_root: &AbsoluteSystemPath) {
         let status = Command::new("git")
             .args(["add", "."])
@@ -1237,8 +1251,7 @@ mod tests {
         );
         scope.replace(&hashes);
 
-        let inputs =
-            InputGlobs::Specific(GlobSet::from_raw_unfiltered(vec!["out/**".to_owned()]).unwrap());
+        let inputs = InputGlobs::from_raw(vec!["out/**".to_owned()], false).unwrap();
         scope.insert(&HashSpec {
             package_path: foo_path.clone(),
             inputs: inputs.clone(),
@@ -1832,7 +1845,7 @@ mod tests {
             HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
-        let foo_inputs = GlobSet::from_raw(vec!["*-file".to_string()], vec![]).unwrap();
+        let foo_inputs = make_glob_set(vec!["*-file".to_string()], vec![]);
         let foo_spec = HashSpec {
             package_path: repo_root.anchor(&foo_path).unwrap(),
             inputs: InputGlobs::Specific(foo_inputs),
@@ -1891,7 +1904,7 @@ mod tests {
 
         let bar_path = repo_root.join_components(&["packages", "bar"]);
 
-        let bar_inputs = GlobSet::from_raw(vec!["*z-file".to_string()], vec![]).unwrap();
+        let bar_inputs = make_glob_set(vec!["*z-file".to_string()], vec![]);
         let bar_spec = HashSpec {
             package_path: repo_root.anchor(&bar_path).unwrap(),
             inputs: InputGlobs::Specific(bar_inputs),
@@ -1952,7 +1965,7 @@ mod tests {
         let hash_watcher =
             HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
 
-        let extra_foo_inputs = GlobSet::from_raw(vec!["out/*-file".to_string()], vec![]).unwrap();
+        let extra_foo_inputs = make_glob_set(vec!["out/*-file".to_string()], vec![]);
         let foo_spec = HashSpec {
             package_path: repo_root.anchor(&foo_path).unwrap(),
             inputs: InputGlobs::DefaultWithExtras(extra_foo_inputs),
@@ -2049,14 +2062,14 @@ mod tests {
             .join_component("extra-file")
             .create_with_contents("extra file")
             .unwrap();
-        let foo_inputs = GlobSet::from_raw_unfiltered(vec![
-            "!dist/extra-file".to_string(),
-            "**/*-file".to_string(),
-        ])
+        let foo_inputs = InputGlobs::from_raw(
+            vec!["!dist/extra-file".to_string(), "**/*-file".to_string()],
+            false,
+        )
         .unwrap();
         let foo_spec = HashSpec {
             package_path: repo_root.anchor(&foo_path).unwrap(),
-            inputs: InputGlobs::Specific(foo_inputs),
+            inputs: foo_inputs,
         };
 
         retry_get_hash(

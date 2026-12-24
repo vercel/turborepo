@@ -16,6 +16,7 @@ rustls-tls = ["turborepo-run/rustls-tls"]
 workspace = true
 
 [dependencies]
+globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 miette = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
