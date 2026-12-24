@@ -8,22 +8,24 @@ use std::{
 use either::Either;
 use napi::Error;
 use napi_derive::napi;
-use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_lockfiles::{Package as ResolvedPackage, PackageSource as CorePackageSource};
 use turborepo_repository::{
     change_mapper::{
-        ChangeMapper, ChangedResolutionFile, DefaultPackageChangeMapper,
-        DefaultPackageChangeMapperWithLockfile, LockfileContents, PackageChangeMapper,
-        PackageChanges,
+        ChangeMapper, DefaultPackageChangeMapper, DefaultPackageChangeMapperWithLockfile,
+        LockfileContents, PackageChangeMapper, PackageChanges,
     },
     package_graph::{
         JavascriptExternalResolution, PackageGraph, PackageName, PackageNode, WorkspacePackage,
     },
 };
 use turborepo_scm::SCM;
+use turborepo_scope::{ChangedFilesDetector, GitRange};
 mod internal;
 mod static_workspace;
+
+#[cfg(test)]
+mod affected_packages_tests;
 
 #[napi]
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
@@ -474,42 +476,6 @@ impl Workspace {
         }
     }
 
-    fn get_lockfile_contents(
-        graph: &PackageGraph,
-        changed_files: &HashSet<AnchoredSystemPathBuf>,
-        workspace_root: &AbsoluteSystemPath,
-        from_commit: &str,
-    ) -> LockfileContents {
-        // Every changed resolution file contributes. A semantically unchanged
-        // JavaScript lockfile must not hide a native lockfile change.
-        let changed: Vec<AnchoredSystemPathBuf> = graph
-            .resolution_files()
-            .iter()
-            .filter(|file| changed_files.contains(file.path()))
-            .map(|file| file.path().to_owned())
-            .collect();
-        if changed.is_empty() {
-            return LockfileContents::Unchanged;
-        }
-
-        let git = SCM::new(workspace_root);
-        let mut files = Vec::with_capacity(changed.len());
-        for path in changed {
-            let anchored_path = workspace_root.resolve(&path);
-            match git.previous_content(Some(from_commit), &anchored_path) {
-                Ok(previous_contents) => files.push(ChangedResolutionFile {
-                    path,
-                    previous_contents,
-                }),
-                Err(e) => {
-                    debug!("{e}");
-                    return LockfileContents::UnknownChange;
-                }
-            }
-        }
-        LockfileContents::Changed(files)
-    }
-
     /// Given a set of "changed" files, returns a set of packages that are
     /// "affected" by the changes. The `files` argument is expected to be a list
     /// of strings relative to the monorepo root and use the current system's
@@ -551,7 +517,16 @@ impl Workspace {
         let mapper = ChangeMapper::new(graph, vec![], change_detector);
 
         let lockfile_contents = if let Some(base) = base {
-            Self::get_lockfile_contents(graph, &changed_files, workspace_root, base)
+            let range = GitRange {
+                from_ref: Some(base.to_string()),
+                ..GitRange::default()
+            };
+            SCM::new(workspace_root).lockfile_contents(
+                workspace_root,
+                graph,
+                &range,
+                &changed_files,
+            )
         } else if graph
             .resolution_files()
             .iter()
