@@ -750,9 +750,6 @@ importers:
 
   packages/turbo-telemetry:
     dependencies:
-      ci-info:
-        specifier: 4.0.0
-        version: 4.0.0
       commander:
         specifier: ^11.0.0
         version: 11.0.0
@@ -6786,10 +6783,6 @@ packages:
   chownr@3.0.0:
     resolution: {integrity: sha512-+IxzY9BZOQd/XuYPRmrvEVjF/nqj5kgT4kEq7VofrDoM1MxoRjEWkrCC3EtLi59TVawxTAn+orJwFQcrqEN1+g==}
     engines: {node: '>=18'}
-
-  ci-info@4.0.0:
-    resolution: {integrity: sha512-TdHqgGf9odd8SXNuxtUBVx8Nv+qZOejE6qyqiy5NtbYYQOeFa6zmHkxlPzmaLxWWHsU6nJmB7AETdVPi+2NBUg==}
-    engines: {node: '>=8'}
 
   ci-info@4.4.0:
     resolution: {integrity: sha512-77PSwercCZU2Fc4sX94eF8k8Pxte6JAwL4/ICZLFjJLqegs7kCuAsqqj/70NQF6TvDpgFjkubQB2FW2ZZddvQg==}
@@ -16900,8 +16893,6 @@ snapshots:
     optional: true
 
   chownr@3.0.0: {}
-
-  ci-info@4.0.0: {}
 
   ci-info@4.4.0: {}
 
