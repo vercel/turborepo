@@ -359,6 +359,62 @@ fn jest_config_binding_keeps_type_edges_when_isolation_is_unknown() {
 }
 
 #[test]
+fn mutating_a_transform_options_alias_keeps_the_type_import() {
+    let d = repo(&[
+        (
+            "node_modules/ts-jest/package.json",
+            r#"{"name":"ts-jest","version":"29.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/ts-jest/index.js", "module.exports = {};"),
+        (
+            "jest.config.js",
+            r#"const options = {isolatedModules: true};
+const config = { transform: { '^.+[.]ts$': ['ts-jest', options] } };
+options.isolatedModules = false;
+module.exports = config;"#,
+        ),
+    ]);
+    let r = d.path();
+    write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
+    assert_eq!(affected(r), ["test/model.test.ts", "test/view.test.ts"]);
+}
+
+#[test]
+fn shared_jest_test_does_not_borrow_another_projects_transform_version() {
+    let d = repo(&[
+        (
+            "node_modules/ts-jest/package.json",
+            r#"{"name":"ts-jest","version":"29.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/ts-jest/index.js", "module.exports = {};"),
+        (
+            "older/node_modules/ts-jest/package.json",
+            r#"{"name":"ts-jest","version":"28.0.0","main":"index.js"}"#,
+        ),
+        (
+            "older/node_modules/ts-jest/index.js",
+            "module.exports = {};",
+        ),
+        (
+            "jest.config.js",
+            r#"module.exports = {projects:['<rootDir>/new/jest.config.js', '<rootDir>/older/jest.config.js']};"#,
+        ),
+        (
+            "new/jest.config.js",
+            r#"const config = { rootDir: '..', testMatch: ['**/test/**/*.test.ts'], transform: { '^.+[.]ts$': [require.resolve('ts-jest'), {isolatedModules: true}] } }; module.exports = config;"#,
+        ),
+        (
+            "older/jest.config.js",
+            r#"const config = { rootDir: '..', testMatch: ['**/test/**/*.test.ts'], transform: { '^.+[.]ts$': [require.resolve('ts-jest'), {isolatedModules: true}] } }; module.exports = config;"#,
+        ),
+    ]);
+    let r = d.path();
+    write(r, "src/types.ts", &TYPES.replace("'admin'", "'root'"));
+
+    assert_eq!(affected(r), ["test/model.test.ts", "test/view.test.ts"]);
+}
+
+#[test]
 fn shared_jest_preset_supplies_isolation_unless_the_project_overrides_it() {
     let preset = r#"const compiler = require.resolve('typescript', { paths: [__dirname] });
 module.exports = {

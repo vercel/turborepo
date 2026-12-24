@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-23";
+pub const INTEGRATION_VERSION: &str = "frameworks-24";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -1755,9 +1755,8 @@ impl<'a> Fw<'a> {
             cwds.dedup();
             out.tests.push((fw.id(), cwds));
             if fw.id() == "jest"
-                && matched
-                    .iter()
-                    .all(|&pi| l.inputs.projects[pi].global.isolated_ts_jest)
+                && let [pi] = matched.as_slice()
+                && l.inputs.projects[*pi].global.isolated_ts_jest
             {
                 edges.push(marker("jest:isolated-transform".into()));
             }

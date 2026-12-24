@@ -910,12 +910,14 @@ fn build_project(
     // An environment-dependent option such as `verbose` need not hide a
     // literal transform. The check below rejects unknown transform options.
     let known_config = |loaded: &Loaded| {
-        loaded
-            .uncertainties
-            .iter()
-            .all(|u| u.kind == UncertaintyKind::EnvDependent)
+        loaded.files.len() == 1
+            && turborepo_trace_lang_js::extract::config::declarative_config(&loaded.src)
+            && loaded
+                .uncertainties
+                .iter()
+                .all(|u| u.kind == UncertaintyKind::EnvDependent)
     };
-    global.isolated_ts_jest = known_config(loaded) && isolated_ts_jest(&r.cfg);
+    global.isolated_ts_jest = isolated_ts_jest(&r.cfg) && known_config(loaded);
     // Preset.
     if let Some(preset) = r.string("preset") {
         let preset = replace_root_dir(&preset, &root);
@@ -927,9 +929,9 @@ fn build_project(
                         && r.get("transform").is_none()
                         && r.get("globals").is_none()
                         && matches!(r.get("preset"), Some(ConfigVal::Str(v)) if v.is_known())
+                        && isolated_ts_jest(pv)
                         && known_config(loaded)
-                        && known_config(&pl)
-                        && isolated_ts_jest(pv);
+                        && known_config(&pl);
                     r.cfg = merge_preset(&r.cfg, pv);
                 }
                 preset_file = Some(f.clone());
