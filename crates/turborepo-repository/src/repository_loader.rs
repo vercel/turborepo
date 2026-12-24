@@ -605,7 +605,7 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         root.join_component("package.json")
             .create_with_contents(
-                r#"{"name":"root","packageManager":"nonsense","workspaces":["packages/*"]}"#,
+                r#"{"name":"root","packageManager":"npm@10.0.0","workspaces":["packages/*"]}"#,
             )
             .unwrap();
         root.join_component("package-lock.json")
