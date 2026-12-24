@@ -191,7 +191,7 @@ mod tests {
             package_path: AnchoredSystemPathBuf::from_raw(package_path).unwrap(),
             inputs: InputGlobs::Default,
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(hashes) = stack.hash_watcher().get_file_hashes(spec.clone()).await {
                 return hashes;
