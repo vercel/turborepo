@@ -32,6 +32,8 @@ pub struct Dep {
     pub key: String,
     /// The real package name (`package = "…"` renames).
     pub package: String,
+    /// The Cargo version requirement, including inherited requirements.
+    pub requirement: Option<semver::VersionReq>,
     /// Table.
     pub kind: DepKind,
     /// `[target.<key>.…]` key, if platform-specific.
@@ -45,7 +47,8 @@ pub struct Dep {
     pub git: Option<String>,
     /// `optional = true`.
     pub optional: bool,
-    /// `default-features` (default true).
+    /// Whether the declaration enables defaults. An inherited dependency
+    /// also gets the workspace setting in `Manifest::inherit`.
     pub default_features: bool,
     /// `features = […]`.
     pub features: Vec<String>,
@@ -301,9 +304,9 @@ impl Manifest {
     }
 
     /// Applies `workspace = true` inheritance from the workspace root manifest
-    /// `ws`: path, git, package, default-features and version come from
-    /// `[workspace.dependencies]`; features are the union; `optional` stays the
-    /// member's.
+    /// `ws`: path, git, package and version come from
+    /// `[workspace.dependencies]`; features (including defaults) are
+    /// additive; `optional` stays the member's.
     pub fn inherit(&mut self, ws: &Manifest) {
         let Some(decl) = &ws.workspace else { return };
         for &i in &self.inherited {
@@ -315,10 +318,11 @@ impl Manifest {
             };
             let (base, _) = dep_from(&d.key, v, d.kind, d.target.clone(), &ws.dir);
             d.package = base.package;
+            d.requirement = base.requirement;
             d.path = base.path;
             d.path_base = ws.dir.clone();
             d.git = base.git;
-            d.default_features = base.default_features;
+            d.default_features |= base.default_features;
             let mut f = base.features;
             for x in std::mem::take(&mut d.features) {
                 if !f.contains(&x) {
@@ -581,6 +585,10 @@ fn dep_from(
     let mut d = Dep {
         key: key.to_owned(),
         package: key.to_owned(),
+        requirement: v
+            .as_str()
+            .or_else(|| v.get("version")?.as_str())
+            .and_then(|s| s.parse().ok()),
         kind,
         target,
         path: None,
@@ -599,11 +607,12 @@ fn dep_from(
         d.path = s("path");
         d.git = s("git");
         d.optional = t.get("optional").and_then(Value::as_bool).unwrap_or(false);
+        inherited = t.get("workspace").and_then(Value::as_bool) == Some(true);
         d.default_features = t
             .get("default-features")
             .or_else(|| t.get("default_features"))
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(!inherited);
         d.features = t
             .get("features")
             .and_then(Value::as_array)
@@ -614,7 +623,6 @@ fn dep_from(
                     .collect()
             })
             .unwrap_or_default();
-        inherited = t.get("workspace").and_then(Value::as_bool) == Some(true);
     }
     (d, inherited)
 }
@@ -707,6 +715,30 @@ fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_can_enable_defaults_disabled_by_the_workspace() {
+        let ws = Manifest::parse(
+            Path::new("/w"),
+            r#"
+[workspace.dependencies]
+helper = { version = "1", default-features = false }
+"#,
+        )
+        .unwrap();
+        let mut member = Manifest::parse(
+            Path::new("/w/app"),
+            r#"
+[package]
+name = "app"
+[dependencies]
+helper = { workspace = true, default-features = true }
+"#,
+        )
+        .unwrap();
+        member.inherit(&ws);
+        assert!(member.deps[0].default_features);
+    }
 
     #[test]
     fn parses_packages_deps_and_workspaces() {

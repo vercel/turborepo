@@ -30,7 +30,7 @@ use std::{
 };
 
 use turborepo_trace_core::{DirCache, Memo, Platform, fs::normalize, record};
-use turborepo_trace_lockfile::cargo::{CargoLock, CargoPackage, parse_raw};
+use turborepo_trace_lockfile::cargo::{CargoLock, CargoPackage, DepIndex, parse_raw};
 
 use crate::{
     BOUNDARY,
@@ -717,6 +717,7 @@ impl CargoProject {
     fn build_graph(&self, ws: &Workspace) -> Graph {
         let mut g = Graph::default();
         let lock = ws.lock.as_ref();
+        let index = lock.map(DepIndex::build);
         let env = CfgEnv::new(self.platform).with_all_targets(self.all_targets);
         // Nodes, discovered breadth-first.
         let mut queue: Vec<usize> = Vec::new();
@@ -745,27 +746,26 @@ impl CargoProject {
                     missing.push(None);
                     continue;
                 }
-                let r = self
-                    .resolve_dep(ws, lock, lock_idx, d)
-                    .and_then(|(dir, li)| {
-                        if let Some(&i) = g.by_dir.get(&dir) {
-                            return Ok(i);
-                        }
-                        let pkg = self
-                            .package_at(&dir)
-                            .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
-                        let i = add_node(&mut g, pkg, lock, false);
-                        if g.nodes[i].lock_idx.is_none() {
-                            g.nodes[i].lock_idx = li;
-                        }
-                        queue.push(i);
-                        Ok(i)
-                    });
+                let locked = lock_idx.and_then(|i| find_dep_entry(lock?, index.as_ref()?, i, d));
+                let r = self.resolve_dep(ws, locked, d).and_then(|dir| {
+                    if let Some(&i) = g.by_dir.get(&dir) {
+                        return Ok(i);
+                    }
+                    let pkg = self
+                        .package_at(&dir)
+                        .ok_or_else(|| format!("no package manifest in {}", dir.display()))?;
+                    let i = add_node(&mut g, pkg, lock, false);
+                    if g.nodes[i].lock_idx.is_none() {
+                        g.nodes[i].lock_idx = locked;
+                    }
+                    queue.push(i);
+                    Ok(i)
+                });
                 // Locked but not downloaded: the lock entry still says which crate it is.
                 missing.push(match (&r, lock) {
-                    (Err(_), Some(l)) if d.path.is_none() => lock_idx
-                        .and_then(|i| find_dep_entry(l, i, &d.package))
-                        .filter(|&j| l.packages[j].source.is_some()),
+                    (Err(_), Some(l)) if d.path.is_none() => {
+                        locked.filter(|&j| l.packages[j].source.is_some())
+                    }
                     _ => None,
                 });
                 deps.push(Some(r));
@@ -778,37 +778,32 @@ impl CargoProject {
         g
     }
 
-    /// Locates dependency `d` of the package with lock entry `lock_idx`.
     fn resolve_dep(
         &self,
         ws: &Workspace,
-        lock: Option<&CargoLock>,
-        lock_idx: Option<usize>,
+        locked: Option<usize>,
         d: &Dep,
-    ) -> Result<(PathBuf, Option<usize>), String> {
+    ) -> Result<PathBuf, String> {
         if let Some(p) = &d.path {
-            let dir = normalize(&d.path_base.join(p));
-            let li = lock.and_then(|l| {
-                lock_idx
-                    .and_then(|i| find_dep_entry(l, i, &d.package))
-                    .filter(|&j| l.packages[j].source.is_none())
-            });
-            return Ok((dir, li));
+            return Ok(normalize(&d.path_base.join(p)));
         }
-        let lock = lock.ok_or_else(|| {
+        let lock = ws.lock.as_ref().ok_or_else(|| {
             format!(
                 "dependency {} cannot be located without a Cargo.lock",
                 d.package
             )
         })?;
-        let li = lock_idx
-            .and_then(|i| find_dep_entry(lock, i, &d.package))
-            .ok_or_else(|| format!("dependency {} is not in Cargo.lock", d.package))?;
+        let li = locked.ok_or_else(|| {
+            format!(
+                "dependency {} is not uniquely identified in Cargo.lock",
+                d.package
+            )
+        })?;
         let p = &lock.packages[li];
         if p.source.is_none() {
             return Err(format!("path dependency {} has no path", d.package));
         }
-        self.locate(ws, p).map(|dir| (dir, Some(li)))
+        self.locate(ws, p)
     }
 
     /// The node of the package in `dir`, searching every loaded workspace graph
@@ -1053,26 +1048,25 @@ fn add_node(g: &mut Graph, pkg: Arc<Package>, lock: Option<&CargoLock>, member: 
     i
 }
 
-/// The lock package a `dependencies` entry of package `i` names for package
-/// `name`.
-fn find_dep_entry(lock: &CargoLock, i: usize, name: &str) -> Option<usize> {
-    let p = lock.packages.get(i)?;
-    p.dependencies.iter().find_map(|e| {
-        let (head, source) = match e.split_once(" (") {
-            Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
-            None => (e.as_str(), None),
-        };
-        let mut it = head.split_whitespace();
-        if it.next()? != name {
-            return None;
-        }
-        let version = it.next();
-        lock.packages.iter().position(|q| {
-            q.name == name
-                && version.is_none_or(|v| q.version == v)
-                && source.is_none_or(|s| q.source.as_deref() == Some(s))
-        })
-    })
+/// Cargo.lock lists package names, not the aliases from Cargo.toml. Two
+/// aliases can therefore refer to different versions of the same package.
+fn find_dep_entry(lock: &CargoLock, index: &DepIndex<'_>, i: usize, dep: &Dep) -> Option<usize> {
+    let mut matches = lock
+        .packages
+        .get(i)?
+        .dependencies
+        .iter()
+        .filter(|e| e.split_whitespace().next() == Some(dep.package.as_str()))
+        .filter_map(|e| index.find(e))
+        .filter(|&j| {
+            let pkg = &lock.packages[j];
+            (dep.path.is_none() || pkg.source.is_none())
+                && dep.requirement.as_ref().is_none_or(|req| {
+                    semver::Version::parse(&pkg.version).is_ok_and(|v| req.matches(&v))
+                })
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 enum Work {
@@ -1260,6 +1254,62 @@ mod tests {
             Platform::host(),
             dir.join("cargo-home"),
         )
+    }
+
+    #[test]
+    fn aliases_select_the_locked_version_that_matches_the_requirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[workspace]
+[workspace.dependencies]
+new = { package = "util", version = "1.2" }
+[dependencies]
+old = { package = "util", version = "0.8" }
+new.workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            r#"
+version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["util 0.8.4", "util 1.3.0"]
+[[package]]
+name = "util"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "util"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        // One version is installed; the other still has a pinned identity.
+        let dir = root.join("cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/util-1.3.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='util'\nversion='1.3.0'\n",
+        )
+        .unwrap();
+        let deps = project_at(root).crate_deps(root, TargetKind::Lib);
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].key, "new");
+        assert_eq!(deps[0].identity.as_ref().unwrap().version, "1.3.0");
+        assert_eq!(deps[0].target.as_ref().unwrap().dir, dir);
+        assert_eq!(deps[1].key, "old");
+        assert_eq!(deps[1].identity.as_ref().unwrap().version, "0.8.4");
+        assert!(deps[1].target.is_err());
     }
 
     #[test]

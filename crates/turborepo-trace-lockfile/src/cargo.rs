@@ -291,7 +291,7 @@ fn ids(lock: &CargoLock) -> Vec<Target> {
 }
 
 /// First-match index for `name`, `name version`, and `name version (source)`.
-struct DepIndex<'a> {
+pub struct DepIndex<'a> {
     by_name: HashMap<&'a str, usize>,
     by_name_ver: HashMap<(&'a str, &'a str), usize>,
     by_name_src: HashMap<(&'a str, &'a str), usize>,
@@ -299,7 +299,8 @@ struct DepIndex<'a> {
 }
 
 impl<'a> DepIndex<'a> {
-    fn build(lock: &'a CargoLock) -> Self {
+    /// Index the packages in this lockfile by Cargo dependency notation.
+    pub fn build(lock: &'a CargoLock) -> Self {
         let mut idx = Self {
             by_name: HashMap::new(),
             by_name_ver: HashMap::new(),
@@ -323,7 +324,7 @@ impl<'a> DepIndex<'a> {
 
     /// The package a `dependencies` entry (`name`, `name version`,
     /// `name version (source)`) refers to. First match, as a linear scan would.
-    fn find(&self, entry: &str) -> Option<usize> {
+    pub fn find(&self, entry: &str) -> Option<usize> {
         let (head, source) = match entry.split_once(" (") {
             Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
             None => (entry, None),
