@@ -117,6 +117,16 @@
       ],
       "tags": ["ci"]
     },
+    // The runtime oracles compare `affected` with real Node runs. CI runs the
+    // fixed cases; the optional generated sweeps stay manual.
+    "turborepo-crates#trace-oracles": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/run-trace-oracles.sh"
+      ],
+      "command": ["bash", "scripts/run-trace-oracles.sh"],
+      "tags": ["ci", "ci:os:ubuntu"]
+    },
 
     // docs lint task runs fumadocs-mdx
     "docs#lint": {},

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Runtime oracle for mock-aware loading (crates/query/src/mocks.rs,
-// crates/frameworks/src/mocks.rs).
+// Runtime oracle for mock-aware loading
+// (crates/turborepo-trace-graph/src/barrel/mocks.rs,
+// crates/turborepo-trace-frameworks/src/mocks.rs).
 //
 // The claim under test: a jest or vitest test that replaces a module with a mock does not
 // run the module's code, so a change that reaches the test only through the replaced
