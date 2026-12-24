@@ -24,9 +24,6 @@ turborepo-microfrontends-config = { path = "../turborepo-microfrontends-config" 
 turborepo-cache = { path = "../turborepo-cache" }
 turborepo-run-cache = { path = "../turborepo-run-cache" }
 
-# UI
-turborepo-ui = { path = "../turborepo-ui", features = ["tui"] }
-
 # Command execution
 shell-words = { workspace = true }
 turborepo-env = { workspace = true }
@@ -69,3 +66,5 @@ which = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 turborepo-microfrontends = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-style = { workspace = true }

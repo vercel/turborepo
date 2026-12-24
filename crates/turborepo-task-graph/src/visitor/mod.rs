@@ -31,9 +31,7 @@ use turborepo_run_summary::{
 };
 use turborepo_scm::{OidHash, RepoGitIndex};
 use turborepo_task_access::TaskAccess;
-use turborepo_task_executor::{
-    InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
-};
+use turborepo_task_executor::{InternalError as TaskInternalError, command_invokes_turbo};
 use turborepo_task_hash::{
     DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
     PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -63,7 +61,6 @@ pub struct Visitor<'a> {
     hash_plan: HashPlan<'a>,
     _repo_index: Option<&'a RepoGitIndex>,
     is_watch: bool,
-    ui_sender: Option<UISender>,
     warnings: Arc<Mutex<Vec<TaskWarning>>>,
     micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
     managed_environment: Option<Arc<dyn turborepo_task_executor::ManagedEnvironment>>,
@@ -309,7 +306,6 @@ impl<'a> Visitor<'a> {
             task_access,
             hash_plan: HashPlan::new(task_hasher, &repo.pkg_dep_graph, &repo.scm, exec.env_mode),
             _repo_index: repo_index,
-            ui_sender,
             is_watch,
             warnings: Default::default(),
             managed_environment: None,
@@ -608,11 +604,6 @@ impl<'a> Visitor<'a> {
                 false => {
                     let takes_input = task_definition.interactive || task_definition.persistent;
 
-                    let task_output = if let Some(handle) = &self.ui_sender {
-                        TaskOutput::tui(handle.task(info.to_string()))
-                    } else {
-                        TaskOutput::stream()
-                    };
                     let package_task_event =
                         PackageTaskEventBuilder::new(info.package(), info.task())
                             .with_parent(telemetry);
@@ -690,7 +681,6 @@ impl<'a> Visitor<'a> {
                                 .execute(
                                     parent_span.id(),
                                     bg_tracker,
-                                    task_output,
                                     task_handle,
                                     bg_callback,
                                     &execution_telemetry,
@@ -712,7 +702,6 @@ impl<'a> Visitor<'a> {
                                 .execute(
                                     parent_span.id(),
                                     tracker,
-                                    task_output,
                                     task_handle,
                                     callback,
                                     &execution_telemetry,
@@ -880,8 +869,6 @@ impl<'a> Visitor<'a> {
 
     pub fn dry_run(&mut self) {
         self.dry = true;
-        // No need to start a UI on dry run
-        self.ui_sender = None;
     }
 }
 

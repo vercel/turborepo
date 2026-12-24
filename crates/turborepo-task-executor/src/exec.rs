@@ -27,7 +27,7 @@ use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{ContinueMode, StopExecution};
 
-use crate::{TaskAccessProvider, TaskOutput};
+use crate::TaskAccessProvider;
 
 /// Per-group mutexes for commands marked with a serial group (see
 /// [`Command::serial_group`]). At most one command per group runs at a time,
@@ -264,7 +264,6 @@ where
         &mut self,
         parent_span_id: Option<tracing::Id>,
         tracker: TaskTracker<()>,
-        task_output: TaskOutput,
         mut task_handle: turborepo_log::grouping::TaskHandle,
         callback: oneshot::Sender<Result<(), StopExecution>>,
         telemetry: &PackageTaskEventBuilder,
@@ -276,17 +275,14 @@ where
 
         let mut record = CacheRecord::default();
         let result = self
-            .execute_inner(&task_output, &mut task_handle, telemetry, &mut record)
+            .execute_inner(&mut task_handle, telemetry, &mut record)
             .instrument(span)
             .await;
         let task_duration = task_start.elapsed();
 
-        let is_error = matches!(result, Ok(ExecOutcome::Task { .. }));
-        let is_cache_hit = matches!(result, Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)));
-        // Flush any events buffered by the grouping layer.
-        task_handle.finish(is_error);
-        // Signal the TUI that the task completed.
-        task_output.finish(is_error, is_cache_hit);
+        // Flush any buffered output before reporting the terminal lifecycle
+        // event to sinks.
+        task_handle.finish(task_result_for_outcome(&result));
 
         // Send the callback as early as possible after output is flushed.
         // For cache hits, this unblocks dependent tasks before the tracker
@@ -370,7 +366,6 @@ where
 
     async fn execute_inner(
         &mut self,
-        task_output: &TaskOutput,
         task_handle: &mut turborepo_log::grouping::TaskHandle,
         telemetry: &PackageTaskEventBuilder,
         record: &mut CacheRecord,
@@ -423,7 +418,7 @@ where
         // to exist. Everything before this point — cache restore, waiting
         // on the serial group — happens while the task is still pending,
         // and cache hits finish without ever starting.
-        task_output.start(self.task_cache.output_logs().into());
+        task_handle.started(self.task_cache.output_logs());
 
         // Recheck at the actual spawn boundary, after cache waits and serial
         // group acquisition. Selection-time validation is not a lease.
@@ -460,21 +455,14 @@ where
         // For persistent/interactive tasks, keep stdin alive so tools like
         // Vite that exit on EOF don't terminate prematurely.
         //
-        // In TUI mode, forward writable PTY stdin to the TaskSender for
-        // interactive display. Otherwise, hold stdin in a guard that lives
-        // until the process exits.
+        // Offer writable stdin to the sinks (for example, a connected TUI). If
+        // no sink takes ownership, hold it in a guard until the process exits.
         let _stdin_guard = if self.takes_input {
             match process.take_stdin() {
-                Some(ChildStdin::Writable(stdin)) if task_output.sender().is_some() => {
-                    task_output.set_stdin(stdin);
-                    // TUI sender now owns stdin, no guard needed.
-                    None
+                Some(ChildStdin::Writable(stdin)) => {
+                    task_handle.offer_stdin(stdin).map(ChildStdin::Writable)
                 }
-                Some(stdin) => {
-                    // Non-interactive tasks still need stdin held open so dev
-                    // servers do not exit on EOF immediately after spawn.
-                    Some(stdin)
-                }
+                Some(stdin) => Some(stdin),
                 None => None,
             }
         } else {
@@ -665,6 +653,18 @@ fn stop_execution_for_task_error(continue_on_error: ContinueMode) -> Result<(), 
         ContinueMode::Always => Ok(()),
         ContinueMode::DependenciesSuccessful => Err(StopExecution::DependentTasks),
         ContinueMode::Never => Err(StopExecution::AllTasks),
+    }
+}
+
+fn task_result_for_outcome(
+    result: &Result<ExecOutcome, InternalError>,
+) -> turborepo_log::TaskResult {
+    match result {
+        Ok(ExecOutcome::Task { .. }) => turborepo_log::TaskResult::Failure,
+        Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => turborepo_log::TaskResult::CacheHit,
+        Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError))
+        | Ok(ExecOutcome::Shutdown | ExecOutcome::Restarted)
+        | Err(_) => turborepo_log::TaskResult::Success,
     }
 }
 
@@ -871,5 +871,945 @@ mod tests {
         ] {
             assert!(!should_save_outputs_after_execute(&result));
         }
+    }
+
+    #[test]
+    fn task_result_matches_execution_outcome() {
+        assert_eq!(
+            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::Run))),
+            turborepo_log::TaskResult::Success
+        );
+        assert_eq!(
+            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError))),
+            turborepo_log::TaskResult::Success
+        );
+        assert_eq!(
+            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::CacheHit))),
+            turborepo_log::TaskResult::CacheHit
+        );
+        assert_eq!(
+            task_result_for_outcome(&Ok(ExecOutcome::Task {
+                exit_code: Some(1),
+                message: "failed".to_string(),
+            })),
+            turborepo_log::TaskResult::Failure
+        );
+        assert_eq!(
+            task_result_for_outcome(&Ok(ExecOutcome::Shutdown)),
+            turborepo_log::TaskResult::Success
+        );
+        assert_eq!(
+            task_result_for_outcome(&Ok(ExecOutcome::Restarted)),
+            turborepo_log::TaskResult::Success
+        );
+        assert_eq!(
+            task_result_for_outcome(&Err(InternalError::UnknownChildExit)),
+            turborepo_log::TaskResult::Success
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedError {
+        task_id: String,
+        exit_code: Option<i32>,
+    }
+
+    #[derive(Clone, Default)]
+    struct TestErrors(Arc<Mutex<Vec<RecordedError>>>);
+
+    impl TaskErrorCollector for TestErrors {
+        fn push_spawn_error(&self, task_id: String, _error: std::io::Error) {
+            self.0.lock().unwrap().push(RecordedError {
+                task_id,
+                exit_code: None,
+            });
+        }
+
+        fn push_execution_error(&self, task_id: String, _command: String, exit_code: i32) {
+            self.0.lock().unwrap().push(RecordedError {
+                task_id,
+                exit_code: Some(exit_code),
+            });
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestWarnings;
+
+    impl TaskWarningCollector for TestWarnings {
+        fn push_platform_env_warning(&self, _task_id: &str, _missing_vars: Vec<String>) {}
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedCall {
+        TaskEvent(turborepo_log::TaskEvent),
+        BeginGroup(String, bool),
+        Output(String, String),
+        EndGroup(String, bool),
+        Log(String),
+        StdinOffered(String),
+    }
+
+    enum StdinPolicy {
+        Return,
+        ClaimAndWrite(&'static [u8]),
+    }
+
+    struct OrderedTestSink {
+        calls: Mutex<Vec<RecordedCall>>,
+        stdin_policy: StdinPolicy,
+        claimed_stdin: Mutex<Vec<Box<dyn std::io::Write + Send>>>,
+        output_notify: Option<(String, Arc<tokio::sync::Notify>)>,
+    }
+
+    impl OrderedTestSink {
+        fn new(stdin_policy: StdinPolicy) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                stdin_policy,
+                claimed_stdin: Mutex::new(Vec::new()),
+                output_notify: None,
+            })
+        }
+
+        fn with_output_notify(
+            stdin_policy: StdinPolicy,
+            needle: &str,
+        ) -> (Arc<Self>, Arc<tokio::sync::Notify>) {
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let sink = Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                stdin_policy,
+                claimed_stdin: Mutex::new(Vec::new()),
+                output_notify: Some((needle.to_string(), notify.clone())),
+            });
+            (sink, notify)
+        }
+
+        fn snapshot(&self) -> Vec<RecordedCall> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| match c {
+                    RecordedCall::TaskEvent(e) => RecordedCall::TaskEvent(e.clone()),
+                    RecordedCall::BeginGroup(t, err) => RecordedCall::BeginGroup(t.clone(), *err),
+                    RecordedCall::Output(t, s) => RecordedCall::Output(t.clone(), s.clone()),
+                    RecordedCall::EndGroup(t, err) => RecordedCall::EndGroup(t.clone(), *err),
+                    RecordedCall::Log(m) => RecordedCall::Log(m.clone()),
+                    RecordedCall::StdinOffered(t) => RecordedCall::StdinOffered(t.clone()),
+                })
+                .collect()
+        }
+    }
+
+    impl turborepo_log::LogSink for OrderedTestSink {
+        fn emit(&self, event: &turborepo_log::LogEvent) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::Log(event.message().to_string()));
+        }
+
+        fn task_output(&self, task: &str, _channel: turborepo_log::OutputChannel, bytes: &[u8]) {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let should_notify = self
+                .output_notify
+                .as_ref()
+                .is_some_and(|(needle, _)| text.contains(needle));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::Output(task.to_string(), text));
+            if should_notify && let Some((_, notify)) = &self.output_notify {
+                notify.notify_waiters();
+            }
+        }
+
+        fn task_event(&self, event: &turborepo_log::TaskEvent) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::TaskEvent(event.clone()));
+        }
+
+        fn offer_stdin(
+            &self,
+            task: &str,
+            mut stdin: Box<dyn std::io::Write + Send>,
+        ) -> Option<Box<dyn std::io::Write + Send>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::StdinOffered(task.to_string()));
+            match self.stdin_policy {
+                StdinPolicy::Return => Some(stdin),
+                StdinPolicy::ClaimAndWrite(bytes) => {
+                    stdin.write_all(bytes).unwrap();
+                    stdin.flush().unwrap();
+                    self.claimed_stdin.lock().unwrap().push(stdin);
+                    None
+                }
+            }
+        }
+
+        fn begin_task_group(&self, task: &str, is_error: bool) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::BeginGroup(task.to_string(), is_error));
+        }
+
+        fn end_task_group(&self, task: &str, is_error: bool) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::EndGroup(task.to_string(), is_error));
+        }
+    }
+
+    async fn build_task_cache(
+        repo_root: &turbopath::AbsoluteSystemPathBuf,
+        task: &str,
+        hash: &str,
+        output_logs: turborepo_types::OutputLogsMode,
+    ) -> (turborepo_cache::AsyncCache, TaskCache) {
+        std::fs::write(
+            repo_root.join_component("package.json").as_std_path(),
+            r#"{"name":"root","packageManager":"npm@10.0.0"}"#,
+        )
+        .unwrap();
+        let pkg_json = turborepo_repository::package_json::PackageJson::load(
+            &repo_root.join_component("package.json"),
+        )
+        .unwrap();
+        let graph = turborepo_repository::package_graph::PackageGraph::builder(repo_root, pkg_json)
+            .build()
+            .await
+            .unwrap();
+        let cache_dir = repo_root.join_components(&[".turbo", "cache"]);
+        let cache_opts = turborepo_cache::CacheOpts {
+            cache_dir: cache_dir.to_string().into(),
+            cache: turborepo_cache::CacheConfig {
+                local: turborepo_cache::CacheActions {
+                    read: true,
+                    write: true,
+                },
+                remote: turborepo_cache::CacheActions {
+                    read: false,
+                    write: false,
+                },
+            },
+            workers: 1,
+            remote_cache_opts: None,
+            cache_max_age: None,
+            cache_max_size: None,
+        };
+        let async_cache =
+            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+        let run_cache = Arc::new(turborepo_run_cache::RunCache::new(
+            async_cache.clone(),
+            repo_root,
+            turborepo_types::RunCacheOpts::default(),
+            &cache_opts,
+            None,
+            turborepo_style::ColorConfig::new(false),
+            false,
+            turborepo_scm::LazyGitState::resolved(None),
+        ));
+        let definition = turborepo_types::TaskDefinition {
+            cache: true,
+            output_logs,
+            ..Default::default()
+        };
+        let task_cache = run_cache
+            .task_cache(turborepo_run_cache::TaskCacheContext {
+                task_definition: &definition,
+                package_context: &graph
+                    .package_task_context(&turborepo_repository::package_graph::PackageName::Root)
+                    .unwrap(),
+                task_id: TaskId::new("//", task).into_owned(),
+                hash,
+            })
+            .unwrap();
+        (async_cache, task_cache)
+    }
+
+    fn node_command(repo_root: &turbopath::AbsoluteSystemPathBuf, script: &str) -> Command {
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", script])
+            .current_dir(repo_root.clone())
+            .open_stdin();
+        cmd
+    }
+
+    fn make_executor(
+        task: &str,
+        hash: &str,
+        cmd: Command,
+        manager: ProcessManager,
+        takes_input: bool,
+        task_cache: TaskCache,
+        errors: TestErrors,
+    ) -> TaskExecutor<TestErrors, TestWarnings, crate::NoTaskAccess> {
+        TaskExecutor {
+            task_id: TaskId::new("//", task).into_owned(),
+            task_id_for_display: task.to_string(),
+            task_hash: hash.to_string(),
+            cmd,
+            execution_env: EnvironmentVariableMap::default(),
+            manager,
+            managed_environment: None,
+            takes_input,
+            continue_on_error: ContinueMode::Never,
+            task_cache,
+            errors,
+            warnings: TestWarnings,
+            task_access: crate::NoTaskAccess,
+            platform_env: PlatformEnv::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_emits_ordered_lifecycle_and_output_in_passthrough_and_grouped_modes() {
+        for mode in [
+            turborepo_log::grouping::GroupingMode::Passthrough,
+            turborepo_log::grouping::GroupingMode::Grouped,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+                .unwrap()
+                .to_realpath()
+                .unwrap();
+            let (_async_cache, task_cache) = build_task_cache(
+                &repo_root,
+                "build",
+                "hash-order",
+                turborepo_types::OutputLogsMode::Full,
+            )
+            .await;
+
+            let sink = OrderedTestSink::new(StdinPolicy::Return);
+            let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+            let grouping = turborepo_log::grouping::GroupingLayer::new(logger, mode);
+            let handle = grouping.task_with_label("//#build", "build");
+
+            let manager = ProcessManager::new(false);
+            let mut executor = make_executor(
+                "build",
+                "hash-order",
+                node_command(&repo_root, "process.stdout.write('hello-exec\\n')"),
+                manager.clone(),
+                false,
+                task_cache,
+                TestErrors::default(),
+            );
+            let (cb_tx, cb_rx) = oneshot::channel();
+            let telemetry = PackageTaskEventBuilder::new("//", "build");
+
+            executor
+                .execute(
+                    None,
+                    TaskTracker::noop(TaskId::new("//", "build").into_owned()),
+                    handle,
+                    cb_tx,
+                    &telemetry,
+                )
+                .await
+                .unwrap();
+            assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+            let calls = sink.snapshot();
+            let cache_status_pos = calls
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c,
+                        RecordedCall::TaskEvent(turborepo_log::TaskEvent::CacheStatus {
+                            task,
+                            result: turborepo_log::CacheResult::Miss,
+                            output_logs: turborepo_log::OutputLogs::Full,
+                            ..
+                        }) if task == "//#build"
+                    )
+                })
+                .expect("expected CacheStatus(Miss)");
+            let started_pos = calls
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c,
+                        RecordedCall::TaskEvent(turborepo_log::TaskEvent::Started {
+                            task,
+                            output_logs: turborepo_log::OutputLogs::Full,
+                        }) if task == "//#build"
+                    )
+                })
+                .expect("expected Started");
+            let output_pos = calls
+                .iter()
+                .position(|c| {
+                    matches!(c, RecordedCall::Output(task, text) if task == "//#build" && text.contains("hello-exec"))
+                })
+                .expect("expected process output");
+            let finished_pos = calls
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c,
+                        RecordedCall::TaskEvent(turborepo_log::TaskEvent::Finished {
+                            task,
+                            result: turborepo_log::TaskResult::Success,
+                        }) if task == "//#build"
+                    )
+                })
+                .expect("expected Finished(Success)");
+
+            assert!(cache_status_pos < started_pos);
+            assert!(started_pos < output_pos);
+            assert!(output_pos < finished_pos);
+
+            if mode == turborepo_log::grouping::GroupingMode::Grouped {
+                let begin_pos = calls
+                    .iter()
+                    .position(
+                        |c| matches!(c, RecordedCall::BeginGroup(label, false) if label == "build"),
+                    )
+                    .expect("expected BeginGroup");
+                let end_pos = calls
+                    .iter()
+                    .position(
+                        |c| matches!(c, RecordedCall::EndGroup(label, false) if label == "build"),
+                    )
+                    .expect("expected EndGroup");
+                assert!(started_pos < begin_pos);
+                assert!(begin_pos < output_pos);
+                assert!(output_pos < end_pos);
+                assert!(end_pos < finished_pos);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_cache_hit_finishes_without_starting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let telemetry = PackageTaskEventBuilder::new("//", "build");
+
+        // First run populates the local cache.
+        let (first_async_cache, first_cache) = build_task_cache(
+            &repo_root,
+            "build",
+            "hash-cached",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+        let first_sink = OrderedTestSink::new(StdinPolicy::Return);
+        let first_logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(first_sink)]));
+        let first_grouping = turborepo_log::grouping::GroupingLayer::new(
+            first_logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let mut first_exec = make_executor(
+            "build",
+            "hash-cached",
+            node_command(&repo_root, "process.stdout.write('cached-line\\n')"),
+            ProcessManager::new(false),
+            false,
+            first_cache,
+            TestErrors::default(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        first_exec
+            .execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "build").into_owned()),
+                first_grouping.task("//#build"),
+                cb_tx,
+                &telemetry,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+        first_async_cache.wait().await.unwrap();
+
+        // Second run hits the cache and must finish without ever emitting Started.
+        let (_second_async_cache, second_cache) = build_task_cache(
+            &repo_root,
+            "build",
+            "hash-cached",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+        let second_sink = OrderedTestSink::new(StdinPolicy::Return);
+        let second_logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(
+            second_sink.clone(),
+        )]));
+        let second_grouping = turborepo_log::grouping::GroupingLayer::new(
+            second_logger,
+            turborepo_log::grouping::GroupingMode::Grouped,
+        );
+        let mut second_exec = make_executor(
+            "build",
+            "hash-cached",
+            node_command(&repo_root, "process.exit(99)"),
+            ProcessManager::new(false),
+            false,
+            second_cache,
+            TestErrors::default(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let record = second_exec
+            .execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "build").into_owned()),
+                second_grouping.task_with_label("//#build", "build"),
+                cb_tx,
+                &telemetry,
+            )
+            .await
+            .unwrap();
+        assert!(record.hit.is_some());
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let calls = second_sink.snapshot();
+        assert!(
+            !calls.iter().any(|c| matches!(
+                c,
+                RecordedCall::TaskEvent(turborepo_log::TaskEvent::Started { .. })
+            )),
+            "cache hits must finish without emitting Started"
+        );
+        let hit_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    RecordedCall::TaskEvent(turborepo_log::TaskEvent::CacheStatus {
+                        task,
+                        result: turborepo_log::CacheResult::Hit,
+                        ..
+                    }) if task == "//#build"
+                )
+            })
+            .expect("expected CacheStatus(Hit)");
+        let replayed_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(c, RecordedCall::Output(task, text) if task == "//#build" && text.contains("cached-line"))
+            })
+            .expect("expected replayed cached output");
+        let finished_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    RecordedCall::TaskEvent(turborepo_log::TaskEvent::Finished {
+                        task,
+                        result: turborepo_log::TaskResult::CacheHit,
+                    }) if task == "//#build"
+                )
+            })
+            .expect("expected Finished(CacheHit)");
+        assert!(hit_pos < replayed_pos);
+        assert!(replayed_pos < finished_pos);
+    }
+
+    #[tokio::test]
+    async fn execute_failure_flushes_error_group_before_finished_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let (_async_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "test",
+            "hash-fail",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::Return);
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Grouped,
+        );
+        let errors = TestErrors::default();
+        let mut executor = make_executor(
+            "test",
+            "hash-fail",
+            node_command(
+                &repo_root,
+                "process.stdout.write('boom\\n'); process.exit(2)",
+            ),
+            ProcessManager::new(false),
+            false,
+            task_cache,
+            errors.clone(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let telemetry = PackageTaskEventBuilder::new("//", "test");
+
+        executor
+            .execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "test").into_owned()),
+                grouping.task_with_label("//#test", "test"),
+                cb_tx,
+                &telemetry,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Err(StopExecution::AllTasks));
+        assert_eq!(
+            *errors.0.lock().unwrap(),
+            vec![RecordedError {
+                task_id: "test".to_string(),
+                exit_code: Some(2),
+            }]
+        );
+
+        let calls = sink.snapshot();
+        let begin_pos = calls
+            .iter()
+            .position(|c| matches!(c, RecordedCall::BeginGroup(label, true) if label == "test"))
+            .expect("expected error BeginGroup");
+        let output_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(c, RecordedCall::Output(task, text) if task == "//#test" && text.contains("boom"))
+            })
+            .expect("expected failure output");
+        let end_pos = calls
+            .iter()
+            .position(|c| matches!(c, RecordedCall::EndGroup(label, true) if label == "test"))
+            .expect("expected error EndGroup");
+        let finished_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    RecordedCall::TaskEvent(turborepo_log::TaskEvent::Finished {
+                        task,
+                        result: turborepo_log::TaskResult::Failure,
+                    }) if task == "//#test"
+                )
+            })
+            .expect("expected Finished(Failure)");
+        assert!(begin_pos < output_pos);
+        assert!(output_pos < end_pos);
+        assert!(end_pos < finished_pos);
+    }
+
+    #[tokio::test]
+    async fn execute_cancellation_flushes_output_before_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let (_async_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "dev",
+            "hash-cancel",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+
+        let (sink, ready_notify) =
+            OrderedTestSink::with_output_notify(StdinPolicy::Return, "ready-for-cancel");
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let manager = ProcessManager::new(false);
+        let mut executor = make_executor(
+            "dev",
+            "hash-cancel",
+            node_command(
+                &repo_root,
+                "process.stdout.write('ready-for-cancel\\n'); setInterval(() => {}, 1000);",
+            ),
+            manager.clone(),
+            false,
+            task_cache,
+            TestErrors::default(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let telemetry = PackageTaskEventBuilder::new("//", "dev");
+
+        let stopper = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                ready_notify.notified().await;
+                manager.stop().await;
+            })
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
+                grouping.task("//#dev"),
+                cb_tx,
+                &telemetry,
+            ),
+        )
+        .await
+        .expect("cancelled task must terminate promptly")
+        .unwrap();
+        stopper.await.unwrap();
+
+        assert_eq!(cb_rx.await.unwrap(), Err(StopExecution::AllTasks));
+
+        let calls = sink.snapshot();
+        let output_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(c, RecordedCall::Output(task, text) if task == "//#dev" && text.contains("ready-for-cancel"))
+            })
+            .expect("expected pre-cancellation output");
+        let finished_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    RecordedCall::TaskEvent(turborepo_log::TaskEvent::Finished {
+                        task,
+                        result: turborepo_log::TaskResult::Success,
+                    }) if task == "//#dev"
+                )
+            })
+            .expect("expected Finished event after cancellation");
+        assert!(output_pos < finished_pos);
+    }
+
+    #[tokio::test]
+    async fn execute_noninteractive_piped_task_closes_stdin_without_offering_to_sinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let (_async_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "lint",
+            "hash-noninteractive",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::Return);
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let mut executor = make_executor(
+            "lint",
+            "hash-noninteractive",
+            node_command(
+                &repo_root,
+                "process.stdin.resume(); process.stdin.on('end', () => { \
+                 process.stdout.write('stdin-closed\\n'); });",
+            ),
+            ProcessManager::new(false),
+            false,
+            task_cache,
+            TestErrors::default(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let telemetry = PackageTaskEventBuilder::new("//", "lint");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "lint").into_owned()),
+                grouping.task("//#lint"),
+                cb_tx,
+                &telemetry,
+            ),
+        )
+        .await
+        .expect("noninteractive piped task must see stdin EOF and exit")
+        .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let calls = sink.snapshot();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, RecordedCall::StdinOffered(_))),
+            "noninteractive tasks must not offer stdin to sinks"
+        );
+        assert!(calls.iter().any(|c| {
+            matches!(c, RecordedCall::Output(task, text) if task == "//#lint" && text.contains("stdin-closed"))
+        }));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn execute_offers_pty_stdin_to_sink_for_interactive_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let (_async_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "dev",
+            "hash-stdin-claim",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::ClaimAndWrite(b"go\n"));
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let manager = ProcessManager::new(true);
+        manager.set_pty_size(24, 80);
+        let mut executor = make_executor(
+            "dev",
+            "hash-stdin-claim",
+            node_command(
+                &repo_root,
+                "let buf = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', (c) => \
+                 { buf += c; if (buf.includes('go')) { process.stdout.write('got-input\\n'); \
+                 process.exit(0); } });",
+            ),
+            manager,
+            true,
+            task_cache,
+            TestErrors::default(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let telemetry = PackageTaskEventBuilder::new("//", "dev");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
+                grouping.task_with_label("//#dev", "dev"),
+                cb_tx,
+                &telemetry,
+            ),
+        )
+        .await
+        .expect("interactive child should read claimed stdin and exit")
+        .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let calls = sink.snapshot();
+        let offered_pos = calls
+            .iter()
+            .position(|c| matches!(c, RecordedCall::StdinOffered(task) if task == "//#dev"))
+            .expect("expected offer_stdin with canonical task id");
+        let output_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(c, RecordedCall::Output(task, text) if task == "//#dev" && text.contains("got-input"))
+            })
+            .expect("expected output acknowledging stdin");
+        let finished_pos = calls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    RecordedCall::TaskEvent(turborepo_log::TaskEvent::Finished {
+                        task,
+                        result: turborepo_log::TaskResult::Success,
+                    }) if task == "//#dev"
+                )
+            })
+            .expect("expected Finished(Success)");
+        assert!(offered_pos < output_pos);
+        assert!(output_pos < finished_pos);
+    }
+
+    /// Regression test for #12393 and closed-sink stdin ownership: when sinks
+    /// decline stdin (stream mode or a disconnected terminal UI), the executor
+    /// keeps the returned handle alive so persistent children do not see EOF.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn execute_holds_returned_pty_stdin_open_when_sinks_decline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let (_async_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "dev",
+            "hash-stdin-guard",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::Return);
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let manager = ProcessManager::new(true);
+        manager.set_pty_size(24, 80);
+        let mut executor = make_executor(
+            "dev",
+            "hash-stdin-guard",
+            node_command(
+                &repo_root,
+                "process.stdin.resume(); process.stdin.on('end', () => { \
+                 process.stdout.write('early-eof\\n'); process.exit(1); }); setTimeout(() => { \
+                 process.stdout.write('stdin-stayed-open\\n'); process.exit(0); }, 200);",
+            ),
+            manager,
+            true,
+            task_cache,
+            TestErrors::default(),
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let telemetry = PackageTaskEventBuilder::new("//", "dev");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
+                grouping.task("//#dev"),
+                cb_tx,
+                &telemetry,
+            ),
+        )
+        .await
+        .expect("persistent child should finish cleanly")
+        .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let calls = sink.snapshot();
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, RecordedCall::StdinOffered(task) if task == "//#dev"))
+        );
+        assert!(calls.iter().any(|c| {
+            matches!(c, RecordedCall::Output(task, text) if task == "//#dev" && text.contains("stdin-stayed-open"))
+        }));
+        assert!(
+            !calls.iter().any(|c| {
+                matches!(c, RecordedCall::Output(_, text) if text.contains("early-eof"))
+            })
+        );
     }
 }
