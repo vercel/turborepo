@@ -83,6 +83,13 @@ impl IgnoreSnapshot {
         Self::load_with(git, root, |_| true)
     }
 
+    /// Load the rules needed to walk `walk_root` inside `root`: like
+    /// [`Self::load`], but nested `.gitignore` discovery is limited to the
+    /// `walk_root` subtree instead of scanning the whole repository.
+    pub fn load_for_walk(git: Option<&GitCli>, root: &Path, walk_root: &Path) -> Self {
+        Self::load_scoped(git, root, walk_root, |_| true)
+    }
+
     /// [`Self::load`], except that `keep_global_exclude` decides whether the
     /// global excludes file may be used. A caller that must observe changes to
     /// every rule it applies, such as the file watcher, declines the files it
@@ -92,14 +99,33 @@ impl IgnoreSnapshot {
         root: &Path,
         keep_global_exclude: impl Fn(&Path) -> bool,
     ) -> Self {
+        Self::load_scoped(git, root, root, keep_global_exclude)
+    }
+
+    fn load_scoped(
+        git: Option<&GitCli>,
+        root: &Path,
+        walk_root: &Path,
+        keep_global_exclude: impl Fn(&Path) -> bool,
+    ) -> Self {
         // Every matcher is keyed by the directory it lives in, so the root the
         // walk starts from and the paths checked against the snapshot have to
         // agree on how they spell a directory.
         let root = normalize_path(root);
+        let walk_root = normalize_path(walk_root);
         let (worktree_root, info_exclude_path, global_exclude_path) = match git {
             Some(git) => {
-                let worktree_root = worktree_root(git).unwrap_or_else(|| root.clone());
-                let info_exclude_path = git.git_path("info/exclude");
+                let discovered = discover_git_dir(&root);
+                let worktree_root = worktree_root(git)
+                    .or_else(|| {
+                        discovered
+                            .as_ref()
+                            .map(|(worktree_root, _)| worktree_root.clone())
+                    })
+                    .unwrap_or_else(|| root.clone());
+                let info_exclude_path = git.git_path("info/exclude").or_else(|| {
+                    discovered.map(|(_, git_dir)| git_dir.join("info").join("exclude"))
+                });
                 let global_exclude_path = global_excludes_path(git, &worktree_root);
                 (worktree_root, info_exclude_path, global_exclude_path)
             }
@@ -130,10 +156,10 @@ impl IgnoreSnapshot {
         // Turbo root. `info/exclude` and the global excludes file take part in
         // the walk below, so they are loaded above, before any directory is
         // judged.
-        for directory in directories_between(&worktree_root, &root) {
+        for directory in directories_between(&worktree_root, &walk_root) {
             snapshot.add_gitignore(&directory.join(".gitignore"), &mut loaded);
         }
-        snapshot.add_nested_gitignores(&root, &mut loaded);
+        snapshot.add_nested_gitignores(&walk_root, &mut loaded);
         snapshot
     }
 
@@ -917,6 +943,57 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn load_falls_back_to_filesystem_when_git_rejects_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("worktree");
+        let root = worktree.join("projects/turbo");
+        fs::create_dir_all(&root).unwrap();
+        git(&worktree, &["init", "-q"]);
+        fs::write(worktree.join(".gitignore"), "*.parent\n").unwrap();
+        fs::write(worktree.join(".git/info/exclude"), "secret.txt\n").unwrap();
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        fs::write(root.join("drop.parent"), "drop").unwrap();
+        fs::write(root.join("secret.txt"), "secret").unwrap();
+
+        let worktree = fs::canonicalize(worktree).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let cli = GitCli::with_bin("false", worktree.as_path());
+        let snapshot = IgnoreSnapshot::load(Some(&cli), &root);
+
+        assert_eq!(snapshot.root(), worktree);
+        assert_eq!(
+            snapshot.info_exclude_path(),
+            Some(worktree.join(".git/info/exclude").as_path())
+        );
+        assert!(snapshot.is_ignored_path(&root.join("drop.parent"), false));
+        assert!(snapshot.is_ignored_path(&root.join("secret.txt"), false));
+        assert!(!snapshot.is_ignored_path(&root.join("keep.txt"), false));
+    }
+
+    #[test]
+    fn load_for_walk_scans_only_the_package_subtree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let package_a = root.join("packages/a");
+        let package_b = root.join("packages/b");
+        fs::create_dir_all(&package_a).unwrap();
+        fs::create_dir_all(&package_b).unwrap();
+        fs::write(root.join(".gitignore"), "*.root\n").unwrap();
+        fs::write(package_a.join(".gitignore"), "*.a\n").unwrap();
+        fs::write(package_b.join(".gitignore"), "*.b\n").unwrap();
+
+        let snapshot = IgnoreSnapshot::load_for_walk(None, &root, &package_a);
+
+        assert_eq!(snapshot.root(), root);
+        assert!(snapshot.matcher_for_dir(&root).is_some());
+        assert!(snapshot.matcher_for_dir(&package_a).is_some());
+        assert!(snapshot.matcher_for_dir(&package_b).is_none());
+        assert!(snapshot.is_ignored_path(&package_a.join("value.root"), false));
+        assert!(snapshot.is_ignored_path(&package_a.join("value.a"), false));
+        assert!(!snapshot.is_ignored_path(&package_a.join("keep.txt"), false));
     }
 
     #[test]

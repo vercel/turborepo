@@ -354,12 +354,11 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     // an exclusion is still an input. Files an explicit inclusion pulled out
     // of an ignored path are already in `hashes` from the glob walk above.
     let git = GitCli::new(git_root.unwrap_or(turbo_root).as_std_path()).ok();
-    let ignore_root = if git_root.is_some() {
-        full_package_path.as_std_path()
-    } else {
-        turbo_root.as_std_path()
-    };
-    let ignore_snapshot = IgnoreSnapshot::load(git.as_ref(), ignore_root);
+    let ignore_snapshot = IgnoreSnapshot::load_for_walk(
+        git.as_ref(),
+        turbo_root.as_std_path(),
+        full_package_path.as_std_path(),
+    );
     let walker = ignore_snapshot
         .walk(&full_package_path)
         .follow_links(true)
