@@ -4,7 +4,7 @@ use camino::Utf8PathBuf;
 use insta::assert_snapshot;
 use itertools::Itertools;
 use pretty_assertions::assert_eq;
-use turborepo_run_opts::RunInvocation;
+use turborepo_run::opts::RunInvocation;
 use turborepo_types::{ContinueMode, DryRunMode, LogOrder, LogPrefix, OutputLogsMode};
 
 use crate::{

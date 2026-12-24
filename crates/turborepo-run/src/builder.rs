@@ -28,7 +28,6 @@ use turborepo_repository::{
     toolchain::ToolchainId,
 };
 use turborepo_run_context::RepoContext;
-use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{ScmStatePrefetch, observability};
 use turborepo_scm::{GitState, LazyGitState, SCM};
 use turborepo_scope::{
@@ -48,6 +47,8 @@ use turborepo_telemetry::events::{
 use turborepo_types::{FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode};
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
+
+use crate::opts::{Opts, RemoteCacheDisabledReason};
 
 pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
 
@@ -3269,9 +3270,9 @@ mod origins_match_tests {
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
         package_manager::PackageManager,
     };
-    use turborepo_run_opts::{Ambient, RunInvocation};
 
     use super::*;
+    use crate::opts::{Ambient, RunInvocation};
 
     struct MockDiscovery;
 
@@ -4339,7 +4340,6 @@ mod lazy_selector_tests {
 mod remote_cache_status_tests {
     use std::{future::Future, sync::Mutex};
 
-    use turborepo_run_opts::RemoteCacheDisabledReason;
     use turborepo_secret::Credential;
     use turborepo_vercel_api::{CachingStatus, CachingStatusResponse};
 
@@ -4347,6 +4347,7 @@ mod remote_cache_status_tests {
         CacheStatusProbe, RemoteCacheStatus, RemoteCacheUnavailableReason,
         apply_configured_read_only, resolve_remote_cache_status, start_remote_cache_preflight,
     };
+    use crate::opts::RemoteCacheDisabledReason;
 
     struct StubCacheStatusProbe(Mutex<Option<turborepo_api_client::Result<CachingStatusResponse>>>);
 

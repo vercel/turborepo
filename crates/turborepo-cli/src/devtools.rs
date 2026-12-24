@@ -18,8 +18,7 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageGraphBuilder, PackageName},
     toolchain::ProbeEnv,
 };
-use turborepo_run::engine_loader::EngineTurboJsonLoader;
-use turborepo_run_opts::Opts;
+use turborepo_run::{engine_loader::EngineTurboJsonLoader, opts::Opts};
 use turborepo_style::ColorConfig;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{RootConfig, TurboJsonReader};

@@ -8,6 +8,7 @@ pub mod builder;
 pub mod engine_loader;
 mod error;
 mod managed;
+pub mod opts;
 
 pub use managed::ManagedRun;
 pub use turborepo_task_graph::ManagedEnvironment;
@@ -61,7 +62,6 @@ use turborepo_repository::{
 };
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::RepoContext;
-use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{
     GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
     SummaryConfig,
@@ -82,6 +82,7 @@ use turborepo_types::{TaskDefinition, UIMode};
 use turborepo_ui::{TerminalSink, sender::UISender, tui, tui::TuiSender};
 
 pub use crate::error::Error;
+use crate::opts::{Opts, RemoteCacheDisabledReason};
 
 /// Whether the `• turbo <version>` line should be shown. Disabled in CI and
 /// when `TURBO_PRINT_VERSION_DISABLED` is `1` or `true`.
@@ -217,7 +218,7 @@ pub(crate) struct RunHashInputs {
     task_hashes: OnceLock<Arc<TaskHashes>>,
 }
 
-fn hash_config(run_opts: &turborepo_run_opts::RunOpts) -> turborepo_task_hash::HashConfig {
+fn hash_config(run_opts: &opts::RunOpts) -> turborepo_task_hash::HashConfig {
     turborepo_task_hash::HashConfig {
         framework_inference: run_opts.framework_inference,
         single_package: run_opts.single_package,
@@ -226,7 +227,7 @@ fn hash_config(run_opts: &turborepo_run_opts::RunOpts) -> turborepo_task_hash::H
     }
 }
 
-fn summary_config(run_opts: &turborepo_run_opts::RunOpts) -> SummaryConfig {
+fn summary_config(run_opts: &opts::RunOpts) -> SummaryConfig {
     SummaryConfig {
         dry_run: run_opts.dry_run,
         should_save: run_opts.summarize,
@@ -2190,7 +2191,6 @@ mod tests {
     use turbopath::RelativeUnixPathBuf;
     use turborepo_env::EnvironmentVariableMap;
     use turborepo_process::Command;
-    use turborepo_run_opts::RemoteCacheDisabledReason;
     use turborepo_signals::ShutdownReason;
     use turborepo_task_hash::{GlobalConfig, GlobalFileHashInputs, GlobalInputs};
     use turborepo_types::EnvMode;
@@ -2200,6 +2200,7 @@ mod tests {
         RemoteCacheUnavailableReason, Run, remote_cache_status_message, spawn_pty_resize_listener,
         summarize_global_hash, tui,
     };
+    use crate::opts::RemoteCacheDisabledReason;
 
     fn global_inputs(
         root_engines: &BTreeMap<String, String>,

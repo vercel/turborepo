@@ -396,7 +396,7 @@ mod test {
     use tempfile::{NamedTempFile, TempDir};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_run_opts::{Ambient, Opts};
+    use turborepo_run::opts::{Ambient, Opts};
     use turborepo_style::ColorConfig;
     use turborepo_vercel_api_mock::start_test_server;
 
