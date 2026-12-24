@@ -511,6 +511,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
         test_sites: &[NodeId],
         entries: &NodeSet,
         task_mode: bool,
+        runtime_only: bool,
     ) -> Vec<Vec<NodeId>> {
         let mut parent = self.take_parents();
         let mut q = self.take_queue();
@@ -519,9 +520,13 @@ impl<'g, G: GraphView> Engine<'g, G> {
         } else {
             (&[][..], test_sites)
         };
+        let mut filter = self.opts.traversal.for_uncertainty();
+        if runtime_only {
+            filter = filter.without_flags(RefFlags::TYPE_ONLY);
+        }
         self.bfs_parents_with(
             self.reverse(),
-            EdgeFilter::ALL,
+            filter,
             sites.iter().chain(ordinary).copied(),
             &mut parent,
             &mut q,

@@ -201,18 +201,33 @@ fn an_oversized_manifest_keeps_its_runtime_reader_selected_without_rust_tests() 
             "x".repeat(300_000)
         ),
     );
-    write(r, "jest.config.js", "module.exports = {};");
+    write(
+        r,
+        "jest.config.js",
+        r#"module.exports = { transform: { '\\.tsx?$': ['ts-jest', { isolatedModules: true }] } };"#,
+    );
     write(r, "data/input.txt", "example");
     write(
         r,
-        "read.test.js",
-        "const pkg = require('./package.json');\nfunction read(p) { return \
-         require('fs').readFileSync(p); }\nread(pkg.file);",
+        "reader.ts",
+        r#"export interface T { name: string }
+const pkg = require('./package.json');
+function read(p: string) { return require('fs').readFileSync(p); }
+export const data = read(pkg.file);"#,
     );
-    write(r, "other.test.js", "test('unrelated', () => {});");
+    write(
+        r,
+        "read.test.ts",
+        "import { data } from './reader'; test('data', () => expect(data).toBeDefined());",
+    );
+    write(
+        r,
+        "other.test.ts",
+        "import type { T } from './reader'; test('unrelated', () => {});",
+    );
     assert_eq!(
         affected(r, &["--changed", "data/input.txt"]),
-        ["read.test.js"]
+        ["read.test.ts"]
     );
 }
 

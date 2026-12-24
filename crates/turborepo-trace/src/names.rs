@@ -1191,9 +1191,9 @@ pub(crate) fn apply<V: GraphView>(
             ordinary: engine.named_sites(opts),
             test_only: Vec::new(),
         };
-        let added = retain_uncertainty(g, engine, &sites, entries, opts, report);
+        let added = retain_uncertainty(g, engine, &sites, entries, runtime_entries, opts, report);
         if let Some((extra, into)) = also {
-            retain_uncertainty(g, engine, &sites, extra, opts, into);
+            retain_uncertainty(g, engine, &sites, extra, extra, opts, into);
         }
         return added;
     }
@@ -1207,7 +1207,7 @@ pub(crate) fn apply<V: GraphView>(
     let pass = |entries: &NodeSet, runtime: &NodeSet| pass_with(&layer.index, entries, runtime);
     let mut also = also;
     if let Some((extra, into)) = &mut also {
-        retain_uncertainty(g, engine, &layer.open_readers, extra, opts, into);
+        retain_uncertainty(g, engine, &layer.open_readers, extra, extra, opts, into);
     }
     let added = match also {
         Some((extra, into)) if !extra.iter().any(|n| entries.contains(n)) => {
@@ -1228,7 +1228,16 @@ pub(crate) fn apply<V: GraphView>(
         }
         None => merge(g, pass(entries, runtime_entries), report),
     };
-    let added = added + retain_uncertainty(g, engine, &layer.open_readers, entries, opts, report);
+    let added = added
+        + retain_uncertainty(
+            g,
+            engine,
+            &layer.open_readers,
+            entries,
+            runtime_entries,
+            opts,
+            report,
+        );
     if layer.scoped.is_empty() {
         return added;
     }
@@ -1323,6 +1332,7 @@ fn retain_uncertainty<V: GraphView>(
     engine: &Engine<'_, V>,
     sites: &OpenReaders,
     entries: &NodeSet,
+    runtime_entries: &NodeSet,
     opts: &AffectedOptions,
     report: &mut AffectedReport,
 ) -> usize {
@@ -1334,10 +1344,25 @@ fn retain_uncertainty<V: GraphView>(
     if sites.ordinary.is_empty() && sites.test_only.is_empty() {
         return 0;
     }
-    let task_mode = entries.iter().any(|n| g.task(n).is_some());
+    // Match the normal names pass: transpiled tests do not load type-only imports.
+    let mut rest = entries.clone();
+    rest.difference_with(runtime_entries);
+    let paths = [(runtime_entries, true), (&rest, false)]
+        .into_iter()
+        .filter(|(set, _)| !set.is_empty())
+        .flat_map(|(set, runtime_only)| {
+            let task_mode = set.iter().any(|n| g.task(n).is_some());
+            engine.uncertainty_paths(
+                &sites.ordinary,
+                &sites.test_only,
+                set,
+                task_mode,
+                runtime_only,
+            )
+        });
     let present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
     let mut extra = Vec::new();
-    for witness in engine.uncertainty_paths(&sites.ordinary, &sites.test_only, entries, task_mode) {
+    for witness in paths {
         let Some(&e) = witness.last() else { continue };
         if present.contains(&e) {
             continue;
