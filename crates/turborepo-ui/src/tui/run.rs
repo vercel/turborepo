@@ -954,10 +954,7 @@ mod test {
     {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-        use crate::{
-            sender::UISender,
-            tui::{SizeInfo, event::PaneSize},
-        };
+        use crate::tui::{SizeInfo, event::PaneSize};
 
         let repo_root_tmp = tempdir()?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
@@ -989,7 +986,7 @@ mod test {
 
         let (sender, receiver) = TuiSender::new();
         let mut pane_size_rx = sender.subscribe_pane_size();
-        let mut ui_sender_rx = UISender::Tui(sender.clone()).subscribe_pane_size();
+        let mut second_pane_size_rx = sender.subscribe_pane_size();
         assert_eq!(*pane_size_rx.borrow(), None);
 
         let local = tokio::task::LocalSet::new();
@@ -1066,7 +1063,7 @@ mod test {
                     Some(expected_without_sidebar)
                 );
                 assert_eq!(
-                    *ui_sender_rx.borrow_and_update(),
+                    *second_pane_size_rx.borrow_and_update(),
                     Some(expected_without_sidebar)
                 );
 
@@ -1090,8 +1087,8 @@ mod test {
                     "watch channel should close once AppReceiver is dropped"
                 );
                 assert!(
-                    ui_sender_rx.changed().await.is_err(),
-                    "UISender subscriber should also observe channel closure"
+                    second_pane_size_rx.changed().await.is_err(),
+                    "another pane-size subscriber should also observe channel closure"
                 );
 
                 Ok::<(), Error>(())

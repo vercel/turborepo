@@ -4,7 +4,6 @@ use super::{
     Error, Event, TaskResult,
     event::{CacheResult, OutputLogs, PaneSize},
 };
-use crate::sender::{TaskSender, UISender};
 
 /// Struct for sending app events to TUI rendering
 #[derive(Debug, Clone)]
@@ -85,10 +84,6 @@ impl TuiSender {
             .ok();
     }
 
-    pub fn set_stdin(&self, task: String, stdin: Box<dyn std::io::Write + Send>) {
-        self.primary.send(Event::SetStdin { task, stdin }).ok();
-    }
-
     /// Send a task's stdin to the terminal UI, returning the handle when the
     /// terminal UI is already gone.
     ///
@@ -103,15 +98,6 @@ impl TuiSender {
             Ok(()) => None,
             Err(mpsc::error::SendError(Event::SetStdin { stdin, .. })) => Some(stdin),
             Err(mpsc::error::SendError(_)) => unreachable!("only sends Event::SetStdin"),
-        }
-    }
-
-    /// Construct a sender configured for a specific task
-    pub fn task(&self, task: String) -> TaskSender {
-        TaskSender {
-            name: task,
-            handle: UISender::Tui(self.clone()),
-            logs: Default::default(),
         }
     }
 
@@ -182,5 +168,69 @@ impl AppReceiver {
                 true
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_returns_when_the_tui_receiver_is_gone() {
+        let (sender, receiver) = TuiSender::new();
+        drop(receiver);
+
+        tokio::time::timeout(Duration::from_secs(1), sender.stop())
+            .await
+            .expect("stop must not wait for a render thread that is already gone");
+    }
+
+    #[test]
+    fn offer_stdin_returns_the_handle_when_the_tui_receiver_is_gone() {
+        struct DropTracked(Arc<AtomicBool>);
+
+        impl std::io::Write for DropTracked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for DropTracked {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (sender, receiver) = TuiSender::new();
+        drop(receiver);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let returned = sender
+            .offer_stdin(
+                "web#dev".to_string(),
+                Box::new(DropTracked(dropped.clone())),
+            )
+            .expect("a gone terminal UI hands the stdin handle back");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the handle must stay alive"
+        );
+        drop(returned);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the caller now owns the handle"
+        );
     }
 }
