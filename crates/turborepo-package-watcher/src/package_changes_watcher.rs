@@ -27,7 +27,7 @@ use turborepo_repository::{
     discovery::DiscoveryResponse,
     global_deps::GlobalDepsMatcher,
     package_graph::{PackageGraph, PackageName, RepositoryDiscoverySnapshot, WorkspacePackage},
-    repository_loader::RepositoryLoader,
+    repository_loader::{LoadOptions, RepositoryLoader},
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
@@ -250,11 +250,8 @@ async fn initialize_package_graph(
     allow_no_package_manager: bool,
     graph_features: RepositoryLoader,
 ) -> Option<PackageGraph> {
-    let (root_package_json, contributor_plan) = match graph_features
-        .observe_root(repo_root)
-        .and_then(|root| root.into_graph_parts().map_err(Into::into))
-    {
-        Ok(parts) => parts,
+    let observation = match graph_features.observe_root(repo_root) {
+        Ok(observation) => observation,
         Err(error) => {
             tracing::debug!(
                 ?error,
@@ -263,14 +260,15 @@ async fn initialize_package_graph(
             return None;
         }
     };
-    let builder = PackageGraph::builder_optional(repo_root, root_package_json)
-        .with_single_package_mode(single_package)
-        .with_allow_no_package_manager(allow_no_package_manager);
     // Change classification requires every toolchain's authoritative scopes.
     // Runs may narrow their discovery, but watch bootstraps the whole graph.
     match graph_features
-        .configure_with_plan(builder, &contributor_plan)
-        .build()
+        .load(
+            observation,
+            LoadOptions::new()
+                .with_single_package_mode(single_package)
+                .with_allow_no_package_manager(allow_no_package_manager),
+        )
         .await
     {
         Ok(graph) => Some(graph),

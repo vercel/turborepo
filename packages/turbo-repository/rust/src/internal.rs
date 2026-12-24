@@ -8,12 +8,12 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPathBuf, PathError};
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
-    bootstrap::Registry,
     inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
-    package_graph::{PackageGraph, PackageGraphBuilder, lockfile_closure},
+    package_graph::{PackageGraph, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
     package_manager,
     repo_files::RepoFiles,
+    repository_loader::{LoadOptions, RepositoryLoader},
 };
 use turborepo_turbo_json::{TurboJson, TurboJsonPath, TurboJsonReader, load_from_path};
 
@@ -369,6 +369,7 @@ impl Workspace {
             javascript.package_manager = Ok(detected);
         }
         let is_multi_package = workspace_state.mode == WorkspaceType::MultiPackage;
+        let root_package_json = javascript.package_json.clone();
         let package_manager =
             javascript
                 .package_manager
@@ -415,18 +416,17 @@ impl Workspace {
             Err(turborepo_turbo_json::Error::NoTurboJSON) => TurboJson::default(),
             Err(error) => return Err(error.into()),
         };
-        let root_package_json = PackageJson::load(&workspace_root.join_component("package.json"))?;
         let package_manager_version = detect_package_manager_version(&root_package_json);
         let mut lockfile = DirectLockfile::new(workspace_root, package_manager, &root_package_json);
         let mut static_affectedness = None;
         let package_graph = if mode == DiscoveryMode::SkipPackageGraph {
             None
         } else {
-            let mut package_graph_builder =
-                PackageGraphBuilder::new(workspace_root, root_package_json)
-                    .with_single_package_mode(!is_multi_package)
-                    .with_package_manager(package_manager.clone())
-                    .with_bootstrap_registry(&Registry::from_flags(&turbo_json.future_flags));
+            let features = RepositoryLoader::new(&turbo_json.future_flags);
+            let observation = features.observe_root(workspace_root)?;
+            let mut options = LoadOptions::new()
+                .with_single_package_mode(!is_multi_package)
+                .with_package_manager(package_manager.clone());
             // Hand the already-parsed lockfile to the graph so it is not read
             // and parsed a second time. Single-package graphs skip lockfile
             // resolution entirely, so direct ownership is kept there. The
@@ -440,14 +440,14 @@ impl Workspace {
                     == *package_manager
                 && let Some(loaded) = lockfile.take_loaded()
             {
-                package_graph_builder = package_graph_builder.with_lockfile(Some(loaded));
+                options = options.with_lockfile(loaded);
             }
             Some(if mode == DiscoveryMode::Static {
-                let (graph, plan) = package_graph_builder.build_lazy().await?.into_parts();
+                let (graph, plan) = features.load_lazy(observation, options).await?.into_parts();
                 static_affectedness = Some(plan.static_affectedness(&graph).await?);
                 graph
             } else {
-                Arc::new(package_graph_builder.build().await?)
+                Arc::new(features.load(observation, options).await?)
             })
         };
 
@@ -526,10 +526,13 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use turborepo_errors::Spanned;
-    use turborepo_repository::toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+    use turborepo_repository::{
+        package_graph::PackageGraphBuilder,
+        toolchain::{
+            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
+        },
     };
 
     use super::*;

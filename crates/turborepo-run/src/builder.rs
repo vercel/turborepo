@@ -379,7 +379,7 @@ struct BuiltRunServices {
 }
 
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
-use turborepo_repository::repository_loader::RepositoryLoader;
+use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_task_access::TaskAccess;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
@@ -1135,10 +1135,8 @@ impl RunBuilder {
             RepositoryLoader::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
         // Revalidate at the CLI/config boundary; shim inference is a separate
         // process-scoped observation. Reuse this decision for graph construction.
-        let (root_package_json, contributor_plan) = graph_features
-            .observe_root(&self.repo_root)?
-            .into_graph_parts()
-            .map_err(turborepo_repository::package_graph::Error::from)?;
+        let root_observation = graph_features.observe_root(&self.repo_root)?;
+        let root_package_json = root_observation.root_package_json().cloned();
         let run_telemetry = GenericEventBuilder::new().with_parent(telemetry);
         let repo_telemetry =
             RepoEventBuilder::new(&self.repo_root.to_string()).with_parent(telemetry);
@@ -1196,19 +1194,6 @@ impl RunBuilder {
                 graph
             }
             None => {
-                let builder =
-                    PackageGraph::builder_optional(&self.repo_root, root_package_json.clone())
-                        .with_repo_files(self.repo_files.clone())
-                        .with_single_package_mode(self.opts.run_opts.single_package)
-                        .with_allow_no_package_manager(
-                            self.opts.repo_opts.allow_no_package_manager,
-                        );
-                let builder = if self.skip_external_dependencies {
-                    builder.without_external_dependencies()
-                } else {
-                    builder
-                };
-                let builder = graph_features.configure_with_plan(builder, &contributor_plan);
                 // A task run at the repository root with no package selection
                 // selects every package, so its first settlement pass loads
                 // every native owner: start their toolchain subprocesses now
@@ -1217,10 +1202,17 @@ impl RunBuilder {
                     && self.filter_selectors.is_empty()
                     && self.opts.scope_opts.affected_range.is_none()
                     && self.opts.scope_opts.pkg_inference_root.is_none();
-                let builder = builder.with_contributor_prefetch(loads_every_owner);
+                let mut options = LoadOptions::new()
+                    .with_repo_files(self.repo_files.clone())
+                    .with_single_package_mode(self.opts.run_opts.single_package)
+                    .with_allow_no_package_manager(self.opts.repo_opts.allow_no_package_manager)
+                    .with_contributor_prefetch(loads_every_owner);
+                if self.skip_external_dependencies {
+                    options = options.without_external_dependencies();
+                }
 
-                let graph = builder
-                    .build_lazy()
+                let graph = graph_features
+                    .load_lazy(root_observation, options)
                     .instrument(tracing::info_span!("pkg_dep_graph_build"))
                     .await;
 
