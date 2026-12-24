@@ -1661,14 +1661,20 @@ impl Run {
     }
 }
 
+/// Forward the terminal UI's pane size to a run's task processes.
+///
+/// The size the UI has already published is applied before this returns. A
+/// rerun reuses the UI without starting it again, so its tasks must not start
+/// at the whole terminal's size while the spawned task waits to be scheduled.
+/// Later changes are forwarded as they arrive.
 fn spawn_pty_resize_listener(
     processes: ProcessManager,
     mut pane_size_rx: tokio::sync::watch::Receiver<Option<tui::event::PaneSize>>,
 ) -> tokio::task::JoinHandle<()> {
+    if let Some(size) = *pane_size_rx.borrow_and_update() {
+        processes.set_pty_size(size.rows, size.cols);
+    }
     tokio::spawn(async move {
-        if let Some(size) = *pane_size_rx.borrow_and_update() {
-            processes.set_pty_size(size.rows, size.cols);
-        }
         loop {
             tokio::select! {
                 biased;
@@ -2183,6 +2189,7 @@ mod tests {
 
     use turbopath::RelativeUnixPathBuf;
     use turborepo_env::EnvironmentVariableMap;
+    use turborepo_process::Command;
     use turborepo_run_opts::RemoteCacheDisabledReason;
     use turborepo_signals::ShutdownReason;
     use turborepo_task_hash::{GlobalConfig, GlobalFileHashInputs, GlobalInputs};
@@ -2415,6 +2422,50 @@ mod tests {
         .await;
 
         assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
+    }
+
+    /// A rerun reuses the terminal UI without starting it again, so the size
+    /// the UI already published has to reach the run's process manager before a
+    /// task's process starts. This runtime is current-thread, so the spawned
+    /// listener cannot run before the child below reads the size.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_resize_listener_applies_the_pane_size_before_a_task_starts() {
+        let processes = ProcessManager::new(true);
+        let (pane_size_tx, pane_size_rx) = tokio::sync::watch::channel(None);
+        pane_size_tx
+            .send(Some(tui::event::PaneSize {
+                rows: 28,
+                cols: 100,
+            }))
+            .unwrap();
+        let _listener = spawn_pty_resize_listener(processes.clone(), pane_size_rx);
+
+        let mut stty = Command::new("sh");
+        stty.args(["-c", "stty size"]);
+        let mut child = processes
+            .spawn(
+                stty,
+                Duration::from_secs(5),
+                turborepo_task_id::TaskId::new("pkg", "build").into_owned(),
+            )
+            .expect("process manager is open")
+            .expect("sh spawns");
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            child.wait_with_piped_outputs(&mut output),
+        )
+        .await
+        .expect("sh exits")
+        .expect("output reads");
+        processes.stop().await;
+
+        assert_eq!(
+            String::from_utf8_lossy(&output).trim(),
+            "28 100",
+            "task process did not start at the terminal UI pane size"
+        );
     }
 
     #[tokio::test]
