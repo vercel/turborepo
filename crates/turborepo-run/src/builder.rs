@@ -82,8 +82,9 @@ struct TaskEntrypointSelection {
 struct RepoDiscovery {
     run_telemetry: GenericEventBuilder,
     /// The requested options with single-package mode resolved against the
-    /// discovered execution scopes.
-    opts: Opts,
+    /// discovered execution scopes. Boxed so the discovery result stays out of
+    /// the watcher coordinator's async future size.
+    opts: Box<Opts>,
     root_package_json: Option<package_json::PackageJson>,
     pkg_dep_graph: Arc<PackageGraph>,
     lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
@@ -1338,7 +1339,7 @@ impl RunBuilder {
 
         Ok(RepoDiscovery {
             run_telemetry,
-            opts: self.opts.clone().with_single_package(is_single_package),
+            opts: Box::new(self.opts.clone().with_single_package(is_single_package)),
             root_package_json,
             pkg_dep_graph,
             lazy_plan,
@@ -2365,7 +2366,7 @@ impl RunBuilder {
 
     #[tracing::instrument(skip(self, signal_handler))]
     pub async fn build(
-        self,
+        mut self,
         signal_handler: &SignalHandler,
         telemetry: CommandEventBuilder,
     ) -> Result<(Run, Option<AnalyticsHandle>), Error> {
@@ -2401,10 +2402,10 @@ impl RunBuilder {
 
         // Graph construction may override stale inference or --single-package
         // when contributors supply additional execution scopes. Discovery
-        // returns that authoritative mode as a new options value, so loader,
-        // scope/engine construction, and the final run/summary options align.
-        // Lazy loading preserves scope identities.
-        let builder = RunBuilder { opts, ..self };
+        // returns that authoritative mode as a resolved options value, so
+        // loader, scope/engine construction, and the final run/summary options
+        // align. Lazy loading preserves scope identities.
+        self.opts = *opts;
 
         // SCM-independent work runs while the background scm_task continues.
         // The await is deferred until just before the first SCM consumer,
@@ -2412,17 +2413,17 @@ impl RunBuilder {
         // validation, env inference, and turbo.json preloading overlap with
         // tracked git-index construction.
 
-        let api_client = if builder.should_initialize_http_client() {
+        let api_client = if self.should_initialize_http_client() {
             let _span = tracing::info_span!("resolve_api_client").entered();
-            let http_client = builder.http_client.get_or_init().await?;
-            Some(builder.api_client_from_http(http_client))
+            let http_client = self.http_client.get_or_init().await?;
+            Some(self.api_client_from_http(http_client))
         } else {
             None
         };
 
         let (read_only_tx, read_only_rx) = tokio::sync::oneshot::channel();
-        let preflight_handle = if builder.opts.remote_cache_disabled_reason.is_none() {
-            if let (Some(client), Some(auth)) = (api_client.clone(), builder.api_auth.as_ref()) {
+        let preflight_handle = if self.opts.remote_cache_disabled_reason.is_none() {
+            if let (Some(client), Some(auth)) = (api_client.clone(), self.api_auth.as_ref()) {
                 Some(start_remote_cache_preflight(
                     client,
                     auth.token.clone(),
@@ -2437,7 +2438,7 @@ impl RunBuilder {
             None
         };
 
-        let (analytics_sender, analytics_handle) = builder
+        let (analytics_sender, analytics_handle) = self
             .api_auth
             .as_ref()
             .filter(|auth| auth.is_linked())
@@ -2451,11 +2452,10 @@ impl RunBuilder {
         let scm_state = LazyGitState::new();
         // The SCM state is provenance for cache writes. Runs that execute no
         // tasks (dry and graph runs) never write, so skip the git subprocesses.
-        let capture_scm_state =
-            !builder.skip_repo_index_and_scm_state && builder.will_execute_tasks();
+        let capture_scm_state = !self.skip_repo_index_and_scm_state && self.will_execute_tasks();
         let scm_state_task = capture_scm_state.then(|| {
             let scm = scm.clone();
-            let repo_root = builder.repo_root.clone();
+            let repo_root = self.repo_root.clone();
             tokio::task::spawn_blocking(move || {
                 let _span = tracing::info_span!("capture_scm_sha").entered();
                 scm.get_current_sha(&repo_root).ok()
@@ -2465,10 +2465,10 @@ impl RunBuilder {
         let async_cache = {
             let _span = tracing::info_span!("async_cache_new").entered();
             AsyncCache::new(
-                &builder.opts.cache_opts,
-                &builder.repo_root,
+                &self.opts.cache_opts,
+                &self.repo_root,
                 api_client.clone(),
-                builder.api_auth.clone(),
+                self.api_auth.clone(),
                 analytics_sender,
             )?
         };
@@ -2492,7 +2492,7 @@ impl RunBuilder {
             filtered_pkgs,
             engine,
             micro_frontend_configs,
-        } = builder
+        } = self
             .build_execution_context(ExecutionContextInput {
                 root_package_json,
                 pkg_dep_graph,
@@ -2511,7 +2511,7 @@ impl RunBuilder {
             remote_cache_status,
             observability_handle,
             analytics_handle,
-        } = builder
+        } = self
             .build_run_services(RunServicesInput {
                 preflight_handle,
                 async_cache,
@@ -2524,9 +2524,9 @@ impl RunBuilder {
             .await?;
 
         let repo = build_repo_context(RepoContextInput {
-            repo_root: builder.repo_root,
-            color_config: builder.color_config,
-            version: builder.version,
+            repo_root: self.repo_root,
+            color_config: self.color_config,
+            version: self.version,
             scm,
             pkg_dep_graph,
             turbo_json_loader,
@@ -2536,12 +2536,12 @@ impl RunBuilder {
         Ok((
             Run {
                 repo,
-                repo_files: builder.repo_files.clone(),
+                repo_files: self.repo_files.clone(),
                 execution: ExecutionContext {
                     start_at,
-                    opts: Arc::new(builder.opts),
+                    opts: Arc::new(self.opts),
                     env_at_execution_start,
-                    managed_environment: builder.managed_environment,
+                    managed_environment: self.managed_environment,
                     filtered_pkgs,
                     remote_cache_status,
                     engine,
@@ -2549,15 +2549,15 @@ impl RunBuilder {
                     micro_frontend_configs,
                 },
                 services: RunServices {
-                    processes: builder.processes,
+                    processes: self.processes,
                     run_telemetry,
-                    api_auth: builder.api_auth,
+                    api_auth: self.api_auth,
                     run_cache,
                     signal_handler: signal_handler.clone(),
                     repo_index,
                     scm_state_prefetch: Arc::new(std::sync::Mutex::new(scm_state_prefetch)),
                     observability_handle,
-                    query_server: builder.query_server,
+                    query_server: self.query_server,
                     shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
                 hash_inputs: Arc::new(tokio::sync::OnceCell::new()),
