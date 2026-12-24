@@ -19,18 +19,15 @@ use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::resolve_turbo_config_path;
 use turborepo_engine::TaskNode;
 use turborepo_filewatch::{
-    FileSystemWatcher, PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
-    cookies::CookieWriter,
+    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait, WatchStack,
+    WatchStackError,
     globwatcher::{GlobSet, GlobWatcher},
-    hash_watcher::HashWatcher,
-    package_watcher::PackageWatcher,
 };
 use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run as run;
 use turborepo_run::{Run, RunBuilderInput, builder::RunBuilder, opts::Error as OptsError};
 use turborepo_run_cache::{OutputWatcher, OutputWatcherError};
-use turborepo_scm::SCM;
 use turborepo_scope::target_selector::InvalidSelectorError;
 use turborepo_signals::{ShutdownReason, SignalHandler, SubscriberGuard, listeners::get_signal};
 use turborepo_task_id::TaskId;
@@ -72,22 +69,6 @@ impl ChangedPackages {
             packages.retain(|pkg| watched_packages.contains(pkg));
         }
     }
-}
-
-/// In-process file watching infrastructure that replaces the daemon.
-/// All components are standalone structs from `turborepo-filewatch`
-/// and `turborepo-watch` — no gRPC or IPC involved.
-struct FileWatching {
-    // Kept alive so the OS-level watcher keeps running.
-    _watcher: Arc<FileSystemWatcher>,
-    _glob_watcher: Arc<GlobWatcher>,
-    // Kept alive so its background tasks continue providing package
-    // discovery data to the HashWatcher.
-    _package_watcher: Arc<PackageWatcher>,
-    // Kept alive to maintain the watcher background task.
-    _package_changes_watcher: PackageChangesWatcher,
-    // Used by startup-timeout diagnostics to report the slowest-to-hash files.
-    hash_watcher: Arc<HashWatcher>,
 }
 
 /// Adapts `GlobWatcher` to the `OutputWatcher` trait so it can be passed
@@ -166,7 +147,8 @@ pub struct WatchClient {
     // Active runs and completed-run stoppers share one lifecycle. A completed
     // task can still own persistent processes that must be stopped later.
     lifecycle: WatchRunLifecycle<run::RunStopper>,
-    _watching: FileWatching,
+    _watching: WatchStack,
+    _package_changes_watcher: PackageChangesWatcher,
     output_watcher: Arc<dyn OutputWatcher>,
     // Subscribed eagerly (before building the Run) so we don't miss the
     // initial Rediscover event from the PackageChangesWatcher.
@@ -390,6 +372,15 @@ pub enum Error {
     SignalListener(#[from] turborepo_signals::listeners::Error),
 }
 
+impl From<WatchStackError> for Error {
+    fn from(error: WatchStackError) -> Self {
+        match error {
+            WatchStackError::Watch(error) => Self::FileWatcher(error),
+            WatchStackError::PackageWatcher(error) => Self::PackageWatcher(error),
+        }
+    }
+}
+
 struct ImpactedTasks {
     packages: HashSet<PackageName>,
     stoppable_ids: Vec<TaskId<'static>>,
@@ -493,43 +484,23 @@ impl WatchClient {
             };
 
         // Build the in-process file watching stack (replaces the daemon).
-        let watcher = Arc::new(FileSystemWatcher::new_with_default_cookie_dir(
-            &base.repo_root,
-        )?);
-        let source = watcher.source();
-        source.ready().await?;
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            source.clone(),
-        );
-        let glob_watcher = Arc::new(GlobWatcher::new(
+        let watching = WatchStack::start(
             base.repo_root.clone(),
-            cookie_writer.clone(),
-            source.clone(),
-        ));
-        let package_watcher = Arc::new(
-            PackageWatcher::new(
-                base.repo_root.clone(),
-                source.clone(),
-                cookie_writer,
-                base.opts.repo_opts.allow_no_package_manager,
-            )
-            .map_err(|e| Error::PackageWatcher(format!("{e:?}")))?,
-        );
-        let scm = SCM::new(&base.repo_root).with_file_hash_mode(
+            base.opts.repo_opts.allow_no_package_manager,
             if base.opts.future_flags.hash_file_permissions {
                 turborepo_scm::FileHashMode::ExecutableBit
             } else {
                 turborepo_scm::FileHashMode::ContentOnly
             },
-        );
-        let hash_watcher = Arc::new(HashWatcher::new(
-            base.repo_root.clone(),
-            package_watcher.watch_discovery(),
-            source,
-            scm,
-        ));
+            true,
+        )?;
+        let source = watching.source();
+        source.ready().await?;
+        let glob_watcher = watching.glob_watcher().cloned().ok_or_else(|| {
+            turborepo_filewatch::WatchError::Setup(
+                "watch stack did not start the output watcher".to_string(),
+            )
+        })?;
         // The watcher builds its own graph and must enable the same ecosystems
         // and managed-tool probe overrides.
         let probe_env = match &base.managed_environment {
@@ -541,9 +512,9 @@ impl WatchClient {
                 .with_probe_env(probe_env);
         let package_changes_watcher = PackageChangesWatcher::new(
             base.repo_root.clone(),
-            watcher.source(),
-            package_watcher.watch_discovery(),
-            hash_watcher.clone(),
+            source,
+            watching.package_watcher().watch_discovery(),
+            watching.hash_watcher().clone(),
             custom_turbo_json_path,
             base.opts.run_opts.single_package,
             base.opts.repo_opts.allow_no_package_manager,
@@ -553,14 +524,6 @@ impl WatchClient {
         // Subscribe before building the Run so we don't miss the initial
         // Rediscover event that PackageChangesWatcher emits on startup.
         let package_change_events = package_changes_watcher.package_changes().await;
-
-        let watching = FileWatching {
-            _watcher: watcher,
-            _glob_watcher: glob_watcher.clone(),
-            _package_watcher: package_watcher,
-            _package_changes_watcher: package_changes_watcher,
-            hash_watcher,
-        };
 
         let output_watcher: Arc<dyn OutputWatcher> =
             Arc::new(InProcessOutputWatcher { glob_watcher });
@@ -626,6 +589,7 @@ impl WatchClient {
             shared_pkg_graph,
             watched_packages,
             _watching: watching,
+            _package_changes_watcher: package_changes_watcher,
             output_watcher,
             package_change_events,
             handler,
@@ -678,7 +642,7 @@ impl WatchClient {
                     if started.elapsed() >= startup_cap {
                         return Err(Error::FileWatchingTimeout(
                             startup_cap.as_secs(),
-                            slowest_files_hint(&self._watching.hash_watcher.slowest_files()),
+                            slowest_files_hint(&self._watching.hash_watcher().slowest_files()),
                         ));
                     }
                     if !warned {
@@ -689,7 +653,7 @@ impl WatchClient {
                                 "File watcher still initializing after {}s, likely a large file \
                                  is slowing the initial hash.{}\nRetrying...",
                                 STARTUP_ATTEMPT.as_secs(),
-                                slowest_files_hint(&self._watching.hash_watcher.slowest_files())
+                                slowest_files_hint(&self._watching.hash_watcher().slowest_files())
                             ),
                         )
                         .emit();
