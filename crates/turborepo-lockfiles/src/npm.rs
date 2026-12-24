@@ -459,6 +459,12 @@ impl NpmLockfile {
                 continue;
             }
 
+            // A link here belongs to a retained workspace, which its dependents
+            // resolve through this slot.
+            if pruned.get(&hoisted_key).is_some_and(|entry| entry.link) {
+                continue;
+            }
+
             // Only rehoist if the original lockfile had an entry at this
             // hoisted position. If the original never hoisted this package
             // (e.g. install-strategy=shallow), creating a hoisted entry
@@ -1713,6 +1719,55 @@ mod test {
         assert!(
             !reparsed.packages.contains_key("packages/pruned-lib"),
             "pruned workspace entry was retained"
+        );
+    }
+
+    // A retained workspace can share its name with a registry package that
+    // another workspace nests. The hoisted slot then holds the workspace link,
+    // which rehoisting must not replace with the registry package.
+    #[test]
+    fn test_subgraph_rehoist_keeps_workspace_link() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"workspaces": ["apps/*", "packages/*"]},
+                "apps/web": {
+                    "version": "1.0.0",
+                    "dependencies": {"bar": "*", "is-odd": "^1.0.0"}
+                },
+                "apps/web/node_modules/is-odd": {"version": "1.0.0"},
+                "packages/bar": {
+                    "version": "1.0.0",
+                    "dependencies": {"is-odd": "^9.0.0"}
+                },
+                "packages/is-odd": {"version": "9.0.0"},
+                "node_modules/bar": {"resolved": "packages/bar", "link": true},
+                "node_modules/is-odd": {"resolved": "packages/is-odd", "link": true},
+                "node_modules/web": {"resolved": "apps/web", "link": true}
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let pruned = lockfile
+            .subgraph(
+                &[
+                    "apps/web".into(),
+                    "packages/bar".into(),
+                    "packages/is-odd".into(),
+                ],
+                &["apps/web/node_modules/is-odd".into()],
+            )
+            .unwrap();
+        let pruned = NpmLockfile::load(&pruned.encode().unwrap()).unwrap();
+
+        let link = &pruned.packages["node_modules/is-odd"];
+        assert!(link.link);
+        assert_eq!(link.resolved.as_deref(), Some("packages/is-odd"));
+        assert_eq!(
+            pruned.packages["apps/web/node_modules/is-odd"]
+                .version
+                .as_deref(),
+            Some("1.0.0")
         );
     }
 
