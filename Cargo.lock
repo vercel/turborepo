@@ -8164,9 +8164,9 @@ dependencies = [
  "turborepo-tool-install",
  "turborepo-trace",
  "turborepo-tracing",
+ "turborepo-tui",
  "turborepo-turbo-json",
  "turborepo-types",
- "turborepo-ui",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "turborepo-watch",
@@ -8913,6 +8913,7 @@ dependencies = [
  "turborepo-task-hash",
  "turborepo-task-id",
  "turborepo-telemetry",
+ "turborepo-tui",
  "turborepo-turbo-json",
  "turborepo-types",
  "turborepo-ui",
@@ -9615,6 +9616,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-tui"
+version = "0.1.0"
+dependencies = [
+ "async-graphql",
+ "base64 0.22.1",
+ "clipboard-win",
+ "console 0.16.2",
+ "crossterm 0.29.0",
+ "futures",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "turbopath",
+ "turborepo-ghostty",
+ "turborepo-log",
+ "turborepo-stdio",
+ "turborepo-style",
+ "turborepo-ui",
+ "which",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "turborepo-turbo-json"
 version = "0.1.0"
 dependencies = [
@@ -9671,29 +9701,14 @@ name = "turborepo-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-graphql",
- "base64 0.22.1",
- "clipboard-win",
  "console 0.16.2",
- "crossterm 0.29.0",
- "futures",
- "ratatui",
- "serde",
- "serde_json",
- "serial_test",
  "tempfile",
- "test-case",
  "thiserror 2.0.18",
- "tokio",
  "tracing",
  "turbopath",
- "turborepo-ghostty",
  "turborepo-log",
  "turborepo-stdio",
  "turborepo-style",
- "turborepo-types",
- "which",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9766,8 +9781,8 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tracing",
+ "turborepo-tui",
  "turborepo-types",
- "turborepo-ui",
 ]
 
 [[package]]

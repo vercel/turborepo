@@ -7,10 +7,12 @@ pub mod boundaries;
 pub mod builder;
 pub mod engine_loader;
 mod error;
+mod log_sinks;
 mod managed;
 mod microfrontends_proxy;
 pub mod opts;
 
+pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
 pub use shutdown::RunStopper;
 pub use turborepo_task_executor::ManagedEnvironment;
@@ -73,9 +75,10 @@ use turborepo_task_hash::{
     deferred_task_hash_message, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
+use turborepo_tui::{self as tui, TuiSender};
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{TaskDefinition, UIMode};
-use turborepo_ui::{TerminalSink, tui, tui::TuiSender};
+use turborepo_ui::TerminalSink;
 
 pub use crate::error::Error;
 use crate::opts::{Opts, RemoteCacheDisabledReason};

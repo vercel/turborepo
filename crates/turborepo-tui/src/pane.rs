@@ -135,7 +135,7 @@ impl<W> TerminalPane<'_, W> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tui::{
+    use crate::{
         event::{Event, StreamScope},
         keymap::bound_hint_events,
     };

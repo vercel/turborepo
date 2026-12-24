@@ -22,7 +22,7 @@ impl TuiSender {
     /// Create a new channel for sending app events.
     ///
     /// AppSender is meant to be held by the actual task runner
-    /// AppReceiver should be passed to `crate::tui::run_app`
+    /// AppReceiver should be passed to `crate::run_app`
     pub fn new() -> (Self, AppReceiver) {
         let (primary, receiver) = mpsc::unbounded_channel();
         let (pane_size_tx, pane_size_rx) = watch::channel(None);
@@ -112,26 +112,23 @@ impl TuiSender {
     }
 
     /// Update the list of tasks displayed in the TUI
-    pub fn update_tasks(&self, tasks: Vec<String>) -> Result<(), crate::Error> {
-        Ok(self
-            .primary
+    pub fn update_tasks(&self, tasks: Vec<String>) -> Result<(), Error> {
+        self.primary
             .send(Event::UpdateTasks { tasks })
-            .map_err(|err| Error::Mpsc(err.to_string()))?)
+            .map_err(|err| Error::Mpsc(err.to_string()))
     }
 
-    pub fn output(&self, task: String, output: Vec<u8>) -> Result<(), crate::Error> {
-        Ok(self
-            .primary
+    pub fn output(&self, task: String, output: Vec<u8>) -> Result<(), Error> {
+        self.primary
             .send(Event::TaskOutput { task, output })
-            .map_err(|err| Error::Mpsc(err.to_string()))?)
+            .map_err(|err| Error::Mpsc(err.to_string()))
     }
 
     /// Restart the list of tasks displayed in the TUI
-    pub fn restart_tasks(&self, tasks: Vec<String>) -> Result<(), crate::Error> {
-        Ok(self
-            .primary
+    pub fn restart_tasks(&self, tasks: Vec<String>) -> Result<(), Error> {
+        self.primary
             .send(Event::RestartTasks { tasks })
-            .map_err(|err| Error::Mpsc(err.to_string()))?)
+            .map_err(|err| Error::Mpsc(err.to_string()))
     }
 
     /// Fetches the size of the terminal pane
