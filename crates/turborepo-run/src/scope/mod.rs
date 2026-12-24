@@ -12,7 +12,9 @@ use turborepo_repository::{
     repo_files::RepoFiles,
 };
 use turborepo_scm::SCM;
-use turborepo_scope::{GitChangeDetector, ScopeChangeDetector, filter::ResolutionError};
+use turborepo_scope::{
+    GitChangeDetector, ScopeChangeDetector, TargetSelector, filter::ResolutionError,
+};
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{FilterMode, ScopeOpts};
 
@@ -71,12 +73,14 @@ pub(crate) fn has_committed_setup_lock(
 
 pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
     opts: &ScopeOpts,
+    selectors: &[TargetSelector],
     turbo_root: &AbsoluteSystemPath,
     pkg_graph: &PackageGraph,
     change_detector: T,
 ) -> Result<(HashMap<PackageName, PackageInclusionReason>, FilterMode), ResolutionError> {
     turborepo_scope::resolve_packages_with_change_detector(
         opts,
+        selectors,
         turbo_root,
         pkg_graph,
         change_detector,
