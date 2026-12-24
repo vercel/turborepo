@@ -12,7 +12,6 @@ pub mod yarnrc;
 
 use std::{
     fmt::{self, Display},
-    fs,
     ops::Range,
     sync::LazyLock,
 };
@@ -23,7 +22,6 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use node_semver::{SemverError, Version};
 use npm::NpmDetector;
 use regex::Regex;
-use serde::Deserialize;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
 use turborepo_errors::Spanned;
@@ -34,7 +32,7 @@ use crate::{
     discovery,
     package_json::{self, PackageJson},
     package_manager::{
-        javascript::{JsPackageManager, LockfileFormat},
+        javascript::{JsPackageManager, LockfileFormat, WorkspaceSource},
         pnpm::PnpmDetector,
         vlt::VltDetector,
         yarn::YarnDetector,
@@ -42,36 +40,6 @@ use crate::{
     repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
-
-#[derive(Debug, Deserialize)]
-struct PackageJsonWorkspaces {
-    workspaces: Workspaces,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
-#[serde(untagged)]
-enum Workspaces {
-    TopLevel(Vec<String>),
-    Nested { packages: Vec<String> },
-}
-
-impl AsRef<[String]> for Workspaces {
-    fn as_ref(&self) -> &[String] {
-        match self {
-            Workspaces::TopLevel(packages) => packages.as_slice(),
-            Workspaces::Nested { packages } => packages.as_slice(),
-        }
-    }
-}
-
-impl From<Workspaces> for Vec<String> {
-    fn from(value: Workspaces) -> Self {
-        match value {
-            Workspaces::TopLevel(packages) => packages,
-            Workspaces::Nested { packages } => packages,
-        }
-    }
-}
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum PackageManager {
@@ -398,91 +366,9 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Result<(Vec<String>, Vec<String>), Error> {
-        let globs = match self {
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-                // Make sure to convert this to a missing workspace error
-                // so we can catch it in the case of single package mode.
-                pnpm::get_configured_workspace_globs(root_path, repo_files)
-                    .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?
-            }
-            PackageManager::Berry
-            | PackageManager::Npm
-            | PackageManager::Yarn
-            | PackageManager::Bun => {
-                let package_json_text =
-                    fs::read_to_string(self.workspace_glob_source(root_path, repo_files))?;
-                let package_json: PackageJsonWorkspaces = serde_json::from_str(&package_json_text)
-                    .map_err(|_| Error::Workspace(MissingWorkspaceError::from(self.clone())))?;
-
-                if package_json.workspaces.as_ref().is_empty() {
-                    return Err(MissingWorkspaceError::from(self.clone()).into());
-                } else {
-                    package_json.workspaces.into()
-                }
-            }
-            PackageManager::Vlt => vlt::get_configured_workspaces(root_path, repo_files)?
-                .map(|workspaces| workspaces.globs)
-                .filter(|globs| !globs.is_empty())
-                .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?,
-            PackageManager::Nub { lockfile } => {
-                if lockfile.is_pnpm_family()
-                    && root_path
-                        .join_component(pnpm::WORKSPACE_CONFIGURATION_PATH)
-                        .exists()
-                {
-                    pnpm::get_configured_workspace_globs(root_path, repo_files).ok_or_else(
-                        || Error::Workspace(MissingWorkspaceError::from(self.clone())),
-                    )?
-                } else {
-                    let package_json_text =
-                        fs::read_to_string(root_path.join_component("package.json"))?;
-                    let package_json: PackageJsonWorkspaces =
-                        serde_json::from_str(&package_json_text).map_err(|_| {
-                            Error::Workspace(MissingWorkspaceError::from(self.clone()))
-                        })?;
-
-                    if package_json.workspaces.as_ref().is_empty() {
-                        return Err(MissingWorkspaceError::from(self.clone()).into());
-                    } else {
-                        package_json.workspaces.into()
-                    }
-                }
-            }
-            PackageManager::Aube { lockfile } => {
-                if root_path
-                    .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
-                    .exists()
-                {
-                    pnpm::get_configured_workspace_globs_from_path(
-                        root_path,
-                        aube::WORKSPACE_CONFIGURATION_PATH,
-                        repo_files,
-                    )
-                    .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?
-                } else if lockfile.is_pnpm_family()
-                    && root_path
-                        .join_component(pnpm::WORKSPACE_CONFIGURATION_PATH)
-                        .exists()
-                {
-                    pnpm::get_configured_workspace_globs(root_path, repo_files).ok_or_else(
-                        || Error::Workspace(MissingWorkspaceError::from(self.clone())),
-                    )?
-                } else {
-                    let package_json_text =
-                        fs::read_to_string(root_path.join_component("package.json"))?;
-                    let package_json: PackageJsonWorkspaces =
-                        serde_json::from_str(&package_json_text).map_err(|_| {
-                            Error::Workspace(MissingWorkspaceError::from(self.clone()))
-                        })?;
-
-                    if package_json.workspaces.as_ref().is_empty() {
-                        return Err(MissingWorkspaceError::from(self.clone()).into());
-                    } else {
-                        package_json.workspaces.into()
-                    }
-                }
-            }
-        };
+        let globs = WorkspaceSource::from(self)
+            .configured_globs(root_path, repo_files)?
+            .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?;
 
         // Normalize globs by stripping leading "./" since paths are relative to the
         // root anyway and other parts of the codebase don't include the "./"
@@ -505,20 +391,7 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> AbsoluteSystemPathBuf {
-        let source = match self {
-            // vlt takes its workspaces from the first of three files that
-            // declares them
-            PackageManager::Vlt => vlt::get_configured_workspaces(root_path, repo_files)
-                .ok()
-                .flatten()
-                .map(|workspaces| workspaces.source),
-            _ => None,
-        };
-        root_path.join_component(
-            source
-                .or(self.workspace_configuration_path())
-                .unwrap_or("package.json"),
-        )
+        root_path.join_component(WorkspaceSource::from(self).read_path(root_path, repo_files))
     }
 
     /// The files of `workspace_membership_paths` that this repository's
@@ -528,25 +401,13 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Result<Vec<&'static str>, Error> {
-        let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
-        if matches!(self, PackageManager::Vlt)
-            && let Some(workspaces) = vlt::get_configured_workspaces(root_path, repo_files)?
-            && workspaces.source == pnpm::WORKSPACE_CONFIGURATION_PATH
-        {
-            paths.push(workspaces.source);
-        }
-        Ok(paths)
+        Ok(WorkspaceSource::from(self).configuration_paths(root_path, repo_files))
     }
 
     /// Every file besides the package manifests that can change which
     /// packages the repository has.
     pub fn workspace_membership_paths(&self) -> Vec<&'static str> {
-        let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
-        if matches!(self, PackageManager::Vlt) {
-            // read when neither vlt.json nor package.json declares workspaces
-            paths.push(pnpm::WORKSPACE_CONFIGURATION_PATH);
-        }
-        paths
+        WorkspaceSource::from(self).membership_paths()
     }
 
     /// Whether an install needs every workspace a `devDependencies` entry
@@ -1187,22 +1048,7 @@ impl PackageManager {
     }
 
     pub fn workspace_configuration_path(&self) -> Option<&'static str> {
-        match self {
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-                Some(pnpm::WORKSPACE_CONFIGURATION_PATH)
-            }
-            PackageManager::Nub { lockfile } if lockfile.is_pnpm_family() => {
-                Some(pnpm::WORKSPACE_CONFIGURATION_PATH)
-            }
-            PackageManager::Aube { .. } => Some(aube::WORKSPACE_CONFIGURATION_PATH),
-            PackageManager::Vlt => Some(vlt::WORKSPACE_CONFIGURATION_PATH),
-            PackageManager::Npm
-            | PackageManager::Berry
-            | PackageManager::Yarn
-            | PackageManager::Bun
-            // nub with a non-pnpm underlying lockfile reads `workspaces` from package.json.
-            | PackageManager::Nub { .. } => None,
-        }
+        WorkspaceSource::from(self).configuration_path()
     }
 
     pub fn read_lockfile(
@@ -2778,17 +2624,6 @@ mod tests {
                 Err(value) => assert_eq!(value.to_string(), test.output.unwrap_err().to_string()),
             };
         }
-    }
-
-    #[test]
-    fn test_nested_workspace_globs() -> Result<(), Error> {
-        let top_level: PackageJsonWorkspaces =
-            serde_json::from_str("{ \"workspaces\": [\"packages/**\"]}")?;
-        assert_eq!(top_level.workspaces.as_ref(), vec!["packages/**"]);
-        let nested: PackageJsonWorkspaces =
-            serde_json::from_str("{ \"workspaces\": {\"packages\": [\"packages/**\"]}}")?;
-        assert_eq!(nested.workspaces.as_ref(), vec!["packages/**"]);
-        Ok(())
     }
 
     /// Test that workspace globs with leading "./" are normalized

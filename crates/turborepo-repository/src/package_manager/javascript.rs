@@ -4,9 +4,12 @@
 //! run, which lockfile format to parse, and where the workspaces are listed.
 //! [`JsPackageManager`] holds one value per question so that code needing one
 //! answer stops matching on the enum. [`LockfileFormat`] owns reading,
-//! parsing, and pruning lockfiles; workspace reading moves onto
-//! [`WorkspaceSource`] next.
+//! parsing, and pruning lockfiles, and [`WorkspaceSource`] owns reading the
+//! workspaces.
 
+use std::fs;
+
+use serde::Deserialize;
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, RelativeUnixPath,
 };
@@ -265,21 +268,251 @@ impl From<&PackageManager> for LockfileFormat {
     }
 }
 
-/// The file that lists the repository's workspaces.
+#[derive(Debug, Deserialize)]
+struct PackageJsonWorkspaces {
+    workspaces: Workspaces,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
+#[serde(untagged)]
+enum Workspaces {
+    TopLevel(Vec<String>),
+    Nested { packages: Vec<String> },
+}
+
+impl AsRef<[String]> for Workspaces {
+    fn as_ref(&self) -> &[String] {
+        match self {
+            Workspaces::TopLevel(packages) => packages.as_slice(),
+            Workspaces::Nested { packages } => packages.as_slice(),
+        }
+    }
+}
+
+impl From<Workspaces> for Vec<String> {
+    fn from(value: Workspaces) -> Self {
+        match value {
+            Workspaces::TopLevel(packages) => packages,
+            Workspaces::Nested { packages } => packages,
+        }
+    }
+}
+
+/// One file that can list a repository's workspaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceSource {
+enum WorkspaceFile {
     /// The root `package.json`, whose `workspaces` field lists them.
     PackageJson,
-    /// A file in the repository root dedicated to listing them.
-    File(&'static str),
+    /// A file in the repository root in `pnpm-workspace.yaml`'s format.
+    PnpmWorkspace(&'static str),
+    /// `vlt.json`, then the root `package.json`, then `pnpm-workspace.yaml`,
+    /// in the shapes vlt reads. The first that declares workspaces lists them.
+    Vlt,
+}
+
+impl WorkspaceFile {
+    /// The file this names, relative to the repository root.
+    fn path(self) -> &'static str {
+        match self {
+            WorkspaceFile::PackageJson => "package.json",
+            WorkspaceFile::PnpmWorkspace(path) => path,
+            WorkspaceFile::Vlt => vlt::WORKSPACE_CONFIGURATION_PATH,
+        }
+    }
+
+    /// The files besides the package manifests this can read.
+    fn membership_paths(self) -> Vec<&'static str> {
+        match self {
+            WorkspaceFile::PackageJson => Vec::new(),
+            WorkspaceFile::PnpmWorkspace(path) => vec![path],
+            WorkspaceFile::Vlt => vec![
+                vlt::WORKSPACE_CONFIGURATION_PATH,
+                pnpm::WORKSPACE_CONFIGURATION_PATH,
+            ],
+        }
+    }
+
+    /// The files of [`Self::membership_paths`] the install reads, given the
+    /// file the source reads the workspaces from.
+    fn carried_paths(self, read: &'static str) -> Vec<&'static str> {
+        match self {
+            WorkspaceFile::PackageJson => Vec::new(),
+            WorkspaceFile::PnpmWorkspace(path) => {
+                if path == read {
+                    vec![path]
+                } else {
+                    Vec::new()
+                }
+            }
+            WorkspaceFile::Vlt if read == pnpm::WORKSPACE_CONFIGURATION_PATH => vec![
+                vlt::WORKSPACE_CONFIGURATION_PATH,
+                pnpm::WORKSPACE_CONFIGURATION_PATH,
+            ],
+            WorkspaceFile::Vlt => vec![vlt::WORKSPACE_CONFIGURATION_PATH],
+        }
+    }
+}
+
+/// Where a package manager reads a repository's workspaces.
+///
+/// The files are candidates in the repository root, read in order: the first
+/// one that exists lists the workspaces. One value therefore names the file
+/// that is read, the files besides the package manifests that can change which
+/// packages the repository has, and the files a copy of the repository has to
+/// carry along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceSource {
+    files: &'static [WorkspaceFile],
 }
 
 impl WorkspaceSource {
-    /// The path of the file, relative to the repository root.
+    const PACKAGE_JSON: Self = Self {
+        files: &[WorkspaceFile::PackageJson],
+    };
+    const PNPM: Self = Self {
+        files: &[WorkspaceFile::PnpmWorkspace(
+            pnpm::WORKSPACE_CONFIGURATION_PATH,
+        )],
+    };
+    /// nub reads pnpm's workspace file only when its lockfile is pnpm's.
+    const NUB_OVER_PNPM: Self = Self {
+        files: &[
+            WorkspaceFile::PnpmWorkspace(pnpm::WORKSPACE_CONFIGURATION_PATH),
+            WorkspaceFile::PackageJson,
+        ],
+    };
+    const AUBE: Self = Self {
+        files: &[
+            WorkspaceFile::PnpmWorkspace(aube::WORKSPACE_CONFIGURATION_PATH),
+            WorkspaceFile::PackageJson,
+        ],
+    };
+    /// aube reads pnpm's workspace file when it has one of its own absent and
+    /// its lockfile is pnpm's.
+    const AUBE_OVER_PNPM: Self = Self {
+        files: &[
+            WorkspaceFile::PnpmWorkspace(aube::WORKSPACE_CONFIGURATION_PATH),
+            WorkspaceFile::PnpmWorkspace(pnpm::WORKSPACE_CONFIGURATION_PATH),
+            WorkspaceFile::PackageJson,
+        ],
+    };
+    const VLT: Self = Self {
+        files: &[WorkspaceFile::Vlt],
+    };
+
+    /// The path of the file this source names first, relative to the
+    /// repository root.
     pub fn path(self) -> &'static str {
-        match self {
-            WorkspaceSource::PackageJson => "package.json",
-            WorkspaceSource::File(path) => path,
+        self.files[0].path()
+    }
+
+    /// The file this repository reads the workspaces from.
+    pub fn read_path(self, root_path: &AbsoluteSystemPath, repo_files: &RepoFiles) -> &'static str {
+        for file in self.files {
+            match file {
+                WorkspaceFile::PackageJson => return file.path(),
+                WorkspaceFile::PnpmWorkspace(path) => {
+                    if root_path.join_component(path).exists() {
+                        return path;
+                    }
+                }
+                WorkspaceFile::Vlt => {
+                    return vlt::get_configured_workspaces(root_path, repo_files)
+                        .ok()
+                        .flatten()
+                        .map_or(file.path(), |workspaces| workspaces.source);
+                }
+            }
+        }
+        self.path()
+    }
+
+    /// The file that configures this manager's workspaces, when it has one of
+    /// its own besides the root `package.json`.
+    pub fn configuration_path(self) -> Option<&'static str> {
+        match self.files.first() {
+            Some(WorkspaceFile::PackageJson) => None,
+            file => file.map(|file| file.path()),
+        }
+    }
+
+    /// Every file besides the package manifests that can change which
+    /// packages the repository has.
+    pub fn membership_paths(self) -> Vec<&'static str> {
+        self.files
+            .iter()
+            .flat_map(|file| file.membership_paths())
+            .collect()
+    }
+
+    /// The files of [`Self::membership_paths`] that this repository's install
+    /// reads, for a copy of the repository to carry along.
+    pub fn configuration_paths(
+        self,
+        root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> Vec<&'static str> {
+        let read = self.read_path(root_path, repo_files);
+        self.files
+            .iter()
+            .flat_map(|candidate| candidate.carried_paths(read))
+            .collect()
+    }
+
+    /// The globs this source declares, or `None` when it declares none.
+    pub fn configured_globs(
+        self,
+        root_path: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> Result<Option<Vec<String>>, Error> {
+        for file in self.files {
+            match file {
+                WorkspaceFile::PackageJson => return package_json_globs(root_path),
+                WorkspaceFile::PnpmWorkspace(path) => {
+                    if root_path.join_component(path).exists() {
+                        return Ok(pnpm::get_configured_workspace_globs_from_path(
+                            root_path, path, repo_files,
+                        ));
+                    }
+                }
+                WorkspaceFile::Vlt => {
+                    return Ok(vlt::get_configured_workspaces(root_path, repo_files)?
+                        .map(|workspaces| workspaces.globs)
+                        .filter(|globs| !globs.is_empty()));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The workspaces a root `package.json`'s `workspaces` field lists.
+fn package_json_globs(root_path: &AbsoluteSystemPath) -> Result<Option<Vec<String>>, Error> {
+    let package_json_text = fs::read_to_string(root_path.join_component("package.json"))?;
+    let package_json: PackageJsonWorkspaces = match serde_json::from_str(&package_json_text) {
+        Ok(package_json) => package_json,
+        Err(_) => return Ok(None),
+    };
+    if package_json.workspaces.as_ref().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(package_json.workspaces.into()))
+    }
+}
+
+impl From<&PackageManager> for WorkspaceSource {
+    fn from(manager: &PackageManager) -> Self {
+        match manager {
+            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => Self::PNPM,
+            PackageManager::Nub { lockfile } if lockfile.is_pnpm_family() => Self::NUB_OVER_PNPM,
+            PackageManager::Aube { lockfile } if lockfile.is_pnpm_family() => Self::AUBE_OVER_PNPM,
+            PackageManager::Aube { .. } => Self::AUBE,
+            PackageManager::Vlt => Self::VLT,
+            PackageManager::Npm
+            | PackageManager::Yarn
+            | PackageManager::Berry
+            | PackageManager::Bun
+            | PackageManager::Nub { .. } => Self::PACKAGE_JSON,
         }
     }
 }
@@ -358,9 +591,7 @@ impl From<&PackageManager> for JsPackageManager {
         Self {
             family: family(manager),
             lockfile_format: LockfileFormat::from(manager),
-            workspace_source: manager
-                .workspace_configuration_path()
-                .map_or(WorkspaceSource::PackageJson, WorkspaceSource::File),
+            workspace_source: WorkspaceSource::from(manager),
         }
     }
 }
@@ -689,5 +920,145 @@ mod tests {
         ] {
             assert!(format.read_yarnrc(root).unwrap().is_none(), "{format:?}");
         }
+    }
+
+    #[test]
+    fn test_nested_workspace_globs() -> Result<(), Error> {
+        let top_level: PackageJsonWorkspaces =
+            serde_json::from_str("{ \"workspaces\": [\"packages/**\"]}")?;
+        assert_eq!(top_level.workspaces.as_ref(), vec!["packages/**"]);
+        let nested: PackageJsonWorkspaces =
+            serde_json::from_str("{ \"workspaces\": {\"packages\": [\"packages/**\"]}}")?;
+        assert_eq!(nested.workspaces.as_ref(), vec!["packages/**"]);
+        Ok(())
+    }
+
+    fn workspaces_for(manager: PackageManager, workspaces: &str) -> Option<Vec<String>> {
+        let dir = TempDir::new().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
+        std::fs::write(
+            root.join_component("package.json").as_std_path(),
+            format!("{{ \"workspaces\": {workspaces} }}"),
+        )
+        .unwrap();
+
+        WorkspaceSource::from(&manager)
+            .configured_globs(root, &RepoFiles::new())
+            .unwrap()
+    }
+
+    #[test_case(PackageManager::Npm; "npm")]
+    #[test_case(PackageManager::Yarn; "yarn")]
+    #[test_case(PackageManager::Berry; "berry")]
+    #[test_case(PackageManager::Bun; "bun")]
+    #[test_case(PackageManager::Nub { lockfile: Box::new(PackageManager::Npm) }; "nub")]
+    #[test_case(PackageManager::Aube { lockfile: Box::new(PackageManager::Npm) }; "aube")]
+    fn package_json_workspaces_read_the_same_for_every_manager(manager: PackageManager) {
+        let expected = Some(vec!["packages/**".to_string()]);
+        assert_eq!(
+            workspaces_for(manager.clone(), r#"["packages/**"]"#),
+            expected
+        );
+        assert_eq!(
+            workspaces_for(manager.clone(), r#"{ "packages": ["packages/**"] }"#),
+            expected
+        );
+        assert_eq!(workspaces_for(manager.clone(), "[]"), None);
+        assert_eq!(workspaces_for(manager.clone(), "\"packages/**\""), None);
+    }
+
+    #[test]
+    fn aube_with_pnpm_lockfile_reads_pnpm_workspace_file_when_it_has_none_of_its_own() {
+        let dir = TempDir::new().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
+        std::fs::write(
+            root.join_component("package.json").as_std_path(),
+            r#"{"workspaces": ["npm/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join_component(pnpm::WORKSPACE_CONFIGURATION_PATH)
+                .as_std_path(),
+            "packages:\n  - pnpm/*\n",
+        )
+        .unwrap();
+
+        let aube = PackageManager::Aube {
+            lockfile: Box::new(PackageManager::Pnpm9),
+        };
+        let source = WorkspaceSource::from(&aube);
+        let repo_files = RepoFiles::new();
+
+        assert_eq!(
+            source.configured_globs(root, &repo_files).unwrap(),
+            Some(vec!["pnpm/*".to_string()])
+        );
+        assert_eq!(
+            aube.workspace_glob_source(root, &repo_files),
+            root.join_component(pnpm::WORKSPACE_CONFIGURATION_PATH)
+        );
+        assert_eq!(
+            source.membership_paths(),
+            [
+                aube::WORKSPACE_CONFIGURATION_PATH,
+                pnpm::WORKSPACE_CONFIGURATION_PATH
+            ]
+        );
+        assert_eq!(
+            source.configuration_paths(root, &repo_files),
+            [pnpm::WORKSPACE_CONFIGURATION_PATH]
+        );
+
+        // aube's own workspace file wins over pnpm's when both are present.
+        std::fs::write(
+            root.join_component(aube::WORKSPACE_CONFIGURATION_PATH)
+                .as_std_path(),
+            "packages:\n  - aube/*\n",
+        )
+        .unwrap();
+        assert_eq!(
+            source.configured_globs(root, &repo_files).unwrap(),
+            Some(vec!["aube/*".to_string()])
+        );
+        assert_eq!(
+            source.configuration_paths(root, &repo_files),
+            [aube::WORKSPACE_CONFIGURATION_PATH]
+        );
+    }
+
+    #[test]
+    fn pnpm_workspace_file_keeps_its_own_missing_workspace_error() {
+        let dir = TempDir::new().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
+        std::fs::write(
+            root.join_component("package.json").as_std_path(),
+            r#"{"workspaces": ["npm/*"]}"#,
+        )
+        .unwrap();
+        let repo_files = RepoFiles::new();
+
+        for manager in [
+            PackageManager::Pnpm,
+            PackageManager::Pnpm6,
+            PackageManager::Pnpm9,
+        ] {
+            assert_eq!(
+                WorkspaceSource::from(&manager)
+                    .configured_globs(root, &repo_files)
+                    .unwrap(),
+                None,
+                "{manager:?} does not read package.json workspaces"
+            );
+        }
+
+        // nub reads package.json's workspaces when pnpm-workspace.yaml is absent.
+        assert_eq!(
+            WorkspaceSource::from(&PackageManager::Nub {
+                lockfile: Box::new(PackageManager::Pnpm9),
+            })
+            .configured_globs(root, &repo_files)
+            .unwrap(),
+            Some(vec!["npm/*".to_string()])
+        );
     }
 }
