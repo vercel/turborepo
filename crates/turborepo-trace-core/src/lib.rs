@@ -12,10 +12,10 @@
 //!   ([`memo`]);
 //! - shared language building blocks: the target [`Platform`] ([`platform`]),
 //!   package boundaries ([`boundary`]) and the API-table format ([`api`]);
-//! - the parallel scheduler and the [`Tracer`] / [`Trace`] library API, plus
-//!   graph mode ([`Tracer::analyze`]: per-file analysis without traversal, with
-//!   recorded observations);
-//! - output formats ([`output`]).
+//! - [`Tracer`] and graph mode ([`Tracer::analyze`]: per-file analysis without
+//!   traversal, with recorded observations), plus the test-only file-following
+//!   mode (`Tracer::trace`, `Trace`, its parallel scheduler, and the five
+//!   output formats in [`output`], behind the `trace-mode` feature).
 //!
 //! ```no_run
 //! # fn demo(lang: impl turborepo_trace_core::Language) -> Result<(), turborepo_trace_core::TraceError> {
@@ -80,6 +80,6 @@ pub use options::{DEFAULT_MAX_GLOB, Externals, TraceOptions};
 pub use platform::Platform;
 pub use record::Observations;
 pub use sched::RefGroup;
-pub use trace::{
-    Extraction, Trace, TraceError, TraceStats, Tracer, TracerBuilder, WhyStep, WhyVia,
-};
+pub use trace::{Extraction, TraceError, Tracer, TracerBuilder};
+#[cfg(feature = "trace-mode")]
+pub use trace::{Trace, TraceStats, WhyStep, WhyVia};

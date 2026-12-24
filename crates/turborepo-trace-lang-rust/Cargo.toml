@@ -19,6 +19,7 @@ turborepo-trace-lockfile = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 turborepo-trace-testkit = { workspace = true }
 
 [lints]

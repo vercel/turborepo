@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 insta = { workspace = true }
 serde_json = { workspace = true }
-turborepo-trace-core = { workspace = true }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

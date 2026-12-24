@@ -10,11 +10,15 @@ publish = false
 # The `TURBO_TRACE_DEBUG_*` switches (`debug`, listed in the README): timings, dumps and
 # A/B switches for measurements and tests. Off, every switch reads as unset (its default).
 debug-knobs = []
+# File-following trace mode (`Tracer::trace`, `Trace`, its parallel traversal scheduler, and
+# the five output formats written from a `Trace`). Only tests turn this on; `turbo` builds its
+# graph through `Tracer::analyze`.
+trace-mode = ["dep:fixedbitset"]
 
 [dependencies]
 bitflags = { workspace = true }
 dashmap = { workspace = true }
-fixedbitset = { workspace = true }
+fixedbitset = { workspace = true, optional = true }
 memchr = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
@@ -26,6 +30,7 @@ xxhash-rust = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+turborepo-trace-core = { path = ".", features = ["trace-mode"] }
 
 [lints]
 workspace = true
