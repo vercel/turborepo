@@ -149,6 +149,47 @@ const READERS: [&str; 4] = [
 ];
 
 #[test]
+fn resolving_jest_does_not_load_manifest_strings_into_every_test() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"demo","repository":{"directory":"src/data"}}"#,
+    );
+    write(
+        r,
+        "jest.config.js",
+        "module.exports = {testEnvironment: 'node'};",
+    );
+    write(r, "src/data/file.txt", "example");
+    write(
+        r,
+        "reader.js",
+        "module.exports = p => require('fs').readFileSync(p);",
+    );
+    write(
+        r,
+        "plain.test.js",
+        "require('./reader')(process.env.INPUT);",
+    );
+    write(
+        r,
+        "user.test.js",
+        "const pkg = require('./package.json'); require('./reader')(pkg.repository.directory + \
+         '/' + process.env.FILE);",
+    );
+    assert_eq!(
+        affected(r, &["--changed", "src/data/file.txt"]),
+        ["user.test.js"]
+    );
+    assert_eq!(
+        affected(r, &["--changed", "package.json"]),
+        ["plain.test.js", "user.test.js"]
+    );
+}
+
+#[test]
 fn an_unrelated_change_selects_no_reader() {
     let d = repo();
     let r = d.path();

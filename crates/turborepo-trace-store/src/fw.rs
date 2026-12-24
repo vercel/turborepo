@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-21";
+pub const INTEGRATION_VERSION: &str = "frameworks-22";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -365,14 +365,33 @@ struct FwEdge {
     /// Whether this edge was produced by a module mapper or alias rewrite.
     is_alias: bool,
     succ: Vec<FileId>,
+    manifests: Vec<FileId>,
     links: Vec<FileId>,
     uncertainty: Option<Uncertainty>,
+}
+
+impl FwEdge {
+    fn split_manifests(mut self) -> impl Iterator<Item = Self> {
+        let manifest = (!self.manifests.is_empty()).then(|| Self {
+            kind: RefKind::Manifest,
+            phase: self.phase,
+            spec: self.spec.clone(),
+            request: self.request.clone(),
+            is_alias: false,
+            succ: std::mem::take(&mut self.manifests),
+            manifests: Vec::new(),
+            links: self.links.clone(),
+            uncertainty: None,
+        });
+        std::iter::once(self).chain(manifest)
+    }
 }
 
 /// A module request resolved with the tracer.
 #[derive(Clone, Debug, Default)]
 struct Resolved {
     succ: Vec<FileId>,
+    manifests: Vec<FileId>,
     links: Vec<FileId>,
     obs: Observations,
 }
@@ -1016,7 +1035,13 @@ impl<'a> Fw<'a> {
                     // The request.
                     Some(0) => {
                         for e in &a.edges[g.edges.clone()] {
-                            out.succ.extend(e.succ.iter().copied());
+                            // A manifest consulted to resolve a runner or alias is not
+                            // itself a module loaded by the test.
+                            if e.edge.kind == RefKind::Manifest {
+                                out.manifests.extend(e.succ.iter().copied());
+                            } else {
+                                out.succ.extend(e.succ.iter().copied());
+                            }
                             out.links.extend(e.links.iter().copied());
                         }
                         out.obs.extend_from(&g.observations);
@@ -1066,6 +1091,7 @@ impl<'a> Fw<'a> {
                         spec: format!("{label} {}", self.display(&p)),
                         request: None,
                         is_alias: false,
+                        manifests: Vec::new(),
                         succ: vec![succ],
                         links,
                         uncertainty: None,
@@ -1095,6 +1121,7 @@ impl<'a> Fw<'a> {
                     request: Some(orig),
                     is_alias: false,
                     succ: r.succ,
+                    manifests: r.manifests,
                     links: r.links,
                     uncertainty: None,
                 })
@@ -1484,7 +1511,7 @@ impl<'a> Fw<'a> {
                 for req in &hit.requests {
                     let r = self.resolve("js", req, dir);
                     obs.extend_from(&r.obs);
-                    if !r.succ.is_empty() {
+                    if !r.succ.is_empty() || !r.manifests.is_empty() {
                         edges.push(FwEdge {
                             kind: RefKind::Require,
                             phase: Phase::Runtime,
@@ -1496,8 +1523,9 @@ impl<'a> Fw<'a> {
                                 turborepo_trace_core::fs::from_base(self.repo, req)
                             ),
                             request: Some(spec.to_owned()),
-                            is_alias: true,
+                            is_alias: !r.succ.is_empty(),
                             succ: r.succ,
+                            manifests: r.manifests,
                             links: r.links,
                             uncertainty: None,
                         });
@@ -1513,6 +1541,7 @@ impl<'a> Fw<'a> {
                         spec: format!("{id}:haste_mock {name}"),
                         request: Some(name.clone()),
                         is_alias: false,
+                        manifests: Vec::new(),
                         succ: vec![self.tracer.intern(&mock)],
                         links: Vec::new(),
                         uncertainty: None,
@@ -1952,6 +1981,7 @@ impl<'a> Fw<'a> {
                         spec: format!("{id}:require_actual {}", self.display(p)),
                         request: None,
                         is_alias: false,
+                        manifests: Vec::new(),
                         succ: vec![self.tracer.intern(p)],
                         links: Vec::new(),
                         uncertainty: None,
@@ -2012,8 +2042,8 @@ impl<'a> Fw<'a> {
         let file = self.tracer.intern(path);
         let first = a.edges.len();
         let mut seen = std::collections::HashSet::new();
-        for e in edges {
-            if !seen.insert((e.spec.clone(), e.request.clone(), e.succ.clone())) {
+        for e in edges.into_iter().flat_map(FwEdge::split_manifests) {
+            if !seen.insert((e.kind, e.spec.clone(), e.request.clone(), e.succ.clone())) {
                 continue;
             }
             a.edges.push(AnalyzedEdge {
@@ -2124,9 +2154,12 @@ impl<'f, 'a> Resolver<'f, 'a> {
             // Whatever the caller does with the result, the file depends on what was found.
             let path = |f: &FileId| self.fw.tracer.path_of(*f).to_path_buf();
             let links: Vec<PathBuf> = r.links.iter().map(path).collect();
-            self.reached
-                .borrow_mut()
-                .extend(r.succ.iter().map(|f| (path(f), links.clone())));
+            self.reached.borrow_mut().extend(
+                r.succ
+                    .iter()
+                    .chain(&r.manifests)
+                    .map(|f| (path(f), links.clone())),
+            );
             self.seen
                 .borrow_mut()
                 .push((request.to_owned(), from_dir.to_path_buf()));
@@ -2151,8 +2184,10 @@ impl ModuleResolver for Resolver<'_, '_> {
 
 impl Resolver<'_, '_> {
     fn all(&self, r: &Resolved) -> Vec<PathBuf> {
+        // Mock lookup also needs manifests standing in for uninstalled packages.
         r.succ
             .iter()
+            .chain(&r.manifests)
             .map(|&f| self.fw.tracer.path_of(f).to_path_buf())
             .collect()
     }
@@ -2323,6 +2358,7 @@ fn marker(spec: String) -> FwEdge {
         spec,
         request: None,
         is_alias: false,
+        manifests: Vec::new(),
         succ: Vec::new(),
         links: Vec::new(),
         uncertainty: None,
