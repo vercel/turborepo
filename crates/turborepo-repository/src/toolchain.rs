@@ -35,9 +35,6 @@
 //! - `JavaScriptContributor::workspace_manifests`: the builder classifies the
 //!   root manifest's dependencies itself, and that rule resolves a workspace
 //!   specifier against the workspace's declared version.
-//! - The prune command's JavaScript machinery (lockfile subgraphing,
-//!   workspace-file rewriting, patches) remains on its native path rather than
-//!   the immutable prune-knowledge path.
 #![allow(clippy::disallowed_methods)]
 
 use std::{

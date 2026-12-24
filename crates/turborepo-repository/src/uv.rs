@@ -58,7 +58,9 @@ use crate::{
         ResolutionCompleteness,
     },
     package_graph::ChangedPackagesError,
-    prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
+    prune_knowledge::{
+        PruneDomain, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
+    },
     relationships::{DependencyKind, Relationship},
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     task_contracts::{
@@ -2900,6 +2902,7 @@ impl PruneDomain for UvPruneKnowledge {
     fn plan(
         &self,
         kept_packages: &[String],
+        _options: &PruneOptions,
     ) -> Result<Option<PrunePlan>, crate::prune_knowledge::Error> {
         if kept_packages.is_empty() {
             return Ok(None);
@@ -2987,11 +2990,15 @@ impl PruneDomain for UvPruneKnowledge {
             prune_root_manifest(&self.root_manifest, &kept_dirs, &kept_names).map_err(failed)?;
         Ok(Some(PrunePlan {
             extra_packages,
-            root_files: vec![
-                (UV_LOCK.to_string(), pruned_lock.lockfile),
-                (PYPROJECT_TOML.to_string(), pruned_manifest),
+            files: vec![
+                PruneFile::text(UV_LOCK, pruned_lock.lockfile, PruneFileTarget::Project),
+                PruneFile::text(PYPROJECT_TOML, pruned_manifest, PruneFileTarget::Project),
             ],
-            copy_paths: PRUNE_COPY_PATHS.into_iter().map(str::to_string).collect(),
+            copies: PRUNE_COPY_PATHS
+                .into_iter()
+                .map(|path| crate::prune_knowledge::PruneCopy::new(path, PruneFileTarget::Project))
+                .collect(),
+            patches: Vec::new(),
         }))
     }
 }

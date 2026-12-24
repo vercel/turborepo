@@ -1,6 +1,6 @@
 //! Language-agnostic orchestration for selecting packages and materializing a
-//! pruned monorepo. Ecosystem-specific rendering stays in private modules or
-//! enters through package graph prune domains.
+//! pruned monorepo. Ecosystem-specific selection and file rendering enter
+//! through package graph prune domains.
 
 // Prune errors carry rich diagnostics from repository, configuration, and
 // engine layers across 26 result-returning functions. Boxing them would change
@@ -11,7 +11,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::{self, ErrorKind, Write},
     str::FromStr,
@@ -31,12 +31,13 @@ use turbopath::{
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC};
 use turborepo_repository::{
     package_graph::{
-        self, PackageGraph, PackageName, PackageNode, PackageTaskContext, PackageTaskContextKind,
+        self, PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind,
+        PatchPathError, resolve_prune_patch_source_path,
     },
     package_json::PackageJson,
-    package_manager::{PackageManager, npmrc::NpmRc},
-    prune_knowledge::{PruneDomainId, PrunePlan},
-    repo_files::RepoFiles,
+    prune_knowledge::{
+        PruneCopy, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
+    },
     task_contracts::PrunePackageMode,
 };
 use turborepo_style::{BOLD, ColorConfig};
@@ -111,6 +112,15 @@ pub enum Error {
     Engine(#[from] turborepo_engine::BuilderError),
 }
 
+impl From<PatchPathError> for Error {
+    fn from(error: PatchPathError) -> Self {
+        match error {
+            PatchPathError::InvalidPath(path) => Self::InvalidPatchPath(path),
+            PatchPathError::Path(error) => Self::Path(error),
+        }
+    }
+}
+
 static ADDITIONAL_FILES: LazyLock<Vec<(&'static RelativeUnixPath, Option<CopyDestination>)>> =
     LazyLock::new(|| {
         vec![
@@ -146,11 +156,7 @@ mod javascript;
 mod managed_setup;
 mod tasks;
 
-use javascript::{
-    JavaScriptPruneLockfileArtifact, JavaScriptPruneRenderInput, JavaScriptPruneRenderResult,
-    bin_paths, prune_package_json_dev_dependencies, render_javascript_prune,
-    resolve_patch_source_path,
-};
+use javascript::bin_paths;
 
 fn relative_unix_path(path: &'static str) -> &'static RelativeUnixPath {
     match RelativeUnixPath::new(path) {
@@ -196,9 +202,7 @@ pub struct PruneInput {
 #[derive(Debug)]
 struct PruneSelectionPlan {
     workspaces: Vec<PackageName>,
-    javascript_workspaces: Vec<PackageName>,
-    javascript_paths: Vec<String>,
-    native_domains: HashMap<PruneDomainId, Vec<String>>,
+    domains: HashMap<PruneDomainId, Vec<String>>,
     docker: bool,
 }
 
@@ -208,61 +212,43 @@ impl PruneSelectionPlan {
         workspaces: Vec<PackageName>,
         docker: bool,
     ) -> Result<Self, Error> {
-        let mut javascript_workspaces = Vec::new();
-        let mut javascript_paths = Vec::new();
-        let mut native_domains: HashMap<PruneDomainId, Vec<String>> = HashMap::new();
+        let mut domains: HashMap<PruneDomainId, Vec<String>> = HashMap::new();
         for workspace in &workspaces {
-            let PackageName::Other(name) = workspace else {
-                // The root has no directory to copy, but its JavaScript
-                // dependencies still belong to the lockfile subgraph.
-                if graph
-                    .package_task_context(workspace)
-                    .is_some_and(|context| {
-                        context.task_contract().prune_package_mode()
-                            == Some(&PrunePackageMode::JavaScript)
-                    })
-                {
-                    javascript_workspaces.push(PackageName::Root);
-                }
-                continue;
-            };
             let context = graph
                 .package_task_context(workspace)
                 .ok_or_else(|| Error::MissingWorkspace(workspace.clone()))?;
-            let mode = context
-                .task_contract()
-                .prune_package_mode()
-                .ok_or_else(|| Error::MissingPrunePackageMode(workspace.clone()))?;
-            match mode {
-                PrunePackageMode::JavaScript => {
-                    javascript_workspaces.push(workspace.clone());
-                    javascript_paths.push(context.directory().to_unix().to_string());
+            let Some(mode) = context.task_contract().prune_package_mode() else {
+                if matches!(workspace, PackageName::Root) {
+                    continue;
                 }
+                return Err(Error::MissingPrunePackageMode(workspace.clone()));
+            };
+            match mode {
                 PrunePackageMode::NativeDomain(domain)
                     if context.kind() != PackageTaskContextKind::Aggregate
-                        && context.directory().components().next().is_some() =>
+                        && (context.directory().components().next().is_some()
+                            || matches!(workspace, PackageName::Root)) =>
                 {
-                    native_domains
+                    domains
                         .entry(domain.clone())
                         .or_default()
-                        .push(name.clone());
+                        .push(workspace.as_str().to_string());
                 }
                 PrunePackageMode::NativeDomain(_) | PrunePackageMode::NativeCopy => {}
             }
         }
         Ok(Self {
             workspaces,
-            javascript_workspaces,
-            javascript_paths,
-            native_domains,
+            domains,
             docker,
         })
     }
 }
 
-fn plan_native_domains(
+fn plan_domains(
     package_graph: &PackageGraph,
     kept_by_domain: &HashMap<PruneDomainId, Vec<String>>,
+    options: &PruneOptions,
 ) -> Result<Vec<(PruneDomainId, PrunePlan)>, Error> {
     package_graph
         .prune_domains()
@@ -271,7 +257,7 @@ fn plan_native_domains(
                 .get(domain)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            match package_graph.prune_plan(domain, kept) {
+            match package_graph.prune_plan(domain, kept, options) {
                 Ok(Some(plan)) => Some(Ok((domain.clone(), plan))),
                 Ok(None) => None,
                 Err(error) => Some(Err(error.into())),
@@ -299,11 +285,14 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             .apply(BOLD.apply_to(&prune.out_directory)),
     );
 
-    let mut workspace_names = Vec::new();
     // A lockfile can link workspaces that no manifest of the selection names.
-    // They join the seeds until the selection holds everything it links.
+    // Domains report those as extra packages; they join the seeds until the
+    // selection holds everything every domain asks to keep.
     let mut linked_workspaces = Vec::new();
-    let selection = loop {
+    let options = PruneOptions {
+        production: prune.production,
+    };
+    let (selection, plans) = loop {
         let mut workspaces = prune.internal_dependencies(&linked_workspaces)?;
         if input.future_flags.affected_using_task_inputs {
             workspaces = tasks::retain_task_dependencies(
@@ -314,242 +303,114 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
             )?;
         }
         let selection = PruneSelectionPlan::new(&prune.package_graph, workspaces, prune.docker)?;
-        let missing = prune.linked_workspaces(&selection, &linked_workspaces)?;
+        let plans = plan_domains(&prune.package_graph, &selection.domains, &options)?;
+        let mut missing = plans
+            .iter()
+            .flat_map(|(_, plan)| plan.extra_packages.iter())
+            .map(|extra| PackageName::from(extra.as_str()))
+            .filter(|package| {
+                !selection.workspaces.contains(package) && !linked_workspaces.contains(package)
+            })
+            .collect::<Vec<_>>();
+        missing.sort();
+        missing.dedup();
         if missing.is_empty() {
-            break selection;
+            break (selection, plans);
         }
         linked_workspaces.extend(missing);
     };
     prune.plan_package_copies(&selection.workspaces)?;
     let workspaces = selection.workspaces.clone();
-    let workspace_paths = selection.javascript_paths;
     let docker = selection.docker;
-    let excluded_dev_workspaces = if prune.production
-        && prune
-            .package_graph
-            .javascript()
-            .package_manager()
-            .is_some_and(PackageManager::requires_dev_workspaces_on_install)
-    {
-        // Decide membership by graph identity before translating to the names
-        // package.json uses. An omitted native namesake is not a JS exclusion.
-        let retained: HashSet<_> = workspaces.iter().collect();
-        prune
-            .package_graph
-            .package_task_contexts()
-            .filter(|context| {
-                context.is_package_json_scope() && !retained.contains(context.package())
-            })
-            .filter_map(|context| {
-                prune
-                    .package_graph
-                    .package_selectors(context.package())
-                    .map(|(name, _)| name.to_owned())
-            })
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    // The JS lockfile subgraph only exists when there is a JavaScript package
-    // manager. Native external identities never leak into its keys.
-    let lockfile_keys = if prune.package_graph.javascript().package_manager().is_some() {
-        prune.lockfile_keys(&selection.javascript_workspaces)?
-    } else {
-        Vec::new()
-    };
-    // Rendering the pruned lockfile and root manifest only reads the original
-    // repository and is independent of the files copied below, so it runs
-    // alongside the copies instead of after them.
-    let planned_domains = std::thread::scope(|scope| -> Result<HashSet<PruneDomainId>, Error> {
-        let render = match prune.package_graph.javascript().package_manager() {
-            Some(package_manager) => {
-                let original_lockfile = prune
-                    .package_graph
-                    .javascript()
-                    .lockfile()
-                    .ok_or(Error::MissingLockfile)?;
-                let root_definition = prune
-                    .package_graph
-                    .package_definition_path(&PackageName::Root)
-                    .ok_or_else(|| Error::MissingPackageDefinition(PackageName::Root))?;
-                let root_package_json = PackageJson::load(&prune.root.resolve(root_definition))?;
-                let original_root_contents =
-                    prune.root.resolve(root_definition).read_to_string()?;
-                let workspace_paths = &workspace_paths;
-                let lockfile_keys = &lockfile_keys;
-                let excluded_dev_workspaces = &excluded_dev_workspaces;
-                let root_workspace_dependencies =
-                    prune.workspace_dependency_names(&PackageName::Root);
-                let repo_root = &prune.root;
-                let uses_per_workspace_lockfiles = prune.uses_per_workspace_lockfiles;
-                let handle = scope.spawn(move || {
-                    render_javascript_prune(JavaScriptPruneRenderInput {
-                        package_manager,
-                        root_package_json: &root_package_json,
-                        original_lockfile,
-                        workspace_paths,
-                        lockfile_keys,
-                        excluded_dev_workspaces,
-                        root_workspace_dependencies: &root_workspace_dependencies,
-                        repo_root,
-                        original_root_package_json_contents: &original_root_contents,
-                        uses_per_workspace_lockfiles,
-                    })
-                });
-                Some((root_definition, handle))
-            }
-            None => None,
-        };
+    let planned_domains = plans
+        .iter()
+        .map(|(domain, _)| domain.clone())
+        .collect::<HashSet<_>>();
+    let mut workspace_names = Vec::new();
+    for workspace in workspaces {
+        let context = prune.package_context(&workspace)?;
 
-        let mut planned_domains = HashSet::new();
-        for workspace in workspaces {
-            let context = prune.package_context(&workspace)?;
-
-            // We don't want to do any copying for the root workspace
-            if let PackageName::Other(workspace) = workspace {
-                let mode = context
-                    .task_contract()
-                    .prune_package_mode()
-                    .cloned()
-                    .ok_or_else(|| Error::MissingPrunePackageMode(context.package().clone()))?;
-                let definition_path = prune.package_definition_path(&context)?;
-                if matches!(
-                    mode,
-                    PrunePackageMode::NativeCopy | PrunePackageMode::NativeDomain(_)
-                ) {
-                    // A package anchored at the repo root (the synthetic Cargo
-                    // workspace package) has no directory of its own; its
-                    // workspace-level files come from the toolchain's prune
-                    // plan below.
-                    if context.kind() == PackageTaskContextKind::Aggregate
-                        || context.directory().components().next().is_none()
-                    {
-                        if input.future_flags.affected_using_task_inputs {
-                            // No directory copy does not mean no task namespace:
-                            // preserve configured tasks and native task overrides.
-                            // The aggregate's install closure retains its members,
-                            // which seed the domain plan below (not the aggregate,
-                            // which is not itself a lockfile package).
-                            workspace_names.push(workspace);
-                        }
-                        continue;
+        // We don't want to do any copying for the root workspace
+        if let PackageName::Other(workspace) = workspace {
+            let mode = context
+                .task_contract()
+                .prune_package_mode()
+                .cloned()
+                .ok_or_else(|| Error::MissingPrunePackageMode(context.package().clone()))?;
+            let definition_path = prune.package_definition_path(&context)?;
+            if matches!(
+                mode,
+                PrunePackageMode::NativeCopy | PrunePackageMode::NativeDomain(_)
+            ) {
+                // A package anchored at the repo root (the synthetic Cargo
+                // workspace package) has no directory of its own; its
+                // workspace-level files come from the toolchain's prune plan.
+                if context.kind() == PackageTaskContextKind::Aggregate
+                    || context.directory().components().next().is_none()
+                {
+                    if input.future_flags.affected_using_task_inputs {
+                        // No directory copy does not mean no task namespace:
+                        // preserve configured tasks and native task overrides.
+                        // The aggregate's install closure retains its members,
+                        // which seed the domain plan (not the aggregate, which
+                        // is not itself a lockfile package).
+                        workspace_names.push(workspace);
                     }
-                    prune.copy_package_dir(context.directory(), definition_path)?;
-                    turborepo_stdio::stdoutln!(" - Added {workspace}");
-                    // Non-JS packages participate in turbo.json task pruning,
-                    // but not in the JS lockfile subgraph or package.json
-                    // workspaces.
-                    workspace_names.push(workspace);
                     continue;
                 }
-                prune.copy_workspace(
-                    context.package(),
-                    context.directory(),
-                    definition_path,
-                    &excluded_dev_workspaces,
-                )?;
-
+                if context.is_package_json_scope() {
+                    prune.copy_workspace(
+                        context.package(),
+                        context.directory(),
+                        definition_path,
+                    )?;
+                } else {
+                    prune.copy_package_dir(context.directory(), definition_path)?;
+                }
                 turborepo_stdio::stdoutln!(" - Added {workspace}");
                 workspace_names.push(workspace);
             }
         }
+    }
+    prune.copy_file_dependencies(&workspace_names)?;
 
-        // Project plans from immutable knowledge captured by this graph's
-        // discovery generation; live toolchains retain no prune authority.
-        let native_plans = plan_native_domains(&prune.package_graph, &selection.native_domains)?;
-        for (domain, plan) in native_plans {
-            planned_domains.insert(domain.clone());
-            for extra in plan.extra_packages {
-                let name = PackageName::Other(extra.clone());
-                let context = prune.package_context(&name)?;
-                let definition_path = prune.package_definition_path(&context)?;
-                prune.copy_package_dir(context.directory(), definition_path)?;
-                turborepo_stdio::stdoutln!(" - Added {extra} (required by kept packages)");
-                workspace_names.push(extra);
-            }
-            for (path, contents) in plan.root_files {
-                let rel = RelativeUnixPath::new(&path)?.to_anchored_system_path_buf();
-                let source_perms = regular_source_permissions(&prune.root.resolve(&rel));
-                let full_path = prune.full_directory.resolve(&rel);
-                write_output_file(
-                    &prune.full_directory,
-                    &full_path,
-                    contents.as_bytes(),
-                    source_perms.as_ref(),
-                )?;
-                if docker {
-                    let docker_dir = prune.docker_directory();
-                    let docker_path = docker_dir.resolve(&rel);
-                    write_output_file(
-                        &docker_dir,
-                        &docker_path,
-                        contents.as_bytes(),
-                        source_perms.as_ref(),
-                    )?;
-                }
-            }
-            for path in plan.copy_paths {
-                let rel = RelativeUnixPath::new(&path)?.to_anchored_system_path_buf();
-                prune.copy_file(&rel, Some(CopyDestination::Docker))?;
-            }
+    // Files carried into every pruned repository regardless of toolchain.
+    // These do not depend on the JavaScript lockfile subgraph, so they run
+    // for a pure Cargo workspace too.
+    for (relative_path, required_for_install) in ADDITIONAL_FILES.as_slice() {
+        let path = relative_path.to_anchored_system_path_buf();
+        prune.copy_file(&path, *required_for_install)?;
+    }
+
+    for (relative_path, required_for_install) in ADDITIONAL_DIRECTORIES.as_slice() {
+        let path = relative_path.to_anchored_system_path_buf();
+        prune.copy_directory(&path, *required_for_install)?;
+    }
+
+    let root_turbo_json = prune.root_turbo_json()?;
+    if let Some((root_config, turbo_json_name)) = root_turbo_json.as_ref() {
+        prune.copy_turbo_json(
+            root_config,
+            turbo_json_name,
+            &workspace_names,
+            managed_setup.enabled(),
+        )?;
+        prune.copy_global_dependencies(root_config)?;
+    }
+
+    // Project plans from immutable knowledge captured by this graph's
+    // discovery generation; every ecosystem writes through the same record.
+    for (_, plan) in &plans {
+        for file in &plan.files {
+            prune.apply_plan_file(file)?;
         }
-        prune.copy_file_dependencies(&workspace_names)?;
-
-        trace!("new workspaces: {}", workspace_paths.join(", "));
-        trace!("lockfile key count: {}", lockfile_keys.len());
-
-        // Files carried into every pruned repository regardless of toolchain.
-        // These do not depend on the JavaScript lockfile subgraph, so they run
-        // for a pure Cargo workspace too.
-        for (relative_path, required_for_install) in ADDITIONAL_FILES.as_slice() {
-            let path = relative_path.to_anchored_system_path_buf();
-            prune.copy_file(&path, *required_for_install)?;
+        for copy in &plan.copies {
+            prune.apply_plan_copy(copy)?;
         }
-
-        for (relative_path, required_for_install) in ADDITIONAL_DIRECTORIES.as_slice() {
-            let path = relative_path.to_anchored_system_path_buf();
-            prune.copy_directory(&path, *required_for_install)?;
+        for patch in &plan.patches {
+            prune.copy_patch_file(&RelativeUnixPathBuf::new(patch)?)?;
         }
-
-        let root_turbo_json = prune.root_turbo_json()?;
-        if let Some((root_config, turbo_json_name)) = root_turbo_json.as_ref() {
-            prune.copy_turbo_json(
-                root_config,
-                turbo_json_name,
-                &workspace_names,
-                managed_setup.enabled(),
-            )?;
-            prune.copy_global_dependencies(root_config)?;
-        }
-
-        // Distinct JavaScript rendering + materialization: core already selected
-        // closures and laid out packages. Format rewriting lives entirely in
-        // `render_javascript_prune`; orchestration only writes the artifacts.
-        let mut rendered_workspace_config_path: Option<&'static str> = None;
-        if let Some((root_definition, handle)) = render {
-            let rendered = handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-            rendered_workspace_config_path = rendered.workspace_config.as_ref().map(|cfg| cfg.path);
-            prune.materialize_javascript_render(root_definition, &rendered)?;
-        }
-
-        if let Some(package_manager) = prune.package_graph.javascript().package_manager() {
-            let repo_files = RepoFiles::new();
-            for workspace_config_path in
-                package_manager.workspace_configuration_paths(&prune.root, &repo_files)?
-            {
-                if rendered_workspace_config_path == Some(workspace_config_path) {
-                    continue;
-                }
-                prune.copy_file(
-                    &AnchoredSystemPathBuf::from_raw(workspace_config_path)?,
-                    Some(CopyDestination::All),
-                )?;
-            }
-        }
-        Ok(planned_domains)
-    })?;
+    }
 
     // The pruned output is complete; let each planned generation-owned domain
     // polish its own files in place (e.g. Cargo canonicalizes its lockfile).
@@ -845,7 +706,6 @@ struct Prune {
     production: bool,
     scope: Vec<PackageName>,
     use_gitignore: bool,
-    uses_per_workspace_lockfiles: bool,
     root_config: Option<RootConfig>,
     /// The contents of the package directories being copied, resolved by a
     /// single walk of the repository. See [`Prune::plan_package_copies`].
@@ -956,24 +816,6 @@ impl Prune {
 
         let scope = resolve_prune_targets(&package_graph, &input.scope)?;
 
-        // A JavaScript project must have a lockfile to subgraph. A pure Cargo
-        // workspace has no JavaScript package manager and no JS lockfile; its
-        // Cargo.lock is pruned by the Cargo toolchain's prune plan.
-        if package_graph.javascript().package_manager().is_some()
-            && package_graph.javascript().lockfile().is_none()
-        {
-            return Err(Error::MissingLockfile);
-        }
-
-        let uses_per_workspace_lockfiles = package_graph
-            .javascript()
-            .package_manager()
-            .is_some_and(|pm| pm.is_pnpm_family())
-            && NpmRc::from_file(&input.repo_root)
-                .unwrap_or_default()
-                .shared_workspace_lockfile
-                == Some(false);
-
         verify_output_dir(&out_directory)?;
         verify_output_dir(&full_directory)?;
         full_directory.create_dir_all()?;
@@ -992,7 +834,6 @@ impl Prune {
             production: input.production,
             scope,
             use_gitignore: input.use_gitignore,
-            uses_per_workspace_lockfiles,
             root_config: input.root_config.clone(),
             copy_plan: OnceLock::new(),
         })
@@ -1071,7 +912,7 @@ impl Prune {
     fn copy_patch_file(&self, patch: &RelativeUnixPathBuf) -> Result<(), Error> {
         // Revalidate at the copy boundary and read only the canonical source
         // that was checked. Never traverse the original symlink/.. path again.
-        let source = resolve_patch_source_path(&self.root, patch)?;
+        let source = resolve_prune_patch_source_path(&self.root, patch)?;
         let full_to = self.validate_patch_destination_path(patch, &self.full_directory)?;
         let docker_to = self
             .docker
@@ -1122,105 +963,81 @@ impl Prune {
         Ok(patch_path)
     }
 
-    /// Materialize a rendered JavaScript prune artifact set with path-safe
-    /// writes. Contains no lockfile/manifest/patch format interpretation.
-    fn materialize_javascript_render(
-        &self,
-        root_definition: &AnchoredSystemPath,
-        rendered: &JavaScriptPruneRenderResult,
-    ) -> Result<(), Error> {
-        match &rendered.lockfile {
-            JavaScriptPruneLockfileArtifact::CopyOriginalRoot => {
-                // Per-workspace lockfiles are already in the pruned output from
-                // recursive_copy in copy_workspace. Copy the original root
-                // lockfile as-is (it only contains root-level dependencies).
-                let original_root_lockfile = self.root.join_component(rendered.lockfile_name);
-                let out_lockfile = self.out_directory.join_component(rendered.lockfile_name);
-                copy_output_file(&self.out_directory, &original_root_lockfile, &out_lockfile)?;
+    fn apply_plan_file(&self, file: &PruneFile) -> Result<(), Error> {
+        let rel = RelativeUnixPath::new(&file.path)?.to_anchored_system_path_buf();
+        let source_permissions = regular_source_permissions(&self.root.resolve(&rel));
+        let write = |root: &AbsoluteSystemPath| -> Result<(), Error> {
+            let destination = root.resolve(&rel);
+            write_output_file(
+                root,
+                &destination,
+                &file.contents,
+                source_permissions.as_ref(),
+            )
+        };
+        match file.target {
+            PruneFileTarget::Project => {
+                write(&self.full_directory)?;
                 if self.docker {
-                    let docker_dir = self.docker_directory();
-                    let docker_lockfile = docker_dir.join_component(rendered.lockfile_name);
-                    copy_output_file(&docker_dir, &original_root_lockfile, &docker_lockfile)?;
+                    write(&self.docker_directory())?;
                 }
             }
-            JavaScriptPruneLockfileArtifact::Encoded(lockfile_contents) => {
-                let source_perms =
-                    regular_source_permissions(&self.root.join_component(rendered.lockfile_name));
-                let lockfile_path = self.out_directory.join_component(rendered.lockfile_name);
-                write_output_file(
-                    &self.out_directory,
-                    &lockfile_path,
-                    lockfile_contents,
-                    source_perms.as_ref(),
-                )?;
+            PruneFileTarget::OutputRootAndDockerJson => {
+                write(&self.out_directory)?;
                 if self.docker {
-                    let docker_dir = self.docker_directory();
-                    let docker_lockfile = docker_dir.join_component(rendered.lockfile_name);
-                    write_output_file(
-                        &docker_dir,
-                        &docker_lockfile,
-                        lockfile_contents,
-                        source_perms.as_ref(),
-                    )?;
+                    write(&self.docker_directory())?;
+                }
+            }
+            PruneFileTarget::AllLayers => {
+                write(&self.out_directory)?;
+                if self.full_directory != self.out_directory {
+                    write(&self.full_directory)?;
+                }
+                if self.docker {
+                    write(&self.docker_directory())?;
+                }
+            }
+            PruneFileTarget::DockerJson => {
+                if self.docker {
+                    write(&self.docker_directory())?;
                 }
             }
         }
-
-        if let Some(pruned_json_contents) = &rendered.root_package_json_contents {
-            let original = self.root.resolve(root_definition);
-            let permissions = regular_source_permissions(&original);
-            let new_package_json_path = self.full_directory.resolve(root_definition);
-            write_output_file(
-                &self.full_directory,
-                &new_package_json_path,
-                pruned_json_contents.as_bytes(),
-                permissions.as_ref(),
-            )?;
-            if self.docker {
-                let docker_dir = self.docker_directory();
-                let docker_package_json = docker_dir.resolve(root_definition);
-                copy_output_file(&docker_dir, &new_package_json_path, &docker_package_json)?;
-            }
-        } else {
-            self.copy_file(root_definition, Some(CopyDestination::Docker))?;
-        }
-
-        for patch in &rendered.pruned_patches {
-            self.copy_patch_file(patch)?;
-        }
-
-        if let Some(workspace_config) = &rendered.workspace_config {
-            let ws_path = AnchoredSystemPathBuf::from_raw(workspace_config.path)?;
-            let source_perms = regular_source_permissions(&self.root.resolve(&ws_path));
-            let out_ws = self.out_directory.resolve(&ws_path);
-            write_output_file(
-                &self.out_directory,
-                &out_ws,
-                workspace_config.contents.as_bytes(),
-                source_perms.as_ref(),
-            )?;
-            if self.full_directory != self.out_directory {
-                let full_ws = self.full_directory.resolve(&ws_path);
-                write_output_file(
-                    &self.full_directory,
-                    &full_ws,
-                    workspace_config.contents.as_bytes(),
-                    source_perms.as_ref(),
-                )?;
-            }
-            if self.docker {
-                let docker_dir = self.docker_directory();
-                let docker_ws = docker_dir.resolve(&ws_path);
-                write_output_file(
-                    &docker_dir,
-                    &docker_ws,
-                    workspace_config.contents.as_bytes(),
-                    source_perms.as_ref(),
-                )?;
-            }
-        }
-
         Ok(())
+    }
+
+    fn apply_plan_copy(&self, copy: &PruneCopy) -> Result<(), Error> {
+        let rel = RelativeUnixPath::new(&copy.path)?.to_anchored_system_path_buf();
+        match copy.target {
+            PruneFileTarget::Project => self.copy_file(&rel, Some(CopyDestination::Docker)),
+            PruneFileTarget::AllLayers => self.copy_file(&rel, Some(CopyDestination::All)),
+            PruneFileTarget::OutputRootAndDockerJson => {
+                let source = self.root.resolve(&rel);
+                if !source.try_exists()? {
+                    return Ok(());
+                }
+                let out_path = self.out_directory.resolve(&rel);
+                copy_output_file(&self.out_directory, &source, &out_path)?;
+                if self.docker {
+                    let docker_dir = self.docker_directory();
+                    let docker_path = docker_dir.resolve(&rel);
+                    copy_output_file(&docker_dir, &source, &docker_path)?;
+                }
+                Ok(())
+            }
+            PruneFileTarget::DockerJson => {
+                if !self.docker {
+                    return Ok(());
+                }
+                let source = self.root.resolve(&rel);
+                if !source.try_exists()? {
+                    return Ok(());
+                }
+                let docker_dir = self.docker_directory();
+                let docker_path = docker_dir.resolve(&rel);
+                copy_output_file(&docker_dir, &source, &docker_path)
+            }
+        }
     }
 
     fn copy_directory(
@@ -1292,7 +1109,6 @@ impl Prune {
         workspace: &PackageName,
         workspace_directory: &AnchoredSystemPath,
         definition_path: &AnchoredSystemPath,
-        excluded_dev_workspaces: &HashSet<String>,
     ) -> Result<(), Error> {
         let package_json_path = self.root.resolve(definition_path);
         let original_dir = self.root.resolve(workspace_directory);
@@ -1312,67 +1128,22 @@ impl Prune {
                 }
                 other => Error::PackageJson(other),
             })?;
-        let pruned_package_json = if excluded_dev_workspaces.is_empty() {
-            None
-        } else {
-            let mut value: serde_json::Value =
-                serde_json::from_str(&package_json_path.read_to_string()?)?;
-            if prune_package_json_dev_dependencies(
-                &mut value,
-                excluded_dev_workspaces,
-                &self.workspace_dependency_names(workspace),
-            ) {
-                let mut contents = serde_json::to_string_pretty(&value)?;
-                contents.push('\n');
-                Some(contents)
-            } else {
-                None
-            }
-        };
         let metadata = original_dir.symlink_metadata()?;
         let target_dir = self.full_directory.resolve(workspace_directory);
         target_dir.create_dir_all_with_permissions(metadata.permissions())?;
 
         self.copy_plan().copy(&original_dir, &target_dir)?;
-        if let Some(contents) = &pruned_package_json {
-            target_dir
-                .join_component(definition_name)
-                .create_with_contents(contents)?;
-        }
 
         if self.docker {
             let docker_workspace_dir = self.docker_directory().resolve(workspace_directory);
             docker_workspace_dir.ensure_dir()?;
             let docker_package_json = docker_workspace_dir.join_component(definition_name);
-            if let Some(contents) = &pruned_package_json {
-                docker_package_json.ensure_dir()?;
-                docker_package_json.create_with_contents(contents)?;
-            } else {
-                copy::copy_file(&package_json_path, docker_package_json)?;
-            }
+            copy::copy_file(&package_json_path, docker_package_json)?;
             self.create_docker_bin_stubs(
                 &workspace_package_json,
                 &original_dir,
                 &docker_workspace_dir,
             )?;
-
-            // Per-workspace lockfiles are a pnpm feature, so a package manager
-            // is always present here.
-            if let Some(package_manager) = self
-                .package_graph
-                .javascript()
-                .package_manager()
-                .filter(|_| self.uses_per_workspace_lockfiles)
-            {
-                let lockfile_name = package_manager.lockfile_name();
-                let ws_lockfile = original_dir.join_component(lockfile_name);
-                if ws_lockfile.try_exists()? {
-                    copy::copy_file(
-                        &ws_lockfile,
-                        docker_workspace_dir.join_component(lockfile_name),
-                    )?;
-                }
-            }
         }
 
         Ok(())
@@ -1481,47 +1252,6 @@ impl Prune {
         Ok(())
     }
 
-    /// Workspaces the lockfile links into the selection that are neither part
-    /// of it nor already known.
-    fn linked_workspaces(
-        &self,
-        selection: &PruneSelectionPlan,
-        known: &[PackageName],
-    ) -> Result<Vec<PackageName>, Error> {
-        let Some(lockfile) = self.package_graph.javascript().lockfile() else {
-            return Ok(Vec::new());
-        };
-        let linked = lockfile.linked_workspaces(&selection.javascript_paths)?;
-        if linked.is_empty() {
-            return Ok(Vec::new());
-        }
-        let linked: HashSet<_> = linked.into_iter().collect();
-        Ok(self
-            .package_graph
-            .package_task_contexts()
-            .filter(|context| linked.contains(context.directory().to_unix().as_str()))
-            .map(|context| context.package().clone())
-            .filter(|package| !selection.workspaces.contains(package) && !known.contains(package))
-            .collect())
-    }
-
-    /// Names of the workspaces a package depends on, whatever the specifier
-    /// that made the package graph link them.
-    fn workspace_dependency_names(&self, package: &PackageName) -> HashSet<String> {
-        self.package_graph
-            .immediate_dependencies(&PackageNode::Workspace(package.clone()))
-            .into_iter()
-            .flatten()
-            .filter_map(|dependency| match dependency {
-                PackageNode::Workspace(package) => self
-                    .package_graph
-                    .package_selectors(package)
-                    .map(|(name, _)| name.to_owned()),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn internal_dependencies(&self, linked: &[PackageName]) -> Result<Vec<PackageName>, Error> {
         // Install-oriented package closure including required same-name peer
         // workspaces — from relationship knowledge, not PackageJson peer tables.
@@ -1535,52 +1265,6 @@ impl Prune {
             .package_graph
             .prune_relationships()
             .package_closure(&seeds, mode)?)
-    }
-
-    fn lockfile_keys(&self, workspaces: &[PackageName]) -> Result<Vec<String>, Error> {
-        let mut keys = self
-            .package_graph
-            .external_package_identities_for_packages(workspaces.iter())
-            .into_iter()
-            .map(|identity| identity.key().to_string())
-            .collect::<HashSet<_>>();
-
-        let lockfile = self
-            .package_graph
-            .javascript()
-            .lockfile()
-            .ok_or(Error::MissingLockfile)?;
-
-        for workspace in workspaces {
-            let context = self.package_context(workspace)?;
-            // Required external peers (not same-workspace packages) from
-            // declaration knowledge — not PackageJson peer tables.
-            let peer_dependencies = self
-                .package_graph
-                .required_external_peer_declarations(workspace)
-                .map(|(name, specifier)| (name.to_string(), specifier.to_string()))
-                .collect::<BTreeMap<_, _>>();
-
-            if peer_dependencies.is_empty() {
-                continue;
-            }
-
-            let workspace_path = context.directory().to_unix();
-            keys.extend(
-                turborepo_lockfiles::transitive_closure(
-                    lockfile,
-                    workspace_path.as_str(),
-                    peer_dependencies,
-                    false,
-                )?
-                .into_iter()
-                .map(|pkg| pkg.key),
-            );
-        }
-
-        let mut keys = keys.into_iter().collect::<Vec<_>>();
-        keys.sort();
-        Ok(keys)
     }
 
     /// Copy files matched by `globalDependencies` globs when the
@@ -1709,7 +1393,7 @@ mod tests {
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::PackageManager,
-        prune_knowledge::{PruneDomain, PruneDomainId, PrunePlan},
+        prune_knowledge::{PruneDomain, PruneDomainId, PruneOptions, PrunePlan},
         relationships::{DependencyKind, Relationship},
         task_contracts::{PrunePackageMode, ScopeTaskContract},
         toolchain::{
@@ -1722,8 +1406,8 @@ mod tests {
 
     use super::{
         ADDITIONAL_FILES, ColorConfig, CommandEventBuilder, Error, FutureFlags, Prune, PruneInput,
-        PruneSelectionPlan, finalized_path_is_contained, plan_native_domains,
-        resolve_prune_targets, sync_prune_finalize_files,
+        PruneSelectionPlan, finalized_path_is_contained, plan_domains, resolve_prune_targets,
+        sync_prune_finalize_files,
     };
 
     struct MockDiscovery;
@@ -1850,9 +1534,13 @@ mod tests {
         fn plan(
             &self,
             kept: &[String],
+            _options: &PruneOptions,
         ) -> Result<Option<PrunePlan>, turborepo_repository::prune_knowledge::Error> {
             Ok((!kept.is_empty()).then(|| PrunePlan {
-                copy_paths: vec![format!("{}.lock", self.0)],
+                copies: vec![turborepo_repository::prune_knowledge::PruneCopy::new(
+                    format!("{}.lock", self.0),
+                    turborepo_repository::prune_knowledge::PruneFileTarget::Project,
+                )],
                 ..Default::default()
             }))
         }
@@ -2052,7 +1740,6 @@ mod tests {
             production: false,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         }
@@ -2094,19 +1781,31 @@ mod tests {
             let selection =
                 PruneSelectionPlan::new(&prune.package_graph, workspaces, docker).unwrap();
 
-            assert!(selection.javascript_workspaces.is_empty());
-            assert!(selection.javascript_paths.is_empty());
-            assert_eq!(
-                selection.native_domains[&cargo::PRUNE_DOMAIN],
-                ["cargo-app"]
+            assert!(
+                !selection
+                    .domains
+                    .contains_key(&turborepo_repository::package_graph::PRUNE_DOMAIN)
             );
+            assert_eq!(selection.domains[&cargo::PRUNE_DOMAIN], ["cargo-app"]);
             assert_eq!(selection.docker, docker);
 
-            let native_plans =
-                plan_native_domains(&prune.package_graph, &selection.native_domains).unwrap();
+            let native_plans = plan_domains(
+                &prune.package_graph,
+                &selection.domains,
+                &PruneOptions::default(),
+            )
+            .unwrap();
             assert_eq!(native_plans.len(), 1);
             assert_eq!(native_plans[0].0, cargo::PRUNE_DOMAIN.clone());
-            assert_eq!(native_plans[0].1.copy_paths, ["cargo.lock"]);
+            assert_eq!(
+                native_plans[0]
+                    .1
+                    .copies
+                    .iter()
+                    .map(|copy| copy.path.as_str())
+                    .collect::<Vec<_>>(),
+                ["cargo.lock"]
+            );
             assert!(
                 !root.join_component("out").exists(),
                 "planning must not materialize a prune layout"
@@ -2127,14 +1826,11 @@ mod tests {
             let selection =
                 PruneSelectionPlan::new(&prune.package_graph, workspaces, docker).unwrap();
 
-            assert_eq!(selection.javascript_paths, ["packages/js-pkg"]);
-            assert!(selection.native_domains.is_empty());
-            assert!(
-                plan_native_domains(&prune.package_graph, &selection.native_domains)
-                    .unwrap()
-                    .is_empty(),
-                "a JS-only plan must not finalize Cargo"
+            assert_eq!(
+                selection.domains[&turborepo_repository::package_graph::PRUNE_DOMAIN],
+                ["//", "js-pkg"]
             );
+            assert!(!selection.domains.contains_key(&cargo::PRUNE_DOMAIN));
             assert_eq!(selection.docker, docker);
             assert!(!root.join_component("out").exists());
         }
@@ -2268,7 +1964,6 @@ mod tests {
             production: false,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };
@@ -2286,35 +1981,32 @@ mod tests {
         }
         let plan = PruneSelectionPlan::new(&prune.package_graph, closure, true).unwrap();
         assert!(plan.docker);
-        let js = plan
-            .javascript_workspaces
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>();
         assert_eq!(
-            js,
-            [
-                PackageName::Root,
-                PackageName::from("app"),
-                PackageName::from("lib"),
-            ]
-            .into()
+            plan.domains[&turborepo_repository::package_graph::PRUNE_DOMAIN]
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            ["//", "app", "lib"].map(str::to_string).into()
         );
-        let mut paths = plan.javascript_paths.clone();
-        paths.sort();
-        assert_eq!(paths, ["packages/app", "packages/lib"]);
         for (domain, member) in [
             (&domain, "cargo-app"),
             (&go_domain, "go-app"),
             (&python_domain, "py-app"),
         ] {
-            assert_eq!(plan.native_domains[domain], [member]);
+            assert_eq!(plan.domains[domain], [member]);
             let native = prune
                 .package_graph
-                .prune_plan(domain, &plan.native_domains[domain])
+                .prune_plan(domain, &plan.domains[domain], &PruneOptions::default())
                 .unwrap()
                 .expect("domain has a selected member");
-            assert_eq!(native.copy_paths, [format!("{domain}.lock")]);
+            assert_eq!(
+                native
+                    .copies
+                    .iter()
+                    .map(|copy| copy.path.as_str())
+                    .collect::<Vec<_>>(),
+                [format!("{domain}.lock")]
+            );
         }
         for aggregate in ["cargo-workspace", "go-workspace", "python-workspace"] {
             assert!(plan.workspaces.contains(&PackageName::from(aggregate)));
@@ -2423,7 +2115,6 @@ mod tests {
             production: false,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };
@@ -2485,14 +2176,25 @@ mod tests {
             plan.workspaces
                 .contains(&PackageName::from("cargo-workspace"))
         );
-        assert_eq!(plan.native_domains[&cargo::PRUNE_DOMAIN], ["cargo-app"]);
-        assert_eq!(plan.native_domains[&go::PRUNE_DOMAIN], ["go-app"]);
-        let native_plans = plan_native_domains(&prune.package_graph, &plan.native_domains).unwrap();
-        let cargo_plan = native_plans
-            .iter()
-            .find(|(domain, _)| domain == &cargo::PRUNE_DOMAIN.clone())
+        assert_eq!(plan.domains[&cargo::PRUNE_DOMAIN], ["cargo-app"]);
+        assert_eq!(plan.domains[&go::PRUNE_DOMAIN], ["go-app"]);
+        let cargo_plan = prune
+            .package_graph
+            .prune_plan(
+                &cargo::PRUNE_DOMAIN,
+                &plan.domains[&cargo::PRUNE_DOMAIN],
+                &PruneOptions::default(),
+            )
+            .unwrap()
             .expect("the kept Cargo member produces a domain plan");
-        assert_eq!(cargo_plan.1.copy_paths, ["cargo.lock"]);
+        assert_eq!(
+            cargo_plan
+                .copies
+                .iter()
+                .map(|copy| copy.path.as_str())
+                .collect::<Vec<_>>(),
+            ["cargo.lock"]
+        );
 
         let workspace_names = plan
             .workspaces
@@ -2520,19 +2222,15 @@ mod tests {
             pruned_turbo_json["tasks"]["cargo-workspace#check"]["env"][0],
             "AGGREGATE_CHECK"
         );
-        assert_eq!(plan.native_domains[&uv::PRUNE_DOMAIN], ["py-app"]);
-        let paths = plan.javascript_paths.into_iter().collect::<HashSet<_>>();
+        assert_eq!(plan.domains[&uv::PRUNE_DOMAIN], ["py-app"]);
         assert_eq!(
-            paths,
-            [
-                "packages/web",
-                "packages/install",
-                "packages/dev-only",
-                "packages/tool",
-                "packages/leaf"
-            ]
-            .map(str::to_string)
-            .into()
+            plan.domains[&turborepo_repository::package_graph::PRUNE_DOMAIN]
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            ["//", "web", "install", "dev-only", "tool", "leaf"]
+                .map(str::to_string)
+                .into()
         );
         assert!(plan.docker);
         assert!(
@@ -2586,7 +2284,6 @@ mod tests {
             production: false,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };
@@ -2648,7 +2345,6 @@ mod tests {
             production: false,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };
@@ -2662,7 +2358,7 @@ mod tests {
             "packages/web/package.json"
         );
         prune
-            .copy_workspace(&web, context.directory(), definition_path, &HashSet::new())
+            .copy_workspace(&web, context.directory(), definition_path)
             .unwrap();
 
         assert_eq!(
@@ -2696,26 +2392,25 @@ mod tests {
         let definition_path = prune.package_definition_path(&context).unwrap();
         assert!(
             prune
-                .copy_workspace(&web, context.directory(), definition_path, &HashSet::new())
+                .copy_workspace(&web, context.directory(), definition_path)
                 .is_ok()
         );
 
         let package_json_path = root.resolve(definition_path);
         package_json_path.create_with_contents("not json").unwrap();
         assert!(matches!(
-            prune.copy_workspace(&web, context.directory(), definition_path, &HashSet::new()),
+            prune.copy_workspace(&web, context.directory(), definition_path),
             Err(Error::PackageJson(_))
         ));
 
         std::fs::remove_file(package_json_path.as_std_path()).unwrap();
         assert!(matches!(
-            prune.copy_workspace(&web, context.directory(), definition_path, &HashSet::new()),
+            prune.copy_workspace(&web, context.directory(), definition_path),
             Err(Error::MissingPackageDefinition(package)) if package == web
         ));
 
         package_json_path.create_dir_all().unwrap();
-        let result =
-            prune.copy_workspace(&web, context.directory(), definition_path, &HashSet::new());
+        let result = prune.copy_workspace(&web, context.directory(), definition_path);
         std::fs::remove_dir(package_json_path.as_std_path()).unwrap();
         assert!(matches!(result, Err(Error::PackageJson(_))));
     }
@@ -2788,7 +2483,6 @@ mod tests {
             production: true,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };
@@ -2868,7 +2562,6 @@ mod tests {
             production: false,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };
@@ -2949,7 +2642,6 @@ mod tests {
             production: true,
             scope,
             use_gitignore: false,
-            uses_per_workspace_lockfiles: false,
             root_config: None,
             copy_plan: OnceLock::new(),
         };

@@ -1031,41 +1031,9 @@ impl PackageGraphAssembler {
                 PackageNode::Root => None,
             })
             .collect();
-        let mut seen = HashSet::new();
-        let mut internal = HashMap::<&str, DependencyKind>::new();
         for group in relationships.groups() {
             let identity = group.source();
-            seen.clear();
-            internal.clear();
-            for relationship in group.relationships() {
-                if !relationship.orders_tasks() {
-                    continue;
-                }
-                if !seen.insert(relationship.declaration_name()) {
-                    continue;
-                }
-                match (relationship.kind(), relationship.target()) {
-                    (DependencyKind::Peer { .. }, _) => {}
-                    (
-                        DependencyKind::Production
-                        | DependencyKind::Optional
-                        | DependencyKind::Development,
-                        RelationshipTarget::Internal(target),
-                    ) => {
-                        let kind = match relationship.kind() {
-                            DependencyKind::Optional => DependencyKind::Production,
-                            kind => kind,
-                        };
-                        internal.entry(target).or_insert(kind);
-                    }
-                    (
-                        DependencyKind::Production
-                        | DependencyKind::Optional
-                        | DependencyKind::Development,
-                        RelationshipTarget::UnresolvedExternal { .. },
-                    ) => {}
-                }
-            }
+            let internal = crate::relationships::internal_task_dependencies(group.relationships());
             let node_idx =
                 *node_of
                     .get(identity)
@@ -1080,7 +1048,7 @@ impl PackageGraphAssembler {
                     *node_of
                         .get(*dependency)
                         .ok_or_else(|| Error::UnknownRelationshipTarget {
-                            identity: dependency.to_string(),
+                            identity: (*dependency).to_string(),
                         })?;
                 workspace_graph.add_edge(node_idx, dependency_idx, *kind);
             }
@@ -1642,7 +1610,36 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             )
             .map_err(|error| Error::ChangeKnowledge(error.to_string()))?,
         );
-        let prune_knowledge = Arc::new(crate::prune_knowledge::PruneKnowledge::default());
+        let mut prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>> = Vec::new();
+        if let (Some(_javascript), Some(package_manager), Some(_root_package_json)) = (
+            javascript.as_ref(),
+            package_manager.as_ref(),
+            root_package_json.as_ref(),
+        ) {
+            prune_domains.push(Arc::new(
+                crate::package_graph::javascript_prune::JavaScriptPruneKnowledge::new(
+                    repo_root,
+                    &knowledge,
+                    &relationship_knowledge,
+                    package_manager,
+                    lockfile.clone(),
+                    None,
+                ),
+            ));
+        }
+        let referenced_prune_domains =
+            task_contract_knowledge
+                .scopes()
+                .filter_map(|(_, contract)| match contract.prune_package_mode() {
+                    Some(crate::task_contracts::PrunePackageMode::NativeDomain(domain)) => {
+                        Some(domain.clone())
+                    }
+                    _ => None,
+                });
+        let prune_knowledge = Arc::new(
+            crate::prune_knowledge::PruneKnowledge::new(prune_domains, referenced_prune_domains)
+                .map_err(|error| Error::PruneKnowledge(error.to_string()))?,
+        );
 
         Ok(PackageGraph {
             graph: workspace_graph,
@@ -1926,6 +1923,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
         // other ecosystem supplies its own domain through discovery.
         let mut external_resolution = ExternalResolutionKnowledge::absent();
         let mut native_external_resolutions = native_external_resolutions;
+        let mut javascript_resolution_domain = None;
         if load_lockfile
             && let (Some(javascript), Some(package_manager)) =
                 (javascript.as_ref(), package_manager.as_ref())
@@ -1933,6 +1931,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             let domain = javascript
                 .external_resolution_domain(&knowledge, &relationship_knowledge, package_manager)
                 .map_err(|error| build_failure(Error::ExternalResolution(error.to_string())))?;
+            javascript_resolution_domain = Some(domain.clone());
             native_external_resolutions.push(domain);
         }
         if load_lockfile && !native_external_resolutions.is_empty() {
@@ -2009,6 +2008,23 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
                 discovery::Error::Failed(Box::new(Error::ChangeKnowledge(error.to_string())))
             })?,
         );
+        let mut native_prune_domains = native_prune_domains;
+        if let (Some(_javascript), Some(package_manager), Some(_root_package_json)) = (
+            javascript.as_ref(),
+            package_manager.as_ref(),
+            root_package_json.as_ref(),
+        ) {
+            let prune_domain =
+                crate::package_graph::javascript_prune::JavaScriptPruneKnowledge::new(
+                    knowledge.repository_root(),
+                    &knowledge,
+                    &relationship_knowledge,
+                    package_manager,
+                    arc_lockfile.clone(),
+                    javascript_resolution_domain.as_ref(),
+                );
+            native_prune_domains.push(Arc::new(prune_domain));
+        }
         let referenced_prune_domains =
             task_contract_knowledge
                 .scopes()
