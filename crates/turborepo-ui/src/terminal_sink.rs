@@ -16,7 +16,7 @@ use crate::ColorSelector;
 /// Already-correct `\r\n` sequences are left as-is. Used by [`TerminalSink`]
 /// when streaming under raw mode (where a lone `\n` would staircase the
 /// output) and by the TUI's virtual terminal emulator.
-pub(crate) fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
+pub fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(bytes.len());
     normalize_newlines_into(&mut result, bytes);
     result
@@ -44,7 +44,7 @@ fn normalize_newlines_into(out: &mut Vec<u8>, bytes: &[u8]) {
 ///
 /// Output read from a PTY normally has none, because the kernel already
 /// turns `\n` into `\r\n`. The scan is branch-free so it vectorizes.
-pub(crate) fn has_bare_lf(bytes: &[u8]) -> bool {
+pub fn has_bare_lf(bytes: &[u8]) -> bool {
     match bytes.first() {
         None => false,
         Some(b'\n') => true,

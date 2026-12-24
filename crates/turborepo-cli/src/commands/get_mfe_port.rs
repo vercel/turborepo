@@ -4,7 +4,10 @@ use turborepo_microfrontends_config::{
     MicrofrontendsConfigs,
     port::{PortResolutionError, resolve_port_for_directory},
 };
-use turborepo_repository::package_graph::PackageGraph;
+use turborepo_repository::{
+    package_graph::PackageGraph,
+    repository_loader::{LoadOptions, RepositoryLoader},
+};
 
 use crate::commands::CommandBase;
 
@@ -40,15 +43,17 @@ async fn get_port_for_current_package(base: &CommandBase) -> Result<u16, Error> 
 
 async fn build_package_graph(base: &CommandBase) -> Result<PackageGraph, Error> {
     let repo_root = &base.repo_root;
-    let features =
-        turborepo_repository::repository_loader::RepositoryLoader::new(&base.opts().future_flags);
-    let root_package_json = features.load_root_package_json(repo_root)?;
+    let features = RepositoryLoader::new(&base.opts().future_flags);
+    let observation = features.observe_root(repo_root)?;
 
-    let builder = PackageGraph::builder_optional(repo_root, root_package_json)
-        .with_single_package_mode(base.opts().run_opts.single_package)
-        .with_allow_no_package_manager(base.opts().repo_opts.allow_no_package_manager);
-
-    Ok(features.configure(builder).build().await?)
+    Ok(features
+        .load(
+            observation,
+            LoadOptions::new()
+                .with_single_package_mode(base.opts().run_opts.single_package)
+                .with_allow_no_package_manager(base.opts().repo_opts.allow_no_package_manager),
+        )
+        .await?)
 }
 
 fn load_microfrontends_configs(

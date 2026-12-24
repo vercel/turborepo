@@ -7,10 +7,12 @@ pub mod boundaries;
 pub mod builder;
 pub mod engine_loader;
 mod error;
+mod log_sinks;
 mod managed;
 mod microfrontends_proxy;
 pub mod opts;
 
+pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
 pub use shutdown::RunStopper;
 pub use turborepo_task_executor::ManagedEnvironment;
@@ -73,9 +75,10 @@ use turborepo_task_hash::{
     deferred_task_hash_message, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
+use turborepo_tui::{self as tui, TuiSender};
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{TaskDefinition, UIMode};
-use turborepo_ui::{TerminalSink, tui, tui::TuiSender};
+use turborepo_ui::TerminalSink;
 
 pub use crate::error::Error;
 use crate::opts::{Opts, RemoteCacheDisabledReason};
@@ -150,6 +153,7 @@ impl PendingRepoIndex {
 pub(crate) struct ExecutionContext {
     pub(crate) start_at: DateTime<Local>,
     pub(crate) opts: Arc<Opts>,
+    pub(crate) filter_selectors: Arc<[turborepo_scope::TargetSelector]>,
     pub(crate) env_at_execution_start: EnvironmentVariableMap,
     pub(crate) managed_environment: Option<Arc<ManagedRun>>,
     pub(crate) filtered_pkgs: HashSet<PackageName>,
@@ -1421,6 +1425,7 @@ impl turborepo_query_api::QueryRun for Run {
         builder::RunBuilder::calculate_filtered_packages(
             self.repo_root(),
             &opts,
+            &self.execution.filter_selectors,
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),

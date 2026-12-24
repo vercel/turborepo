@@ -70,6 +70,10 @@ impl JavaScriptWorkspace {
             || self.root.join_component("aube-workspace.yaml").exists()
     }
 
+    pub fn package_json(&self) -> &PackageJson {
+        &self.metadata.package_json
+    }
+
     pub fn into_root(self) -> JavaScriptRoot {
         self.metadata
     }

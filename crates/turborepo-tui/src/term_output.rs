@@ -4,12 +4,12 @@ use std::{
 };
 
 use turborepo_ghostty as ghostty;
+use turborepo_ui::has_bare_lf;
 
 use super::{
     Error,
     event::{CacheResult, Direction, OutputLogs, TaskResult},
 };
-use crate::terminal_sink::has_bare_lf;
 
 /// Per-task raw output is kept in memory up to this size, then rolls over to
 /// an anonymous temporary file. The terminal parser already bounds visible
