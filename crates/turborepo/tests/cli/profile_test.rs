@@ -81,6 +81,14 @@ fn test_profile_generates_valid_trace() {
 }
 
 #[test]
+fn test_profile_before_the_command_generates_the_same_trace() {
+    // A run flag may come before the command. Start-up reads the line the parse
+    // reads, so this placement still writes the profile.
+    let (tempdir, _) = setup_and_run(&["--profile=leading.trace", "build"]);
+    assert_valid_trace_and_markdown(tempdir.path(), "leading.trace");
+}
+
+#[test]
 fn test_profile_default_filename() {
     let (tempdir, _) = setup_and_run(&["build", "--profile"]);
     assert_default_profile_files_exist(tempdir.path());

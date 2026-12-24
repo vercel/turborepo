@@ -2,6 +2,38 @@
 
 use crate::common::turbo_command;
 
+/// The version the binary reports, so a success case can name it exactly.
+fn version() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../version.txt"))
+        .map(|contents| {
+            contents
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_successful_invocation_answers_on_stdout_and_exits_zero() {
+    let tempdir = tempfile::tempdir().unwrap();
+    // Start-up reads the verbosity and the parse answers `--version`, which
+    // returns before inference, hand-off, or any repository work.
+    let output = turbo_command(tempdir.path())
+        .args(["--verbosity=1", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), version());
+    assert!(
+        output.stderr.is_empty(),
+        "expected no stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn test_cwd_no_value() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -9,12 +41,23 @@ fn test_cwd_no_value() {
         .args(["foo", "bar", "--cwd"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    // Start-up refuses the line before inference or a hand-off, and writes
+    // nothing to stdout.
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "expected no stdout, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("No value assigned to `--cwd` flag"),
         "expected empty cwd error, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("foo bar --cwd"),
+        "expected the command line in the diagnostic, got: {stderr}"
     );
 }
 

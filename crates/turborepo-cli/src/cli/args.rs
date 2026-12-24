@@ -1005,7 +1005,7 @@ impl Args {
     /// accepting them before explicit subcommands. Let the parser consume
     /// flag values and short bundles rather than guessing which word is the
     /// task name.
-    fn normalize_leading_run_flags(words: &mut Vec<OsString>) {
+    pub(crate) fn normalize_leading_run_flags(words: &mut Vec<OsString>) {
         let root = Self::command();
         let Some(run) = root.default_subcommand else {
             return;
