@@ -12,6 +12,9 @@ trace crates' tests turn it on through their dev-dependencies. To build `turbo` 
 cargo build -p turbo -p turborepo-trace-tasks --features turborepo-trace-tasks/python
 ```
 
+The two builds do not share a graph: `support_key()` is part of the build identity the store keys a
+graph by, so a stored graph from one build is traced again by the other.
+
 A module that reads Python files belongs behind the same feature, in `Cargo.toml` and on its
 registration in `sources::sources()`, `sources::recognizers()` or `codegen::recognizers()`. Two
 readers stay outside it because Turborepo supports the input itself: `sources::native` reads
