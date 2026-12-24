@@ -3020,6 +3020,106 @@ fn every_flag_that_collects_values_may_be_given_twice() {
     assert!(checked >= 8, "the walk found {checked} list flags");
 }
 
+const NPM_WRAPPER: &str = include_str!("../../../../packages/turbo/bin/turbo");
+
+fn npm_wrapper_flag_set(name: &str) -> std::collections::BTreeSet<String> {
+    let marker = format!("const {name} = new Set([");
+    let (_, after) = NPM_WRAPPER
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("the npm wrapper does not declare {name}"));
+    let body = after
+        .split_once("]);")
+        .unwrap_or_else(|| panic!("the npm wrapper does not close {name}"))
+        .0;
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Default)]
+struct WrapperFlagCategories {
+    switches: std::collections::BTreeSet<String>,
+    value: std::collections::BTreeSet<String>,
+    optional_value: std::collections::BTreeSet<String>,
+}
+
+impl WrapperFlagCategories {
+    fn from_flags(flags: impl IntoIterator<Item = usage::spec::FlagMeta<'static>>) -> Self {
+        let mut categories = Self::default();
+        for meta in flags {
+            let flag = meta.flag;
+            if flag.takes_value && !flag.require_equals {
+                let set = if flag.value_optional {
+                    &mut categories.optional_value
+                } else {
+                    &mut categories.value
+                };
+                set.extend(flag.longs.iter().map(|long| format!("--{long}")));
+                set.extend(
+                    flag.shorts
+                        .iter()
+                        .map(|short| format!("-{}", char::from(*short))),
+                );
+            } else {
+                categories
+                    .switches
+                    .extend(flag.longs.iter().map(|long| format!("--{long}")));
+            }
+        }
+        categories
+    }
+}
+
+#[test]
+fn the_npm_wrapper_reads_its_flag_sets_from_the_same_grammar() {
+    use usage::spec::CommandArgs;
+
+    let global = WrapperFlagCategories::from_flags(super::flag_names::root().flags.iter().copied());
+    assert_eq!(
+        npm_wrapper_flag_set("GLOBAL_VALUE_FLAGS"),
+        global.value,
+        "GLOBAL_VALUE_FLAGS drifted from the root grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("GLOBAL_OPTIONAL_VALUE_FLAGS"),
+        global.optional_value,
+        "GLOBAL_OPTIONAL_VALUE_FLAGS drifted from the root grammar"
+    );
+    assert!(
+        npm_wrapper_flag_set("GLOBAL_VALUE_FLAGS")
+            .is_disjoint(&npm_wrapper_flag_set("GLOBAL_OPTIONAL_VALUE_FLAGS"))
+    );
+
+    let run_flags: Vec<_> = [RunArgs::META, ExecutionArgs::META]
+        .iter()
+        .flat_map(|meta| meta.flags.iter().copied())
+        .collect();
+    let mut run = WrapperFlagCategories::from_flags(run_flags.iter().copied());
+    // Native parsing strips `--single-package` before identifying a command, so
+    // the wrapper must not treat a bare `--single-package` as selecting `run`.
+    assert!(
+        run.switches.remove("--single-package"),
+        "`--single-package` is no longer a run switch; revisit the npm wrapper's omission"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_BOOL_FLAGS"),
+        run.switches,
+        "RUN_BOOL_FLAGS drifted from the run grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_VALUE_FLAGS"),
+        run.value,
+        "RUN_VALUE_FLAGS drifted from the run grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_OPTIONAL_VALUE_FLAGS"),
+        run.optional_value,
+        "RUN_OPTIONAL_VALUE_FLAGS drifted from the run grammar"
+    );
+}
+
 #[test]
 fn a_switch_refuses_a_value_wherever_it_is_declared() {
     for words in [
