@@ -160,6 +160,8 @@ pub struct ProcessManager {
     state: Arc<Mutex<ProcessManagerInner>>,
     closed: watch::Sender<bool>,
     use_pty: bool,
+    #[cfg(not(unix))]
+    wrapper_ctrl_c: bool,
     // Captured before the TUI may put stdout in raw mode. Reapply it to child
     // PTYs so task processes do not inherit TUI-specific terminal settings.
     #[cfg(unix)]
@@ -194,8 +196,12 @@ impl ProcessManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn new(use_pty: bool) -> Self {
+    /// `wrapper_ctrl_c` is whether the npm wrapper owns Ctrl-C and relays it
+    /// over a pipe, so Windows children need a synthesized console event.
+    pub fn new(use_pty: bool, wrapper_ctrl_c: bool) -> Self {
         debug!("spawning children with pty: {use_pty}");
+        #[cfg(unix)]
+        let _ = wrapper_ctrl_c;
         let (closed, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessManagerInner {
@@ -205,17 +211,19 @@ impl ProcessManager {
             })),
             closed,
             use_pty,
+            #[cfg(not(unix))]
+            wrapper_ctrl_c,
             #[cfg(unix)]
             pty_termios: use_pty.then(capture_stdout_termios).flatten(),
         }
     }
 
     /// Construct a process manager and infer if pty should be used
-    pub fn infer() -> Self {
+    pub fn infer(wrapper_ctrl_c: bool) -> Self {
         // Only use PTY if we're not on windows and we're currently hooked up to a
         // in a TTY
         let use_pty = !cfg!(windows) && turborepo_stdio::stdout().is_terminal();
-        Self::new(use_pty)
+        Self::new(use_pty, wrapper_ctrl_c)
     }
 
     pub fn running_task_ids(&self) -> Vec<String> {
@@ -284,10 +292,11 @@ impl ProcessManager {
             self.pty_termios,
         );
         #[cfg(not(unix))]
-        let child = child::Child::spawn(
+        let child = child::Child::spawn_with_wrapper(
             command,
             child::ShutdownStyle::Graceful(Some(stop_timeout)),
             pty_size,
+            self.wrapper_ctrl_c,
         );
         if let Ok(child) = &child {
             lock.children
@@ -543,7 +552,7 @@ mod test {
 
     #[tokio::test]
     async fn test_basic() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(
                 get_script_command("hello_world.js"),
@@ -560,7 +569,7 @@ mod test {
 
     #[tokio::test]
     async fn test_multiple() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
 
         let children = (0..2)
             .map(|i| {
@@ -587,7 +596,7 @@ mod test {
 
     #[tokio::test]
     async fn test_closed() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(get_command(), Duration::from_secs(2), test_task_id())
             .unwrap()
@@ -616,7 +625,7 @@ mod test {
 
     #[tokio::test]
     async fn test_exit_code() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(
                 get_script_command("hello_world.js"),
@@ -636,7 +645,7 @@ mod test {
     #[tokio::test]
     #[traced_test]
     async fn test_message_after_stop() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(
                 get_script_command("hello_world.js"),
@@ -663,7 +672,7 @@ mod test {
 
     #[tokio::test]
     async fn test_reuse_manager() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         manager.spawn(get_command(), Duration::from_secs(2), test_task_id());
 
         sleep(Duration::from_millis(100)).await;
@@ -690,7 +699,7 @@ mod test {
         script: &str,
         expected: Option<ChildExit>,
     ) {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let tasks = FuturesUnordered::new();
 
         for i in 0..10 {
@@ -725,7 +734,7 @@ mod test {
 
     #[tokio::test]
     async fn test_wait_multiple_tasks() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
 
         let mut out = Vec::new();
         let mut child = manager
@@ -759,7 +768,7 @@ mod test {
 
     #[tokio::test]
     async fn test_stop_tasks_selective() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let task_id_1 = TaskId::new("pkg-a", "build").into_owned();
         let task_id_2 = TaskId::new("pkg-b", "build").into_owned();
 
@@ -786,7 +795,7 @@ mod test {
 
     #[tokio::test]
     async fn test_stop_tasks_during_close() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let task_id = TaskId::new("pkg-a", "build").into_owned();
 
         let mut child = manager
@@ -809,7 +818,7 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_shutdown_can_be_force_killed() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(
                 get_script_command("sleep_5_ignore.js"),
@@ -843,7 +852,7 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_shutdown_waits_for_process_group_after_child_exit() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let pid_file =
             std::env::temp_dir().join(format!("turbo-process-grandchild-{}", std::process::id()));
         let _ = fs::remove_file(&pid_file);
@@ -898,7 +907,7 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_successful_task_cleans_up_long_lived_worker_after_output_drain() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let marker_file = std::env::temp_dir().join(format!(
             "turbo-normal-exit-marker-never-{}",
             std::process::id()
@@ -1053,7 +1062,7 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_process_manager_set_pty_size_resizes_running_and_future_children() {
-        let manager = ProcessManager::new(true);
+        let manager = ProcessManager::new(true, false);
         manager.set_pty_size(24, 80);
 
         let first_task_id = TaskId::new("test-pkg", "first").into_owned();
@@ -1144,7 +1153,7 @@ mod test {
 
     #[tokio::test]
     async fn test_process_manager_wait_closed_wakes_on_stop() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
 
         let wait_before = manager.wait_closed();
         tokio::pin!(wait_before);

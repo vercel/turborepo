@@ -17,7 +17,10 @@ pub(super) fn interactive(env: &Env) -> bool {
         && turborepo_stdio::stderr().is_terminal()
         && !env.ci()
         && env.term() != Some("dumb")
-        && !(cfg!(windows) && env.var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some())
+        && !(cfg!(windows)
+            && turborepo_signals::listeners::wrapper_ctrl_c_enabled(
+                env.var_os(turborepo_signals::listeners::WINDOWS_CTRL_C_FD_ENV),
+            ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
