@@ -546,6 +546,15 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             extra_packages.dedup();
         }
 
+        // Linked workspaces join the output even when their defining domain
+        // did not pass them in, so treat them as retained for every pruning
+        // decision below.
+        let retained: HashSet<String> = kept_packages
+            .iter()
+            .cloned()
+            .chain(extra_packages.iter().cloned())
+            .collect();
+
         let lockfile = self
             .lockfile
             .as_deref()
@@ -614,7 +623,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
                 self.packages
                     .iter()
                     .filter(|package| {
-                        package.identity != "//" && !kept.contains(package.identity.as_str())
+                        package.identity != "//" && !retained.contains(package.identity.as_str())
                     })
                     .map(|package| package.manifest_name.clone())
                     .collect::<HashSet<_>>()
@@ -668,7 +677,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
 
         if !excluded_dev_workspaces.is_empty() {
             for package in &self.packages {
-                if package.identity == "//" || !kept.contains(package.identity.as_str()) {
+                if package.identity == "//" || !retained.contains(package.identity.as_str()) {
                     continue;
                 }
                 let contents = package
@@ -703,7 +712,7 @@ impl PruneDomain for JavaScriptPruneKnowledge {
             for package in &self.packages {
                 if package.identity == "//"
                     || package.directory.is_empty()
-                    || !kept.contains(package.identity.as_str())
+                    || !retained.contains(package.identity.as_str())
                 {
                     continue;
                 }
