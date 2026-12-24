@@ -113,15 +113,9 @@ impl ProperTaskGraphBuilder {
                 root_turbo_json_path, self.repo_root
             )));
         }
-        let (run_selector, execution_selector) = self.args.selectors();
-        let opts = Opts::new(
-            &self.repo_root,
-            &run_selector,
-            &execution_selector,
-            config,
-            self.env.ambient(),
-        )
-        .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
+        let invocation = self.args.run_invocation();
+        let opts = Opts::new(&self.repo_root, &invocation, config, self.env.ambient())
+            .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         Ok((opts, root_config))
     }
 

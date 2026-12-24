@@ -61,14 +61,8 @@ impl CommandBase {
     ) -> Result<Self, cli::Error> {
         let (config, root_config) =
             resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
-        let (run_selector, execution_selector) = args.selectors();
-        let opts = Opts::new(
-            &repo_root,
-            &run_selector,
-            &execution_selector,
-            config,
-            env.ambient(),
-        )?;
+        let invocation = args.run_invocation();
+        let opts = Opts::new(&repo_root, &invocation, config, env.ambient())?;
 
         Ok(Self {
             repo_root,

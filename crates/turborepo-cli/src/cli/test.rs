@@ -4,7 +4,7 @@ use camino::Utf8PathBuf;
 use insta::assert_snapshot;
 use itertools::Itertools;
 use pretty_assertions::assert_eq;
-use turborepo_run_opts::{ExecutionSelector, RunSelector};
+use turborepo_run_opts::RunInvocation;
 use turborepo_types::{ContinueMode, DryRunMode, LogOrder, LogPrefix, OutputLogsMode};
 
 use crate::{
@@ -41,7 +41,20 @@ fn get_subcommand(name: &str) -> &'static usage::Command<'static> {
 }
 
 #[test]
-fn selectors_convert_run_command_arguments() {
+fn default_run_invocation_matches_default_arguments() {
+    let args = Args {
+        command: Some(Command::Run {
+            run_args: RunArgs::default(),
+            execution_args: ExecutionArgs::default(),
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(args.run_invocation(), RunInvocation::default());
+}
+
+#[test]
+fn run_invocation_converts_run_command_arguments() {
     let run_args = RunArgs {
         graph: Some(GraphOutput("graph.svg".into())),
         parallel: true,
@@ -77,79 +90,71 @@ fn selectors_convert_run_command_arguments() {
     };
 
     assert_eq!(
-        args.selectors(),
-        (
-            RunSelector {
-                graph: Some("graph.svg".into()),
-                parallel: true,
-                profile: Some("profile.json".into()),
-                dry_run: Some(DryRunMode::Json),
-                no_cache: true,
-                cache_workers: 20,
-            },
-            ExecutionSelector {
-                output_logs: Some(OutputLogsMode::ErrorsOnly),
-                log_prefix: LogPrefix::None,
-                json: true,
-                log_file: Some(Some("turbo.log".into())),
-                tasks: vec!["build".into()],
-                framework_inference: Some(false),
-                continue_execution: ContinueMode::Always,
-                pass_through_args: vec!["--watch".into()],
-                only: true,
-                single_package: true,
-                affected: true,
-                global_deps: vec![".env".into()],
-                pkg_inference_root: Some("apps/web".into()),
-                filter: vec!["web".into()],
-            },
-        )
+        args.run_invocation(),
+        RunInvocation {
+            graph: Some("graph.svg".into()),
+            parallel: true,
+            profile: Some("profile.json".into()),
+            dry_run: Some(DryRunMode::Json),
+            no_cache: true,
+            cache_workers: 20,
+            output_logs: Some(OutputLogsMode::ErrorsOnly),
+            log_prefix: LogPrefix::None,
+            json: true,
+            log_file: Some(Some("turbo.log".into())),
+            tasks: vec!["build".into()],
+            framework_inference: Some(false),
+            continue_execution: ContinueMode::Always,
+            pass_through_args: vec!["--watch".into()],
+            only: true,
+            single_package: true,
+            affected: true,
+            global_deps: vec![".env".into()],
+            pkg_inference_root: Some("apps/web".into()),
+            filter: vec!["web".into()],
+        }
     );
 }
 
 #[test]
-fn selectors_normalize_watch_command() {
+fn run_invocation_normalizes_watch_command() {
     let args = parse_args(["turbo", "watch", "build", "--filter", "web"]).unwrap();
 
     assert_eq!(
-        args.selectors(),
-        (
-            RunSelector::default(),
-            ExecutionSelector {
-                tasks: vec!["build".into()],
-                framework_inference: Some(true),
-                filter: vec!["web".into()],
-                ..Default::default()
-            }
-        )
+        args.run_invocation(),
+        RunInvocation {
+            tasks: vec!["build".into()],
+            framework_inference: Some(true),
+            filter: vec!["web".into()],
+            ..Default::default()
+        }
     );
 }
 
 #[test_case::test_case(&["turbo", "ls", "--affected", "--filter", "web"] ; "ls")]
 #[test_case::test_case(&["turbo", "boundaries", "--filter", "web"] ; "boundaries")]
 #[test_case::test_case(&["turbo", "query", "ls", "--affected", "--filter", "web"] ; "query ls")]
-fn selectors_normalize_non_execution_commands(argv: &[&str]) {
+fn run_invocation_normalizes_non_execution_commands(argv: &[&str]) {
     let args = parse_args(argv).unwrap();
-    let (run_selector, execution_selector) = args.selectors();
+    let invocation = args.run_invocation();
 
-    assert_eq!(run_selector, RunSelector::default());
-    assert_eq!(execution_selector.filter, ["web"]);
+    assert_eq!(invocation.filter, ["web"]);
     assert_eq!(
-        execution_selector.affected,
+        invocation.affected,
         !matches!(args.command, Some(Command::Boundaries { .. }))
     );
     assert_eq!(
-        execution_selector,
-        ExecutionSelector {
+        invocation,
+        RunInvocation {
             filter: vec!["web".into()],
-            affected: execution_selector.affected,
+            affected: invocation.affected,
             ..Default::default()
         }
     );
 }
 
 #[test]
-fn selectors_preserve_root_single_package_for_other_commands() {
+fn run_invocation_preserves_root_single_package_for_other_commands() {
     let args = Args {
         single_package: true,
         command: Some(Command::Bin),
@@ -157,14 +162,11 @@ fn selectors_preserve_root_single_package_for_other_commands() {
     };
 
     assert_eq!(
-        args.selectors(),
-        (
-            RunSelector::default(),
-            ExecutionSelector {
-                single_package: true,
-                ..Default::default()
-            }
-        )
+        args.run_invocation(),
+        RunInvocation {
+            single_package: true,
+            ..Default::default()
+        }
     );
 }
 
@@ -172,7 +174,7 @@ fn selectors_preserve_root_single_package_for_other_commands() {
 #[test_case::test_case(&["turbo", "query", r#"{ package(name: "//") { tasks { length } } }"#] ; "graphql")]
 #[test_case::test_case(&["turbo", "query", "ls"] ; "ls")]
 #[test_case::test_case(&["turbo", "query"] ; "server")]
-fn query_selectors_preserve_inferred_and_explicit_repository_mode(argv: &[&str]) {
+fn query_invocation_preserves_inferred_and_explicit_repository_mode(argv: &[&str]) {
     use turborepo_repository::inference::{RepoMode, RepoState};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -195,7 +197,7 @@ fn query_selectors_preserve_inferred_and_explicit_repository_mode(argv: &[&str])
         super::set_run_flags(&mut command, &repo_state, &mut args).unwrap();
         args.command = Some(command);
 
-        assert_eq!(args.selectors().1.single_package, expected);
+        assert_eq!(args.run_invocation().single_package, expected);
     }
 }
 
@@ -384,10 +386,7 @@ fn setup_parser_keeps_controls_separate_from_tasks() {
         let args = parse_args(["turbo", "--verbosity=2", "setup", flag, "--cwd", "repo"]).unwrap();
         assert!(matches!(args.command, Some(Command::Setup { .. })));
         assert!(args.run_args().is_none() && args.execution_args().is_none());
-        assert_eq!(
-            args.selectors(),
-            (RunSelector::default(), ExecutionSelector::default())
-        );
+        assert_eq!(args.run_invocation(), RunInvocation::default());
         assert_eq!(
             super::configuration::cli_overrides_from_args(&args)
                 .unwrap()
@@ -870,8 +869,8 @@ fn trace_parses_its_subcommands() {
 #[test]
 fn trace_filter_selects_output_packages() {
     let args = parse_args(["turbo", "trace", "affected", "-F", "web..."]).unwrap();
-    let (_, execution) = args.selectors();
-    assert_eq!(execution.filter, vec!["web...".to_string()]);
+    let invocation = args.run_invocation();
+    assert_eq!(invocation.filter, vec!["web...".to_string()]);
 }
 
 #[test]

@@ -16,7 +16,7 @@ use turborepo_filewatch::PackageChangeEvent;
 use turborepo_log::{LogEvent, LogSink, Logger, TaskEvent};
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::RunBuilderInput;
-use turborepo_run_opts::{Ambient, ExecutionSelector, Opts, RunSelector};
+use turborepo_run_opts::{Ambient, Opts, RunInvocation};
 use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
@@ -152,8 +152,7 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
     let color = ColorConfig::new(false);
     let mut opts = Opts::new(
         &root,
-        &RunSelector::default(),
-        &ExecutionSelector {
+        &RunInvocation {
             tasks: vec!["build".into()],
             ..Default::default()
         },

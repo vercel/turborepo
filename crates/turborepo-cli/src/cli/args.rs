@@ -5,7 +5,7 @@ use miette::{Diagnostic, Report, SourceSpan};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::{error, log::warn};
-use turborepo_run_opts::{DEFAULT_CACHE_WORKERS, ExecutionSelector, RunSelector};
+use turborepo_run_opts::{DEFAULT_CACHE_WORKERS, RunInvocation};
 use turborepo_telemetry::{
     events::{EventType, command::CommandEventBuilder, generic::GenericEventBuilder},
     track_usage,
@@ -1117,12 +1117,13 @@ impl Args {
         }
     }
 
-    /// Normalize command-specific arguments into parser-agnostic selectors.
+    /// Normalize command-specific arguments into one parser-agnostic
+    /// invocation.
     ///
     /// Call this after runtime CLI normalization has applied repository mode
     /// and package inference to the parsed arguments.
-    pub(crate) fn selectors(&self) -> (RunSelector, ExecutionSelector) {
-        let default_execution_selector = ExecutionSelector {
+    pub(crate) fn run_invocation(&self) -> RunInvocation {
+        let default_invocation = RunInvocation {
             single_package: self.single_package,
             ..Default::default()
         };
@@ -1131,48 +1132,43 @@ impl Args {
             Some(Command::Run {
                 run_args,
                 execution_args,
-            }) => (run_args.into(), execution_args.into()),
-            Some(Command::Watch { execution_args, .. }) => {
-                (RunSelector::default(), execution_args.into())
+            }) => {
+                let mut invocation: RunInvocation = execution_args.into();
+                invocation.graph = run_args.graph.as_deref().map(ToOwned::to_owned);
+                invocation.parallel = run_args.parallel;
+                invocation.profile = run_args.profile.clone();
+                invocation.dry_run = run_args.dry_run.map(Into::into);
+                invocation.no_cache = run_args.no_cache;
+                invocation.cache_workers = run_args.cache_workers;
+                invocation
             }
+            Some(Command::Watch { execution_args, .. }) => execution_args.into(),
             Some(Command::Ls {
                 affected, filter, ..
-            }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: filter.clone(),
-                    affected: *affected,
-                    ..Default::default()
-                },
-            ),
-            Some(Command::Boundaries { filter, .. }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: filter.clone(),
-                    ..Default::default()
-                },
-            ),
+            }) => RunInvocation {
+                filter: filter.clone(),
+                affected: *affected,
+                ..Default::default()
+            },
+            Some(Command::Boundaries { filter, .. }) => RunInvocation {
+                filter: filter.clone(),
+                ..Default::default()
+            },
             Some(Command::Trace {
                 command: Some(TraceCommand::Affected(affected)),
-            }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: affected.filter.clone(),
-                    ..default_execution_selector
-                },
-            ),
+            }) => RunInvocation {
+                filter: affected.filter.clone(),
+                ..default_invocation
+            },
             Some(Command::Query {
                 subcommand: Some(QuerySubcommand::Ls(ls_args)),
                 ..
-            }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: ls_args.filter.clone(),
-                    affected: ls_args.affected,
-                    ..default_execution_selector
-                },
-            ),
-            _ => (RunSelector::default(), default_execution_selector),
+            }) => RunInvocation {
+                filter: ls_args.filter.clone(),
+                affected: ls_args.affected,
+                ..default_invocation
+            },
+            _ => default_invocation,
         }
     }
 
@@ -1878,7 +1874,7 @@ pub struct ExecutionArgs {
     pub pass_through_args: Vec<String>,
 }
 
-impl From<&ExecutionArgs> for ExecutionSelector {
+impl From<&ExecutionArgs> for RunInvocation {
     fn from(args: &ExecutionArgs) -> Self {
         Self {
             output_logs: args.output_logs.map(Into::into),
@@ -1895,6 +1891,7 @@ impl From<&ExecutionArgs> for ExecutionSelector {
             global_deps: args.global_deps.clone(),
             pkg_inference_root: args.pkg_inference_root.clone(),
             filter: args.filter.clone(),
+            ..Default::default()
         }
     }
 }
@@ -1985,19 +1982,6 @@ impl Default for RunArgs {
             remote_cache_read_only: None,
             summarize: None,
             parallel: false,
-        }
-    }
-}
-
-impl From<&RunArgs> for RunSelector {
-    fn from(args: &RunArgs) -> Self {
-        Self {
-            graph: args.graph.as_deref().map(ToOwned::to_owned),
-            parallel: args.parallel,
-            profile: args.profile.clone(),
-            dry_run: args.dry_run.map(Into::into),
-            no_cache: args.no_cache,
-            cache_workers: args.cache_workers,
         }
     }
 }

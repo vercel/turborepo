@@ -15,33 +15,18 @@ use turborepo_types::{
 
 pub const DEFAULT_CACHE_WORKERS: u32 = 10;
 
-/// Parser-agnostic run options consumed while resolving [`Opts`].
+/// Parser-agnostic command invocation consumed while resolving [`Opts`].
+///
+/// Callers fill this from the parsed command-line arguments. [`Opts::new`]
+/// reads it once, so every option has one declaration and one resolution path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunSelector {
+pub struct RunInvocation {
     pub graph: Option<String>,
     pub parallel: bool,
     pub profile: Option<String>,
     pub dry_run: Option<DryRunMode>,
     pub no_cache: bool,
     pub cache_workers: u32,
-}
-
-impl Default for RunSelector {
-    fn default() -> Self {
-        Self {
-            graph: None,
-            parallel: false,
-            profile: None,
-            dry_run: None,
-            no_cache: false,
-            cache_workers: DEFAULT_CACHE_WORKERS,
-        }
-    }
-}
-
-/// Parser-agnostic execution options consumed while resolving [`Opts`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExecutionSelector {
     pub output_logs: Option<OutputLogsMode>,
     pub log_prefix: LogPrefix,
     pub json: bool,
@@ -56,6 +41,33 @@ pub struct ExecutionSelector {
     pub global_deps: Vec<String>,
     pub pkg_inference_root: Option<String>,
     pub filter: Vec<String>,
+}
+
+impl Default for RunInvocation {
+    fn default() -> Self {
+        Self {
+            graph: None,
+            parallel: false,
+            profile: None,
+            dry_run: None,
+            no_cache: false,
+            cache_workers: DEFAULT_CACHE_WORKERS,
+            output_logs: None,
+            log_prefix: LogPrefix::default(),
+            json: false,
+            log_file: None,
+            tasks: Vec::new(),
+            framework_inference: None,
+            continue_execution: ContinueMode::default(),
+            pass_through_args: Vec::new(),
+            only: false,
+            single_package: false,
+            affected: false,
+            global_deps: Vec::new(),
+            pkg_inference_root: None,
+            filter: Vec::new(),
+        }
+    }
 }
 
 /// Ambient environment facts read at the command entry point so [`Opts::new`]
@@ -222,8 +234,7 @@ impl Opts {
     )]
     pub fn new(
         repo_root: &AbsoluteSystemPath,
-        run_selector: &RunSelector,
-        execution_selector: &ExecutionSelector,
+        invocation: &RunInvocation,
         config: ConfigurationOptions,
         ambient: Ambient,
     ) -> Result<Self, Error> {
@@ -242,8 +253,7 @@ impl Opts {
         let scm_head = config.scm_head().map(str::to_owned);
         let inputs = OptsInputs {
             repo_root,
-            run_selector,
-            execution_selector,
+            invocation,
             config: &config,
             api_auth: &api_auth,
             ambient,
@@ -293,11 +303,11 @@ impl Opts {
             None
         };
 
-        let json = execution_selector.json;
+        let json = invocation.json;
 
         let log_file_path = resolve_log_file_path(
             repo_root,
-            execution_selector.log_file.as_ref(),
+            invocation.log_file.as_ref(),
             inputs.config.log_file(),
         );
 
@@ -421,8 +431,7 @@ fn default_log_file_path(repo_root: &AbsoluteSystemPath) -> AbsoluteSystemPathBu
 #[derive(Debug, Clone, Copy)]
 struct OptsInputs<'a> {
     repo_root: &'a AbsoluteSystemPath,
-    run_selector: &'a RunSelector,
-    execution_selector: &'a ExecutionSelector,
+    invocation: &'a RunInvocation,
     config: &'a ConfigurationOptions,
     api_auth: &'a Option<APIAuth>,
     ambient: Ambient,
@@ -435,7 +444,7 @@ struct OptsInputs<'a> {
 impl<'a> From<OptsInputs<'a>> for RunCacheOpts {
     fn from(inputs: OptsInputs<'a>) -> Self {
         RunCacheOpts {
-            task_output_logs_override: inputs.execution_selector.output_logs,
+            task_output_logs_override: inputs.invocation.output_logs,
             errors_only_show_hash: inputs.config.future_flags().errors_only_show_hash,
         }
     }
@@ -504,7 +513,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             .transpose()?
             .unwrap_or(DEFAULT_CONCURRENCY);
 
-        let graph = inputs.run_selector.graph.as_deref().map(|file| match file {
+        let graph = inputs.invocation.graph.as_deref().map(|file| match file {
             "" => GraphOpts::Stdout,
             f => GraphOpts::File(f.to_string()),
         });
@@ -513,7 +522,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             LogOrder::Auto if inputs.ambient.ci_vendor_constant == Some("GITHUB_ACTIONS") => (
                 true,
                 ResolvedLogOrder::Grouped,
-                match inputs.execution_selector.log_prefix {
+                match inputs.invocation.log_prefix {
                     LogPrefix::Task => ResolvedLogPrefix::Task,
                     _ => ResolvedLogPrefix::None,
                 },
@@ -523,48 +532,45 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             LogOrder::Auto | LogOrder::Stream => (
                 false,
                 ResolvedLogOrder::Stream,
-                inputs.execution_selector.log_prefix.into(),
+                inputs.invocation.log_prefix.into(),
             ),
             LogOrder::Grouped => (
                 false,
                 ResolvedLogOrder::Grouped,
-                inputs.execution_selector.log_prefix.into(),
+                inputs.invocation.log_prefix.into(),
             ),
         };
 
         // --json forces stream order — no grouping.
-        let log_order = if inputs.execution_selector.json {
+        let log_order = if inputs.invocation.json {
             ResolvedLogOrder::Stream
         } else {
             log_order
         };
 
         Ok(Self {
-            tasks: inputs.execution_selector.tasks.clone(),
+            tasks: inputs.invocation.tasks.clone(),
             log_prefix,
             log_order,
             summarize: inputs.config.run_summary(),
-            framework_inference: inputs
-                .execution_selector
-                .framework_inference
-                .unwrap_or(true),
+            framework_inference: inputs.invocation.framework_inference.unwrap_or(true),
             concurrency,
-            parallel: inputs.run_selector.parallel,
-            profile: inputs.run_selector.profile.clone(),
-            continue_on_error: inputs.execution_selector.continue_execution,
-            pass_through_args: inputs.execution_selector.pass_through_args.clone(),
-            only: inputs.execution_selector.only,
+            parallel: inputs.invocation.parallel,
+            profile: inputs.invocation.profile.clone(),
+            continue_on_error: inputs.invocation.continue_execution,
+            pass_through_args: inputs.invocation.pass_through_args.clone(),
+            only: inputs.invocation.only,
             daemon: inputs.config.daemon(),
-            single_package: inputs.execution_selector.single_package,
+            single_package: inputs.invocation.single_package,
             graph,
-            dry_run: inputs.run_selector.dry_run,
+            dry_run: inputs.invocation.dry_run,
             env_mode: inputs.config.env_mode(),
             // Use pre-computed cache directory to avoid duplicate git process spawning
             cache_dir: inputs.cache_dir_result.path.clone(),
             is_shared_worktree_cache: inputs.cache_dir_result.is_shared_worktree,
             is_github_actions,
             // --json disables the TUI and forces stream mode.
-            ui_mode: if inputs.execution_selector.json {
+            ui_mode: if inputs.invocation.json {
                 UIMode::Stream
             } else {
                 inputs.config.ui()
@@ -609,22 +615,22 @@ fn scope_opts_from_inputs(
     scm_head: Option<&str>,
 ) -> Result<ScopeOpts, Error> {
     let pkg_inference_root = inputs
-        .execution_selector
+        .invocation
         .pkg_inference_root
         .as_ref()
         .map(AnchoredSystemPathBuf::from_raw)
         .transpose()?;
 
     let affected_range = inputs
-        .execution_selector
+        .invocation
         .affected
         .then(|| (scm_base.map(str::to_owned), scm_head.map(str::to_owned)));
 
     Ok(ScopeOpts {
-        global_deps: inputs.execution_selector.global_deps.clone(),
+        global_deps: inputs.invocation.global_deps.clone(),
         pkg_inference_root,
         affected_range,
-        filter_patterns: inputs.execution_selector.filter.clone(),
+        filter_patterns: inputs.invocation.filter.clone(),
     })
 }
 
@@ -676,7 +682,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
         let is_linked = turborepo_api_client::is_linked(inputs.api_auth);
         let cache = inputs.config.cache();
         let has_old_cache_config = inputs.config.remote_only()
-            || inputs.run_selector.no_cache
+            || inputs.invocation.no_cache
             || inputs.config.remote_cache_read_only();
 
         if has_old_cache_config && cache.is_some() {
@@ -696,7 +702,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             cache.remote.read = false;
         }
 
-        if inputs.run_selector.no_cache {
+        if inputs.invocation.no_cache {
             cache.local.write = false;
             cache.remote.write = false;
         }
@@ -747,7 +753,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             // Use pre-computed cache directory to avoid duplicate git process spawning
             cache_dir: inputs.cache_dir_result.path.clone(),
             cache,
-            workers: inputs.run_selector.cache_workers,
+            workers: inputs.invocation.cache_workers,
             remote_cache_opts,
             cache_max_age,
             cache_max_size,
@@ -780,8 +786,8 @@ mod test {
     };
 
     use super::{
-        APIClientOpts, Ambient, ExecutionSelector, Opts, RemoteCacheDisabledReason, RepoOpts,
-        RunCacheOpts, RunOpts, RunSelector, ScopeOpts, TuiOpts,
+        APIClientOpts, Ambient, Opts, RemoteCacheDisabledReason, RepoOpts, RunCacheOpts,
+        RunInvocation, RunOpts, ScopeOpts, TuiOpts,
     };
 
     #[derive(Default)]
@@ -812,8 +818,7 @@ mod test {
             };
             let opts = Opts::new(
                 &repo_root,
-                &RunSelector::default(),
-                &ExecutionSelector::default(),
+                &RunInvocation::default(),
                 config,
                 Ambient::default(),
             )
@@ -840,8 +845,7 @@ mod test {
             };
             let opts = Opts::new(
                 &repo_root,
-                &RunSelector::default(),
-                &ExecutionSelector::default(),
+                &RunInvocation::default(),
                 config,
                 Ambient::default(),
             )
@@ -862,8 +866,7 @@ mod test {
         };
         let opts = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             config,
             Ambient::default(),
         )
@@ -888,8 +891,7 @@ mod test {
         };
         let opts = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             config,
             Ambient::default(),
         )
@@ -904,14 +906,13 @@ mod test {
     fn devtools_preserves_global_single_package_option() {
         let tempdir = TempDir::new().expect("create temporary repository");
         let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).expect("absolute path");
-        let execution_selector = ExecutionSelector {
+        let invocation = RunInvocation {
             single_package: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &execution_selector,
+            &invocation,
             ConfigurationOptions::default(),
             Ambient::default(),
         )
@@ -1101,8 +1102,7 @@ mod test {
     ) -> AbsoluteSystemPathBuf {
         Opts::new(
             repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector {
+            &RunInvocation {
                 log_file: Some(Some(configured.to_string())),
                 ..Default::default()
             },
@@ -1262,7 +1262,7 @@ mod test {
         test_opts: CacheTestOpts,
         name: &str,
     ) -> Result<(), anyhow::Error> {
-        let run_selector = RunSelector {
+        let invocation = RunInvocation {
             no_cache: test_opts.no_cache,
             ..Default::default()
         };
@@ -1279,8 +1279,7 @@ mod test {
 
         let cache_config = Opts::new(
             &AbsoluteSystemPathBuf::default(),
-            &run_selector,
-            &ExecutionSelector::default(),
+            &invocation,
             config,
             Ambient::default(),
         )
@@ -1341,8 +1340,7 @@ mod test {
                 .build()?;
             let actual = Opts::new(
                 &repo_root,
-                &RunSelector::default(),
-                &ExecutionSelector::default(),
+                &RunInvocation::default(),
                 config,
                 Ambient::default(),
             )?
@@ -1368,33 +1366,32 @@ mod test {
     }
 
     #[test_case(
-        ExecutionSelector { tasks: vec!["build".into()], ..Default::default() },
+        RunInvocation { tasks: vec!["build".into()], ..Default::default() },
         "turbo_watch_build";
         "watch"
     )]
     #[test_case(
-        ExecutionSelector { tasks: vec!["build".into()], ..Default::default() },
+        RunInvocation { tasks: vec!["build".into()], ..Default::default() },
         "turbo_run_build";
         "run"
     )]
     #[test_case(
-        ExecutionSelector { filter: vec!["foo".into()], ..Default::default() },
+        RunInvocation { filter: vec!["foo".into()], ..Default::default() },
         "turbo_ls_--filter_foo";
         "ls"
     )]
     #[test_case(
-        ExecutionSelector { filter: vec!["foo".into()], ..Default::default() },
+        RunInvocation { filter: vec!["foo".into()], ..Default::default() },
         "turbo_boundaries_--filter_foo";
         "boundaries"
     )]
     fn test_derive_opts_from_selectors(
-        execution_selector: ExecutionSelector,
+        invocation: RunInvocation,
         snapshot_name: &str,
     ) -> Result<(), anyhow::Error> {
         let opts = Opts::new(
             &AbsoluteSystemPathBuf::default(),
-            &RunSelector::default(),
-            &execution_selector,
+            &invocation,
             ConfigurationOptions::default(),
             Ambient::default(),
         )?;
@@ -1465,8 +1462,7 @@ mod test {
 
         let unlinked_dpop = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
@@ -1481,8 +1477,7 @@ mod test {
 
         let linked_dpop = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 team_id: Some("team_123".into()),
                 vercel_dpop_login_detected: Some(true),
@@ -1498,8 +1493,7 @@ mod test {
 
         let requested_dpop = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 cache: Some(turborepo_cache::CacheConfig {
                     local: turborepo_cache::CacheActions::default(),
@@ -1527,8 +1521,7 @@ mod test {
 
         let with_ambient_token = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 token: Some("tok".into()),
                 ..Default::default()
@@ -1546,8 +1539,7 @@ mod test {
 
         let without_ambient_token = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 token: Some("tok".into()),
                 ..Default::default()
@@ -1562,8 +1554,7 @@ mod test {
 
         let without_resolved_auth = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions::default(),
             Ambient {
                 has_turbo_token: true,
@@ -1588,8 +1579,7 @@ mod test {
 
         let auto_default_prefix = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions::default(),
             gha,
         )
@@ -1606,8 +1596,7 @@ mod test {
 
         let auto_task_prefix = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector {
+            &RunInvocation {
                 log_prefix: LogPrefix::Task,
                 ..Default::default()
             },
@@ -1627,8 +1616,7 @@ mod test {
 
         let explicit_stream = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 log_order: Some(LogOrder::Stream),
                 ..Default::default()
@@ -1641,8 +1629,7 @@ mod test {
 
         let explicit_grouped = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions {
                 log_order: Some(LogOrder::Grouped),
                 ..Default::default()
@@ -1658,8 +1645,7 @@ mod test {
 
         let json_mode = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector {
+            &RunInvocation {
                 json: true,
                 ..Default::default()
             },
@@ -1672,8 +1658,7 @@ mod test {
 
         let other_ci = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions::default(),
             Ambient {
                 has_turbo_token: false,
@@ -1690,8 +1675,7 @@ mod test {
 
         let no_ci = Opts::new(
             &repo_root,
-            &RunSelector::default(),
-            &ExecutionSelector::default(),
+            &RunInvocation::default(),
             ConfigurationOptions::default(),
             Ambient::default(),
         )
