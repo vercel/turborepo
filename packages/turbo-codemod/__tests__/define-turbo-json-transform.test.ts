@@ -920,6 +920,41 @@ describe("defineTurboJsonTransform", () => {
       expect(result.changes).toEqual({});
     });
 
+    it("aborts cleanly when a workspace turbo.json contains invalid JSONC", () => {
+      const root = scratchRoot();
+      const rootBefore = '{\n  "pipeline": {\n    "build": {}\n  }\n}\n';
+      writeFiles(root, {
+        "package.json": JSON.stringify({
+          name: "broken-workspace",
+          workspaces: ["packages/*"]
+        }),
+        "turbo.json": rootBefore,
+        "packages/broken/package.json": JSON.stringify({ name: "broken" }),
+        "packages/broken/turbo.json":
+          '{ "extends": ["//"], "pipeline": [ }'
+      });
+
+      const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
+        name: "invalid-workspace-jsonc",
+        description: "Invalid JSONC in workspace",
+        introducedIn: "2.0.0",
+        edits: ({ file }) =>
+          "pipeline" in file.value
+            ? [{ kind: "rename", path: ["pipeline"], to: "tasks" }]
+            : []
+      });
+
+      const result = transform.transformer({ root, options: DEFAULT_OPTIONS });
+
+      expect(result.fatalError?.message).toContain(
+        `Could not read ${path.join("packages", "broken", "turbo.json")}`
+      );
+      expect(result.changes).toEqual({});
+      expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
+        rootBefore
+      );
+    });
+
     it("aborts atomically without writing root when a workspace edit fails", () => {
       const root = scratchRoot();
       const rootBefore = '{\n  "pipeline": {\n    "build": {}\n  }\n}\n';

@@ -3,6 +3,7 @@ import type { Schema } from "@turbo/types";
 import {
   editTurboJson,
   getTurboConfigs,
+  getWorkspaceConfigs,
   readRegularFile,
   readTurboJson,
   resolveTurboConfigPath,
@@ -168,6 +169,36 @@ export function defineTurboJsonTransform<T = Schema>(
       }
 
       const resolvedRootConfigPath = path.resolve(rootConfigPath);
+      // `getTurboConfigs` skips workspace configs it cannot parse with only a
+      // warning. Walk the workspace manifests too so a malformed workspace
+      // config aborts the transform before the root is written.
+      let workspaceEntries: ReturnType<typeof getWorkspaceConfigs>;
+      try {
+        workspaceEntries = getWorkspaceConfigs(resolvedRoot, { cache: false });
+      } catch (err) {
+        return runner.abortTransform({ reason: formatError(err) });
+      }
+      for (const workspaceEntry of workspaceEntries) {
+        if (workspaceEntry.isWorkspaceRoot) {
+          continue;
+        }
+        const { configPath, error } = resolveTurboConfigPath(
+          workspaceEntry.workspacePath
+        );
+        if (error) {
+          return runner.abortTransform({ reason: error });
+        }
+        if (configPath && workspaceEntry.turboConfig === undefined) {
+          try {
+            readTurboJson<T>(configPath);
+          } catch (err) {
+            return runner.abortTransform({
+              reason: `Could not read ${path.relative(root, configPath)}: ${formatError(err)}`
+            });
+          }
+        }
+      }
+
       const seenPaths = new Set<string>();
       const workspaceConfigPaths: Array<string> = [];
 
