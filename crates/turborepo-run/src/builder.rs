@@ -27,7 +27,7 @@ use turborepo_repository::{
     repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
-use turborepo_run_context::RepoContext;
+use turborepo_run_context::Workspace;
 use turborepo_run_summary::{ScmStatePrefetch, observability};
 use turborepo_scm::{GitState, LazyGitState, SCM};
 use turborepo_scope::{
@@ -86,29 +86,16 @@ struct RepoDiscovery {
     /// discovered execution scopes. Boxed so the discovery result stays out of
     /// the watcher coordinator's async future size.
     opts: Box<Opts>,
-    root_package_json: Option<package_json::PackageJson>,
-    pkg_dep_graph: Arc<PackageGraph>,
+    /// Boxed for the same reason as `opts`: the workspace owns the parsed
+    /// configuration and graph handles, and the discovery result stays out of
+    /// the watcher coordinator's async future size.
+    workspace: Box<Workspace>,
+    task_access_enabled: bool,
     lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    scm: SCM,
     scm_state_prefetch: Option<ScmStatePrefetch>,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     repo_index: PendingRepoIndex,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
-}
-
-/// Inputs that join package-graph discovery, SCM detection, and turbo.json
-/// loading into the repository context consumed by the rest of a run. Keeping
-/// the graph as a `PackageGraph` lets callers provide JavaScript and native
-/// contributor scopes without coupling this phase to a particular discovery
-/// implementation.
-struct RepoContextInput {
-    repo_root: AbsoluteSystemPathBuf,
-    color_config: ColorConfig,
-    version: &'static str,
-    scm: SCM,
-    pkg_dep_graph: Arc<PackageGraph>,
-    turbo_json_loader: UnifiedTurboJsonLoader,
-    root_turbo_json: TurboJson,
 }
 
 /// Preserve requested/inferred mode intent, but let graph construction veto
@@ -138,25 +125,15 @@ fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet
         .collect()
 }
 
-fn build_repo_context(input: RepoContextInput) -> Arc<RepoContext> {
-    Arc::new(RepoContext {
-        repo_root: input.repo_root,
-        color_config: input.color_config,
-        version: input.version,
-        scm: input.scm,
-        pkg_dep_graph: input.pkg_dep_graph,
-        turbo_json_loader: input.turbo_json_loader,
-        root_turbo_json: input.root_turbo_json,
-    })
-}
-
 struct ExecutionContextInput<'a> {
-    root_package_json: Option<package_json::PackageJson>,
     pkg_dep_graph: Arc<PackageGraph>,
     lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
     scm: &'a SCM,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
+    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    root_turbo_json: &'a TurboJson,
+    task_access_enabled: bool,
     async_cache: AsyncCache,
     scm_state: LazyGitState,
     probe_env: &'a turborepo_repository::toolchain::ProbeEnv,
@@ -164,8 +141,6 @@ struct ExecutionContextInput<'a> {
 
 struct BuiltExecutionContext {
     pkg_dep_graph: Arc<PackageGraph>,
-    turbo_json_loader: UnifiedTurboJsonLoader,
-    root_turbo_json: TurboJson,
     task_access: TaskAccess,
     env_at_execution_start: EnvironmentVariableMap,
     filtered_pkgs: HashSet<PackageName>,
@@ -1209,7 +1184,7 @@ impl RunBuilder {
             self.shared_pkg_graph.clone()
         };
         let mut lazy_plan = None;
-        let pkg_dep_graph: Arc<PackageGraph> = match shared_pkg_graph {
+        let mut pkg_dep_graph: Arc<PackageGraph> = match shared_pkg_graph {
             Some(graph) => {
                 tracing::debug!("reusing package graph from previous run");
                 graph
@@ -1317,37 +1292,6 @@ impl RunBuilder {
             }
         };
 
-        let repo_index = PendingRepoIndex::new(repo_index_task);
-
-        Ok(RepoDiscovery {
-            run_telemetry,
-            opts: Box::new(self.opts.clone().with_single_package(is_single_package)),
-            root_package_json,
-            pkg_dep_graph,
-            lazy_plan,
-            scm,
-            scm_state_prefetch,
-            micro_frontend_configs,
-            repo_index,
-            untracked_scan_scope_tx,
-        })
-    }
-
-    async fn build_execution_context(
-        &self,
-        input: ExecutionContextInput<'_>,
-    ) -> Result<BuiltExecutionContext, Error> {
-        let ExecutionContextInput {
-            root_package_json,
-            mut pkg_dep_graph,
-            mut lazy_plan,
-            scm,
-            micro_frontend_configs,
-            untracked_scan_scope_tx,
-            async_cache,
-            scm_state,
-            probe_env,
-        } = input;
         // Graph-dependent queries (dependency/dependent expansion, git
         // ranges), affectedness, watch reruns, whole-graph engines, and the
         // no-turbo-json inference loader cannot narrow against an inventory:
@@ -1373,10 +1317,9 @@ impl RunBuilder {
         let (turbo_json_loader, task_access_enabled) = self.build_turbo_json_loader(
             &pkg_dep_graph,
             root_package_json.is_some(),
-            self.opts.run_opts.single_package,
+            is_single_package,
             &micro_frontend_configs,
         )?;
-
         let root_turbo_json = {
             let _span = tracing::info_span!("root_turbo_json_load").entered();
             turbo_json_loader
@@ -1384,6 +1327,49 @@ impl RunBuilder {
                 .map_err(turborepo_config::Error::from)?
                 .clone()
         };
+
+        let workspace = Box::new(Workspace {
+            repo_root: self.repo_root.clone(),
+            color_config: self.color_config,
+            version: self.version,
+            scm,
+            pkg_dep_graph,
+            turbo_json_loader,
+            root_turbo_json,
+        });
+
+        let repo_index = PendingRepoIndex::new(repo_index_task);
+
+        Ok(RepoDiscovery {
+            run_telemetry,
+            opts: Box::new(self.opts.clone().with_single_package(is_single_package)),
+            workspace,
+            task_access_enabled,
+            lazy_plan,
+            scm_state_prefetch,
+            micro_frontend_configs,
+            repo_index,
+            untracked_scan_scope_tx,
+        })
+    }
+
+    async fn build_execution_context(
+        &self,
+        input: ExecutionContextInput<'_>,
+    ) -> Result<BuiltExecutionContext, Error> {
+        let ExecutionContextInput {
+            pkg_dep_graph,
+            lazy_plan,
+            scm,
+            micro_frontend_configs,
+            untracked_scan_scope_tx,
+            turbo_json_loader,
+            root_turbo_json,
+            task_access_enabled,
+            async_cache,
+            scm_state,
+            probe_env,
+        } = input;
 
         let mut env_at_execution_start = {
             let _span = tracing::info_span!("env_infer").entered();
@@ -1468,8 +1454,8 @@ impl RunBuilder {
             .settle_engine(EngineSettlementInput {
                 pkg_dep_graph,
                 lazy_plan,
-                turbo_json_loader: &turbo_json_loader,
-                root_turbo_json: &root_turbo_json,
+                turbo_json_loader,
+                root_turbo_json,
                 env_at_execution_start: &env_at_execution_start,
                 package_resolution_opts,
                 scm,
@@ -1485,11 +1471,11 @@ impl RunBuilder {
                 use_task_level_affected,
                 needs_all_packages,
             },
-            &root_turbo_json,
-            &turbo_json_loader,
+            root_turbo_json,
+            turbo_json_loader,
             scm,
         )?;
-        self.finalize_engine(&settled, &root_turbo_json, scm, untracked_scan_scope_tx)?;
+        self.finalize_engine(&settled, root_turbo_json, scm, untracked_scan_scope_tx)?;
         let SettledEngine {
             pkg_dep_graph,
             mut engine,
@@ -1521,8 +1507,6 @@ impl RunBuilder {
 
         Ok(BuiltExecutionContext {
             pkg_dep_graph,
-            turbo_json_loader,
-            root_turbo_json,
             task_access,
             env_at_execution_start,
             filtered_pkgs: filtered_pkgs.keys().cloned().collect(),
@@ -2372,10 +2356,9 @@ impl RunBuilder {
         let RepoDiscovery {
             run_telemetry,
             opts,
-            root_package_json,
-            pkg_dep_graph,
+            workspace,
+            task_access_enabled,
             lazy_plan,
-            scm,
             scm_state_prefetch,
             micro_frontend_configs,
             repo_index,
@@ -2388,6 +2371,15 @@ impl RunBuilder {
         // loader, scope/engine construction, and the final run/summary options
         // align. Lazy loading preserves scope identities.
         self.opts = *opts;
+        let Workspace {
+            repo_root,
+            color_config,
+            version,
+            scm,
+            pkg_dep_graph,
+            turbo_json_loader,
+            root_turbo_json,
+        } = *workspace;
 
         // SCM-independent work runs while the background scm_task continues.
         // The await is deferred until just before the first SCM consumer,
@@ -2437,7 +2429,7 @@ impl RunBuilder {
         let capture_scm_state = !self.skip_repo_index_and_scm_state && self.will_execute_tasks();
         let scm_state_task = capture_scm_state.then(|| {
             let scm = scm.clone();
-            let repo_root = self.repo_root.clone();
+            let repo_root = repo_root.clone();
             tokio::task::spawn_blocking(move || {
                 let _span = tracing::info_span!("capture_scm_sha").entered();
                 scm.get_current_sha(&repo_root).ok()
@@ -2448,7 +2440,7 @@ impl RunBuilder {
             let _span = tracing::info_span!("async_cache_new").entered();
             AsyncCache::new(
                 &self.opts.cache_opts,
-                &self.repo_root,
+                &repo_root,
                 api_client.clone(),
                 self.api_auth.clone(),
                 analytics_sender,
@@ -2467,8 +2459,6 @@ impl RunBuilder {
 
         let BuiltExecutionContext {
             pkg_dep_graph,
-            turbo_json_loader,
-            root_turbo_json,
             task_access,
             env_at_execution_start,
             filtered_pkgs,
@@ -2476,12 +2466,14 @@ impl RunBuilder {
             micro_frontend_configs,
         } = self
             .build_execution_context(ExecutionContextInput {
-                root_package_json,
                 pkg_dep_graph,
                 lazy_plan,
                 scm: &scm,
                 micro_frontend_configs,
                 untracked_scan_scope_tx,
+                turbo_json_loader: &turbo_json_loader,
+                root_turbo_json: &root_turbo_json,
+                task_access_enabled,
                 async_cache: async_cache.clone(),
                 scm_state: scm_state.clone(),
                 probe_env: &probe_env,
@@ -2505,10 +2497,10 @@ impl RunBuilder {
             })
             .await?;
 
-        let repo = build_repo_context(RepoContextInput {
-            repo_root: self.repo_root,
-            color_config: self.color_config,
-            version: self.version,
+        let workspace = Arc::new(Workspace {
+            repo_root,
+            color_config,
+            version,
             scm,
             pkg_dep_graph,
             turbo_json_loader,
@@ -2517,7 +2509,7 @@ impl RunBuilder {
 
         Ok((
             Run {
-                repo,
+                workspace,
                 repo_files: self.repo_files.clone(),
                 execution: ExecutionContext {
                     start_at,
@@ -3440,14 +3432,37 @@ mod origins_match_tests {
 
         assert!(builder.opts.run_opts.single_package);
         assert!(!discovery.opts.run_opts.single_package);
-        assert!(discovery.pkg_dep_graph.package_scope_directories().count() > 1);
+        assert_eq!(discovery.workspace.repo_root(), repo_root.as_ref());
+        assert_eq!(discovery.workspace.version(), "test");
+        assert!(
+            discovery
+                .workspace
+                .root_turbo_json()
+                .tasks
+                .contains_key(&TaskName::from("build"))
+        );
+        assert!(
+            discovery
+                .workspace
+                .turbo_json_loader
+                .load(&PackageName::Root)
+                .is_ok()
+        );
+        assert!(
+            discovery
+                .workspace
+                .pkg_dep_graph
+                .package_scope_directories()
+                .count()
+                > 1
+        );
     }
 
-    fn injected_repo_context(
+    fn injected_workspace(
         repo_root: &AbsoluteSystemPath,
         pkg_dep_graph: Arc<PackageGraph>,
-    ) -> Arc<RepoContext> {
-        build_repo_context(RepoContextInput {
+    ) -> Arc<Workspace> {
+        Arc::new(Workspace {
             repo_root: repo_root.to_owned(),
             color_config: ColorConfig::new(true),
             version: "test",
@@ -3462,7 +3477,7 @@ mod origins_match_tests {
     }
 
     #[test]
-    fn repo_context_accepts_injected_javascript_package_graph_and_services() {
+    fn workspace_accepts_injected_javascript_package_graph_and_services() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = Arc::new(package_graph_with_dependencies(
@@ -3470,7 +3485,7 @@ mod origins_match_tests {
             &[("web", "shared")],
         ));
 
-        let context = injected_repo_context(&repo_root, graph);
+        let context = injected_workspace(&repo_root, graph);
 
         assert_eq!(context.repo_root(), repo_root.as_ref());
         assert_eq!(context.version(), "test");
@@ -3594,11 +3609,11 @@ mod origins_match_tests {
     }
 
     #[tokio::test]
-    async fn repo_context_accepts_injected_mixed_toolchain_package_graph() {
+    async fn workspace_accepts_injected_mixed_toolchain_package_graph() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let package_graph = mixed_graph(&repo_root, "web").await;
-        let context = injected_repo_context(&repo_root, package_graph);
+        let context = injected_workspace(&repo_root, package_graph);
 
         for package in ["web", "rust-app", "go-app", "python-app"] {
             assert!(
