@@ -775,9 +775,18 @@ mod tests {
                          {schemas}}}'\nelse\n  touch '{}'\n  exit 17\nfi\n",
                         marker
                     );
-                    std::fs::write(&binary, script).unwrap();
-                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    {
+                        use std::io::Write as _;
+                        let mut stub = tempfile::Builder::new()
+                            .prefix("fixture")
+                            .tempfile_in(binary.parent().unwrap())
+                            .unwrap();
+                        write!(stub, "{script}").unwrap();
+                        stub.as_file()
+                            .set_permissions(std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                        stub.persist(&binary).unwrap();
+                    }
                 }
             }
             let runtime = ShimRuntime::new(
