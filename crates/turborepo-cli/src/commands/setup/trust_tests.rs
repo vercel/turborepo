@@ -89,16 +89,14 @@ fn pre_store_repository_tools_are_never_read_and_setup_removes_them() {
     let old = f.owned.root().join(".turbo/tools/generation-old");
     fs::create_dir_all(old.join("bin")).unwrap();
     {
-        use std::io::Write as _;
         let git = old.join("bin/git");
-        let mut stub = tempfile::Builder::new()
+        let stub = tempfile::Builder::new()
             .prefix("git")
             .tempfile_in(old.join("bin"))
-            .unwrap();
-        stub.write_all(b"#!/bin/sh\ntouch probe-ran\n").unwrap();
-        stub.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))
-            .unwrap();
+            .unwrap()
+            .into_temp_path();
+        fs::write(&stub, b"#!/bin/sh\ntouch probe-ran\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
         stub.persist(&git).unwrap();
     }
     fs::write(

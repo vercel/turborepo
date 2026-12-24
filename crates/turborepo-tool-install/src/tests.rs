@@ -25,14 +25,12 @@ fn tool(id: &str) -> Tool {
 }
 
 fn write_script(path: &Path, script: &str) -> Result<(), Error> {
-    use std::io::Write as _;
-
-    let mut stub = tempfile::Builder::new()
+    let stub = tempfile::Builder::new()
         .prefix("tool")
-        .tempfile_in(path.parent().unwrap())?;
-    stub.write_all(script.as_bytes())?;
-    stub.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))?;
+        .tempfile_in(path.parent().unwrap())?
+        .into_temp_path();
+    fs::write(&stub, script)?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
     stub.persist(path).map_err(|error| error.error)?;
     Ok(())
 }

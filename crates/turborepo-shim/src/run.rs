@@ -776,14 +776,13 @@ mod tests {
                         marker
                     );
                     {
-                        use std::io::Write as _;
-                        let mut stub = tempfile::Builder::new()
+                        let stub = tempfile::Builder::new()
                             .prefix("fixture")
                             .tempfile_in(binary.parent().unwrap())
-                            .unwrap();
-                        write!(stub, "{script}").unwrap();
-                        stub.as_file()
-                            .set_permissions(std::fs::Permissions::from_mode(0o755))
+                            .unwrap()
+                            .into_temp_path();
+                        std::fs::write(&stub, &script).unwrap();
+                        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
                             .unwrap();
                         stub.persist(&binary).unwrap();
                     }

@@ -1100,14 +1100,13 @@ mod tests {
         let stage = |_: &Tool, tree: &Path| {
             fs::create_dir_all(tree.join("bin"))?;
             {
-                use std::io::Write as _;
                 let node = tree.join("bin/node");
-                let mut stub = tempfile::Builder::new()
+                let stub = tempfile::Builder::new()
                     .prefix("node")
-                    .tempfile_in(tree.join("bin"))?;
-                stub.write_all(b"#!/bin/sh\n")?;
-                stub.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o755))?;
+                    .tempfile_in(tree.join("bin"))?
+                    .into_temp_path();
+                fs::write(&stub, b"#!/bin/sh\n")?;
+                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
                 stub.persist(&node).map_err(|error| error.error)?;
             }
             Ok(())
