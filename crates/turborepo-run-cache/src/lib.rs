@@ -430,8 +430,8 @@ pub struct TaskCache {
 }
 
 impl TaskCache {
-    pub fn output_logs(&self) -> OutputLogsMode {
-        self.task_output_logs
+    pub fn output_logs(&self) -> OutputLogs {
+        log_output_logs(self.task_output_logs)
     }
 
     pub fn is_caching_disabled(&self) -> bool {
@@ -1061,7 +1061,8 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_log::{
-        CacheResult, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, grouping::GroupingLayer,
+        CacheResult, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult,
+        grouping::GroupingLayer,
     };
     use turborepo_repository::{
         bootstrap::Registry,
@@ -2068,7 +2069,7 @@ mod test {
             "grouped mode still holds the status line"
         );
 
-        handle.finish(false);
+        handle.finish(TaskResult::Success);
         assert_eq!(sink.output_string(), "cache miss, executing test-hash\n");
     }
 
