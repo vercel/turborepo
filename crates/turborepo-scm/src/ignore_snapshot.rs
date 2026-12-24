@@ -256,6 +256,14 @@ impl IgnoreSnapshot {
     /// `self.root` is ignored using the full ancestor chain followed by
     /// `info/exclude` and the global excludes file.
     pub fn is_ignored_path(&self, path: &Path, is_dir: bool) -> bool {
+        // Callers may hand over a path without Windows' verbatim prefix (for
+        // example one produced by `dunce`). Normalize it so ancestor and
+        // matcher lookups use the same spelling as `self.root`.
+        #[cfg(windows)]
+        let normalized = normalize_path(path);
+        #[cfg(windows)]
+        let path = normalized.as_path();
+
         if self.is_ignored_by_ancestors(path, is_dir) {
             return true;
         }
