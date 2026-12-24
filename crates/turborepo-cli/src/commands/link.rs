@@ -396,7 +396,7 @@ mod test {
     use tempfile::{NamedTempFile, TempDir};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_run_opts::Opts;
+    use turborepo_run_opts::{Ambient, Opts};
     use turborepo_style::ColorConfig;
     use turborepo_vercel_api_mock::start_test_server;
 
@@ -433,7 +433,14 @@ mod test {
             .unwrap();
 
         let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), &Default::default(), config).unwrap(),
+            Opts::new(
+                &repo_root,
+                &Default::default(),
+                &Default::default(),
+                config,
+                Ambient::default(),
+            )
+            .unwrap(),
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
@@ -632,7 +639,13 @@ mod test {
             .build_with_inputs(std::collections::HashMap::new(), file_inputs.clone())?;
 
         let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
+            Opts::new(
+                &repo_root,
+                &Default::default(),
+                &Default::default(),
+                config,
+                Ambient::default(),
+            )?,
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
@@ -690,7 +703,13 @@ mod test {
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
 
         let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
+            Opts::new(
+                &repo_root,
+                &Default::default(),
+                &Default::default(),
+                config,
+                Ambient::default(),
+            )?,
             repo_root,
             "1.0.0",
             ColorConfig::new(false),

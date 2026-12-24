@@ -109,8 +109,14 @@ impl ProperTaskGraphBuilder {
             )));
         }
         let (run_selector, execution_selector) = self.args.selectors();
-        let opts = Opts::new(&self.repo_root, &run_selector, &execution_selector, config)
-            .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
+        let opts = Opts::new(
+            &self.repo_root,
+            &run_selector,
+            &execution_selector,
+            config,
+            self.env.ambient(),
+        )
+        .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         Ok((opts, root_config))
     }
 

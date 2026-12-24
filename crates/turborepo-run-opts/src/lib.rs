@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods)]
-
 use camino::Utf8PathBuf;
 use serde::Serialize;
 use thiserror::Error;
@@ -58,6 +56,17 @@ pub struct ExecutionSelector {
     pub global_deps: Vec<String>,
     pub pkg_inference_root: Option<String>,
     pub filter: Vec<String>,
+}
+
+/// Ambient environment facts read at the command entry point so [`Opts::new`]
+/// resolves options without reading the process environment directly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ambient {
+    /// Whether `TURBO_TOKEN` is set to a non-empty value in the environment.
+    pub has_turbo_token: bool,
+    /// The constant identifying the detected CI vendor (such as
+    /// `"GITHUB_ACTIONS"`), when running under a recognized CI provider.
+    pub ci_vendor_constant: Option<&'static str>,
 }
 
 /// Why remote caching was disabled by local configuration.
@@ -216,6 +225,7 @@ impl Opts {
         run_selector: &RunSelector,
         execution_selector: &ExecutionSelector,
         config: ConfigurationOptions,
+        ambient: Ambient,
     ) -> Result<Self, Error> {
         let api_client_opts = api_client_opts_from_config(&config);
         let api_auth = api_auth_from(&api_client_opts);
@@ -236,6 +246,7 @@ impl Opts {
             execution_selector,
             config: &config,
             api_auth: &api_auth,
+            ambient,
             cache_dir_result: &cache_dir_result,
         };
         let run_opts = RunOpts::try_from(inputs)?;
@@ -250,11 +261,7 @@ impl Opts {
         let remote_cache_disabled_reason = if !cache_opts.cache.remote.should_use() {
             let is_linked = turborepo_api_client::is_linked(&api_auth);
             if !is_linked {
-                let has_token_env = api_auth.is_some()
-                    && std::env::var("TURBO_TOKEN")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .is_some();
+                let has_token_env = api_auth.is_some() && ambient.has_turbo_token;
                 let has_team =
                     api_client_opts.team_id.is_some() || api_client_opts.team_slug.is_some();
                 let user_requested_remote = config
@@ -418,6 +425,7 @@ struct OptsInputs<'a> {
     execution_selector: &'a ExecutionSelector,
     config: &'a ConfigurationOptions,
     api_auth: &'a Option<APIAuth>,
+    ambient: Ambient,
     /// Pre-computed cache directory result to avoid duplicate git process
     /// spawning. This is computed once in `Opts::new()` and shared by
     /// `RunOpts` and `CacheOpts`.
@@ -502,7 +510,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
         });
 
         let (is_github_actions, log_order, log_prefix) = match inputs.config.log_order() {
-            LogOrder::Auto if turborepo_ci::Vendor::get_constant() == Some("GITHUB_ACTIONS") => (
+            LogOrder::Auto if inputs.ambient.ci_vendor_constant == Some("GITHUB_ACTIONS") => (
                 true,
                 ResolvedLogOrder::Grouped,
                 match inputs.execution_selector.log_prefix {
@@ -767,12 +775,13 @@ mod test {
     use turborepo_config::{CONFIG_FILE, ConfigurationOptions, TurborepoConfigBuilder};
     use turborepo_task_id::TaskId;
     use turborepo_types::{
-        ContinueMode, DryRunMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, TaskArgs, UIMode,
+        ContinueMode, DryRunMode, EnvMode, LogOrder, LogPrefix, ResolvedLogOrder,
+        ResolvedLogPrefix, TaskArgs, UIMode,
     };
 
     use super::{
-        APIClientOpts, ExecutionSelector, Opts, RemoteCacheDisabledReason, RepoOpts, RunCacheOpts,
-        RunOpts, RunSelector, ScopeOpts, TuiOpts,
+        APIClientOpts, Ambient, ExecutionSelector, Opts, RemoteCacheDisabledReason, RepoOpts,
+        RunCacheOpts, RunOpts, RunSelector, ScopeOpts, TuiOpts,
     };
 
     #[derive(Default)]
@@ -806,6 +815,7 @@ mod test {
                 &RunSelector::default(),
                 &ExecutionSelector::default(),
                 config,
+                Ambient::default(),
             )
             .unwrap();
             assert_eq!(opts.api_client_opts.token.as_ref(), Some(&credential));
@@ -833,6 +843,7 @@ mod test {
                 &RunSelector::default(),
                 &ExecutionSelector::default(),
                 config,
+                Ambient::default(),
             )
             .unwrap();
 
@@ -854,6 +865,7 @@ mod test {
             &RunSelector::default(),
             &ExecutionSelector::default(),
             config,
+            Ambient::default(),
         )
         .unwrap();
         assert!(opts.api_auth.is_none());
@@ -879,6 +891,7 @@ mod test {
             &RunSelector::default(),
             &ExecutionSelector::default(),
             config,
+            Ambient::default(),
         )
         .unwrap();
 
@@ -900,6 +913,7 @@ mod test {
             &RunSelector::default(),
             &execution_selector,
             ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .expect("resolve devtools options");
 
@@ -1093,6 +1107,7 @@ mod test {
                 ..Default::default()
             },
             ConfigurationOptions::default(),
+            Ambient::default(),
         )
         .unwrap()
         .log_file_path
@@ -1267,6 +1282,7 @@ mod test {
             &run_selector,
             &ExecutionSelector::default(),
             config,
+            Ambient::default(),
         )
         .map(|opts| opts.cache_opts.cache)
         .map_err(CacheTestError::Opts);
@@ -1328,6 +1344,7 @@ mod test {
                 &RunSelector::default(),
                 &ExecutionSelector::default(),
                 config,
+                Ambient::default(),
             )?
             .cache_opts
             .cache;
@@ -1379,6 +1396,7 @@ mod test {
             &RunSelector::default(),
             &execution_selector,
             ConfigurationOptions::default(),
+            Ambient::default(),
         )?;
 
         insta::assert_json_snapshot!(
@@ -1453,6 +1471,7 @@ mod test {
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
             },
+            Ambient::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1469,6 +1488,7 @@ mod test {
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
             },
+            Ambient::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1491,11 +1511,192 @@ mod test {
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
             },
+            Ambient::default(),
         )
         .unwrap();
         assert_eq!(
             requested_dpop.remote_cache_disabled_reason,
             Some(crate::RemoteCacheDisabledReason::RequestedWithVercelDpopLogin)
         );
+    }
+
+    #[test]
+    fn remote_cache_disabled_reason_uses_ambient_turbo_token() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+
+        let with_ambient_token = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                token: Some("tok".into()),
+                ..Default::default()
+            },
+            Ambient {
+                has_turbo_token: true,
+                ci_vendor_constant: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            with_ambient_token.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+        );
+
+        let without_ambient_token = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                token: Some("tok".into()),
+                ..Default::default()
+            },
+            Ambient::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            without_ambient_token.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::NotLinked)
+        );
+
+        let without_resolved_auth = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions::default(),
+            Ambient {
+                has_turbo_token: true,
+                ci_vendor_constant: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            without_resolved_auth.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::NotLinked)
+        );
+    }
+
+    #[test]
+    fn github_actions_log_order_and_prefix_come_from_ambient_ci_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let gha = Ambient {
+            has_turbo_token: false,
+            ci_vendor_constant: Some("GITHUB_ACTIONS"),
+        };
+
+        let auto_default_prefix = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions::default(),
+            gha,
+        )
+        .unwrap();
+        assert!(auto_default_prefix.run_opts.is_github_actions);
+        assert_eq!(
+            auto_default_prefix.run_opts.log_order,
+            ResolvedLogOrder::Grouped
+        );
+        assert!(matches!(
+            auto_default_prefix.run_opts.log_prefix,
+            ResolvedLogPrefix::None
+        ));
+
+        let auto_task_prefix = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector {
+                log_prefix: LogPrefix::Task,
+                ..Default::default()
+            },
+            ConfigurationOptions::default(),
+            gha,
+        )
+        .unwrap();
+        assert!(auto_task_prefix.run_opts.is_github_actions);
+        assert_eq!(
+            auto_task_prefix.run_opts.log_order,
+            ResolvedLogOrder::Grouped
+        );
+        assert!(matches!(
+            auto_task_prefix.run_opts.log_prefix,
+            ResolvedLogPrefix::Task
+        ));
+
+        let explicit_stream = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                log_order: Some(LogOrder::Stream),
+                ..Default::default()
+            },
+            gha,
+        )
+        .unwrap();
+        assert!(!explicit_stream.run_opts.is_github_actions);
+        assert_eq!(explicit_stream.run_opts.log_order, ResolvedLogOrder::Stream);
+
+        let explicit_grouped = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                log_order: Some(LogOrder::Grouped),
+                ..Default::default()
+            },
+            gha,
+        )
+        .unwrap();
+        assert!(!explicit_grouped.run_opts.is_github_actions);
+        assert_eq!(
+            explicit_grouped.run_opts.log_order,
+            ResolvedLogOrder::Grouped
+        );
+
+        let json_mode = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector {
+                json: true,
+                ..Default::default()
+            },
+            ConfigurationOptions::default(),
+            gha,
+        )
+        .unwrap();
+        assert_eq!(json_mode.run_opts.log_order, ResolvedLogOrder::Stream);
+        assert_eq!(json_mode.run_opts.ui_mode, UIMode::Stream);
+
+        let other_ci = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions::default(),
+            Ambient {
+                has_turbo_token: false,
+                ci_vendor_constant: Some("VERCEL"),
+            },
+        )
+        .unwrap();
+        assert!(!other_ci.run_opts.is_github_actions);
+        assert_eq!(other_ci.run_opts.log_order, ResolvedLogOrder::Stream);
+        assert!(matches!(
+            other_ci.run_opts.log_prefix,
+            ResolvedLogPrefix::Task
+        ));
+
+        let no_ci = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions::default(),
+            Ambient::default(),
+        )
+        .unwrap();
+        assert!(!no_ci.run_opts.is_github_actions);
+        assert_eq!(no_ci.run_opts.log_order, ResolvedLogOrder::Stream);
     }
 }
