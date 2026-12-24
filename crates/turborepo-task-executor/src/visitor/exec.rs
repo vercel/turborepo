@@ -1,99 +1,38 @@
 //! Task execution context creation for Turborepo.
 //!
-//! This module provides the factory for creating task executors. The actual
-//! execution logic is in `turborepo-task-executor`.
+//! The visitor dispatches the tasks of a graph. This module builds the
+//! executor that runs one of them.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use turborepo_engine::{TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::ProcessManager;
 use turborepo_run_cache::TaskCache;
-use turborepo_task_access::TaskAccess;
-use turborepo_task_executor::{
-    DryRunExecutor, TaskErrorCollector, TaskExecutor, TaskWarningCollector,
-};
 use turborepo_task_id::TaskId;
 
 use super::{
     Visitor,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::Engine;
-
-/// The task errors a run collected, shared with the executors it creates.
-/// Collecting them is part of running a task, so the wrappers live here rather
-/// than with the graph types they hold.
-#[derive(Clone)]
-pub struct TaskErrorCollectorWrapper(pub Arc<Mutex<Vec<TaskError>>>);
-
-impl TaskErrorCollectorWrapper {
-    pub fn from_arc(arc: Arc<Mutex<Vec<TaskError>>>) -> Self {
-        Self(arc)
-    }
-}
-
-impl TaskErrorCollector for TaskErrorCollectorWrapper {
-    fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(TaskError::from_spawn(task_id, error));
-    }
-
-    fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(TaskError::from_execution(task_id, command, exit_code));
-    }
-}
-
-/// The task warnings a run collected, shared with the executors it creates.
-#[derive(Clone)]
-pub struct TaskWarningCollectorWrapper(pub Arc<Mutex<Vec<TaskWarning>>>);
-
-impl TaskWarningCollectorWrapper {
-    pub fn from_arc(arc: Arc<Mutex<Vec<TaskWarning>>>) -> Self {
-        Self(arc)
-    }
-}
-
-impl TaskWarningCollector for TaskWarningCollectorWrapper {
-    fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
-        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
-            self.0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(warning);
-        }
-    }
-}
-
-/// Type alias for the concrete TaskExecutor used by task graph execution.
-pub type ExecContext =
-    TaskExecutor<TaskErrorCollectorWrapper, TaskWarningCollectorWrapper, TaskAccess>;
-
-/// Type alias for the concrete DryRunExecutor used by task graph execution.
-pub type DryRunExecContext = DryRunExecutor;
+use crate::{DryRunExecutor, Engine, TaskAccessProvider, TaskErrorCollector, TaskExecutor};
 
 /// Factory for creating task execution contexts.
 ///
 /// This struct wraps the visitor and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub struct ExecContextFactory<'a> {
-    visitor: &'a Visitor<'a>,
-    errors: Arc<Mutex<Vec<TaskError>>>,
+pub struct ExecContextFactory<'a, A> {
+    visitor: &'a Visitor<'a, A>,
+    errors: TaskErrorCollector,
     manager: ProcessManager,
     #[allow(dead_code)]
     engine: &'a Arc<Engine>,
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a> ExecContextFactory<'a> {
+impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
     pub fn new(
-        visitor: &'a Visitor<'a>,
-        errors: Arc<Mutex<Vec<TaskError>>>,
+        visitor: &'a Visitor<'a, A>,
+        errors: TaskErrorCollector,
         manager: ProcessManager,
         engine: &'a Arc<Engine>,
     ) -> Result<Self, super::Error> {
@@ -166,8 +105,8 @@ impl<'a> ExecContextFactory<'a> {
         task_cache: TaskCache,
         mut execution_env: EnvironmentVariableMap,
         takes_input: bool,
-        task_access: TaskAccess,
-    ) -> Result<Option<ExecContext>, super::Error> {
+        task_access: A,
+    ) -> Result<Option<TaskExecutor<A>>, super::Error> {
         let task_id_for_display = self.visitor.display_task_id(&task_id);
         self.populate_env(&mut execution_env, &task_hash, &task_access);
         // Overlay only managed values AFTER normal strict/loose filtering.
@@ -191,8 +130,8 @@ impl<'a> ExecContextFactory<'a> {
             takes_input,
             continue_on_error: self.visitor.exec.continue_on_error,
             task_cache,
-            errors: TaskErrorCollectorWrapper::from_arc(self.errors.clone()),
-            warnings: TaskWarningCollectorWrapper::from_arc(self.visitor.warnings.clone()),
+            errors: self.errors.clone(),
+            warnings: self.visitor.warnings.clone(),
             task_access,
             platform_env: PlatformEnv::new(),
         }))
@@ -202,7 +141,7 @@ impl<'a> ExecContextFactory<'a> {
         &self,
         task_id: TaskId<'static>,
         task_cache: TaskCache,
-    ) -> DryRunExecContext {
+    ) -> DryRunExecutor {
         DryRunExecutor {
             task_id,
             task_cache,
@@ -214,7 +153,7 @@ impl<'a> ExecContextFactory<'a> {
         &self,
         execution_env: &mut EnvironmentVariableMap,
         task_hash: &str,
-        task_access: &TaskAccess,
+        task_access: &A,
     ) {
         // Always last to make sure it overwrites any user configured env var.
         execution_env.insert("TURBO_HASH".to_owned(), task_hash.to_owned());

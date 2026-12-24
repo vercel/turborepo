@@ -1,9 +1,9 @@
 use super::Error;
 
-// Re-export CommandFactory from turborepo-task-executor with our Error type
-pub type CommandFactory<'a> = turborepo_task_executor::CommandFactory<'a, Error>;
+// The command factory the visitor builds, reporting failures as visitor errors.
+pub type CommandFactory<'a> = crate::command::CommandFactory<'a, Error>;
 
-pub use turborepo_task_executor::{MicroFrontendProxyProvider, ToolchainCommandProvider};
+pub use crate::command::{MicroFrontendProxyProvider, ToolchainCommandProvider};
 
 #[cfg(test)]
 mod test {
@@ -18,10 +18,10 @@ mod test {
     use turborepo_repository::{
         package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
     };
-    use turborepo_task_executor::CommandProvider;
     use turborepo_task_id::TaskId;
 
     use super::*;
+    use crate::CommandProvider;
 
     struct EchoCmdFactory;
 
