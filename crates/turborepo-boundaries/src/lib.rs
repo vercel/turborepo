@@ -317,7 +317,7 @@ pub enum BoundariesDiagnostic {
     CircularDependency { cycle_path: String },
 }
 
-#[derive(Debug, Error, Diagnostic)]
+#[derive(Debug, Error)]
 pub enum Error {
     #[error("file `{0}` does not have a parent directory")]
     NoParentDir(AbsoluteSystemPathBuf),

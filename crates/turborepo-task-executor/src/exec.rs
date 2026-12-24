@@ -995,6 +995,25 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct TestTaskAccess;
+
+    impl TaskAccessProvider for TestTaskAccess {
+        fn is_enabled(&self) -> bool {
+            false
+        }
+
+        fn get_env_var(&self, _task_hash: &str) -> (String, turbopath::AbsoluteSystemPathBuf) {
+            (String::new(), turbopath::AbsoluteSystemPathBuf::default())
+        }
+
+        fn can_cache(&self, _task_hash: &str, _task_id: &str) -> Option<bool> {
+            None
+        }
+
+        async fn save(&self) {}
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum RecordedCall {
         TaskEvent(turborepo_log::TaskEvent),
@@ -1205,7 +1224,7 @@ mod tests {
         manager: ProcessManager,
         takes_input: bool,
         task_cache: TaskCache,
-    ) -> TaskExecutor<crate::NoTaskAccess> {
+    ) -> TaskExecutor<TestTaskAccess> {
         TaskExecutor {
             task_id: TaskId::new("//", task).into_owned(),
             task_id_for_display: task.to_string(),
@@ -1219,7 +1238,7 @@ mod tests {
             task_cache,
             errors: TaskErrorCollector::default(),
             warnings: TaskWarningCollector::default(),
-            task_access: crate::NoTaskAccess,
+            task_access: TestTaskAccess,
             platform_env: PlatformEnv::default(),
         }
     }

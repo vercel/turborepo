@@ -70,30 +70,6 @@ pub trait TaskAccessProvider: Clone + Send + Sync + 'static {
     fn save(&self) -> impl Future<Output = ()> + Send;
 }
 
-/// A no-op implementation of TaskAccessProvider for when task access tracing is
-/// disabled.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoTaskAccess;
-
-impl TaskAccessProvider for NoTaskAccess {
-    fn is_enabled(&self) -> bool {
-        false
-    }
-
-    fn get_env_var(&self, _task_hash: &str) -> (String, AbsoluteSystemPathBuf) {
-        // This should never be called when tracing is disabled
-        (String::new(), AbsoluteSystemPathBuf::default())
-    }
-
-    fn can_cache(&self, _task_hash: &str, _task_id: &str) -> Option<bool> {
-        None
-    }
-
-    async fn save(&self) {
-        // No-op
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::MAIN_SEPARATOR_STR;
@@ -101,22 +77,6 @@ mod tests {
     use pretty_assertions::assert_eq;
     use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
     use turborepo_types::{TaskDefinition, TaskDefinitionExt, TaskLogSpec, TaskOutputs};
-
-    use super::*;
-
-    #[test]
-    fn test_no_task_access() {
-        let provider = NoTaskAccess;
-
-        assert!(!provider.is_enabled());
-        assert!(provider.can_cache("hash", "task").is_none());
-    }
-
-    #[tokio::test]
-    async fn test_no_task_access_save() {
-        let provider = NoTaskAccess;
-        provider.save().await; // Should not panic
-    }
 
     #[test]
     fn test_relative_output_globs() {

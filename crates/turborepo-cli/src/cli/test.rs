@@ -119,7 +119,6 @@ fn run_invocation_converts_run_command_arguments() {
         RunInvocation {
             graph: Some("graph.svg".into()),
             parallel: true,
-            profile: Some("profile.json".into()),
             dry_run: Some(DryRunMode::Json),
             no_cache: true,
             cache_workers: 20,

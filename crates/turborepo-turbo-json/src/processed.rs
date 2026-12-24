@@ -268,7 +268,7 @@ impl ProcessedInputs {
                         default = true;
                         continue;
                     }
-                    globs.push(ProcessedGlob::from_spanned_input(Spanned::new(raw_glob))?);
+                    globs.push(ProcessedGlob::from_spanned_input(span.map(|()| raw_glob))?);
                 }
                 RawTaskInput::Structured(input) => match structured_input_mode(&input, &span)? {
                     StructuredInputMode::Startup => {
@@ -1199,6 +1199,29 @@ mod tests {
         let inputs = ProcessedInputs::new_legacy(raw_globs, &FutureFlags::default()).unwrap();
         assert!(inputs.default);
         assert!(inputs.globs.is_empty());
+    }
+
+    #[test]
+    fn test_string_input_keeps_source_position() {
+        let json = r#"{"tasks":{"build":{"inputs":["$TURBO_ROOT$config.txt"]}}}"#;
+        let root = crate::RawRootTurboJson::parse(json, "turbo.json").unwrap();
+        let raw_task = root
+            .tasks
+            .unwrap()
+            .get(&TaskName::from("build"))
+            .unwrap()
+            .value
+            .clone();
+        let err = ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default()).unwrap_err();
+        let Error::InvalidTurboRootNeedsSlash {
+            span: Some(span),
+            text,
+        } = err
+        else {
+            panic!("expected InvalidTurboRootNeedsSlash with a span, got: {err:?}");
+        };
+        let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
+        assert_eq!(labeled, "\"$TURBO_ROOT$config.txt\"");
     }
 
     #[test]

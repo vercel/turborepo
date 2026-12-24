@@ -197,10 +197,9 @@ pub async fn daemon_server(
         custom_turbo_json_path,
         allow_no_package_manager,
         {
-            let graph_features =
-                turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
-                    &base.opts().future_flags,
-                );
+            let graph_features = turborepo_repository::repository_loader::RepositoryLoader::new(
+                &base.opts().future_flags,
+            );
             move |args| {
                 PackageChangesWatcher::new(
                     args.repo_root,

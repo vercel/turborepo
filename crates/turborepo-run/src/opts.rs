@@ -1,6 +1,5 @@
 //! The options of one run, resolved from flags, environment, and configuration.
 
-use camino::Utf8PathBuf;
 use serde::Serialize;
 use thiserror::Error;
 use tracing::debug;
@@ -25,7 +24,6 @@ pub const DEFAULT_CACHE_WORKERS: u32 = 10;
 pub struct RunInvocation {
     pub graph: Option<String>,
     pub parallel: bool,
-    pub profile: Option<String>,
     pub dry_run: Option<DryRunMode>,
     pub no_cache: bool,
     pub cache_workers: u32,
@@ -50,7 +48,6 @@ impl Default for RunInvocation {
         Self {
             graph: None,
             parallel: false,
-            profile: None,
             dry_run: None,
             no_cache: false,
             cache_workers: DEFAULT_CACHE_WORKERS,
@@ -472,18 +469,15 @@ pub struct RunOpts {
     pub concurrency: u32,
     pub parallel: bool,
     pub env_mode: EnvMode,
-    pub cache_dir: Utf8PathBuf,
     /// Whether using shared cache from main worktree (for user messaging).
     pub is_shared_worktree_cache: bool,
     // Whether or not to infer the framework for each workspace.
     pub framework_inference: bool,
-    pub profile: Option<String>,
     pub continue_on_error: ContinueMode,
     pub pass_through_args: Vec<String>,
     pub only: bool,
     pub dry_run: Option<DryRunMode>,
     pub graph: Option<GraphOpts>,
-    pub daemon: Option<bool>,
     pub single_package: bool,
     pub log_prefix: ResolvedLogPrefix,
     pub log_order: ResolvedLogOrder,
@@ -572,17 +566,13 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             framework_inference: inputs.invocation.framework_inference.unwrap_or(true),
             concurrency,
             parallel: inputs.invocation.parallel,
-            profile: inputs.invocation.profile.clone(),
             continue_on_error: inputs.invocation.continue_execution,
             pass_through_args: inputs.invocation.pass_through_args.clone(),
             only: inputs.invocation.only,
-            daemon: inputs.config.daemon(),
             single_package: inputs.invocation.single_package,
             graph,
             dry_run: inputs.invocation.dry_run,
             env_mode: inputs.config.env_mode(),
-            // Use pre-computed cache directory to avoid duplicate git process spawning
-            cache_dir: inputs.cache_dir_result.path.clone(),
             is_shared_worktree_cache: inputs.cache_dir_result.is_shared_worktree,
             is_github_actions,
             // --json disables the TUI and forces stream mode.
@@ -1054,10 +1044,8 @@ mod test {
             concurrency: 10,
             parallel: opts_input.parallel,
             env_mode: EnvMode::Loose,
-            cache_dir: camino::Utf8PathBuf::new(),
             is_shared_worktree_cache: false,
             framework_inference: true,
-            profile: None,
             continue_on_error: opts_input.continue_on_error,
             pass_through_args: opts_input.pass_through_args,
             only: opts_input.only,
@@ -1069,7 +1057,6 @@ mod test {
             log_order: ResolvedLogOrder::Stream,
             summarize: false,
             is_github_actions: false,
-            daemon: None,
         };
         let cache_opts = CacheOpts {
             cache_dir: ".turbo/cache".into(),

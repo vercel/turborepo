@@ -929,7 +929,6 @@ impl Args {
                 let mut invocation: RunInvocation = execution_args.into();
                 invocation.graph = run_args.graph.as_deref().map(ToOwned::to_owned);
                 invocation.parallel = run_args.parallel;
-                invocation.profile = run_args.profile.clone();
                 invocation.dry_run = run_args.dry_run;
                 invocation.no_cache = run_args.no_cache;
                 invocation.cache_workers = run_args.cache_workers;

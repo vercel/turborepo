@@ -6,9 +6,8 @@ use std::{
 };
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-#[cfg(test)]
-use turborepo_repository::package_json;
-use turborepo_repository::{
+
+use crate::{
     bootstrap::{
         ContributorPlan, Registry, RepositoryBootstrap, RootObservation, RootObservationError,
     },
@@ -18,7 +17,7 @@ use turborepo_repository::{
 };
 
 #[derive(Clone, Default)]
-pub struct RepositoryGraphFeatures {
+pub struct RepositoryLoader {
     registry: Registry,
     // Compatibility for load_root_package_json -> configure callers. Explicit
     // run/watch paths move the observation directly instead. Each load revalidates.
@@ -26,9 +25,9 @@ pub struct RepositoryGraphFeatures {
     probe_env: ProbeEnv,
 }
 
-impl std::fmt::Debug for RepositoryGraphFeatures {
+impl std::fmt::Debug for RepositoryLoader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RepositoryGraphFeatures")
+        f.debug_struct("RepositoryLoader")
             .field(
                 "enabled_ids",
                 &self.registry.enabled_ids().collect::<Vec<_>>(),
@@ -37,8 +36,8 @@ impl std::fmt::Debug for RepositoryGraphFeatures {
     }
 }
 
-impl RepositoryGraphFeatures {
-    pub fn new(future_flags: &turborepo_turbo_json::FutureFlags) -> Self {
+impl RepositoryLoader {
+    pub fn new(future_flags: &impl serde::Serialize) -> Self {
         Self {
             registry: Registry::from_flags(future_flags),
             loaded_plans: Default::default(),
@@ -57,7 +56,7 @@ impl RepositoryGraphFeatures {
 
     /// Rebuilds the feature set for `future_flags` while preserving the
     /// managed-tool probe environment across watch reloads.
-    pub fn with_future_flags(&self, future_flags: &turborepo_turbo_json::FutureFlags) -> Self {
+    pub fn with_future_flags(&self, future_flags: &impl serde::Serialize) -> Self {
         Self::new(future_flags).with_probe_env(self.probe_env.clone())
     }
 
@@ -142,8 +141,8 @@ mod tests {
 
     use super::*;
 
-    fn all_native_features() -> RepositoryGraphFeatures {
-        RepositoryGraphFeatures::new(&FutureFlags {
+    fn all_native_features() -> RepositoryLoader {
+        RepositoryLoader::new(&FutureFlags {
             experimental_cargo_workspaces: true,
             experimental_python_workspaces: true,
             experimental_go_workspaces: true,
@@ -156,57 +155,46 @@ mod tests {
         root: turbopath::AbsoluteSystemPathBuf,
     }
 
-    impl turborepo_repository::bootstrap::ToolchainBootstrap for CountingBootstrap {
+    impl crate::bootstrap::ToolchainBootstrap for CountingBootstrap {
         fn id(&self) -> ToolchainId {
             ToolchainId::new("fake")
         }
         fn probe(
             &self,
             root: &AbsoluteSystemPath,
-        ) -> Result<
-            Option<turborepo_repository::bootstrap::BootstrapWorkspace>,
-            turborepo_repository::bootstrap::BootstrapError,
-        > {
+        ) -> Result<Option<crate::bootstrap::BootstrapWorkspace>, crate::bootstrap::BootstrapError>
+        {
             self.probes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Some(
-                turborepo_repository::bootstrap::BootstrapWorkspace::new(
-                    root.to_owned(),
-                    root.join_component("fake.workspace"),
-                    Arc::new(EmptyContributor(self.root.clone())),
-                ),
-            ))
+            Ok(Some(crate::bootstrap::BootstrapWorkspace::new(
+                root.to_owned(),
+                root.join_component("fake.workspace"),
+                Arc::new(EmptyContributor(self.root.clone())),
+            )))
         }
         fn contributor(
             &self,
             _: &AbsoluteSystemPath,
-            _: turborepo_repository::bootstrap::ContributorOptions,
-        ) -> Option<Arc<dyn turborepo_repository::toolchain::RepositoryContributor>> {
+            _: crate::bootstrap::ContributorOptions,
+        ) -> Option<Arc<dyn crate::toolchain::RepositoryContributor>> {
             Some(Arc::new(EmptyContributor(self.root.clone())))
         }
     }
 
     struct EmptyContributor(turbopath::AbsoluteSystemPathBuf);
-    impl turborepo_repository::toolchain::RepositoryContributor for EmptyContributor {
+    impl crate::toolchain::RepositoryContributor for EmptyContributor {
         fn id(&self) -> ToolchainId {
             ToolchainId::new("fake")
         }
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(&self) -> crate::toolchain::DiscoverPackagesFuture<'_> {
             panic!("lazy construction must not invoke full discovery")
         }
-        fn discover_package_scopes(
-            &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(&self) -> crate::toolchain::DiscoverPackageScopesFuture<'_> {
             Box::pin(async {
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::new(
-                        Vec::new(),
-                        vec![turborepo_repository::toolchain::WorkspaceRoot::new(
-                            "fake",
-                            self.0.clone(),
-                        )],
-                    ),
-                )
+                Ok(crate::toolchain::DiscoveredPackageScopes::new(
+                    Vec::new(),
+                    vec![crate::toolchain::WorkspaceRoot::new("fake", self.0.clone())],
+                ))
             })
         }
     }
@@ -216,12 +204,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let features = RepositoryGraphFeatures {
+        let features = RepositoryLoader {
             registry: Registry::default().with_adapter(Arc::new(CountingBootstrap {
                 probes: probes.clone(),
                 root: root.to_owned(),
             })),
-            ..RepositoryGraphFeatures::default()
+            ..RepositoryLoader::default()
         };
         // Neither a package.json nor a real native manifest is a prerequisite.
         let javascript = features.load_root_package_json(root).unwrap();
@@ -240,7 +228,7 @@ mod tests {
 
     #[test]
     fn typed_flags_enable_registry_ids() {
-        let disabled = RepositoryGraphFeatures::default();
+        let disabled = RepositoryLoader::default();
         assert!(
             !disabled.is_enabled(&ToolchainId::RUST)
                 && !disabled.is_enabled(&ToolchainId::PYTHON)
@@ -261,7 +249,7 @@ mod tests {
         let defaults = defaults
             .as_object()
             .expect("FutureFlags serializes to an object");
-        for descriptor in turborepo_repository::bootstrap::ecosystem_descriptors() {
+        for descriptor in crate::bootstrap::ecosystem_descriptors() {
             let flag = descriptor
                 .future_flag()
                 .expect("a built-in descriptor declares a flag");
@@ -273,7 +261,7 @@ mod tests {
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
             assert_eq!(
-                turborepo_repository::bootstrap::Registry::from_flags(&flags)
+                crate::bootstrap::Registry::from_flags(&flags)
                     .enabled_ids()
                     .collect::<Vec<_>>(),
                 [descriptor.id()],
@@ -294,7 +282,7 @@ mod tests {
             let enabled = all_native_features();
             assert!(matches!(
                 enabled.load_root_package_json(root),
-                Err(package_graph::Error::PackageJson(package_json::Error::Io(io)))
+                Err(package_graph::Error::PackageJson(crate::package_json::Error::Io(io)))
                     if io.kind() == ErrorKind::NotFound
             ));
             root.join_component(manifest)
@@ -302,7 +290,7 @@ mod tests {
                 .unwrap();
             assert!(enabled.load_root_package_json(root).unwrap().is_none());
             assert!(matches!(
-                RepositoryGraphFeatures::default().load_root_package_json(root),
+                RepositoryLoader::default().load_root_package_json(root),
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
@@ -396,7 +384,7 @@ mod tests {
                 assert!(std::error::Error::source(&error).is_some());
             }
             assert!(
-                RepositoryGraphFeatures::default()
+                RepositoryLoader::default()
                     .load_root_package_json(root)
                     .unwrap()
                     .is_some()
@@ -431,7 +419,7 @@ mod tests {
             ("PATH".to_string(), path),
             ("CARGO_HOME".to_string(), "/managed/cargo".to_string()),
         ]);
-        let initial = RepositoryGraphFeatures::new(&FutureFlags {
+        let initial = RepositoryLoader::new(&FutureFlags {
             experimental_cargo_workspaces: true,
             ..FutureFlags::default()
         })

@@ -13,9 +13,9 @@ use turborepo_devtools::{
 };
 use turborepo_engine::{EngineBuilder, TaskNode as EngineTaskNode};
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
-use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageGraphBuilder, PackageName},
+    repository_loader::RepositoryLoader,
     toolchain::ProbeEnv,
 };
 use turborepo_run::{engine_loader::EngineTurboJsonLoader, opts::Opts};
@@ -124,7 +124,7 @@ impl ProperTaskGraphBuilder {
         opts: &Opts,
         probe_env: ProbeEnv,
     ) -> Result<PackageGraph, TaskGraphError> {
-        let features = RepositoryGraphFeatures::new(&opts.future_flags).with_probe_env(probe_env);
+        let features = RepositoryLoader::new(&opts.future_flags).with_probe_env(probe_env);
         let root_package_json = features
             .load_root_package_json(&self.repo_root)
             .map_err(|e| TaskGraphError::BuildError(format!("Failed to load package.json: {e}")))?;
