@@ -299,3 +299,106 @@ fn unknown_values_stay_explicit() {
     assert_eq!(o.get("calls").map(canon), Some("unknown".into()));
     assert_eq!(o.get("helper").map(canon), Some("unknown".into()));
 }
+
+struct MemConfig<'a> {
+    modules: &'a [(&'static str, &'static str)],
+    depth: u32,
+}
+
+impl ConfigHost for MemConfig<'_> {
+    fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
+        if self.depth == 0 {
+            return Err("helper depth".into());
+        }
+        let (_, src) = self
+            .modules
+            .iter()
+            .find(|(name, _)| *name == spec)
+            .ok_or_else(|| "not found".to_string())?;
+        let file = format!("/r/{}", spec.trim_start_matches("./"));
+        let mut host = MemConfig {
+            modules: self.modules,
+            depth: self.depth - 1,
+        };
+        Ok(eval_config(src.as_bytes(), Dialect::JS, &file, &mut host))
+    }
+}
+
+struct MemFlow<'a> {
+    modules: &'a [(&'static str, &'static str)],
+    depth: u32,
+}
+
+impl ModuleHost for MemFlow<'_> {
+    fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
+        if self.depth == 0 {
+            return Err("helper depth".into());
+        }
+        let (_, src) = self
+            .modules
+            .iter()
+            .find(|(name, _)| *name == spec)
+            .ok_or_else(|| "not found".to_string())?;
+        let file = format!("/r/{}", spec.trim_start_matches("./"));
+        let mut host = MemFlow {
+            modules: self.modules,
+            depth: self.depth - 1,
+        };
+        module_exports(src.as_bytes(), Dialect::JS, &file, &mut host)
+            .ok_or_else(|| "not analyzable".to_string())
+    }
+}
+
+fn assert_module_matches(src: &str, modules: &[(&'static str, &'static str)]) {
+    let mut host = MemConfig { modules, depth: 4 };
+    let expected = eval_config(src.as_bytes(), Dialect::JS, "/r/jest.config.js", &mut host)
+        .config()
+        .unwrap_or(ConfigVal::Null);
+    let mut host = MemFlow { modules, depth: 4 };
+    let flow = module_exports(src.as_bytes(), Dialect::JS, "/r/jest.config.js", &mut host)
+        .expect("value-flow engine evaluates the module");
+    let got = flow.config().unwrap_or(ConfigVal::Null);
+    assert_eq!(
+        canon(&expected),
+        canon(&got),
+        "config and value-flow disagree for:\n{src}"
+    );
+}
+
+#[test]
+fn synthetic_module_cases_match_eval_config() {
+    assert_module_matches("export const testEnvironment = 'node';", &[]);
+    assert_module_matches(
+        "module.exports = require('next/jest')({})(() => ({ testEnvironment: 'jsdom' }));",
+        &[],
+    );
+    assert_module_matches(
+        "module.exports = { testEnvironment: 'node' };\nfunction unused() { module.exports = { \
+         testEnvironment: 'jsdom' }; }",
+        &[],
+    );
+    assert_module_matches(
+        "const config = { testEnvironment: 'node' };\nexport { config as default };",
+        &[],
+    );
+    let base =
+        "export default { testEnvironment: 'base' };\nexport const testMatch = ['**/*.test.ts'];";
+    assert_module_matches(
+        "export { default } from './base.js';\nexport { testMatch as tests } from './base.js';",
+        &[("./base.js", base)],
+    );
+    assert_module_matches("exports.setup = () => ({ enabled: true });", &[]);
+    assert_module_matches(
+        "module.exports = { value: \"abc\".replace(\"b\", \"$'\") };",
+        &[],
+    );
+    assert_module_matches(
+        "const exports = {};\nexports.testEnvironment = 'jsdom';",
+        &[],
+    );
+    assert_module_matches(
+        "module.exports = require('next/jest')({})({ transform: process.env.CI ? { x: 'a' } : { \
+         x: 'b' } });",
+        &[],
+    );
+}

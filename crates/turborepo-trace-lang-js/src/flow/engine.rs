@@ -227,8 +227,20 @@ impl<'a, 's> Engine<'a, 's> {
     }
 
     /// Calls the file's function `f` with no arguments as a site of its own.
+    #[cfg(test)]
     pub(super) fn call_fn_noargs(&mut self, f: FnRef<'a>) -> V<'a> {
         self.site_inline(f, &Args::of(Vec::new()))
+    }
+
+    /// The value of the binding `sym` as a site of its own (configuration
+    /// module exports that are bindings).
+    #[cfg(test)]
+    pub(super) fn symbol_site(&mut self, sym: SymbolId) -> V<'a> {
+        self.begin();
+        let budget = self.site_steps;
+        let v = self.symbol(sym);
+        self.end(budget);
+        v
     }
 
     /// Charges whole-file mutation-fact or reference-scan work.
@@ -2304,11 +2316,11 @@ impl<'a, 's> Engine<'a, 's> {
     }
 
     /// `nextJest(custom)` resolves a custom function config with no arguments.
-    fn exported_value(&mut self, v: V<'a>, _span: Span) -> V<'a> {
+    fn exported_value(&mut self, v: V<'a>, span: Span) -> V<'a> {
         let mut out = Vec::new();
         for l in v.into_leaves() {
             out.push(match l {
-                V::Func(f) => self.call_fn_noargs(f),
+                V::Func(f) => self.inline(f, &Args::of(Vec::new()), span),
                 other => other,
             });
         }
@@ -2316,6 +2328,44 @@ impl<'a, 's> Engine<'a, 's> {
     }
 
     fn spread_object_value(&mut self, target: &mut ObjV<'a>, v: V<'a>, _span: Span) {
+        if let V::Alts(vs) = &v {
+            let mut keys: Vec<String> = Vec::new();
+            for branch in vs.iter() {
+                if let V::Object(src) = branch {
+                    for (k, _) in &src.props {
+                        if !keys.iter().any(|x| x == &**k) {
+                            keys.push(k.to_string());
+                        }
+                    }
+                }
+            }
+            for key in keys {
+                let cur = target.get(&key).cloned().unwrap_or(V::Void);
+                let vals: Vec<V<'a>> = vs
+                    .iter()
+                    .map(|branch| match branch {
+                        V::Object(src) => src.get(&key).cloned().unwrap_or_else(|| cur.clone()),
+                        _ => cur.clone(),
+                    })
+                    .collect();
+                target.set(&key, join(vals), false);
+            }
+            for branch in vs.iter() {
+                match branch {
+                    V::Object(src) => {
+                        if let Some(op) = &src.open {
+                            target.widen(op.clone());
+                        }
+                    }
+                    V::Js(JsVal::Unknown(r)) => {
+                        target.widen(V::Js(JsVal::Unknown(r.clone())));
+                    }
+                    V::Import(i) => target.widen(V::Import(i.clone())),
+                    _ => {}
+                }
+            }
+            return;
+        }
         for l in v.into_leaves() {
             match l {
                 V::Object(src) => {
@@ -3173,16 +3223,14 @@ impl<'a, 's> Engine<'a, 's> {
                         }
                         if let Some((from, all)) = parse_pattern(pat, name == "replaceAll")
                             && !from.is_empty()
+                            && let Some(with) = crate::extract::config::replacement_text(&from, &to)
+                            && replacement_fits(&s, &from, &with, all)
                         {
-                            let with = crate::extract::config::replacement_text(&from, &to)
-                                .unwrap_or_else(|| to.clone());
-                            if replacement_fits(&s, &from, &to, all) {
-                                return V::str(if all {
-                                    s.replace(&from, &with)
-                                } else {
-                                    s.replacen(&from, &with, 1)
-                                });
-                            }
+                            return V::str(if all {
+                                s.replace(&from, &with)
+                            } else {
+                                s.replacen(&from, &with, 1)
+                            });
                         }
                         self.derived(&j, span)
                     }
