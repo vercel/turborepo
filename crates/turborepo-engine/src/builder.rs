@@ -14,6 +14,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
+use rustc_hash::{FxHashMap, FxHashSet};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 use turborepo_errors::Spanned;
 use turborepo_graph_utils as graph;
@@ -23,7 +24,7 @@ use turborepo_repository::{
     toolchain::{TaskIOEnvironment, ToolchainId},
 };
 use turborepo_task_id::{TaskId, TaskName};
-use turborepo_turbo_json::{FutureFlags, TurboJson, Validator};
+use turborepo_turbo_json::{FutureFlags, Validator};
 use turborepo_types::TaskDefinition;
 
 use crate::{
@@ -289,11 +290,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             .turbo_json_loader
             .take()
             .ok_or(BuilderError::MissingTurboJsonLoader)?;
-        let mut missing_tasks: HashMap<&TaskName<'_>, Spanned<()>> =
-            HashMap::from_iter(self.tasks.iter().map(|spanned| spanned.as_ref().split()));
+        let mut missing_tasks: FxHashMap<&TaskName<'_>, Spanned<()>> =
+            FxHashMap::from_iter(self.tasks.iter().map(|spanned| spanned.as_ref().split()));
         let mut traversal_queue = VecDeque::with_capacity(1);
         let tasks: Vec<Spanned<TaskName<'static>>> = if self.add_all_tasks {
-            let mut tasks_set = HashSet::new();
+            let mut tasks_set = FxHashSet::default();
 
             // Collect tasks from root and its extends chain
             let root_tasks = TaskInheritanceResolver::new(turbo_json_loader)
@@ -319,7 +320,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                             .map(|task| TaskName::from(task.name().to_string()))
                             .collect()
                     } else {
-                        HashSet::new()
+                        FxHashSet::default()
                     };
                 let workspace_tasks = TaskInheritanceResolver::new(turbo_json_loader)
                     .with_graph(package_graph)
@@ -446,7 +447,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         }
 
         if !missing_tasks.is_empty() {
-            let missing_pkgs: HashMap<_, _> = missing_tasks
+            let missing_pkgs: FxHashMap<_, _> = missing_tasks
                 .keys()
                 .filter_map(|task| {
                     let pkg = task.package()?;
@@ -484,14 +485,15 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let allowed_tasks = self.allowed_tasks();
 
         let traversal_span = tracing::info_span!("engine_traversal").entered();
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default();
         let mut engine: Engine<Building, TaskDefinition> = Engine::default();
         // Entry points are a floor for the final task count; doubling covers
         // dependency tasks in the common case so the maps allocate once.
         engine.reserve(traversal_queue.len() * 2);
-        let mut turbo_json_chain_cache: HashMap<PackageName, Vec<&TurboJson>> = HashMap::new();
-        let mut task_def_memo: HashMap<definitions::TaskDefMemoKey, TaskDefinition> =
-            HashMap::new();
+        let mut turbo_json_chain_cache: FxHashMap<PackageName, definitions::PackageFacts<'a>> =
+            FxHashMap::default();
+        let mut task_def_memo: FxHashMap<definitions::TaskDefMemoKey, TaskDefinition> =
+            FxHashMap::default();
 
         while let Some(task_id) = traversal_queue.pop_front() {
             // A dependency edge reached an inventory-only scope: its native
@@ -602,12 +604,12 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .task_dependencies
                 .iter()
                 .map(|spanned| spanned.as_ref().split())
-                .collect::<HashMap<_, _>>();
+                .collect::<FxHashMap<_, _>>();
             let topo_deps = task_definition
                 .topological_dependencies
                 .iter()
                 .map(|spanned| spanned.as_ref().split())
-                .collect::<HashMap<_, _>>();
+                .collect::<FxHashMap<_, _>>();
 
             // Don't ask why, but for some reason we refer to the source as "to"
             // and the target node as "from"
@@ -758,12 +760,20 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
     /// Returns the path from a task's package directory to the repo root
     pub fn path_to_root(&self, task_id: &TaskId) -> Result<RelativeUnixPathBuf, BuilderError> {
-        let package_name = PackageName::from(task_id.package());
+        self.path_to_root_for_package(&PackageName::from(task_id.package()))
+    }
+
+    /// Returns the path from a package directory to the repo root. The path
+    /// depends on the package alone, so every task in the package shares it.
+    fn path_to_root_for_package(
+        &self,
+        package_name: &PackageName,
+    ) -> Result<RelativeUnixPathBuf, BuilderError> {
         let pkg_path = self
             .package_graph
-            .package_dir(&package_name)
+            .package_dir(package_name)
             .ok_or_else(|| BuilderError::MissingPackageJson {
-                workspace: package_name,
+                workspace: package_name.clone(),
             })?;
         Ok(AnchoredSystemPathBuf::relative_path_between(
             &self.repo_root.resolve(pkg_path),

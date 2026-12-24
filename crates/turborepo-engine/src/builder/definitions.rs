@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use miette::{NamedSource, SourceSpan};
+use rustc_hash::FxHashMap;
+use turbopath::RelativeUnixPathBuf;
 use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
@@ -267,7 +269,41 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         Ok(TaskDefinitionResult::not_found())
     }
+}
 
+/// Per-package facts that every task in the package shares.
+///
+/// The turbo.json chain, the path back to the repository root, and the
+/// package's task selectors depend on the package alone. Resolving them per
+/// task instead of per package walks the package directory back to the root
+/// once for every task in the package, which on a 1,200-package repository is
+/// three times the work for the same answer.
+pub(super) struct PackageFacts<'b> {
+    chain: Vec<&'b TurboJson>,
+    path_to_root: RelativeUnixPathBuf,
+    /// `(bare name, toolchain-qualified name)` for a package the toolchain
+    /// knows by a different name than the graph does.
+    selectors: Option<(String, String)>,
+}
+
+impl<'b> PackageFacts<'b> {
+    fn resolve<'a, L: TurboJsonLoader>(
+        builder: &EngineBuilder<'a, L>,
+        turbo_json_loader: &'b L,
+        package_name: &PackageName,
+    ) -> Result<Self, BuilderError> {
+        Ok(Self {
+            chain: builder.turbo_json_chain(turbo_json_loader, package_name)?,
+            path_to_root: builder.path_to_root_for_package(package_name)?,
+            selectors: builder
+                .package_graph
+                .package_selectors(package_name)
+                .map(|(bare, qualified)| (bare.to_owned(), qualified)),
+        })
+    }
+}
+
+impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// Resolves the merged `TaskDefinition` for a task, caching the turbo.json
     /// chain per package. The chain only depends on the package name (not the
     /// task), so multiple tasks in the same package share the cached chain.
@@ -276,20 +312,24 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         turbo_json_loader: &'b L,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
-        chain_cache: &mut HashMap<PackageName, Vec<&'b TurboJson>>,
-        def_memo: &mut HashMap<TaskDefMemoKey, TaskDefinition>,
+        chain_cache: &mut FxHashMap<PackageName, PackageFacts<'b>>,
+        def_memo: &mut FxHashMap<TaskDefMemoKey, TaskDefinition>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_name = PackageName::from(task_id.package());
-        let turbo_json_chain = match chain_cache.get(&package_name) {
-            Some(cached) => cached.clone(),
-            None => {
-                let chain = self.turbo_json_chain(turbo_json_loader, &package_name)?;
-                chain_cache.insert(package_name.clone(), chain.clone());
-                chain
+        let facts = match chain_cache.entry(package_name.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let facts = PackageFacts::resolve(self, turbo_json_loader, entry.key())?;
+                entry.insert(facts)
             }
         };
+        let turbo_json_chain = facts.chain.clone();
+        let path_to_root = facts.path_to_root.clone();
+        let selectors = facts
+            .selectors
+            .as_ref()
+            .map(|(bare, qualified)| (bare.as_str(), qualified.clone()));
 
-        let path_to_root = self.path_to_root(task_id.as_inner())?;
         let package_context = self.package_graph.package_task_context(&package_name);
         // Whether the package's toolchain defines a command for this task.
         // Tasks without one are phantom/transit tasks (they exist solely for
@@ -304,7 +344,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let mut native_execution = native_task
             .map(|task| task.execution().clone())
             .unwrap_or(NativeTaskExecution::None);
-        let selectors = self.package_graph.package_selectors(&package_name);
         let keys = TaskKeys::new(task_id, selectors.as_ref());
         let excluded = turbo_json_chain
             .iter()
