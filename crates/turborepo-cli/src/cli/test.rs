@@ -3080,3 +3080,23 @@ fn the_config_word_asks_for_configuration_only_when_the_run_configures() {
         );
     }
 }
+
+#[test]
+fn a_forwarded_switch_keeps_its_value() {
+    for (words, forwarded) in [
+        (vec!["test", "--", "--color=always"], vec!["--color=always"]),
+        (vec!["test", "--", "--color=true"], vec!["--color=true"]),
+        (
+            vec!["run", "test", "--", "--skip-infer=true"],
+            vec!["--skip-infer=true"],
+        ),
+        (
+            vec!["test", "--", "--parallel", "--no-daemon=true"],
+            vec!["--parallel", "--no-daemon=true"],
+        ),
+    ] {
+        let args = parse_args(["turbo"].into_iter().chain(words.iter().copied())).unwrap();
+        let execution_args = args.execution_args().expect("run arguments");
+        assert_eq!(execution_args.pass_through_args, forwarded, "{words:?}");
+    }
+}

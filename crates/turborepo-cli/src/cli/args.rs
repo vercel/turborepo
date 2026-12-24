@@ -923,11 +923,11 @@ impl Args {
         }
         Self::normalize_leading_run_flags(&mut words);
         Self::reject_duplicate_scalar_flags(&words)?;
-        // Arguments after `turbo exec --` belong to the program, even when
-        // they look like turbo switches.
+        // Arguments after `--` belong to the tasks, or to the program under
+        // `turbo exec`, even when they look like turbo switches.
         let turbo_words = words
             .iter()
-            .position(|word| is_exec && word == "--")
+            .position(|word| word == "--")
             .unwrap_or(words.len());
         let switches = flag_names::switches(flag_names::root());
         for word in &words[..turbo_words] {
@@ -946,7 +946,7 @@ impl Args {
             // line above answers the global ones, which `turbo setup` also takes.
             let setup_switches =
                 flag_names::switches(<SetupArgs as usage::spec::CommandArgs>::META);
-            for word in &words {
+            for word in &words[..turbo_words] {
                 if let Some(switch) = flag_names::switch_with_value(&setup_switches, word) {
                     return Err(ParseError::UnexpectedSwitchValue {
                         switch: format!("--{switch}"),
