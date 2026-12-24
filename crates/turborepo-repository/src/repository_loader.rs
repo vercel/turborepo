@@ -6,15 +6,72 @@ use std::{
 };
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_lockfiles::Lockfile;
 
 use crate::{
     bootstrap::{
         ContributorPlan, Registry, RepositoryBootstrap, RootObservation, RootObservationError,
     },
-    package_graph::{self, PackageGraphBuilder},
+    discovery::{CachingPackageDiscovery, LocalPackageDiscovery, LocalPackageDiscoveryBuilder},
+    package_graph::{self, LazyPackageGraph, PackageGraph, PackageGraphBuilder},
     package_json::PackageJson,
+    package_manager::PackageManager,
+    repo_files::RepoFiles,
     toolchain::{ProbeEnv, ToolchainId},
 };
+
+/// Settings for building a package graph from a root observation.
+#[derive(Default)]
+pub struct LoadOptions {
+    repo_files: RepoFiles,
+    single_package: bool,
+    allow_no_package_manager: bool,
+    skip_external_dependencies: bool,
+    prefetch_contributors: bool,
+    package_manager: Option<PackageManager>,
+    lockfile: Option<Box<dyn Lockfile>>,
+}
+
+impl LoadOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files;
+        self
+    }
+
+    pub fn with_single_package_mode(mut self, single_package: bool) -> Self {
+        self.single_package = single_package;
+        self
+    }
+
+    pub fn with_allow_no_package_manager(mut self, allow_no_package_manager: bool) -> Self {
+        self.allow_no_package_manager = allow_no_package_manager;
+        self
+    }
+
+    pub fn without_external_dependencies(mut self) -> Self {
+        self.skip_external_dependencies = true;
+        self
+    }
+
+    pub fn with_contributor_prefetch(mut self, prefetch_contributors: bool) -> Self {
+        self.prefetch_contributors = prefetch_contributors;
+        self
+    }
+
+    pub fn with_package_manager(mut self, package_manager: PackageManager) -> Self {
+        self.package_manager = Some(package_manager);
+        self
+    }
+
+    pub fn with_lockfile(mut self, lockfile: Box<dyn Lockfile>) -> Self {
+        self.lockfile = Some(lockfile);
+        self
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct RepositoryLoader {
@@ -132,6 +189,74 @@ impl RepositoryLoader {
             Some(plan) => builder.with_bootstrap_plan(plan),
             None => builder.with_bootstrap_registry(&self.registry),
         }
+    }
+
+    /// Build a full package graph from a previously observed root.
+    #[allow(
+        clippy::result_large_err,
+        reason = "preserve the repository's typed package graph diagnostics"
+    )]
+    pub async fn load(
+        &self,
+        observation: RootObservation,
+        options: LoadOptions,
+    ) -> Result<PackageGraph, package_graph::Error> {
+        let (root_package_json, plan) = observation.into_graph_parts()?;
+        self.builder_from_plan(&plan, root_package_json, options)
+            .build()
+            .await
+    }
+
+    /// Build a package graph from inventory-only native observations, retaining
+    /// the plan for later authoritative loading.
+    #[allow(
+        clippy::result_large_err,
+        reason = "preserve the repository's typed package graph diagnostics"
+    )]
+    pub async fn load_lazy(
+        &self,
+        observation: RootObservation,
+        options: LoadOptions,
+    ) -> Result<
+        LazyPackageGraph<CachingPackageDiscovery<LocalPackageDiscovery>>,
+        package_graph::Error,
+    > {
+        let (root_package_json, plan) = observation.into_graph_parts()?;
+        self.builder_from_plan(&plan, root_package_json, options)
+            .build_lazy()
+            .await
+    }
+
+    fn builder_from_plan<'a>(
+        &self,
+        plan: &'a ContributorPlan,
+        root_package_json: Option<PackageJson>,
+        options: LoadOptions,
+    ) -> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
+        let LoadOptions {
+            repo_files,
+            single_package,
+            allow_no_package_manager,
+            skip_external_dependencies,
+            prefetch_contributors,
+            package_manager,
+            lockfile,
+        } = options;
+        let mut builder = PackageGraphBuilder::new_optional(plan.root(), root_package_json)
+            .with_repo_files(repo_files)
+            .with_allow_no_package_manager(allow_no_package_manager)
+            .with_single_package_mode(single_package);
+        if let Some(package_manager) = package_manager {
+            builder = builder.with_package_manager(package_manager);
+        }
+        if let Some(lockfile) = lockfile {
+            builder = builder.with_lockfile(Some(lockfile));
+        }
+        if skip_external_dependencies {
+            builder = builder.without_external_dependencies();
+        }
+        self.configure_with_plan(builder, plan)
+            .with_contributor_prefetch(prefetch_contributors)
     }
 }
 
@@ -318,6 +443,66 @@ mod tests {
                 all_native_features().load_root_package_json(root),
                 Err(package_graph::Error::PackageJson(_))
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn load_and_load_lazy_share_javascript_membership_and_edges() {
+        use std::collections::BTreeSet;
+
+        use crate::package_graph::{PackageName, PackageNode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+        for (name, dependency) in [("shared", ""), ("web", r#","dependencies":{"shared":"*"}"#)] {
+            let dir = root.join_components(&["packages", name]);
+            dir.create_dir_all().unwrap();
+            dir.join_component("package.json")
+                .create_with_contents(format!(
+                    r#"{{"name":"{name}","version":"0.0.0"{dependency}}}"#
+                ))
+                .unwrap();
+        }
+        root.join_component("package-lock.json")
+            .create_with_contents(
+                r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["packages/*"]},"packages/shared":{"name":"shared","version":"0.0.0"},"packages/web":{"name":"web","version":"0.0.0"},"node_modules/shared":{"resolved":"packages/shared","link":true}}}"#,
+            )
+            .unwrap();
+
+        let loader = RepositoryLoader::new(&FutureFlags::default());
+        let full = loader
+            .load(loader.observe_root(root).unwrap(), LoadOptions::new())
+            .await
+            .unwrap();
+        let lazy = loader
+            .load_lazy(loader.observe_root(root).unwrap(), LoadOptions::new())
+            .await
+            .unwrap();
+
+        for graph in [&full, lazy.graph()] {
+            let members: BTreeSet<String> = graph
+                .package_task_contexts()
+                .map(|context| context.package().as_str().to_string())
+                .collect();
+            assert_eq!(
+                members,
+                BTreeSet::from(["//".to_string(), "shared".to_string(), "web".to_string(),])
+            );
+            let dependencies: BTreeSet<String> = graph
+                .immediate_dependencies(&PackageNode::Workspace(PackageName::from("web")))
+                .unwrap()
+                .into_iter()
+                .filter_map(|node| match node {
+                    PackageNode::Workspace(package) => Some(package.as_str().to_string()),
+                    PackageNode::Root => None,
+                })
+                .collect();
+            assert_eq!(dependencies, BTreeSet::from(["shared".to_string()]));
         }
     }
 

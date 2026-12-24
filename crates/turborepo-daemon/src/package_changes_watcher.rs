@@ -4,12 +4,13 @@ use tokio::{
     sync::{broadcast, watch},
     task::JoinHandle,
 };
+use turborepo_config::{CONFIG_FILE, resolve_turbo_config_path};
 use turborepo_filewatch::WatchScope;
 use turborepo_repository::{
-    bootstrap::Registry,
     package_graph::{PackageGraph, RepositoryDiscoverySnapshot},
-    package_json::PackageJson,
+    repository_loader::{LoadOptions, RepositoryLoader},
 };
+use turborepo_turbo_json::{RootConfig, TurboJson};
 
 use crate::{
     PackageChangeEvent, PackageChangesWatcher, PackageChangesWatcherArgs, RepositoryDiscoveryError,
@@ -59,20 +60,58 @@ impl RediscoveringPackageChangesWatcher {
 async fn repository_discovery_snapshot(
     args: &PackageChangesWatcherArgs,
 ) -> Option<RepositoryDiscoverySnapshot> {
-    let package_json_path = args.repo_root.join_component("package.json");
-    let registry = Registry::from_root_manifests(&args.repo_root);
-    let root_package_json = PackageJson::load(&package_json_path).ok();
-    if root_package_json.is_none() && registry.is_empty() {
-        return None;
-    }
+    repository_graph(
+        &args.repo_root,
+        args.custom_turbo_json_path.as_ref(),
+        args.allow_no_package_manager,
+    )
+    .await
+    .map(|graph| graph.repository_discovery_snapshot())
+}
 
-    PackageGraph::builder_optional(&args.repo_root, root_package_json)
-        .with_allow_no_package_manager(args.allow_no_package_manager)
-        .with_bootstrap_registry(&registry)
-        .build()
+async fn repository_graph(
+    repo_root: &turbopath::AbsoluteSystemPath,
+    custom_turbo_json_path: Option<&turbopath::AbsoluteSystemPathBuf>,
+    allow_no_package_manager: bool,
+) -> Option<PackageGraph> {
+    let config_path = match custom_turbo_json_path {
+        Some(path) => path.clone(),
+        None => resolve_turbo_config_path(repo_root)
+            .unwrap_or_else(|_| repo_root.join_component(CONFIG_FILE)),
+    };
+    let root_config = match RootConfig::read(repo_root, &config_path) {
+        Ok(Some(root)) => match TurboJson::try_from(&root) {
+            Ok(_) => Some(root),
+            Err(error) => {
+                tracing::debug!(?error, "root turbo config unavailable to daemon discovery");
+                return None;
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!(?error, "root turbo config unavailable to daemon discovery");
+            return None;
+        }
+    };
+    let future_flags = root_config
+        .as_ref()
+        .map(RootConfig::future_flags)
+        .unwrap_or_default();
+    let graph_features = RepositoryLoader::new(&future_flags);
+    let observation = match graph_features.observe_root(repo_root) {
+        Ok(observation) => observation,
+        Err(error) => {
+            tracing::debug!(?error, "root packages unavailable to daemon discovery");
+            return None;
+        }
+    };
+    graph_features
+        .load(
+            observation,
+            LoadOptions::new().with_allow_no_package_manager(allow_no_package_manager),
+        )
         .await
         .ok()
-        .map(|graph| graph.repository_discovery_snapshot())
 }
 
 fn should_rediscover(path: &Path) -> bool {
@@ -110,7 +149,11 @@ impl PackageChangesWatcher for RediscoveringPackageChangesWatcher {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{collections::BTreeSet, path::Path};
+
+    use turbopath::AbsoluteSystemPathBuf;
+
+    use super::*;
 
     #[test]
     fn ignores_daemon_and_git_files() {
@@ -121,5 +164,83 @@ mod tests {
         assert!(super::should_rediscover(Path::new(
             "repo/apps/web/package.json"
         )));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_packages_require_enabled_future_flags() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::new(temp.path().to_string_lossy().to_string())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        write(
+            &root,
+            "package.json",
+            r#"{"name":"root","packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+        );
+        write(&root, "package-lock.json", r#"{"lockfileVersion":3}"#);
+        write(&root, "packages/web/package.json", r#"{"name":"web"}"#);
+        write(
+            &root,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \
+             \"2\"\n\n[workspace.metadata]\nname = \"native\"\n",
+        );
+        write(
+            &root,
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"native-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "crates/app/src/lib.rs", "");
+        write(
+            &root,
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"native-app\"\nversion = \"0.1.0\"\n",
+        );
+
+        let packages = |graph: PackageGraph| -> BTreeSet<String> {
+            graph
+                .package_task_contexts()
+                .map(|context| context.package().as_str().to_string())
+                .collect()
+        };
+
+        let disabled = super::repository_graph(&root, None, false)
+            .await
+            .expect("JavaScript repository still loads without the Cargo flag");
+        let disabled = packages(disabled);
+        assert!(
+            disabled.contains("web"),
+            "JavaScript member missing: {disabled:?}"
+        );
+        assert!(
+            !disabled.contains("native-app") && !disabled.contains("native"),
+            "Cargo packages require the flag: {disabled:?}"
+        );
+
+        write(
+            &root,
+            "turbo.json",
+            r#"{"futureFlags":{"experimentalCargoWorkspaces":true}}"#,
+        );
+        let enabled = super::repository_graph(&root, None, false)
+            .await
+            .expect("enabled Cargo workspace loads");
+        let enabled = packages(enabled);
+        assert!(
+            enabled.contains("web"),
+            "JavaScript member missing: {enabled:?}"
+        );
+        assert!(
+            enabled.contains("native-app") && enabled.contains("native"),
+            "enabled Cargo workspace must include its packages: {enabled:?}"
+        );
+    }
+
+    fn write(root: &turbopath::AbsoluteSystemPath, path: &str, contents: &str) {
+        let path = root.join_components(&path.split('/').collect::<Vec<_>>());
+        path.ensure_dir()
+            .and_then(|()| path.create_with_contents(contents))
+            .unwrap();
     }
 }
