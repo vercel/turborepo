@@ -22,6 +22,21 @@ pub struct GitRange {
     pub merge_base: bool,
 }
 
+impl GitRange {
+    /// The change-set query `--affected` uses: uncommitted changes included,
+    /// diffed from the merge base of the base ref and head. Lockfile scoping
+    /// reads the same range, so both compare against the same base revision.
+    pub fn affected(from_ref: Option<&str>, to_ref: Option<&str>) -> Self {
+        Self {
+            from_ref: from_ref.map(str::to_owned),
+            to_ref: to_ref.map(str::to_owned),
+            include_uncommitted: true,
+            allow_unknown_objects: true,
+            merge_base: true,
+        }
+    }
+}
+
 /// A parsed target selector from a filter string.
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct TargetSelector {
@@ -338,6 +353,29 @@ mod test {
     use turbopath::AnchoredSystemPathBuf;
 
     use super::{GitRange, TargetSelector};
+
+    #[test]
+    fn affected_range_includes_uncommitted_changes_from_merge_base() {
+        assert_eq!(
+            GitRange::affected(Some("main"), Some("HEAD")),
+            GitRange {
+                from_ref: Some("main".to_string()),
+                to_ref: Some("HEAD".to_string()),
+                include_uncommitted: true,
+                allow_unknown_objects: true,
+                merge_base: true,
+            }
+        );
+        assert_eq!(
+            GitRange::affected(None, None),
+            GitRange {
+                include_uncommitted: true,
+                allow_unknown_objects: true,
+                merge_base: true,
+                ..Default::default()
+            }
+        );
+    }
 
     #[test]
     fn quoted_tag_labels_round_trip_without_interpreting_contents() {

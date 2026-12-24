@@ -212,19 +212,6 @@ struct SelectionModes {
 type RemoteCachePreflight =
     tokio::task::JoinHandle<turborepo_api_client::Result<CachingStatusResponse>>;
 
-/// The change-set query `--affected` uses: uncommitted changes included, diffed
-/// from the merge base of the base ref and head. Lockfile scoping reads the
-/// same range, so both compare against the same base revision.
-fn affected_git_range(from_ref: Option<&str>, to_ref: Option<&str>) -> GitRange {
-    GitRange {
-        from_ref: from_ref.map(str::to_owned),
-        to_ref: to_ref.map(str::to_owned),
-        include_uncommitted: true,
-        allow_unknown_objects: true,
-        merge_base: true,
-    }
-}
-
 pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     detector: &D,
     repo_root: &AbsoluteSystemPath,
@@ -234,15 +221,8 @@ pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
     Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
     turborepo_scm::Error,
 > {
-    let range = affected_git_range(from_ref, to_ref);
-    detector.task_input_changes(
-        repo_root,
-        range.from_ref.as_deref(),
-        range.to_ref.as_deref(),
-        range.include_uncommitted,
-        range.allow_unknown_objects,
-        range.merge_base,
-    )
+    let range = GitRange::affected(from_ref, to_ref);
+    detector.task_input_changes(repo_root, &range)
 }
 
 trait CacheStatusProbe: Send + Sync + 'static {
@@ -2593,6 +2573,7 @@ impl RunBuilder {
             .affected_range
             .as_ref()
             .ok_or(Error::MissingAffectedRange)?;
+        let range = GitRange::affected(from_ref.as_deref(), to_ref.as_deref());
         let maybe_changed_files = changed_files_for_affected_range(
             change_detector,
             &self.repo_root,
@@ -2613,7 +2594,7 @@ impl RunBuilder {
                         change_detector.lockfile_contents(
                             &self.repo_root,
                             pkg_dep_graph,
-                            &affected_git_range(from_ref.as_deref(), to_ref.as_deref()),
+                            &range,
                             &changed_files.files,
                         )
                     },
@@ -3631,7 +3612,7 @@ mod origins_match_tests {
         assert!(context.turbo_json_loader.load(&PackageName::Root).is_ok());
     }
 
-    type ChangeCall = (Option<String>, Option<String>, bool, bool, bool);
+    type ChangeCall = GitRange;
 
     #[derive(Clone)]
     struct FixedPackageChanges {
@@ -3641,19 +3622,9 @@ mod origins_match_tests {
     impl GitChangeDetector for FixedPackageChanges {
         fn changed_packages(
             &self,
-            from_ref: Option<&str>,
-            to_ref: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-            self.calls.lock().unwrap().push((
-                from_ref.map(str::to_string),
-                to_ref.map(str::to_string),
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            ));
+            self.calls.lock().unwrap().push(range.clone());
             Ok(HashMap::from([(
                 PackageName::from("lib"),
                 PackageInclusionReason::FileChanged {
@@ -3754,7 +3725,7 @@ mod origins_match_tests {
         assert_eq!(mode, FilterMode::ExplicitSelection);
         assert!(packages.contains_key(&PackageName::from("lib")));
         assert!(packages.contains_key(&PackageName::from("app")));
-        assert_eq!(*calls.lock().unwrap(), [(None, None, true, true, true)]);
+        assert_eq!(*calls.lock().unwrap(), [GitRange::affected(None, None)]);
     }
 
     #[test]
@@ -3778,7 +3749,7 @@ mod origins_match_tests {
 
         assert_eq!(mode, FilterMode::ExplicitSelection);
         assert_eq!(names(packages.into_keys().collect()), ["app"]);
-        assert_eq!(*calls.lock().unwrap(), [(None, None, true, true, true)]);
+        assert_eq!(*calls.lock().unwrap(), [GitRange::affected(None, None)]);
     }
 
     #[test]
@@ -3871,46 +3842,25 @@ mod origins_match_tests {
         fn changed_files(
             &self,
             _turbo_root: &AbsoluteSystemPath,
-            from_ref: Option<&str>,
-            to_ref: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<
             Result<HashSet<AnchoredSystemPathBuf>, turborepo_scm::git::InvalidRange>,
             turborepo_scm::Error,
         > {
-            self.calls.lock().unwrap().push((
-                from_ref.map(str::to_string),
-                to_ref.map(str::to_string),
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            ));
+            self.calls.lock().unwrap().push(range.clone());
             Ok(Ok(self.files.clone()))
         }
 
         fn task_input_changes(
             &self,
             root: &AbsoluteSystemPath,
-            from: Option<&str>,
-            to: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<
             Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
             turborepo_scm::Error,
         > {
-            self.changed_files(
-                root,
-                from,
-                to,
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            )
-            .map(|files| files.map(turborepo_types::TaskInputChanges::from_tracked))
+            self.changed_files(root, range)
+                .map(|files| files.map(turborepo_types::TaskInputChanges::from_tracked))
         }
     }
 
@@ -3939,13 +3889,7 @@ mod origins_match_tests {
         );
         assert_eq!(
             *calls.lock().unwrap(),
-            [(
-                Some("main".to_string()),
-                Some("HEAD".to_string()),
-                true,
-                true,
-                true
-            )]
+            [GitRange::affected(Some("main"), Some("HEAD"))]
         );
     }
 
@@ -4032,7 +3976,7 @@ mod origins_match_tests {
             selected_packages.unwrap(),
             HashSet::from([PackageName::from("app"), PackageName::from("lib")])
         );
-        assert_eq!(*calls.lock().unwrap(), [(None, None, true, true, true)]);
+        assert_eq!(*calls.lock().unwrap(), [GitRange::affected(None, None)]);
     }
 
     #[test]

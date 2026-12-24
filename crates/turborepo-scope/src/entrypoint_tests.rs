@@ -20,9 +20,9 @@ use turborepo_repository::{
 };
 use turborepo_types::{FilterMode, ScopeOpts};
 
-use crate::{GitChangeDetector, ResolutionError, resolve_packages_with_change_detector};
+use crate::{GitChangeDetector, GitRange, ResolutionError, resolve_packages_with_change_detector};
 
-type Call = (Option<String>, Option<String>, bool, bool, bool);
+type Call = GitRange;
 
 struct RecordingDetector {
     calls: Arc<Mutex<Vec<Call>>>,
@@ -31,19 +31,9 @@ struct RecordingDetector {
 impl GitChangeDetector for RecordingDetector {
     fn changed_packages(
         &self,
-        from: Option<&str>,
-        to: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.calls.lock().unwrap().push((
-            from.map(str::to_string),
-            to.map(str::to_string),
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        ));
+        self.calls.lock().unwrap().push(range.clone());
         Ok(HashMap::from([(
             PackageName::from("lib"),
             PackageInclusionReason::FileChanged {
@@ -138,13 +128,7 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
     );
     assert_eq!(
         *calls.lock().unwrap(),
-        [(
-            Some("base".to_string()),
-            Some("HEAD".to_string()),
-            true,
-            true,
-            true,
-        )]
+        [GitRange::affected(Some("base"), Some("HEAD"))]
     );
 
     let opts = ScopeOpts {
@@ -362,19 +346,9 @@ struct MatrixDetector {
 impl GitChangeDetector for MatrixDetector {
     fn changed_packages(
         &self,
-        from: Option<&str>,
-        to: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.calls.lock().unwrap().push((
-            from.map(str::to_string),
-            to.map(str::to_string),
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        ));
+        self.calls.lock().unwrap().push(range.clone());
         if self.fail {
             return Err(ResolutionError::Scm(turborepo_scm::Error::GitVersion(
                 "detector-failure".into(),
@@ -542,13 +516,7 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
     );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
-        [(
-            Some("missing-base".into()),
-            Some("HEAD".into()),
-            true,
-            true,
-            true,
-        )]
+        [GitRange::affected(Some("missing-base"), Some("HEAD"))]
     );
     calls.lock().unwrap().clear();
     let affected = ScopeOpts {
@@ -573,7 +541,13 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
         );
     }
     assert_eq!(calls.lock().unwrap().len(), 4);
-    assert!(calls.lock().unwrap().iter().all(|call| call.3));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| call.allow_unknown_objects)
+    );
     calls.lock().unwrap().clear();
     // Production maps a missing Git ref to all packages changed before this
     // boundary. Supply that detector result and check the filter still applies.

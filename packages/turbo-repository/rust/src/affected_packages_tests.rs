@@ -11,7 +11,7 @@ use std::path::Path;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::repo_files::RepoFiles;
 use turborepo_scm::SCM;
-use turborepo_scope::{GitChangeDetector, ScopeChangeDetector};
+use turborepo_scope::{GitChangeDetector, GitRange, ScopeChangeDetector};
 
 use crate::Workspace;
 
@@ -382,7 +382,13 @@ async fn resolution_files_select_their_owning_packages() {
     )
     .unwrap();
     let mut cli_selection: Vec<String> = detector
-        .changed_packages(Some("HEAD~1"), None, false, false, false)
+        .changed_packages(&GitRange {
+            from_ref: Some("HEAD~1".to_string()),
+            to_ref: None,
+            include_uncommitted: false,
+            allow_unknown_objects: false,
+            merge_base: false,
+        })
         .unwrap()
         .into_keys()
         .filter(|name| graph.is_real_package(name))
