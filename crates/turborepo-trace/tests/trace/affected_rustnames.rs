@@ -489,6 +489,31 @@ fn canonical_pattern_parent_selects_edits_to_the_actual_input() {
 }
 
 #[test]
+fn unit_test_names_do_not_reach_an_integration_test_linking_the_library() {
+    let r = repo();
+    let original = std::fs::read_to_string(r.root.join(REPORT)).unwrap();
+    r.write("shared/fixture.txt", "data");
+    let helper = r#"pub fn fixture() -> String {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shared/fixture.txt");
+        loader::load(&p)
+    }"#;
+    r.write(REPORT, &format!("{original}\n#[cfg(test)]\n{helper}"));
+    assert_eq!(r.affected("shared/fixture.txt"), [REPORT]);
+    r.write(REPORT, &format!("{original}\n{helper}"));
+    assert_eq!(r.affected("shared/fixture.txt"), [REPORT, RENDER]);
+
+    // A module's nearest Cargo.toml need not own the test that compiles it.
+    r.write("crates/loader/src/shared.rs", helper);
+    r.write(
+        REPORT,
+        &format!(
+            "{original}\n#[cfg(test)]\n#[path = \"../../loader/src/shared.rs\"] mod shared;\n"
+        ),
+    );
+    assert_eq!(r.affected("shared/fixture.txt"), [REPORT]);
+}
+
+#[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
     // The unit test passes `templates`, the integration test a directory below

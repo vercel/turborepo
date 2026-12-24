@@ -13,7 +13,7 @@
 //! (`turborepo_trace_core::names::TEST_TAG`; the Rust plugin does, for
 //! `#[cfg(test)]` items and test files). A package that depends on that package
 //! is built without the code, so those names are kept out of the index and
-//! added, per package, in a pass over that package's entries ([`apply`]). So
+//! added only for test targets that compile the code ([`apply`]). So
 //! are all the names of a Rust file that is a module only behind
 //! `#[cfg(test)]` ([`crate::rustnames::test_modules`]).
 //!
@@ -1241,13 +1241,33 @@ pub(crate) fn apply<V: GraphView>(
     if layer.scoped.is_empty() {
         return added;
     }
-    // The code that only a crate's own tests load: its names count for the
-    // entries of that crate (its Rust tests, and any `--tasks` entry that runs
-    // its Cargo tests), in a pass of their own with those names added.
-    let crates: Vec<(NodeId, String)> = entries
-        .iter()
-        .filter_map(|n| Some((n, crate::rustnames::crate_dir(g, n)?)))
-        .collect();
+    let mut scoped_added = 0;
+    let files: Vec<_> = layer.scoped.iter().flat_map(|(_, files)| files).collect();
+    // Group targets that compile the same test-only names. In particular an
+    // integration test links the library, but not its unit tests.
+    let mut groups = std::collections::BTreeMap::<Vec<usize>, Vec<NodeId>>::new();
+    for entry in entries.iter().filter(|&n| g.path(n).ends_with(".rs")) {
+        let modules = crate::rustnames::target_modules(engine, entry);
+        let visible: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| modules.contains(f.node).then_some(i))
+            .collect();
+        if !visible.is_empty() {
+            groups.entry(visible).or_default().push(entry);
+        }
+    }
+    for (visible, targets) in groups {
+        let targets = NodeSet::from_iter_in(g.node_count(), targets);
+        let mut index = layer.index.clone();
+        for i in visible {
+            add_names(&mut index, files[i], false, &|_| true);
+        }
+        let mut runtime = targets.clone();
+        runtime.intersect_with(runtime_entries);
+        scoped_added += merge(g, pass_with(&index, &targets, &runtime), report);
+    }
+    // A Cargo task still runs all of its package's test targets.
     const CARGO_TEST: &str = "cargo-test";
     let task_nodes: Vec<NodeId> = entries.iter().filter(|&n| g.task(n).is_some()).collect();
     let task_runs: Vec<(NodeId, crate::workflows::JobRuns)> = if task_nodes.is_empty() {
@@ -1262,17 +1282,7 @@ pub(crate) fn apply<V: GraphView>(
             })
             .collect()
     };
-    let mut scoped_added = 0;
     for (dir, files) in &layer.scoped {
-        let of_crate = |set: &NodeSet| {
-            NodeSet::from_iter_in(
-                g.node_count(),
-                crates
-                    .iter()
-                    .filter(|(n, d)| d == dir && set.contains(*n))
-                    .map(|(n, _)| *n),
-            )
-        };
         let tasks_of_crate = |set: &NodeSet| {
             NodeSet::from_iter_in(
                 g.node_count(),
@@ -1289,28 +1299,15 @@ pub(crate) fn apply<V: GraphView>(
                     .map(|(n, _)| *n),
             )
         };
-        let mine = of_crate(entries);
         let task_mine = tasks_of_crate(entries);
-        if mine.iter().next().is_none() && task_mine.iter().next().is_none() {
-            continue;
-        }
-        let mut index = layer.index.clone();
-        for f in files {
-            add_names(&mut index, f, false, &|_| true);
-        }
-        if mine.iter().next().is_some() {
-            scoped_added += merge(
-                g,
-                pass_with(&index, &mine, &of_crate(runtime_entries)),
-                report,
-            );
-        }
-        if task_mine.iter().next().is_some() {
+        if !task_mine.is_empty() {
+            let mut index = layer.index.clone();
             // `cargo test` runs each crate's tests in the crate's directory, even
             // when the task invoking cargo lives in another package (such as the
             // workspace root). Anchor the crate's test-only working-directory uses
             // at `dir` so task entries outside `dir` receive them too.
             for f in files {
+                add_names(&mut index, f, false, &|_| true);
                 if let Some(line) = f.cwd {
                     index.add_location(f.node, dir, line);
                 }

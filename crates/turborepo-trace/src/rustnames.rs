@@ -8,6 +8,26 @@
 use turborepo_trace_graph::{Engine, GraphView, NodeId, NodeSet, RefKind};
 use turborepo_trace_store::Graph;
 
+/// A test target compiles its own module tree with `cfg(test)`. A package
+/// dependency (including the same package's library) is compiled without it.
+pub(crate) fn target_modules<V: GraphView>(engine: &Engine<'_, V>, root: NodeId) -> NodeSet {
+    let mut modules = engine.empty();
+    modules.insert(root);
+    let mut pending = vec![root];
+    let edges = engine.forward();
+    while let Some(file) = pending.pop() {
+        let (targets, attrs) = edges.neighbors(file);
+        for (&target, attr) in targets.iter().zip(attrs) {
+            if matches!(attr.kind(), RefKind::Mod | RefKind::Embed)
+                && modules.insert(NodeId(target))
+            {
+                pending.push(NodeId(target));
+            }
+        }
+    }
+    modules
+}
+
 /// The Rust files that only a test build has: every declaration that makes
 /// one a module is behind `#[cfg(test)]` (`#[cfg(test)] mod tests;` and the
 /// modules such a file declares in turn). The file does not say so itself,
