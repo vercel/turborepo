@@ -24,7 +24,7 @@ use anyhow::Result;
 use serde::Serialize;
 use turborepo_trace_graph::{
     AffectedReport, Cause, Change, EntryResult, GraphView, NodeId, NodeSet, Origin,
-    UncertaintyKind, output,
+    UncertaintyKind, output, runtime_data_consumption,
 };
 use turborepo_trace_store::Graph;
 
@@ -278,11 +278,7 @@ impl Input<'_> {
                     Some(n) if own && n == e.entry => "the test itself",
                     _ if e.witness.iter().any(|&n| self.is_task(n)) => "task input",
                     Some(_) if !own => "resolution input",
-                    _ => match e
-                        .witness
-                        .get(1)
-                        .and_then(|&reader| self.edge(reader, first?))
-                    {
+                    _ => match self.edge(e, 1) {
                         Some((kind, _)) if kind.starts_with("fs_") || kind == "asset" => "asset",
                         _ => "import",
                     },
@@ -319,10 +315,24 @@ impl Input<'_> {
         }
     }
 
-    /// The reference of `reader` that leads to `target`: its kind and how it is
-    /// written.
-    fn edge(&self, reader: NodeId, target: NodeId) -> Option<(&'static str, String)> {
-        let e = self.dg.out_edges(reader).find(|e| e.to == Some(target))?;
+    /// The reference from step `i` to the preceding file in the witness.
+    fn edge(&self, result: &EntryResult, i: usize) -> Option<(&'static str, String)> {
+        let &target = result.witness.get(i.checked_sub(1)?)?;
+        let &reader = result.witness.get(i)?;
+        let mut edges = self.dg.out_edges(reader).filter(|e| e.to == Some(target));
+        let first = edges.next()?;
+        // Only a runtime read can bring a manifest's strings into the test.
+        // Resolution of an earlier import may also point at the same manifest.
+        let e = if i == 1
+            && matches!(result.cause, Some(Cause::Named { .. }))
+            && !runtime_data_consumption(first.attr)
+        {
+            edges
+                .find(|e| runtime_data_consumption(e.attr))
+                .unwrap_or(first)
+        } else {
+            first
+        };
         let spec = e.specifier.filter(|s| !s.is_empty());
         let spec = spec.map(|s| format!(" {s:?}")).unwrap_or_default();
         let line = match e.line {
@@ -384,10 +394,7 @@ impl Input<'_> {
         for (i, &n) in e.witness.iter().enumerate() {
             chain.push(Hop {
                 file: g.path(n).to_owned(),
-                via: i
-                    .checked_sub(1)
-                    .and_then(|p| self.edge(n, e.witness[p]))
-                    .map(|x| x.1),
+                via: self.edge(e, i).map(|x| x.1),
             });
         }
         // A site without a line of code (a record of a runner's configuration, of a
