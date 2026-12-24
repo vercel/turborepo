@@ -184,6 +184,20 @@ impl Opts {
         self.scm_head.as_deref()
     }
 
+    /// Return these options with single-package mode set to the mode discovery
+    /// resolved from the repository's execution scopes. A repository with
+    /// other scopes vetoes a requested single-package run, so the resolved
+    /// mode is a new value rather than a write to the requested option.
+    pub fn with_single_package(self, single_package: bool) -> Self {
+        Self {
+            run_opts: RunOpts {
+                single_package,
+                ..self.run_opts
+            },
+            ..self
+        }
+    }
+
     pub fn synthesize_command(&self) -> String {
         let mut cmd = format!("turbo run {}", self.run_opts.tasks.join(" "));
         for pattern in &self.scope_opts.filter_patterns {
@@ -919,6 +933,30 @@ mod test {
         .expect("resolve devtools options");
 
         assert!(opts.run_opts.single_package);
+    }
+
+    #[test]
+    fn with_single_package_returns_a_new_value() {
+        let tempdir = TempDir::new().expect("create temporary repository");
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).expect("absolute path");
+        let invocation = RunInvocation {
+            single_package: true,
+            tasks: vec!["build".to_string()],
+            ..Default::default()
+        };
+        let requested = Opts::new(
+            &repo_root,
+            &invocation,
+            ConfigurationOptions::default(),
+            Ambient::default(),
+        )
+        .expect("resolve requested options");
+
+        let resolved = requested.clone().with_single_package(false);
+
+        assert!(requested.run_opts.single_package);
+        assert!(!resolved.run_opts.single_package);
+        assert_eq!(resolved.run_opts.tasks, requested.run_opts.tasks);
     }
 
     #[test_case(TestCaseOpts{
