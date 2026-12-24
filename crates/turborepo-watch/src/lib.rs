@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use globwalk::PatternSet;
 use miette::{Diagnostic, SourceSpan};
 use thiserror::Error;
 use tokio::{
@@ -19,7 +20,9 @@ use turborepo_config::resolve_turbo_config_path;
 use turborepo_engine::TaskNode;
 use turborepo_filewatch::{
     FileSystemWatcher, PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
-    cookies::CookieWriter, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
+    cookies::CookieWriter,
+    globwatcher::{GlobSet, GlobWatcher},
+    hash_watcher::HashWatcher,
     package_watcher::PackageWatcher,
 };
 use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
@@ -98,12 +101,12 @@ impl OutputWatcher for InProcessOutputWatcher {
     fn get_changed_outputs(
         &self,
         hash: String,
-        output_globs: Vec<String>,
+        output_globs: PatternSet,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>> + Send>,
     > {
         let glob_watcher = self.glob_watcher.clone();
-        let candidates: HashSet<String> = output_globs.into_iter().collect();
+        let candidates: HashSet<String> = output_globs.inclusions().iter().cloned().collect();
         Box::pin(async move {
             glob_watcher
                 .get_changed_globs(hash, candidates, Duration::from_millis(100))
@@ -115,18 +118,14 @@ impl OutputWatcher for InProcessOutputWatcher {
     fn notify_outputs_written(
         &self,
         hash: String,
-        output_globs: Vec<String>,
-        output_exclusion_globs: Vec<String>,
+        output_globs: PatternSet,
         _time_saved: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>>
     {
         let glob_watcher = self.glob_watcher.clone();
         Box::pin(async move {
-            let glob_set = turborepo_filewatch::globwatcher::GlobSet::from_raw(
-                output_globs,
-                output_exclusion_globs,
-            )
-            .map_err(|e| OutputWatcherError(Box::new(e)))?;
+            let glob_set =
+                GlobSet::new(output_globs).map_err(|e| OutputWatcherError(Box::new(e)))?;
             glob_watcher
                 .watch_globs(hash, glob_set, Duration::from_millis(100))
                 .await

@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use globwalk::PatternSet;
 use itertools::Itertools;
 use tokio::sync::oneshot;
 use tracing::{debug, info, log::warn};
@@ -89,7 +90,7 @@ pub trait OutputWatcher: Send + Sync {
     fn get_changed_outputs(
         &self,
         hash: String,
-        output_globs: Vec<String>,
+        output_globs: PatternSet,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>> + Send>,
     >;
@@ -99,8 +100,7 @@ pub trait OutputWatcher: Send + Sync {
     fn notify_outputs_written(
         &self,
         hash: String,
-        output_globs: Vec<String>,
-        output_exclusion_globs: Vec<String>,
+        output_globs: PatternSet,
         time_saved: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>>;
 }
@@ -553,20 +553,19 @@ impl TaskCache {
     async fn notify_outputs_written(
         &self,
         watcher: &dyn OutputWatcher,
-        inclusions: Vec<String>,
-        exclusions: Vec<String>,
+        output_patterns: PatternSet,
         time_saved: u64,
     ) -> Result<(), OutputWatcherError> {
-        if !inclusions.is_empty() {
+        if !output_patterns.inclusions().is_empty() {
             watcher
-                .notify_outputs_written(self.hash.clone(), inclusions, exclusions, time_saved)
+                .notify_outputs_written(self.hash.clone(), output_patterns, time_saved)
                 .await?;
         }
+        let log_glob = self.log_spec.disk_unix_path().to_string();
         watcher
             .notify_outputs_written(
                 self.task_log_watcher_key(),
-                vec![self.log_spec.disk_unix_path().to_string()],
-                Vec::new(),
+                PatternSet::new(&[log_glob], &[] as &[String]),
                 time_saved,
             )
             .await?;
@@ -627,21 +626,14 @@ impl TaskCache {
         // unchanged, we can skip the cache restore entirely — avoiding file writes
         // that would otherwise trigger the file watcher and cause an infinite
         // rebuild loop in `turbo watch`.
-        let inclusion_strings: Vec<String> = validated_inclusions
-            .iter()
-            .map(|g| g.as_ref().to_string())
-            .collect();
-        let exclusion_strings: Vec<String> = validated_exclusions
-            .iter()
-            .map(|g| g.as_ref().to_string())
-            .collect();
+        let output_patterns = PatternSet::new(&validated_inclusions, &validated_exclusions);
 
         let has_changed_outputs = if let Some(output_watcher) = &self.output_watcher {
-            let user_outputs_changed = if inclusion_strings.is_empty() {
+            let user_outputs_changed = if output_patterns.inclusions().is_empty() {
                 false
             } else {
                 match output_watcher
-                    .get_changed_outputs(self.hash.to_string(), inclusion_strings.clone())
+                    .get_changed_outputs(self.hash.to_string(), output_patterns.clone())
                     .await
                 {
                     Ok(changed_output_globs) => !changed_output_globs.is_empty(),
@@ -656,10 +648,11 @@ impl TaskCache {
                     }
                 }
             };
+            let log_glob = self.log_spec.disk_unix_path().to_string();
             let task_log_changed = match output_watcher
                 .get_changed_outputs(
                     self.task_log_watcher_key(),
-                    vec![self.log_spec.disk_unix_path().to_string()],
+                    PatternSet::new(&[log_glob], &[] as &[String]),
                 )
                 .await
             {
@@ -717,8 +710,7 @@ impl TaskCache {
                 && let Err(err) = self
                     .notify_outputs_written(
                         output_watcher.as_ref(),
-                        inclusion_strings,
-                        exclusion_strings,
+                        output_patterns,
                         cache_hit_metadata.time_saved,
                     )
                     .await
@@ -910,19 +902,11 @@ impl TaskCache {
             .await?;
 
         if let Some(output_watcher) = &self.output_watcher {
-            let inclusion_strings: Vec<String> = validated_inclusions
-                .iter()
-                .map(|g| g.as_ref().to_string())
-                .collect();
-            let exclusion_strings: Vec<String> = validated_exclusions
-                .iter()
-                .map(|g| g.as_ref().to_string())
-                .collect();
+            let output_patterns = PatternSet::new(&validated_inclusions, &validated_exclusions);
             if let Err(err) = self
                 .notify_outputs_written(
                     output_watcher.as_ref(),
-                    inclusion_strings,
-                    exclusion_strings,
+                    output_patterns,
                     duration.as_millis() as u64,
                 )
                 .await
@@ -1100,6 +1084,7 @@ mod test {
         time::Duration,
     };
 
+    use globwalk::PatternSet;
     use serde_json::json;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
@@ -1644,7 +1629,7 @@ mod test {
         fn get_changed_outputs(
             &self,
             _hash: String,
-            _output_globs: Vec<String>,
+            _output_globs: PatternSet,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>>
@@ -1663,8 +1648,7 @@ mod test {
         fn notify_outputs_written(
             &self,
             _hash: String,
-            _output_globs: Vec<String>,
-            _output_exclusion_globs: Vec<String>,
+            _output_globs: PatternSet,
             _time_saved: u64,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>,
@@ -1679,6 +1663,10 @@ mod test {
         }
     }
 
+    fn patterns(include: &[&str], exclude: &[&str]) -> PatternSet {
+        PatternSet::new(include, exclude)
+    }
+
     // The OutputWatcher trait defines the contract that both the DaemonClient
     // (current) and the in-process GlobWatcher (future) must satisfy. These
     // tests characterize the exact behaviors that TaskCache relies on.
@@ -1687,7 +1675,7 @@ mod test {
     async fn output_watcher_no_changes_returns_empty_set() {
         let watcher = MockOutputWatcher::returning_no_changes();
         let result = watcher
-            .get_changed_outputs("abc123".into(), vec!["dist/**".into()])
+            .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
             .await;
         assert!(result.is_ok());
         assert!(result.unwrap().is_empty());
@@ -1700,7 +1688,7 @@ mod test {
         let result = watcher
             .get_changed_outputs(
                 "abc123".into(),
-                vec!["dist/**".into(), ".next/**".into(), "build/**".into()],
+                patterns(&["dist/**", ".next/**", "build/**"], &[]),
             )
             .await;
         let changed = result.unwrap();
@@ -1715,7 +1703,7 @@ mod test {
         // treating all outputs as changed (normal cache restore path).
         let watcher = MockOutputWatcher::returning_get_error();
         let result = watcher
-            .get_changed_outputs("abc123".into(), vec!["dist/**".into()])
+            .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
             .await;
         assert!(result.is_err());
         // The error should be displayable for logging
@@ -1730,8 +1718,7 @@ mod test {
         let result = watcher
             .notify_outputs_written(
                 "abc123".into(),
-                vec!["dist/**".into()],
-                vec!["dist/cache/**".into()],
+                patterns(&["dist/**"], &["dist/cache/**"]),
                 1500,
             )
             .await;
@@ -1745,7 +1732,7 @@ mod test {
         // continue — it's not a fatal error.
         let watcher = MockOutputWatcher::returning_notify_error();
         let result = watcher
-            .notify_outputs_written("abc123".into(), vec!["dist/**".into()], vec![], 0)
+            .notify_outputs_written("abc123".into(), patterns(&["dist/**"], &[]), 0)
             .await;
         assert!(result.is_err());
     }
@@ -1759,7 +1746,7 @@ mod test {
 
         // First check: nothing changed
         let result = watcher
-            .get_changed_outputs("hash1".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
         assert!(result.is_empty());
@@ -1767,7 +1754,7 @@ mod test {
 
         // Notify after restore
         watcher
-            .notify_outputs_written("hash1".into(), vec!["dist/**".into()], vec![], 500)
+            .notify_outputs_written("hash1".into(), patterns(&["dist/**"], &[]), 500)
             .await
             .unwrap();
         assert_eq!(watcher.notify_calls(), 1);
@@ -1775,7 +1762,7 @@ mod test {
         // Second check: still unchanged in this mock (real GlobWatcher would
         // track actual file changes between calls)
         let result = watcher
-            .get_changed_outputs("hash1".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
         assert!(result.is_empty());
@@ -1789,11 +1776,11 @@ mod test {
         let watcher = MockOutputWatcher::returning_all_changed(vec!["dist/**".into()]);
 
         let result1 = watcher
-            .get_changed_outputs("hash-a".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash-a".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
         let result2 = watcher
-            .get_changed_outputs("hash-b".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash-b".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
 

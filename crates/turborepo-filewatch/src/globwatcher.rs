@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     future::IntoFuture,
     path::PathBuf,
-    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,12 +9,12 @@ use std::{
     time::Duration,
 };
 
+use globwalk::{Matcher, PatternSet, WalkError};
 use notify::Event;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPathBuf, PathRelation, RelativeUnixPath};
-use wax::{Any, Glob, Program};
 
 use crate::{
     NotifyError, OptionalWatch, WatchInterest, WatchScope, WatchSource, WatchSubscription,
@@ -199,13 +198,31 @@ fn literal_prefix(raw: &str) -> PathBuf {
 
 #[derive(Clone)]
 pub struct GlobSet {
-    include: HashMap<String, wax::Glob<'static>>,
-    exclude: Any<'static>,
+    include: HashMap<String, Matcher>,
+    exclude: Matcher,
     // Note that these globs do not include the leading '!' character
     exclude_raw: BTreeSet<String>,
 }
 
 impl GlobSet {
+    pub fn new(patterns: PatternSet) -> Result<Self, WalkError> {
+        let include = patterns
+            .inclusions()
+            .iter()
+            .map(|raw_glob| {
+                let single = PatternSet::new(std::slice::from_ref(raw_glob), &[] as &[String]);
+                Ok((raw_glob.clone(), single.matcher()?))
+            })
+            .collect::<Result<HashMap<_, _>, WalkError>>()?;
+        let exclude = PatternSet::new(&[] as &[String], patterns.exclusions()).matcher()?;
+        let exclude_raw = patterns.exclusions().iter().cloned().collect();
+        Ok(Self {
+            include,
+            exclude,
+            exclude_raw,
+        })
+    }
+
     pub fn as_inputs(&self) -> Vec<String> {
         let mut inputs: Vec<String> = self.include.keys().cloned().collect();
         inputs.extend(self.exclude_raw.iter().map(|s| format!("!{s}")));
@@ -213,7 +230,12 @@ impl GlobSet {
     }
 
     pub fn matches(&self, input: &RelativeUnixPath) -> bool {
-        self.include.values().any(|glob| glob.is_match(input)) && !self.exclude.is_match(input)
+        let path = input.as_str();
+        self.include.values().any(|glob| glob.is_match(path)) && !self.is_excluded(input)
+    }
+
+    fn is_excluded(&self, input: &RelativeUnixPath) -> bool {
+        self.exclude.is_excluded(input.as_str())
     }
 }
 
@@ -242,75 +264,7 @@ impl std::hash::Hash for GlobSet {
     }
 }
 
-#[derive(Debug, Error)]
-#[error("{underlying}: {raw_glob}")]
-pub struct GlobError {
-    // Boxed to minimize error size
-    underlying: Box<wax::BuildError>,
-    raw_glob: String,
-}
-
-fn compile_glob(raw: &str) -> Result<Glob<'static>, GlobError> {
-    Glob::from_str(raw)
-        .map(|g| g.to_owned())
-        .map_err(|e| GlobError {
-            underlying: Box::new(e),
-            raw_glob: raw.to_owned(),
-        })
-}
-
 impl GlobSet {
-    pub fn from_raw(
-        raw_includes: Vec<String>,
-        raw_excludes: Vec<String>,
-    ) -> Result<Self, GlobError> {
-        let include = raw_includes
-            .iter()
-            .cloned()
-            .map(|raw_glob| {
-                let glob = compile_glob(&raw_glob)?;
-                Ok((raw_glob, glob))
-            })
-            .collect::<Result<HashMap<_, _>, GlobError>>()?;
-        let excludes = raw_excludes
-            .clone()
-            .iter()
-            .map(|raw_glob| {
-                let glob = compile_glob(raw_glob)?;
-                Ok(glob)
-            })
-            .collect::<Result<Vec<_>, GlobError>>()?;
-        let exclude = wax::any(excludes)
-            .map_err(|e| GlobError {
-                underlying: Box::new(e),
-                raw_glob: format!("{{{}}}", raw_excludes.join(",")),
-            })?
-            .to_owned();
-        Ok(Self {
-            include,
-            exclude,
-            exclude_raw: BTreeSet::from_iter(raw_excludes),
-        })
-    }
-
-    // delegates to from_raw, but filters the globs into inclusions and exclusions
-    // first
-    pub fn from_raw_unfiltered(raw: Vec<String>) -> Result<Self, GlobError> {
-        let (includes, excludes): (Vec<_>, Vec<_>) = {
-            let mut includes = vec![];
-            let mut excludes = vec![];
-            for pattern in raw {
-                if let Some(exclude) = pattern.strip_prefix('!') {
-                    excludes.push(exclude.to_string());
-                } else {
-                    includes.push(pattern);
-                }
-            }
-            (includes, excludes)
-        };
-        Self::from_raw(includes, excludes)
-    }
-
     pub fn is_package_local(&self) -> bool {
         self.include
             .keys()
@@ -418,7 +372,7 @@ struct GlobTracker {
 
     /// maps a string glob to the compiled glob and the hashes for which this
     /// glob hasn't changed
-    glob_statuses: HashMap<String, (Glob<'static>, HashSet<Hash>)>,
+    glob_statuses: HashMap<String, (Matcher, HashSet<Hash>)>,
 
     exit_signal: oneshot::Receiver<()>,
 
@@ -1056,7 +1010,7 @@ struct InvalidationSummary {
 
 fn invalidate_path_candidates(
     state: &mut GlobState,
-    glob_statuses: &mut HashMap<String, (Glob<'static>, HashSet<Hash>)>,
+    glob_statuses: &mut HashMap<String, (Matcher, HashSet<Hash>)>,
     path: &RelativeUnixPath,
     root: &AbsoluteSystemPathBuf,
 ) -> InvalidationSummary {
@@ -1083,7 +1037,7 @@ fn invalidate_path_candidates(
                 continue;
             };
             inspected += 1;
-            if !glob.is_match(path) {
+            if !glob.is_match(path.as_str()) {
                 continue;
             }
 
@@ -1100,7 +1054,7 @@ fn invalidate_path_candidates(
                     return false;
                 };
                 // If we match an exclusion, don't invalidate this hash.
-                if active.glob_set.exclude.is_match(path) {
+                if active.glob_set.is_excluded(path) {
                     return true;
                 }
 
@@ -1169,7 +1123,6 @@ fn invalidate_path_candidates(
 mod test {
     use std::{
         collections::{HashMap, HashSet},
-        str::FromStr,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -1177,9 +1130,9 @@ mod test {
         time::{Duration, Instant},
     };
 
+    use globwalk::{Matcher, PatternSet, WalkError};
     use notify::{Event, EventKind, event::CreateKind};
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
-    use wax::{Glob, Program, any};
 
     use crate::{
         FileSystemWatcher, WatchSource,
@@ -1195,11 +1148,28 @@ mod test {
         RelativeUnixPath::new(path).unwrap()
     }
 
+    fn include_matcher(pattern: &str) -> Matcher {
+        PatternSet::new(&[pattern], &[] as &[&str])
+            .matcher()
+            .unwrap()
+    }
+
+    fn make_glob_set(
+        raw_includes: Vec<String>,
+        raw_excludes: Vec<String>,
+    ) -> Result<GlobSet, WalkError> {
+        GlobSet::new(PatternSet::new(&raw_includes, &raw_excludes))
+    }
+
+    fn strings(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn routing_index_rejects_unrelated_literal_prefixes_without_candidates() {
         let index = GlobRoutingIndex::from_glob_sets([
-            GlobSet::from_raw(vec!["apps/web/dist/**".to_string()], vec![]).unwrap(),
-            GlobSet::from_raw(vec!["packages/api/generated/**".to_string()], vec![]).unwrap(),
+            make_glob_set(vec!["apps/web/dist/**".to_string()], vec![]).unwrap(),
+            make_glob_set(vec!["packages/api/generated/**".to_string()], vec![]).unwrap(),
         ]);
 
         assert_eq!(index.candidates(relative("docs/unrelated.md")).len(), 0);
@@ -1211,7 +1181,7 @@ mod test {
     fn routing_index_distinguishes_root_only_and_recursive_wildcards() {
         let root_only =
             GlobRoutingIndex::from_glob_sets([
-                GlobSet::from_raw(vec!["*.js".to_string()], vec![]).unwrap()
+                make_glob_set(vec!["*.js".to_string()], vec![]).unwrap()
             ]);
         assert!(root_only.matches(relative("output.js")));
         assert!(
@@ -1221,7 +1191,7 @@ mod test {
         );
         assert!(!root_only.matches(relative("nested/output.js")));
 
-        let recursive = GlobRoutingIndex::from_glob_sets([GlobSet::from_raw(
+        let recursive = GlobRoutingIndex::from_glob_sets([make_glob_set(
             vec!["**/*.js".to_string()],
             vec!["vendor/**".to_string()],
         )
@@ -1249,8 +1219,7 @@ mod test {
         let mut work = 0;
         for registration in 0..5_000 {
             work += index.insert(
-                GlobSet::from_raw(vec![format!("apps/app-{registration}/dist/**")], vec![])
-                    .unwrap(),
+                make_glob_set(vec![format!("apps/app-{registration}/dist/**")], vec![]).unwrap(),
             );
         }
 
@@ -1263,7 +1232,7 @@ mod test {
     #[test]
     fn incremental_state_preserves_shared_routes_and_physical_interests() {
         let (root, _tmp) = temp_dir();
-        let glob_set = GlobSet::from_raw(vec!["shared/dist/**".to_string()], vec![]).unwrap();
+        let glob_set = make_glob_set(vec!["shared/dist/**".to_string()], vec![]).unwrap();
         let mut state = GlobState::default();
         for id in [1, 2] {
             let registration = Registration {
@@ -1305,7 +1274,7 @@ mod test {
 
     #[test]
     fn timeout_at_commit_cancels_exact_registration_generation() {
-        let glob_set = GlobSet::from_raw(vec!["dist/**".to_string()], vec![]).unwrap();
+        let glob_set = make_glob_set(vec!["dist/**".to_string()], vec![]).unwrap();
         let registration = Registration {
             id: 41,
             hash: "hash".to_string(),
@@ -1345,14 +1314,11 @@ mod test {
         for index in 0..1_000 {
             let hash = format!("hash-{index}");
             let raw_glob = format!("apps/app-{index}/dist/**");
-            let glob_set = GlobSet::from_raw(vec![raw_glob.clone()], vec![]).unwrap();
+            let glob_set = make_glob_set(vec![raw_glob.clone()], vec![]).unwrap();
             hash_globs.insert(hash.clone(), glob_set);
             glob_statuses.insert(
                 raw_glob.clone(),
-                (
-                    Glob::from_str(&raw_glob).unwrap().to_owned(),
-                    HashSet::from([hash]),
-                ),
+                (include_matcher(&raw_glob), HashSet::from([hash])),
             );
         }
 
@@ -1386,12 +1352,12 @@ mod test {
         let raw_glob = "packages/shared/dist/**".to_string();
         let excluded_hash = "excluded".to_string();
         let invalidated_hash = "invalidated".to_string();
-        let excluded_set = GlobSet::from_raw(
+        let excluded_set = make_glob_set(
             vec![raw_glob.clone()],
             vec!["packages/shared/dist/cache/**".to_string()],
         )
         .unwrap();
-        let invalidated_set = GlobSet::from_raw(vec![raw_glob.clone()], vec![]).unwrap();
+        let invalidated_set = make_glob_set(vec![raw_glob.clone()], vec![]).unwrap();
         let hash_globs = HashMap::from([
             (excluded_hash.clone(), excluded_set.clone()),
             (invalidated_hash.clone(), invalidated_set.clone()),
@@ -1399,7 +1365,7 @@ mod test {
         let mut glob_statuses = HashMap::from([(
             raw_glob.clone(),
             (
-                Glob::from_str(&raw_glob).unwrap().to_owned(),
+                include_matcher(&raw_glob),
                 HashSet::from([excluded_hash.clone(), invalidated_hash.clone()]),
             ),
         )]);
@@ -1474,7 +1440,7 @@ mod test {
             count
         );
         for pattern in &patterns {
-            assert!(Glob::from_str(pattern).unwrap().is_match(relative(event)));
+            assert!(include_matcher(pattern).is_match(event));
         }
         patterns
     }
@@ -1498,12 +1464,12 @@ mod test {
     fn watched_state(
         root: &AbsoluteSystemPathBuf,
         registrations: Vec<(String, Vec<String>, Vec<String>)>,
-    ) -> (GlobState, HashMap<String, (Glob<'static>, HashSet<String>)>) {
+    ) -> (GlobState, HashMap<String, (Matcher, HashSet<String>)>) {
         let mut state = GlobState::default();
         let mut glob_statuses = HashMap::new();
         for (index, (hash, includes, excludes)) in registrations.into_iter().enumerate() {
             let id = index as u64;
-            let glob_set = GlobSet::from_raw(includes.clone(), excludes).unwrap();
+            let glob_set = make_glob_set(includes.clone(), excludes).unwrap();
             state.routing_index.insert(glob_set.clone());
             add_physical_prefixes(&mut state, root, &glob_set);
             state.active_ids.insert(id, hash.clone());
@@ -1511,12 +1477,9 @@ mod test {
                 .active
                 .insert(hash.clone(), ActiveRegistration { id, glob_set });
             for raw_glob in includes {
-                let (_, hashes) = glob_statuses.entry(raw_glob.clone()).or_insert_with(|| {
-                    (
-                        Glob::from_str(&raw_glob).unwrap().to_owned(),
-                        HashSet::new(),
-                    )
-                });
+                let (_, hashes) = glob_statuses
+                    .entry(raw_glob.clone())
+                    .or_insert_with(|| (include_matcher(&raw_glob), HashSet::new()));
                 hashes.insert(hash.clone());
             }
         }
@@ -1875,7 +1838,7 @@ mod test {
         let cookie_root = repo_root.join_components(&[".turbo", "cookies"]);
         let cookie_writer = CookieWriter::new(&cookie_root, Duration::from_secs(1), source.clone());
         let watcher = GlobWatcher::new(repo_root, cookie_writer, source);
-        let globs = GlobSet::from_raw(vec!["dist/**".to_string()], vec![]).unwrap();
+        let globs = make_glob_set(vec!["dist/**".to_string()], vec![]).unwrap();
 
         assert!(
             watcher
@@ -1922,17 +1885,6 @@ mod test {
         );
     }
 
-    fn make_includes(raw: &[&str]) -> HashMap<String, Glob<'static>> {
-        raw.iter()
-            .map(|raw_glob| {
-                (
-                    raw_glob.to_string(),
-                    Glob::from_str(raw_glob).unwrap().to_owned(),
-                )
-            })
-            .collect()
-    }
-
     #[tokio::test]
     async fn unregistered_hash_reports_all_candidates_without_a_cookie() {
         let timeout = Duration::from_secs(2);
@@ -1947,11 +1899,7 @@ mod test {
 
         let raw_includes = &["my-pkg/dist/**", "my-pkg/.next/**"];
         let raw_excludes = ["my-pkg/.next/cache/**"];
-        let globs = GlobSet {
-            include: make_includes(raw_includes),
-            exclude: wax::any(raw_excludes).unwrap().to_owned(),
-            exclude_raw: raw_excludes.iter().map(|s| s.to_string()).collect(),
-        };
+        let globs = make_glob_set(strings(raw_includes), strings(&raw_excludes)).unwrap();
         let candidates: HashSet<String> = raw_includes.iter().map(|s| s.to_string()).collect();
 
         // Registering makes the watcher available and writes cookies.
@@ -1996,12 +1944,7 @@ mod test {
 
         let raw_includes = &["my-pkg/dist/**", "my-pkg/.next/**"];
         let raw_excludes = ["my-pkg/.next/cache/**"];
-        let exclude = wax::any(raw_excludes).unwrap().to_owned();
-        let globs = GlobSet {
-            include: make_includes(raw_includes),
-            exclude,
-            exclude_raw: raw_excludes.iter().map(|s| s.to_string()).collect(),
-        };
+        let globs = make_glob_set(strings(raw_includes), strings(&raw_excludes)).unwrap();
 
         let hash = "the-hash".to_string();
 
@@ -2080,11 +2023,7 @@ mod test {
 
         let raw_includes = &["my-pkg/dist/**", "my-pkg/.next/**"];
         let raw_excludes: [&str; 0] = [];
-        let globs = GlobSet {
-            include: make_includes(raw_includes),
-            exclude: any(raw_excludes).unwrap(),
-            exclude_raw: raw_excludes.iter().map(|s| s.to_string()).collect(),
-        };
+        let globs = make_glob_set(strings(raw_includes), strings(&raw_excludes)).unwrap();
 
         let hash = "the-hash".to_string();
 
@@ -2102,11 +2041,8 @@ mod test {
 
         let second_raw_includes = &["my-pkg/.next/**"];
         let second_raw_excludes = ["my-pkg/.next/cache/**"];
-        let second_globs = GlobSet {
-            include: make_includes(second_raw_includes),
-            exclude: any(second_raw_excludes).unwrap(),
-            exclude_raw: second_raw_excludes.iter().map(|s| s.to_string()).collect(),
-        };
+        let second_globs =
+            make_glob_set(strings(second_raw_includes), strings(&second_raw_excludes)).unwrap();
         let second_hash = "the-second-hash".to_string();
         glob_watcher
             .watch_globs(second_hash.clone(), second_globs, timeout)
@@ -2180,11 +2116,7 @@ mod test {
         #[cfg(not(windows))]
         let raw_includes = &["my-pkg/.next/next-file\\:build"];
         let raw_excludes: [&str; 0] = [];
-        let globs = GlobSet {
-            include: make_includes(raw_includes),
-            exclude: any(raw_excludes).unwrap(),
-            exclude_raw: raw_excludes.iter().map(|s| s.to_string()).collect(),
-        };
+        let globs = make_glob_set(strings(raw_includes), strings(&raw_excludes)).unwrap();
 
         let hash = "the-hash".to_string();
 
@@ -2227,7 +2159,7 @@ mod test {
     // -----------------------------------------------------------------------
 
     /// Verifies that watch_globs + get_changed_globs round-trips correctly
-    /// when used with the string-based API that OutputWatcher will use.
+    /// when used with the PatternSet API that OutputWatcher uses.
     /// This mirrors what the daemon server does in its NotifyOutputsWritten
     /// and GetChangedOutputs RPC handlers.
     #[tokio::test]
@@ -2246,7 +2178,7 @@ mod test {
         // (the same conversion InProcessOutputWatcher will do)
         let include_globs = vec!["my-pkg/dist/**".to_string()];
         let exclude_globs: Vec<String> = vec![];
-        let glob_set = GlobSet::from_raw(include_globs.clone(), exclude_globs).unwrap();
+        let glob_set = make_glob_set(include_globs.clone(), exclude_globs).unwrap();
         let hash = "test-hash".to_string();
 
         glob_watcher
@@ -2284,7 +2216,7 @@ mod test {
 
         let include_globs = vec!["my-pkg/dist/**".to_string()];
         let exclude_globs: Vec<String> = vec![];
-        let glob_set = GlobSet::from_raw(include_globs.clone(), exclude_globs).unwrap();
+        let glob_set = make_glob_set(include_globs.clone(), exclude_globs).unwrap();
         let hash = "test-hash".to_string();
 
         glob_watcher
@@ -2311,7 +2243,7 @@ mod test {
     }
 
     /// Verifies that exclusion globs are properly respected when constructing
-    /// a GlobSet from raw strings (the path InProcessOutputWatcher will use).
+    /// a GlobSet from a PatternSet (the path InProcessOutputWatcher uses).
     #[tokio::test]
     async fn test_output_watcher_delegation_exclusions() {
         let timeout = Duration::from_secs(2);
@@ -2326,7 +2258,7 @@ mod test {
 
         let include_globs = vec!["my-pkg/.next/**".to_string()];
         let exclude_globs = vec!["my-pkg/.next/cache/**".to_string()];
-        let glob_set = GlobSet::from_raw(include_globs.clone(), exclude_globs).unwrap();
+        let glob_set = make_glob_set(include_globs.clone(), exclude_globs).unwrap();
         let hash = "test-hash".to_string();
 
         glob_watcher
@@ -2349,6 +2281,82 @@ mod test {
         assert!(
             changed.is_empty(),
             "files matching exclusion globs should not trigger changes, got: {changed:?}"
+        );
+    }
+
+    /// A bare output directory is rewritten to its tree by cache save's walk.
+    /// Watch mode takes the same PatternSet policy, so changes inside it
+    /// invalidate the output while an excluded subtree and a prefix-sharing
+    /// sibling do not.
+    #[tokio::test]
+    async fn literal_output_directory_invalidates_like_globwalk_selection() {
+        let timeout = Duration::from_secs(2);
+        let (repo_root, _tmp_dir) = temp_dir();
+        setup(&repo_root);
+        repo_root
+            .join_component("my-pkg")
+            .join_component("dist-other")
+            .create_dir_all()
+            .unwrap();
+
+        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let cookie_dir = watcher.cookie_dir().to_owned();
+        let recv = watcher.watch();
+        let cookie_writer = CookieWriter::new(&cookie_dir, timeout, recv.clone());
+        let glob_watcher = GlobWatcher::new(repo_root.clone(), cookie_writer, watcher.source());
+
+        let patterns = PatternSet::new(&["my-pkg/dist"], &["my-pkg/dist/distChild"]);
+        let include_globs = patterns.inclusions().to_vec();
+        let glob_set = GlobSet::new(patterns).unwrap();
+        assert!(!glob_set.matches(relative("my-pkg/dist/distChild/ignored")));
+        assert!(glob_set.is_excluded(relative("my-pkg/dist/distChild/ignored")));
+        assert!(glob_set.matches(relative("my-pkg/dist/output.js")));
+        let hash = "literal-dir".to_string();
+        glob_watcher
+            .watch_globs(hash.clone(), glob_set, timeout)
+            .await
+            .unwrap();
+
+        let candidates: HashSet<String> = include_globs.into_iter().collect();
+
+        repo_root
+            .join_components(&["my-pkg", "dist", "distChild", "ignored"])
+            .create_with_contents("ignored")
+            .unwrap();
+        let changed = glob_watcher
+            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
+            .await
+            .unwrap();
+        assert!(
+            changed.is_empty(),
+            "excluded paths under the literal directory should not change it: {changed:?}"
+        );
+
+        repo_root
+            .join_components(&["my-pkg", "dist-other", "output.js"])
+            .create_with_contents("sibling")
+            .unwrap();
+        let changed = glob_watcher
+            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
+            .await
+            .unwrap();
+        assert!(
+            changed.is_empty(),
+            "a sibling sharing the literal prefix should not change the output: {changed:?}"
+        );
+
+        repo_root
+            .join_components(&["my-pkg", "dist", "output.js"])
+            .create_with_contents("output")
+            .unwrap();
+        let changed = glob_watcher
+            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
+            .await
+            .unwrap();
+        assert_eq!(
+            changed,
+            HashSet::from(["my-pkg/dist".to_string()]),
+            "a file under the literal directory should invalidate its include"
         );
     }
 }
