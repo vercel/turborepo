@@ -180,9 +180,9 @@ fn write_new_config(file_path: &AbsoluteSystemPath) -> Result<(), ConfigError> {
 }
 
 pub(crate) fn is_disabled_by_env() -> bool {
-    [DO_NOT_TRACK_ENV_VAR, DISABLED_ENV_VAR]
-        .iter()
-        .any(|name| matches!(env::var(name).as_deref(), Ok("1" | "true")))
+    [DO_NOT_TRACK_ENV_VAR, DISABLED_ENV_VAR].iter().any(|name| {
+        env::var(name).is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    })
 }
 
 pub fn is_debug() -> bool {

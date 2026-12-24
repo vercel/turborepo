@@ -322,6 +322,20 @@ mod tests {
 
     use crate::{config::TelemetryConfig, init};
 
+    const OPT_OUT_FIXTURE: &str = include_str!("../tests/fixtures/opt-out/cases.json");
+
+    #[derive(serde::Deserialize)]
+    struct OptOutFixture {
+        cases: Vec<OptOutCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OptOutCase {
+        name: String,
+        env: std::collections::BTreeMap<String, String>,
+        disabled: bool,
+    }
+
     #[derive(Clone)]
     struct DummyClient {
         // A vector that stores each batch of events
@@ -401,37 +415,33 @@ mod tests {
         };
 
         let Ok(scenario) = std::env::var("TURBO_TELEMETRY_TEST_SCENARIO") else {
-            for scenario in [
-                "uninitialized",
-                "failed-init",
-                "config",
-                "enabled",
-                "dnt-1",
-                "dnt-true",
-                "turbo-1",
-                "turbo-true",
-            ] {
-                let (_tmp, dir) = temp_dir();
-                let mut command = Command::new(std::env::current_exe().unwrap());
-                command
-                    .args(["--exact", "tests::test_telemetry_state", "--nocapture"])
-                    .env_remove("DO_NOT_TRACK")
-                    .env_remove("TURBO_TELEMETRY_DISABLED")
-                    .env("TURBO_CONFIG_DIR_PATH", dir.as_str())
-                    .env("TURBO_TELEMETRY_TEST_SCENARIO", scenario);
-                if let Some(value) = scenario.strip_prefix("dnt-") {
-                    command.env("DO_NOT_TRACK", value);
-                } else if let Some(value) = scenario.strip_prefix("turbo-") {
-                    command.env("TURBO_TELEMETRY_DISABLED", value);
-                }
-                let output = command.output().unwrap();
-                assert!(output.status.success(), "{scenario}: {output:?}");
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    !stderr.contains("Attention:")
-                        && !stderr.contains("turborepo.dev/docs/telemetry"),
-                    "{scenario} unexpectedly printed telemetry notice: {stderr}"
-                );
+            let fixture: OptOutFixture = serde_json::from_str(OPT_OUT_FIXTURE).unwrap();
+            let run_scenario =
+                |scenario: &str, env: &std::collections::BTreeMap<String, String>| {
+                    let (_tmp, dir) = temp_dir();
+                    let mut command = Command::new(std::env::current_exe().unwrap());
+                    command
+                        .args(["--exact", "tests::test_telemetry_state", "--nocapture"])
+                        .env_remove("DO_NOT_TRACK")
+                        .env_remove("TURBO_TELEMETRY_DISABLED")
+                        .env("TURBO_CONFIG_DIR_PATH", dir.as_str())
+                        .env("TURBO_TELEMETRY_TEST_SCENARIO", scenario)
+                        .envs(env);
+                    let output = command.output().unwrap();
+                    assert!(output.status.success(), "{scenario}: {output:?}");
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(
+                        !stderr.contains("Attention:")
+                            && !stderr.contains("turborepo.dev/docs/telemetry"),
+                        "{scenario} unexpectedly printed telemetry notice: {stderr}"
+                    );
+                };
+
+            for scenario in ["uninitialized", "failed-init", "config", "enabled"] {
+                run_scenario(scenario, &std::collections::BTreeMap::new());
+            }
+            for (index, case) in fixture.cases.iter().enumerate() {
+                run_scenario(&format!("opt-out:{index}"), &case.env);
             }
             return;
         };
@@ -464,7 +474,18 @@ mod tests {
                 .disable()
                 .unwrap();
         }
-        let runtime = (scenario == "enabled").then(|| tokio::runtime::Runtime::new().unwrap());
+        let opt_out_case = scenario.strip_prefix("opt-out:").map(|index| {
+            let fixture: OptOutFixture = serde_json::from_str(OPT_OUT_FIXTURE).unwrap();
+            fixture
+                .cases
+                .into_iter()
+                .nth(index.parse().unwrap())
+                .unwrap()
+        });
+        let expected_enabled = opt_out_case
+            .as_ref()
+            .map_or(scenario == "enabled", |case| !case.disabled);
+        let runtime = expected_enabled.then(|| tokio::runtime::Runtime::new().unwrap());
         let _guard = runtime.as_ref().map(|runtime| runtime.enter());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = DummyClient {
@@ -472,7 +493,7 @@ mod tests {
             tx,
         };
         let (handle, enabled) = init_telemetry(client.clone(), ColorConfig::new(false)).unwrap();
-        assert_eq!(enabled, scenario == "enabled");
+        assert_eq!(enabled, expected_enabled);
         assert_eq!(handle.worker.is_some(), enabled);
         assert!(init_telemetry(client.clone(), ColorConfig::new(false)).is_err());
 
@@ -549,7 +570,10 @@ mod tests {
         futures::executor::block_on(handle.close_with_timeout());
         assert!(client.events().is_empty());
         if scenario != "config" {
-            assert!(!config_path.exists(), "environment opt-out touched config");
+            let label = opt_out_case
+                .as_ref()
+                .map_or(scenario.as_str(), |case| case.name.as_str());
+            assert!(!config_path.exists(), "{label} touched the config");
         }
     }
 
