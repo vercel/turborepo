@@ -329,8 +329,16 @@ mod tests {
 
     #[test]
     fn test_glob_rejects_absolute_path_with_position() {
-        let json = r#"{"tasks":{"build":{"outputs":["/etc/passwd"]}}}"#;
-        let raw = parsed_task(json);
+        let absolute_path = if cfg!(windows) {
+            "C:\\win32\\target.txt"
+        } else {
+            "/etc/passwd"
+        };
+        let json = serde_json::json!({
+            "tasks": {"build": {"outputs": [absolute_path]}}
+        })
+        .to_string();
+        let raw = parsed_task(&json);
         let value = raw.outputs.unwrap().remove(0);
         let err = Glob::parse_output(value).unwrap_err();
         let Error::AbsolutePathInConfig {
@@ -342,7 +350,7 @@ mod tests {
             panic!("expected AbsolutePathInConfig, got {err:?}");
         };
         let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
-        assert_eq!(labeled, "\"/etc/passwd\"");
+        assert_eq!(labeled, serde_json::to_string(absolute_path).unwrap());
         assert_eq!(text.name(), "turbo.json");
     }
 
