@@ -1,7 +1,8 @@
-//! turborepo-config: Configuration loading and merging for Turborepo
+//! turborepo-config: Configuration resolution and merging for Turborepo
 //!
-//! This crate handles loading configuration from multiple sources:
-//! - turbo.json files
+//! This crate resolves each setting from multiple sources, with the root
+//! `turbo.json` (read and parsed by `turborepo-turbo-json`) as the
+//! lowest-priority source:
 //! - Global config files (~/.turbo/config.json)
 //! - Local config files (.turbo/config.json)
 //! - Environment variables
@@ -41,7 +42,7 @@ use override_env::OverrideEnvVars;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
-use turbo_json::TurboJsonReader;
+use turbo_json::{configuration_options_from_root, load_root_config};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_cache::CacheConfig;
 use turborepo_repository::{
@@ -862,7 +863,6 @@ impl TurborepoConfigBuilder {
         //
         // See `test_experimental_observability_otel_precedence` for coverage.
 
-        let turbo_json = TurboJsonReader::new(&self.repo_root);
         let global_config_file = match &file_inputs {
             Some(inputs) => ConfigFile::from_path(inputs.global_config_path.clone()),
             None => ConfigFile::global_config(self.global_config_path.clone())?,
@@ -912,8 +912,8 @@ impl TurborepoConfigBuilder {
         // `--root-turbo-json` flag or `TURBO_ROOT_TURBO_JSON` environment
         // variable is honored before the file is read. Load the root config
         // once and derive the settings from that loaded value.
-        let root_config = turbo_json.load_root_config(&config)?;
-        let turbo_options = TurboJsonReader::configuration_options_from_root(root_config.as_ref())?;
+        let root_config = load_root_config(&self.repo_root, &config)?;
+        let turbo_options = configuration_options_from_root(root_config.as_ref())?;
         config.merge(turbo_options.with_url_sources(ConfigurationSource::TurboJson));
 
         config.merge(global_auth.get_configuration_options(&config)?);
