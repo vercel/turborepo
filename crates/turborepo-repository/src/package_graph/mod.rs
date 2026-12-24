@@ -908,6 +908,21 @@ impl PackageGraph {
         self.change_knowledge.resolution_files()
     }
 
+    /// Whether this graph has a comparison adapter that diffs `file` when it
+    /// changes. JavaScript lockfiles always compare through the JavaScript
+    /// path; native resolution files are compared only when a
+    /// [`crate::resolution_diff::ResolutionDiff`] claims the file.
+    pub(crate) fn compares_resolution_file(
+        &self,
+        file: &crate::change_knowledge::ResolutionFile,
+    ) -> bool {
+        file.domain() == &javascript::RESOLUTION_DOMAIN
+            || self
+                .resolution_diffs
+                .iter()
+                .any(|diff| diff.resolution_file() == file.path().to_unix().as_str())
+    }
+
     /// Watch classification facts retained by this graph generation.
     pub fn active_watch_spec(&self) -> crate::toolchain::WatchSpec {
         self.change_knowledge.to_watch_spec()

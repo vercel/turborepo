@@ -119,9 +119,14 @@ pub struct DefaultPackageChangeMapperWithLockfile {
 
 impl DefaultPackageChangeMapperWithLockfile {
     pub fn new(pkg_dep_graph: &PackageGraph) -> Self {
+        // Only intercept resolution files that this graph can actually diff.
+        // Native resolution files without a registered `ResolutionDiff` (such
+        // as Go's `go.sum` or `uv.toml`) keep their normal package-ownership
+        // mapping so an uncompared file never loses its owning-package seed.
         let resolution_files = pkg_dep_graph
             .resolution_files()
             .iter()
+            .filter(|file| pkg_dep_graph.compares_resolution_file(file))
             .map(|file| file.path().to_owned())
             .collect();
         Self {
@@ -1026,6 +1031,7 @@ mod tests {
         .with_contributor(
             crate::cargo::CargoContributor::new_without_external_dependencies(root.to_owned()),
         )
+        .with_resolution_diff(std::sync::Arc::new(crate::cargo::CargoResolutionDiff))
         .build()
         .await?;
 
@@ -1097,6 +1103,161 @@ mod tests {
             PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged { ref file })
                 if file == &cargo_lock
         ));
+
+        Ok(())
+    }
+
+    /// A native resolution file without a registered `ResolutionDiff` (such as
+    /// a Go module's `go.sum`) must keep its owning-package seed instead of
+    /// being replaced by `Root`. Otherwise, a Yarn Classic repo with no JS
+    /// external dependencies parses an empty previous `go.sum` as an empty Yarn
+    /// lockfile and drops the Go module and its dependents from affected
+    /// selection.
+    #[tokio::test]
+    async fn uncompared_native_resolution_file_preserves_owning_package_seed()
+    -> Result<(), anyhow::Error> {
+        use std::sync::Arc;
+
+        use crate::{
+            change_knowledge::ChangeObservation,
+            change_mapper::ChangedResolutionFile,
+            relationships::{DependencyKind, Relationship},
+            toolchain::{
+                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+                WorkspaceRoot,
+            },
+        };
+
+        struct GoWithoutDiffContributor {
+            root: AbsoluteSystemPathBuf,
+        }
+        impl RepositoryContributor for GoWithoutDiffContributor {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::GO
+            }
+            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+                Box::pin(async move {
+                    let api = DiscoveredPackage::package(
+                        Some("api".to_string()),
+                        self.root.join_components(&["packages", "api", "go.mod"]),
+                    );
+                    let consumer = DiscoveredPackage::package(
+                        Some("consumer".to_string()),
+                        self.root
+                            .join_components(&["packages", "consumer", "go.mod"]),
+                    )
+                    .with_native_relationships(vec![Relationship::internal(
+                        "api",
+                        DependencyKind::Production,
+                    )]);
+                    Ok(DiscoveredPackages::new(
+                        vec![api, consumer],
+                        vec![WorkspaceRoot::new("go", self.root.clone())],
+                    )
+                    .with_change_observation(
+                        ChangeObservation::new()
+                            .with_resolution_file(
+                                "go.work.sum",
+                                crate::go::RESOLUTION_DOMAIN.clone(),
+                            )
+                            .with_resolution_file(
+                                "packages/api/go.sum",
+                                crate::go::RESOLUTION_DOMAIN.clone(),
+                            ),
+                    ))
+                })
+            }
+            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+                Box::pin(async move {
+                    let discovered = self.discover_packages().await?;
+                    Ok(DiscoveredPackageScopes::from_full_observation(
+                        discovered.packages(),
+                        discovered.workspace_roots(),
+                    ))
+                })
+            }
+        }
+
+        let repo_root = tempdir()?;
+        let canonical = dunce::canonicalize(repo_root.path())?;
+        let root = AbsoluteSystemPath::from_std_path(&canonical)?;
+        let write = |rel: &[&str], contents: &str| -> Result<(), anyhow::Error> {
+            let path = root.join_components(rel);
+            path.ensure_dir()?;
+            path.create_with_contents(contents)?;
+            Ok(())
+        };
+        write(
+            &["package.json"],
+            r#"{"name":"root","private":true,"packageManager":"yarn@1.22.22","workspaces":["packages/*"]}"#,
+        )?;
+        write(&["yarn.lock"], "")?;
+        write(&["packages", "web", "package.json"], r#"{"name":"web"}"#)?;
+        write(&["packages", "api", "go.mod"], "module example.com/api\n")?;
+        write(
+            &["packages", "api", "go.sum"],
+            "example.com/dep v1.0.0 h1:abc=\n",
+        )?;
+        write(
+            &["packages", "consumer", "go.mod"],
+            "module example.com/consumer\n",
+        )?;
+
+        let graph = PackageGraphBuilder::new(
+            root,
+            PackageJson::load(&root.join_component("package.json"))?,
+        )
+        .with_contributor(Arc::new(GoWithoutDiffContributor {
+            root: root.to_owned(),
+        }))
+        .build()
+        .await?;
+
+        let go_sum = AnchoredSystemPathBuf::from_raw(
+            ["packages", "api", "go.sum"].join(std::path::MAIN_SEPARATOR_STR),
+        )?;
+        let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
+        let mapper = ChangeMapper::new(&graph, Vec::new(), detector);
+
+        let result = mapper.changed_packages(
+            [go_sum.clone()].into(),
+            LockfileContents::Changed(vec![ChangedResolutionFile {
+                path: go_sum,
+                previous_contents: Vec::new(),
+            }]),
+        )?;
+        let PackageChanges::Some(packages) = result else {
+            panic!("expected scoped package changes, got {result:?}");
+        };
+        let names: std::collections::BTreeSet<&str> =
+            packages.keys().map(|pkg| pkg.name.as_str()).collect();
+        assert_eq!(
+            names,
+            std::collections::BTreeSet::from(["api"]),
+            "Go module must remain the direct changed seed when go.sum has no ResolutionDiff"
+        );
+        let dependents = graph.ancestors(&crate::package_graph::PackageNode::Workspace(
+            crate::package_graph::PackageName::from("api"),
+        ));
+        assert!(
+            dependents.contains(&crate::package_graph::PackageNode::Workspace(
+                crate::package_graph::PackageName::from("consumer"),
+            )),
+            "dependent Go module must remain reachable from the preserved api seed"
+        );
+
+        let go_work_sum = AnchoredSystemPathBuf::from_raw("go.work.sum")?;
+        let lockfile_mapper = super::DefaultPackageChangeMapperWithLockfile::new(&graph);
+        assert!(
+            matches!(
+                lockfile_mapper.detect_package(&go_work_sum),
+                PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged { ref file })
+                    if file == &go_work_sum
+            ),
+            "uncompared root native resolution file must stay conservative in the direct lockfile \
+             mapper"
+        );
 
         Ok(())
     }
