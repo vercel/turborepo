@@ -38,6 +38,7 @@ mod picker;
 #[cfg(test)]
 mod test;
 
+pub(crate) use args::ParseError;
 #[allow(unused_imports)]
 pub use args::{
     AffectedArgs, Args, BoundariesIgnore, Command, ContinueModeArg, DaemonCommand, DryRunModeArg,
@@ -320,13 +321,6 @@ fn default_to_run_command(cli_args: &Args) -> Result<Command, Error> {
         .execution_args()
         .cloned()
         .ok_or_else(|| Error::NoCommand)?;
-
-    if execution_args.tasks.is_empty() {
-        if let Some(help) = Args::render_help(Args::command(), false) {
-            turborepo_stdio::stdout!("{help}");
-        }
-        exit_with_heap_profile(1);
-    }
 
     Ok(Command::Run {
         run_args,
