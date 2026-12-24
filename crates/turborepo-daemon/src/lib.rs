@@ -6,16 +6,16 @@
 
 //! The server spins up a `FileWatching` struct, which contains a struct
 //! responsible for watching the repository (`FileSystemWatcher`), and the
-//! various consumers of that file change data such as `GlobWatcher` and
-//! `PackageWatcher`.
+//! consumers of that file change data such as `PackageWatcher` and
+//! `HashWatcher`.
 //!
 //! We use cookie files to ensure proper event synchronization, i.e.
 //! that we don't get stale file system events while handling queries.
 //!
 //! # Naming Conventions
-//! `recv` is a receiver of file system events. Structs such as `GlobWatcher`
-//! or `PackageWatcher` consume these file system events and either derive state
-//! or produce new events.
+//! `recv` is a receiver of file system events. Structs such as `PackageWatcher`
+//! consume these file system events and either derive state or produce new
+//! events.
 //!
 //! `_tx`/`_rx` suffixes indicate that this variable is respectively a `Sender`
 //! or `Receiver`.
@@ -191,7 +191,7 @@ pub mod proto {
     /// - Bump the minor version if adding new features, such that clients can
     ///   mandate at least some set of features on the target server.
     /// - Bump the patch version if making backwards compatible bug fixes.
-    pub const VERSION: &str = "3.1.0";
+    pub const VERSION: &str = "4.0.0";
 }
 
 #[cfg(test)]
