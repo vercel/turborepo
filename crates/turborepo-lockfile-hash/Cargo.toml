@@ -11,7 +11,7 @@ concept = "The byte layout and hash of a resolved package set. Exists to break a
 workspace = true
 
 [dependencies]
-capnp = "0.24"
-hex = "0.4.3"
+capnp = { workspace = true }
+hex = { workspace = true }
 thiserror = { workspace = true }
-xxhash-rust = { version = "0.8", features = ["xxh64"] }
+xxhash-rust = { workspace = true, features = ["xxh64"] }

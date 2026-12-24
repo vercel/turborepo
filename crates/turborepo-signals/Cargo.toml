@@ -9,7 +9,7 @@ concept = "Telling subscribers that `turbo` is shutting down, and waiting for th
 
 [dependencies]
 futures = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 

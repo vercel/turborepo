@@ -55,7 +55,7 @@ regex-automata = "0.4"
 fancy-regex = "0.20"
 serde = { workspace = true }
 serde_json = { workspace = true }
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
 insta = { workspace = true }

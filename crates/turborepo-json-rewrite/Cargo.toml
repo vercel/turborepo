@@ -8,7 +8,7 @@ license = "MIT"
 concept = "Setting or removing one value in a JSON file without touching comments or formatting."
 
 [dependencies]
-jsonc-parser = "0.23.0"
+jsonc-parser = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

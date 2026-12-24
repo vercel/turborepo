@@ -22,7 +22,7 @@ turbopath = { workspace = true }
 turborepo-trace-core = { workspace = true }
 turborepo-trace-frameworks = { workspace = true }
 turborepo-trace-lang-js = { workspace = true }
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
 # The snapshots cover pytest projects: the adapter is on for the tests.

@@ -38,7 +38,7 @@ opentelemetry_sdk = { version = "0.31", default-features = false, features = [
 ] }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tonic = { version = "0.14", default-features = false }
+tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

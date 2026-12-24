@@ -16,19 +16,19 @@ futures = { workspace = true }
 futures-core = "0.3.30"
 hex = { workspace = true }
 http-body = "1"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { workspace = true, default-features = true }
 notify = { workspace = true }
 prost = "0.14"
 semver = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
-sysinfo = "0.27.7"
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
 time = { version = "0.3.20", features = ["formatting"] }
 tokio = { workspace = true, features = ["full", "time"] }
-tokio-stream = { version = "0.1.12", features = ["net"] }
-tokio-util = { version = "0.7.7", features = ["compat"] }
-tonic = { version = "0.14", features = ["transport"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true, features = ["compat"] }
+tonic = { workspace = true, default-features = true, features = ["transport"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tracing = { workspace = true }
@@ -49,7 +49,7 @@ serde_json = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 uds_windows = "1.1.0"
 async-io = "2"
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
@@ -57,7 +57,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
@@ -66,7 +66,7 @@ tonic-prost-build = "0.14"
 anyhow = { workspace = true }
 async-stream = "0.3.4"
 bytes.workspace = true
-http-body-util = "0.1"
+http-body-util = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
-tracing-test = { version = "0.2.4", features = ["no-env-filter"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }

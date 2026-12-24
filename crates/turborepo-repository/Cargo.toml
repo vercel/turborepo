@@ -23,9 +23,9 @@ glob = "0.3.3"
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 itertools = { workspace = true }
 miette = { workspace = true }
-node-semver = "2.2.0"
+node-semver = { workspace = true }
 petgraph = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 regex = { workspace = true }
 rust-ini = "0.20.0"
 serde = { workspace = true, features = ["derive"] }
@@ -46,10 +46,10 @@ turborepo-rayon-compat = { workspace = true }
 turborepo-task-id = { workspace = true }
 wax = { workspace = true }
 which = { workspace = true }
-xxhash-rust = { version = "0.8", features = ["xxh64"] }
+xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

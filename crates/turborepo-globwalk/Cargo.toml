@@ -14,14 +14,14 @@ workspace = true
 
 [dependencies]
 itertools.workspace = true
-path-clean = "1.0.1"
-path-slash = "0.2.1"
-rayon = "1"
+path-clean = { workspace = true }
+path-slash = { workspace = true }
+rayon = { workspace = true }
 regex.workspace = true
 thiserror.workspace = true
-tracing = "0.1.37"
+tracing = { workspace = true }
 turbopath.workspace = true
-walkdir = "2.3.3"
+walkdir = { workspace = true }
 wax.workspace = true
 
 [dev-dependencies]
