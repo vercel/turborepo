@@ -313,10 +313,20 @@ impl<'a> DepIndex<'a> {
                 .entry((p.name.as_str(), p.version.as_str()))
                 .or_insert(i);
             if let Some(src) = p.source.as_deref() {
-                idx.by_name_src.entry((p.name.as_str(), src)).or_insert(i);
-                idx.by_all
-                    .entry((p.name.as_str(), p.version.as_str(), src))
-                    .or_insert(i);
+                // Cargo writes the commit in the package source but omits it
+                // in dependency lists. Keep the query (branch, tag or rev).
+                let unpinned = src
+                    .split_once('#')
+                    .map(|(url, _)| url)
+                    .filter(|url| url.starts_with("git+"));
+                for source in std::iter::once(src).chain(unpinned) {
+                    idx.by_name_src
+                        .entry((p.name.as_str(), source))
+                        .or_insert(i);
+                    idx.by_all
+                        .entry((p.name.as_str(), p.version.as_str(), source))
+                        .or_insert(i);
+                }
             }
         }
         idx

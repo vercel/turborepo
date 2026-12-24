@@ -47,9 +47,9 @@ pub struct Dep {
     pub git: Option<String>,
     /// `optional = true`.
     pub optional: bool,
-    /// Whether the declaration enables defaults. An inherited dependency
-    /// also gets the workspace setting in `Manifest::inherit`.
-    pub default_features: bool,
+    /// An omitted setting inherits the workspace value, or defaults to true
+    /// when reading a dependency without its workspace manifest.
+    pub default_features: Option<bool>,
     /// `features = […]`.
     pub features: Vec<String>,
 }
@@ -322,7 +322,9 @@ impl Manifest {
             d.path = base.path;
             d.path_base = ws.dir.clone();
             d.git = base.git;
-            d.default_features |= base.default_features;
+            if d.default_features != Some(true) {
+                d.default_features = base.default_features;
+            }
             let mut f = base.features;
             for x in std::mem::take(&mut d.features) {
                 if !f.contains(&x) {
@@ -595,7 +597,7 @@ fn dep_from(
         path_base: dir.to_path_buf(),
         git: None,
         optional: false,
-        default_features: true,
+        default_features: None,
         features: Vec::new(),
     };
     let mut inherited = false;
@@ -611,8 +613,7 @@ fn dep_from(
         d.default_features = t
             .get("default-features")
             .or_else(|| t.get("default_features"))
-            .and_then(Value::as_bool)
-            .unwrap_or(!inherited);
+            .and_then(Value::as_bool);
         d.features = t
             .get("features")
             .and_then(Value::as_array)
@@ -737,7 +738,7 @@ helper = { workspace = true, default-features = true }
         )
         .unwrap();
         member.inherit(&ws);
-        assert!(member.deps[0].default_features);
+        assert_eq!(member.deps[0].default_features, Some(true));
     }
 
     #[test]
@@ -785,7 +786,7 @@ default = ["serde"]
         assert_eq!(serde.features, ["derive"]);
         let r = m.deps.iter().find(|d| d.key == "renamed").unwrap();
         assert_eq!(r.package, "real-name");
-        assert!(!r.default_features);
+        assert_eq!(r.default_features, Some(false));
         let w = m.deps.iter().find(|d| d.key == "winapi").unwrap();
         assert_eq!(w.target.as_deref(), Some("cfg(windows)"));
         assert_eq!(
@@ -807,13 +808,21 @@ shared = { path = "crates/shared", features = ["y"], default-features = false }
         )
         .unwrap();
         assert!(!ws.is_package());
+        assert_eq!(
+            m.deps
+                .iter()
+                .find(|d| d.key == "shared")
+                .unwrap()
+                .default_features,
+            None
+        );
         let mut m2 = m.clone();
         m2.inherit(&ws);
         let s = m2.deps.iter().find(|d| d.key == "shared").unwrap();
         assert_eq!(s.path.as_deref(), Some("crates/shared"));
         assert_eq!(s.path_base, Path::new("/w"));
         assert_eq!(s.features, ["y", "x"]);
-        assert!(!s.default_features);
+        assert_eq!(s.default_features, Some(false));
     }
 
     #[test]
