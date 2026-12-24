@@ -684,6 +684,13 @@ impl<U: TurboJsonUpdater> TurboJsonLoader<U> {
                         is_root,
                         inherited_flags,
                     )
+                    .map(|mut config| {
+                        // A named scope located at repo_root parses with the root
+                        // schema, but still inherits future flags from the
+                        // selected root configuration (e.g. --root-turbo-json).
+                        config.future_flags = inherited_flags;
+                        config
+                    })
                 };
                 if let Some(updater) = updater {
                     // Updaters may synthesize a config from a missing file or fail
@@ -2240,5 +2247,40 @@ mod tests {
             custom_loader.load(&PackageName::from("web")),
             Err(LoaderError::TurboJson(Error::Parse(_)))
         ));
+    }
+
+    #[test]
+    fn test_root_located_scope_inherits_selected_custom_root_future_flags() {
+        let root_dir = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(root_dir.path()).unwrap();
+
+        let custom_root_path = repo_root.join_component("custom.json");
+        custom_root_path
+            .create_with_contents(r#"{"futureFlags":{"experimentalTaskCommand":true},"tasks":{}}"#)
+            .unwrap();
+        repo_root
+            .join_component(CONFIG_FILE)
+            .create_with_contents(r#"{"tasks":{"build":{"command":["echo","hi"]}}}"#)
+            .unwrap();
+
+        let custom_root = RootConfig::read(repo_root, &custom_root_path)
+            .unwrap()
+            .unwrap();
+        let root_scope_dir = AnchoredSystemPathBuf::from_raw("").unwrap();
+        let scope = PackageName::from("root-scope");
+        let loader = TurboJsonLoader::<NoOpUpdater>::workspace(
+            TurboJsonReader::new(repo_root.to_owned()).with_root_config(Some(custom_root)),
+            custom_root_path,
+            [(scope.clone(), &*root_scope_dir)].into_iter(),
+        );
+
+        let scope_config = loader.load(&scope).unwrap();
+        assert!(scope_config.future_flags.experimental_task_command);
+        let task_id = turborepo_task_id::TaskId::new("root-scope", "build");
+        let processed = scope_config
+            .task(&task_id, &TaskName::from("build"))
+            .unwrap()
+            .expect("expected build task definition");
+        assert!(processed.command.is_some());
     }
 }
