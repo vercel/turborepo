@@ -1051,6 +1051,65 @@ async fn test_resize_during_graceful_shutdown_and_kill(use_pty: bool) {
     assert_eq!(shutdown.await.unwrap(), Some(ChildExit::Killed));
 }
 
+/// A command that a graceful wait ignores must not cancel the deadline it was
+/// started with.
+#[test_case(false)]
+#[test_case(TEST_PTY)]
+#[tokio::test]
+#[traced_test]
+async fn test_resize_during_graceful_shutdown_keeps_timeout(use_pty: bool) {
+    let script = find_script_dir().join_component("sleep_5_ignore.js");
+    let mut cmd = Command::new("node");
+    cmd.args([script.as_std_path()]);
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_millis(1000))),
+        use_pty.then(PtySize::default),
+    )
+    .unwrap();
+
+    let mut readiness = Vec::new();
+    match child.outputs().unwrap() {
+        ChildOutput::Std { mut stdout, .. } => {
+            let mut buf = [0; 4];
+            stdout.read_exact(&mut buf).await.unwrap();
+            readiness.extend_from_slice(&buf);
+        }
+        ChildOutput::Pty(mut stdout) => {
+            // A pseudoterminal turns the line ending into `\r\n`, so read it too.
+            let mut buf = [0; 6];
+            stdout.read_exact(&mut buf).unwrap();
+            readiness.extend_from_slice(&buf);
+        }
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&readiness).replace(['\r', '\n'], ""),
+        "here",
+        "the child prints its readiness line before the shutdown"
+    );
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move {
+        shutdown_child
+            .shutdown(ShutdownStyle::Graceful(Some(Duration::from_millis(1000))))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    child.resize(30, 100);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "a resize should not end a graceful shutdown that has a deadline"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("graceful shutdown should still reach its deadline")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Killed));
+}
+
 #[test_case(false)]
 #[test_case(TEST_PTY)]
 #[tokio::test]
