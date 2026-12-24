@@ -551,3 +551,110 @@ fn test_global_input_exclusion_keeps_lockfile_affectedness() {
         "b excludes config.txt, so its lockfile resolution is the reason: {items:?}"
     );
 }
+
+/// A task that excludes a `global.inputs` file still inherits root package
+/// dependencies: discarding the global-input reason must not lose related
+/// workspace changes the root package depends on.
+#[test]
+fn test_global_input_exclusion_keeps_root_dependency_affectedness() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = tempdir.path();
+    fs::create_dir_all(root.join("packages/app")).unwrap();
+    fs::create_dir_all(root.join("packages/tools")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"pnpm@11.22.0","dependencies":{"tools":"workspace:*"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - packages/*\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("turbo.json"),
+        r#"{
+  "futureFlags": {
+    "globalConfiguration": true,
+    "affectedUsingTaskInputs": true,
+    "filterUsingTasks": true
+  },
+  "global": {
+    "inputs": ["packages/tools/**"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    for name in ["app", "tools"] {
+        fs::write(
+            root.join("packages").join(name).join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0","scripts":{{"build":"echo {name}"}}}}"#),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("packages/app/turbo.json"),
+        r#"{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": ["$TURBO_DEFAULT$", "!$TURBO_ROOT$/packages/tools/**"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(root.join("packages/tools/index.js"), "v1\n").unwrap();
+    fs::write(
+        root.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      tools:\n        \
+         specifier: workspace:*\n        version: link:packages/tools\n  packages/app: {}\n  \
+         packages/tools: {}\n",
+    )
+    .unwrap();
+    git(root, &["init", "--quiet", "--initial-branch=main"]);
+    git(root, &["config", "user.email", "turbo-test@example.com"]);
+    git(root, &["config", "user.name", "Turbo Test"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "--quiet", "-m", "base"]);
+    let base = head_sha(root);
+
+    fs::write(root.join("packages/tools/index.js"), "v2\n").unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "change a root workspace dependency",
+        ],
+    );
+
+    let query = format!(
+        "query {{ affectedTasks(base: \"{base}\") {{ items {{ fullName reason {{ __typename }} }} \
+         }} }}"
+    );
+    let output = run_turbo(root, &["query", &query]);
+    assert!(
+        output.status.success(),
+        "affected query failed: {}",
+        combined_output(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["data"]["affectedTasks"]["items"].as_array().unwrap();
+    let queried: HashSet<&str> = items
+        .iter()
+        .map(|item| item["fullName"].as_str().unwrap())
+        .collect();
+    assert!(
+        queried.contains(&"app#build"),
+        "app inherits the root's dependency on tools, so it is affected even though it excludes \
+         packages/tools/**: {items:?}"
+    );
+}
