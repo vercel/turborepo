@@ -40,6 +40,13 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
+/// Whether the optional Python task support (`python` feature) is compiled in.
+///
+/// This is part of the graph build identity: a binary without it does not
+/// read Python task files, so its graph shards and options digest cannot match
+/// a binary that has it.
+pub const PYTHON_TASK_SUPPORT: bool = cfg!(feature = "python");
+
 pub mod fallback;
 pub mod format;
 pub mod glob;

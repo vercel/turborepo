@@ -155,11 +155,12 @@ pub struct BuildReport {
 pub fn build_id() -> &'static str {
     static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "turbo-{}/shard-{}/{}/{}/xfile-{}/manifest-{}/artifact-{}",
+            "turbo-{}/shard-{}/{}/{}/python-{}/xfile-{}/manifest-{}/artifact-{}",
             turbo_version(),
             shard::FORMAT_VERSION,
             crate::tasks::TASKS_VERSION,
             crate::fw::INTEGRATION_VERSION,
+            turborepo_trace_tasks::PYTHON_TASK_SUPPORT,
             turborepo_trace_lang_js::xfile::codec::VERSION,
             crate::manifest::VERSION,
             crate::artifact::VERSION,

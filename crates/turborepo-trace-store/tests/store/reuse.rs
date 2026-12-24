@@ -259,6 +259,13 @@ fn build_identity_enters_the_options_digest() {
         turborepo_trace_store::build::options_digest(&opts, &tracer),
         d(turborepo_trace_store::build::build_id())
     );
+    assert!(
+        turborepo_trace_store::build::build_id().contains(&format!(
+            "python-{}",
+            turborepo_trace_tasks::PYTHON_TASK_SUPPORT
+        )),
+        "the Python task support feature is part of the build identity"
+    );
     assert!(!turborepo_trace_store::build::build_id().is_empty());
 }
 
