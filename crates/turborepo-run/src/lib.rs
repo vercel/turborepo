@@ -11,6 +11,7 @@ mod log_sinks;
 mod managed;
 mod microfrontends_proxy;
 pub mod opts;
+mod plan;
 
 pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
