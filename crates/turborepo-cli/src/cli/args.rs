@@ -736,6 +736,16 @@ fn log_parse_error(error: &ParseError) {
     error!("{}", message.strip_prefix("error: ").unwrap_or(&message));
 }
 
+/// The words the grammar reads, and what the rewrites in front of it found.
+pub(crate) struct NormalizedWords {
+    /// Whether the legacy `--single-package` flag asked for single-package
+    /// mode, which is stripped from the words and set on the parsed command.
+    pub(crate) is_single_package: bool,
+    /// Whether the line asks for the configuration the run would use.
+    pub(crate) trailing_config: bool,
+    pub(crate) words: Vec<OsString>,
+}
+
 impl Args {
     /// With the `turbo trace` gate off, `turbo trace ...` is what it was before
     /// the command existed: `turbo run trace ...`, a task named trace. Run
@@ -898,18 +908,27 @@ impl Args {
         parsed_args
     }
 
-    pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, ParseError> {
+    /// The words the strict parse reads, after every rewrite it decides before
+    /// the grammar sees them.
+    ///
+    /// Three of them: the legacy `--single-package` flag is stripped, a
+    /// trailing `config` question is set aside as `__turbo_config_options`,
+    /// and the default command is inserted for a run flag in front of it.
+    /// `Args::new` and the start-up scan both read this, so neither can
+    /// read a line the other does not. The trace gate's rewrite stays with
+    /// those two, because it is a decision about which command was typed
+    /// rather than a rewrite of the words.
+    pub(crate) fn normalized_words(os_args: Vec<OsString>) -> NormalizedWords {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
-        let invocation = Invocation::scan(&words);
-        let is_exec = invocation.is_command("exec");
+        let command = Invocation::named_command(&words);
         // `turbo --concurrency=5 config` asks for the configuration the run
         // would use. The word `config` is set aside before the parse so a flag
         // that reads a value cannot take it, and a flag that only selects tasks
         // leaves the line a run of a task named `config`.
-        let trailing_config = !is_exec
+        let trailing_config = command != Some("exec")
             && words.last().is_some_and(|word| word == "config")
-            && !invocation.is_command("setup")
+            && command != Some("setup")
             && words[1..words.len() - 1].iter().any(|word| {
                 word.to_str().is_some_and(|word| {
                     let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
@@ -922,6 +941,19 @@ impl Args {
             words.insert(1, OsString::from("__turbo_config_options"));
         }
         Self::normalize_leading_run_flags(&mut words);
+        NormalizedWords {
+            is_single_package,
+            trailing_config,
+            words,
+        }
+    }
+
+    pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, ParseError> {
+        let NormalizedWords {
+            is_single_package,
+            trailing_config,
+            words,
+        } = Self::normalized_words(os_args);
         Self::reject_duplicate_scalar_flags(&words)?;
         // Arguments after `--` belong to the tasks, or to the program under
         // `turbo exec`, even when they look like turbo switches.

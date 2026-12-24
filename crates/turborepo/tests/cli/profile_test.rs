@@ -108,6 +108,29 @@ fn test_profile_on_a_task_named_trace_generates_the_trace() {
 }
 
 #[test]
+fn test_profile_on_the_configuration_question_generates_the_trace() {
+    // `turbo --concurrency=5 --profile=cfg.trace config` asks for the
+    // configuration the run would use. Start-up reads the line the parse reads,
+    // so the profile it was asked for still appears.
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+    let output = run_turbo(
+        tempdir.path(),
+        &["--concurrency=5", "--profile=cfg.trace", "config"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trace_path = tempdir.path().join("cfg.trace");
+    assert!(trace_path.exists(), "cfg.trace should exist");
+    let trace_contents = fs::read_to_string(&trace_path).unwrap();
+    let _: serde_json::Value =
+        serde_json::from_str(&trace_contents).expect("trace file should be valid JSON");
+}
+
+#[test]
 fn test_profile_default_filename() {
     let (tempdir, _) = setup_and_run(&["build", "--profile"]);
     assert_default_profile_files_exist(tempdir.path());

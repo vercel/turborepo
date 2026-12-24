@@ -38,16 +38,12 @@ impl<'a> Invocation<'a> {
     /// reported, and the startup flags after it are still read.
     pub fn scan(args: &'a [OsString]) -> Self {
         let separator = args.iter().position(|word| word == "--");
-        // The strict parse applies three rewrites before the grammar reads the
-        // words: the legacy `--single-package` flag is stripped, a task named
-        // `trace` becomes `run trace` while the experimental command is off, and
-        // the default command is inserted for a run flag in front of it. Scan
-        // the line the strict parse reads, so a flag it reads in one of those
-        // shapes (`--profile` before the command, say) is one this scan reads
-        // too.
+        // Scan the line the strict parse reads, rewrites and all: the trace
+        // gate first, then the words `Args::new` reads, so a flag it reads in one
+        // of those shapes (`--profile` before the command, on a task named
+        // `trace`, in a trailing `config` question) is one this scan reads too.
         let words = Args::trace_is_a_task_without_the_gate(args.to_vec());
-        let mut words: Vec<OsString> = Args::remove_single_package(words).1.collect();
-        Args::normalize_leading_run_flags(&mut words);
+        let words = Args::normalized_words(words).words;
 
         let mut argv: Vec<&OsStr> = words.iter().skip(1).map(OsString::as_os_str).collect();
         let mut scan = Self::read(&argv);
@@ -74,6 +70,14 @@ impl<'a> Invocation<'a> {
             command,
             globals: scan.globals,
         }
+    }
+
+    /// The command these words name, read the way the scan reads them but
+    /// without resolving a flag. The rewrites in front of the strict parse ask
+    /// this to tell one command from another.
+    pub(crate) fn named_command(words: &[OsString]) -> Option<&'static str> {
+        let argv: Vec<&OsStr> = words.iter().skip(1).map(OsString::as_os_str).collect();
+        Self::read(&argv).command
     }
 
     /// One pass over `argv` through the grammar, stopping at the end or at the
@@ -297,6 +301,18 @@ mod tests {
         assert!(Invocation::scan(&args).globals().skip_infer);
         // The command a refusal hides the way to is not put back in place.
         assert_eq!(Invocation::scan(&args).command(), None);
+    }
+
+    #[test]
+    fn the_configuration_question_reads_the_profile_it_is_given() {
+        // `turbo --concurrency=5 --profile=out.trace config` asks for the
+        // configuration the run would use. The parse sets the trailing `config`
+        // aside so the run flags are in scope, and start-up reads that same
+        // line, so the profile is written.
+        let args = words(&["turbo", "--concurrency=5", "--profile=out.trace", "config"]);
+        let invocation = Invocation::scan(&args);
+        assert_eq!(invocation.globals().profile.as_deref(), Some("out.trace"));
+        assert_eq!(invocation.command(), Some("run"));
     }
 
     #[test]
