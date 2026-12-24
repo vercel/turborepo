@@ -38,7 +38,7 @@ pub use turborepo_daemon::{
 };
 pub use turborepo_query_api::QueryServer;
 
-pub use crate::{cli::Args, env::Env, panic_handler::panic_handler};
+pub use crate::{cli::Args, env::Env, invocation::Invocation, panic_handler::panic_handler};
 
 #[cfg(feature = "heap-dhat")]
 pub fn finish_heap_profile() {
@@ -61,13 +61,15 @@ pub fn get_version() -> &'static str {
 /// `query_server` provides the GraphQL query execution layer. When `None`,
 /// the `turbo query` command returns an error. Pass `Some(...)` with a
 /// [`QueryServer`] implementation to enable the full query subsystem.
+///
+/// `invocation` is the one scan of the command line the binary made before
+/// calling this function.
 pub fn main(
     query_server: Option<std::sync::Arc<dyn turborepo_query_api::QueryServer>>,
+    invocation: Invocation<'_>,
 ) -> Result<i32, shim::Error> {
-    // The command line is read here once: every step below reads these words or
-    // the scan of them, never the process arguments again.
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if let Some(code) = capabilities::run_query(&args) {
+    let args = invocation.args();
+    if let Some(code) = capabilities::run_query(args) {
         return Ok(code);
     }
     // Generated shell scripts ask for candidates before normal CLI/shim parsing.
@@ -83,11 +85,7 @@ pub fn main(
         ));
     }
     raise_open_file_limit();
-    shim::run(
-        query_server,
-        &Env::capture(),
-        invocation::Invocation::scan(&args),
-    )
+    shim::run(query_server, &Env::capture(), invocation)
 }
 
 /// Raise the process's soft `RLIMIT_NOFILE` to its hard limit.
