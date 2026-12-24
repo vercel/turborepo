@@ -25,6 +25,7 @@ use turborepo_repository::{
         ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
     },
     discovery::DiscoveryResponse,
+    global_deps::GlobalDepsMatcher,
     package_graph::{PackageGraph, PackageName, RepositoryDiscoverySnapshot, WorkspacePackage},
     toolchain::WatchSpec,
 };
@@ -341,6 +342,9 @@ enum FileChangeAction {
     /// trigger rediscovery as a safe fallback. Kept separate from
     /// `ConfigChanged` so callers can log at the appropriate severity.
     MapperFailed,
+    /// A global input that became a task input was deleted. The caller should
+    /// trigger rediscovery, which reruns the tasks that include the file.
+    GlobalInputDeleted,
     /// Files changed that map to specific packages (after gitignore
     /// and .git filtering, before watched-package filtering).
     /// The second field carries the filtered file set for task-level
@@ -364,6 +368,7 @@ fn classify_changed_files(
     custom_turbo_json_path: Option<&AbsoluteSystemPathBuf>,
     change_mapper: &ChangeMapper<'_, GlobalDepsPackageChangeMapper<'_>>,
     watch_spec: &WatchSpec,
+    global_inputs: &[String],
 ) -> FileChangeAction {
     let turbo_json_path = repo_root.join_component(CONFIG_FILE);
     let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
@@ -445,6 +450,27 @@ fn classify_changed_files(
 
     if changed_files.is_empty() {
         return FileChangeAction::NoRelevantChanges;
+    }
+
+    // A global input that is also a task input is not a global dependency to
+    // the mapper above, so its change stays a partial event. The watch task
+    // filter drops paths that no longer exist before matching them against
+    // inputs, so a deletion would select no task at all.
+    if !global_inputs.is_empty() {
+        let matcher = GlobalDepsMatcher::new_ignoring_invalid(
+            global_inputs.iter().map(String::as_str),
+            |glob, error| {
+                tracing::warn!(%glob, %error, "invalid global dependency glob; ignoring");
+            },
+        );
+        let deleted_global_input = matcher.is_ok_and(|matcher| {
+            changed_files.iter().any(|path| {
+                matcher.is_match(path.clean().as_str()) && !repo_root.resolve(path).exists()
+            })
+        });
+        if deleted_global_input {
+            return FileChangeAction::GlobalInputDeleted;
+        }
     }
 
     match change_mapper.changed_packages(changed_files.clone(), LockfileContents::Unchanged) {
@@ -1122,6 +1148,18 @@ impl Subscriber {
                 // Classify using foundational change knowledge + active
                 // toolchain WatchSpecs (same source as rediscovery reinit).
                 let watch_spec = repo_state.pkg_dep_graph.active_watch_spec();
+                // `globalConfiguration` moves global inputs into each task's
+                // inputs, so these globs are the ones the task filter matches
+                // and the ones a deletion has to be rescued for.
+                let global_inputs = repo_state
+                    .root_turbo_json
+                    .as_ref()
+                    .filter(|turbo| {
+                        turbo.future_flags.global_configuration
+                            && turbo.future_flags.watch_using_task_inputs
+                    })
+                    .map(|turbo| turbo.global_deps.as_slice())
+                    .unwrap_or_default();
                 let action = classify_changed_files(
                     &trie,
                     &self.repo_root,
@@ -1129,6 +1167,7 @@ impl Subscriber {
                     self.custom_turbo_json_path.as_ref(),
                     &change_mapper,
                     &watch_spec,
+                    global_inputs,
                 );
                 tracing::debug!(?action, "classified file changes");
 
@@ -1142,6 +1181,11 @@ impl Subscriber {
                     }
                     FileChangeAction::MapperFailed => {
                         tracing::info!("Change mapper failed. Triggering rediscovery.");
+                        rediscover!(self, repo_state, change_mapper);
+                        continue;
+                    }
+                    FileChangeAction::GlobalInputDeleted => {
+                        tracing::info!("A global input was deleted. Triggering rediscovery.");
                         rediscover!(self, repo_state, change_mapper);
                         continue;
                     }
@@ -1773,6 +1817,23 @@ mod test {
             custom_turbo_json: Option<&AbsoluteSystemPathBuf>,
             watch_spec: WatchSpec,
         ) -> FileChangeAction {
+            self.classify_with_global_inputs(
+                trie,
+                gitignore_lines,
+                custom_turbo_json,
+                watch_spec,
+                &[],
+            )
+        }
+
+        fn classify_with_global_inputs(
+            &self,
+            trie: &Trie<String, ()>,
+            gitignore_lines: &[&str],
+            custom_turbo_json: Option<&AbsoluteSystemPathBuf>,
+            watch_spec: WatchSpec,
+            global_inputs: &[String],
+        ) -> FileChangeAction {
             let mapper =
                 GlobalDepsPackageChangeMapper::new(&self.pkg_graph, std::iter::empty::<&str>())
                     .unwrap();
@@ -1789,8 +1850,72 @@ mod test {
                 custom_turbo_json,
                 &change_mapper,
                 &watch_spec,
+                global_inputs,
             )
         }
+    }
+
+    #[tokio::test]
+    async fn classify_deleted_global_input_triggers_rediscovery() {
+        let f = ClassifyFixture::new().await;
+        let mut trie = Trie::new();
+        trie.insert(f.repo_root.join_component("config.txt").to_string(), ());
+
+        assert!(matches!(
+            f.classify_with_global_inputs(
+                &trie,
+                &["node_modules/"],
+                None,
+                WatchSpec::default(),
+                &["config.txt".to_string()],
+            ),
+            FileChangeAction::GlobalInputDeleted
+        ));
+    }
+
+    #[tokio::test]
+    async fn classify_existing_global_input_stays_a_partial_change() {
+        let f = ClassifyFixture::new().await;
+        f.repo_root
+            .join_component("config.txt")
+            .create_with_contents(b"v1")
+            .unwrap();
+        let mut trie = Trie::new();
+        trie.insert(f.repo_root.join_component("config.txt").to_string(), ());
+
+        assert!(matches!(
+            f.classify_with_global_inputs(
+                &trie,
+                &["node_modules/"],
+                None,
+                WatchSpec::default(),
+                &["config.txt".to_string()],
+            ),
+            FileChangeAction::PackagesChanged(..)
+        ));
+    }
+
+    #[tokio::test]
+    async fn classify_deleted_non_global_input_stays_a_partial_change() {
+        let f = ClassifyFixture::new().await;
+        let mut trie = Trie::new();
+        trie.insert(
+            f.repo_root
+                .join_components(&["packages", "a", "index.ts"])
+                .to_string(),
+            (),
+        );
+
+        assert!(matches!(
+            f.classify_with_global_inputs(
+                &trie,
+                &["node_modules/"],
+                None,
+                WatchSpec::default(),
+                &["config.txt".to_string()],
+            ),
+            FileChangeAction::PackagesChanged(..)
+        ));
     }
 
     #[test]
@@ -2926,6 +3051,7 @@ mod test {
             None,
             &change_mapper,
             &WatchSpec::default(),
+            &[],
         );
 
         match &action {

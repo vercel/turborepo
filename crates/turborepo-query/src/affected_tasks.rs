@@ -71,6 +71,23 @@ pub fn calculate_affected_tasks(
     calculate_affected_tasks_with_packages(run, base, head, &affected_packages)
 }
 
+/// Whether the run's package manager lockfile is one of the changed files.
+fn package_manager_lockfile_changed(
+    run: &Arc<dyn QueryRun>,
+    changed_files: &turborepo_types::TaskInputChanges,
+) -> bool {
+    run.repo_context()
+        .pkg_dep_graph()
+        .package_manager()
+        .map(|package_manager| package_manager.lockfile_name())
+        .is_some_and(|lockfile| {
+            changed_files
+                .files
+                .iter()
+                .any(|file| file.as_str() == lockfile)
+        })
+}
+
 /// Reuse legacy package affectedness when the caller also needs its detailed
 /// reasons. This remains raw task affectedness, without scheduled
 /// prerequisites.
@@ -89,10 +106,12 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         .root_turbo_json()
         .future_flags
         .global_configuration;
+    let mut global_deps_reason_skipped = false;
     let all_packages_reason = affected_packages.values().find_map(|reason| match reason {
         PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged { .. })
             if global_deps_are_task_inputs =>
         {
+            global_deps_reason_skipped = true;
             None
         }
         PackageInclusionReason::All(all_reason) => Some(all_reason.clone()),
@@ -156,6 +175,23 @@ pub(crate) fn calculate_affected_tasks_with_packages(
 
     // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
+
+    // The change mapper returns the global-input reason before it compares the
+    // lockfile, so a range that changes both hides every package whose resolved
+    // dependencies moved. Discarding the reason cannot recover that comparison,
+    // so select every task rather than drop a task whose hash changed.
+    if global_deps_reason_skipped && package_manager_lockfile_changed(run, &changed_files) {
+        return Ok(run
+            .task_ids()
+            .into_iter()
+            .map(|task_id| AffectedTask {
+                task_id,
+                reason: TaskChangeReason::AllTasksChanged {
+                    description: "lockfile changed".to_string(),
+                },
+            })
+            .collect());
+    }
 
     // A resolution fallback input is a global hash input: without a readable
     // lockfile the root manifest stands in for external resolution, so its
@@ -1732,6 +1768,44 @@ mod tests {
             items
                 .iter()
                 .all(|item| { item["reason"]["__typename"] == "TaskGlobalDepsChanged" })
+        );
+    }
+
+    #[tokio::test]
+    async fn affected_tasks_select_every_task_when_a_global_input_and_the_lockfile_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut run = affected_packages_query_run(root, true, false, &[]).await;
+        let mock = Arc::get_mut(&mut run).unwrap();
+        mock.repo_context
+            .root_turbo_json
+            .future_flags
+            .global_configuration = true;
+        mock.affected_packages = HashMap::from([(
+            PackageName::from("lib-a"),
+            PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
+                file: AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+            }),
+        )]);
+        // The mapper reports the global-input reason before it compares the
+        // lockfile, so a range that changes both cannot name the packages whose
+        // resolved dependencies moved.
+        mock.changed_files = HashSet::from([
+            AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+            AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+        ]);
+
+        let data = query_data(run, "{ affectedTasks { items { fullName } } }").await;
+        let names: HashSet<&str> = data["affectedTasks"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["fullName"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains("lib-b#build"),
+            "a lockfile change is unresolved beside a global input change, so every task is \
+             selected: {names:?}"
         );
     }
 
