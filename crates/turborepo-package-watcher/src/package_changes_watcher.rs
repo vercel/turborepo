@@ -27,12 +27,11 @@ use turborepo_repository::{
     discovery::DiscoveryResponse,
     global_deps::GlobalDepsMatcher,
     package_graph::{PackageGraph, PackageName, RepositoryDiscoverySnapshot, WorkspacePackage},
+    repository_loader::RepositoryLoader,
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
-
-use crate::repository_graph::RepositoryGraphFeatures;
 
 /// Watches for changes to a package's files and directories.
 pub struct PackageChangesWatcher {
@@ -73,7 +72,7 @@ impl PackageChangesWatcher {
         custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
         single_package: bool,
         allow_no_package_manager: bool,
-        graph_features: RepositoryGraphFeatures,
+        graph_features: RepositoryLoader,
     ) -> Self {
         let (exit_tx, exit_rx) = oneshot::channel();
         let (package_change_events_tx, package_change_events_rx) =
@@ -191,7 +190,7 @@ struct Subscriber {
     custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
     single_package: bool,
     allow_no_package_manager: bool,
-    graph_features: RepositoryGraphFeatures,
+    graph_features: RepositoryLoader,
 }
 
 fn is_in_git_folder(path: &AnchoredSystemPath) -> bool {
@@ -249,7 +248,7 @@ async fn initialize_package_graph(
     repo_root: &AbsoluteSystemPathBuf,
     single_package: bool,
     allow_no_package_manager: bool,
-    graph_features: RepositoryGraphFeatures,
+    graph_features: RepositoryLoader,
 ) -> Option<PackageGraph> {
     let (root_package_json, contributor_plan) = match graph_features
         .observe_root(repo_root)
@@ -533,7 +532,7 @@ impl Subscriber {
         custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
         single_package: bool,
         allow_no_package_manager: bool,
-        graph_features: RepositoryGraphFeatures,
+        graph_features: RepositoryLoader,
     ) -> Self {
         // Try to canonicalize the custom path to match what the file watcher reports
         let normalized_custom_path = custom_turbo_json_path.map(|path| {
@@ -1277,6 +1276,7 @@ mod test {
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
+        repository_loader::RepositoryLoader,
         toolchain::WatchSpec,
     };
     use turborepo_scm::{GitHashes, SCM};
@@ -1288,7 +1288,6 @@ mod test {
         ancestors_is_ignored, baseline_matches, classify_changed_files, hash_scopes,
         initialize_package_graph, is_in_git_folder, publish_watch_spec,
     };
-    use crate::repository_graph::RepositoryGraphFeatures;
 
     fn anchored(s: &str) -> AnchoredSystemPathBuf {
         AnchoredSystemPathBuf::try_from(s).unwrap()
@@ -1395,7 +1394,7 @@ mod test {
             None,
             single_package,
             false,
-            RepositoryGraphFeatures::new(&future_flags),
+            RepositoryLoader::new(&future_flags),
         )
     }
 
@@ -1602,7 +1601,7 @@ mod test {
     async fn optional_root_requires_native_workspace_and_preserves_single_package_inventory() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = canonical_temp_root(&tmp);
-        let cargo_features = RepositoryGraphFeatures::new(&FutureFlags {
+        let cargo_features = RepositoryLoader::new(&FutureFlags {
             experimental_cargo_workspaces: true,
             ..FutureFlags::default()
         });
@@ -1625,7 +1624,7 @@ mod test {
         );
         write_cargo_workspace(&repo_root);
         assert!(
-            initialize_package_graph(&repo_root, false, false, RepositoryGraphFeatures::default(),)
+            initialize_package_graph(&repo_root, false, false, RepositoryLoader::default(),)
                 .await
                 .is_none(),
             "a Cargo manifest must not bypass the disabled feature"
@@ -1672,7 +1671,7 @@ mod test {
             .create_with_contents(b"{")
             .unwrap();
         assert!(
-            RepositoryGraphFeatures::new(&FutureFlags {
+            RepositoryLoader::new(&FutureFlags {
                 experimental_cargo_workspaces: true,
                 ..FutureFlags::default()
             })
@@ -2462,7 +2461,7 @@ mod test {
             repo_root,
             single_package,
             allow_no_package_manager,
-            RepositoryGraphFeatures::default(),
+            RepositoryLoader::default(),
         )
     }
 
@@ -2470,7 +2469,7 @@ mod test {
         repo_root: &AbsoluteSystemPathBuf,
         single_package: bool,
         allow_no_package_manager: bool,
-        graph_features: RepositoryGraphFeatures,
+        graph_features: RepositoryLoader,
     ) -> TestWatcherHandle {
         create_test_watcher_with_discovery(
             repo_root,
@@ -2485,7 +2484,7 @@ mod test {
         repo_root: &AbsoluteSystemPathBuf,
         single_package: bool,
         allow_no_package_manager: bool,
-        graph_features: RepositoryGraphFeatures,
+        graph_features: RepositoryLoader,
         discovery: Option<Result<DiscoveryResponse, String>>,
     ) -> TestWatcherHandle {
         let (file_events_tx, file_events) = WatchSource::channel_for_root(repo_root.as_std_path());
@@ -2824,7 +2823,7 @@ mod test {
             &repo_root,
             false,
             false,
-            RepositoryGraphFeatures::default(),
+            RepositoryLoader::default(),
             Some(Ok(discovery_for(&repo_root, &["a"]))),
         );
         let rx = &mut handle.watcher.package_change_events_rx;
@@ -2855,7 +2854,7 @@ mod test {
             &repo_root,
             false,
             false,
-            RepositoryGraphFeatures::default(),
+            RepositoryLoader::default(),
             Some(Ok(discovery_for(&repo_root, &["a"]))),
         );
         let rx = &mut handle.watcher.package_change_events_rx;
@@ -2955,7 +2954,7 @@ mod test {
             &repo_root,
             true,
             false,
-            RepositoryGraphFeatures::default(),
+            RepositoryLoader::default(),
             Some(Ok(discovery_for(&repo_root, &["a", "b"]))),
         );
         let rx = &mut handle.watcher.package_change_events_rx;
@@ -3143,7 +3142,7 @@ mod test {
             &repo_root,
             false,
             false,
-            RepositoryGraphFeatures::new(&FutureFlags {
+            RepositoryLoader::new(&FutureFlags {
                 experimental_cargo_workspaces: true,
                 ..FutureFlags::default()
             }),

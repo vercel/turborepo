@@ -422,7 +422,7 @@ struct BuiltRunServices {
 }
 
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
-use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
+use turborepo_repository::repository_loader::RepositoryLoader;
 use turborepo_task_access::TaskAccess;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
@@ -1170,7 +1170,7 @@ impl RunBuilder {
         // tolerated in those modes; a malformed one always fails, and a missing
         // one without native support keeps the original hard error.
         let graph_features =
-            RepositoryGraphFeatures::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
+            RepositoryLoader::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
         // Revalidate at the CLI/config boundary; shim inference is a separate
         // process-scoped observation. Reuse this decision for graph construction.
         let (root_package_json, contributor_plan) = graph_features
