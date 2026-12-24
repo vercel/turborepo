@@ -298,6 +298,12 @@ pub(super) struct PackageFacts<'a, 'b> {
 pub(super) struct ChainCache<'a, 'b> {
     pub(super) facts: FxHashMap<String, PackageFacts<'a, 'b>>,
     validated: FxHashSet<(usize, bool)>,
+    /// Processed form of each raw task definition, keyed by the definition's
+    /// address. A raw definition lives in the loader for the whole build, and
+    /// its processed form depends on nothing but that definition and its
+    /// config's future flags. Without this, every package that inherits the
+    /// same root definition re-parses the same globs, env and dependencies.
+    processed: FxHashMap<usize, ProcessedTaskDefinition>,
 }
 
 impl<'a, 'b> Default for ChainCache<'a, 'b> {
@@ -305,6 +311,7 @@ impl<'a, 'b> Default for ChainCache<'a, 'b> {
         Self {
             facts: FxHashMap::default(),
             validated: FxHashSet::default(),
+            processed: FxHashMap::default(),
         }
     }
 }
@@ -425,6 +432,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             self.should_validate_engine,
             registered_task,
             reset,
+            &mut chain_cache.processed,
         )?;
 
         // Resolve the task's `command` override across all five precedence
@@ -640,6 +648,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             self.should_validate_engine,
             registered_task,
             reset,
+            &mut FxHashMap::default(),
         )?
         .into_iter()
         .map(|(definition, _)| definition)
@@ -698,7 +707,24 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         (task_definitions, excluded, reset)
     }
 
+    /// Processes one raw definition, reusing the parse when the same
+    /// definition is reached again through another package's chain.
+    fn processed_task_definition(
+        raw: &RawTaskDefinition,
+        config: &TurboJson,
+        processed_cache: &mut FxHashMap<usize, ProcessedTaskDefinition>,
+    ) -> Result<ProcessedTaskDefinition, BuilderError> {
+        let key = raw as *const RawTaskDefinition as usize;
+        if let Some(processed) = processed_cache.get(&key) {
+            return Ok(processed.clone());
+        }
+        let processed = ProcessedTaskDefinition::from_raw(raw.clone(), &config.future_flags)?;
+        processed_cache.insert(key, processed.clone());
+        Ok(processed)
+    }
+
     /// Resolves the matched definitions into per-file processed definitions.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_task_definitions_from_chain(
         matched_definitions: Vec<(&TurboJson, &RawTaskDefinition, bool)>,
         task_id: &Spanned<TaskId>,
@@ -707,12 +733,13 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         should_validate_engine: bool,
         registered_task: bool,
         reset: bool,
+        processed_cache: &mut FxHashMap<usize, ProcessedTaskDefinition>,
     ) -> Result<Vec<(ProcessedTaskDefinition, bool)>, BuilderError> {
         // One definition per config at most; reserving avoids regrowing the
         // vector while copying `ProcessedTaskDefinition`s.
         let mut task_definitions = Vec::with_capacity(matched_definitions.len());
         for (config, raw, scoped) in matched_definitions {
-            let definition = ProcessedTaskDefinition::from_raw(raw.clone(), &config.future_flags)?;
+            let definition = Self::processed_task_definition(raw, config, processed_cache)?;
             task_definitions.push((definition, scoped));
         }
         task_definitions.reverse();
