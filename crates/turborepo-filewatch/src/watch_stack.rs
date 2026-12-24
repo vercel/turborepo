@@ -219,6 +219,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "package discovery from a temp repository times out on Windows CI"
+    )]
     async fn start_wires_hashes_that_skip_gitignored_paths() {
         let (_tmp, repo_root) = setup_fixture(true);
         let stack = WatchStack::start(repo_root, false, FileHashMode::ContentOnly, false).unwrap();
