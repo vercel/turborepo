@@ -4052,6 +4052,46 @@ mod test {
         assert!(changed_names.contains(&PackageName::from("acme")));
         assert!(!changed_names.contains(&PackageName::from("py-lib")));
 
+        // The Python domain has no comparison for `.python-version`, so a
+        // changed file selects every package the domain owns, including py-lib
+        // whose closure did not move.
+        let python_version = AnchoredSystemPathBuf::from_raw(".python-version").unwrap();
+        let detector =
+            GlobalDepsPackageChangeMapper::new(&upgraded, std::iter::empty::<&str>()).unwrap();
+        let mapper = ChangeMapper::new(&upgraded, Vec::new(), detector);
+        let PackageChanges::Some(python_version_changes) = mapper
+            .changed_packages(
+                HashSet::from([python_version.clone()]),
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: python_version,
+                    previous_contents: b"3.12".to_vec(),
+                }]),
+            )
+            .unwrap()
+        else {
+            panic!("an uncompared Python resolution file must stay scoped to its domain");
+        };
+        let selected: HashSet<&str> = python_version_changes
+            .keys()
+            .map(|package| package.name.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            HashSet::from(["//", "acme", "py-app", "py-lib"]),
+            "an uncompared Python resolution file selects every Python package"
+        );
+
+        let unchanged = mapper
+            .changed_packages(HashSet::new(), LockfileContents::Unchanged)
+            .unwrap();
+        let PackageChanges::Some(unchanged) = unchanged else {
+            panic!("an unchanged range must stay scoped");
+        };
+        assert!(
+            unchanged.is_empty(),
+            "unchanged inputs select nothing: {unchanged:?}"
+        );
+
         std::fs::remove_file(root.join_component(UV_LOCK)).unwrap();
         let fallback = assemble_uv_contribution(
             &root,

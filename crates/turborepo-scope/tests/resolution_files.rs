@@ -6,15 +6,26 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::{
     bootstrap::{ContributorOptions, Registry, RepositoryBootstrap},
+    change_knowledge::ChangeObservation,
     change_mapper::PackageInclusionReason,
+    external_resolution::{
+        ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
+        PackageResolution, ResolutionCompleteness,
+    },
     package_graph::{PackageGraph, PackageName, PackageNode},
+    package_json::PackageJson,
+    relationships::{DependencyKind, Relationship},
     repo_files::RepoFiles,
-    toolchain::ToolchainId,
+    toolchain::{
+        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+        WorkspaceRoot,
+    },
 };
 use turborepo_scope::{GitChangeDetector, ScopeChangeDetector};
 
@@ -518,5 +529,309 @@ checksum = "reg-b-1.0.0"
             "lib".to_string(),
             "shared".to_string(),
         ])
+    );
+}
+
+/// A Go workspace whose module resolution has no comparison. Its resolution
+/// files are declared with the Go domain through change observation and
+/// external resolution, but no `ResolutionDiff` is registered.
+struct GoWithoutComparison {
+    root: AbsoluteSystemPathBuf,
+}
+
+impl RepositoryContributor for GoWithoutComparison {
+    fn id(&self) -> ToolchainId {
+        ToolchainId::GO
+    }
+
+    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        Box::pin(async move {
+            let package = |name: &str, module: &str, relationships: Vec<Relationship>| {
+                DiscoveredPackage::package(
+                    Some(name.to_string()),
+                    self.root.join_components(&["packages", module, "go.mod"]),
+                )
+                .with_native_relationships(relationships)
+            };
+            let go_packages = vec![
+                package(
+                    "api",
+                    "api",
+                    vec![Relationship::internal(
+                        "consumer",
+                        DependencyKind::Production,
+                    )],
+                ),
+                package("consumer", "consumer", Vec::new()),
+                package("independent", "independent", Vec::new()),
+            ];
+            let aggregate = DiscoveredPackage::aggregate(
+                "go-workspace".to_string(),
+                self.root.join_component("go.work"),
+            )
+            .with_native_relationships(
+                ["api", "consumer", "independent"]
+                    .into_iter()
+                    .map(|name| Relationship::internal(name, DependencyKind::Production))
+                    .collect(),
+            );
+            let members = ["api", "consumer", "go-workspace", "independent"];
+            let packages = members
+                .iter()
+                .map(|member| {
+                    PackageResolution::new(
+                        (*member).to_string(),
+                        Vec::<ExternalPackageIdentity>::new(),
+                    )
+                })
+                .collect();
+            let resolution = ExternalResolutionDomain::new(
+                turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                ToolchainId::GO,
+                turbopath::AnchoredSystemPathBuf::default(),
+                members.map(String::from),
+                [turbopath::AnchoredSystemPathBuf::from_raw("go.work.sum").unwrap()],
+                ExternalResolutionData::Resolved {
+                    completeness: ResolutionCompleteness::Complete,
+                    packages,
+                },
+            );
+            let observation = ChangeObservation::new()
+                .with_resolution_file(
+                    "go.work.sum",
+                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                )
+                .with_resolution_file(
+                    "packages/api/go.sum",
+                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                )
+                .with_resolution_file(
+                    "packages/consumer/go.sum",
+                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                )
+                .with_resolution_file(
+                    "packages/independent/go.sum",
+                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                );
+            let mut packages = go_packages;
+            packages.push(aggregate);
+            Ok(
+                DiscoveredPackages::new(
+                    packages,
+                    vec![WorkspaceRoot::new("go", self.root.clone())],
+                )
+                .with_external_resolution(resolution)
+                .with_change_observation(observation),
+            )
+        })
+    }
+
+    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        Box::pin(async move {
+            let discovered = self.discover_packages().await?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                discovered.packages(),
+                discovered.workspace_roots(),
+            ))
+        })
+    }
+}
+
+async fn build_go_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
+    PackageGraph::builder(
+        root,
+        PackageJson::load(&root.join_component("package.json")).unwrap(),
+    )
+    .with_contributor(Arc::new(GoWithoutComparison {
+        root: root.to_owned(),
+    }))
+    .build()
+    .await
+    .unwrap()
+}
+
+async fn go_changed_packages_since(
+    root: &AbsoluteSystemPath,
+    from_ref: &str,
+) -> HashMap<PackageName, PackageInclusionReason> {
+    let graph = build_go_mixed_graph(root).await;
+    let scm = turborepo_scm::SCM::new(root);
+    let detector = ScopeChangeDetector::new(
+        root,
+        &scm,
+        &graph,
+        RepoFiles::new(),
+        std::iter::empty(),
+        Vec::new(),
+    )
+    .unwrap();
+    detector
+        .changed_packages(Some(from_ref), None, false, false, false)
+        .unwrap()
+}
+
+/// The written rule: a domain without a comparison selects all of its own
+/// packages. A Go resolution file change selects every Go package, including
+/// unrelated modules, while a JavaScript lockfile change beside it still goes
+/// to the JavaScript comparison.
+#[tokio::test]
+async fn uncompared_go_resolution_file_selects_every_go_package_and_not_javascript() {
+    use std::collections::BTreeSet;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    npm_workspace(dir);
+    write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.0"));
+    write_file(
+        dir,
+        "go.work",
+        "go 1.22\n\nuse (\n\t./packages/api\n\t./packages/consumer\n\t./packages/independent\n)\n",
+    );
+    write_file(dir, "go.work.sum", "");
+    for module in ["api", "consumer", "independent"] {
+        write_file(
+            dir,
+            &format!("packages/{module}/go.mod"),
+            &format!("module example.com/{module}\n"),
+        );
+        write_file(
+            dir,
+            &format!("packages/{module}/go.sum"),
+            "example.com/dep v1.0.0 h1:abc=\n",
+        );
+    }
+    git(dir, &["init", "--quiet"]);
+    git(dir, &["config", "user.email", "turbo-test@example.com"]);
+    git(dir, &["config", "user.name", "Turbo Test"]);
+    commit(dir, "initial");
+
+    let root = AbsoluteSystemPathBuf::try_from(dir).unwrap();
+    let graph = build_go_mixed_graph(&root).await;
+
+    assert_eq!(
+        graph
+            .resolution_files()
+            .iter()
+            .map(|file| {
+                (
+                    file.path().to_unix().to_string(),
+                    file.domain().as_str().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            ("package-lock.json".to_string(), "javascript".to_string()),
+            ("go.work.sum".to_string(), "go".to_string()),
+            ("packages/api/go.sum".to_string(), "go".to_string()),
+            ("packages/consumer/go.sum".to_string(), "go".to_string()),
+            ("packages/independent/go.sum".to_string(), "go".to_string()),
+        ]
+    );
+
+    let members: BTreeSet<String> = graph
+        .package_task_contexts()
+        .map(|context| context.package().as_str().to_string())
+        .collect();
+    assert_eq!(
+        members,
+        BTreeSet::from([
+            "//".to_string(),
+            "api".to_string(),
+            "consumer".to_string(),
+            "go-workspace".to_string(),
+            "independent".to_string(),
+            "leaf".to_string(),
+            "shared".to_string(),
+            "web".to_string(),
+        ])
+    );
+    let deps_of = |name: &str| -> BTreeSet<String> {
+        graph
+            .immediate_dependencies(&PackageNode::Workspace(PackageName::from(name)))
+            .unwrap()
+            .into_iter()
+            .filter_map(|node| match node {
+                PackageNode::Workspace(pkg) => Some(pkg.as_str().to_string()),
+                PackageNode::Root => None,
+            })
+            .collect()
+    };
+    assert_eq!(deps_of("web"), BTreeSet::from(["shared".to_string()]));
+    assert_eq!(deps_of("api"), BTreeSet::from(["consumer".to_string()]));
+    assert_eq!(
+        deps_of("go-workspace"),
+        BTreeSet::from([
+            "api".to_string(),
+            "consumer".to_string(),
+            "independent".to_string(),
+        ])
+    );
+
+    let unchanged = go_changed_packages_since(&root, "HEAD").await;
+    assert!(unchanged.is_empty(), "unchanged range: {unchanged:?}");
+
+    write_file(
+        dir,
+        "packages/api/go.sum",
+        "example.com/dep v1.0.1 h1:def=\n",
+    );
+    commit(dir, "bump go dependency");
+    let go_changed = go_changed_packages_since(&root, "HEAD~1").await;
+    assert!(
+        !go_changed
+            .values()
+            .any(|reason| matches!(reason, PackageInclusionReason::All(_))),
+        "an uncompared Go resolution change must stay scoped: {go_changed:?}"
+    );
+    let go_names: BTreeSet<String> = go_changed
+        .keys()
+        .filter(|name| **name != PackageName::Root)
+        .map(|name| name.as_str().to_string())
+        .collect();
+    assert_eq!(
+        go_names,
+        BTreeSet::from([
+            "api".to_string(),
+            "consumer".to_string(),
+            "go-workspace".to_string(),
+            "independent".to_string(),
+        ]),
+        "every Go package is selected, including the unrelated module"
+    );
+    assert!(
+        !go_names.contains("shared") && !go_names.contains("web") && !go_names.contains("leaf"),
+        "JavaScript packages stay unselected: {go_changed:?}"
+    );
+
+    write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.1"));
+    commit(dir, "bump npm dependency");
+    let js_changed = go_changed_packages_since(&root, "HEAD~1").await;
+    let js_names: BTreeSet<String> = js_changed
+        .keys()
+        .filter(|name| **name != PackageName::Root)
+        .map(|name| name.as_str().to_string())
+        .collect();
+    assert_eq!(
+        js_names,
+        BTreeSet::from(["shared".to_string()]),
+        "the JavaScript lockfile still uses its precise comparison: {js_changed:?}"
+    );
+
+    let combined = go_changed_packages_since(&root, "HEAD~2").await;
+    let combined_names: BTreeSet<String> = combined
+        .keys()
+        .filter(|name| **name != PackageName::Root)
+        .map(|name| name.as_str().to_string())
+        .collect();
+    assert_eq!(
+        combined_names,
+        BTreeSet::from([
+            "api".to_string(),
+            "consumer".to_string(),
+            "go-workspace".to_string(),
+            "independent".to_string(),
+            "shared".to_string(),
+        ]),
+        "each changed resolution file contributes through its own domain"
     );
 }

@@ -122,7 +122,9 @@ impl DefaultPackageChangeMapperWithLockfile {
         // Only intercept resolution files that this graph can actually diff.
         // Native resolution files without a registered `ResolutionDiff` (such
         // as Go's `go.sum` or `uv.toml`) keep their normal package-ownership
-        // mapping so an uncompared file never loses its owning-package seed.
+        // mapping so an uncompared file never loses its owning-package seed;
+        // the domain-without-comparison rule then selects every package that
+        // domain owns.
         let resolution_files = pkg_dep_graph
             .resolution_files()
             .iter()
@@ -1107,20 +1109,22 @@ mod tests {
         Ok(())
     }
 
-    /// A native resolution file without a registered `ResolutionDiff` (such as
-    /// a Go module's `go.sum`) must keep its owning-package seed instead of
-    /// being replaced by `Root`. Otherwise, a Yarn Classic repo with no JS
-    /// external dependencies parses an empty previous `go.sum` as an empty Yarn
-    /// lockfile and drops the Go module and its dependents from affected
-    /// selection.
+    /// The written rule: a native resolution file without a registered
+    /// `ResolutionDiff` (such as a Go module's `go.sum`) selects every package
+    /// its resolution domain owns instead of falling through to another
+    /// ecosystem's comparison or keeping only its owning-package seed.
     #[tokio::test]
-    async fn uncompared_native_resolution_file_preserves_owning_package_seed()
+    async fn uncompared_native_resolution_file_selects_all_domain_packages()
     -> Result<(), anyhow::Error> {
-        use std::sync::Arc;
+        use std::{collections::HashSet, sync::Arc};
 
         use crate::{
             change_knowledge::ChangeObservation,
             change_mapper::ChangedResolutionFile,
+            external_resolution::{
+                ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
+                PackageResolution, ResolutionCompleteness,
+            },
             relationships::{DependencyKind, Relationship},
             toolchain::{
                 DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -1151,10 +1155,38 @@ mod tests {
                         "api",
                         DependencyKind::Production,
                     )]);
+                    let independent = DiscoveredPackage::package(
+                        Some("independent".to_string()),
+                        self.root
+                            .join_components(&["packages", "independent", "go.mod"]),
+                    );
+                    let members = ["api", "consumer", "independent"];
+                    let packages = members
+                        .iter()
+                        .map(|member| {
+                            PackageResolution::new(
+                                (*member).to_string(),
+                                Vec::<ExternalPackageIdentity>::new(),
+                            )
+                        })
+                        .collect();
+                    let resolution = ExternalResolutionDomain::new(
+                        crate::go::RESOLUTION_DOMAIN.clone(),
+                        ToolchainId::GO,
+                        AnchoredSystemPathBuf::default(),
+                        members.map(String::from),
+                        [AnchoredSystemPathBuf::from_raw("go.work.sum")
+                            .map_err(|error| crate::toolchain::Error::Failed(Box::new(error)))?],
+                        ExternalResolutionData::Resolved {
+                            completeness: ResolutionCompleteness::Complete,
+                            packages,
+                        },
+                    );
                     Ok(DiscoveredPackages::new(
-                        vec![api, consumer],
+                        vec![api, consumer, independent],
                         vec![WorkspaceRoot::new("go", self.root.clone())],
                     )
+                    .with_external_resolution(resolution)
                     .with_change_observation(
                         ChangeObservation::new()
                             .with_resolution_file(
@@ -1203,6 +1235,10 @@ mod tests {
             &["packages", "consumer", "go.mod"],
             "module example.com/consumer\n",
         )?;
+        write(
+            &["packages", "independent", "go.mod"],
+            "module example.com/independent\n",
+        )?;
 
         let graph = PackageGraphBuilder::new(
             root,
@@ -1213,6 +1249,49 @@ mod tests {
         }))
         .build()
         .await?;
+
+        let members: std::collections::BTreeSet<String> = graph
+            .package_task_contexts()
+            .map(|context| context.package().as_str().to_string())
+            .collect();
+        assert_eq!(
+            members,
+            std::collections::BTreeSet::from([
+                "//".to_string(),
+                "api".to_string(),
+                "consumer".to_string(),
+                "independent".to_string(),
+                "web".to_string(),
+            ])
+        );
+        assert!(
+            graph
+                .immediate_dependencies(&crate::package_graph::PackageNode::Workspace(
+                    crate::package_graph::PackageName::from("consumer"),
+                ))
+                .unwrap()
+                .contains(&crate::package_graph::PackageNode::Workspace(
+                    crate::package_graph::PackageName::from("api"),
+                )),
+            "consumer keeps its dependency edge on api"
+        );
+        assert_eq!(
+            graph
+                .resolution_files()
+                .iter()
+                .map(|file| {
+                    (
+                        file.path().to_unix().to_string(),
+                        file.domain().as_str().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                ("yarn.lock".to_string(), "javascript".to_string()),
+                ("go.work.sum".to_string(), "go".to_string()),
+                ("packages/api/go.sum".to_string(), "go".to_string()),
+            ]
+        );
 
         let go_sum = AnchoredSystemPathBuf::from_raw(
             ["packages", "api", "go.sum"].join(std::path::MAIN_SEPARATOR_STR),
@@ -1234,20 +1313,52 @@ mod tests {
             packages.keys().map(|pkg| pkg.name.as_str()).collect();
         assert_eq!(
             names,
-            std::collections::BTreeSet::from(["api"]),
-            "Go module must remain the direct changed seed when go.sum has no ResolutionDiff"
+            std::collections::BTreeSet::from(["api", "consumer", "independent"]),
+            "an uncompared Go resolution file selects every Go package, including unrelated ones"
         );
-        let dependents = graph.ancestors(&crate::package_graph::PackageNode::Workspace(
-            crate::package_graph::PackageName::from("api"),
-        ));
+        for reason in packages.values() {
+            assert!(
+                matches!(
+                    reason,
+                    PackageInclusionReason::LockfileChanged { added, removed }
+                        if added.is_empty() && removed.is_empty()
+                ),
+                "the uncompared domain attributes no external change: {reason:?}"
+            );
+        }
+
+        let unchanged = mapper.changed_packages(HashSet::new(), LockfileContents::Unchanged)?;
+        let PackageChanges::Some(unchanged) = unchanged else {
+            panic!("an unchanged range must stay scoped");
+        };
         assert!(
-            dependents.contains(&crate::package_graph::PackageNode::Workspace(
-                crate::package_graph::PackageName::from("consumer"),
-            )),
-            "dependent Go module must remain reachable from the preserved api seed"
+            unchanged.is_empty(),
+            "unchanged inputs select nothing: {unchanged:?}"
         );
 
         let go_work_sum = AnchoredSystemPathBuf::from_raw("go.work.sum")?;
+        let root_result = mapper.changed_packages(
+            [go_work_sum.clone()].into(),
+            LockfileContents::Changed(vec![ChangedResolutionFile {
+                path: go_work_sum.clone(),
+                previous_contents: Vec::new(),
+            }]),
+        )?;
+        let PackageChanges::Some(root_packages) = root_result else {
+            panic!("expected scoped package changes, got {root_result:?}");
+        };
+        let root_names: std::collections::BTreeSet<&str> =
+            root_packages.keys().map(|pkg| pkg.name.as_str()).collect();
+        assert_eq!(
+            root_names,
+            std::collections::BTreeSet::from(["//", "api", "consumer", "independent"]),
+            "a root uncompared resolution file keeps its root seed and selects every Go package"
+        );
+        assert!(
+            !root_names.contains("web"),
+            "the JavaScript package stays unselected"
+        );
+
         let lockfile_mapper = super::DefaultPackageChangeMapperWithLockfile::new(&graph);
         assert!(
             matches!(

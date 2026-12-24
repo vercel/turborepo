@@ -84,6 +84,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 
     use crate::{
+        change_knowledge::ChangeObservation,
         external_resolution::{
             ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
             ExternalResolutionDomainId, PackageResolution, PackageResolutionChange,
@@ -165,7 +166,10 @@ mod test {
                             ),
                         ],
                     },
-                )))
+                ))
+                .with_change_observation(
+                    ChangeObservation::new().with_resolution_file(GLEAM_LOCK, self.domain.clone()),
+                ))
             })
         }
 
@@ -229,18 +233,26 @@ mod test {
         }
     }
 
-    async fn gleam_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
+    async fn gleam_graph_with_diffs(
+        root: &AbsoluteSystemPathBuf,
+        diffs: Vec<Arc<dyn ResolutionDiff>>,
+    ) -> PackageGraph {
         let domain = ExternalResolutionDomainId::new("gleam");
-        PackageGraphBuilder::new_optional(root, None)
+        let mut builder = PackageGraphBuilder::new_optional(root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(GleamContributor {
                 root: root.clone(),
-                domain: domain.clone(),
-            }))
-            .with_resolution_diff(Arc::new(GleamResolutionDiff { domain }))
-            .build()
-            .await
-            .unwrap()
+                domain,
+            }));
+        for diff in diffs {
+            builder = builder.with_resolution_diff(diff);
+        }
+        builder.build().await.unwrap()
+    }
+
+    async fn gleam_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
+        let domain = ExternalResolutionDomainId::new("gleam");
+        gleam_graph_with_diffs(root, vec![Arc::new(GleamResolutionDiff { domain })]).await
     }
 
     #[tokio::test]
@@ -300,5 +312,107 @@ mod test {
             ),
             Err(ChangedPackagesError::NoLockfile)
         ));
+    }
+
+    /// The written rule: a resolution domain without a comparison cannot
+    /// narrow a changed file to particular members, so every package the
+    /// domain owns is selected.
+    #[tokio::test]
+    async fn domain_without_comparison_selects_all_its_own_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(GLEAM_LOCK)
+            .create_with_contents("alpha 1.0.0\n")
+            .unwrap();
+        let graph = gleam_graph_with_diffs(&root, Vec::new()).await;
+
+        let path = AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap();
+        for previous in [b"alpha 0.9.0\n".as_slice(), b"alpha 1.0.0\n".as_slice()] {
+            let selected = graph
+                .changed_packages_from_lockfile_contents(&path, previous)
+                .unwrap();
+            let selected: Vec<(&str, String)> = selected
+                .iter()
+                .map(|change| {
+                    (
+                        change.package.name.as_str(),
+                        change.package.path.to_unix().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                selected,
+                [
+                    ("gleam-app", "apps/app".to_string()),
+                    ("gleam-lib", "packages/lib".to_string()),
+                    ("gleam-workspace", String::new()),
+                ],
+                "an uncompared domain selects every package it owns"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct WrongComparison {
+        domain: ExternalResolutionDomainId,
+        file: &'static str,
+    }
+
+    impl ResolutionDiff for WrongComparison {
+        fn domain(&self) -> &ExternalResolutionDomainId {
+            &self.domain
+        }
+
+        fn resolution_file(&self) -> &str {
+            self.file
+        }
+
+        fn changed_packages(
+            &self,
+            _context: &ResolutionDiffContext<'_>,
+            _previous_contents: &[u8],
+        ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
+            panic!("a resolution file must only use its owning domain's comparison");
+        }
+    }
+
+    /// File ownership comes from the resolution file's domain, not a path
+    /// match alone. A comparison that declares another domain, or another
+    /// file, must not intercept it.
+    #[tokio::test]
+    async fn resolution_file_only_uses_its_owning_domains_comparison() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(GLEAM_LOCK)
+            .create_with_contents("alpha 1.0.0\n")
+            .unwrap();
+        let graph = gleam_graph_with_diffs(
+            &root,
+            vec![
+                Arc::new(WrongComparison {
+                    domain: ExternalResolutionDomainId::new("other"),
+                    file: GLEAM_LOCK,
+                }),
+                Arc::new(WrongComparison {
+                    domain: ExternalResolutionDomainId::new("gleam"),
+                    file: "other.lock",
+                }),
+            ],
+        )
+        .await;
+
+        let path = AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap();
+        let selected = graph
+            .changed_packages_from_lockfile_contents(&path, b"alpha 0.9.0\n")
+            .unwrap();
+        let selected: Vec<&str> = selected
+            .iter()
+            .map(|change| change.package.name.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            ["gleam-app", "gleam-lib", "gleam-workspace"],
+            "a comparison for another domain or file must not intercept the change"
+        );
     }
 }

@@ -946,19 +946,30 @@ impl PackageGraph {
         self.change_knowledge.resolution_files()
     }
 
-    /// Whether this graph has a comparison adapter that diffs `file` when it
-    /// changes. JavaScript lockfiles always compare through the JavaScript
-    /// path; native resolution files are compared only when a
-    /// [`crate::resolution_diff::ResolutionDiff`] claims the file.
-    pub(crate) fn compares_resolution_file(
+    /// The resolution file this graph knows at `path`, paired with its owning
+    /// external-resolution domain.
+    fn resolution_file(&self, path: &AnchoredSystemPath) -> Option<&ResolutionFile> {
+        self.resolution_files()
+            .iter()
+            .find(|file| file.path() == path)
+    }
+
+    /// The comparison adapter registered for `file`, matched by both the
+    /// file's owning domain and its resolution path.
+    fn resolution_diff_for(
         &self,
-        file: &crate::change_knowledge::ResolutionFile,
-    ) -> bool {
-        file.domain() == &javascript::RESOLUTION_DOMAIN
-            || self
-                .resolution_diffs
-                .iter()
-                .any(|diff| diff.resolution_file() == file.path().to_unix().as_str())
+        file: &ResolutionFile,
+    ) -> Option<&Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.resolution_diffs.iter().find(|diff| {
+            diff.domain() == file.domain()
+                && diff.resolution_file() == file.path().to_unix().as_str()
+        })
+    }
+
+    /// Whether this graph has a comparison adapter that diffs `file` when it
+    /// changes, matched by the file's owning domain and path.
+    pub(crate) fn compares_resolution_file(&self, file: &ResolutionFile) -> bool {
+        self.resolution_diff_for(file).is_some()
     }
 
     /// Watch classification facts retained by this graph generation.
@@ -1282,17 +1293,22 @@ impl PackageGraph {
 
     /// The changes a changed resolution file makes to the packages whose
     /// external resolution it defines.
+    ///
+    /// The comparison belongs to the domain that owns `path` in
+    /// [`PackageGraph::resolution_files`]. A domain with no comparison for the
+    /// file cannot attribute the change, so every package the domain owns is
+    /// selected as a written rule; a path no domain owns is not a resolution
+    /// change.
     pub fn changed_packages_from_lockfile_contents(
         &self,
         path: &AnchoredSystemPath,
         previous_contents: &[u8],
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let Some(diff) = self
-            .resolution_diffs
-            .iter()
-            .find(|diff| diff.resolution_file() == path.as_str())
-        else {
-            return self.changed_javascript_packages_from_lockfile_contents(previous_contents);
+        let Some(file) = self.resolution_file(path) else {
+            return Err(ChangedPackagesError::NoLockfile);
+        };
+        let Some(diff) = self.resolution_diff_for(file) else {
+            return self.resolution_domain_changes(file.domain());
         };
 
         let changes = {
@@ -1325,6 +1341,42 @@ impl PackageGraph {
         };
 
         self.external_dependency_changes(changes)
+    }
+
+    /// Every package owned by a resolution domain whose comparison is absent.
+    ///
+    /// Without a comparison the domain cannot narrow a changed resolution file
+    /// to particular members, so the written rule selects all of them. If the
+    /// graph carries no membership for the domain, selection stays
+    /// undetermined rather than guessing another domain.
+    fn resolution_domain_changes(
+        &self,
+        domain: &ExternalResolutionDomainId,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let members = {
+            let resolution = self
+                .external_resolution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            resolution
+                .generation
+                .as_deref()
+                .and_then(|generation| generation.domain(domain))
+                .map(|domain| domain.members().to_vec())
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?
+        };
+        self.external_dependency_changes(
+            members
+                .into_iter()
+                .map(
+                    |package| crate::external_resolution::PackageResolutionChange {
+                        package,
+                        added: Vec::new(),
+                        removed: Vec::new(),
+                    },
+                )
+                .collect(),
+        )
     }
 
     pub fn package_resolution_states(&self) -> HashMap<String, PackageResolutionState> {

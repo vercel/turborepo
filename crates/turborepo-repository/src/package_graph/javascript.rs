@@ -1296,25 +1296,6 @@ pub(crate) fn warn_lockfile_read_error(
 }
 
 impl PackageGraph {
-    pub(super) fn changed_javascript_packages_from_lockfile_contents(
-        &self,
-        previous_lockfile_contents: &[u8],
-    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
-        let package_manager = self
-            .javascript()
-            .package_manager()
-            .ok_or(ChangedPackagesError::NoLockfile)?;
-        let root_package_json = self
-            .javascript()
-            .root_package_json()
-            .ok_or(ChangedPackagesError::NoLockfile)?;
-        let format = LockfileFormat::from(package_manager);
-        let yarnrc = format.read_yarnrc(self.repo_root())?;
-        let previous =
-            format.parse_lockfile(root_package_json, previous_lockfile_contents, yarnrc)?;
-        self.changed_packages_from_lockfile(previous.as_ref())
-    }
-
     /// Returns packages whose normalized external resolution changed from the
     /// provided previous lockfile. Callers remain responsible for detecting
     /// descriptor changes independently.
