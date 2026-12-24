@@ -200,10 +200,20 @@ async fn open(dir: &Path) -> Workspace {
         .unwrap()
 }
 
+/// Native relative paths use the platform separator; compare them in one form.
+fn unix_path(path: String) -> String {
+    path.replace('\\', "/")
+}
+
 fn pairs(packages: &[crate::Package]) -> Vec<(String, String)> {
     let mut pairs: Vec<_> = packages
         .iter()
-        .map(|package| (package.name.clone(), package.relative_path.clone()))
+        .map(|package| {
+            (
+                package.name.clone(),
+                unix_path(package.relative_path.clone()),
+            )
+        })
         .collect();
     pairs.sort_by(|left, right| left.1.cmp(&right.1));
     pairs
@@ -259,11 +269,12 @@ async fn resolution_files_select_their_owning_packages() {
         .unwrap()
         .into_iter()
         .map(|(path, details)| {
-            let mut dependencies = details.dependencies;
-            let mut dependents = details.dependents;
+            let mut dependencies: Vec<_> =
+                details.dependencies.into_iter().map(unix_path).collect();
+            let mut dependents: Vec<_> = details.dependents.into_iter().map(unix_path).collect();
             dependencies.sort();
             dependents.sort();
-            (path, (dependencies, dependents))
+            (unix_path(path), (dependencies, dependents))
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(
@@ -296,14 +307,9 @@ async fn resolution_files_select_their_owning_packages() {
         .await
         .is_empty()
     );
+    let leaf_file = ["packages", "leaf", "file.txt"].join(std::path::MAIN_SEPARATOR_STR);
     assert_eq!(
-        affected(
-            &workspace,
-            &["packages/leaf/file.txt"],
-            Some("HEAD"),
-            Some(true)
-        )
-        .await,
+        affected(&workspace, &[&leaf_file], Some("HEAD"), Some(true)).await,
         vec![("leaf".to_string(), "packages/leaf".to_string())]
     );
     assert_eq!(
