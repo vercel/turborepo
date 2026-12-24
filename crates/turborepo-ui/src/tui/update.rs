@@ -29,10 +29,6 @@ pub(super) fn update(
         } => {
             ignore_unknown_task(app.set_status(task, status, result, output_logs))?;
         }
-        Event::InternalStop => {
-            debug!("shutting down due to internal failure");
-            app.done = true;
-        }
         Event::Interrupt => {
             if let Some(interrupt) = interrupt {
                 interrupt();
@@ -169,7 +165,13 @@ fn ignore_unknown_task(result: Result<(), Error>) -> Result<(), Error> {
 
 #[cfg(test)]
 mod test {
-    use std::io::{self, Write};
+    use std::{
+        io::{self, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
@@ -258,6 +260,35 @@ mod test {
                 result: TaskResult::Success
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_event_notifies_the_signal_handler_once() -> Result<(), Error> {
+        let mut app = app(&["a"]);
+        let interruptions = Arc::new(AtomicUsize::new(0));
+        let counter = interruptions.clone();
+        let interrupt = move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        };
+
+        update(&mut app, Event::Interrupt, Some(&interrupt))?;
+
+        assert_eq!(interruptions.load(Ordering::SeqCst), 1);
+        assert!(
+            !app.done,
+            "the signal handler decides when the run ends, not the key press"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_event_without_a_handler_stops_the_terminal_ui() -> Result<(), Error> {
+        let mut app = app(&["a"]);
+
+        update(&mut app, Event::Interrupt, None)?;
+
+        assert!(app.done);
         Ok(())
     }
 

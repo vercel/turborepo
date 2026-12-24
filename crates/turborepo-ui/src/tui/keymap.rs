@@ -112,7 +112,8 @@ impl When {
 /// What a key does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Action {
-    /// Raises `SIGINT` on Unix; sends the interrupt event on Windows.
+    /// Stops the run through the app's interrupt callback, the same way a
+    /// Ctrl+C outside the terminal UI does.
     Interrupt,
     CopySelection,
     ExitInteractive,
@@ -168,11 +169,10 @@ impl Binding {
         self.when.matches(options) && self.keys.iter().any(|key| key.matches(key_event))
     }
 
-    /// The event the key produces. `None` when the key is handled without an
-    /// app event, as Ctrl+C is when the signal goes through.
+    /// The event the key produces. `None` when the key produces no app event.
     fn event(&self, key_event: KeyEvent) -> Option<Event> {
         Some(match &self.action {
-            Action::Interrupt => ctrl_c()?,
+            Action::Interrupt => Event::Interrupt,
             Action::CopySelection => Event::CopySelection,
             Action::ExitInteractive => Event::ExitInteractive,
             Action::ForwardToTask => Event::Input {
@@ -447,24 +447,6 @@ pub fn help_lines() -> Vec<String> {
         .collect()
 }
 
-#[cfg(unix)]
-fn ctrl_c() -> Option<Event> {
-    use nix::sys::signal;
-    match signal::raise(signal::SIGINT) {
-        Ok(_) => None,
-        // We're unable to send the signal, stop rendering to force shutdown
-        Err(_) => {
-            tracing::debug!("unable to send sigint, shutting down");
-            Some(Event::InternalStop)
-        }
-    }
-}
-
-#[cfg(windows)]
-fn ctrl_c() -> Option<Event> {
-    Some(Event::Interrupt)
-}
-
 /// A footer hint: the keys it advertises and the words after them.
 pub struct Hint {
     keys: &'static [Key],
@@ -736,6 +718,27 @@ mod test {
         let mut options = context(When::Pane);
         options.has_selection = true;
         assert_eq!(action(options, Key::Ctrl('c')), Some(Action::Interrupt));
+    }
+
+    /// The terminal UI consumes Ctrl+C itself in raw mode, so every platform
+    /// gets the interrupt as an app event that reaches the signal handler.
+    /// Raising an OS signal here instead would leave Unix with a second path
+    /// to the same shutdown.
+    #[test]
+    fn ctrl_c_reaches_the_app_as_an_interrupt_event() {
+        for focus in [task_list(), pane(), search(), search_locked()] {
+            let mut options = options(focus);
+            options.has_selection = true;
+            options.is_help_popup_open = true;
+            options.is_log_panel_open = true;
+            assert!(
+                matches!(
+                    resolve(options, press(Key::Ctrl('c'))),
+                    Some(Event::Interrupt)
+                ),
+                "Ctrl+C in the {focus:?} layout should interrupt the run like it does on Windows"
+            );
+        }
     }
 
     #[test]

@@ -28,8 +28,7 @@ pub enum Event {
     },
     PaneSizeQuery(oneshot::Sender<PaneSize>),
     Stop(oneshot::Sender<()>),
-    // Stop initiated by the TUI itself
-    InternalStop,
+    /// A Ctrl+C the terminal UI consumed itself, so no OS signal was raised.
     Interrupt,
     Up,
     Down,
