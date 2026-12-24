@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use turborepo_log::{Logger, StructuredLogSink, sinks::collector::CollectorSink};
 use turborepo_style::ColorConfig;
-
-use crate::{TerminalSink, TuiSink};
+use turborepo_tui::TuiSink;
+use turborepo_ui::TerminalSink;
 
 /// Owns the shared sink handles and coordinates their lifecycle.
 ///
@@ -20,10 +20,11 @@ use crate::{TerminalSink, TuiSink};
 ///    `--json` mode).
 /// 3. `init_logger()` registers sinks with the global `turborepo_log` logger.
 /// 4. Emit prelude logs (Info to stdout unless `stdout_reserved` or omitted).
-/// 5. If TUI starts, its thread holds a [`ScreenGuard`](crate::ScreenGuard) on
-///    `terminal`, and the caller connects `tui.connect(sender)` to forward
-///    buffered events. If TUI does not start, call `enable_for_stream()` to
-///    disable `tui` buffering without altering `stdout_reserved`.
+/// 5. If TUI starts, its thread holds a
+///    [`ScreenGuard`](turborepo_ui::ScreenGuard) on `terminal`, and the caller
+///    connects `tui.connect(sender)` to forward buffered events. If TUI does
+///    not start, call `enable_for_stream()` to disable `tui` buffering without
+///    altering `stdout_reserved`.
 pub struct LogSinks {
     pub terminal: Arc<TerminalSink>,
     pub tui: Arc<TuiSink>,
@@ -113,10 +114,41 @@ impl LogSinks {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
     use turborepo_log::{Level, LogEvent, LogSink, Source, Subsystem};
+    use turborepo_tui::TuiSender;
 
     use super::*;
-    use crate::terminal_sink::Recorder;
+
+    #[derive(Clone, Default)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Recorder {
+        fn bytes(&self) -> Vec<u8> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.bytes()).into_owned()
+        }
+    }
+
+    impl std::io::Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn info_event(msg: &str) -> LogEvent {
         LogEvent::new(Level::Info, Source::turbo(Subsystem::Run), msg)
@@ -203,10 +235,10 @@ mod tests {
         handle.warn("json-only warn").emit();
 
         // TuiSink was disabled rather than buffering events forever in --json mode.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        sinks.tui.connect(crate::tui::TuiSender::new_for_test(tx));
+        let (sender, mut receiver) = TuiSender::new();
+        sinks.tui.connect(sender);
         assert!(
-            rx.try_recv().is_err(),
+            receiver.recv().now_or_never().is_none(),
             "disabled TuiSink must not have buffered any events"
         );
     }

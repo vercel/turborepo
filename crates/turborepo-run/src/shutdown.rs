@@ -255,7 +255,7 @@ impl Run {
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
         let color_config = self.color_config();
-        let use_tui = self.execution.opts.run_opts.ui_mode.use_tui();
+        let use_tui = self.execution.opts.run_opts.output.presenter.use_tui();
         tokio::spawn(async move {
             let Ok(guard) = subscriber.listen().await else {
                 tracing::debug!(

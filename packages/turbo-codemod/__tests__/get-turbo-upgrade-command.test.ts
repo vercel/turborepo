@@ -1,6 +1,7 @@
 import path from "node:path";
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
+import type { PackageManager } from "@turbo/utils/types";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest, afterEach } from "@jest/globals";
 import { getTurboUpgradeCommand } from "../src/commands/migrate/steps/get-turbo-upgrade-command";
@@ -15,7 +16,7 @@ jest.mock<typeof import("@turbo/workspaces")>("@turbo/workspaces", () => ({
 
 interface TestCase {
   version: string;
-  packageManager: turboUtils.PackageManager;
+  packageManager: PackageManager;
   packageManagerVersion: string;
   fixture: string;
   expected: string;
@@ -615,7 +616,7 @@ describe("get-turbo-upgrade-command", () => {
           }
         });
       const mockGetPackageManagersBinPaths = jest
-        .spyOn(turboUtils, "getPackageManagersBinPaths")
+        .spyOn(managers, "getPackageManagersBinPaths")
         .mockResolvedValue({
           pnpm: undefined,
           npm: undefined,
@@ -626,7 +627,7 @@ describe("get-turbo-upgrade-command", () => {
           vlt: undefined
         });
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
@@ -683,7 +684,7 @@ describe("get-turbo-upgrade-command", () => {
           return undefined;
         });
       const mockGetPackageManagersBinPaths = jest
-        .spyOn(turboUtils, "getPackageManagersBinPaths")
+        .spyOn(managers, "getPackageManagersBinPaths")
         .mockResolvedValue({
           pnpm: `/global/pnpm/bin`,
           npm: `/global/npm/bin`,
@@ -695,7 +696,7 @@ describe("get-turbo-upgrade-command", () => {
         });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
@@ -857,7 +858,7 @@ describe("get-turbo-upgrade-command", () => {
         });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: "8.0.0",
           npm: undefined,
@@ -918,7 +919,7 @@ describe("get-turbo-upgrade-command", () => {
           });
 
         const mockGetAvailablePackageManagers = jest
-          .spyOn(turboUtils, "getAvailablePackageManagers")
+          .spyOn(managers, "getAvailablePackageManagers")
           .mockResolvedValue({
             pnpm: "8.0.0",
             npm: undefined,

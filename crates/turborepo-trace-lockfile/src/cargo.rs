@@ -291,7 +291,7 @@ fn ids(lock: &CargoLock) -> Vec<Target> {
 }
 
 /// First-match index for `name`, `name version`, and `name version (source)`.
-struct DepIndex<'a> {
+pub struct DepIndex<'a> {
     by_name: HashMap<&'a str, usize>,
     by_name_ver: HashMap<(&'a str, &'a str), usize>,
     by_name_src: HashMap<(&'a str, &'a str), usize>,
@@ -299,7 +299,8 @@ struct DepIndex<'a> {
 }
 
 impl<'a> DepIndex<'a> {
-    fn build(lock: &'a CargoLock) -> Self {
+    /// Index the packages in this lockfile by Cargo dependency notation.
+    pub fn build(lock: &'a CargoLock) -> Self {
         let mut idx = Self {
             by_name: HashMap::new(),
             by_name_ver: HashMap::new(),
@@ -312,10 +313,20 @@ impl<'a> DepIndex<'a> {
                 .entry((p.name.as_str(), p.version.as_str()))
                 .or_insert(i);
             if let Some(src) = p.source.as_deref() {
-                idx.by_name_src.entry((p.name.as_str(), src)).or_insert(i);
-                idx.by_all
-                    .entry((p.name.as_str(), p.version.as_str(), src))
-                    .or_insert(i);
+                // Cargo writes the commit in the package source but omits it
+                // in dependency lists. Keep the query (branch, tag or rev).
+                let unpinned = src
+                    .split_once('#')
+                    .map(|(url, _)| url)
+                    .filter(|url| url.starts_with("git+"));
+                for source in std::iter::once(src).chain(unpinned) {
+                    idx.by_name_src
+                        .entry((p.name.as_str(), source))
+                        .or_insert(i);
+                    idx.by_all
+                        .entry((p.name.as_str(), p.version.as_str(), source))
+                        .or_insert(i);
+                }
             }
         }
         idx
@@ -323,7 +334,7 @@ impl<'a> DepIndex<'a> {
 
     /// The package a `dependencies` entry (`name`, `name version`,
     /// `name version (source)`) refers to. First match, as a linear scan would.
-    fn find(&self, entry: &str) -> Option<usize> {
+    pub fn find(&self, entry: &str) -> Option<usize> {
         let (head, source) = match entry.split_once(" (") {
             Some((h, s)) => (h, Some(s.trim_end_matches(')'))),
             None => (entry, None),

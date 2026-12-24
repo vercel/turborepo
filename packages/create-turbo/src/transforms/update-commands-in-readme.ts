@@ -1,6 +1,6 @@
 import path from "node:path";
 import fs from "fs-extra";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 import { TransformError } from "./errors";
 import type { TransformInput, TransformResult } from "./types";
 

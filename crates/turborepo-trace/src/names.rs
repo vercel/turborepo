@@ -13,7 +13,7 @@
 //! (`turborepo_trace_core::names::TEST_TAG`; the Rust plugin does, for
 //! `#[cfg(test)]` items and test files). A package that depends on that package
 //! is built without the code, so those names are kept out of the index and
-//! added, per package, in a pass over that package's entries ([`apply`]). So
+//! added only for test targets that compile the code ([`apply`]). So
 //! are all the names of a Rust file that is a module only behind
 //! `#[cfg(test)]` ([`crate::rustnames::test_modules`]).
 //!
@@ -80,7 +80,7 @@ pub(crate) struct Layer {
     pub exhausted: bool,
     /// Source files that read runtime data whose names could not be read.
     /// Their computed reads stay open.
-    pub open_readers: Vec<NodeId>,
+    open_readers: OpenReaders,
 }
 
 /// Whether `path` is a manifest or configuration that tools read (the package
@@ -870,23 +870,10 @@ fn data_nodes<G: GraphView, E: GraphView>(g: &G, engine: &Engine<'_, E>) -> Vec<
     out
 }
 
-/// Source files that import or read `n` as runtime data.
-fn runtime_readers<G: GraphView, E: GraphView>(
-    g: &G,
-    engine: &Engine<'_, E>,
-    n: NodeId,
-) -> Vec<NodeId> {
-    let rev = engine.reverse();
-    let (srcs, attrs) = rev.neighbors(n);
-    srcs.iter()
-        .zip(attrs)
-        .filter_map(|(&s, &a)| {
-            let s = NodeId(s);
-            (turborepo_trace_graph::runtime_data_consumption(a)
-                && g.lang(s).is_some_and(|l| !l.starts_with("task")))
-            .then_some(s)
-        })
-        .collect()
+#[derive(Default)]
+struct OpenReaders {
+    ordinary: Vec<NodeId>,
+    test_only: Vec<NodeId>,
 }
 
 /// The names of the data files, from the cache where a file is unchanged.
@@ -895,7 +882,7 @@ fn data_facts<V: GraphView>(
     engine: &Engine<'_, V>,
     root: &Path,
     cache: &Path,
-) -> (Vec<DataEntry>, usize, Vec<NodeId>) {
+) -> (Vec<DataEntry>, usize, OpenReaders) {
     let key = graph_key(g);
     let cached = read_cache(cache);
     let fresh_list = cached.as_ref().is_none_or(|c| c.0 != key);
@@ -979,10 +966,22 @@ fn data_facts<V: GraphView>(
     if scanned > 0 || fresh_list {
         write_cache(g, cache, key, &entries);
     }
-    let mut open_readers = Vec::new();
+    let mut open_readers = OpenReaders::default();
     for e in &entries {
         if e.fact == UNANALYZED {
-            open_readers.extend(runtime_readers(g, engine, NodeId(e.node)));
+            let (sources, attrs) = engine.reverse().neighbors(NodeId(e.node));
+            for (&source, &attr) in sources.iter().zip(attrs) {
+                let reader = NodeId(source);
+                if turborepo_trace_graph::runtime_data_consumption(attr)
+                    && g.lang(reader).is_some_and(|l| !l.starts_with("task"))
+                {
+                    if attr.is_test() {
+                        open_readers.test_only.push(reader);
+                    } else {
+                        open_readers.ordinary.push(reader);
+                    }
+                }
+            }
         }
     }
     (entries, scanned, open_readers)
@@ -1022,7 +1021,7 @@ pub(crate) fn build<V: GraphView>(
             data_scanned: 0,
             elapsed: t.elapsed(),
             exhausted: true,
-            open_readers: Vec::new(),
+            open_readers: OpenReaders::default(),
         };
     }
     let mut index = NameIndex::new();
@@ -1189,10 +1188,13 @@ pub(crate) fn apply<V: GraphView + Sync>(
         return 0;
     }
     if layer.exhausted {
-        let sites = engine.named_sites(opts);
-        let added = retain_uncertainty(g, engine, &sites, entries, opts, report);
+        let sites = OpenReaders {
+            ordinary: engine.named_sites(opts),
+            test_only: Vec::new(),
+        };
+        let added = retain_uncertainty(g, engine, &sites, entries, runtime_entries, opts, report);
         if let Some((extra, into)) = also {
-            retain_uncertainty(g, engine, &sites, extra, opts, into);
+            retain_uncertainty(g, engine, &sites, extra, extra, opts, into);
         }
         return added;
     }
@@ -1204,6 +1206,10 @@ pub(crate) fn apply<V: GraphView + Sync>(
         engine.named_affected(index, changes, entries, Some(runtime), opts, &cwds, &tasks)
     };
     let pass = |entries: &NodeSet, runtime: &NodeSet| pass_with(&layer.index, entries, runtime);
+    let mut also = also;
+    if let Some((extra, into)) = &mut also {
+        retain_uncertainty(g, engine, &layer.open_readers, extra, extra, opts, into);
+    }
     let mut merge_tests = |mut results: Vec<turborepo_trace_graph::names::NamedResult>| {
         let isolated = NodeSet::from_iter_in(
             g.node_count(),
@@ -1242,16 +1248,46 @@ pub(crate) fn apply<V: GraphView + Sync>(
         }
         None => merge_tests(pass(entries, runtime_entries)),
     };
+    let added = added
+        + retain_uncertainty(
+            g,
+            engine,
+            &layer.open_readers,
+            entries,
+            runtime_entries,
+            opts,
+            report,
+        );
     if layer.scoped.is_empty() {
         return added;
     }
-    // The code that only a crate's own tests load: its names count for the
-    // entries of that crate (its Rust tests, and any `--tasks` entry that runs
-    // its Cargo tests), in a pass of their own with those names added.
-    let crates: Vec<(NodeId, String)> = entries
-        .iter()
-        .filter_map(|n| Some((n, crate::rustnames::crate_dir(g, n)?)))
-        .collect();
+    let mut scoped_added = 0;
+    let files: Vec<_> = layer.scoped.iter().flat_map(|(_, files)| files).collect();
+    // Group targets that compile the same test-only names. In particular an
+    // integration test links the library, but not its unit tests.
+    let mut groups = std::collections::BTreeMap::<Vec<usize>, Vec<NodeId>>::new();
+    for entry in entries.iter().filter(|&n| g.path(n).ends_with(".rs")) {
+        let modules = crate::rustnames::target_modules(engine, entry);
+        let visible: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| modules.contains(f.node).then_some(i))
+            .collect();
+        if !visible.is_empty() {
+            groups.entry(visible).or_default().push(entry);
+        }
+    }
+    for (visible, targets) in groups {
+        let targets = NodeSet::from_iter_in(g.node_count(), targets);
+        let mut index = layer.index.clone();
+        for i in visible {
+            add_names(&mut index, files[i], false, &|_| true);
+        }
+        let mut runtime = targets.clone();
+        runtime.intersect_with(runtime_entries);
+        scoped_added += merge(g, pass_with(&index, &targets, &runtime), report);
+    }
+    // A Cargo task still runs all of its package's test targets.
     const CARGO_TEST: &str = "cargo-test";
     let task_nodes: Vec<NodeId> = entries.iter().filter(|&n| g.task(n).is_some()).collect();
     let task_runs: Vec<(NodeId, crate::workflows::JobRuns)> = if task_nodes.is_empty() {
@@ -1266,17 +1302,7 @@ pub(crate) fn apply<V: GraphView + Sync>(
             })
             .collect()
     };
-    let mut scoped_added = 0;
     for (dir, files) in &layer.scoped {
-        let of_crate = |set: &NodeSet| {
-            NodeSet::from_iter_in(
-                g.node_count(),
-                crates
-                    .iter()
-                    .filter(|(n, d)| d == dir && set.contains(*n))
-                    .map(|(n, _)| *n),
-            )
-        };
         let tasks_of_crate = |set: &NodeSet| {
             NodeSet::from_iter_in(
                 g.node_count(),
@@ -1293,28 +1319,15 @@ pub(crate) fn apply<V: GraphView + Sync>(
                     .map(|(n, _)| *n),
             )
         };
-        let mine = of_crate(entries);
         let task_mine = tasks_of_crate(entries);
-        if mine.iter().next().is_none() && task_mine.iter().next().is_none() {
-            continue;
-        }
-        let mut index = layer.index.clone();
-        for f in files {
-            add_names(&mut index, f, false, &|_| true);
-        }
-        if mine.iter().next().is_some() {
-            scoped_added += merge(
-                g,
-                pass_with(&index, &mine, &of_crate(runtime_entries)),
-                report,
-            );
-        }
-        if task_mine.iter().next().is_some() {
+        if !task_mine.is_empty() {
+            let mut index = layer.index.clone();
             // `cargo test` runs each crate's tests in the crate's directory, even
             // when the task invoking cargo lives in another package (such as the
             // workspace root). Anchor the crate's test-only working-directory uses
             // at `dir` so task entries outside `dir` receive them too.
             for f in files {
+                add_names(&mut index, f, false, &|_| true);
                 if let Some(line) = f.cwd {
                     index.add_location(f.node, dir, line);
                 }
@@ -1326,7 +1339,7 @@ pub(crate) fn apply<V: GraphView + Sync>(
             );
         }
     }
-    added + scoped_added + retain_uncertainty(g, engine, &layer.open_readers, entries, opts, report)
+    added + scoped_added
 }
 
 /// Selects every entry that reaches one of `sites`, as an open uncertainty.
@@ -1334,8 +1347,9 @@ pub(crate) fn apply<V: GraphView + Sync>(
 fn retain_uncertainty<V: GraphView>(
     g: &Graph,
     engine: &Engine<'_, V>,
-    sites: &[NodeId],
+    sites: &OpenReaders,
     entries: &NodeSet,
+    runtime_entries: &NodeSet,
     opts: &AffectedOptions,
     report: &mut AffectedReport,
 ) -> usize {
@@ -1344,44 +1358,51 @@ fn retain_uncertainty<V: GraphView>(
         Policy::Affected => Verdict::Affected,
         Policy::Unknown => Verdict::Unknown,
     };
-    if sites.is_empty() {
+    if sites.ordinary.is_empty() && sites.test_only.is_empty() {
         return 0;
     }
-    let count = g.node_count() as usize;
-    let rev = engine.reverse();
-    let mut parent = vec![u32::MAX; count];
-    let mut queue = Vec::new();
-    for &s in sites {
-        if parent[s.index()] == u32::MAX {
-            parent[s.index()] = s.0;
-            queue.push(s.0);
-        }
-    }
-    let mut head = 0;
-    while head < queue.len() {
-        let n = queue[head];
-        head += 1;
-        let (srcs, _) = rev.neighbors(NodeId(n));
-        for &s in srcs {
-            if parent[s as usize] == u32::MAX {
-                parent[s as usize] = n;
-                queue.push(s);
-            }
-        }
-    }
-    let mut present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
+    // Match the normal names pass: transpiled tests do not load type-only imports.
+    let mut rest = entries.clone();
+    rest.difference_with(runtime_entries);
+    let paths = [(runtime_entries, true), (&rest, false)]
+        .into_iter()
+        .filter(|(set, _)| !set.is_empty())
+        .flat_map(|(set, runtime_only)| {
+            let tasks =
+                NodeSet::from_iter_in(g.node_count(), set.iter().filter(|&n| g.task(n).is_some()));
+            let tests =
+                NodeSet::from_iter_in(g.node_count(), set.iter().filter(|&n| g.task(n).is_none()));
+            let task_paths = (!tasks.is_empty()).then(|| {
+                engine.uncertainty_paths(
+                    &sites.ordinary,
+                    &sites.test_only,
+                    &tasks,
+                    true,
+                    runtime_only,
+                )
+            });
+            let test_paths = (!tests.is_empty()).then(|| {
+                engine.uncertainty_paths(
+                    &sites.ordinary,
+                    &sites.test_only,
+                    &tests,
+                    false,
+                    runtime_only,
+                )
+            });
+            task_paths
+                .into_iter()
+                .flatten()
+                .chain(test_paths.into_iter().flatten())
+                .collect::<Vec<_>>()
+        });
+    let present: HashSet<NodeId> = report.entries.iter().map(|e| e.entry).collect();
     let mut extra = Vec::new();
-    for e in entries.iter() {
-        if parent[e.index()] == u32::MAX || !present.insert(e) {
+    for witness in paths {
+        let Some(&e) = witness.last() else { continue };
+        if present.contains(&e) {
             continue;
         }
-        let mut witness = vec![e];
-        let mut n = e.0;
-        while parent[n as usize] != n && parent[n as usize] != u32::MAX && witness.len() <= count {
-            n = parent[n as usize];
-            witness.push(NodeId(n));
-        }
-        witness.reverse();
         let site = witness.first().copied().unwrap_or(e);
         extra.push(EntryResult {
             entry: e,

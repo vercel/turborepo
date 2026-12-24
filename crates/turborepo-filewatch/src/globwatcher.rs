@@ -1873,6 +1873,7 @@ mod test {
                         .as_std_path()
                         .to_owned(),
                 )))
+            .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(

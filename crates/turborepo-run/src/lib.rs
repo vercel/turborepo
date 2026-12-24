@@ -7,10 +7,13 @@ pub mod boundaries;
 pub mod builder;
 pub mod engine_loader;
 mod error;
+mod log_sinks;
 mod managed;
 mod microfrontends_proxy;
 pub mod opts;
+mod plan;
 
+pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
 pub use shutdown::RunStopper;
 pub use turborepo_task_executor::ManagedEnvironment;
@@ -57,7 +60,7 @@ use turborepo_repository::{
     repo_files::RepoFiles,
 };
 pub use turborepo_run_cache::RunCache;
-use turborepo_run_context::RepoContext;
+use turborepo_run_context::Workspace;
 use turborepo_run_summary::{
     GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
     SummaryConfig,
@@ -73,9 +76,10 @@ use turborepo_task_hash::{
     deferred_task_hash_message, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
+use turborepo_tui::{self as tui, TuiSender};
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{TaskDefinition, UIMode};
-use turborepo_ui::{TerminalSink, tui, tui::TuiSender};
+use turborepo_ui::TerminalSink;
 
 pub use crate::error::Error;
 use crate::opts::{Opts, RemoteCacheDisabledReason};
@@ -150,6 +154,7 @@ impl PendingRepoIndex {
 pub(crate) struct ExecutionContext {
     pub(crate) start_at: DateTime<Local>,
     pub(crate) opts: Arc<Opts>,
+    pub(crate) filter_selectors: Arc<[turborepo_scope::TargetSelector]>,
     pub(crate) env_at_execution_start: EnvironmentVariableMap,
     pub(crate) managed_environment: Option<Arc<ManagedRun>>,
     pub(crate) filtered_pkgs: HashSet<PackageName>,
@@ -183,7 +188,7 @@ pub(crate) struct RunServices {
 
 #[derive(Clone)]
 pub struct Run {
-    repo: Arc<RepoContext>,
+    workspace: Arc<Workspace>,
     /// The run's parsed repository files, shared with graph construction.
     repo_files: RepoFiles,
     execution: ExecutionContext,
@@ -455,7 +460,7 @@ impl Run {
         if should_print_version() {
             turborepo_log::info(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
-                format!("{pad}• turbo {}", self.repo.version),
+                format!("{pad}• turbo {}", self.workspace.version),
             )
             .emit();
         }
@@ -527,7 +532,7 @@ impl Run {
     }
 
     pub fn turbo_json_loader(&self) -> &UnifiedTurboJsonLoader {
-        &self.repo.turbo_json_loader
+        &self.workspace.turbo_json_loader
     }
 
     pub fn opts(&self) -> &Opts {
@@ -535,11 +540,15 @@ impl Run {
     }
 
     pub fn repo_root(&self) -> &AbsoluteSystemPath {
-        &self.repo.repo_root
+        &self.workspace.repo_root
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
     }
 
     pub fn scm(&self) -> &SCM {
-        &self.repo.scm
+        &self.workspace.scm
     }
 
     /// The run's cache (local, remote, signing and `--cache` as configured).
@@ -548,7 +557,7 @@ impl Run {
     }
 
     pub fn root_turbo_json(&self) -> &TurboJson {
-        &self.repo.root_turbo_json
+        &self.workspace.root_turbo_json
     }
 
     // Produces the transitive closure of the filtered packages,
@@ -597,14 +606,14 @@ impl Run {
     }
 
     pub fn pkg_dep_graph(&self) -> &PackageGraph {
-        &self.repo.pkg_dep_graph
+        &self.workspace.pkg_dep_graph
     }
 
     /// The package graph as a shared handle so watch-mode partial reruns can
     /// reuse it when no graph-defining file (manifests, lockfile, workspace
     /// configuration) changed between runs.
     pub fn pkg_dep_graph_handle(&self) -> Arc<PackageGraph> {
-        self.repo.pkg_dep_graph.clone()
+        self.workspace.pkg_dep_graph.clone()
     }
 
     pub fn engine(&self) -> &Engine<Built, TaskDefinition> {
@@ -616,15 +625,15 @@ impl Run {
     }
 
     pub fn color_config(&self) -> ColorConfig {
-        self.repo.color_config
+        self.workspace.color_config
     }
 
     pub fn has_tui(&self) -> bool {
-        self.execution.opts.run_opts.ui_mode.use_tui()
+        self.execution.opts.run_opts.output.presenter.use_tui()
     }
 
     pub fn should_start_ui(&self) -> Result<bool, Error> {
-        Ok(self.execution.opts.run_opts.ui_mode.use_tui()
+        Ok(self.execution.opts.run_opts.output.presenter.use_tui()
             && self.execution.opts.run_opts.dry_run.is_none()
             && tui::terminal_big_enough()?)
     }
@@ -633,7 +642,7 @@ impl Run {
         self: &Arc<Self>,
         terminal_sink: Arc<TerminalSink>,
     ) -> UIResult<TuiSender> {
-        match self.execution.opts.run_opts.ui_mode {
+        match self.execution.opts.run_opts.output.presenter {
             UIMode::Tui => self.start_terminal_ui(terminal_sink).await,
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
@@ -913,7 +922,7 @@ impl Run {
         let run_tracker = RunTracker::new(
             self.execution.start_at,
             self.execution.opts.synthesize_command(),
-            self.repo.version,
+            self.workspace.version,
             Vendor::get_user(),
             self.services.observability_handle.clone(),
         )
@@ -928,11 +937,11 @@ impl Run {
             concurrency: run_opts.concurrency,
             env_mode: run_opts.env_mode,
             continue_on_error: run_opts.continue_on_error,
-            log_order: run_opts.log_order,
+            log_order: run_opts.output.log_order,
             log_prefix: run_opts.log_prefix,
             single_package: run_opts.single_package,
             is_github_actions: run_opts.is_github_actions,
-            ui_mode: run_opts.ui_mode,
+            ui_mode: run_opts.output.presenter,
         };
 
         let pane_size_rx = ui_sender
@@ -941,7 +950,7 @@ impl Run {
             .map(TuiSender::subscribe_pane_size);
 
         let mut visitor = Visitor::new(
-            self.repo.as_ref(),
+            self.workspace.as_ref(),
             self.services.run_cache.clone(),
             run_tracker,
             &self.execution.task_access,
@@ -1278,8 +1287,8 @@ fn query_boundary_diagnostic(
 }
 
 impl turborepo_query_api::QueryRun for Run {
-    fn repo_context(&self) -> &RepoContext {
-        &self.repo
+    fn workspace(&self) -> &Workspace {
+        &self.workspace
     }
 
     fn package_tags(&self, package: &PackageName) -> Vec<String> {
@@ -1417,6 +1426,7 @@ impl turborepo_query_api::QueryRun for Run {
         builder::RunBuilder::calculate_filtered_packages(
             self.repo_root(),
             &opts,
+            &self.execution.filter_selectors,
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),

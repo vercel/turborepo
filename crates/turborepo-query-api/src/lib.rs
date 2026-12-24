@@ -24,7 +24,7 @@ use std::{
 
 use thiserror::Error;
 use turborepo_repository::{change_mapper::PackageInclusionReason, package_graph::PackageName};
-use turborepo_run_context::RepoContext;
+use turborepo_run_context::Workspace;
 use turborepo_types::TaskDefinition;
 
 /// A task identity used by the query contract without exposing the engine's
@@ -83,11 +83,11 @@ pub type TaskHashesFuture<'a> = Pin<
 
 /// The interface that the query layer requires from a run context.
 ///
-/// Repository data is exposed through `RepoContext`, while engine data is
+/// Repository data is exposed through `Workspace`, while engine data is
 /// projected into task IDs, definitions, and graph traversals. This keeps the
 /// engine's built-state type and graph implementation out of the interface.
 pub trait QueryRun: Send + Sync + 'static {
-    fn repo_context(&self) -> &RepoContext;
+    fn workspace(&self) -> &Workspace;
 
     /// Package labels from the package's loaded turbo.json, not task labels.
     /// Returns an empty list when no configuration or tags can be loaded.

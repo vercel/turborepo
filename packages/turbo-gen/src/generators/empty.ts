@@ -1,7 +1,8 @@
 import path from "node:path";
 import fs from "fs-extra";
 import picocolors from "picocolors";
-import { logger, type PackageJson, type DependencyGroups } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import type { PackageJson, DependencyGroups } from "@turbo/utils/types";
 import { gatherAddRequirements } from "../utils/gather-add-requirements";
 import type { TurboGeneratorArguments } from "./types";
 

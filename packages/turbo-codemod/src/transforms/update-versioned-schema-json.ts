@@ -38,9 +38,9 @@ import path from "node:path";
 import { gte, coerce, parse } from "semver";
 import {
   getTurboConfigs,
-  readTurboJson,
   resolveTurboConfigPath
-} from "@turbo/utils";
+} from "@turbo/utils/get-turbo-configs";
+import { readTurboJson } from "@turbo/utils/turbo-json";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
 import type { Transformer, TransformerArgs } from "../types";

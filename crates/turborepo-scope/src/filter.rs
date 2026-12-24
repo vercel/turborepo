@@ -5,7 +5,6 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    str::FromStr,
 };
 
 use tracing::debug;
@@ -186,7 +185,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         }
     }
 
-    /// Resolve the set of packages matching the given filter patterns.
+    /// Resolve the set of packages matching the given parsed filter selectors.
     ///
     /// Returns the matched packages alongside a [`FilterMode`] that
     /// describes the kind of filter that was applied. The caller uses
@@ -199,9 +198,10 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
     pub fn resolve(
         &self,
         affected: &Option<(Option<String>, Option<String>)>,
-        patterns: &[String],
+        selectors: &[TargetSelector],
     ) -> Result<(HashMap<PackageName, PackageInclusionReason>, FilterMode), ResolutionError> {
-        let is_all_packages = patterns.is_empty() && self.inference.is_none() && affected.is_none();
+        let is_all_packages =
+            selectors.is_empty() && self.inference.is_none() && affected.is_none();
 
         if is_all_packages {
             let packages = self
@@ -210,7 +210,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     (
                         name,
                         PackageInclusionReason::IncludedByFilter {
-                            filters: patterns.to_vec(),
+                            filters: Vec::new(),
                         },
                     )
                 })
@@ -218,13 +218,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             return Ok((packages, FilterMode::AllPackages));
         }
 
-        // Parse selectors once — reused for both mode classification and resolution.
-        let selectors: Vec<TargetSelector> = patterns
-            .iter()
-            .map(|pattern| TargetSelector::from_str(pattern))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mode = self.classify_filter_mode(&selectors, affected);
+        let mode = self.classify_filter_mode(selectors, affected);
 
         let affected_selector = affected.as_ref().map(|(from_ref, to_ref)| TargetSelector {
             git_range: Some(GitRange::affected(from_ref.as_deref(), to_ref.as_deref())),
@@ -251,7 +245,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             // Explicit include/exclude ordering that mirrors task_filter.rs:
             //   (filter_includes ∩ affected) - filter_excludes
             let (include_sels, exclude_sels): (Vec<_>, Vec<_>) =
-                selectors.into_iter().partition(|s| !s.exclude);
+                selectors.iter().cloned().partition(|s| !s.exclude);
 
             let included = if include_sels.is_empty() {
                 // No include selectors → start from full affected set
@@ -292,7 +286,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             return Ok((packages, mode));
         }
 
-        let packages = self.get_filtered_packages(selectors)?;
+        let packages = self.get_filtered_packages(selectors.to_vec())?;
         Ok((packages, mode))
     }
 
@@ -903,8 +897,13 @@ mod test {
         FilterMode,
         change_detector::{GitChangeDetector, all_package_changes},
         filter::ResolutionError,
+        parse_target_selectors,
         target_selector::{GitRange, TargetSelector},
     };
+
+    fn parsed<S: AsRef<str>>(patterns: &[S]) -> Vec<TargetSelector> {
+        parse_target_selectors(patterns).unwrap()
+    }
 
     fn get_name(name: &str) -> (Option<&str>, &str) {
         if let Some(idx) = name.rfind('/') {
@@ -1815,15 +1814,14 @@ mod test {
         let (_tempdir, resolver) = make_aggregate_resolver_with_root(None);
         let aggregate = PackageName::from("cargo-workspace");
 
-        let (root_directory, mode) = resolver.resolve(&None, &["{.}".to_string()]).unwrap();
+        let (root_directory, mode) = resolver.resolve(&None, &parsed(&["{.}"])).unwrap();
         assert_eq!(
             root_directory.into_keys().collect::<HashSet<_>>(),
             HashSet::from([PackageName::Root])
         );
         assert_eq!(mode, FilterMode::ExplicitSelection);
 
-        let (without_root_directory, mode) =
-            resolver.resolve(&None, &["!{.}".to_string()]).unwrap();
+        let (without_root_directory, mode) = resolver.resolve(&None, &parsed(&["!{.}"])).unwrap();
         assert_eq!(
             without_root_directory.into_keys().collect::<HashSet<_>>(),
             HashSet::from([aggregate.clone()])
@@ -1836,14 +1834,14 @@ mod test {
             "!{{.}} explicitly excludes the root Turbo namespace"
         );
 
-        let (root_namespace, mode) = resolver.resolve(&None, &["//".to_string()]).unwrap();
+        let (root_namespace, mode) = resolver.resolve(&None, &parsed(&["//"])).unwrap();
         assert_eq!(
             root_namespace.into_keys().collect::<HashSet<_>>(),
             HashSet::from([PackageName::Root])
         );
         assert_eq!(mode, FilterMode::ExplicitSelection);
 
-        let (without_root_namespace, mode) = resolver.resolve(&None, &["!//".to_string()]).unwrap();
+        let (without_root_namespace, mode) = resolver.resolve(&None, &parsed(&["!//"])).unwrap();
         assert_eq!(
             without_root_namespace.into_keys().collect::<HashSet<_>>(),
             HashSet::from([aggregate])
@@ -1864,9 +1862,7 @@ mod test {
             TestChangeDetector::new(&[("main", None, &["//", "cargo-workspace"])]),
         );
 
-        let (packages, mode) = resolver
-            .resolve(&None, &["{.}...[main]".to_string()])
-            .unwrap();
+        let (packages, mode) = resolver.resolve(&None, &parsed(&["{.}...[main]"])).unwrap();
 
         assert_eq!(mode, FilterMode::ExplicitSelection);
         assert_eq!(
@@ -2035,7 +2031,7 @@ mod test {
             ),
             ("rust*", &[]),
         ] {
-            let (selected, _) = resolver.resolve(&None, &[pattern.to_string()]).unwrap();
+            let (selected, _) = resolver.resolve(&None, &parsed(&[pattern])).unwrap();
             assert_eq!(
                 selected.into_keys().collect::<HashSet<_>>(),
                 expected.iter().copied().map(PackageName::from).collect(),
@@ -2235,7 +2231,7 @@ mod test {
         );
 
         let (selected, _) = resolver
-            .resolve(&None, &["...[main]".to_string(), "!@repo/js".to_string()])
+            .resolve(&None, &parsed(&["...[main]", "!@repo/js"]))
             .unwrap();
         assert_eq!(
             selected.into_keys().collect::<HashSet<_>>(),
@@ -2605,7 +2601,7 @@ mod test {
             TestChangeDetector::new(changed),
         );
         let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        let (_, mode) = resolver.resolve(affected, &patterns).unwrap();
+        let (_, mode) = resolver.resolve(affected, &parsed(&patterns)).unwrap();
         mode
     }
 
@@ -2736,7 +2732,7 @@ mod test {
         );
         let affected = Some((Some("main".to_string()), None));
         let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        let (pkgs, _) = resolver.resolve(&affected, &patterns).unwrap();
+        let (pkgs, _) = resolver.resolve(&affected, &parsed(&patterns)).unwrap();
         pkgs.into_keys().collect()
     }
 
@@ -2889,7 +2885,7 @@ mod test {
         );
         let affected = Some((Some("main".to_string()), None));
         let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        let (pkgs, _) = resolver.resolve(&affected, &patterns).unwrap();
+        let (pkgs, _) = resolver.resolve(&affected, &parsed(&patterns)).unwrap();
         pkgs
     }
 

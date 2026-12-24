@@ -14,8 +14,8 @@ use turborepo_devtools::{
 use turborepo_engine::{EngineBuilder, TaskNode as EngineTaskNode};
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::{
-    package_graph::{PackageGraph, PackageGraphBuilder, PackageName},
-    repository_loader::RepositoryLoader,
+    package_graph::{PackageGraph, PackageName},
+    repository_loader::{LoadOptions, RepositoryLoader},
     toolchain::ProbeEnv,
 };
 use turborepo_run::{engine_loader::EngineTurboJsonLoader, opts::Opts};
@@ -125,17 +125,17 @@ impl ProperTaskGraphBuilder {
         probe_env: ProbeEnv,
     ) -> Result<PackageGraph, TaskGraphError> {
         let features = RepositoryLoader::new(&opts.future_flags).with_probe_env(probe_env);
-        let root_package_json = features
-            .load_root_package_json(&self.repo_root)
+        let observation = features
+            .observe_root(&self.repo_root)
             .map_err(|e| TaskGraphError::BuildError(format!("Failed to load package.json: {e}")))?;
 
-        let builder = PackageGraphBuilder::new_optional(&self.repo_root, root_package_json)
-            .with_single_package_mode(opts.run_opts.single_package)
-            .with_allow_no_package_manager(opts.repo_opts.allow_no_package_manager);
-
         features
-            .configure(builder)
-            .build()
+            .load(
+                observation,
+                LoadOptions::new()
+                    .with_single_package_mode(opts.run_opts.single_package)
+                    .with_allow_no_package_manager(opts.repo_opts.allow_no_package_manager),
+            )
             .await
             .map_err(|e| TaskGraphError::BuildError(format!("Failed to build package graph: {e}")))
     }

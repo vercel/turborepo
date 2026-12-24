@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 
 import picocolors from "picocolors";
-import {
-  logger,
-  createNotifyUpdate,
-  getAvailablePackageManagers
-} from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import { getWorkspaceDetails } from "@turbo/workspaces";
 import { gte } from "semver";
 import { Command } from "commander";

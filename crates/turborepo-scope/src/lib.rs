@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 pub use change_detector::{ChangedFilesDetector, GitChangeDetector, ScopeChangeDetector};
 pub use filter::{FilterResolver, PackageInference, ResolutionError};
-pub use target_selector::{GitRange, InvalidSelectorError, TargetSelector};
+pub use target_selector::{GitRange, InvalidSelectorError, TargetSelector, parse_target_selectors};
 use turbopath::AbsoluteSystemPath;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
@@ -38,6 +38,7 @@ use turborepo_types::{FilterMode, ScopeOpts};
 #[tracing::instrument(skip(opts, pkg_graph, change_detector))]
 pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
     opts: &ScopeOpts,
+    selectors: &[TargetSelector],
     turbo_root: &AbsoluteSystemPath,
     pkg_graph: &PackageGraph,
     change_detector: T,
@@ -46,7 +47,7 @@ pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
         PackageInference::calculate(turbo_root, pkg_inference_path, pkg_graph)
     });
     FilterResolver::new_with_change_detector(pkg_graph, turbo_root, pkg_inference, change_detector)
-        .resolve(&opts.affected_range, opts.get_filters())
+        .resolve(&opts.affected_range, selectors)
 }
 
 #[cfg(test)]
