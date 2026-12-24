@@ -1030,14 +1030,12 @@ impl Run {
             let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
             tokio::spawn(async move {
                 info!("Proxy signal handler registered and waiting");
-                let Ok(_guard) = subscriber.listen().await else {
+                let Ok(guard) = subscriber.listen().await else {
                     debug!("proxy signal handler exited before notifying subscriber");
                     return;
                 };
 
-                let shutdown_reason = signal_handler.shutdown_reason();
-
-                if shutdown_reason != Some(ShutdownReason::Signal) {
+                if guard.signal().is_none() {
                     let _ = shutdown_handle.send(());
                     let _ = tokio::time::timeout(Duration::from_millis(1000), shutdown_complete_rx)
                         .await;
@@ -1110,13 +1108,13 @@ impl Run {
         let color_config = self.color_config();
         let use_tui = self.execution.opts.run_opts.ui_mode.use_tui();
         tokio::spawn(async move {
-            let Ok(_guard) = subscriber.listen().await else {
+            let Ok(guard) = subscriber.listen().await else {
                 tracing::debug!(
                     "signal handler exited before cache shutdown subscriber was notified"
                 );
                 return;
             };
-            let shutdown_reason = signal_handler.shutdown_reason();
+            let shutdown_reason = guard.signal().map(|_| ShutdownReason::Signal);
 
             if shutdown_reason == Some(ShutdownReason::Signal) {
                 Self::emit_shutdown_started_once(
@@ -1210,13 +1208,12 @@ impl Run {
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
         tokio::spawn(async move {
-            let Ok(_guard) = subscriber.listen().await else {
+            let Ok(guard) = subscriber.listen().await else {
                 debug!("signal handler exited before process manager subscriber was notified");
                 return;
             };
-            let shutdown_reason = signal_handler.shutdown_reason();
 
-            if shutdown_reason != Some(ShutdownReason::Signal) {
+            if guard.signal().is_none() {
                 process_manager.stop().await;
                 debug!("Child processes stopped");
                 return;
