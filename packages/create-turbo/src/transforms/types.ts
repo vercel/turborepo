@@ -1,4 +1,5 @@
-import type { RepoInfo, PackageManager } from "@turbo/utils";
+import type { RepoInfo } from "@turbo/utils/examples";
+import type { PackageManager } from "@turbo/utils/types";
 import type { Project } from "@turbo/workspaces";
 import type { CreateCommandOptions } from "../commands/create/types";
 

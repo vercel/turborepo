@@ -1,7 +1,8 @@
 import path from "node:path";
 import fs from "fs-extra";
 import { parseDocument } from "yaml";
-import { logger, type PackageManager, type PackageJson } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import type { PackageManager, PackageJson } from "@turbo/utils/types";
 
 type InstallType = "dependencies" | "devDependencies";
 

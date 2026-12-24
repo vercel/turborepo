@@ -1,6 +1,7 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
-import type { DependencyGroups, PackageJson } from "@turbo/utils";
-import { logger, readVltConfigFile } from "@turbo/utils";
+import type { DependencyGroups, PackageJson } from "@turbo/utils/types";
+import * as logger from "@turbo/utils/logger";
+import { readVltConfigFile } from "@turbo/utils/vlt";
 import fs from "fs-extra";
 import { gatherAddRequirements } from "../src/utils/gather-add-requirements";
 import { generate as copyGenerate } from "../src/generators/copy";
@@ -21,16 +22,20 @@ jest.mock("fs-extra", () => ({
   }
 }));
 
-jest.mock("@turbo/utils", () => ({
-  logger: {
-    log: jest.fn(),
-    warn: jest.fn(),
-    dimmed: jest.fn(),
-    error: jest.fn(),
-    turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
-    turboGradient: jest.fn((s: string) => s)
-  },
-  createProject: jest.fn(),
+jest.mock("@turbo/utils/logger", () => ({
+  log: jest.fn(),
+  warn: jest.fn(),
+  dimmed: jest.fn(),
+  error: jest.fn(),
+  turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
+  turboGradient: jest.fn((s: string) => s)
+}));
+
+jest.mock("@turbo/utils/create-project", () => ({
+  createProject: jest.fn()
+}));
+
+jest.mock("@turbo/utils/vlt", () => ({
   readVltConfigFile: jest.fn()
 }));
 

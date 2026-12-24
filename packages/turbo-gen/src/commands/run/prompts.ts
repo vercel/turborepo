@@ -3,7 +3,7 @@ import {
   confirm as inquirerConfirm,
   Separator
 } from "@inquirer/prompts";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import {
   qualifiedName,
   parseQualifiedName,

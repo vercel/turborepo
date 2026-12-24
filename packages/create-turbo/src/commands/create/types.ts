@@ -1,5 +1,5 @@
 import { type CreateTurboTelemetry } from "@turbo/telemetry";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 
 export type CreateCommandArgument = string | undefined;
 

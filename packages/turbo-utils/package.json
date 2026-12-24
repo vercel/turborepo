@@ -19,9 +19,24 @@
     "src"
   ],
   "type": "commonjs",
-  "main": "src/index.ts",
-  "module": "src/index.ts",
-  "types": "src/index.ts",
+  "exports": {
+    "./convert-case": "./src/convert-case.ts",
+    "./create-project": "./src/create-project.ts",
+    "./examples": "./src/examples.ts",
+    "./get-turbo-configs": "./src/get-turbo-configs.ts",
+    "./get-turbo-root": "./src/get-turbo-root.ts",
+    "./is-folder-empty": "./src/is-folder-empty.ts",
+    "./is-writeable": "./src/is-writeable.ts",
+    "./logger": "./src/logger.ts",
+    "./managers": "./src/managers.ts",
+    "./notify-update": "./src/notify-update.ts",
+    "./regular-file": "./src/regular-file.ts",
+    "./search-up": "./src/search-up.ts",
+    "./turbo-json": "./src/turbo-json.ts",
+    "./types": "./src/types.ts",
+    "./validate-directory": "./src/validate-directory.ts",
+    "./vlt": "./src/vlt.ts"
+  },
   "dependencies": {
     "jsonc-parser": "3.3.1",
     "undici": "^6.29.1"

@@ -25,7 +25,8 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsdown && tsc -p tsconfig.build.json"
+    "build": "tsdown && tsc -p tsconfig.build.json",
+    "bundle-size": "node scripts/check-bundle-size.mjs"
   },
   "dependencies": {
     "dotenv": "16.0.3",
