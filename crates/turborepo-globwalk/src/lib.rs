@@ -154,32 +154,23 @@ pub fn fix_glob_pattern(pattern: &str) -> Cow<'_, str> {
         return p0;
     }
 
-    // Chain regex replacements, taking advantage of Cow<str>:
-    // - If no match, replace() returns Cow::Borrowed pointing to the input
-    // - If match, replace() returns Cow::Owned with the replacement
-    // This avoids allocations when patterns don't need modification.
-    let p1 = regex!(r"\*\*(?:/\*\*)+").replace(&p0, "**");
-    let p2 = regex!(r"\*\*(?P<suffix>[^*/]+)").replace(&p1, "**/*$suffix");
-    let p3 = regex!(r"(?P<prefix>[^*/]+)\*\*").replace(&p2, "$prefix*/**");
-
-    // Determine if we can return a borrowed reference to the original pattern.
-    // On Unix, if no regex matched, all Cows in the chain are Borrowed and
-    // transitively reference `pattern`. We can detect this by checking if
-    // p3's pointer equals pattern's pointer.
-    //
-    // On Windows, p0 may be Owned (if path conversion changed something), so
-    // we can only return Borrowed if p0 was also Borrowed.
-    match p3 {
-        Cow::Borrowed(s) if std::ptr::eq(s, pattern) => {
-            // No allocations occurred anywhere in the chain
-            Cow::Borrowed(pattern)
+    // Rewrite until the pattern stops changing: one pass can expose another
+    // rewrite, and callers may pass stored patterns through this function
+    // again. A fixed point keeps the rewrite idempotent so walking and
+    // matching compile the same pattern.
+    let mut current = p0;
+    loop {
+        let next = {
+            let p1 = regex!(r"\*\*(?:/\*\*)+").replace(&current, "**");
+            let p2 = regex!(r"\*\*(?P<suffix>[^*/]+)").replace(&p1, "**/*$suffix");
+            regex!(r"(?P<prefix>[^*/]+)\*\*")
+                .replace(&p2, "$prefix*/**")
+                .into_owned()
+        };
+        if next == current.as_ref() {
+            return current;
         }
-        Cow::Borrowed(s) => {
-            // p3 is borrowed from an intermediate owned string (some regex matched).
-            // We need to allocate to return an owned copy.
-            Cow::Owned(s.to_string())
-        }
-        Cow::Owned(s) => Cow::Owned(s),
+        current = Cow::Owned(next);
     }
 }
 
@@ -705,16 +696,25 @@ impl PatternSet {
 /// the base path and collapses `.` and `..` segments, so the matcher collapses
 /// the same relative segments and drops leading slashes before compiling.
 /// `wax` treats `.` as a literal segment, which would make `./pkg/src/**` miss
-/// every path the walker yields. A pattern that climbs above the root is left
-/// as written; the walker drops it, and it matches no repo-relative path.
+/// every path the walker yields. A pattern that climbs above the base reaches
+/// an ancestor; when a globstar follows the `..` segments it absorbs the base's
+/// own path, so `../**` selects the same paths as `**` inside the base.
 fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
     let trimmed = pattern.trim_start_matches('/');
     if trimmed.len() == pattern.len() && !needs_path_cleaning(pattern) {
         return Cow::Borrowed(pattern);
     }
-    match collapse_path(&format!("/{trimmed}")) {
-        Some((collapsed, _)) => Cow::Owned(collapsed.trim_start_matches('/').to_owned()),
-        None => Cow::Borrowed(pattern),
+    if let Some((collapsed, _)) = collapse_path(&format!("/{trimmed}")) {
+        return Cow::Owned(collapsed.trim_start_matches('/').to_owned());
+    }
+    // The pattern climbs above the base model. A globstar reached after the
+    // `..` segments consumes the base path, so the remainder selects inside
+    // the base. Anything else names an ancestor path that no base-relative
+    // path can spell.
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    match segments.iter().position(|segment| *segment != "..") {
+        Some(index) if segments[index] == "**" => Cow::Owned(segments[index..].join("/")),
+        _ => Cow::Owned("..".to_owned()),
     }
 }
 
@@ -5138,6 +5138,7 @@ mod pattern_set_test {
         (&["./pkg/src/**/*.ts"], &["./pkg/src/inner"]),
         (&["/pkg/src/**"], &["./pkg/dist"]),
         (&["pkg/./src/**"], &[]),
+        (&["src/**/**/generated/**/**"], &[]),
     ];
 
     #[test]
@@ -5258,5 +5259,48 @@ mod pattern_set_test {
             patterns.matcher(),
             Err(WalkError::BadPattern(_, _))
         ));
+    }
+
+    #[test]
+    fn fix_glob_pattern_reaches_a_fixed_point() {
+        let once = crate::fix_glob_pattern("src/**/**/generated/**/**");
+        let twice = crate::fix_glob_pattern(&once);
+        assert_eq!(once, twice, "a stored pattern must not change again");
+        assert!(!once.contains("**/**"));
+        assert!(PatternSet::new(&[once.as_ref()], &[]).matcher().is_ok());
+    }
+
+    #[test]
+    fn parent_reaching_patterns_match_paths_inside_the_base() {
+        let tmp = setup();
+        let base = tmp.path().join("base");
+        std::fs::create_dir_all(base.join("pkg")).unwrap();
+        std::fs::write(base.join("pkg/index.ts"), "x").unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(base.as_path()).unwrap();
+        let cases: &[(&[&str], &[&str], bool)] = &[
+            (&["../**"], &[], true),
+            (&["../**/pkg/**"], &[], true),
+            (&["**"], &["../**"], false),
+        ];
+        for (include, exclude, expected) in cases {
+            let patterns = PatternSet::new(include, exclude);
+            let matcher = patterns.matcher().unwrap();
+            assert_eq!(
+                matcher.is_match("pkg/index.ts"),
+                *expected,
+                "{include:?} !{exclude:?}"
+            );
+            let walked = patterns.walk(&root, WalkType::All, Settings::default()).unwrap();
+            let inside: HashSet<String> = walked
+                .iter()
+                .filter_map(|path| path.as_std_path().strip_prefix(root.as_std_path()).ok())
+                .map(|path| path.to_slash().unwrap().into_owned())
+                .collect();
+            assert_eq!(
+                inside.contains("pkg/index.ts"),
+                *expected,
+                "walk {include:?} !{exclude:?}"
+            );
+        }
     }
 }
