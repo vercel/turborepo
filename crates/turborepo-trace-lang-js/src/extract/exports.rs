@@ -14,8 +14,9 @@
 //!      `import` / `require` keyword) and the specifier. `import {a, b as c}`
 //!      uses `a` and `b`, a default import uses `default`, `import 'x'` uses
 //!      nothing, `import * as ns` uses the static members accessed on `ns`
-//!      (`ns.a`) or everything when `ns` escapes, or JSX or direct eval may use
-//!      it implicitly. `const {a, b: c} = require('x')` uses `a` and `b`,
+//!      (`ns.a`), or everything when `ns` escapes, an inherited
+//!      `Object.prototype` member is accessed, JSX or direct eval may use it
+//!      implicitly. `const {a, b: c} = require('x')` uses `a` and `b`,
 //!      `require('x').a` uses `a`, any other `require('x')` everything. Dynamic
 //!      `import()`, `require.resolve()` and every other reference are not
 //!      listed: callers treat references without an entry as using everything.
@@ -288,9 +289,31 @@ fn plain(src: &str, span: Span) -> Option<&str> {
     }
 }
 
+/// Members of `Object.prototype` that a CommonJS-transpiled namespace object
+/// can inherit. Accessing one may run a getter or expose the namespace, so it
+/// observes every export.
+fn object_prototype_member(name: &str) -> bool {
+    matches!(
+        name,
+        "constructor"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "toString"
+            | "valueOf"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
+            | "__proto__"
+    )
+}
+
 /// Only static properties of the actual namespace binding narrow the import.
-/// Passing the namespace as a value, indexing it dynamically, or using it as
-/// an implicit JSX factory can observe any export.
+/// Passing the namespace as a value, indexing it dynamically, accessing an
+/// inherited `Object.prototype` member, or using it as an implicit JSX factory
+/// can observe any export.
 fn namespace_members<'s>(
     src: &'s str,
     semantic: &Semantic<'_>,
@@ -303,8 +326,10 @@ fn namespace_members<'s>(
     }
     for r in scoping.get_resolved_references(binding.symbol_id.get()?) {
         let span = semantic.reference_span(r);
-        let member = match semantic.nodes().parent_kind(r.node_id()) {
-            AstKind::StaticMemberExpression(m) if m.object.span() == span => m.property.span,
+        let name = match semantic.nodes().parent_kind(r.node_id()) {
+            AstKind::StaticMemberExpression(m) if m.object.span() == span => {
+                plain(src, m.property.span)?
+            }
             AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
                 let (key, value) = m.static_property_info()?;
                 let raw = key.source_text(src);
@@ -314,13 +339,18 @@ fn namespace_members<'s>(
                 if value.as_str()? != contents {
                     return None;
                 }
-                names.push(contents);
+                contents
+            }
+            AstKind::TSQualifiedName(q) if q.left.span() == span => {
+                names.push(plain(src, q.right.span)?);
                 continue;
             }
-            AstKind::TSQualifiedName(q) if q.left.span() == span => q.right.span,
             _ => return None,
         };
-        names.push(plain(src, member)?);
+        if object_prototype_member(name) {
+            return None;
+        }
+        names.push(name);
     }
     Some(())
 }
@@ -780,6 +810,7 @@ impl<'s> Scanner<'s> {
             && self.kind(after + 1) == TokKind::Ident
         {
             self.name(after + 1)
+                .filter(|n| !object_prototype_member(n))
                 .map(|n| Names::Some(vec![n]))
                 .unwrap_or(Names::All)
         } else if i >= 2
@@ -817,6 +848,7 @@ impl<'s> Scanner<'s> {
             match self.kind(k) {
                 TokKind::Ellipsis | TokKind::LBracket => return Names::All,
                 TokKind::Ident | TokKind::Str | TokKind::Number => match self.name(k) {
+                    Some(n) if object_prototype_member(n) => return Names::All,
                     Some(n) => out.push(n),
                     None if self.kind(k) == TokKind::Number => {
                         match std::str::from_utf8(self.text(k)) {

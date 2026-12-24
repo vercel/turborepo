@@ -105,6 +105,22 @@ fn literal_namespace_keys_use_the_same_names_as_dot_access() {
 }
 
 #[test]
+fn inherited_object_prototype_members_use_everything() {
+    for src in [
+        "import * as ns from './x'; ns.valueOf;",
+        "import * as ns from './x'; ns['valueOf'];",
+        "import * as ns from './x'; ns.valueOf();",
+        "import * as ns from './x'; ns['valueOf']();",
+        "import * as ns from './x'; ns.hasOwnProperty('a');",
+        "import * as ns from './x'; ns['hasOwnProperty']('a');",
+        "import * as ns from './x'; ns.valueOf?.();",
+        "import * as ns from './x'; ns?.['valueOf']();",
+    ] {
+        assert_eq!(use_of(&ts(src), "./x"), Names::All, "{src}");
+    }
+}
+
+#[test]
 fn namespace_members_belong_to_the_imported_binding() {
     let s = ts("import d, * as ns from './x'; function local(ns: any) { return ns.b; } ns.a(d);");
     assert_eq!(use_of(&s, "./x"), names(&["a", "default"]));
@@ -187,6 +203,13 @@ fn require_shapes() {
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = js("const f = require('./x').foo;\n");
     assert_eq!(use_of(&s, "./x"), names(&["foo"]));
+    for src in [
+        "const f = require('./x').valueOf;\n",
+        "const f = require('./x')['valueOf'];\n",
+        "const { valueOf } = require('./x');\n",
+    ] {
+        assert_eq!(use_of(&js(src), "./x"), Names::All, "{src}");
+    }
     let s = js("require('./x')['foo'];\n");
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = js("require('./x')();\n");

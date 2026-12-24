@@ -384,11 +384,24 @@ fn namespace_reads_follow_the_imported_binding_not_a_shadow() {
             "test/escaped.test.ts",
             r"import * as api from '../src'; test('b', () => expect(api.\u0062).toBe(2));",
         ),
+        (
+            "test/inherited-dot.test.ts",
+            "import * as api from '../src'; test('b', () => expect(api.valueOf().b).toBe(2));",
+        ),
+        (
+            "test/inherited-bracket.test.ts",
+            "import * as api from '../src'; test('b', () => expect(api['valueOf']().b).toBe(2));",
+        ),
     ]);
     write(d.path(), "src/b.ts", "export const b = 3;");
     assert_eq!(
         affected(d.path()),
-        ["test/b.test.ts", "test/escaped.test.ts"]
+        [
+            "test/b.test.ts",
+            "test/escaped.test.ts",
+            "test/inherited-bracket.test.ts",
+            "test/inherited-dot.test.ts"
+        ]
     );
 }
 
