@@ -1091,6 +1091,14 @@ mod tests {
         assert_eq!(turbo_json, expected_turbo_json);
     }
 
+    const ROOT_WITH_BUILD_CACHE: &str = r#"{
+            "tasks": {
+                "build": {
+                    "cache": true
+                }
+            }
+        }"#;
+
     /// Helper to create TurboJson with tasks set
     fn turbo_json_with_tasks(tasks: Pipeline) -> TurboJson {
         TurboJson {
@@ -1115,13 +1123,7 @@ mod tests {
         ))
     )]
     #[test_case(
-        Some(r#"{
-            "tasks": {
-                "build": {
-                    "cache": true
-                }
-            }
-        }"#),
+        Some(ROOT_WITH_BUILD_CACHE),
         PackageJson {
              scripts: [("test".to_string(), Spanned::new("echo test".to_string()))].into_iter().collect(),
              ..PackageJson::default()
@@ -1129,7 +1131,12 @@ mod tests {
         turbo_json_with_tasks(Pipeline([(
             "//#build".into(),
             Spanned::new(RawTaskDefinition {
-                cache: Some(Spanned::new(true).with_range(81..85)),
+                cache: Some(
+                    Spanned::new(true)
+                        .with_range(81..85)
+                        .with_path("turbo.json".into())
+                        .with_text(ROOT_WITH_BUILD_CACHE)
+                ),
                 ..RawTaskDefinition::default()
             }).with_range(50..103)
         ),

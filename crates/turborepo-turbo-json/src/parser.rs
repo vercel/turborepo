@@ -278,42 +278,6 @@ impl WithMetadata for Pipeline {
     }
 }
 
-impl WithMetadata for RawTaskDefinition {
-    fn add_text(&mut self, text: Arc<str>) {
-        self.tags.add_text(text.clone());
-        self.depends_on.add_text(text.clone());
-        if let Some(depends_on) = &mut self.depends_on {
-            depends_on.value.add_text(text.clone());
-        }
-        self.env.add_text(text.clone());
-        self.inputs.add_text(text.clone());
-        self.pass_through_env.add_text(text.clone());
-        self.persistent.add_text(text.clone());
-        self.interruptible.add_text(text.clone());
-        self.outputs.add_text(text.clone());
-        self.output_logs.add_text(text.clone());
-        self.interactive.add_text(text.clone());
-        self.with.add_text(text);
-    }
-
-    fn add_path(&mut self, path: Arc<str>) {
-        self.tags.add_path(path.clone());
-        self.depends_on.add_path(path.clone());
-        if let Some(depends_on) = &mut self.depends_on {
-            depends_on.value.add_path(path.clone());
-        }
-        self.env.add_path(path.clone());
-        self.inputs.add_path(path.clone());
-        self.pass_through_env.add_path(path.clone());
-        self.persistent.add_path(path.clone());
-        self.interruptible.add_path(path.clone());
-        self.outputs.add_path(path.clone());
-        self.output_logs.add_path(path.clone());
-        self.interactive.add_path(path.clone());
-        self.with.add_path(path);
-    }
-}
-
 impl WithMetadata for RawRemoteCacheOptions {
     fn add_text(&mut self, text: Arc<str>) {
         self.api_url.add_text(text.clone());
@@ -643,6 +607,37 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[test]
+    fn test_task_fields_attach_source_metadata() {
+        let json = r#"{"tasks":{"build":{"extends":true,"description":"build","cache":false,"envMode":"loose","experimentalCI":true,"command":["cargo","test"],"dependsOn":["^build"],"inputs":["src/**"]}}}"#;
+        let root = RawRootTurboJson::parse(json, "turbo.json").unwrap();
+        let tasks = root.tasks.unwrap();
+        let task = tasks.get(&TaskName::from("build")).unwrap();
+
+        fn assert_metadata<T>(field: &Option<Spanned<T>>, name: &str, source: &str) {
+            let field = field.as_ref().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(field.range.is_some(), "{name} missing source range");
+            assert_eq!(field.text.as_deref(), Some(source), "{name} text");
+            assert_eq!(field.path.as_deref(), Some("turbo.json"), "{name} path");
+        }
+
+        assert_metadata(&task.extends, "extends", json);
+        assert_metadata(&task.description, "description", json);
+        assert_metadata(&task.cache, "cache", json);
+        assert_metadata(&task.env_mode, "envMode", json);
+        assert_metadata(&task.experimental_ci, "experimentalCI", json);
+        assert_metadata(&task.command, "command", json);
+
+        let depends_on = task.depends_on.as_ref().unwrap();
+        assert!(depends_on.range.is_some());
+        assert_eq!(depends_on.value[0].text.as_deref(), Some(json));
+
+        let inputs = task.inputs.as_ref().unwrap();
+        assert!(inputs[0].range.is_some());
+        assert_eq!(inputs[0].text.as_deref(), Some(json));
+        assert_eq!(inputs[0].path.as_deref(), Some("turbo.json"));
+    }
 
     #[test]
     fn test_task_tags_parse_with_metadata() {
