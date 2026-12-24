@@ -23,39 +23,23 @@
 #![deny(clippy::all)]
 #![allow(clippy::mutable_key_type)]
 
-#[cfg(not(feature = "manual_recursive_watch"))]
-use std::sync::atomic::AtomicBool;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
-    future::IntoFuture,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
-// windows -> no recursive watch, watch ancestors
-// linux -> recursive watch, watch ancestors
-// macos -> custom watcher impl in fsevents, no recursive watch, no watching ancestors
-#[cfg(target_os = "macos")]
-use fsevent::FsEventWatcher;
-#[cfg(target_os = "macos")]
-use notify::PollWatcher;
-#[cfg(any(feature = "manual_recursive_watch", feature = "watch_ancestors"))]
-use notify::event::EventKind;
-#[cfg(not(target_os = "macos"))]
-use notify::{Config, RecommendedWatcher};
-use notify::{Event, EventHandler, RecursiveMode, Watcher};
+use notify::Event;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{debug, warn};
+use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathRelation};
-#[cfg(feature = "manual_recursive_watch")]
-use {notify::event::CreateKind, tracing::trace, walkdir::WalkDir};
 
+mod backend;
 pub mod cookies;
 mod debouncer;
 #[cfg(target_os = "macos")]
@@ -71,46 +55,6 @@ mod scm_resource;
 pub use optional_watch::OptionalWatch;
 pub use package_changes::{PackageChangeEvent, PackageChangesWatcher, RepositoryDiscoveryError};
 pub use repository_ignore::RepositoryIgnore;
-
-#[cfg(not(target_os = "macos"))]
-type Backend = RecommendedWatcher;
-#[cfg(target_os = "macos")]
-enum Backend {
-    Fsevents(FsEventWatcher),
-    Poll(PollWatcher),
-}
-
-#[cfg(target_os = "macos")]
-impl Backend {
-    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
-        match self {
-            Self::Fsevents(watcher) => watcher.watch(path, recursive_mode),
-            Self::Poll(watcher) => watcher.watch(path, recursive_mode),
-        }
-    }
-
-    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-        match self {
-            Self::Fsevents(watcher) => watcher.unwatch(path),
-            Self::Poll(watcher) => watcher.unwatch(path),
-        }
-    }
-
-    fn requires_same_device(&self) -> bool {
-        matches!(self, Self::Fsevents(_))
-    }
-
-    fn is_polling(&self) -> bool {
-        matches!(self, Self::Poll(_))
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, Debug)]
-enum MacOsBackend {
-    Fsevents,
-    Poll,
-}
 
 type EventResult = Result<Event, notify::Error>;
 
@@ -183,20 +127,15 @@ impl WatchInterest {
     }
 
     fn bind(&self, control: mpsc::UnboundedSender<WatcherControl>) {
-        #[cfg(not(feature = "manual_recursive_watch"))]
-        let _ = control;
-        #[cfg(feature = "manual_recursive_watch")]
-        {
-            let mut state = self
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.controls.push(control.clone());
-            let _ = control.send(WatcherControl::Refresh(None));
-        }
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.controls.push(control.clone());
+        let _ = control.send(WatcherControl::Refresh(None));
     }
 
-    #[cfg(feature = "manual_recursive_watch")]
+    #[cfg(target_os = "linux")]
     fn paths(&self) -> Vec<PathBuf> {
         self.0
             .lock()
@@ -210,7 +149,10 @@ impl WatchInterest {
 
 #[derive(Debug)]
 enum WatcherControl {
-    Refresh(Option<tokio::sync::oneshot::Sender<()>>),
+    Refresh(
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+        Option<tokio::sync::oneshot::Sender<()>>,
+    ),
 }
 
 #[derive(Clone, Debug)]
@@ -278,7 +220,7 @@ struct SubscriptionEntry {
 struct SubscriptionRegistry {
     next_id: AtomicU64,
     state: Mutex<SubscriptionRegistryState>,
-    control: mpsc::UnboundedSender<WatcherControl>,
+    control: Option<mpsc::UnboundedSender<WatcherControl>>,
 }
 
 #[derive(Default)]
@@ -288,7 +230,7 @@ struct SubscriptionRegistryState {
 }
 
 impl SubscriptionRegistry {
-    fn new(control: mpsc::UnboundedSender<WatcherControl>) -> Self {
+    fn new(control: Option<mpsc::UnboundedSender<WatcherControl>>) -> Self {
         Self {
             next_id: AtomicU64::new(0),
             state: Mutex::new(SubscriptionRegistryState::default()),
@@ -305,7 +247,7 @@ impl SubscriptionRegistry {
         state.entries.clear();
     }
 
-    #[cfg(feature = "manual_recursive_watch")]
+    #[cfg(target_os = "linux")]
     fn physical_paths(&self) -> Vec<PathBuf> {
         self.state
             .lock()
@@ -331,8 +273,7 @@ pub struct WatchSource {
 impl WatchSource {
     #[doc(hidden)]
     pub fn channel() -> (WatchEventSender, Self) {
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(SubscriptionRegistry::new(control));
+        let registry = Arc::new(SubscriptionRegistry::new(None));
         let (ready_tx, ready) = watch::channel(SourceState::Starting);
         let source = Self {
             ready,
@@ -402,10 +343,12 @@ impl WatchSource {
 
         // Registration must precede readiness: on Linux the initial physical
         // walk and readiness cookie can depend on this coverage.
-        if let Some(interest) = &scope.physical {
-            interest.bind(self.registry.control.clone());
-        } else {
-            let _ = self.registry.control.send(WatcherControl::Refresh(None));
+        if let Some(control) = &self.registry.control {
+            if let Some(interest) = &scope.physical {
+                interest.bind(control.clone());
+            } else {
+                let _ = control.send(WatcherControl::Refresh(None));
+            }
         }
 
         if let Err(error) = self.ready().await {
@@ -506,7 +449,9 @@ impl Drop for WatchSubscription {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
             .remove(&self.id);
-        let _ = self.registry.control.send(WatcherControl::Refresh(None));
+        if let Some(control) = &self.registry.control {
+            let _ = control.send(WatcherControl::Refresh(None));
+        }
     }
 }
 
@@ -601,7 +546,7 @@ impl FileSystemWatcher {
 
         let (exit_ch, exit_signal) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = watch::channel(SourceState::Starting);
-        let (watch_control_tx, watch_control_rx) = mpsc::unbounded_channel();
+        let (watch_control_tx, watch_control_rx) = backend::active::control_channel();
         let registry = Arc::new(SubscriptionRegistry::new(watch_control_tx));
         let repository_ignore = RepositoryIgnore::new(root.as_std_path());
         let source_repository_ignore = repository_ignore.clone();
@@ -612,23 +557,16 @@ impl FileSystemWatcher {
             let registry = registry.clone();
             let repository_ignore = repository_ignore.clone();
             async move {
-                let mut watch_control_rx = watch_control_rx;
-                let startup = start_watcher(
-                    &watch_root,
-                    &cookie_dir,
-                    &repository_ignore,
-                    &registry,
-                    &mut watch_control_rx,
+                let started = match backend::active::start(
+                    watch_root,
+                    cookie_dir,
+                    repository_ignore,
+                    registry.clone(),
+                    watch_control_rx,
                 )
-                .await;
-                let StartedWatcher {
-                    watcher,
-                    watched: initial_watched,
-                    recv_file_events,
-                    #[cfg(not(feature = "manual_recursive_watch"))]
-                    backend_ready,
-                } = match startup {
-                    Ok(startup) => startup,
+                .await
+                {
+                    Ok(started) => started,
                     Err(error) => {
                         let error = Arc::new(error);
                         debug!(%error, "file watcher failed to start");
@@ -639,28 +577,13 @@ impl FileSystemWatcher {
                 };
                 debug!("filewatching ready");
 
-                // Keep the bounded channel as the startup handoff (and as the
-                // Linux mutation queue), but route directly after the cookie
-                // has established readiness on non-mutating backends.
-                #[cfg(not(feature = "manual_recursive_watch"))]
-                backend_ready.store(true, Ordering::Release);
+                started.mark_ready();
 
                 if ready_tx.send(SourceState::Ready).is_err() {
                     tracing::debug!("no scoped downstream listeners");
                 }
 
-                watch_events(
-                    watcher,
-                    watch_root,
-                    cookie_dir,
-                    recv_file_events,
-                    exit_signal,
-                    registry.clone(),
-                    watch_control_rx,
-                    initial_watched,
-                    repository_ignore,
-                )
-                .await;
+                started.run(exit_signal).await;
                 registry.close();
                 let _ = ready_tx.send(SourceState::Closed);
             }
@@ -694,518 +617,6 @@ impl FileSystemWatcher {
     pub fn cookie_dir(&self) -> &AbsoluteSystemPath {
         &self.cookie_dir
     }
-}
-
-struct StartedWatcher {
-    watcher: Backend,
-    watched: HashSet<PathBuf>,
-    recv_file_events: mpsc::UnboundedReceiver<EventResult>,
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    backend_ready: Arc<AtomicBool>,
-}
-
-async fn prepare_cookie_dir(cookie_dir: &AbsoluteSystemPath) -> Result<(), WatchError> {
-    let cookie_dir = cookie_dir.to_owned();
-    tokio::task::spawn_blocking(move || setup_cookie_dir(&cookie_dir))
-        .await
-        .map_err(|error| WatchError::Setup(format!("cookie setup task failed: {error}")))?
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn start_watcher(
-    root: &AbsoluteSystemPath,
-    cookie_dir: &AbsoluteSystemPath,
-    repository_ignore: &RepositoryIgnore,
-    registry: &Arc<SubscriptionRegistry>,
-    watch_control_rx: &mut mpsc::UnboundedReceiver<WatcherControl>,
-) -> Result<StartedWatcher, WatchError> {
-    prepare_cookie_dir(cookie_dir).await?;
-    start_watcher_attempt(
-        root,
-        cookie_dir,
-        repository_ignore,
-        registry,
-        watch_control_rx,
-    )
-    .await
-}
-
-#[cfg(target_os = "macos")]
-async fn start_watcher(
-    root: &AbsoluteSystemPath,
-    cookie_dir: &AbsoluteSystemPath,
-    repository_ignore: &RepositoryIgnore,
-    registry: &Arc<SubscriptionRegistry>,
-    watch_control_rx: &mut mpsc::UnboundedReceiver<WatcherControl>,
-) -> Result<StartedWatcher, WatchError> {
-    prepare_cookie_dir(cookie_dir).await?;
-    let fsevents = match start_watcher_attempt(
-        MacOsBackend::Fsevents,
-        root,
-        cookie_dir,
-        repository_ignore,
-        registry,
-        watch_control_rx,
-    )
-    .await
-    {
-        Ok(started) => return Ok(started),
-        Err(error) => error,
-    };
-
-    warn!(
-        "FSEvents failed during file-watcher startup: {fsevents}. Falling back to filesystem \
-         polling, which may use additional CPU and I/O"
-    );
-    prepare_cookie_dir(cookie_dir).await?;
-    start_watcher_attempt(
-        MacOsBackend::Poll,
-        root,
-        cookie_dir,
-        repository_ignore,
-        registry,
-        watch_control_rx,
-    )
-    .await
-    .map_err(|poll| WatchError::BackendAttempts {
-        fsevents: Box::new(fsevents),
-        poll: Box::new(poll),
-    })
-}
-
-async fn start_watcher_attempt(
-    #[cfg(target_os = "macos")] backend: MacOsBackend,
-    root: &AbsoluteSystemPath,
-    cookie_dir: &AbsoluteSystemPath,
-    repository_ignore: &RepositoryIgnore,
-    registry: &Arc<SubscriptionRegistry>,
-    watch_control_rx: &mut mpsc::UnboundedReceiver<WatcherControl>,
-) -> Result<StartedWatcher, WatchError> {
-    let (send_file_events, mut recv_file_events) = mpsc::unbounded_channel();
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    let backend_ready = Arc::new(AtomicBool::new(false));
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    let ordered_driver_delivery = Arc::new(AtomicBool::new(false));
-    let watch_root = root.to_owned();
-    let cookie_dir = cookie_dir.to_owned();
-    let cookie_dir_task = cookie_dir.clone();
-    let task_repository_ignore = repository_ignore.clone();
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    let task_backend_ready = backend_ready.clone();
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    let task_ordered_driver_delivery = ordered_driver_delivery.clone();
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    let task_registry = registry.clone();
-
-    let task = tokio::task::spawn_blocking(move || {
-        run_watcher(
-            #[cfg(target_os = "macos")]
-            backend,
-            &watch_root,
-            &cookie_dir_task,
-            send_file_events,
-            &task_repository_ignore,
-            #[cfg(not(feature = "manual_recursive_watch"))]
-            task_backend_ready,
-            #[cfg(not(feature = "manual_recursive_watch"))]
-            task_ordered_driver_delivery,
-            #[cfg(not(feature = "manual_recursive_watch"))]
-            task_registry,
-        )
-    });
-    let (mut watcher, watched) = task.await.map_err(|error| {
-        WatchError::Setup(format!("file-watcher startup task failed: {error}"))
-    })??;
-
-    debug!("waiting for initial filesystem cookie");
-    let watched = wait_for_cookie(
-        &cookie_dir,
-        root,
-        &mut watcher,
-        &mut recv_file_events,
-        registry,
-        watch_control_rx,
-        watched,
-    )
-    .await?;
-
-    Ok(StartedWatcher {
-        watcher,
-        watched,
-        recv_file_events,
-        #[cfg(not(feature = "manual_recursive_watch"))]
-        backend_ready,
-    })
-}
-
-fn setup_cookie_dir(cookie_dir: &AbsoluteSystemPath) -> Result<(), WatchError> {
-    // We need to ensure that the cookie directory is cleared out first so
-    // that we can start over with cookies.
-    tracing::debug!("setting up the cookie dir");
-
-    if cookie_dir.exists() {
-        cookie_dir.remove_dir_all().map_err(|e| {
-            WatchError::Setup(format!("failed to clear cookie dir {cookie_dir}: {e}"))
-        })?;
-    }
-    cookie_dir
-        .create_dir_all()
-        .map_err(|e| WatchError::Setup(format!("failed to setup cookie dir {cookie_dir}: {e}")))?;
-    Ok(())
-}
-
-#[cfg(not(any(feature = "watch_ancestors", feature = "manual_recursive_watch")))]
-#[expect(clippy::too_many_arguments)]
-async fn watch_events(
-    mut watcher: Backend,
-    watch_root: AbsoluteSystemPathBuf,
-    _cookie_dir: AbsoluteSystemPathBuf,
-    mut recv_file_events: mpsc::UnboundedReceiver<EventResult>,
-    exit_signal: tokio::sync::oneshot::Receiver<()>,
-    registry: Arc<SubscriptionRegistry>,
-    _watch_control_rx: mpsc::UnboundedReceiver<WatcherControl>,
-    mut watched: HashSet<PathBuf>,
-    repository_ignore: RepositoryIgnore,
-) {
-    let mut exit_signal = exit_signal;
-    'outer: loop {
-        tokio::select! {
-            _ = &mut exit_signal => break 'outer,
-            Some(event) = recv_file_events.recv().into_future() => {
-                if let Err(error) = route_non_mutating_backend_event(
-                    &watch_root,
-                    &registry,
-                    &repository_ignore,
-                    &mut watcher,
-                    &mut watched,
-                    event,
-                ) {
-                    route_fatal_driver_error(
-                        &registry,
-                        "failed to refresh Git control watches",
-                        &error,
-                    );
-                    break 'outer;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(any(feature = "watch_ancestors", feature = "manual_recursive_watch"))]
-#[expect(clippy::too_many_arguments)]
-async fn watch_events(
-    #[cfg(feature = "manual_recursive_watch")] mut watcher: Backend,
-    #[cfg(not(feature = "manual_recursive_watch"))] mut watcher: Backend,
-    watch_root: AbsoluteSystemPathBuf,
-    #[cfg(feature = "manual_recursive_watch")] cookie_dir: AbsoluteSystemPathBuf,
-    #[cfg(not(feature = "manual_recursive_watch"))] _cookie_dir: AbsoluteSystemPathBuf,
-    mut recv_file_events: mpsc::UnboundedReceiver<EventResult>,
-    exit_signal: tokio::sync::oneshot::Receiver<()>,
-    registry: Arc<SubscriptionRegistry>,
-    #[cfg(feature = "manual_recursive_watch")] mut watch_control_rx: mpsc::UnboundedReceiver<
-        WatcherControl,
-    >,
-    #[cfg(not(feature = "manual_recursive_watch"))] _watch_control_rx: mpsc::UnboundedReceiver<
-        WatcherControl,
-    >,
-    #[cfg(feature = "manual_recursive_watch")] mut watched: HashSet<PathBuf>,
-    #[cfg(not(feature = "manual_recursive_watch"))] mut watched: HashSet<PathBuf>,
-    repository_ignore: RepositoryIgnore,
-) {
-    let mut exit_signal = exit_signal;
-    #[cfg(feature = "manual_recursive_watch")]
-    let mut explicit_watched =
-        match explicit_watch_paths(watch_root.as_std_path(), &registry.physical_paths()) {
-            Ok(watched) => watched,
-            Err(error) => {
-                warn!("failed to initialize explicit filesystem watches: {error}");
-                route_fatal_driver_error(
-                    &registry,
-                    "failed to initialize explicit filesystem watches",
-                    &error,
-                );
-                return;
-            }
-        };
-    'outer: loop {
-        tokio::select! {
-            _ = &mut exit_signal => break 'outer,
-            _control = async {
-                #[cfg(feature = "manual_recursive_watch")]
-                {
-                    watch_control_rx.recv().await
-                }
-                #[cfg(not(feature = "manual_recursive_watch"))]
-                std::future::pending::<Option<WatcherControl>>().await
-            } => {
-                #[cfg(feature = "manual_recursive_watch")]
-                if let Some(WatcherControl::Refresh(ack)) = _control {
-                    let mut acknowledgements = ack.into_iter().collect::<Vec<_>>();
-                    while let Ok(WatcherControl::Refresh(ack)) = watch_control_rx.try_recv() {
-                        acknowledgements.extend(ack);
-                    }
-                    let explicit = registry.physical_paths();
-                    if let Err(error) = refresh_explicit_watches(
-                        watch_root.as_std_path(),
-                        cookie_dir.as_std_path(),
-                        &explicit,
-                        &mut watcher,
-                        &mut watched,
-                        &mut explicit_watched,
-                        &repository_ignore,
-                    ) {
-                        warn!("failed to refresh explicit filesystem watches: {error}");
-                        route_fatal_driver_error(
-                            &registry,
-                            "failed to refresh explicit filesystem watches",
-                            &error,
-                        );
-                        break 'outer;
-                    }
-                    for acknowledgement in acknowledgements {
-                        let _ = acknowledgement.send(());
-                    }
-                }
-            }
-            Some(event) = recv_file_events.recv().into_future() => {
-                #[cfg(not(feature = "manual_recursive_watch"))]
-                {
-                    if let Err(error) = route_non_mutating_backend_event(
-                        &watch_root,
-                        &registry,
-                        &repository_ignore,
-                        &mut watcher,
-                        &mut watched,
-                        event,
-                    ) {
-                        route_fatal_driver_error(
-                            &registry,
-                            "failed to refresh Git control watches",
-                            &error,
-                        );
-                        break 'outer;
-                    }
-                    continue;
-                }
-                #[cfg(feature = "manual_recursive_watch")]
-                match event {
-                    #[allow(unused_mut)]
-                    Ok(mut event) => {
-                        let repository_state_changed = event
-                            .paths
-                            .iter()
-                            .any(|path| repository_ignore.should_refresh(path));
-                        let previous_controls = repository_state_changed
-                            .then(|| repository_ignore.control_paths());
-                        let mut git_control_changed = event
-                            .paths
-                            .iter()
-                            .any(|path| repository_ignore.invalidates_consumers(path));
-                        if repository_state_changed {
-                            git_control_changed |= repository_ignore.refresh();
-                        }
-                        // Note that we need to filter relevant events
-                        // before doing manual recursive watching so that
-                        // we don't try to add watches to siblings of the
-                        // directories on our path to the root.
-                        #[cfg(feature = "watch_ancestors")]
-                        filter_relevant(&watch_root, &mut event);
-
-                        #[cfg(feature = "manual_recursive_watch")]
-                        {
-                            if matches!(event.kind, EventKind::Remove(_)) {
-                                for removed in &event.paths {
-                                    watched.retain(|path| !path.starts_with(removed));
-                                    explicit_watched.retain(|path| !path.starts_with(removed));
-                                }
-                            }
-                            if repository_state_changed
-                                && let Err(error) = add_control_watches(
-                                    watch_root.as_std_path(),
-                                    &repository_ignore.control_paths(),
-                                    &mut watcher,
-                                    &mut watched,
-                                )
-                            {
-                                route_fatal_driver_error(
-                                    &registry,
-                                    "failed to refresh Git control watches",
-                                    &error,
-                                );
-                                break 'outer;
-                            }
-                            if let Some(previous_controls) = previous_controls.as_deref()
-                                && let Err(error) = reconcile_control_watches(
-                                    watch_root.as_std_path(),
-                                    previous_controls,
-                                    &repository_ignore.control_paths(),
-                                    &mut watcher,
-                                    &mut watched,
-                                    |path| {
-                                        repository_ignore.is_relevant(path, true)
-                                            || explicit_watched.contains(path)
-                                            || cookie_dir.as_std_path().starts_with(path)
-                                            || path.starts_with(cookie_dir.as_std_path())
-                                    },
-                                )
-                            {
-                                route_fatal_driver_error(
-                                    &registry,
-                                    "failed to reconcile Git control watches",
-                                    &error,
-                                );
-                                break 'outer;
-                            }
-                            if repository_state_changed
-                                && let Err(error) = reconcile_ordinary_watches(
-                                watch_root.as_std_path(),
-                                cookie_dir.as_std_path(),
-                                &registry.physical_paths(),
-                                &mut watcher,
-                                &mut watched,
-                                &repository_ignore,
-                            ) {
-                                warn!("failed to reconcile git-aware filesystem watches: {error}");
-                                route_fatal_driver_error(
-                                    &registry,
-                                    "failed to reconcile git-aware filesystem watches",
-                                    &error,
-                                );
-                                break 'outer;
-                            }
-                            if event.kind == EventKind::Create(CreateKind::Folder) {
-                                for new_path in &event.paths {
-                                    let explicit = registry.physical_paths();
-                                    if explicit.iter().any(|interest| {
-                                        interest.starts_with(new_path) || new_path.starts_with(interest)
-                                    }) {
-                                        if let Err(error) = refresh_explicit_watches(
-                                            watch_root.as_std_path(),
-                                            cookie_dir.as_std_path(),
-                                            &explicit,
-                                            &mut watcher,
-                                            &mut watched,
-                                            &mut explicit_watched,
-                                            &repository_ignore,
-                                        ) {
-                                            warn!("failed to refresh materialized explicit filesystem watches: {error}");
-                                            route_fatal_driver_error(
-                                                &registry,
-                                                "failed to refresh materialized explicit filesystem watches",
-                                                &error,
-                                            );
-                                            break 'outer;
-                                        }
-                                        route_materialized_interests(
-                                            &registry,
-                                            &explicit,
-                                            new_path,
-                                        );
-                                    } else {
-                                        let result = add_ordinary_watches(
-                                            watch_root.as_std_path(),
-                                            new_path,
-                                            &mut watcher,
-                                            &mut watched,
-                                            Some(&registry),
-                                            &repository_ignore,
-                                        );
-                                        if let Err(err) = result {
-                                            match err {
-                                                WatchError::WalkDir(err) => {
-                                                    // Likely the path no longer exists
-                                                    debug!("encountered error watching filesystem {}", err);
-                                                    continue;
-                                                },
-                                                _ => {
-                                                    warn!("encountered error watching filesystem {}", err);
-                                                    route_fatal_driver_error(
-                                                        &registry,
-                                                        "failed to extend recursive filesystem watches",
-                                                        &err,
-                                                    );
-                                                    break 'outer;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if git_control_changed {
-                            route_event(
-                                &registry,
-                                Err(NotifyError::invalidation(
-                                    "Git index or exclude state changed",
-                                )),
-                            );
-                        } else {
-                            route_event(&registry, Ok(&event));
-                        }
-                    },
-                    Err(error) => {
-                        let error = NotifyError::from(error);
-                        route_event(&registry, Err(error.clone()));
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "manual_recursive_watch"))]
-fn route_non_mutating_backend_event(
-    watch_root: &AbsoluteSystemPath,
-    registry: &SubscriptionRegistry,
-    repository_ignore: &RepositoryIgnore,
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    event: EventResult,
-) -> Result<(), WatchError> {
-    match event {
-        #[allow(unused_mut)]
-        Ok(mut event) => {
-            let repository_state_changed = event
-                .paths
-                .iter()
-                .any(|path| repository_ignore.should_refresh(path));
-            let mut git_control_changed = event
-                .paths
-                .iter()
-                .any(|path| repository_ignore.invalidates_consumers(path));
-            if repository_state_changed {
-                let previous_controls = repository_ignore.control_paths();
-                git_control_changed |= repository_ignore.refresh();
-                reconcile_control_watches(
-                    watch_root.as_std_path(),
-                    &previous_controls,
-                    &repository_ignore.control_paths(),
-                    watcher,
-                    watched,
-                    |path| non_mutating_ordinary_owner(watch_root.as_std_path(), path),
-                )?;
-            }
-
-            #[cfg(feature = "watch_ancestors")]
-            filter_relevant(watch_root, &mut event);
-            #[cfg(not(feature = "watch_ancestors"))]
-            let _ = watch_root;
-
-            if git_control_changed {
-                route_event(
-                    registry,
-                    Err(NotifyError::invalidation(
-                        "Git index or exclude state changed",
-                    )),
-                );
-            } else {
-                route_event(registry, Ok(&event));
-            }
-        }
-        Err(error) => route_event(registry, Err(NotifyError::from(error))),
-    }
-    Ok(())
 }
 
 fn route_fatal_driver_error(registry: &SubscriptionRegistry, context: &str, error: &WatchError) {
@@ -1258,748 +669,6 @@ fn route_event(registry: &SubscriptionRegistry, event: Result<&Event, NotifyErro
     }
 }
 
-// Since we're manually watching the parent directories, we need
-// to handle both getting irrelevant events and getting ancestor
-// events that translate to events at the root.
-#[cfg(feature = "watch_ancestors")]
-fn filter_relevant(root: &AbsoluteSystemPath, event: &mut Event) {
-    // If path contains root && event type is modify, synthesize modify at root
-    let is_modify_existing = matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(_));
-
-    event.paths.retain_mut(|path| {
-        let Ok(abs_path) = <&AbsoluteSystemPath>::try_from(path.as_path()) else {
-            return false;
-        };
-        match root.relation_to_path(abs_path) {
-            // An irrelevant path, probably from a non-recursive watch of a parent directory
-            PathRelation::Divergent => false,
-            // A path contained in the root
-            PathRelation::Parent => true,
-            PathRelation::Child => {
-                // If we're modifying something along the path to the
-                // root, move the event to the root
-                if is_modify_existing {
-                    root.as_std_path().clone_into(path);
-                }
-                true
-            }
-        }
-    })
-}
-
-#[cfg(feature = "watch_ancestors")]
-fn is_permission_denied(result: &Result<(), notify::Error>) -> bool {
-    if let Err(err) = result {
-        if let notify::ErrorKind::Io(io_err) = &err.kind {
-            matches!(io_err.kind(), std::io::ErrorKind::PermissionDenied)
-        } else {
-            false
-        }
-    } else {
-        false
-    }
-}
-
-#[cfg(feature = "watch_ancestors")]
-fn watch_parents(root: &AbsoluteSystemPath, watcher: &mut Backend) -> Result<(), WatchError> {
-    let mut current = root;
-    while let Some(parent) = current.parent() {
-        current = parent;
-        let watch_result = watcher.watch(current.as_std_path(), RecursiveMode::NonRecursive);
-        if is_permission_denied(&watch_result) {
-            // It is expected we hit a permission denied error at some point. We won't
-            // get notifications if someone e.g. deletes all of /home
-            break;
-        } else {
-            watch_result?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "manual_recursive_watch"))]
-fn watch_recursively(
-    root: &AbsoluteSystemPath,
-    watcher: &mut Backend,
-    _watched: &mut HashSet<PathBuf>,
-    _repository_ignore: &RepositoryIgnore,
-) -> Result<(), WatchError> {
-    watcher.watch(root.as_std_path(), RecursiveMode::Recursive)?;
-    Ok(())
-}
-
-fn is_not_found(err: &notify::Error) -> bool {
-    if let notify::ErrorKind::Io(ref io_err) = err.kind {
-        io_err.kind() == std::io::ErrorKind::NotFound
-    } else {
-        false
-    }
-}
-
-fn is_missing_watch(err: &notify::Error) -> bool {
-    // A backend or another reconciliation pass may already have removed the
-    // watch. Only cleanup is idempotent; watch registration must still fail.
-    matches!(err.kind, notify::ErrorKind::WatchNotFound) || is_not_found(err)
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn watch_recursively(
-    root: &AbsoluteSystemPath,
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    repository_ignore: &RepositoryIgnore,
-) -> Result<(), WatchError> {
-    add_ordinary_watches(
-        root.as_std_path(),
-        root.as_std_path(),
-        watcher,
-        watched,
-        None,
-        repository_ignore,
-    )
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn add_unignored_recursive_watches(
-    root: &Path,
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    _registry: Option<&SubscriptionRegistry>,
-) -> Result<(), WatchError> {
-    // Note that WalkDir yields the root as well as doing the walk.
-    // filter_entry prunes entire subtrees so we never descend into
-    // node_modules or .git, which avoids exhausting inotify watches
-    // on Linux in large monorepos.
-    for dir in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name();
-            name != ".git" && name != "node_modules"
-        })
-    {
-        let dir = dir?;
-        if dir.file_type().is_dir() {
-            if !watched.insert(dir.path().to_owned()) {
-                continue;
-            }
-            trace!("manually watching {}", dir.path().display());
-            match watcher.watch(dir.path(), RecursiveMode::NonRecursive) {
-                Ok(()) => {}
-                // If we try to watch a non-existent path, we can just skip
-                // it.
-                Err(e) if is_not_found(&e) => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn add_ordinary_watches(
-    repo_root: &Path,
-    subtree: &Path,
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    registry: Option<&SubscriptionRegistry>,
-    repository_ignore: &RepositoryIgnore,
-) -> Result<(), WatchError> {
-    let mut paths: Vec<_> = ordinary_watch_paths(repo_root, subtree, repository_ignore)?
-        .into_iter()
-        .collect();
-    paths.sort_by_key(|path| path.components().count());
-    for path in paths {
-        if !watched.insert(path.clone()) {
-            continue;
-        }
-        watcher.watch(&path, RecursiveMode::NonRecursive)?;
-        if let Some(registry) = registry {
-            let event = Event {
-                paths: vec![path],
-                kind: EventKind::Create(CreateKind::Folder),
-                attrs: Default::default(),
-            };
-            route_event(registry, Ok(&event));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn ordinary_watch_paths(
-    repo_root: &Path,
-    subtree: &Path,
-    repository_ignore: &RepositoryIgnore,
-) -> Result<HashSet<PathBuf>, WatchError> {
-    let subtree = subtree.to_owned();
-    let mut paths = HashSet::new();
-    for entry in WalkDir::new(repo_root).into_iter().filter_entry(|entry| {
-        let path = entry.path();
-        (subtree.starts_with(path) || path.starts_with(&subtree))
-            && !matches!(entry.file_name().to_str(), Some(".git" | "node_modules"))
-            && (path == repo_root || repository_ignore.is_relevant(path, true))
-    }) {
-        let entry = entry?;
-        if entry.file_type().is_dir() {
-            paths.insert(entry.into_path());
-        }
-    }
-    Ok(paths)
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn reconcile_ordinary_watches(
-    repo_root: &Path,
-    cookie_dir: &Path,
-    explicit: &[PathBuf],
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    repository_ignore: &RepositoryIgnore,
-) -> Result<(), WatchError> {
-    let desired = ordinary_watch_paths(repo_root, repo_root, repository_ignore)?;
-    for path in &desired {
-        if watched.insert(path.clone()) {
-            watcher.watch(path, RecursiveMode::NonRecursive)?;
-        }
-    }
-
-    let stale: Vec<_> = watched
-        .iter()
-        .filter(|path| {
-            !desired.contains(*path)
-                && !cookie_dir.starts_with(path)
-                && !path.starts_with(cookie_dir)
-                && !explicit
-                    .iter()
-                    .any(|interest| interest.starts_with(path) || path.starts_with(interest))
-                && !repository_ignore
-                    .control_paths()
-                    .iter()
-                    .any(|control| control.starts_with(path) || path.starts_with(control))
-        })
-        .cloned()
-        .collect();
-    for path in stale {
-        match watcher.unwatch(&path) {
-            Ok(()) => {
-                watched.remove(&path);
-            }
-            Err(error) if is_missing_watch(&error) => {
-                watched.remove(&path);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn add_explicit_watches(
-    repo_root: &Path,
-    interests: &[PathBuf],
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-) -> Result<(), WatchError> {
-    for path in explicit_watch_paths(repo_root, interests)? {
-        if watched.insert(path.clone()) {
-            watcher.watch(&path, RecursiveMode::NonRecursive)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn explicit_watch_paths(
-    repo_root: &Path,
-    interests: &[PathBuf],
-) -> Result<HashSet<PathBuf>, WatchError> {
-    let mut paths = HashSet::new();
-    for interest in interests.iter().filter(|path| path.starts_with(repo_root)) {
-        let mut guard = interest.parent().unwrap_or(repo_root);
-        while !guard.is_dir() {
-            let Some(parent) = guard.parent() else {
-                break;
-            };
-            guard = parent;
-        }
-        if guard.starts_with(repo_root) {
-            paths.insert(guard.to_owned());
-        }
-
-        let target_is_dir = interest.is_dir();
-        let mut existing = if target_is_dir {
-            interest.as_path()
-        } else {
-            interest.parent().unwrap_or(repo_root)
-        };
-        while !existing.is_dir() {
-            let Some(parent) = existing.parent() else {
-                break;
-            };
-            existing = parent;
-        }
-        if existing.starts_with(repo_root) {
-            if target_is_dir && existing == interest {
-                for entry in WalkDir::new(existing)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_entry(|entry| {
-                        !matches!(entry.file_name().to_str(), Some(".git" | "node_modules"))
-                    })
-                {
-                    let entry = entry?;
-                    if entry.file_type().is_dir() {
-                        paths.insert(entry.into_path());
-                    }
-                }
-            } else {
-                paths.insert(existing.to_owned());
-            }
-        }
-    }
-    Ok(paths)
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn refresh_explicit_watches(
-    repo_root: &Path,
-    cookie_dir: &Path,
-    interests: &[PathBuf],
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    explicit_watched: &mut HashSet<PathBuf>,
-    repository_ignore: &RepositoryIgnore,
-) -> Result<(), WatchError> {
-    let desired = explicit_watch_paths(repo_root, interests)?;
-    for path in desired.difference(explicit_watched) {
-        if watched.insert(path.clone()) {
-            watcher.watch(path, RecursiveMode::NonRecursive)?;
-        }
-    }
-
-    let stale: Vec<_> = explicit_watched.difference(&desired).cloned().collect();
-    let controls = repository_ignore.control_paths();
-    for path in stale {
-        if !repository_ignore.is_relevant(&path, true)
-            && !cookie_dir.starts_with(&path)
-            && !path.starts_with(cookie_dir)
-            && !controls
-                .iter()
-                .any(|control| control.starts_with(&path) || path.starts_with(control))
-        {
-            match watcher.unwatch(&path) {
-                Ok(()) => {
-                    watched.remove(&path);
-                }
-                Err(error) if is_missing_watch(&error) => {
-                    watched.remove(&path);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    *explicit_watched = desired;
-    Ok(())
-}
-
-#[cfg(feature = "manual_recursive_watch")]
-fn route_materialized_interests(
-    registry: &SubscriptionRegistry,
-    interests: &[PathBuf],
-    created: &Path,
-) {
-    let paths: Vec<_> = interests
-        .iter()
-        .filter(|interest| interest.starts_with(created) || created.starts_with(interest))
-        .filter(|interest| interest.exists())
-        .flat_map(|interest| {
-            if interest.is_dir() {
-                WalkDir::new(interest)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.into_path())
-                    .collect()
-            } else {
-                vec![interest.clone()]
-            }
-        })
-        .collect();
-    if paths.is_empty() {
-        return;
-    }
-    let event = Event {
-        paths,
-        kind: EventKind::Create(CreateKind::Any),
-        attrs: Default::default(),
-    };
-    route_event(registry, Ok(&event));
-}
-
-#[cfg_attr(
-    all(target_os = "macos", not(feature = "manual_recursive_watch")),
-    expect(clippy::too_many_arguments)
-)]
-fn run_watcher(
-    #[cfg(target_os = "macos")] backend: MacOsBackend,
-    root: &AbsoluteSystemPath,
-    cookie_dir: &AbsoluteSystemPath,
-    sender: mpsc::UnboundedSender<EventResult>,
-    repository_ignore: &RepositoryIgnore,
-    #[cfg(not(feature = "manual_recursive_watch"))] backend_ready: Arc<AtomicBool>,
-    #[cfg(not(feature = "manual_recursive_watch"))] ordered_driver_delivery: Arc<AtomicBool>,
-    #[cfg(not(feature = "manual_recursive_watch"))] registry: Arc<SubscriptionRegistry>,
-) -> Result<(Backend, HashSet<PathBuf>), WatchError> {
-    #[cfg(feature = "manual_recursive_watch")]
-    let mut watcher = make_watcher(
-        #[cfg(target_os = "macos")]
-        backend,
-        move |event| {
-            let _ = sender.send(event);
-        },
-    )?;
-    #[cfg(not(feature = "manual_recursive_watch"))]
-    let mut watcher = {
-        let watch_root = root.to_owned();
-        let readiness_cookie = cookie_dir.join_component(".turbo-cookie");
-        let repository_ignore = repository_ignore.clone();
-        make_watcher(
-            #[cfg(target_os = "macos")]
-            backend,
-            move |event| {
-                dispatch_non_mutating_backend_event(
-                    &backend_ready,
-                    &ordered_driver_delivery,
-                    &sender,
-                    &readiness_cookie,
-                    &watch_root,
-                    &registry,
-                    &repository_ignore,
-                    event,
-                );
-            },
-        )?
-    };
-
-    let mut watched = HashSet::new();
-    watch_recursively(root, &mut watcher, &mut watched, repository_ignore)?;
-
-    add_control_watches(
-        root.as_std_path(),
-        &repository_ignore.control_paths(),
-        &mut watcher,
-        &mut watched,
-    )?;
-
-    #[cfg(feature = "manual_recursive_watch")]
-    add_unignored_recursive_watches(cookie_dir.as_std_path(), &mut watcher, &mut watched, None)?;
-
-    #[cfg(feature = "watch_ancestors")]
-    watch_parents(root, &mut watcher)?;
-    Ok((watcher, watched))
-}
-
-#[cfg(not(feature = "manual_recursive_watch"))]
-#[expect(clippy::too_many_arguments)]
-fn dispatch_non_mutating_backend_event(
-    backend_ready: &AtomicBool,
-    ordered_driver_delivery: &AtomicBool,
-    startup_sender: &mpsc::UnboundedSender<EventResult>,
-    readiness_cookie: &AbsoluteSystemPath,
-    watch_root: &AbsoluteSystemPath,
-    registry: &SubscriptionRegistry,
-    repository_ignore: &RepositoryIgnore,
-    event: EventResult,
-) {
-    if backend_ready.load(Ordering::Acquire) && !ordered_driver_delivery.load(Ordering::Acquire) {
-        let requires_driver = event.as_ref().is_ok_and(|event| {
-            event
-                .paths
-                .iter()
-                .any(|path| repository_ignore.should_refresh(path))
-        });
-        if requires_driver {
-            // Refreshing RepositoryIgnore can spawn Git and walk the worktree.
-            // Backend callback threads only classify control events and hand
-            // them to the async driver; ordinary bursts remain direct.
-            ordered_driver_delivery.store(true, Ordering::Release);
-            let _ = startup_sender.send(event);
-        } else {
-            route_direct_non_mutating_event(watch_root, registry, event);
-        }
-    } else {
-        let establishes_readiness = event.as_ref().is_ok_and(|event| {
-            event
-                .paths
-                .iter()
-                .any(|path| path == readiness_cookie.as_std_path())
-        });
-        if startup_sender.send(event).is_ok() && establishes_readiness {
-            // Event handlers are invoked in backend order. Publishing only
-            // after the cookie is queued keeps pre-ready events on the startup
-            // channel while allowing the next callback to route directly.
-            backend_ready.store(true, Ordering::Release);
-        }
-    }
-}
-
-#[cfg(not(feature = "manual_recursive_watch"))]
-fn route_direct_non_mutating_event(
-    watch_root: &AbsoluteSystemPath,
-    registry: &SubscriptionRegistry,
-    event: EventResult,
-) {
-    match event {
-        #[allow(unused_mut)]
-        Ok(mut event) => {
-            #[cfg(feature = "watch_ancestors")]
-            filter_relevant(watch_root, &mut event);
-            #[cfg(not(feature = "watch_ancestors"))]
-            let _ = watch_root;
-            route_event(registry, Ok(&event));
-        }
-        Err(error) => route_event(registry, Err(NotifyError::from(error))),
-    }
-}
-
-fn add_control_watches(
-    repo_root: &Path,
-    controls: &[PathBuf],
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-) -> Result<(), WatchError> {
-    for parent in control_watch_parents(
-        repo_root,
-        controls,
-        #[cfg(target_os = "macos")]
-        watcher.requires_same_device(),
-    ) {
-        if parent.is_dir() && watched.insert(parent.to_owned()) {
-            watcher.watch(&parent, RecursiveMode::NonRecursive)?;
-        }
-    }
-    Ok(())
-}
-
-fn reconcile_control_watches(
-    repo_root: &Path,
-    previous_controls: &[PathBuf],
-    current_controls: &[PathBuf],
-    watcher: &mut Backend,
-    watched: &mut HashSet<PathBuf>,
-    is_owned_elsewhere: impl Fn(&Path) -> bool,
-) -> Result<(), WatchError> {
-    let (additions, removals) = control_watch_changes(
-        repo_root,
-        previous_controls,
-        current_controls,
-        watched,
-        is_owned_elsewhere,
-        #[cfg(target_os = "macos")]
-        watcher.requires_same_device(),
-    );
-
-    for parent in additions {
-        watcher.watch(&parent, RecursiveMode::NonRecursive)?;
-        watched.insert(parent);
-    }
-    for stale in removals {
-        match watcher.unwatch(&stale) {
-            Ok(()) => {
-                watched.remove(&stale);
-            }
-            Err(error) if is_missing_watch(&error) => {
-                watched.remove(&stale);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn control_watch_changes(
-    repo_root: &Path,
-    previous_controls: &[PathBuf],
-    current_controls: &[PathBuf],
-    watched: &HashSet<PathBuf>,
-    is_owned_elsewhere: impl Fn(&Path) -> bool,
-    #[cfg(target_os = "macos")] requires_same_device: bool,
-) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
-    let previous = control_watch_parents(
-        repo_root,
-        previous_controls,
-        #[cfg(target_os = "macos")]
-        requires_same_device,
-    );
-    let current = control_watch_parents(
-        repo_root,
-        current_controls,
-        #[cfg(target_os = "macos")]
-        requires_same_device,
-    );
-    let additions = current
-        .iter()
-        .filter(|parent| parent.is_dir() && !watched.contains(*parent))
-        .cloned()
-        .collect();
-    let removals = previous
-        .difference(&current)
-        .filter(|stale| watched.contains(*stale) && !is_owned_elsewhere(stale))
-        .cloned()
-        .collect();
-    (additions, removals)
-}
-
-fn control_watch_parents(
-    repo_root: &Path,
-    controls: &[PathBuf],
-    #[cfg(target_os = "macos")] requires_same_device: bool,
-) -> HashSet<PathBuf> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = repo_root;
-    controls
-        .iter()
-        .filter_map(|control| {
-            let parent = control.parent()?;
-            if !cfg!(feature = "manual_recursive_watch") && parent.starts_with(repo_root) {
-                return None;
-            }
-            #[cfg(target_os = "macos")]
-            if requires_same_device {
-                use std::os::unix::fs::MetadataExt;
-
-                let root_device = std::fs::metadata(repo_root).map(|metadata| metadata.dev());
-                let parent_device = std::fs::metadata(parent).map(|metadata| metadata.dev());
-                if matches!((root_device, parent_device), (Ok(root), Ok(parent)) if root != parent)
-                {
-                    debug!(
-                        path = %control.display(),
-                        "skipping cross-device Git control watch"
-                    );
-                    return None;
-                }
-            }
-            Some(parent.to_owned())
-        })
-        .collect()
-}
-
-#[cfg(not(feature = "manual_recursive_watch"))]
-fn non_mutating_ordinary_owner(repo_root: &Path, path: &Path) -> bool {
-    if path == repo_root {
-        return true;
-    }
-    #[cfg(feature = "watch_ancestors")]
-    if repo_root.starts_with(path) {
-        return true;
-    }
-    false
-}
-
-#[cfg(not(target_os = "macos"))]
-fn make_watcher<F: EventHandler>(event_handler: F) -> Result<Backend, notify::Error> {
-    RecommendedWatcher::new(event_handler, Config::default())
-}
-
-#[cfg(target_os = "macos")]
-fn make_watcher<F: EventHandler>(
-    backend: MacOsBackend,
-    event_handler: F,
-) -> Result<Backend, notify::Error> {
-    match backend {
-        MacOsBackend::Fsevents => {
-            FsEventWatcher::new(event_handler, notify::Config::default()).map(Backend::Fsevents)
-        }
-        MacOsBackend::Poll => PollWatcher::new(
-            event_handler,
-            notify::Config::default()
-                .with_poll_interval(Duration::from_millis(100))
-                // notify 6 stores mtimes at whole-second precision. Content hashes
-                // prevent polling from missing rapid edits within the same second.
-                .with_compare_contents(true),
-        )
-        .map(Backend::Poll),
-    }
-}
-
-/// wait_for_cookie performs a roundtrip through the filewatching mechanism.
-/// This ensures that we are ready to receive *new* filesystem events, rather
-/// than receiving events from existing state, which some backends can do.
-async fn wait_for_cookie(
-    cookie_dir: &AbsoluteSystemPath,
-    _watch_root: &AbsoluteSystemPath,
-    _watcher: &mut Backend,
-    recv: &mut mpsc::UnboundedReceiver<EventResult>,
-    _registry: &SubscriptionRegistry,
-    watch_control_rx: &mut mpsc::UnboundedReceiver<WatcherControl>,
-    #[allow(unused_mut)] mut watched: HashSet<PathBuf>,
-) -> Result<HashSet<PathBuf>, WatchError> {
-    // TODO: should this be passed in? Currently the caller guarantees that the
-    // directory is empty, but it could be the responsibility of the
-    // filewatcher...
-    let cookie_path = cookie_dir.join_component(".turbo-cookie");
-    cookie_path
-        .create_with_contents("cookie")
-        .map_err(|e| WatchError::Setup(format!("failed to write cookie to {cookie_path}: {e}")))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
-    loop {
-        let event = tokio::select! {
-            biased;
-            control = watch_control_rx.recv() => {
-                if let Some(WatcherControl::Refresh(ack)) = control {
-                    let mut acknowledgements = ack.into_iter().collect::<Vec<_>>();
-                    while let Ok(WatcherControl::Refresh(ack)) = watch_control_rx.try_recv() {
-                        acknowledgements.extend(ack);
-                    }
-                    #[cfg(feature = "manual_recursive_watch")]
-                    add_explicit_watches(
-                        _watch_root.as_std_path(),
-                        &_registry.physical_paths(),
-                        _watcher,
-                        &mut watched,
-                    )?;
-                    for acknowledgement in acknowledgements {
-                        let _ = acknowledgement.send(());
-                    }
-                }
-                continue;
-            }
-            result = tokio::time::timeout_at(deadline, recv.recv()) => {
-                let result = result
-                    .map_err(|e| WatchError::Setup(format!("waiting for cookie timed out: {e}")))?
-                    .ok_or_else(|| WatchError::Setup(
-                        "filewatching closed before cookie file was observed".to_string(),
-                    ))?;
-                match result {
-                    Ok(event) => event,
-                    #[cfg(target_os = "macos")]
-                    Err(error) if _watcher.is_polling() => {
-                        // PollWatcher can report an unreadable descendant while still
-                        // watching the root and readiness cookie successfully.
-                        debug!(%error, "polling encountered an error during its initial scan");
-                        continue;
-                    }
-                    Err(error) => return Err(WatchError::Setup(format!(
-                        "initial watch encountered errors: {error}"
-                    ))),
-                }
-            }
-        };
-        if event.paths.iter().any(|path| {
-            let path: &Path = path;
-            path == (&cookie_path as &AbsoluteSystemPath)
-        }) {
-            // We don't need to stop everything if we failed to remove the cookie file
-            // for some reason. We can warn about it though.
-            if let Err(e) = cookie_path.remove() {
-                warn!("failed to remove cookie file {e}");
-            }
-            return Ok(watched);
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
     use std::{
@@ -2026,9 +695,9 @@ mod test {
     #[test]
     fn missing_watch_errors_are_only_tolerated_during_cleanup() {
         let missing_watch = notify::Error::watch_not_found();
-        assert!(super::is_missing_watch(&missing_watch));
-        assert!(!super::is_not_found(&missing_watch));
-        assert!(super::is_missing_watch(&notify::Error::io(
+        assert!(crate::backend::is_missing_watch(&missing_watch));
+        assert!(!crate::backend::is_not_found(&missing_watch));
+        assert!(crate::backend::is_missing_watch(&notify::Error::io(
             std::io::ErrorKind::NotFound.into(),
         )));
         for error in [
@@ -2037,14 +706,13 @@ mod test {
             notify::Error::new(notify::ErrorKind::MaxFilesWatch),
             notify::Error::path_not_found(),
         ] {
-            assert!(!super::is_missing_watch(&error), "{error}");
+            assert!(!crate::backend::is_missing_watch(&error), "{error}");
         }
     }
 
-    #[cfg(feature = "manual_recursive_watch")]
+    #[cfg(target_os = "linux")]
     #[test]
     fn explicit_watch_cleanup_tolerates_already_removed_watch() {
-        #[cfg(not(target_os = "macos"))]
         use notify::Watcher;
 
         // Exercise both backend removal and ordinary reconciliation running
@@ -2063,15 +731,11 @@ mod test {
             let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
             let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
             assert!(!repository_ignore.is_relevant(&output, true));
-            let mut watcher = super::make_watcher(
-                #[cfg(target_os = "macos")]
-                super::MacOsBackend::Poll,
-                |_: notify::Result<Event>| {},
-            )
-            .unwrap();
+            let mut watcher =
+                crate::backend::active::make_watcher(|_: notify::Result<Event>| {}).unwrap();
             let mut watched = Default::default();
             let mut explicit_watched = Default::default();
-            super::refresh_explicit_watches(
+            crate::backend::active::refresh_explicit_watches(
                 repo_root.as_std_path(),
                 cookie_dir.as_std_path(),
                 std::slice::from_ref(&output),
@@ -2085,7 +749,7 @@ mod test {
             assert!(explicit_watched.contains(&output));
 
             if ordinary_cleanup {
-                super::reconcile_ordinary_watches(
+                crate::backend::active::reconcile_ordinary_watches(
                     repo_root.as_std_path(),
                     cookie_dir.as_std_path(),
                     &[],
@@ -2101,7 +765,7 @@ mod test {
 
             // Repeated cleanup must succeed and clear both tracking sets.
             for _ in 0..2 {
-                super::refresh_explicit_watches(
+                crate::backend::active::refresh_explicit_watches(
                     repo_root.as_std_path(),
                     cookie_dir.as_std_path(),
                     &[],
@@ -2116,7 +780,7 @@ mod test {
             }
 
             // A later subscription must install a real backend watch again.
-            super::refresh_explicit_watches(
+            crate::backend::active::refresh_explicit_watches(
                 repo_root.as_std_path(),
                 cookie_dir.as_std_path(),
                 std::slice::from_ref(&output),
@@ -2153,14 +817,14 @@ mod test {
             .into_iter()
             .collect();
 
-        let (additions, removals) = super::control_watch_changes(
+        let (additions, removals) = crate::backend::control_watch_changes(
             &root,
             &previous,
             &current,
             &watched,
-            |path| path == ordinary || path == explicit,
-            #[cfg(target_os = "macos")]
             true,
+            crate::backend::allow_all_control_parents,
+            |path| path == ordinary || path == explicit,
         );
 
         assert_eq!(additions, [added].into_iter().collect());
@@ -2169,8 +833,7 @@ mod test {
 
     #[tokio::test]
     async fn scoped_subscription_drops_irrelevant_burst_before_channel() {
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
         let source = super::WatchSource {
             ready,
@@ -2209,8 +872,7 @@ mod test {
 
     #[tokio::test]
     async fn startup_failure_reaches_waiting_subscriber() {
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Starting);
         let source = super::WatchSource {
             ready,
@@ -2243,8 +905,7 @@ mod test {
 
     #[tokio::test]
     async fn startup_failure_reaches_late_subscriber() {
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let cause = Arc::new(super::WatchError::Setup(
             "retained startup failure".to_string(),
         ));
@@ -2308,16 +969,16 @@ mod test {
         let repo_root = repo_root.to_realpath().unwrap();
         let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
         let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
-        let (control, mut control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
-        super::prepare_cookie_dir(&cookie_dir).await.unwrap();
-        let _started = super::start_watcher_attempt(
-            super::MacOsBackend::Poll,
-            &repo_root,
-            &cookie_dir,
-            &repository_ignore,
-            &registry,
-            &mut control_rx,
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        crate::backend::prepare_cookie_dir(&cookie_dir)
+            .await
+            .unwrap();
+        let _started = crate::backend::active::start_attempt(
+            crate::backend::active::MacOsBackend::Poll,
+            repo_root.clone(),
+            cookie_dir,
+            repository_ignore.clone(),
+            registry.clone(),
         )
         .await
         .unwrap();
@@ -2343,13 +1004,11 @@ mod test {
         .unwrap();
     }
 
-    #[cfg(not(feature = "manual_recursive_watch"))]
     #[tokio::test]
     async fn post_ready_backend_events_route_without_bounded_channel() {
         let (repo_root, _tmp) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
         let source = super::WatchSource {
             ready,
@@ -2370,7 +1029,7 @@ mod test {
         let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
 
         for index in 0..30_000 {
-            super::dispatch_non_mutating_backend_event(
+            crate::backend::recursive::dispatch_event(
                 &backend_ready,
                 &ordered_driver_delivery,
                 &startup_sender,
@@ -2378,6 +1037,7 @@ mod test {
                 &repo_root,
                 &registry,
                 &repository_ignore,
+                false,
                 Ok(
                     Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(
                         repo_root
@@ -2388,7 +1048,7 @@ mod test {
                 ),
             );
         }
-        super::dispatch_non_mutating_backend_event(
+        crate::backend::recursive::dispatch_event(
             &backend_ready,
             &ordered_driver_delivery,
             &startup_sender,
@@ -2396,6 +1056,7 @@ mod test {
             &repo_root,
             &registry,
             &repository_ignore,
+            false,
             Ok(
                 Event::new(EventKind::Create(notify::event::CreateKind::File))
                     .add_path(expected.as_std_path().to_owned()),
@@ -2407,20 +1068,18 @@ mod test {
         assert_eq!(event.paths, vec![expected.as_std_path().to_owned()]);
     }
 
-    #[cfg(not(feature = "manual_recursive_watch"))]
     #[test]
     fn post_ready_ignore_events_are_deferred_to_driver() {
         let (repo_root, _tmp) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (startup_sender, mut startup_receiver) = mpsc::unbounded_channel();
         let backend_ready = std::sync::atomic::AtomicBool::new(true);
         let ordered_driver_delivery = std::sync::atomic::AtomicBool::new(false);
         let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
         let gitignore = repo_root.join_component(".gitignore");
 
-        super::dispatch_non_mutating_backend_event(
+        crate::backend::recursive::dispatch_event(
             &backend_ready,
             &ordered_driver_delivery,
             &startup_sender,
@@ -2428,6 +1087,7 @@ mod test {
             &repo_root,
             &registry,
             &repository_ignore,
+            false,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path(gitignore.as_std_path().to_owned())),
         );
@@ -2436,7 +1096,7 @@ mod test {
         assert_eq!(queued.paths, vec![gitignore.as_std_path().to_owned()]);
 
         let source = repo_root.join_components(&["src", "index.ts"]);
-        super::dispatch_non_mutating_backend_event(
+        crate::backend::recursive::dispatch_event(
             &backend_ready,
             &ordered_driver_delivery,
             &startup_sender,
@@ -2444,6 +1104,7 @@ mod test {
             &repo_root,
             &registry,
             &repository_ignore,
+            false,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path(source.as_std_path().to_owned())),
         );
@@ -2451,11 +1112,9 @@ mod test {
         assert_eq!(queued.paths, vec![source.as_std_path().to_owned()]);
     }
 
-    #[cfg(feature = "manual_recursive_watch")]
     #[tokio::test]
     async fn fatal_driver_failure_reaches_subscriber_before_close() {
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
         let source = super::WatchSource {
             ready,
@@ -2501,8 +1160,7 @@ mod test {
 
     #[tokio::test]
     async fn dropping_scoped_subscription_unregisters_it() {
-        let (control, _control_rx) = mpsc::unbounded_channel();
-        let registry = Arc::new(super::SubscriptionRegistry::new(control));
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
         let source = super::WatchSource {
             ready,
@@ -2954,7 +1612,7 @@ mod test {
     // Verify that node_modules and .git are excluded from inotify watch
     // registration on Linux to avoid exhausting the OS watch limit in large
     // monorepos. No .gitignore is needed — these are hardcoded exclusions.
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_file_watching_hardcoded_exclusions() {
         let (repo_root, _tmp_repo_root) = temp_dir();
@@ -3017,7 +1675,7 @@ mod test {
         }
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     async fn assert_unseen_before_sentinel(
         recv: &mut super::WatchSubscription,
         unseen: &AbsoluteSystemPath,
@@ -3040,7 +1698,7 @@ mod test {
         }
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn ignored_startup_tree_is_not_watched() {
         let (repo_root, _tmp) = temp_dir();
@@ -3061,7 +1719,7 @@ mod test {
         assert_unseen_before_sentinel(&mut recv, &unseen, &sentinel).await;
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn explicit_ignored_interest_is_watched() {
         let (repo_root, _tmp) = temp_dir();
@@ -3088,7 +1746,7 @@ mod test {
         expect_filesystem_event!(recv, file, EventKind::Create(_));
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn nonexistent_explicit_interest_is_watched_after_creation() {
         let (repo_root, _tmp) = temp_dir();
@@ -3115,7 +1773,7 @@ mod test {
         expect_filesystem_event!(recv, file, EventKind::Create(_));
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn existing_ignored_interest_is_watched_after_recreation() {
         let (repo_root, _tmp) = temp_dir();
@@ -3145,7 +1803,7 @@ mod test {
         expect_filesystem_event!(recv, file, EventKind::Create(_));
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn newly_created_uninterested_ignored_dir_is_not_recursed() {
         let (repo_root, _tmp) = temp_dir();
@@ -3166,7 +1824,7 @@ mod test {
         assert_unseen_before_sentinel(&mut recv, &unseen, &sentinel).await;
     }
 
-    #[cfg(all(feature = "manual_recursive_watch", not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn gitignore_changes_reconcile_physical_watches() {
         let (repo_root, _tmp) = temp_dir();
@@ -3245,5 +1903,280 @@ mod test {
             source.subscribe(super::WatchScope::all()).await,
             Err(super::SubscribeError::Closed)
         ));
+    }
+
+    #[test]
+    fn cookie_dir_outside_root_is_rejected() {
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let repo_root = outer.join_component("repo");
+        let outside_cookie = outer.join_component("other-cookies");
+        repo_root.create_dir_all().unwrap();
+        outside_cookie.create_dir_all().unwrap();
+
+        let err = match FileSystemWatcher::new(&repo_root, outside_cookie) {
+            Ok(_) => panic!("expected cookie directory outside root to fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, super::WatchError::Setup(_)), "{err}");
+    }
+
+    #[test]
+    fn control_watch_policy_handles_in_root_and_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let in_root_git = root.join(".git");
+        let allowed_external = temp.path().join("allowed-external");
+        let rejected_external = temp.path().join("rejected-external");
+        for directory in [&root, &in_root_git, &allowed_external, &rejected_external] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let controls = [
+            in_root_git.join("index"),
+            allowed_external.join("exclude"),
+            rejected_external.join("exclude"),
+        ];
+        let watched = Default::default();
+
+        let (manual_additions, _) = crate::backend::control_watch_changes(
+            &root,
+            &[],
+            &controls,
+            &watched,
+            true,
+            crate::backend::allow_all_control_parents,
+            |_| false,
+        );
+        assert!(manual_additions.contains(&in_root_git));
+        assert!(manual_additions.contains(&allowed_external));
+        assert!(manual_additions.contains(&rejected_external));
+
+        let (recursive_additions, _) = crate::backend::control_watch_changes(
+            &root,
+            &[],
+            &controls,
+            &watched,
+            false,
+            |_repo_root, _control, parent| parent != rejected_external,
+            |_| false,
+        );
+        assert!(!recursive_additions.contains(&in_root_git));
+        assert!(recursive_additions.contains(&allowed_external));
+        assert!(!recursive_additions.contains(&rejected_external));
+    }
+
+    #[test]
+    fn ancestor_filter_drops_siblings_and_rewrites_ancestor_modifications() {
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let ancestor = outer.join_component("workspace");
+        let repo_root = ancestor.join_component("repo");
+        let in_root = repo_root.join_components(&["src", "index.ts"]);
+        let sibling = ancestor.join_component("sibling-repo");
+
+        let mut modify_event = Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(in_root.as_std_path().to_owned())
+            .add_path(sibling.as_std_path().to_owned())
+            .add_path(ancestor.as_std_path().to_owned());
+        crate::backend::ancestors::filter_relevant(&repo_root, &mut modify_event);
+        assert_eq!(
+            modify_event.paths,
+            vec![
+                in_root.as_std_path().to_owned(),
+                repo_root.as_std_path().to_owned(),
+            ]
+        );
+
+        let mut create_event = Event::new(EventKind::Create(notify::event::CreateKind::Any))
+            .add_path(sibling.as_std_path().to_owned())
+            .add_path(ancestor.as_std_path().to_owned());
+        crate::backend::ancestors::filter_relevant(&repo_root, &mut create_event);
+        assert_eq!(create_event.paths, vec![ancestor.as_std_path().to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn recursive_driver_starts_filters_ancestors_and_refreshes_outside_ignore() {
+        use std::sync::Mutex;
+
+        use notify::{EventHandler, RecursiveMode};
+
+        struct RecordingWatcher {
+            watched: Arc<Mutex<Vec<(std::path::PathBuf, RecursiveMode)>>>,
+        }
+
+        impl crate::backend::WatchHandle for RecordingWatcher {
+            fn watch_path(
+                &mut self,
+                path: &Path,
+                recursive_mode: RecursiveMode,
+            ) -> notify::Result<()> {
+                self.watched
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), recursive_mode));
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let repo_root = outer.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&cookie_dir)
+            .await
+            .unwrap();
+        let cookie_path = cookie_dir.join_component(".turbo-cookie");
+        let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+
+        let strict_err = crate::backend::recursive::start_recursive(
+            repo_root.clone(),
+            cookie_dir.clone(),
+            repository_ignore.clone(),
+            registry.clone(),
+            move |mut handler| {
+                handler.handle_event(Err(notify::Error::generic("initial scan failed")));
+                Ok(RecordingWatcher {
+                    watched: Arc::new(Mutex::new(Vec::new())),
+                })
+            },
+            crate::backend::recursive::RecursivePolicy {
+                watch_ancestors: false,
+                ignore_startup_errors: false,
+                allow_control_parent: crate::backend::allow_all_control_parents,
+            },
+        )
+        .await;
+        let strict_err = match strict_err {
+            Ok(_) => panic!("expected strict recursive startup to fail on initial error"),
+            Err(err) => err,
+        };
+        assert!(strict_err.to_string().contains("initial scan failed"));
+
+        crate::backend::prepare_cookie_dir(&cookie_dir)
+            .await
+            .unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let cookie_for_task = cookie_path.clone();
+
+        let started = crate::backend::recursive::start_recursive(
+            repo_root.clone(),
+            cookie_dir.clone(),
+            repository_ignore.clone(),
+            registry.clone(),
+            move |mut handler| {
+                handler.handle_event(Err(notify::Error::generic("unreadable descendant")));
+                handler.handle_event(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_for_task.as_std_path().to_owned())));
+                tokio::spawn(async move {
+                    while let Some(event) = event_rx.recv().await {
+                        handler.handle_event(event);
+                    }
+                });
+                Ok(RecordingWatcher {
+                    watched: recorded_clone,
+                })
+            },
+            crate::backend::recursive::RecursivePolicy {
+                watch_ancestors: true,
+                ignore_startup_errors: true,
+                allow_control_parent: crate::backend::allow_all_control_parents,
+            },
+        )
+        .await
+        .unwrap();
+
+        {
+            let recorded = recorded.lock().unwrap();
+            assert!(
+                recorded.contains(&(repo_root.as_std_path().to_owned(), RecursiveMode::Recursive))
+            );
+            assert!(
+                recorded.contains(&(outer.as_std_path().to_owned(), RecursiveMode::NonRecursive))
+            );
+        }
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry: registry.clone(),
+            repository_ignore: Some(repository_ignore),
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        let sibling_file = outer.join_component("unrelated-sibling.txt");
+        let in_root_file = repo_root.join_component("tracked.txt");
+        event_tx
+            .send(Ok(Event::new(EventKind::Create(
+                notify::event::CreateKind::File,
+            ))
+            .add_path(sibling_file.as_std_path().to_owned())))
+            .unwrap();
+        event_tx
+            .send(Ok(Event::new(EventKind::Create(
+                notify::event::CreateKind::File,
+            ))
+            .add_path(in_root_file.as_std_path().to_owned())))
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.paths, vec![in_root_file.as_std_path().to_owned()]);
+
+        let parent_gitignore = outer.join_component(".gitignore");
+        event_tx
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(parent_gitignore.as_std_path().to_owned())))
+            .unwrap();
+        let invalidation = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(invalidation.is_invalidation());
+
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pre_ready_explicit_ignored_interest_is_watched_without_flush() {
+        let (repo_root, _tmp) = temp_dir();
+        let repo_root = repo_root.to_realpath().unwrap();
+        repo_root
+            .join_component(".gitignore")
+            .create_with_contents("ignored/\n")
+            .unwrap();
+        let ignored = repo_root.join_component("ignored");
+        ignored.create_dir_all().unwrap();
+
+        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let interest = super::WatchInterest::new();
+        interest.replace([ignored.as_std_path().to_owned()]);
+        let mut recv = watcher
+            .source()
+            .subscribe(super::WatchScope::all().with_physical_interest(interest))
+            .await
+            .unwrap();
+
+        let file = ignored.join_component("early-output");
+        file.create_with_contents("watched").unwrap();
+        expect_filesystem_event!(recv, file, EventKind::Create(_));
     }
 }
