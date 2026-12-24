@@ -433,14 +433,7 @@ mod test {
             .unwrap();
 
         let mut base = CommandBase::from_opts(
-            Opts::new(
-                &repo_root,
-                &Default::default(),
-                &Default::default(),
-                config,
-                Ambient::default(),
-            )
-            .unwrap(),
+            Opts::new(&repo_root, &Default::default(), config, Ambient::default()).unwrap(),
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
@@ -643,13 +636,7 @@ mod test {
             .build_with_inputs(std::collections::HashMap::new(), file_inputs.clone())?;
 
         let mut base = CommandBase::from_opts(
-            Opts::new(
-                &repo_root,
-                &Default::default(),
-                &Default::default(),
-                config,
-                Ambient::default(),
-            )?,
+            Opts::new(&repo_root, &Default::default(), config, Ambient::default())?,
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
@@ -707,13 +694,7 @@ mod test {
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
 
         let mut base = CommandBase::from_opts(
-            Opts::new(
-                &repo_root,
-                &Default::default(),
-                &Default::default(),
-                config,
-                Ambient::default(),
-            )?,
+            Opts::new(&repo_root, &Default::default(), config, Ambient::default())?,
             repo_root,
             "1.0.0",
             ColorConfig::new(false),

@@ -3268,7 +3268,7 @@ mod origins_match_tests {
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
         package_manager::PackageManager,
     };
-    use turborepo_run_opts::{Ambient, ExecutionSelector, RunSelector};
+    use turborepo_run_opts::{Ambient, RunInvocation};
 
     use super::*;
 
@@ -3585,15 +3585,13 @@ mod origins_match_tests {
     }
 
     fn affected_opts(repo_root: &AbsoluteSystemPathBuf, filters: &[&str]) -> Opts {
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let mut opts = Opts::new(
             repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
             Ambient::default(),
         )
@@ -3650,15 +3648,13 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
             Ambient::default(),
         )
@@ -3715,12 +3711,9 @@ mod origins_match_tests {
             .create_with_contents("go 1.22\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector::default();
         let mut opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &RunInvocation::default(),
             turborepo_config::ConfigurationOptions::default(),
             Ambient::default(),
         )
@@ -3758,12 +3751,9 @@ mod origins_match_tests {
             .create_with_contents("[tool.uv.workspace]\nmembers = ['packages/*']\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector::default();
         let mut opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &RunInvocation::default(),
             turborepo_config::ConfigurationOptions::default(),
             Ambient::default(),
         )
@@ -3885,15 +3875,13 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
-        let run_opts = RunSelector::default();
-        let execution_opts = ExecutionSelector {
+        let invocation = RunInvocation {
             affected: true,
             ..Default::default()
         };
         let opts = Opts::new(
             &repo_root,
-            &run_opts,
-            &execution_opts,
+            &invocation,
             turborepo_config::ConfigurationOptions::default(),
             Ambient::default(),
         )

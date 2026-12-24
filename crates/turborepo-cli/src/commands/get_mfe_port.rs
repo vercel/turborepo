@@ -111,14 +111,7 @@ mod tests {
 
     fn create_command_base(repo_root: AbsoluteSystemPathBuf) -> CommandBase {
         let config = TurborepoConfigBuilder::new(&repo_root).build().unwrap();
-        let opts = Opts::new(
-            &repo_root,
-            &Default::default(),
-            &Default::default(),
-            config,
-            Ambient::default(),
-        )
-        .unwrap();
+        let opts = Opts::new(&repo_root, &Default::default(), config, Ambient::default()).unwrap();
 
         CommandBase::from_opts(
             opts,
