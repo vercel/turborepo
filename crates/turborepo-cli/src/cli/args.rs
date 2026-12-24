@@ -59,7 +59,7 @@ pub struct Args {
     pub heap: Option<String>,
     /// Specify whether to use the streaming UI or TUI
     #[usage(long, global = true)]
-    pub ui: Option<UiModeArg>,
+    pub ui: Option<UIMode>,
     /// Override the login endpoint
     #[usage(long, global = true)]
     pub login: Option<String>,
@@ -141,250 +141,6 @@ impl From<Verbosity> for u8 {
     fn from(val: Verbosity) -> Self {
         let Verbosity { verbosity, v } = val;
         verbosity.unwrap_or(v)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ContinueModeArg {
-    #[default]
-    Never,
-    DependenciesSuccessful,
-    Always,
-}
-impl FromStr for ContinueModeArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "never" => Ok(Self::Never),
-            "dependencies-successful" => Ok(Self::DependenciesSuccessful),
-            "always" => Ok(Self::Always),
-            _ => Err(format!("invalid continue mode: {v}")),
-        }
-    }
-}
-impl From<ContinueModeArg> for ContinueMode {
-    fn from(v: ContinueModeArg) -> Self {
-        match v {
-            ContinueModeArg::Never => Self::Never,
-            ContinueModeArg::DependenciesSuccessful => Self::DependenciesSuccessful,
-            ContinueModeArg::Always => Self::Always,
-        }
-    }
-}
-impl fmt::Display for ContinueModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Never => "never",
-            Self::DependenciesSuccessful => "dependencies-successful",
-            Self::Always => "always",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnvModeArg {
-    Loose,
-    Strict,
-}
-impl FromStr for EnvModeArg {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "loose" => Ok(Self::Loose),
-            "strict" => Ok(Self::Strict),
-            _ => Err("expected one of: loose, strict".into()),
-        }
-    }
-}
-impl From<EnvModeArg> for EnvMode {
-    fn from(v: EnvModeArg) -> Self {
-        match v {
-            EnvModeArg::Loose => Self::Loose,
-            EnvModeArg::Strict => Self::Strict,
-        }
-    }
-}
-impl fmt::Display for EnvModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Loose => "loose",
-            Self::Strict => "strict",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogOrderArg {
-    Auto,
-    Stream,
-    Grouped,
-}
-impl FromStr for LogOrderArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "auto" => Ok(Self::Auto),
-            "stream" => Ok(Self::Stream),
-            "grouped" => Ok(Self::Grouped),
-            _ => Err(format!("invalid log order: {v}")),
-        }
-    }
-}
-impl From<LogOrderArg> for LogOrder {
-    fn from(v: LogOrderArg) -> Self {
-        match v {
-            LogOrderArg::Auto => Self::Auto,
-            LogOrderArg::Stream => Self::Stream,
-            LogOrderArg::Grouped => Self::Grouped,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LogPrefixArg {
-    #[default]
-    Auto,
-    None,
-    Task,
-}
-impl FromStr for LogPrefixArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "auto" => Ok(Self::Auto),
-            "none" => Ok(Self::None),
-            "task" => Ok(Self::Task),
-            _ => Err(format!("invalid log prefix: {v}")),
-        }
-    }
-}
-impl From<LogPrefixArg> for LogPrefix {
-    fn from(v: LogPrefixArg) -> Self {
-        match v {
-            LogPrefixArg::Auto => Self::Auto,
-            LogPrefixArg::None => Self::None,
-            LogPrefixArg::Task => Self::Task,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputLogsModeArg {
-    Full,
-    None,
-    HashOnly,
-    NewOnly,
-    ErrorsOnly,
-}
-impl FromStr for OutputLogsModeArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "full" => Ok(Self::Full),
-            "none" => Ok(Self::None),
-            "hash-only" => Ok(Self::HashOnly),
-            "new-only" => Ok(Self::NewOnly),
-            "errors-only" => Ok(Self::ErrorsOnly),
-            _ => Err(format!("invalid output logs mode: {v}")),
-        }
-    }
-}
-impl From<OutputLogsModeArg> for OutputLogsMode {
-    fn from(v: OutputLogsModeArg) -> Self {
-        match v {
-            OutputLogsModeArg::Full => Self::Full,
-            OutputLogsModeArg::None => Self::None,
-            OutputLogsModeArg::HashOnly => Self::HashOnly,
-            OutputLogsModeArg::NewOnly => Self::NewOnly,
-            OutputLogsModeArg::ErrorsOnly => Self::ErrorsOnly,
-        }
-    }
-}
-
-impl fmt::Display for LogOrderArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Auto => "auto",
-            Self::Stream => "stream",
-            Self::Grouped => "grouped",
-        })
-    }
-}
-impl fmt::Display for LogPrefixArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Auto => "auto",
-            Self::None => "none",
-            Self::Task => "task",
-        })
-    }
-}
-impl fmt::Display for OutputLogsModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Full => "full",
-            Self::None => "none",
-            Self::HashOnly => "hash-only",
-            Self::NewOnly => "new-only",
-            Self::ErrorsOnly => "errors-only",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiModeArg {
-    Tui,
-    Stream,
-}
-impl FromStr for UiModeArg {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "tui" => Ok(Self::Tui),
-            "stream" => Ok(Self::Stream),
-            _ => Err(format!("invalid UI mode: {value}")),
-        }
-    }
-}
-impl From<UiModeArg> for UIMode {
-    fn from(value: UiModeArg) -> Self {
-        match value {
-            UiModeArg::Tui => Self::Tui,
-            UiModeArg::Stream => Self::Stream,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DryRunModeArg {
-    Text,
-    Json,
-}
-impl FromStr for DryRunModeArg {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "text" => Ok(Self::Text),
-            "json" => Ok(Self::Json),
-            _ => Err(format!("invalid dry-run mode: {value}")),
-        }
-    }
-}
-impl From<DryRunModeArg> for DryRunMode {
-    fn from(value: DryRunModeArg) -> Self {
-        match value {
-            DryRunModeArg::Text => Self::Text,
-            DryRunModeArg::Json => Self::Json,
-        }
-    }
-}
-impl fmt::Display for DryRunModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Text => "text",
-            Self::Json => "json",
-        })
     }
 }
 
@@ -1173,7 +929,7 @@ impl Args {
                 let mut invocation: RunInvocation = execution_args.into();
                 invocation.graph = run_args.graph.as_deref().map(ToOwned::to_owned);
                 invocation.parallel = run_args.parallel;
-                invocation.dry_run = run_args.dry_run.map(Into::into);
+                invocation.dry_run = run_args.dry_run;
                 invocation.no_cache = run_args.no_cache;
                 invocation.cache_workers = run_args.cache_workers;
                 invocation
@@ -1839,7 +1595,7 @@ pub struct ExecutionArgs {
     /// to continue running all tasks, even those whose dependencies have
     /// failed.
     #[usage(long = "continue", value_name = "CONTINUE", num_args = 0..=1, default = "never", default_missing = "always", require_equals = true)]
-    pub continue_execution: ContinueModeArg,
+    pub continue_execution: ContinueMode,
     /// Run turbo in single-package mode
     #[usage(long)]
     pub single_package: bool,
@@ -1854,7 +1610,7 @@ pub struct ExecutionArgs {
     /// Use "loose" to pass the entire existing environment.
     /// Use "strict" to use an allowlist specified in turbo.json.
     #[usage(long = "env-mode", num_args = 0..=1, default_missing = "strict")]
-    pub env_mode: Option<EnvModeArg>,
+    pub env_mode: Option<EnvMode>,
     /// Use the given selector to specify package(s) to act as
     /// entry points. The syntax mirrors pnpm's syntax, and
     /// additional documentation and examples can be found in
@@ -1873,13 +1629,13 @@ pub struct ExecutionArgs {
     /// only hashes for cached tasks. Use "none" to hide process
     /// output. (default full)
     #[usage(long)]
-    pub output_logs: Option<OutputLogsModeArg>,
+    pub output_logs: Option<OutputLogsMode>,
     /// Set type of task output order. Use "stream" to show
     /// output as soon as it is available. Use "grouped" to
     /// show output when a command has finished execution. Use "auto" to let
     /// turbo decide based on its own heuristics. (default auto)
     #[usage(long)]
-    pub log_order: Option<LogOrderArg>,
+    pub log_order: Option<LogOrder>,
     /// Output machine-readable NDJSON to stdout instead of human-readable
     /// text. Disables the TUI and forces stream mode.
     #[usage(long)]
@@ -1900,8 +1656,8 @@ pub struct ExecutionArgs {
     /// logs, so removing prefixes can make it difficult to associate logs
     /// with tasks. Use --log-order=grouped to prevent interleaving. (default
     /// auto)
-    #[usage(long, default_value_t = LogPrefixArg::Auto, default = "auto")]
-    pub log_prefix: LogPrefixArg,
+    #[usage(long, default_value_t = LogPrefix::Auto, default = "auto")]
+    pub log_prefix: LogPrefix,
     // NOTE: The following two are hidden because the generated help displays them incorrectly:
     // > Usage: turbo [OPTIONS] [TASKS]... [-- <FORWARDED_ARGS>...] [COMMAND]
     #[usage(hide = true)]
@@ -1913,13 +1669,13 @@ pub struct ExecutionArgs {
 impl From<&ExecutionArgs> for RunInvocation {
     fn from(args: &ExecutionArgs) -> Self {
         Self {
-            output_logs: args.output_logs.map(Into::into),
-            log_prefix: args.log_prefix.into(),
+            output_logs: args.output_logs,
+            log_prefix: args.log_prefix,
             json: args.json,
             log_file: args.log_file.clone(),
             tasks: args.tasks.clone(),
             framework_inference: args.framework_inference,
-            continue_execution: args.continue_execution.into(),
+            continue_execution: args.continue_execution,
             pass_through_args: args.pass_through_args.clone(),
             only: args.only,
             single_package: args.single_package,
@@ -1962,7 +1718,7 @@ pub struct RunArgs {
     #[usage(long, default_value_t = DEFAULT_CACHE_WORKERS, default = "10")]
     pub cache_workers: u32,
     #[usage(alias = "dry", long = "dry-run", num_args = 0..=1, default_missing = "text")]
-    pub dry_run: Option<DryRunModeArg>,
+    pub dry_run: Option<DryRunMode>,
     /// Generate a graph of the task execution and output to a file when a
     /// filename is specified (.svg, .html, .mermaid, .dot). Outputs dot graph
     /// to stdout when no filename is provided.
