@@ -407,11 +407,7 @@ impl WorkspaceSource {
     }
 
     /// The file this repository reads the workspaces from.
-    pub fn read_path(
-        self,
-        root_path: &AbsoluteSystemPath,
-        repo_files: &RepoFiles,
-    ) -> &'static str {
+    pub fn read_path(self, root_path: &AbsoluteSystemPath, repo_files: &RepoFiles) -> &'static str {
         for file in self.files {
             match file {
                 WorkspaceFile::PackageJson => return file.path(),
