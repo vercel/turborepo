@@ -23,9 +23,11 @@ mod validate;
 mod validate_engine;
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     fmt,
 };
+
+use rustc_hash::FxHashMap;
 
 pub use affected::{AffectednessError, match_tasks_against_changed_files};
 pub use builder::{EngineBuilder, TaskInheritanceResolver, ValidationMode};
@@ -175,10 +177,10 @@ pub struct Engine<S = Built, T: TaskDefinitionInfo = TaskInfo> {
     marker: std::marker::PhantomData<S>,
     task_graph: Graph<TaskNode, ()>,
     root_index: petgraph::graph::NodeIndex,
-    task_lookup: HashMap<TaskId<'static>, petgraph::graph::NodeIndex>,
-    task_definitions: HashMap<TaskId<'static>, T>,
-    task_locations: HashMap<TaskId<'static>, Spanned<()>>,
-    package_tasks: HashMap<PackageName, Vec<petgraph::graph::NodeIndex>>,
+    task_lookup: FxHashMap<TaskId<'static>, petgraph::graph::NodeIndex>,
+    task_definitions: FxHashMap<TaskId<'static>, T>,
+    task_locations: FxHashMap<TaskId<'static>, Spanned<()>>,
+    package_tasks: FxHashMap<PackageName, Vec<petgraph::graph::NodeIndex>>,
     pub has_non_interruptible_tasks: bool,
 }
 
@@ -212,10 +214,10 @@ impl<T: TaskDefinitionInfo + Default + Clone> Engine<Building, T> {
             marker: std::marker::PhantomData,
             task_graph,
             root_index,
-            task_lookup: HashMap::default(),
-            task_definitions: HashMap::default(),
-            task_locations: HashMap::default(),
-            package_tasks: HashMap::default(),
+            task_lookup: FxHashMap::default(),
+            task_definitions: FxHashMap::default(),
+            task_locations: FxHashMap::default(),
+            package_tasks: FxHashMap::default(),
             has_non_interruptible_tasks: false,
         }
     }
@@ -256,16 +258,19 @@ impl<T: TaskDefinitionInfo + Default + Clone> Engine<Building, T> {
         self.task_definitions.insert(task_id, definition)
     }
 
-    pub fn add_task_location(&mut self, task_id: TaskId<'static>, location: Spanned<()>) {
+    /// Records where a task was declared. The id is borrowed so the repeated
+    /// visits a task gets during traversal cost no owned-key clone unless the
+    /// location is actually stored.
+    pub fn add_task_location(&mut self, task_id: &TaskId<'_>, location: Spanned<()>) {
         // If we don't have the location stored,
         // or if the location stored is empty, we add it to the map.
         let has_location = self
             .task_locations
-            .get(&task_id)
+            .get(task_id)
             .is_some_and(|existing| existing.range.is_some());
 
         if !has_location {
-            self.task_locations.insert(task_id, location);
+            self.task_locations.insert(task_id.clone().into_owned(), location);
         }
     }
 
@@ -711,7 +716,7 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
         self.package_tasks =
             self.task_lookup
                 .iter()
-                .fold(HashMap::new(), |mut acc, (task_id, &idx)| {
+                .fold(FxHashMap::default(), |mut acc, (task_id, &idx)| {
                     acc.entry(PackageName::from(task_id.package()))
                         .or_default()
                         .push(idx);
@@ -873,11 +878,11 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
         })
     }
 
-    pub fn task_definitions(&self) -> &HashMap<TaskId<'static>, T> {
+    pub fn task_definitions(&self) -> &FxHashMap<TaskId<'static>, T> {
         &self.task_definitions
     }
 
-    pub fn task_locations(&self) -> &HashMap<TaskId<'static>, Spanned<()>> {
+    pub fn task_locations(&self) -> &FxHashMap<TaskId<'static>, Spanned<()>> {
         &self.task_locations
     }
 
@@ -887,7 +892,7 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
     }
 
     /// Provides access to the task lookup map (task_id -> node index)
-    pub fn task_lookup(&self) -> &HashMap<TaskId<'static>, petgraph::graph::NodeIndex> {
+    pub fn task_lookup(&self) -> &FxHashMap<TaskId<'static>, petgraph::graph::NodeIndex> {
         &self.task_lookup
     }
 }

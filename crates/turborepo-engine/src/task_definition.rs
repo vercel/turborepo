@@ -71,8 +71,13 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
             ));
         }
 
-        let mut topological_dependencies: Vec<Spanned<TaskName>> = Vec::new();
-        let mut task_dependencies: Vec<Spanned<TaskName>> = Vec::new();
+        let depends_on_count = processed
+            .depends_on
+            .as_ref()
+            .map_or(0, |depends_on| depends_on.deps.len());
+        let mut topological_dependencies: Vec<Spanned<TaskName>> =
+            Vec::with_capacity(depends_on_count);
+        let mut task_dependencies: Vec<Spanned<TaskName>> = Vec::with_capacity(depends_on_count);
         if let Some(depends_on) = processed.depends_on {
             for dependency in depends_on.deps {
                 let (dependency, depspan) = dependency.split();

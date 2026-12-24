@@ -132,17 +132,18 @@ impl PackageInputsHashes {
         scm,
         pre_built_index
     ))]
-    pub fn calculate_file_hashes<'a, T>(
+    pub fn calculate_file_hashes<'a, T, S>(
         scm: &SCM,
         all_tasks: impl Iterator<Item = &'a TaskNode>,
         package_graph: &PackageGraph,
-        task_definitions: &HashMap<TaskId<'static>, T>,
+        task_definitions: &HashMap<TaskId<'static>, T, S>,
         repo_root: &AbsoluteSystemPath,
         pre_built_index: Option<&RepoGitIndex>,
         needs_expanded_hashes: bool,
     ) -> Result<PackageInputsHashes, Error>
     where
         T: TaskDefinitionHashInfo + Sync,
+        S: std::hash::BuildHasher,
     {
         if package_graph.repo_root() != repo_root {
             return Err(Error::ContextRepositoryRootMismatch {

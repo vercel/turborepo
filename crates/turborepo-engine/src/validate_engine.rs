@@ -808,7 +808,7 @@ mod test {
             },
         );
         engine.add_task_location(
-            dev.clone(),
+            &dev,
             Spanned::new(())
                 .with_path(Arc::from("turbo.json"))
                 .with_range(10..15)
@@ -931,7 +931,7 @@ mod test {
             },
         );
         engine.add_task_location(
-            dev.clone(),
+            &dev,
             Spanned::new(())
                 .with_path(Arc::from("turbo.json"))
                 .with_range(10..15)

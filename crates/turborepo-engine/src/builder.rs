@@ -507,10 +507,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             ) {
                 continue;
             }
-            {
-                let (task_id, span) = task_id.clone().split();
-                engine.add_task_location(task_id.into_owned(), span);
-            }
+            // The location is a span, not an owned task id: recording it must
+            // not clone the id on every visit.
+            engine.add_task_location(task_id.as_inner(), task_id.to(()));
 
             // Skip before doing expensive work if we've already processed this task.
             if visited.contains(task_id.as_inner()) {

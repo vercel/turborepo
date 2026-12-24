@@ -608,7 +608,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         should_validate_engine: bool,
         registered_task: bool,
     ) -> Result<Vec<(ProcessedTaskDefinition, bool)>, BuilderError> {
-        let mut task_definitions = Vec::new();
+        // One definition per config at most; reserving avoids regrowing the
+        // vector while copying `ProcessedTaskDefinition`s.
+        let mut task_definitions = Vec::with_capacity(turbo_json_chain.len());
 
         // Walk from most to least specific so an inheritance reset also
         // skips overridden definitions within the same file.
