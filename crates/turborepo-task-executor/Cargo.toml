@@ -33,15 +33,15 @@ turborepo-env = { workspace = true }
 turborepo-process = { workspace = true }
 
 # Walking the task graph and hashing its tasks
+convert_case = "0.6.0"
+itertools = { workspace = true }
+petgraph = { workspace = true }
+rayon = "1.7.0"
 turborepo-engine = { workspace = true }
 turborepo-hash = { workspace = true }
 turborepo-rayon-compat = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-task-hash = { workspace = true }
-convert_case = "0.6.0"
-itertools = { workspace = true }
-petgraph = { workspace = true }
-rayon = "1.7.0"
 wax = { workspace = true }
 
 # Repository state the visitor reads
