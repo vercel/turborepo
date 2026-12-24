@@ -474,7 +474,13 @@ impl RepoState {
             &self.pkg_dep_graph,
             self.root_turbo_json
                 .iter()
-                .flat_map(|turbo| turbo.global_deps.iter())
+                .flat_map(|turbo| {
+                    if turbo.future_flags.watch_using_task_inputs {
+                        turbo.global_deps_for_hash().iter()
+                    } else {
+                        turbo.global_deps.iter()
+                    }
+                })
                 .map(|s| s.as_str()),
         ) else {
             tracing::debug!("package change mapper not available, package watcher not available");
@@ -3411,5 +3417,40 @@ mod test {
             matches!(event, Some(PackageChangeEvent::Package { .. })),
             "ignored burst should not cause rediscovery before source change, got {event:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn change_mapper_skips_global_deps_under_global_config_with_watch_using_task_inputs() {
+        let (_tmp, repo_root) = setup_git_repo();
+        let mut state = initialize_test_state(&repo_root, false).await.unwrap();
+        let changed = HashSet::from([anchored("config.txt")]);
+
+        // With watchUsingTaskInputs, global.inputs changes map as scoped root
+        // file changes instead of forcing a full-repo rediscovery.
+        let mut root_turbo_json = super::TurboJson::default();
+        root_turbo_json.global_deps = vec!["config.txt".to_string()];
+        root_turbo_json.future_flags.global_configuration = true;
+        root_turbo_json.future_flags.watch_using_task_inputs = true;
+        state.root_turbo_json = Some(root_turbo_json);
+
+        let mapper = state.get_change_mapper().unwrap();
+        let result = mapper
+            .changed_packages(changed.clone(), super::LockfileContents::Unchanged)
+            .unwrap();
+        assert!(matches!(result, PackageChanges::Some(_)));
+
+        // Without watchUsingTaskInputs, global.inputs changes still invalidate all
+        // packages.
+        state
+            .root_turbo_json
+            .as_mut()
+            .unwrap()
+            .future_flags
+            .watch_using_task_inputs = false;
+        let mapper = state.get_change_mapper().unwrap();
+        let result = mapper
+            .changed_packages(changed, super::LockfileContents::Unchanged)
+            .unwrap();
+        assert!(matches!(result, PackageChanges::All(_)));
     }
 }

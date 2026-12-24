@@ -330,3 +330,122 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         },
     ));
 }
+
+#[tokio::test]
+async fn watch_task_selection_honors_global_deps_for_hash_under_global_configuration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let app_manifest = root.join_components(&["packages", "app", "package.json"]);
+    let web_manifest = root.join_components(&["packages", "web", "package.json"]);
+    for (name, manifest) in [("app", &app_manifest), ("web", &web_manifest)] {
+        fs::create_dir_all(manifest.as_path().parent().unwrap()).unwrap();
+        fs::write(manifest, format!(r#"{{"name":"{name}"}}"#)).unwrap();
+    }
+    fs::write(
+        root.join_component("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    fs::write(root.join_component("config.txt"), "v1").unwrap();
+    fs::write(
+        root.join_component("turbo.json"),
+        r#"{"tasks":{"build":{}}}"#,
+    )
+    .unwrap();
+
+    let discovery = DiscoveryResponse {
+        package_manager: PackageManager::Npm,
+        workspaces: vec![
+            WorkspaceData::new(app_manifest, None).unwrap(),
+            WorkspaceData::new(web_manifest, None).unwrap(),
+        ],
+    };
+    struct StaticDiscovery(DiscoveryResponse);
+    impl turborepo_repository::discovery::PackageDiscovery for StaticDiscovery {
+        async fn discover_packages(
+            &self,
+        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
+            Ok(self.0.clone())
+        }
+        async fn discover_packages_blocking(
+            &self,
+        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
+            Ok(self.0.clone())
+        }
+    }
+    let graph = PackageGraph::builder(&root, PackageJson::default())
+        .with_package_discovery(StaticDiscovery(discovery))
+        .build()
+        .await
+        .unwrap();
+
+    let app_dev = TaskId::new("app", "dev").into_owned();
+    let web_dev = TaskId::new("web", "dev").into_owned();
+    let mut engine: Engine<Building> = Engine::new();
+    for (id, globs) in [
+        (&app_dev, vec!["../../config.txt".to_string()]),
+        (
+            &web_dev,
+            vec![
+                "!../../config.txt".to_string(),
+                "../../config.txt".to_string(),
+            ],
+        ),
+    ] {
+        engine.get_index(id);
+        engine.add_definition(
+            id.clone(),
+            TaskDefinition {
+                persistent: true,
+                interruptible: true,
+                inputs: TaskInputs {
+                    globs,
+                    default: true,
+                    eager: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let engine = engine.seal();
+
+    let selected = WatchTaskSelection {
+        engine: &engine,
+        graph: &graph,
+        repo_root: &root,
+        global_deps: &[],
+        task_inputs: true,
+    }
+    .impacted_by(
+        &HashSet::from([PackageName::Root]),
+        &changed(&["config.txt"]),
+    );
+
+    assert_eq!(selected.packages, HashSet::from([PackageName::from("app")]));
+    assert_eq!(selected.stoppable_ids, vec![app_dev.clone()]);
+
+    let legacy_global_deps = vec!["config.txt".to_string()];
+    let legacy_selected = WatchTaskSelection {
+        engine: &engine,
+        graph: &graph,
+        repo_root: &root,
+        global_deps: &legacy_global_deps,
+        task_inputs: true,
+    }
+    .impacted_by(
+        &HashSet::from([PackageName::Root]),
+        &changed(&["config.txt"]),
+    );
+    assert_eq!(
+        legacy_selected.packages,
+        HashSet::from([PackageName::from("app"), PackageName::from("web")])
+    );
+    assert_eq!(
+        legacy_selected
+            .stoppable_ids
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        HashSet::from([app_dev, web_dev])
+    );
+}

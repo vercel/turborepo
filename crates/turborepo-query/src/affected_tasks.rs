@@ -84,7 +84,15 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         _ => None,
     });
 
-    if let Some(all_reason) = all_packages_reason {
+    let global_configuration = run
+        .repo_context()
+        .root_turbo_json()
+        .future_flags
+        .global_configuration;
+    if let Some(all_reason) = all_packages_reason.filter(|reason| {
+        !(global_configuration
+            && matches!(reason, AllPackageChangeReason::GlobalDepsChanged { .. }))
+    }) {
         // Every task in the engine is affected
         let description = match &all_reason {
             AllPackageChangeReason::GlobalDepsChanged { file } => {
@@ -1717,6 +1725,80 @@ mod tests {
             items
                 .iter()
                 .all(|item| { item["reason"]["__typename"] == "TaskGlobalDepsChanged" })
+        );
+    }
+
+    #[tokio::test]
+    async fn affected_tasks_and_packages_honor_task_exclusions_under_global_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_dep_graph = make_pkg_graph(root, &["app-a", "app-b"]).await;
+        let engine = make_engine_with_edges(
+            &[
+                (
+                    TaskId::new("app-a", "build"),
+                    TaskDefinition {
+                        command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+                        inputs: TaskInputs {
+                            globs: vec!["../../config.txt".to_string()],
+                            default: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                (
+                    TaskId::new("app-b", "build"),
+                    TaskDefinition {
+                        command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+                        inputs: TaskInputs {
+                            globs: vec![
+                                "!../../config.txt".to_string(),
+                                "../../config.txt".to_string(),
+                            ],
+                            default: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        );
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.global_deps = vec!["config.txt".to_string()];
+        root_turbo_json.future_flags.global_configuration = true;
+        root_turbo_json.future_flags.affected_using_task_inputs = true;
+        let affected_packages = HashMap::from([(
+            PackageName::from("app-a"),
+            PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
+                file: AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+            }),
+        )]);
+        let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            repo_context: make_repo_context(root, pkg_dep_graph, root_turbo_json),
+            affected_packages,
+            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw("config.txt").unwrap()]),
+        });
+
+        let data = query_data(
+            run,
+            "{ affectedTasks { items { fullName reason { __typename } } } affectedPackages { \
+             items { name } } }",
+        )
+        .await;
+        assert_eq!(
+            data["affectedTasks"]["items"],
+            serde_json::json!([{
+                "fullName": "app-a#build",
+                "reason": { "__typename": "TaskFileChanged" }
+            }])
+        );
+        assert_eq!(
+            data["affectedPackages"]["items"],
+            serde_json::json!([{ "name": "app-a" }])
         );
     }
 

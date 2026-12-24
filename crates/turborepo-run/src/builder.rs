@@ -2047,7 +2047,7 @@ impl RunBuilder {
                             &pkg_dep_graph,
                             scm,
                             &self.repo_root,
-                            &root_turbo_json.global_deps,
+                            root_turbo_json.global_deps_for_hash(),
                             managed_setup,
                         )?)
                     } else {
@@ -2109,7 +2109,7 @@ impl RunBuilder {
                 scm,
                 &self.repo_root,
                 &turborepo_task_filter::TaskSelectorContext {
-                    global_deps: &root_turbo_json.global_deps,
+                    global_deps: root_turbo_json.global_deps_for_hash(),
                     managed_setup,
                     package_has_tag: &package_has_tag,
                     package_selections: &package_selections,
@@ -2599,7 +2599,7 @@ impl RunBuilder {
                     &engine,
                     pkg_dep_graph,
                     &changed_files,
-                    &root_turbo_json.global_deps,
+                    root_turbo_json.global_deps_for_hash(),
                     managed_setup,
                     || {
                         change_detector.lockfile_contents(
@@ -2891,7 +2891,7 @@ impl RunBuilder {
                     pkg_dep_graph,
                     &self.repo_root,
                     changed_files,
-                    &root_turbo_json.global_deps,
+                    root_turbo_json.global_deps_for_hash(),
                 );
                 tracing::info!(
                     total_tasks = engine.task_ids().count(),
@@ -4078,6 +4078,64 @@ mod origins_match_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn task_level_affected_filter_honors_excluded_global_inputs() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
+        let builder = run_builder(&repo_root, &[]);
+        let app_build = TaskId::new("app", "build").into_owned();
+        let lib_build = TaskId::new("lib", "build").into_owned();
+        let definitions = [
+            (app_build.clone(), task_with_inputs(&["../../config.txt"])),
+            (
+                lib_build.clone(),
+                task_with_inputs(&["!../../config.txt", "../../config.txt"]),
+            ),
+        ];
+        let changed_files = HashSet::from([AnchoredSystemPathBuf::from_raw("config.txt").unwrap()]);
+
+        // With globalConfiguration enabled, global.inputs live in per-task
+        // inputs, so task-level negation globs exclude the global file.
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.global_deps = vec!["config.txt".to_string()];
+        root_turbo_json.future_flags.global_configuration = true;
+        let (filtered, selected) = builder
+            .filter_engine_to_affected_tasks(
+                task_engine(&definitions, &[]),
+                &graph,
+                &root_turbo_json,
+                &FixedChangedFiles {
+                    files: changed_files.clone(),
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(filtered.task_definition(&app_build).is_some());
+        assert!(filtered.task_definition(&lib_build).is_none());
+        assert_eq!(selected.unwrap(), HashSet::from([PackageName::from("app")]));
+
+        // Legacy globalDependencies remain global and select every task.
+        root_turbo_json.future_flags.global_configuration = false;
+        let (filtered, _) = builder
+            .filter_engine_to_affected_tasks(
+                task_engine(&definitions, &[]),
+                &graph,
+                &root_turbo_json,
+                &FixedChangedFiles {
+                    files: changed_files,
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(filtered.task_definition(&app_build).is_some());
+        assert!(filtered.task_definition(&lib_build).is_some());
     }
 
     fn names(packages: Vec<PackageName>) -> Vec<String> {

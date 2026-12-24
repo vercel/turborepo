@@ -927,7 +927,7 @@ impl WatchClient {
             engine: self.run.engine(),
             graph: self.run.pkg_dep_graph(),
             repo_root: self.run.repo_root(),
-            global_deps: &self.run.root_turbo_json().global_deps,
+            global_deps: self.run.root_turbo_json().global_deps_for_hash(),
             task_inputs: self.run.opts().future_flags.watch_using_task_inputs,
         }
         .impacted_by(pkgs, changed_files);

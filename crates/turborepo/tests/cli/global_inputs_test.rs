@@ -29,6 +29,23 @@ const TURBO_JSON_GLOBAL_INPUTS: &str = r#"{
 }
 "#;
 
+const TURBO_JSON_GLOBAL_INPUTS_TASK_AFFECTED: &str = r#"{
+  "futureFlags": {
+    "globalConfiguration": true,
+    "affectedUsingTaskInputs": true,
+    "filterUsingTasks": true
+  },
+  "global": {
+    "inputs": ["config.txt"]
+  },
+  "tasks": {
+    "build": {
+      "outputs": []
+    }
+  }
+}
+"#;
+
 const TURBO_JSON_GLOBAL_INPUTS_JIT: &str = r#"{
   "futureFlags": { "globalConfiguration": true },
   "global": {
@@ -199,6 +216,68 @@ fn test_global_inputs_can_be_excluded_and_affect_tasks() {
     assert!(
         combined.contains("app-b:build"),
         "expected app-b:build to be affected by global input change, got: {combined}"
+    );
+}
+
+/// When `globalConfiguration` is paired with `affectedUsingTaskInputs` /
+/// `filterUsingTasks` (or `turbo query { affectedTasks }`), tasks that exclude
+/// a changed `global.inputs` file via `!$TURBO_ROOT$/...` must NOT be selected.
+#[test]
+fn test_global_inputs_can_be_excluded_with_task_level_affected_and_filter() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_fixture(tempdir.path(), TURBO_JSON_GLOBAL_INPUTS_TASK_AFFECTED);
+
+    let base_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(tempdir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    fs::write(tempdir.path().join("config.txt"), "changed value").unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(
+        tempdir.path(),
+        &["commit", "-m", "change config", "--quiet"],
+    );
+
+    for args in [
+        vec!["build", "--affected", "--dry=json"],
+        vec!["build", "--filter=[HEAD~1..HEAD]", "--dry=json"],
+    ] {
+        let output = run_turbo_with_env(
+            tempdir.path(),
+            &args,
+            &[("TURBO_SCM_BASE", &base_sha), ("TURBO_SCM_HEAD", "HEAD")],
+        );
+        assert!(output.status.success(), "{args:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let task_ids: Vec<_> = json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["taskId"].as_str().unwrap())
+            .collect();
+        assert_eq!(task_ids, vec!["app-a#build"], "{args:?}");
+    }
+
+    let query_output = run_turbo(
+        tempdir.path(),
+        &[
+            "query",
+            "{ affectedTasks(base: \"HEAD~1\", head: \"HEAD\") { items { fullName } } }",
+        ],
+    );
+    assert!(query_output.status.success());
+    let query_json: serde_json::Value = serde_json::from_slice(&query_output.stdout).unwrap();
+    assert_eq!(
+        query_json["data"]["affectedTasks"]["items"],
+        serde_json::json!([{ "fullName": "app-a#build" }])
     );
 }
 
