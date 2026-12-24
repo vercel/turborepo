@@ -2965,7 +2965,7 @@ fn parse_failures_are_typed_and_keep_their_messages() {
     assert_eq!(
         parse_args(["turbo", "build", "--preflight=true"]).unwrap_err(),
         super::ParseError::UnexpectedSwitchValue {
-            switch: "--preflight=true".into()
+            switch: "--preflight".into()
         }
     );
     assert_eq!(
@@ -2986,4 +2986,117 @@ fn parse_failures_are_typed_and_keep_their_messages() {
         parse_args(["turbo", "build", "--bad-flag"]).unwrap_err(),
         super::ParseError::Usage(message) if message.contains("unexpected argument '--bad-flag' found")
     );
+}
+
+#[test]
+fn every_flag_that_collects_values_may_be_given_twice() {
+    let mut checked = 0;
+    super::flag_names::each_flag(&mut |path, flag| {
+        if !flag.repeatable && !flag.flag.variadic {
+            return;
+        }
+        for long in flag.flag.longs {
+            let switch = format!("--{long}");
+            let words = ["turbo"].into_iter().chain(path.iter().copied()).chain([
+                switch.as_str(),
+                "a=b",
+                switch.as_str(),
+                "b=c",
+            ]);
+            assert!(
+                parse_args(words).is_ok(),
+                "turbo {path:?}: {switch} refused a second time"
+            );
+            checked += 1;
+        }
+    });
+    assert!(checked >= 8, "the walk found {checked} list flags");
+}
+
+#[test]
+fn a_switch_refuses_a_value_wherever_it_is_declared() {
+    for words in [
+        vec!["turbo", "--color=true", "build"],
+        vec!["turbo", "--no-color=false", "build"],
+        vec!["turbo", "--preflight=true", "build"],
+        vec!["turbo", "--skip-infer=true", "build"],
+        vec!["turbo", "--no-update-notifier=false", "build"],
+        vec!["turbo", "setup", "--plan=true"],
+        vec!["turbo", "setup", "--verbose=true"],
+    ] {
+        assert!(
+            matches!(
+                parse_args(words.iter().copied()).unwrap_err(),
+                super::ParseError::UnexpectedSwitchValue { .. }
+            ),
+            "{words:?}"
+        );
+    }
+    // A flag that reads a value keeps reading it.
+    for words in [
+        vec!["turbo", "run", "build", "--force=false"],
+        vec!["turbo", "run", "build", "--framework-inference=false"],
+        vec!["turbo", "setup", "--plan"],
+    ] {
+        assert!(parse_args(words.iter().copied()).is_ok(), "{words:?}");
+    }
+}
+
+#[test]
+fn the_config_word_asks_for_configuration_only_when_the_run_configures() {
+    for words in [
+        vec!["turbo", "--cache=local:w", "config"],
+        vec!["turbo", "--cache-dir=.turbo", "config"],
+        vec!["turbo", "--concurrency=5", "config"],
+        vec!["turbo", "--daemon", "config"],
+        vec!["turbo", "--env-mode=loose", "config"],
+        vec!["turbo", "--force", "config"],
+        vec!["turbo", "--log-order=stream", "config"],
+        vec!["turbo", "--no-daemon", "config"],
+        vec!["turbo", "--remote-cache-read-only", "config"],
+        vec!["turbo", "--remote-only", "config"],
+        vec!["turbo", "--summarize", "config"],
+    ] {
+        assert_eq!(
+            parse_args(words.iter().copied()).unwrap().command,
+            Some(Command::Config),
+            "{words:?}"
+        );
+    }
+    // A run flag that selects tasks leaves `config` the task name it is.
+    for words in [
+        vec!["turbo", "build", "config"],
+        vec!["turbo", "build", "--filter", "web", "config"],
+        vec!["turbo", "build", "--dry=json", "config"],
+        vec!["turbo", "build", "--parallel", "config"],
+    ] {
+        assert!(
+            matches!(
+                parse_args(words.iter().copied()).unwrap().command,
+                Some(Command::Run { execution_args: ExecutionArgs { ref tasks, .. }, .. })
+                    if tasks == &["build", "config"]
+            ),
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn a_forwarded_switch_keeps_its_value() {
+    for (words, forwarded) in [
+        (vec!["test", "--", "--color=always"], vec!["--color=always"]),
+        (vec!["test", "--", "--color=true"], vec!["--color=true"]),
+        (
+            vec!["run", "test", "--", "--skip-infer=true"],
+            vec!["--skip-infer=true"],
+        ),
+        (
+            vec!["test", "--", "--parallel", "--no-daemon=true"],
+            vec!["--parallel", "--no-daemon=true"],
+        ),
+    ] {
+        let args = parse_args(["turbo"].into_iter().chain(words.iter().copied())).unwrap();
+        let execution_args = args.execution_args().expect("run arguments");
+        assert_eq!(execution_args.pass_through_args, forwarded, "{words:?}");
+    }
 }

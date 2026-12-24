@@ -15,7 +15,7 @@ use turborepo_types::{
 };
 use usage::{Args as UsageArgs, Cli, Subcommands, ValueEnum};
 
-use super::{exit_with_heap_profile, observability};
+use super::{configuration, exit_with_heap_profile, flag_names, observability};
 use crate::{commands::prune, get_version, invocation::Invocation};
 const SUPPORTED_GRAPH_FILE_EXTENSIONS: [&str; 8] =
     ["svg", "png", "jpg", "pdf", "json", "html", "mermaid", "dot"];
@@ -903,26 +903,18 @@ impl Args {
         let mut words: Vec<OsString> = single_package_free.collect();
         let invocation = Invocation::scan(&words);
         let is_exec = invocation.is_command("exec");
-        let config_flags = [
-            "--cache",
-            "--cache-dir",
-            "--concurrency",
-            "--daemon",
-            "--env-mode",
-            "--force",
-            "--log-order",
-            "--no-daemon",
-            "--remote-cache-read-only",
-            "--remote-only",
-            "--summarize",
-        ];
+        // `turbo --concurrency=5 config` asks for the configuration the run
+        // would use. The word `config` is set aside before the parse so a flag
+        // that reads a value cannot take it, and a flag that only selects tasks
+        // leaves the line a run of a task named `config`.
         let trailing_config = !is_exec
             && words.last().is_some_and(|word| word == "config")
             && !invocation.is_command("setup")
             && words[1..words.len() - 1].iter().any(|word| {
                 word.to_str().is_some_and(|word| {
                     let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
-                    config_flags.contains(&flag)
+                    flag.strip_prefix("--")
+                        .is_some_and(|flag| configuration::CONFIGURATION_FLAGS.contains(&flag))
                 })
             });
         if trailing_config {
@@ -931,26 +923,17 @@ impl Args {
         }
         Self::normalize_leading_run_flags(&mut words);
         Self::reject_duplicate_scalar_flags(&words)?;
-        // Arguments after `turbo exec --` belong to the program, even when
-        // they look like turbo switches.
+        // Arguments after `--` belong to the tasks, or to the program under
+        // `turbo exec`, even when they look like turbo switches.
         let turbo_words = words
             .iter()
-            .position(|word| is_exec && word == "--")
+            .position(|word| word == "--")
             .unwrap_or(words.len());
+        let switches = flag_names::switches(flag_names::root());
         for word in &words[..turbo_words] {
-            if matches!(
-                word.to_str(),
-                Some(
-                    "--preflight=true"
-                        | "--preflight=false"
-                        | "--color=true"
-                        | "--color=false"
-                        | "--no-color=true"
-                        | "--no-color=false"
-                )
-            ) {
+            if let Some(switch) = flag_names::switch_with_value(&switches, word) {
                 return Err(ParseError::UnexpectedSwitchValue {
-                    switch: word.to_string_lossy().into_owned(),
+                    switch: format!("--{switch}"),
                 });
             }
         }
@@ -959,23 +942,14 @@ impl Args {
         let mut args = Args::try_parse_from(&refs)
             .map_err(|error| ParseError::Usage(Args::render_failure(&refs[1..], &error)))?;
         if matches!(args.command, Some(Command::Setup { .. })) {
-            for word in &words {
-                if let Some((flag, _)) = word.to_str().and_then(|word| word.split_once('='))
-                    && [
-                        "--plan",
-                        "--check",
-                        "--force",
-                        "--frozen",
-                        "--no-frozen",
-                        "--offline",
-                        "--tools-only",
-                        "--no-lock",
-                        "--update-lock",
-                    ]
-                    .contains(&flag)
-                {
+            // A setup control is a switch of its own command, not a global. The
+            // line above answers the global ones, which `turbo setup` also takes.
+            let setup_switches =
+                flag_names::switches(<SetupArgs as usage::spec::CommandArgs>::META);
+            for word in &words[..turbo_words] {
+                if let Some(switch) = flag_names::switch_with_value(&setup_switches, word) {
                     return Err(ParseError::UnexpectedSwitchValue {
-                        switch: flag.to_string(),
+                        switch: format!("--{switch}"),
                     });
                 }
             }
@@ -1081,21 +1055,18 @@ impl Args {
     fn reject_duplicate_scalar_flags(words: &[OsString]) -> Result<(), ParseError> {
         use std::collections::HashSet;
 
-        let repeatable = [
-            "--args",
-            "--experimental-otel-header",
-            "--experimental-otel-resource",
-            "--filter",
-            "--global-deps",
-            "--packages",
-            "--scope",
-            "--tasks",
-        ];
+        // A flag that collects values is meant to be given again, one value per
+        // occurrence, so the table that declares it is what says whether a
+        // repeat is a mistake.
+        let repeatable = flag_names::collecting();
         let mut seen = HashSet::new();
         for word in words.iter().skip(1).take_while(|word| *word != "--") {
             let Some(word) = word.to_str() else { continue };
             let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
-            if !flag.starts_with("--") || repeatable.contains(&flag) {
+            let Some(name) = flag.strip_prefix("--") else {
+                continue;
+            };
+            if repeatable.contains(name) {
                 continue;
             }
             if !seen.insert(flag) {
