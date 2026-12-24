@@ -1,8 +1,6 @@
 import path from "node:path";
-import type { Schema } from "@turbo/types";
 import { findRootSync } from "@manypkg/find-root";
-import json5 from "json5";
-import { readRegularFile } from "./regular-file";
+import { readTurboJson } from "./turbo-json";
 
 const TURBO_CONFIG_FILES = ["turbo.json", "turbo.jsonc"] as const;
 
@@ -10,9 +8,8 @@ interface Options {
   cache?: boolean;
 }
 
-function isRootTurboConfig(content: string): boolean {
-  const result: Schema | undefined = json5.parse(content);
-  return !(result && "extends" in result);
+function isRootTurboConfig(value: object): boolean {
+  return !("extends" in value);
 }
 
 const configCache: Record<string, string> = {};
@@ -37,12 +34,12 @@ function searchUpForTurboConfig(cwd: string): string | null {
   while (dir !== fsRoot) {
     for (const filename of TURBO_CONFIG_FILES) {
       try {
-        const content = readRegularFile(path.join(dir, filename)).toString();
-        if (isRootTurboConfig(content)) {
+        const config = readTurboJson(path.join(dir, filename));
+        if (isRootTurboConfig(config.value)) {
           return dir;
         }
       } catch {
-        // file doesn't exist at this level, try next filename / parent
+        // no readable config at this level, try next filename / parent
       }
     }
     dir = path.dirname(dir);

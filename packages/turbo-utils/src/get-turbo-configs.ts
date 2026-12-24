@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import yaml from "js-yaml";
 import { sync } from "fast-glob";
-import JSON5 from "json5";
 import type {
   BaseSchemaV1,
   PipelineV1,
@@ -12,6 +11,7 @@ import type {
 } from "@turbo/types";
 import * as logger from "./logger";
 import { getTurboRoot, clearTurboRootCache } from "./get-turbo-root";
+import { readTurboJson } from "./turbo-json";
 import { readVltConfigFile } from "./vlt";
 import type { PackageJson, PNPMWorkspaceConfig, VltConfig } from "./types";
 
@@ -228,9 +228,7 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
 
       const configPath = dirConfigPaths[0];
       try {
-        const raw = fs.readFileSync(configPath, "utf8");
-
-        const turboJsonContent: SchemaV1 = JSON5.parse(raw);
+        const turboJsonContent = readTurboJson<SchemaV1>(configPath).value;
         // basic config validation
         const isRootConfig = path.dirname(configPath) === turboRoot;
         if (isRootConfig) {
@@ -309,7 +307,6 @@ export function getWorkspaceConfigs(
           error
         } = resolveTurboConfigPath(workspacePath);
 
-        let rawTurboJson = null;
         let turboConfig: SchemaV1 | undefined;
 
         try {
@@ -319,23 +316,19 @@ export function getWorkspaceConfigs(
           }
 
           if (configExists && turboConfigPath) {
-            rawTurboJson = fs.readFileSync(turboConfigPath, "utf8");
+            turboConfig = readTurboJson<SchemaV1>(turboConfigPath).value;
           }
 
-          if (rawTurboJson) {
-            turboConfig = JSON5.parse(rawTurboJson);
-
-            if (turboConfig) {
-              // basic config validation
-              if (isWorkspaceRoot) {
-                // invalid - root config with extends
-                if ("extends" in turboConfig) {
-                  continue;
-                }
-              } else if (!("extends" in turboConfig)) {
-                // invalid - workspace config with no extends
+          if (turboConfig) {
+            // basic config validation
+            if (isWorkspaceRoot) {
+              // invalid - root config with extends
+              if ("extends" in turboConfig) {
                 continue;
               }
+            } else if (!("extends" in turboConfig)) {
+              // invalid - workspace config with no extends
+              continue;
             }
           }
         } catch (e) {

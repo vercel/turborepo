@@ -1,16 +1,10 @@
 import os from "node:os";
 import path from "node:path";
-import { logger } from "@turbo/utils";
+import { logger, readTurboJson } from "@turbo/utils";
 import picocolors from "picocolors";
-import JSON5 from "json5";
 import type { Change } from "diff";
 import { diffLines, diffJson } from "diff";
-import {
-  readJsonSync,
-  readFileSync,
-  writeJsonSync,
-  writeFileSync
-} from "fs-extra";
+import { readFileSync, writeJsonSync, writeFileSync } from "fs-extra";
 import { assertWritablePath } from "../utils/assert-writable-path";
 import type { FileTransformArgs, LogFileArgs } from "./types";
 
@@ -32,11 +26,8 @@ export class FileTransform {
     if (args.before === undefined) {
       try {
         const ext = path.extname(args.filePath);
-        if (ext === ".jsonc") {
-          const raw = readFileSync(args.filePath, "utf8");
-          this.before = JSON5.parse(raw) as object;
-        } else if (ext === ".json") {
-          this.before = readJsonSync(args.filePath) as object;
+        if (ext === ".json" || ext === ".jsonc") {
+          this.before = readTurboJson(args.filePath).value;
         } else {
           this.before = readFileSync(args.filePath);
         }
