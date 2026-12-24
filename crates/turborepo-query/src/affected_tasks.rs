@@ -89,6 +89,26 @@ fn package_manager_lockfile_changed(
         })
 }
 
+/// Whether a changed file sits in a workspace the root package depends on.
+///
+/// The change mapper reports the global-input reason before it projects root
+/// dependency affectedness, so a range that also changes such a workspace
+/// hides the packages that inherit the root's dependencies.
+fn touches_root_internal_dependency(
+    run: &Arc<dyn QueryRun>,
+    changed_files: &turborepo_types::TaskInputChanges,
+) -> bool {
+    let dependency_paths = run
+        .repo_context()
+        .pkg_dep_graph()
+        .root_internal_package_dependencies_paths();
+    changed_files.files.iter().any(|file| {
+        dependency_paths
+            .iter()
+            .any(|path| file.as_path().starts_with(path.as_path()))
+    })
+}
+
 /// Reuse legacy package affectedness when the caller also needs its detailed
 /// reasons. This remains raw task affectedness, without scheduled
 /// prerequisites.
@@ -238,6 +258,32 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         .into_iter()
         .map(|(task_id, file_path)| (task_id, TaskChangeReason::FileChanged { file_path }))
         .collect();
+
+    // Discarding the global-input reason also discarded the root dependency
+    // projection the mapper never reached, so a package that inherits the root's
+    // dependencies is selected here instead of dropping a task whose hash
+    // changed.
+    let inheriting_root_dependencies: HashSet<String> =
+        if global_deps_reason_skipped && touches_root_internal_dependency(run, &changed_files) {
+            run.repo_context()
+                .pkg_dep_graph()
+                .packages_with_root_dependency_inputs()
+                .map(|package| package.to_string())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+    if !inheriting_root_dependencies.is_empty() {
+        for task_id in run.task_ids() {
+            if inheriting_root_dependencies.contains(task_id.package.as_str()) {
+                affected
+                    .entry(task_id)
+                    .or_insert_with(|| TaskChangeReason::AllTasksChanged {
+                        description: "root internal dependency changed".to_string(),
+                    });
+            }
+        }
+    }
 
     let lockfile_changed_packages: HashSet<&str> = affected_packages
         .iter()
@@ -1807,6 +1853,85 @@ mod tests {
             names.contains("lib-b#build"),
             "a lockfile change is unresolved beside a global input change, so every task is \
              selected: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn affected_tasks_keep_root_dependency_packages_when_the_global_input_reason_is_skipped()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::write(
+            root.join_component("package.json"),
+            r#"{"name":"root","packageManager":"npm@10.0.0","workspaces":["packages/*"],"dependencies":{"tools":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
+        let mut pkgs = HashMap::new();
+        for name in ["app", "tools"] {
+            let path = root.join_components(&["packages", name, "package.json"]);
+            pkgs.insert(
+                path,
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                    ..Default::default()
+                },
+            );
+        }
+        let root_manifest = PackageJson::load(&root.join_component("package.json")).unwrap();
+        let pkg_dep_graph = PackageGraph::builder(root, root_manifest)
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(pkgs))
+            .build()
+            .await
+            .unwrap();
+        let source_task = TaskDefinition {
+            command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+            inputs: TaskInputs {
+                globs: vec!["src/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = make_engine(&[
+            (TaskId::new("app", "build"), source_task.clone()),
+            (TaskId::new("tools", "build"), source_task),
+        ]);
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.future_flags.global_configuration = true;
+        let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            engine,
+            repo_context: make_repo_context(root, pkg_dep_graph, root_turbo_json),
+            // The mapper returns this reason before it projects root dependency
+            // affectedness for `packages/tools/index.js`.
+            affected_packages: HashMap::from([(
+                PackageName::from("tools"),
+                PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
+                    file: AnchoredSystemPathBuf::from_raw("packages/tools/index.js").unwrap(),
+                }),
+            )]),
+            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+                "packages/tools/index.js",
+            )
+            .unwrap()]),
+            recorded_calls: Default::default(),
+        });
+
+        let data = query_data(run, "{ affectedTasks { items { fullName } } }").await;
+        let names: HashSet<&str> = data["affectedTasks"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["fullName"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains("app#build"),
+            "app inherits the root's dependency on tools, so it stays affected when its inputs \
+             exclude the file: {names:?}"
         );
     }
 
