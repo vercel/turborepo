@@ -180,12 +180,6 @@ struct PassEngineContext<'a> {
     needs_all_packages: bool,
 }
 
-struct SelectionModes {
-    use_task_level_filter: bool,
-    use_task_level_affected: bool,
-    needs_all_packages: bool,
-}
-
 type RemoteCachePreflight =
     tokio::task::JoinHandle<turborepo_api_client::Result<CachingStatusResponse>>;
 
@@ -385,7 +379,8 @@ use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
 use crate::{
     Error, ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason,
-    Run, RunBuilderInput, RunCache, RunServices, engine_loader::EngineTurboJsonLoader, scope,
+    Run, RunBuilderInput, RunCache, RunServices, engine_loader::EngineTurboJsonLoader,
+    plan::SelectionStrategy, scope,
 };
 
 fn project_task_io_environment(
@@ -601,18 +596,23 @@ impl RunBuilder {
         self
     }
 
+    fn selection_strategy(&self) -> SelectionStrategy {
+        SelectionStrategy::resolve(
+            &self.opts.future_flags,
+            &self.opts.scope_opts,
+            &self.filter_selectors,
+            self.entrypoint_packages.is_some(),
+            self.changed_files_for_watch
+                .as_ref()
+                .is_some_and(|files| !files.is_empty()),
+            self.add_all_tasks,
+        )
+    }
+
     /// Whether scope selection needs tasks rather than only package inventory.
     /// Inventory commands must populate the graph even without requested tasks.
     pub fn needs_task_graph_for_scope(&self) -> bool {
-        let scope = &self.opts.scope_opts;
-        let flags = &self.opts.future_flags;
-        (flags.filter_using_tasks
-            && (!self.filter_selectors.is_empty() || scope.affected_range.is_some()))
-            || (flags.affected_using_task_inputs && scope.affected_range.is_some())
-            || self
-                .filter_selectors
-                .iter()
-                .any(|selector| selector.tag.is_some())
+        self.selection_strategy().needs_task_graph_for_scope()
     }
 
     pub fn do_not_validate_engine(mut self) -> Self {
@@ -688,7 +688,7 @@ impl RunBuilder {
                 .as_ref()
                 .is_none_or(|files| files.is_empty())
             && !self.add_all_tasks
-            && !self.opts.future_flags.filter_using_tasks
+            && !self.selection_strategy().filter_using_tasks()
     }
 
     /// Directory prefixes, relative to the git root, that cover every file
@@ -798,7 +798,7 @@ impl RunBuilder {
         self.opts.scope_opts.affected_range.is_some()
             || self.changed_files_for_watch.is_some()
             || self.add_all_tasks
-            || self.opts.future_flags.strict_task_entrypoint_selection
+            || self.selection_strategy().strict_entrypoints()
             || selectors_require_complete_graph(selectors)
             || (!self.opts.repo_opts.root_turbo_json_path.exists()
                 && (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some()))
@@ -1377,24 +1377,11 @@ impl RunBuilder {
         }
         apply_probe_env_to_env(&mut env_at_execution_start, probe_env);
 
-        // When filterUsingTasks is active, --affected is handled by the
-        // same task-level filter rather than a separate codepath.
-        let has_tag_filter = self
-            .filter_selectors
-            .iter()
-            .any(|selector| selector.tag.is_some());
-        let use_task_level_filter = has_tag_filter
-            || (self.opts.future_flags.filter_using_tasks
-                && (!self.filter_selectors.is_empty()
-                    || self.opts.scope_opts.affected_range.is_some()));
-
-        let use_task_level_affected = !use_task_level_filter
-            && self.opts.scope_opts.affected_range.is_some()
-            && self.opts.future_flags.affected_using_task_inputs;
-
-        let has_task_level_affected_package_scope = use_task_level_affected
-            && (!self.filter_selectors.is_empty()
-                || self.opts.scope_opts.pkg_inference_root.is_some());
+        let selection = self.selection_strategy();
+        let has_tag_filter = selection.has_tag_filter();
+        let use_task_level_affected = selection.use_task_level_affected();
+        let has_task_level_affected_package_scope =
+            selection.has_task_level_affected_package_scope();
 
         // Task-level affectedness replaces package-level affectedness. Resolve
         // package constraints independently so SCM is queried only by the task
@@ -1443,16 +1430,7 @@ impl RunBuilder {
             ta
         };
 
-        let use_watch_task_level_filter = self
-            .changed_files_for_watch
-            .as_ref()
-            .is_some_and(|changed_files| !changed_files.is_empty())
-            && self.opts.future_flags.watch_using_task_inputs;
-
-        let needs_all_packages = use_task_level_affected
-            || use_task_level_filter
-            || use_watch_task_level_filter
-            || self.add_all_tasks;
+        let needs_all_packages = selection.needs_all_packages();
 
         let settled = self
             .settle_engine(EngineSettlementInput {
@@ -1471,11 +1449,7 @@ impl RunBuilder {
             .await?;
         let settled = self.select_tasks(
             settled,
-            SelectionModes {
-                use_task_level_filter,
-                use_task_level_affected,
-                needs_all_packages,
-            },
+            selection,
             root_turbo_json,
             turbo_json_loader,
             scm,
@@ -1938,7 +1912,7 @@ impl RunBuilder {
     fn select_tasks(
         &self,
         settled: SettledEngine,
-        modes: SelectionModes,
+        selection: SelectionStrategy,
         root_turbo_json: &TurboJson,
         turbo_json_loader: &UnifiedTurboJsonLoader,
         scm: &SCM,
@@ -1952,32 +1926,26 @@ impl RunBuilder {
             all_pkgs,
             task_level_affected_package_scope,
         } = settled;
-        let SelectionModes {
-            use_task_level_filter,
-            use_task_level_affected,
-            needs_all_packages,
-        } = modes;
+        let use_task_level_filter = selection.use_task_level_filter();
+        let use_task_level_affected = selection.use_task_level_affected();
+        let needs_all_packages = selection.needs_all_packages();
 
         let managed_setup = scope::has_committed_setup_lock(&self.repo_root, scm, root_turbo_json);
 
         // Task-level filter: resolve --filter and/or --affected against the task graph.
         if use_task_level_filter {
-            let task_entrypoints = self
-                .opts
-                .future_flags
-                .strict_task_entrypoint_selection
-                .then(|| {
-                    self.command_task_entrypoints(
-                        &engine,
-                        &pkg_dep_graph,
-                        &all_pkgs.iter().cloned().collect(),
-                    )
-                });
+            let task_entrypoints = selection.strict_entrypoints().then(|| {
+                self.command_task_entrypoints(
+                    &engine,
+                    &pkg_dep_graph,
+                    &all_pkgs.iter().cloned().collect(),
+                )
+            });
             let excluded_entrypoints = HashSet::new();
             let selectors = self.filter_selectors.as_ref();
-            let has_tag_filter = selectors.iter().any(|selector| selector.tag.is_some());
+            let has_tag_filter = selection.has_tag_filter();
             let mut package_selections = HashMap::new();
-            if has_tag_filter && !self.opts.future_flags.filter_using_tasks {
+            if has_tag_filter && !selection.filter_using_tasks() {
                 // Keep ordinary filters on their existing package resolver,
                 // including package graph traversal and cwd inference.
                 for selector in selectors.iter().filter(|selector| selector.tag.is_none()) {
@@ -2006,9 +1974,7 @@ impl RunBuilder {
 
             let affected_constraint =
                 if let Some(affected_range) = &self.opts.scope_opts.affected_range {
-                    if self.opts.future_flags.filter_using_tasks
-                        || self.opts.future_flags.affected_using_task_inputs
-                    {
+                    if selection.affected_uses_task_inputs() {
                         Some(turborepo_task_filter::resolve_affected_tasks(
                             &engine,
                             affected_range,
@@ -2123,10 +2089,7 @@ impl RunBuilder {
             engine = self.select_engine_task_entrypoints(engine, &pkg_dep_graph, &filter_mode);
         }
 
-        if self.opts.future_flags.strict_task_entrypoint_selection
-            && !use_task_level_filter
-            && !self.add_all_tasks
-        {
+        if selection.strict_entrypoints() && !use_task_level_filter && !self.add_all_tasks {
             let task_entrypoints = self.command_task_entrypoints(
                 &engine,
                 &pkg_dep_graph,
@@ -2863,7 +2826,7 @@ impl RunBuilder {
         // package changes but the watcher only reports the package containing
         // the file).
         let watch_task_filtered = if let Some(ref changed_files) = self.changed_files_for_watch {
-            if self.opts.future_flags.watch_using_task_inputs && !changed_files.is_empty() {
+            if self.selection_strategy().use_watch_task_level_filter() {
                 let filter = turborepo_task_filter::resolve_watch_task_filter(
                     &engine,
                     pkg_dep_graph,
