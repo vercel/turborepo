@@ -8,7 +8,7 @@ use std::{
 
 pub use error::Error;
 use tracing::warn;
-use turborepo_api_client::{CacheClient, Client, TokenClient};
+use turborepo_api_client::{CacheClient, Client, TokenClient, is_vercel_url};
 use turborepo_secret::Credential;
 use turborepo_style::{BOLD, ColorConfig, start_spinner};
 use url::Url;
@@ -17,8 +17,8 @@ use crate::{
     LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::{self, TokenSet},
     error,
@@ -186,7 +186,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
         linked_team_slug,
     } = *options;
 
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
     let remote_cache_hint =
         RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
@@ -886,16 +886,22 @@ mod tests {
     #[tokio::test]
     async fn test_vercel_login_rejects_untrusted_api_url() {
         let color_config = turborepo_style::ColorConfig::new(false);
-        let api_client = MockApiClient::with_base_url("https://attacker.test/api");
-        let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
+        for expected_api_url in [
+            "https://attacker.test/api",
+            "https://token@vercel.com/api",
+            "https://api.vercel.com:8443/",
+        ] {
+            let api_client = MockApiClient::with_base_url(expected_api_url);
+            let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
 
-        let result = login(&options).await;
+            let result = login(&options).await;
 
-        assert_matches!(
-            result,
-            Err(Error::UntrustedVercelApiUrl { ref api_url })
-                if api_url == "https://attacker.test/api"
-        );
+            assert_matches!(
+                result,
+                Err(Error::UntrustedVercelApiUrl { ref api_url })
+                    if api_url == expected_api_url
+            );
+        }
     }
 
     #[tokio::test]

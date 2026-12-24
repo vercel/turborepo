@@ -8,7 +8,7 @@ use super::{Event, EventBuilder, EventType, Identifiable, TrackedErrors};
 use crate::{config::TelemetryConfig, telem};
 
 // Remote cache URL's that will be passed through to the API without obfuscation
-const RC_URL_ALLOWLIST: [&str; 1] = ["https://vercel.com/api"];
+const RC_URL_ALLOWLIST: [&str; 1] = [turborepo_api_client::DEFAULT_API_URL];
 
 pub enum DaemonInitStatus {
     // skipped due to context (running in CI etc)

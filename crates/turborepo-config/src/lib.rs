@@ -131,7 +131,7 @@ impl<'de> Deserialize<'de> for LogFileConfig {
 }
 
 // Re-export default constants for tests and external use
-pub const DEFAULT_API_URL: &str = "https://vercel.com/api";
+pub const DEFAULT_API_URL: &str = turborepo_api_client::DEFAULT_API_URL;
 pub const DEFAULT_LOGIN_URL: &str = "https://vercel.com";
 pub const DEFAULT_TIMEOUT: u64 = 30;
 pub const DEFAULT_UPLOAD_TIMEOUT: u64 = 60;
@@ -2013,6 +2013,12 @@ mod test {
             .build_with_inputs(HashMap::new(), inputs.clone())
             .unwrap();
         assert!(!with_custom_api.vercel_dpop_login_detected());
+
+        let with_userinfo_vercel_api = TurborepoConfigBuilder::new(&repo)
+            .with_api_url(Some("https://token@vercel.com/api".into()))
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(!with_userinfo_vercel_api.vercel_dpop_login_detected());
 
         let with_env_token = TurborepoConfigBuilder::new(&repo)
             .build_with_inputs(

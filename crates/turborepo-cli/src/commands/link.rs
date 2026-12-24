@@ -372,7 +372,7 @@ fn should_link_remote_cache(base: &CommandBase, location: &str) -> Result<bool, 
 /// Explains a failed team lookup when the API isn't Vercel's, since a
 /// self-hosted Remote Cache is connected through `turbo.json` instead.
 fn teams_request_error(error: turborepo_api_client::Error, api_url: &str) -> Error {
-    if turborepo_auth::is_vercel(api_url) {
+    if turborepo_api_client::is_vercel_url(api_url) {
         Error::TeamsRequest(error)
     } else {
         Error::SelfHostedTeamsRequest(error)
@@ -578,15 +578,19 @@ mod test {
 
     #[test]
     fn test_vercel_team_lookup_failure_keeps_its_own_message() {
-        let error = turborepo_api_client::Error::UnknownStatus {
+        let error = || turborepo_api_client::Error::UnknownStatus {
             code: "forbidden".to_string(),
             message: "Not authorized".to_string(),
             backtrace: std::backtrace::Backtrace::capture(),
         };
 
         assert!(matches!(
-            super::teams_request_error(error, "https://vercel.com/api"),
+            super::teams_request_error(error(), "https://vercel.com/api"),
             link::Error::TeamsRequest(_)
+        ));
+        assert!(matches!(
+            super::teams_request_error(error(), "https://token@vercel.com/api"),
+            link::Error::SelfHostedTeamsRequest(_)
         ));
     }
 
