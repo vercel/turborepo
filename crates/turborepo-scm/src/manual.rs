@@ -1455,6 +1455,49 @@ mod tests {
         );
     }
 
+    /// A package root that is itself a directory link still applies ancestor
+    /// `.gitignore` rules from its logical workspace path.
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_package_root_applies_logical_parent_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let target = turbo_root.join_components(&["submodules", "widget-a"]);
+        target.create_dir_all().unwrap();
+        target
+            .join_component("build.generated")
+            .create_with_contents("generated")
+            .unwrap();
+        target
+            .join_component("keep.txt")
+            .create_with_contents("keep")
+            .unwrap();
+        let widgets = turbo_root.join_component("widgets");
+        widgets.create_dir_all().unwrap();
+        widgets
+            .join_component(".gitignore")
+            .create_with_contents("*.generated\n")
+            .unwrap();
+        std::os::unix::fs::symlink("../submodules/widget-a", widgets.join_component("widget-a"))
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("widgets/widget-a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            !hashes.contains_key(&RelativeUnixPathBuf::new("build.generated").unwrap()),
+            "logical ancestors' ignore rules apply, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(hashes.contains_key(&RelativeUnixPathBuf::new("keep.txt").unwrap()));
+    }
+
     /// An ignored directory link must not consume the deduplication slot for
     /// its target before the ignore rule rejects it.
     #[cfg(unix)]
