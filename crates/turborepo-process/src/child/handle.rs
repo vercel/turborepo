@@ -21,7 +21,7 @@ pub(super) struct ChildHandle {
     pid: Option<u32>,
     imp: ChildHandleImpl,
     #[cfg(unix)]
-    shutdown_semantics: ShutdownSemantics,
+    graceful_interrupt_target: GracefulInterruptTarget,
     #[cfg(unix)]
     pub(super) target_identity: Option<TargetIdentity>,
     #[cfg(unix)]
@@ -78,28 +78,29 @@ enum GracefulInterruptTarget {
     ProcessGroup,
 }
 
-#[cfg(unix)]
+/// What a graceful wait is stopping once a `Kill` command or the deadline ends
+/// it.
 #[derive(Debug, Clone, Copy)]
-struct ShutdownSemantics {
-    // Who should receive the first graceful interrupt.
-    graceful_interrupt_target: GracefulInterruptTarget,
-    // Whether we should keep waiting on the process group after the direct child exits.
-    wait_for_process_group_after_child_exit: bool,
+pub(super) enum StopTarget {
+    Child,
+    #[cfg(unix)]
+    ProcessGroup(libc::pid_t),
+    #[cfg(unix)]
+    Descendants,
+    #[cfg(windows)]
+    WindowsTree,
 }
 
-#[cfg(unix)]
-impl ShutdownSemantics {
-    fn process_group() -> Self {
-        Self {
-            graceful_interrupt_target: GracefulInterruptTarget::ProcessGroup,
-            wait_for_process_group_after_child_exit: true,
-        }
-    }
-
-    fn direct_child() -> Self {
-        Self {
-            graceful_interrupt_target: GracefulInterruptTarget::DirectChild,
-            wait_for_process_group_after_child_exit: true,
+impl StopTarget {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Child => "child",
+            #[cfg(unix)]
+            Self::ProcessGroup(_) => "process group",
+            #[cfg(unix)]
+            Self::Descendants => "remaining descendants",
+            #[cfg(windows)]
+            Self::WindowsTree => "Windows process tree",
         }
     }
 }
@@ -506,7 +507,7 @@ impl ChildHandle {
                 pid,
                 imp: ChildHandleImpl::Tokio(Some(child)),
                 #[cfg(unix)]
-                shutdown_semantics: ShutdownSemantics::process_group(),
+                graceful_interrupt_target: GracefulInterruptTarget::ProcessGroup,
                 #[cfg(unix)]
                 target_identity,
                 #[cfg(unix)]
@@ -654,7 +655,7 @@ impl ChildHandle {
                 pid,
                 imp: ChildHandleImpl::Pty(child),
                 #[cfg(unix)]
-                shutdown_semantics: ShutdownSemantics::direct_child(),
+                graceful_interrupt_target: GracefulInterruptTarget::DirectChild,
                 #[cfg(unix)]
                 target_identity,
                 #[cfg(unix)]
@@ -736,13 +737,13 @@ impl ChildHandle {
         debug!(
             "graceful interrupt target={:?}, child pid={pid}, child pgid={:?}, pty foreground \
              pgid={:?}, descendant pids={:?}",
-            self.shutdown_semantics.graceful_interrupt_target,
+            self.graceful_interrupt_target,
             child_process_group_id,
             foreground_process_group_id,
             captured_pids
         );
 
-        match self.shutdown_semantics.graceful_interrupt_target {
+        match self.graceful_interrupt_target {
             GracefulInterruptTarget::DirectChild => {
                 if self.graceful_descendants.len() > 1 {
                     debug!(
@@ -789,7 +790,7 @@ impl ChildHandle {
     #[cfg(unix)]
     pub(super) fn send_interrupt_to_remaining_descendants(&self) -> bool {
         if !matches!(
-            self.shutdown_semantics.graceful_interrupt_target,
+            self.graceful_interrupt_target,
             GracefulInterruptTarget::DirectChild
         ) {
             return false;
@@ -832,12 +833,6 @@ impl ChildHandle {
     }
 
     #[cfg(unix)]
-    fn should_wait_for_process_group_after_child_exit(&self) -> bool {
-        self.shutdown_semantics
-            .wait_for_process_group_after_child_exit
-    }
-
-    #[cfg(unix)]
     fn has_running_process_group(&self, pid: libc::pid_t) -> bool {
         if let Some(identity) = self.target_identity {
             return process_group_matches_identity(pid, identity);
@@ -846,6 +841,87 @@ impl ChildHandle {
         let process_group_id = self.process_group_id().unwrap_or(pid);
 
         has_live_member_in_process_group(process_group_id)
+    }
+
+    /// Wait for the next event that decides how a graceful wait ends.
+    ///
+    /// `Some` reports the wait as stopped: the direct child exited on its own
+    /// (`Interrupted`, or `Failed` when the wait itself errored), or a `Kill`
+    /// command or the deadline stopped `target` (`Killed`, or `Failed` when
+    /// killing the direct child errored). `None` means the wait carries on,
+    /// because the command was a `Shutdown` or a `Resize`, the command channel
+    /// closed, or a drain poll tick found `target` still running.
+    pub(super) async fn next_stop(
+        &mut self,
+        target: StopTarget,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
+        command_rx_open: &mut bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<ChildExit> {
+        tokio::select! {
+            exit = self.wait_for_target(target) => exit,
+            command = command_rx.recv(), if *command_rx_open => match command {
+                Some(ChildCommand::Kill) => {
+                    debug!(
+                        "graceful shutdown interrupted, killing {}",
+                        target.description()
+                    );
+                    Some(self.kill_target(target).await)
+                }
+                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => None,
+                None => {
+                    *command_rx_open = false;
+                    None
+                }
+            },
+            _ = deadline_elapsed(deadline) => {
+                debug!(
+                    "graceful shutdown timed out, killing {}",
+                    target.description()
+                );
+                Some(self.kill_target(target).await)
+            }
+        }
+    }
+
+    /// Wait for the next thing that ends the wait on its own: the direct child
+    /// exiting, or one poll tick while a drain target keeps running.
+    async fn wait_for_target(&mut self, target: StopTarget) -> Option<ChildExit> {
+        match target {
+            StopTarget::Child => Some(match self.wait().await {
+                Ok(_exit_code) => ChildExit::Interrupted,
+                Err(_) => ChildExit::Failed,
+            }),
+            #[cfg(any(unix, windows))]
+            _ => {
+                tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL).await;
+                None
+            }
+        }
+    }
+
+    async fn kill_target(&mut self, target: StopTarget) -> ChildExit {
+        match target {
+            StopTarget::Child => match self.kill().await {
+                Ok(_) => ChildExit::Killed,
+                Err(_) => ChildExit::Failed,
+            },
+            #[cfg(unix)]
+            StopTarget::ProcessGroup(pid) => {
+                self.kill_process_group(pid);
+                ChildExit::Killed
+            }
+            #[cfg(unix)]
+            StopTarget::Descendants => {
+                self.kill_remaining_descendants();
+                ChildExit::Killed
+            }
+            #[cfg(windows)]
+            StopTarget::WindowsTree => {
+                self.terminate_windows_process_tree();
+                ChildExit::Killed
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -864,49 +940,17 @@ impl ChildHandle {
         command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
         command_rx_open: &mut bool,
     ) -> ChildExit {
-        if !self.should_wait_for_process_group_after_child_exit() {
-            return ChildExit::Interrupted;
-        }
-
         while self.has_running_process_group(pid) {
-            match deadline {
-                Some(deadline) => {
-                    tokio::select! {
-                        command = command_rx.recv(), if *command_rx_open => {
-                            match command {
-                                Some(ChildCommand::Kill) => {
-                                    debug!("graceful shutdown interrupted, killing process group");
-                                    self.kill_process_group(pid);
-                                    return ChildExit::Killed;
-                                }
-                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
-                                None => *command_rx_open = false,
-                            }
-                        }
-                        _ = tokio::time::sleep_until(deadline) => {
-                            debug!("graceful shutdown timed out, killing process group");
-                            self.kill_process_group(pid);
-                            return ChildExit::Killed;
-                        }
-                        _ = tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL) => {}
-                    }
-                }
-                None => {
-                    tokio::select! {
-                        command = command_rx.recv(), if *command_rx_open => {
-                            match command {
-                                Some(ChildCommand::Kill) => {
-                                    debug!("graceful shutdown interrupted, killing process group");
-                                    self.kill_process_group(pid);
-                                    return ChildExit::Killed;
-                                }
-                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
-                                None => *command_rx_open = false,
-                            }
-                        }
-                        _ = tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL) => {}
-                    }
-                }
+            if let Some(exit) = self
+                .next_stop(
+                    StopTarget::ProcessGroup(pid),
+                    command_rx,
+                    command_rx_open,
+                    deadline,
+                )
+                .await
+            {
+                return exit;
             }
         }
 
@@ -921,44 +965,16 @@ impl ChildHandle {
         command_rx_open: &mut bool,
     ) -> ChildExit {
         while self.has_running_descendants() {
-            match deadline {
-                Some(deadline) => {
-                    tokio::select! {
-                        command = command_rx.recv(), if *command_rx_open => {
-                            match command {
-                                Some(ChildCommand::Kill) => {
-                                    debug!("graceful shutdown interrupted, killing remaining descendants");
-                                    self.kill_remaining_descendants();
-                                    return ChildExit::Killed;
-                                }
-                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
-                                None => *command_rx_open = false,
-                            }
-                        }
-                        _ = tokio::time::sleep_until(deadline) => {
-                            debug!("graceful shutdown timed out, killing remaining descendants");
-                            self.kill_remaining_descendants();
-                            return ChildExit::Killed;
-                        }
-                        _ = tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL) => {}
-                    }
-                }
-                None => {
-                    tokio::select! {
-                        command = command_rx.recv(), if *command_rx_open => {
-                            match command {
-                                Some(ChildCommand::Kill) => {
-                                    debug!("graceful shutdown interrupted, killing remaining descendants");
-                                    self.kill_remaining_descendants();
-                                    return ChildExit::Killed;
-                                }
-                                Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
-                                None => *command_rx_open = false,
-                            }
-                        }
-                        _ = tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL) => {}
-                    }
-                }
+            if let Some(exit) = self
+                .next_stop(
+                    StopTarget::Descendants,
+                    command_rx,
+                    command_rx_open,
+                    deadline,
+                )
+                .await
+            {
+                return exit;
             }
         }
 
@@ -1071,27 +1087,13 @@ impl ChildHandle {
                 break;
             }
 
-            tokio::select! {
-                command = command_rx.recv(), if *command_rx_open => {
-                    match command {
-                        Some(ChildCommand::Kill) => {
-                            debug!("process tree drain interrupted, terminating job object");
-                            self.terminate_windows_process_tree();
-                            return ChildExit::Killed;
-                        }
-                        Some(ChildCommand::Shutdown(_) | ChildCommand::Resize(_)) => {}
-                        None => *command_rx_open = false,
-                    }
-                }
-                _ = async {
-                    if let Some(deadline) = deadline {
-                        tokio::time::sleep_until(deadline).await;
-                    }
-                }, if deadline.is_some() => {
-                    debug!("graceful shutdown timed out, terminating Windows process tree");
-                    self.terminate_windows_process_tree();
-                    return ChildExit::Killed;
-                }
+            let stop = tokio::select! {
+                stop = self.next_stop(
+                    StopTarget::WindowsTree,
+                    command_rx,
+                    command_rx_open,
+                    deadline,
+                ) => stop,
                 _ = async {
                     if let Some(deadline) = descendant_drain_deadline {
                         tokio::time::sleep_until(deadline).await;
@@ -1100,7 +1102,10 @@ impl ChildHandle {
                     debug!("timed out waiting for Windows descendant process tree after direct child exit");
                     break;
                 }
-                _ = tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL) => {}
+            };
+
+            if let Some(exit) = stop {
+                return exit;
             }
         }
 
@@ -1183,4 +1188,12 @@ pub(super) struct SpawnResult {
     pub(super) controller: Option<Box<dyn PtyController + Send>>,
     #[cfg(windows)]
     pub(super) root_identity: Option<std::sync::Arc<crate::job_object::ProcessIdentity>>,
+}
+
+/// Wait for the deadline, or forever when the shutdown has none.
+async fn deadline_elapsed(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
