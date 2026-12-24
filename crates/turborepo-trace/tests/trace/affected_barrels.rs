@@ -119,6 +119,78 @@ fn explain(root: &Path, entry: &str) -> String {
 }
 
 #[test]
+fn only_tests_that_can_run_the_computed_read_are_selected() {
+    let d = repo(&[
+        (
+            "src/a.ts",
+            "import fs from 'node:fs'; function read(p: string) { return fs.readFileSync(p); } \
+             export function a(p: string) { return read(p); } export const id = 2;",
+        ),
+        (
+            "test/a.test.ts",
+            "import { a, input } from '../src'; test('a', () => a(input));",
+        ),
+        (
+            "test/b.test.ts",
+            "import { id, input } from '../src'; test('b', () => expect(id + \
+             input.length).toBe(16));",
+        ),
+        (
+            "test/also.test.ts",
+            "import { id, input } from '../src'; import { read } from '../src/read'; test('also', \
+             () => { expect(id).toBe(2); read(input); });",
+        ),
+        ("src/b.ts", "export const input = 'data/input.txt';"),
+        (
+            "src/read.ts",
+            "import fs from 'node:fs'; export function read(p: string) { return \
+             fs.readFileSync(p); }",
+        ),
+        ("data/input.txt", "initial"),
+    ]);
+    let r = d.path();
+    write(r, "data/input.txt", "changed");
+    assert_eq!(affected(r), ["test/a.test.ts", "test/also.test.ts"]);
+}
+
+#[test]
+fn dynamic_calls_and_load_time_reads_still_select_the_test() {
+    for (effect, consumer) in [
+        (
+            "",
+            "import * as ns from '../src'; ns[process.env.KEY](process.env.FILE);",
+        ),
+        ("", "import('../src').then(m => m.a(process.env.FILE));"),
+        (
+            "a(process.env.FILE);",
+            "import { b } from '../src'; console.log(b);",
+        ),
+    ] {
+        let d = repo(&[
+            (
+                "src/a.ts",
+                &format!(
+                    "import fs from 'node:fs'; export function a(p: string) {{ return \
+                     fs.readFileSync(p); }} {effect}"
+                ),
+            ),
+            ("test/b.test.ts", consumer),
+            (
+                "src/b.ts",
+                "export const b = 2; export function directory() { return process.cwd(); }",
+            ),
+            ("data/input.txt", "initial"),
+        ]);
+        write(d.path(), "data/input.txt", "changed");
+        let selected = affected(d.path());
+        assert!(
+            selected.iter().any(|t| t == "test/b.test.ts"),
+            "{consumer}: {selected:?}"
+        );
+    }
+}
+
+#[test]
 fn unused_reexported_file_is_skipped() {
     let d = repo(&[]);
     let r = d.path();

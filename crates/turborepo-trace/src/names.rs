@@ -1172,7 +1172,7 @@ fn entry_cwds<'g>(g: &'g Graph, frameworks: &[String]) -> impl Fn(NodeId) -> Vec
 /// are), unless a node is in both sets: it would need both of its modes, so the
 /// second set then gets a pass of its own.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply<V: GraphView>(
+pub(crate) fn apply<V: GraphView + Sync>(
     g: &Graph,
     engine: &Engine<'_, V>,
     layer: &Layer,
@@ -1183,6 +1183,7 @@ pub(crate) fn apply<V: GraphView>(
     report: &mut AffectedReport,
     also: Option<(&NodeSet, &mut AffectedReport)>,
     frameworks: &[String],
+    graph_facts: crate::barrel::GraphFacts<'_>,
 ) -> usize {
     if !opts.named {
         return 0;
@@ -1203,6 +1204,25 @@ pub(crate) fn apply<V: GraphView>(
         engine.named_affected(index, changes, entries, Some(runtime), opts, &cwds, &tasks)
     };
     let pass = |entries: &NodeSet, runtime: &NodeSet| pass_with(&layer.index, entries, runtime);
+    let mut merge_tests = |mut results: Vec<turborepo_trace_graph::names::NamedResult>| {
+        let isolated = NodeSet::from_iter_in(
+            g.node_count(),
+            results
+                .iter()
+                .map(|r| r.entry)
+                .filter(|n| runtime_entries.contains(*n)),
+        );
+        let unused = crate::barrel::unused_readers(
+            engine,
+            Path::new(g.root()),
+            changes,
+            isolated,
+            opts,
+            graph_facts,
+        );
+        results.retain(|r| !unused.contains(r.entry));
+        merge(g, results, report)
+    };
     let added = match also {
         Some((extra, into)) if !extra.iter().any(|n| entries.contains(n)) => {
             let (mut all, mut runtime) = (entries.clone(), runtime_entries.clone());
@@ -1214,13 +1234,13 @@ pub(crate) fn apply<V: GraphView>(
                 .into_iter()
                 .partition(|r| extra.contains(r.entry));
             merge(g, theirs, into);
-            merge(g, ours, report)
+            merge_tests(ours)
         }
         Some((extra, into)) => {
             merge(g, pass(extra, extra), into);
-            merge(g, pass(entries, runtime_entries), report)
+            merge_tests(pass(entries, runtime_entries))
         }
-        None => merge(g, pass(entries, runtime_entries), report),
+        None => merge_tests(pass(entries, runtime_entries)),
     };
     if layer.scoped.is_empty() {
         return added;

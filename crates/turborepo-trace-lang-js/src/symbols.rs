@@ -1987,6 +1987,14 @@ impl Module {
     /// there are none. `texts`: keep the statements' tokens (needed for
     /// [`diff`], not for [`Module::taint`]).
     pub fn read(path: &str, src: &str, texts: bool) -> Result<Module, &'static str> {
+        Self::read_spanned(path, src, texts).map(|(module, _)| module)
+    }
+
+    fn read_spanned(
+        path: &str,
+        src: &str,
+        texts: bool,
+    ) -> Result<(Module, Vec<Span>), &'static str> {
         let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file")?;
         let alloc = Allocator::default();
         let ret = Parser::new(&alloc, src, st).parse();
@@ -2274,12 +2282,17 @@ impl Module {
             }
         }
         // Records an export name, in source order.
-        fn export(m: &mut Module, name: String, def: Export) {
-            if !m.exports.contains_key(&name) {
+        // TypeScript allows a type and a value under the same public name.
+        // The last declaration need not be the one the runner loads.
+        let mut ambiguous = false;
+        let mut export = |m: &mut Module, name: String, def: Export| {
+            if let Some(prev) = m.exports.get(&name) {
+                ambiguous |= *prev != def;
+            } else {
                 m.order.push(name.clone());
+                m.exports.insert(name, def);
             }
-            m.exports.insert(name, def);
-        }
+        };
         for (i, s) in program.body.iter().enumerate() {
             let i = i as u32;
             eval.current.set(i);
@@ -2586,7 +2599,10 @@ impl Module {
             }
             s.refs.sort_unstable();
         }
-        Ok(m)
+        if ambiguous {
+            return Err("multiple definitions of an export");
+        }
+        Ok((m, spans))
     }
 
     /// Statements that declare each binding.
@@ -3095,6 +3111,31 @@ impl Module {
         members: &BTreeMap<String, Vec<String>>,
         oracle: &dyn Oracle,
     ) -> Option<Taint> {
+        self.propagate(imports, members, oracle, &[])
+    }
+
+    /// Exports that can run a read at any of the given source offsets. A read
+    /// that can run at load time, or one we cannot locate, rules out pruning.
+    pub fn reader_exports(path: &str, src: &str, offsets: &[u32]) -> Option<Vec<String>> {
+        let dialect = crate::Dialect::from_path(std::path::Path::new(path));
+        crate::flow::guarded_parse(src.as_bytes(), dialect, |src| {
+            let (module, spans) = Self::read_spanned(path, src, false).ok()?;
+            let seeds = offsets
+                .iter()
+                .map(|&at| stmt_at(&spans, at))
+                .collect::<Option<Vec<_>>>()?;
+            let t = module.propagate(&[], &BTreeMap::new(), &Alone, &seeds)?;
+            (t.any && t.evaluation.is_none()).then_some(t.exports)
+        })
+    }
+
+    fn propagate(
+        &self,
+        imports: &[Asked<'_>],
+        members: &BTreeMap<String, Vec<String>>,
+        oracle: &dyn Oracle,
+        seeds: &[u32],
+    ) -> Option<Taint> {
         let mut tainted = vec![false; self.bindings.len()];
         // Per binding: the changed members, when only those carry the change.
         let mut only: Vec<Option<&Vec<String>>> = vec![None; self.bindings.len()];
@@ -3145,6 +3186,12 @@ impl Module {
         let deps = self.binding_refs();
         let mut stmt_tainted = vec![false; self.stmts.len()];
         let mut worklist: Vec<u32> = Vec::new();
+        for &i in seeds {
+            if !stmt_tainted[i as usize] {
+                stmt_tainted[i as usize] = true;
+                worklist.push(i);
+            }
+        }
         for (b, &is_tainted) in tainted.iter().enumerate() {
             if !is_tainted {
                 continue;
@@ -3192,7 +3239,8 @@ impl Module {
                 evaluation = Some("a class that extends a changed value".to_owned());
             }
             let Some(e) = &s.evaluated else { continue };
-            if !e.unless.is_empty()
+            if seeds.is_empty()
+                && !e.unless.is_empty()
                 && e.unless
                     .iter()
                     .all(|c| self.holds(c, Some(&tainted), oracle, FUEL, &mut budget))
@@ -3681,6 +3729,23 @@ mod tests {
 
     fn taint(src: &str, start_of: &str, tainted: &[&str]) -> Option<Taint> {
         taint_with(src, start_of, tainted, &Alone)
+    }
+
+    #[test]
+    fn reader_exports_include_every_site_and_follow_local_aliases() {
+        let src = "function read(p) { return fs.readFileSync(p); } export { read as load }; \
+                   export const other = p => fs.statSync(p); export const id = 2;";
+        let read = src.find("fs.read").expect("read site") as u32;
+        let stat = src.find("fs.stat").expect("stat site") as u32;
+        let exports = |text: &str, offsets: &[u32]| Module::reader_exports("a.ts", text, offsets);
+        assert_eq!(exports(src, &[read, stat]), Some(names(&["load", "other"])));
+        assert_eq!(exports(src, &[read, u32::MAX]), None);
+        let collision = format!(
+            "{src} export const alias = read; type T = string; export type {{ T as load }};"
+        );
+        assert_eq!(exports(&collision, &[read]), None);
+        assert_eq!(exports(&format!("{src} read(input);"), &[read, stat]), None);
+        assert_eq!(exports(&format!("{src} register(read);"), &[read]), None);
     }
 
     #[test]
