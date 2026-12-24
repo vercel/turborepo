@@ -164,7 +164,7 @@ async fn run_with_ui(
         // When the TUI starts, its thread holds the screen guard on the
         // terminal sink, silencing streamed output until the user toggles out
         // of the alternate screen or the render thread exits.
-        run.start_ui(sinks.terminal.clone())?.unzip()
+        run.start_ui(sinks.terminal.clone()).await?.unzip()
     };
 
     if let Some(UISender::Tui(ref tui_sender)) = sender {

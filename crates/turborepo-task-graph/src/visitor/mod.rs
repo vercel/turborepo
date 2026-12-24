@@ -41,7 +41,6 @@ use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
 use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
-use turborepo_ui::sender::UISender;
 use wax::Program;
 
 use crate::{Engine, ExecConfig};
@@ -245,7 +244,6 @@ impl<'a> Visitor<'a> {
         repo_index: Option<&'a RepoGitIndex>,
         global_env: EnvironmentVariableMap,
         global_env_patterns: &'a [String],
-        ui_sender: Option<UISender>,
         is_watch: bool,
         micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
         external_deps_hashes: Option<HashMap<String, String>>,
@@ -282,16 +280,6 @@ impl<'a> Visitor<'a> {
 
             (task_hasher, grouping_layer)
         };
-
-        // Set up correct size for underlying pty (requires .await, so outside span)
-        if let Some(app) = ui_sender.as_ref()
-            && let Some(pane_size) = app
-                .pane_size()
-                .instrument(tracing::debug_span!("configure_pane_size"))
-                .await
-        {
-            manager.set_pty_size(pane_size.rows, pane_size.cols);
-        }
 
         Ok(Self {
             dry: false,
