@@ -1,7 +1,7 @@
 import path from "node:path";
 import execa from "execa";
 import fs from "fs-extra";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import { getWorkspaceDetails, convert, install } from "../src";
@@ -214,7 +214,7 @@ describe("Node entrypoint", () => {
       "preserves $lockfile during dry-run conversion from $fixtureManager to $toManager",
       async ({ fixtureManager, toManager, lockfile }) => {
         const mockedGetAvailablePackageManagers = jest
-          .spyOn(turboUtils, "getAvailablePackageManagers")
+          .spyOn(managers, "getAvailablePackageManagers")
           .mockResolvedValue({
             npm: "8.19.2",
             yarn: "1.22.19",
@@ -259,7 +259,7 @@ describe("Node entrypoint", () => {
         install
       }) => {
         const mockedGetAvailablePackageManagers = jest
-          .spyOn(turboUtils, "getAvailablePackageManagers")
+          .spyOn(managers, "getAvailablePackageManagers")
           .mockResolvedValue({
             npm: "8.19.2",
             yarn: "1.22.19",

@@ -1,11 +1,11 @@
 import path from "node:path";
 import fs from "fs-extra";
+import type { PackageJson } from "@turbo/utils/types";
 import {
-  type PackageJson,
   getTurboConfigs,
   forEachTaskDef,
   resolveTurboConfigPath
-} from "@turbo/utils";
+} from "@turbo/utils/get-turbo-configs";
 import type { SchemaV1 } from "@turbo/types";
 import type { Transformer, TransformerArgs } from "../types";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";

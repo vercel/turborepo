@@ -3,7 +3,7 @@ import path from "node:path";
 import execa from "execa";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
-import type { PackageJson } from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
 import { beforeEach, describe, it, expect, jest } from "@jest/globals";
 import { Logger } from "../src/logger";
 import { MANAGERS } from "../src/managers";

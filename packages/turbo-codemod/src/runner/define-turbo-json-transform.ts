@@ -2,14 +2,16 @@ import path from "node:path";
 import type { Schema } from "@turbo/types";
 import {
   editTurboJson,
-  getTurboConfigs,
-  getWorkspaceConfigs,
-  readRegularFile,
   readTurboJson,
-  resolveTurboConfigPath,
   type TurboJson,
   type TurboJsonEdit
-} from "@turbo/utils";
+} from "@turbo/utils/turbo-json";
+import {
+  getTurboConfigs,
+  getWorkspaceConfigs,
+  resolveTurboConfigPath
+} from "@turbo/utils/get-turbo-configs";
+import { readRegularFile } from "@turbo/utils/regular-file";
 import type {
   Transformer,
   TransformerArgs,

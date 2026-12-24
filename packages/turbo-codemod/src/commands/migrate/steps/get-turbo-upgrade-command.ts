@@ -3,11 +3,10 @@ import fs from "fs-extra";
 import { gte } from "semver";
 import {
   getAvailablePackageManagers,
-  getPackageManagersBinPaths,
-  logger,
-  type PackageManager,
-  type PackageJson
-} from "@turbo/utils";
+  getPackageManagersBinPaths
+} from "@turbo/utils/managers";
+import * as logger from "@turbo/utils/logger";
+import type { PackageManager, PackageJson } from "@turbo/utils/types";
 import type { Project } from "@turbo/workspaces";
 import { exec } from "../utils";
 import type { CatalogInfo } from "./update-catalog";
