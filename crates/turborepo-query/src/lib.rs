@@ -813,7 +813,7 @@ impl RepositoryQuery {
     ) -> Result<Array<ChangedPackage>, Error> {
         let affected_packages = if self
             .run
-            .repo_context()
+            .workspace()
             .root_turbo_json()
             .future_flags
             .affected_using_task_inputs
@@ -846,7 +846,7 @@ impl RepositoryQuery {
                 package != &PackageName::Root
                     || self
                         .run
-                        .repo_context()
+                        .workspace()
                         .pkg_dep_graph()
                         .package_view(package)
                         .is_some()
@@ -914,13 +914,13 @@ impl RepositoryQuery {
             .collect();
         let task_level_affected = self
             .run
-            .repo_context()
+            .workspace()
             .root_turbo_json()
             .future_flags
             .affected_using_task_inputs
             || self
                 .run
-                .repo_context()
+                .workspace()
                 .root_turbo_json()
                 .future_flags
                 .filter_using_tasks;
@@ -1004,7 +1004,7 @@ impl RepositoryQuery {
     /// Configured global environment patterns, without expanding names or
     /// values.
     async fn global_environment(&self) -> task::Environment {
-        let config = self.run.repo_context().root_turbo_json();
+        let config = self.run.workspace().root_turbo_json();
         task::Environment {
             env: config.global_env.clone(),
             pass_through_env: config.global_pass_through_env.clone().unwrap_or_default(),
@@ -1018,7 +1018,7 @@ impl RepositoryQuery {
     }
 
     async fn version(&self) -> &'static str {
-        self.run.repo_context().version()
+        self.run.workspace().version()
     }
 
     /// Check boundaries for all packages.
@@ -1046,7 +1046,7 @@ impl RepositoryQuery {
     }
 
     async fn file(&self, path: String) -> Result<file::File, Error> {
-        let abs_path = resolve_file_path(self.run.repo_context().repo_root(), path)?;
+        let abs_path = resolve_file_path(self.run.workspace().repo_root(), path)?;
 
         file::File::new(self.run.clone(), abs_path)
     }
@@ -1056,7 +1056,7 @@ impl RepositoryQuery {
         let Some(filter) = filter else {
             let mut packages = self
                 .run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_scope_directories()
                 .map(|(name, _)| Package::new(self.run.clone(), name))
@@ -1067,7 +1067,7 @@ impl RepositoryQuery {
 
         let mut packages = self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_scope_directories()
             .map(|(name, _)| Package::new(self.run.clone(), name))
@@ -1081,7 +1081,7 @@ impl RepositoryQuery {
     async fn external_dependencies(&self) -> Result<Array<ExternalPackage>, Error> {
         let mut packages = self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .external_package_identities()
             .iter()

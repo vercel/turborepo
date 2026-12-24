@@ -1,4 +1,5 @@
-import { readTurboJson, resolveTurboConfigPath } from "@turbo/utils";
+import { readTurboJson } from "@turbo/utils/turbo-json";
+import { resolveTurboConfigPath } from "@turbo/utils/get-turbo-configs";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
 import type { Transformer, TransformerArgs } from "../types";

@@ -42,10 +42,9 @@ mod test;
 pub(crate) use args::ParseError;
 #[allow(unused_imports)]
 pub use args::{
-    AffectedArgs, Args, BoundariesIgnore, Command, ContinueModeArg, DaemonCommand, DryRunModeArg,
-    EnvModeArg, ExecutionArgs, GenerateCommand, GenerateWorkspaceArgs, GeneratorCustomArgs,
-    GraphOutput, HookShell, LogOrderArg, LogPrefixArg, LsArgs, NonEmptyPath, OutputFormat,
-    OutputLogsModeArg, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
+    AffectedArgs, Args, BoundariesIgnore, Command, DaemonCommand, ExecutionArgs, GenerateCommand,
+    GenerateWorkspaceArgs, GeneratorCustomArgs, GraphOutput, HookShell, LsArgs, NonEmptyPath,
+    OutputFormat, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
 pub(crate) use configuration::{

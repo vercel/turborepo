@@ -43,14 +43,14 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
             .map(|token| Credential::from(token).with_origin(CredentialOrigin::Flag("--token"))),
         timeout: args.remote_cache_timeout,
         preflight: args.preflight.then_some(true),
-        ui: args.ui.map(Into::into),
+        ui: args.ui,
         allow_no_package_manager: args
             .dangerously_disable_package_manager_check
             .then_some(true),
         daemon: args.run_args().and_then(|run_args| run_args.daemon()),
         env_mode: args
             .execution_args()
-            .and_then(|execution_args| execution_args.env_mode.map(Into::into)),
+            .and_then(|execution_args| execution_args.env_mode),
         cache_dir: args
             .execution_args()
             .and_then(|execution_args| execution_args.cache_dir.clone())
@@ -66,7 +66,7 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
             .and_then(|run_args| run_args.force.map(|value| value.unwrap_or(true))),
         log_order: args
             .execution_args()
-            .and_then(|execution_args| execution_args.log_order.map(Into::into)),
+            .and_then(|execution_args| execution_args.log_order),
         remote_only: args.run_args().and_then(|run_args| run_args.remote_only()),
         remote_cache_read_only: args
             .run_args()

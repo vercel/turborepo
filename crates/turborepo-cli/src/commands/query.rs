@@ -236,7 +236,7 @@ pub async fn run(
             query
         } else {
             &fs::read_to_string(AbsoluteSystemPathBuf::from_unknown(
-                run.repo_context().repo_root(),
+                run.workspace().repo_root(),
                 query,
             ))
             .map_err(turborepo_query_api::Error::Server)?
@@ -333,7 +333,7 @@ mod tests {
     struct RecordingRun(std::sync::atomic::AtomicUsize);
 
     impl turborepo_query_api::QueryRun for RecordingRun {
-        fn repo_context(&self) -> &turborepo_run_context::RepoContext {
+        fn workspace(&self) -> &turborepo_run_context::Workspace {
             unreachable!("the recording query server does not inspect repository data")
         }
 

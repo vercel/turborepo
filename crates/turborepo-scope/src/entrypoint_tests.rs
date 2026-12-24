@@ -20,7 +20,26 @@ use turborepo_repository::{
 };
 use turborepo_types::{FilterMode, ScopeOpts};
 
-use crate::{GitChangeDetector, GitRange, ResolutionError, resolve_packages_with_change_detector};
+use crate::{
+    GitChangeDetector, GitRange, ResolutionError, parse_target_selectors,
+    resolve_packages_with_change_detector,
+};
+
+fn resolve_scope<T: GitChangeDetector>(
+    opts: &ScopeOpts,
+    root: &AbsoluteSystemPath,
+    graph: &PackageGraph,
+    change_detector: T,
+) -> Result<
+    (
+        HashMap<PackageName, PackageInclusionReason>,
+        turborepo_types::FilterMode,
+    ),
+    ResolutionError,
+> {
+    let selectors = parse_target_selectors(opts.get_filters()).expect("valid test selector");
+    resolve_packages_with_change_detector(opts, &selectors, root, graph, change_detector)
+}
 
 type Call = GitRange;
 
@@ -112,7 +131,7 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
         affected_range: Some((Some("base".to_string()), Some("HEAD".to_string()))),
         ..Default::default()
     };
-    let (packages, mode) = resolve_packages_with_change_detector(
+    let (packages, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -135,7 +154,7 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
         filter_patterns: vec!["!lib".to_string()],
         ..Default::default()
     };
-    let (packages, mode) = resolve_packages_with_change_detector(
+    let (packages, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -176,7 +195,7 @@ async fn injected_scope_selects_versioned_go_names_and_rejects_aliases() {
         filter_patterns: vec!["api/v2...".to_string()],
         ..Default::default()
     };
-    let (selected, mode) = resolve_packages_with_change_detector(
+    let (selected, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -196,7 +215,7 @@ async fn injected_scope_selects_versioned_go_names_and_rejects_aliases() {
             filter_patterns: vec![alias.to_string()],
             ..Default::default()
         };
-        let result = resolve_packages_with_change_detector(
+        let result = resolve_scope(
             &opts,
             &root,
             &graph,
@@ -375,7 +394,7 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
     let (_tmp, root, graph) = injected_mixed_graph().await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let resolve = |opts: ScopeOpts, changed: &[&str], fail: bool| {
-        let (selected, mode) = resolve_packages_with_change_detector(
+        let (selected, mode) = resolve_scope(
             &opts,
             &root,
             &graph,

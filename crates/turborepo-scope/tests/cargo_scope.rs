@@ -18,6 +18,7 @@ use turborepo_repository::{
 use turborepo_scope::{
     GitChangeDetector, GitRange,
     filter::{FilterResolver, ResolutionError},
+    parse_target_selectors,
 };
 
 struct ObservedCargoWorkspace(AbsoluteSystemPathBuf);
@@ -127,7 +128,9 @@ fn cargo_scopes_are_selected_by_authoritative_manifest_identity() {
 
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, None, ChangedCrate("lib-a"));
-    let (selected, _) = resolver.resolve(&None, &["lib-a".to_string()]).unwrap();
+    let (selected, _) = resolver
+        .resolve(&None, &parse_target_selectors(["lib-a"]).unwrap())
+        .unwrap();
     assert_eq!(
         selected
             .into_keys()

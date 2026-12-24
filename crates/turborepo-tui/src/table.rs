@@ -193,7 +193,7 @@ impl<'a, W> StatefulWidget for &'a TaskTable<'a, W> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::tui::keymap::bound_hint_events;
+    use crate::keymap::bound_hint_events;
 
     #[test]
     fn test_table_hints_name_bound_keys() {

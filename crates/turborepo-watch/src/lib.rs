@@ -28,7 +28,9 @@ use turborepo_filewatch::{
 use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run as run;
-use turborepo_run::{Run, RunBuilderInput, builder::RunBuilder, opts::Error as OptsError};
+use turborepo_run::{
+    LogSinks, Run, RunBuilderInput, builder::RunBuilder, opts::Error as OptsError,
+};
 use turborepo_run_cache::{OutputWatcher, OutputWatcherError};
 use turborepo_scm::SCM;
 use turborepo_scope::target_selector::InvalidSelectorError;
@@ -36,7 +38,7 @@ use turborepo_signals::{ShutdownReason, SignalHandler, SubscriberGuard, listener
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::{LogSinks, tui::TuiSender};
+use turborepo_tui::TuiSender;
 
 #[derive(Debug)]
 enum ChangedPackages {
@@ -382,8 +384,6 @@ pub enum Error {
         "Managed tools changed after `turbo watch` started. Restart `turbo watch` to use them."
     )]
     ManagedToolsChanged,
-    #[error(transparent)]
-    UI(#[from] turborepo_ui::Error),
     #[error("Invalid config: {0}")]
     Config(#[from] turborepo_config::Error),
     #[error(transparent)]

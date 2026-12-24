@@ -2,7 +2,8 @@
 
 import picocolors from "picocolors";
 import { Command } from "commander";
-import { logger, createNotifyUpdate } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
 import cliPkg from "../package.json";
 import { summary, convert } from "./commands";
 import { ConvertError } from "./errors";

@@ -1,9 +1,12 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import type { WorkspaceConfig } from "@turbo/utils";
-import { getWorkspaceConfigs, readRegularFile } from "@turbo/utils";
+import type { WorkspaceConfig } from "@turbo/utils/get-turbo-configs";
+import {
+  forEachTaskDef,
+  getWorkspaceConfigs
+} from "@turbo/utils/get-turbo-configs";
+import { readRegularFile } from "@turbo/utils/regular-file";
 import type { PipelineV1, RootSchemaV1, RootSchemaV2 } from "@turbo/types";
-import { forEachTaskDef } from "@turbo/utils/src/get-turbo-configs";
 import { dotEnv } from "./dotenv-processing";
 import { wildcardTests } from "./wildcard-processing";
 

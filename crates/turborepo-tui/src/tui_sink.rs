@@ -1,8 +1,9 @@
 use std::sync::Mutex;
 
 use turborepo_log::{Level, LogEvent, LogSink, OutputChannel, Source, TaskEvent};
+use turborepo_ui::normalize_newlines;
 
-use crate::{terminal_sink::normalize_newlines, tui::TuiSender};
+use crate::TuiSender;
 
 /// Format a task-scoped log event as a string for the task output pane.
 ///
@@ -204,7 +205,7 @@ mod tests {
     use turborepo_log::{CacheResult, Level, LogEvent, OutputLogs, Source, TaskResult};
 
     use super::*;
-    use crate::tui::event::{
+    use crate::event::{
         CacheResult as TuiCacheResult, Event, OutputLogs as TuiOutputLogs,
         TaskResult as TuiTaskResult,
     };

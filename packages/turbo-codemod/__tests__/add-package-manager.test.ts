@@ -1,6 +1,7 @@
 import fs from "fs-extra";
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
+import type { PackageManager } from "@turbo/utils/types";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
 import { transformer } from "../src/transforms/add-package-manager";
@@ -19,7 +20,7 @@ interface TestCase {
   existingDevEnginesPackageManager:
     | { name: string; version: string }
     | undefined;
-  packageManager: turboUtils.PackageManager;
+  packageManager: PackageManager;
   packageManagerVersion: string;
   options: TransformerOptions;
   result: {
@@ -173,7 +174,7 @@ describe("add-package-manager-2", () => {
 
       // mock out workspace and version detection so we're not dependent on our actual repo
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
@@ -283,7 +284,7 @@ describe("add-package-manager-2", () => {
       const { root, read } = useFixture({ fixture: "no-package-manager" });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: undefined,
           npm: undefined,
@@ -332,7 +333,7 @@ describe("add-package-manager-2", () => {
 
       // mock out workspace and version detection so we're not dependent on our actual repo
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManagerVersion,
           npm: undefined,

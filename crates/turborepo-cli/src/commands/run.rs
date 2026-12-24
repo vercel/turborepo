@@ -4,12 +4,11 @@ use tracing::Instrument;
 use turborepo_api_client::SharedHttpClient;
 use turborepo_log::StructuredLogSink;
 use turborepo_query_api::QueryServer;
-use turborepo_run::{self as run, builder::RunBuilder};
+use turborepo_run::{self as run, LogSinks, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
 use turborepo_types::{OutputPlan, StructuredOutput};
-use turborepo_ui::LogSinks;
 
 use crate::commands::{CommandBase, managed};
 

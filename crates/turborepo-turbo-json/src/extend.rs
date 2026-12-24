@@ -204,7 +204,8 @@ mod test {
     use super::*;
     use crate::{
         future_flags::FutureFlags,
-        processed::{ProcessedEnv, ProcessedGlob, ProcessedInputs, ProcessedOutputs},
+        processed::{ProcessedEnv, ProcessedInputs, ProcessedOutputs},
+        task_fields::{DependsOnEntry, EnvPattern, Glob},
     };
 
     // Shared test fixtures
@@ -215,13 +216,7 @@ mod test {
             description: None,
             cache: Some(Spanned::new(true)),
             persistent: Some(Spanned::new(false)),
-            outputs: Some(
-                ProcessedOutputs::new(
-                    vec![Spanned::new(UnescapedString::from("dist/**"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
-            ),
+            outputs: Some(outputs(&["dist/**"])),
             inputs: Some(
                 ProcessedInputs::new_legacy(
                     vec![Spanned::new(UnescapedString::from("src/**"))],
@@ -229,13 +224,7 @@ mod test {
                 )
                 .unwrap(),
             ),
-            env: Some(
-                ProcessedEnv::new(
-                    vec![Spanned::new(UnescapedString::from("NODE_ENV"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
-            ),
+            env: Some(env(&["NODE_ENV"])),
             depends_on: None,
             pass_through_env: None,
             output_logs: None,
@@ -255,13 +244,7 @@ mod test {
             description: None,
             cache: Some(Spanned::new(false)),
             persistent: Some(Spanned::new(true)),
-            outputs: Some(
-                ProcessedOutputs::new(
-                    vec![Spanned::new(UnescapedString::from("build/**"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
-            ),
+            outputs: Some(outputs(&["build/**"])),
             inputs: Some(
                 ProcessedInputs::new_legacy(
                     vec![Spanned::new(UnescapedString::from("lib/**"))],
@@ -269,13 +252,7 @@ mod test {
                 )
                 .unwrap(),
             ),
-            env: Some(
-                ProcessedEnv::new(
-                    vec![Spanned::new(UnescapedString::from("PROD_ENV"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
-            ),
+            env: Some(env(&["PROD_ENV"])),
             output_logs: Some(Spanned::new(OutputLogsMode::Full)),
             interruptible: Some(Spanned::new(true)),
             depends_on: None,
@@ -308,6 +285,30 @@ mod test {
             experimental_ci: None,
             command: None,
         }
+    }
+
+    fn outputs(globs: &[&str]) -> ProcessedOutputs {
+        ProcessedOutputs {
+            globs: globs
+                .iter()
+                .map(|glob| {
+                    Glob::parse_output(Spanned::new(UnescapedString::from(glob.to_string())))
+                        .unwrap()
+                })
+                .collect(),
+            extends: false,
+        }
+    }
+
+    fn env(vars: &[&str]) -> ProcessedEnv {
+        ProcessedEnv {
+            vars: vars.iter().map(|var| EnvPattern::from(*var)).collect(),
+            extends: false,
+        }
+    }
+
+    fn dep(value: &str) -> Spanned<DependsOnEntry> {
+        DependsOnEntry::parse(Spanned::new(UnescapedString::from(value.to_string()))).unwrap()
     }
 
     #[test]
@@ -441,13 +442,7 @@ mod test {
     fn test_from_iter_combines_across_multiple_tasks() {
         let first = ProcessedTaskDefinition {
             cache: Some(Spanned::new(true)),
-            outputs: Some(
-                ProcessedOutputs::new(
-                    vec![Spanned::new(UnescapedString::from("dist/**"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
-            ),
+            outputs: Some(outputs(&["dist/**"])),
             ..Default::default()
         };
 
@@ -464,13 +459,7 @@ mod test {
         };
 
         let third = ProcessedTaskDefinition {
-            env: Some(
-                ProcessedEnv::new(
-                    vec![Spanned::new(UnescapedString::from("NODE_ENV"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
-            ),
+            env: Some(env(&["NODE_ENV"])),
             output_logs: Some(Spanned::new(OutputLogsMode::Full)),
             // Override cache from first task
             cache: Some(Spanned::new(false)),
@@ -516,42 +505,42 @@ mod test {
     // Reusable fixtures for array fields
     fn env_base() -> ProcessedEnv {
         ProcessedEnv {
-            vars: vec!["BASE_ENV".to_string()],
+            vars: vec![EnvPattern::from("BASE_ENV")],
             extends: false,
         }
     }
 
     fn env_override() -> ProcessedEnv {
         ProcessedEnv {
-            vars: vec!["OVERRIDE_ENV".to_string()],
+            vars: vec![EnvPattern::from("OVERRIDE_ENV")],
             extends: false,
         }
     }
 
     fn env_extending() -> ProcessedEnv {
         ProcessedEnv {
-            vars: vec!["OVERRIDE_ENV".to_string()],
+            vars: vec![EnvPattern::from("OVERRIDE_ENV")],
             extends: true,
         }
     }
 
     fn deps_base() -> ProcessedDependsOn {
         ProcessedDependsOn {
-            deps: vec![Spanned::new(UnescapedString::from("build"))],
+            deps: vec![dep("build")],
             extends: false,
         }
     }
 
     fn deps_test() -> ProcessedDependsOn {
         ProcessedDependsOn {
-            deps: vec![Spanned::new(UnescapedString::from("test"))],
+            deps: vec![dep("test")],
             extends: false,
         }
     }
 
     fn deps_extending() -> ProcessedDependsOn {
         ProcessedDependsOn {
-            deps: vec![Spanned::new(UnescapedString::from("test"))],
+            deps: vec![dep("test")],
             extends: true,
         }
     }
@@ -684,7 +673,10 @@ mod test {
         assert!(base.inputs.as_ref().unwrap().extends);
         assert_eq!(
             base.env.as_ref().unwrap().vars,
-            vec!["BASE_ENV".to_string(), "OVERRIDE_ENV".to_string()]
+            vec![
+                EnvPattern::from("BASE_ENV"),
+                EnvPattern::from("OVERRIDE_ENV")
+            ]
         );
         assert_eq!(base.depends_on.as_ref().unwrap().deps.len(), 2);
         assert_eq!(base.with.as_ref().unwrap().tasks.len(), 2);
@@ -692,10 +684,7 @@ mod test {
 
     fn inputs_extending_with_glob() -> ProcessedInputs {
         ProcessedInputs {
-            globs: vec![
-                ProcessedGlob::from_spanned_input(Spanned::new(UnescapedString::from("lib/**")))
-                    .unwrap(),
-            ],
+            globs: vec![Glob::parse_input(Spanned::new(UnescapedString::from("lib/**"))).unwrap()],
             legacy_startup: true,
             extends: true,
             ..Default::default()
@@ -738,8 +727,7 @@ mod test {
     fn test_extending_jit_only_inputs_does_not_add_default_files() {
         let mut inputs = ProcessedInputs {
             jit_globs: vec![
-                ProcessedGlob::from_spanned_input(Spanned::new(UnescapedString::from("gen/**")))
-                    .unwrap(),
+                Glob::parse_input(Spanned::new(UnescapedString::from("gen/**"))).unwrap(),
             ],
             structured_jit: true,
             ..Default::default()
@@ -793,11 +781,11 @@ mod test {
         // Final task replaces (no extends)
         let replacing = ProcessedTaskDefinition {
             depends_on: Some(ProcessedDependsOn {
-                deps: vec![Spanned::new(UnescapedString::from("lint"))],
+                deps: vec![dep("lint")],
                 extends: false, // This should replace, not extend
             }),
             env: Some(ProcessedEnv {
-                vars: vec!["FINAL_ENV".to_string()],
+                vars: vec![EnvPattern::from("FINAL_ENV")],
                 extends: false, // This should replace, not extend
             }),
             ..Default::default()
@@ -806,10 +794,7 @@ mod test {
         // Apply the chain of merges
         let result = ProcessedTaskDefinition::from_iter(vec![base, extending, replacing]);
 
-        assert_eq!(
-            result.depends_on.as_ref().unwrap().deps,
-            vec![Spanned::new(UnescapedString::from("lint"))]
-        );
+        assert_eq!(result.depends_on.as_ref().unwrap().deps, vec![dep("lint")]);
 
         // Verify the extends flags are now false
         assert!(!result.depends_on.as_ref().unwrap().extends);

@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach } from "@jest/globals";
 import fs from "fs-extra";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 import type { Project } from "@turbo/workspaces";
 
 /**

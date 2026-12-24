@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { existsSync } from "node:fs";
-import { getTurboRoot } from "@turbo/utils";
+import { getTurboRoot } from "@turbo/utils/get-turbo-root";
 import type { DryRun } from "@turbo/types";
 import { getComparison } from "./get-comparison";
 import { getTask } from "./get-task";

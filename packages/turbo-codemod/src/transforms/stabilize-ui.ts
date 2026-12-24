@@ -1,4 +1,4 @@
-import { resolveTurboConfigPath } from "@turbo/utils";
+import { resolveTurboConfigPath } from "@turbo/utils/get-turbo-configs";
 import type { RootSchema } from "@turbo/types";
 import type { Transformer, TransformerArgs } from "../types";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";

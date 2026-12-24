@@ -353,7 +353,7 @@ mod test {
     use test_case::test_case;
 
     use super::*;
-    use crate::tui::{event::StreamScope, search::SearchResults};
+    use crate::{event::StreamScope, search::SearchResults};
 
     fn search() -> &'static LayoutSections {
         static SEARCH: OnceLock<LayoutSections> = OnceLock::new();

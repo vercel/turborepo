@@ -177,7 +177,7 @@ mod test {
     use turbopath::AbsoluteSystemPathBuf;
 
     use super::*;
-    use crate::tui::{
+    use crate::{
         app::App,
         event::{CacheResult, Event, OutputLogs, TaskResult},
         preferences::PreferenceLoader,

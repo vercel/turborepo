@@ -27,11 +27,12 @@ use turborepo_repository::{
     repo_files::RepoFiles,
     toolchain::ToolchainId,
 };
-use turborepo_run_context::RepoContext;
+use turborepo_run_context::Workspace;
 use turborepo_run_summary::{ScmStatePrefetch, observability};
 use turborepo_scm::{GitState, LazyGitState, SCM};
 use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, TargetSelector, filter::ResolutionError,
+    parse_target_selectors,
 };
 use turborepo_secret::Credential;
 use turborepo_shim::TurboState;
@@ -86,29 +87,16 @@ struct RepoDiscovery {
     /// discovered execution scopes. Boxed so the discovery result stays out of
     /// the watcher coordinator's async future size.
     opts: Box<Opts>,
-    root_package_json: Option<package_json::PackageJson>,
-    pkg_dep_graph: Arc<PackageGraph>,
+    /// Boxed for the same reason as `opts`: the workspace owns the parsed
+    /// configuration and graph handles, and the discovery result stays out of
+    /// the watcher coordinator's async future size.
+    workspace: Box<Workspace>,
+    task_access_enabled: bool,
     lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    scm: SCM,
     scm_state_prefetch: Option<ScmStatePrefetch>,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     repo_index: PendingRepoIndex,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
-}
-
-/// Inputs that join package-graph discovery, SCM detection, and turbo.json
-/// loading into the repository context consumed by the rest of a run. Keeping
-/// the graph as a `PackageGraph` lets callers provide JavaScript and native
-/// contributor scopes without coupling this phase to a particular discovery
-/// implementation.
-struct RepoContextInput {
-    repo_root: AbsoluteSystemPathBuf,
-    color_config: ColorConfig,
-    version: &'static str,
-    scm: SCM,
-    pkg_dep_graph: Arc<PackageGraph>,
-    turbo_json_loader: UnifiedTurboJsonLoader,
-    root_turbo_json: TurboJson,
 }
 
 /// Preserve requested/inferred mode intent, but let graph construction veto
@@ -138,25 +126,15 @@ fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet
         .collect()
 }
 
-fn build_repo_context(input: RepoContextInput) -> Arc<RepoContext> {
-    Arc::new(RepoContext {
-        repo_root: input.repo_root,
-        color_config: input.color_config,
-        version: input.version,
-        scm: input.scm,
-        pkg_dep_graph: input.pkg_dep_graph,
-        turbo_json_loader: input.turbo_json_loader,
-        root_turbo_json: input.root_turbo_json,
-    })
-}
-
 struct ExecutionContextInput<'a> {
-    root_package_json: Option<package_json::PackageJson>,
     pkg_dep_graph: Arc<PackageGraph>,
     lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
     scm: &'a SCM,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
+    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    root_turbo_json: &'a TurboJson,
+    task_access_enabled: bool,
     async_cache: AsyncCache,
     scm_state: LazyGitState,
     probe_env: &'a turborepo_repository::toolchain::ProbeEnv,
@@ -164,8 +142,6 @@ struct ExecutionContextInput<'a> {
 
 struct BuiltExecutionContext {
     pkg_dep_graph: Arc<PackageGraph>,
-    turbo_json_loader: UnifiedTurboJsonLoader,
-    root_turbo_json: TurboJson,
     task_access: TaskAccess,
     env_at_execution_start: EnvironmentVariableMap,
     filtered_pkgs: HashSet<PackageName>,
@@ -180,6 +156,7 @@ struct EngineSettlementInput<'a> {
     root_turbo_json: &'a TurboJson,
     env_at_execution_start: &'a EnvironmentVariableMap,
     package_resolution_opts: &'a Opts,
+    package_resolution_selectors: &'a [TargetSelector],
     scm: &'a SCM,
     use_task_level_affected: bool,
     has_task_level_affected_package_scope: bool,
@@ -402,7 +379,7 @@ struct BuiltRunServices {
 }
 
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
-use turborepo_repository::repository_loader::RepositoryLoader;
+use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_task_access::TaskAccess;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
@@ -485,6 +462,8 @@ pub struct RunBuilder {
     /// global hashing, and change detection.
     repo_files: RepoFiles,
     root_config: Option<RootConfig>,
+    /// The `--filter` selectors, parsed once at construction.
+    filter_selectors: Arc<[TargetSelector]>,
 }
 
 impl RunBuilder {
@@ -513,6 +492,10 @@ impl RunBuilder {
         } = input;
 
         let api_auth = opts.api_auth.clone();
+        let filter_selectors: Arc<[TargetSelector]> =
+            parse_target_selectors(&opts.scope_opts.filter_patterns)
+                .map_err(ResolutionError::from)?
+                .into();
 
         Ok(Self {
             processes,
@@ -537,6 +520,7 @@ impl RunBuilder {
             affected_tests: None,
             repo_files: RepoFiles::new(),
             root_config,
+            filter_selectors,
         })
     }
 
@@ -623,10 +607,12 @@ impl RunBuilder {
         let scope = &self.opts.scope_opts;
         let flags = &self.opts.future_flags;
         (flags.filter_using_tasks
-            && (!scope.filter_patterns.is_empty() || scope.affected_range.is_some()))
+            && (!self.filter_selectors.is_empty() || scope.affected_range.is_some()))
             || (flags.affected_using_task_inputs && scope.affected_range.is_some())
-            || Self::parse_filter_selectors(&scope.filter_patterns)
-                .is_none_or(|selectors| selectors.iter().any(|selector| selector.tag.is_some()))
+            || self
+                .filter_selectors
+                .iter()
+                .any(|selector| selector.tag.is_some())
     }
 
     pub fn do_not_validate_engine(mut self) -> Self {
@@ -692,11 +678,9 @@ impl RunBuilder {
     fn untracked_scoping_candidate(&self) -> bool {
         !self.opts.run_opts.single_package
             && self
-                .opts
-                .scope_opts
-                .filter_patterns
+                .filter_selectors
                 .iter()
-                .any(|pattern| !pattern.starts_with('!'))
+                .any(|selector| !selector.exclude)
             && self.opts.scope_opts.affected_range.is_none()
             && self.opts.scope_opts.pkg_inference_root.is_none()
             && self
@@ -787,19 +771,6 @@ impl RunBuilder {
         Some(prefixes)
     }
 
-    /// Parse the run's filter patterns for the lazy-loading decision.
-    ///
-    /// `None` means a pattern did not parse: the run then conservatively
-    /// requires a complete graph (scope resolution surfaces the actual parse
-    /// error either way, so nothing is bypassed).
-    fn parse_filter_selectors(patterns: &[String]) -> Option<Vec<TargetSelector>> {
-        patterns
-            .iter()
-            .map(|pattern| pattern.parse::<TargetSelector>())
-            .collect::<Result<_, _>>()
-            .ok()
-    }
-
     /// Whether this run must narrow against a complete graph snapshot rather
     /// than an inventory graph.
     ///
@@ -821,12 +792,9 @@ impl RunBuilder {
     /// flag semantic, with no per-toolchain knowledge here.
     fn requires_complete_graph_snapshot(
         &self,
-        selectors: Option<&[TargetSelector]>,
+        selectors: &[TargetSelector],
         micro_frontend_configs: Option<&MicrofrontendsConfigs>,
     ) -> bool {
-        let Some(selectors) = selectors else {
-            return true;
-        };
         self.opts.scope_opts.affected_range.is_some()
             || self.changed_files_for_watch.is_some()
             || self.add_all_tasks
@@ -857,6 +825,7 @@ impl RunBuilder {
     pub(crate) fn calculate_filtered_packages(
         repo_root: &AbsoluteSystemPath,
         opts: &Opts,
+        selectors: &[TargetSelector],
         pkg_dep_graph: &PackageGraph,
         scm: &SCM,
         root_turbo_json: &TurboJson,
@@ -873,6 +842,7 @@ impl RunBuilder {
         Self::calculate_filtered_packages_with_change_detector(
             repo_root,
             opts,
+            selectors,
             pkg_dep_graph,
             change_detector,
             root_turbo_json,
@@ -882,12 +852,14 @@ impl RunBuilder {
     pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetector>(
         repo_root: &AbsoluteSystemPath,
         opts: &Opts,
+        selectors: &[TargetSelector],
         pkg_dep_graph: &PackageGraph,
         change_detector: D,
         root_turbo_json: &TurboJson,
     ) -> Result<FilteredPackages, Error> {
         let (mut filtered_pkgs, filter_mode) = scope::resolve_packages_with_change_detector(
             &opts.scope_opts,
+            selectors,
             repo_root,
             pkg_dep_graph,
             change_detector,
@@ -996,19 +968,28 @@ impl RunBuilder {
         let scope_opts = &self.opts.scope_opts;
         let affected = scope_opts
             .affected_range
-            .iter()
-            .map(|(from_ref, to_ref)| (from_ref.clone(), to_ref.clone(), true, true));
-        let filters = scope_opts.get_filters().iter().filter_map(|pattern| {
-            let range = pattern.parse::<TargetSelector>().ok()?.git_range?;
+            .as_ref()
+            .map(|(from_ref, to_ref)| {
+                let range = GitRange::affected(from_ref.as_deref(), to_ref.as_deref());
+                (
+                    range.from_ref,
+                    range.to_ref,
+                    range.include_uncommitted,
+                    range.merge_base,
+                )
+            });
+        let filters = self.filter_selectors.iter().filter_map(|selector| {
+            let range = selector.git_range.as_ref()?;
             Some((
-                range.from_ref,
-                range.to_ref,
+                range.from_ref.clone(),
+                range.to_ref.clone(),
                 range.include_uncommitted,
                 range.merge_base,
             ))
         });
         let requested = self.change_prefetch.iter().cloned();
         affected
+            .into_iter()
             .chain(filters)
             .map(
                 |(from_commit, to_commit, include_uncommitted, merge_base)| {
@@ -1154,10 +1135,8 @@ impl RunBuilder {
             RepositoryLoader::new(&self.opts.future_flags).with_probe_env(probe_env.clone());
         // Revalidate at the CLI/config boundary; shim inference is a separate
         // process-scoped observation. Reuse this decision for graph construction.
-        let (root_package_json, contributor_plan) = graph_features
-            .observe_root(&self.repo_root)?
-            .into_graph_parts()
-            .map_err(turborepo_repository::package_graph::Error::from)?;
+        let root_observation = graph_features.observe_root(&self.repo_root)?;
+        let root_package_json = root_observation.root_package_json().cloned();
         let run_telemetry = GenericEventBuilder::new().with_parent(telemetry);
         let repo_telemetry =
             RepoEventBuilder::new(&self.repo_root.to_string()).with_parent(telemetry);
@@ -1209,37 +1188,31 @@ impl RunBuilder {
             self.shared_pkg_graph.clone()
         };
         let mut lazy_plan = None;
-        let pkg_dep_graph: Arc<PackageGraph> = match shared_pkg_graph {
+        let mut pkg_dep_graph: Arc<PackageGraph> = match shared_pkg_graph {
             Some(graph) => {
                 tracing::debug!("reusing package graph from previous run");
                 graph
             }
             None => {
-                let builder =
-                    PackageGraph::builder_optional(&self.repo_root, root_package_json.clone())
-                        .with_repo_files(self.repo_files.clone())
-                        .with_single_package_mode(self.opts.run_opts.single_package)
-                        .with_allow_no_package_manager(
-                            self.opts.repo_opts.allow_no_package_manager,
-                        );
-                let builder = if self.skip_external_dependencies {
-                    builder.without_external_dependencies()
-                } else {
-                    builder
-                };
-                let builder = graph_features.configure_with_plan(builder, &contributor_plan);
                 // A task run at the repository root with no package selection
                 // selects every package, so its first settlement pass loads
                 // every native owner: start their toolchain subprocesses now
                 // so they overlap inventory construction.
                 let loads_every_owner = !self.opts.run_opts.tasks.is_empty()
-                    && self.opts.scope_opts.filter_patterns.is_empty()
+                    && self.filter_selectors.is_empty()
                     && self.opts.scope_opts.affected_range.is_none()
                     && self.opts.scope_opts.pkg_inference_root.is_none();
-                let builder = builder.with_contributor_prefetch(loads_every_owner);
+                let mut options = LoadOptions::new()
+                    .with_repo_files(self.repo_files.clone())
+                    .with_single_package_mode(self.opts.run_opts.single_package)
+                    .with_allow_no_package_manager(self.opts.repo_opts.allow_no_package_manager)
+                    .with_contributor_prefetch(loads_every_owner);
+                if self.skip_external_dependencies {
+                    options = options.without_external_dependencies();
+                }
 
-                let graph = builder
-                    .build_lazy()
+                let graph = graph_features
+                    .load_lazy(root_observation, options)
                     .instrument(tracing::info_span!("pkg_dep_graph_build"))
                     .await;
 
@@ -1317,37 +1290,6 @@ impl RunBuilder {
             }
         };
 
-        let repo_index = PendingRepoIndex::new(repo_index_task);
-
-        Ok(RepoDiscovery {
-            run_telemetry,
-            opts: Box::new(self.opts.clone().with_single_package(is_single_package)),
-            root_package_json,
-            pkg_dep_graph,
-            lazy_plan,
-            scm,
-            scm_state_prefetch,
-            micro_frontend_configs,
-            repo_index,
-            untracked_scan_scope_tx,
-        })
-    }
-
-    async fn build_execution_context(
-        &self,
-        input: ExecutionContextInput<'_>,
-    ) -> Result<BuiltExecutionContext, Error> {
-        let ExecutionContextInput {
-            root_package_json,
-            mut pkg_dep_graph,
-            mut lazy_plan,
-            scm,
-            micro_frontend_configs,
-            untracked_scan_scope_tx,
-            async_cache,
-            scm_state,
-            probe_env,
-        } = input;
         // Graph-dependent queries (dependency/dependent expansion, git
         // ranges), affectedness, watch reruns, whole-graph engines, and the
         // no-turbo-json inference loader cannot narrow against an inventory:
@@ -1356,10 +1298,9 @@ impl RunBuilder {
         // turbo.json loader is constructed: the no-turbo-json loader infers
         // the repository's task set from every scope's native catalogue, and
         // an inventory scope would capture an empty (guessed) catalogue.
-        let selectors = Self::parse_filter_selectors(&self.opts.scope_opts.filter_patterns);
         if let Some(plan) = lazy_plan.as_mut()
             && self.requires_complete_graph_snapshot(
-                selectors.as_deref(),
+                &self.filter_selectors,
                 micro_frontend_configs.as_ref(),
             )
         {
@@ -1373,10 +1314,9 @@ impl RunBuilder {
         let (turbo_json_loader, task_access_enabled) = self.build_turbo_json_loader(
             &pkg_dep_graph,
             root_package_json.is_some(),
-            self.opts.run_opts.single_package,
+            is_single_package,
             &micro_frontend_configs,
         )?;
-
         let root_turbo_json = {
             let _span = tracing::info_span!("root_turbo_json_load").entered();
             turbo_json_loader
@@ -1384,6 +1324,49 @@ impl RunBuilder {
                 .map_err(turborepo_config::Error::from)?
                 .clone()
         };
+
+        let workspace = Box::new(Workspace {
+            repo_root: self.repo_root.clone(),
+            color_config: self.color_config,
+            version: self.version,
+            scm,
+            pkg_dep_graph,
+            turbo_json_loader,
+            root_turbo_json,
+        });
+
+        let repo_index = PendingRepoIndex::new(repo_index_task);
+
+        Ok(RepoDiscovery {
+            run_telemetry,
+            opts: Box::new(self.opts.clone().with_single_package(is_single_package)),
+            workspace,
+            task_access_enabled,
+            lazy_plan,
+            scm_state_prefetch,
+            micro_frontend_configs,
+            repo_index,
+            untracked_scan_scope_tx,
+        })
+    }
+
+    async fn build_execution_context(
+        &self,
+        input: ExecutionContextInput<'_>,
+    ) -> Result<BuiltExecutionContext, Error> {
+        let ExecutionContextInput {
+            pkg_dep_graph,
+            lazy_plan,
+            scm,
+            micro_frontend_configs,
+            untracked_scan_scope_tx,
+            turbo_json_loader,
+            root_turbo_json,
+            task_access_enabled,
+            async_cache,
+            scm_state,
+            probe_env,
+        } = input;
 
         let mut env_at_execution_start = {
             let _span = tracing::info_span!("env_infer").entered();
@@ -1397,18 +1380,12 @@ impl RunBuilder {
         // When filterUsingTasks is active, --affected is handled by the
         // same task-level filter rather than a separate codepath.
         let has_tag_filter = self
-            .opts
-            .scope_opts
-            .filter_patterns
-            .iter()
-            .map(|pattern| pattern.parse::<turborepo_scope::TargetSelector>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ResolutionError::from)?
+            .filter_selectors
             .iter()
             .any(|selector| selector.tag.is_some());
         let use_task_level_filter = has_tag_filter
             || (self.opts.future_flags.filter_using_tasks
-                && (!self.opts.scope_opts.filter_patterns.is_empty()
+                && (!self.filter_selectors.is_empty()
                     || self.opts.scope_opts.affected_range.is_some()));
 
         let use_task_level_affected = !use_task_level_filter
@@ -1416,7 +1393,7 @@ impl RunBuilder {
             && self.opts.future_flags.affected_using_task_inputs;
 
         let has_task_level_affected_package_scope = use_task_level_affected
-            && (!self.opts.scope_opts.filter_patterns.is_empty()
+            && (!self.filter_selectors.is_empty()
                 || self.opts.scope_opts.pkg_inference_root.is_some());
 
         // Task-level affectedness replaces package-level affectedness. Resolve
@@ -1429,12 +1406,25 @@ impl RunBuilder {
                 // Task tags cannot be resolved until definitions are loaded.
                 // Enumerate all namespaces (including lazy native owners), then
                 // apply the original selectors to the settled task graph.
-                opts.scope_opts.filter_patterns = vec!["*".to_string()];
                 opts.scope_opts.pkg_inference_root = None;
             }
             opts
         });
+        let package_scope_selectors = (use_task_level_affected || has_tag_filter).then(|| {
+            if has_tag_filter {
+                vec![TargetSelector {
+                    name_pattern: "*".to_string(),
+                    raw: "*".to_string(),
+                    ..Default::default()
+                }]
+            } else {
+                self.filter_selectors.to_vec()
+            }
+        });
         let package_resolution_opts = package_scope_opts.as_ref().unwrap_or(&self.opts);
+        let package_resolution_selectors = package_scope_selectors
+            .as_deref()
+            .unwrap_or(self.filter_selectors.as_ref());
 
         // Resolution knowledge is complete at package-graph construction, so
         // scope filtering can read lockfile-affected packages without joining
@@ -1468,10 +1458,11 @@ impl RunBuilder {
             .settle_engine(EngineSettlementInput {
                 pkg_dep_graph,
                 lazy_plan,
-                turbo_json_loader: &turbo_json_loader,
-                root_turbo_json: &root_turbo_json,
+                turbo_json_loader,
+                root_turbo_json,
                 env_at_execution_start: &env_at_execution_start,
                 package_resolution_opts,
+                package_resolution_selectors,
                 scm,
                 use_task_level_affected,
                 has_task_level_affected_package_scope,
@@ -1485,11 +1476,11 @@ impl RunBuilder {
                 use_task_level_affected,
                 needs_all_packages,
             },
-            &root_turbo_json,
-            &turbo_json_loader,
+            root_turbo_json,
+            turbo_json_loader,
             scm,
         )?;
-        self.finalize_engine(&settled, &root_turbo_json, scm, untracked_scan_scope_tx)?;
+        self.finalize_engine(&settled, root_turbo_json, scm, untracked_scan_scope_tx)?;
         let SettledEngine {
             pkg_dep_graph,
             mut engine,
@@ -1521,8 +1512,6 @@ impl RunBuilder {
 
         Ok(BuiltExecutionContext {
             pkg_dep_graph,
-            turbo_json_loader,
-            root_turbo_json,
             task_access,
             env_at_execution_start,
             filtered_pkgs: filtered_pkgs.keys().cloned().collect(),
@@ -1643,6 +1632,7 @@ impl RunBuilder {
             root_turbo_json,
             env_at_execution_start,
             package_resolution_opts,
+            package_resolution_selectors,
             scm,
             use_task_level_affected,
             has_task_level_affected_package_scope,
@@ -1677,6 +1667,7 @@ impl RunBuilder {
                 Self::calculate_filtered_packages(
                     &self.repo_root,
                     package_resolution_opts,
+                    package_resolution_selectors,
                     &pkg_dep_graph,
                     scm,
                     root_turbo_json,
@@ -1983,15 +1974,7 @@ impl RunBuilder {
                     )
                 });
             let excluded_entrypoints = HashSet::new();
-            let selectors: Vec<turborepo_scope::TargetSelector> = self
-                .opts
-                .scope_opts
-                .filter_patterns
-                .iter()
-                .map(|p| p.parse())
-                .collect::<Result<_, _>>()
-                .map_err(ResolutionError::from)?;
-
+            let selectors = self.filter_selectors.as_ref();
             let has_tag_filter = selectors.iter().any(|selector| selector.tag.is_some());
             let mut package_selections = HashMap::new();
             if has_tag_filter && !self.opts.future_flags.filter_using_tasks {
@@ -2000,13 +1983,8 @@ impl RunBuilder {
                 for selector in selectors.iter().filter(|selector| selector.tag.is_none()) {
                     let mut opts = self.opts.clone();
                     opts.scope_opts.affected_range = None;
-                    opts.scope_opts.filter_patterns = vec![
-                        selector
-                            .raw
-                            .strip_prefix('!')
-                            .unwrap_or(&selector.raw)
-                            .to_string(),
-                    ];
+                    let mut package_selector = selector.clone();
+                    package_selector.exclude = false;
                     let detector = scope::change_detector(
                         &opts.scope_opts,
                         &self.repo_root,
@@ -2017,6 +1995,7 @@ impl RunBuilder {
                     )?;
                     let (packages, _) = scope::resolve_packages_with_change_detector(
                         &opts.scope_opts,
+                        &[package_selector],
                         &self.repo_root,
                         &pkg_dep_graph,
                         detector,
@@ -2042,11 +2021,11 @@ impl RunBuilder {
                     } else {
                         // Adding a tag must not opt --affected into task-input semantics.
                         let mut opts = self.opts.clone();
-                        opts.scope_opts.filter_patterns.clear();
                         opts.scope_opts.pkg_inference_root = None;
                         let (packages, _, _) = Self::calculate_filtered_packages(
                             &self.repo_root,
                             &opts,
+                            &[],
                             &pkg_dep_graph,
                             scm,
                             root_turbo_json,
@@ -2080,7 +2059,7 @@ impl RunBuilder {
             let package_tasks = requested_package_tasks(&pkg_dep_graph, &self.opts.run_opts.tasks);
             engine = turborepo_task_filter::filter_engine_to_tasks_with_context(
                 engine,
-                &selectors,
+                selectors,
                 turborepo_task_filter::TaskFilterConstraints {
                     affected: affected_constraint.as_ref(),
                     always_include: &package_tasks,
@@ -2372,10 +2351,9 @@ impl RunBuilder {
         let RepoDiscovery {
             run_telemetry,
             opts,
-            root_package_json,
-            pkg_dep_graph,
+            workspace,
+            task_access_enabled,
             lazy_plan,
-            scm,
             scm_state_prefetch,
             micro_frontend_configs,
             repo_index,
@@ -2388,6 +2366,15 @@ impl RunBuilder {
         // loader, scope/engine construction, and the final run/summary options
         // align. Lazy loading preserves scope identities.
         self.opts = *opts;
+        let Workspace {
+            repo_root,
+            color_config,
+            version,
+            scm,
+            pkg_dep_graph,
+            turbo_json_loader,
+            root_turbo_json,
+        } = *workspace;
 
         // SCM-independent work runs while the background scm_task continues.
         // The await is deferred until just before the first SCM consumer,
@@ -2437,7 +2424,7 @@ impl RunBuilder {
         let capture_scm_state = !self.skip_repo_index_and_scm_state && self.will_execute_tasks();
         let scm_state_task = capture_scm_state.then(|| {
             let scm = scm.clone();
-            let repo_root = self.repo_root.clone();
+            let repo_root = repo_root.clone();
             tokio::task::spawn_blocking(move || {
                 let _span = tracing::info_span!("capture_scm_sha").entered();
                 scm.get_current_sha(&repo_root).ok()
@@ -2448,7 +2435,7 @@ impl RunBuilder {
             let _span = tracing::info_span!("async_cache_new").entered();
             AsyncCache::new(
                 &self.opts.cache_opts,
-                &self.repo_root,
+                &repo_root,
                 api_client.clone(),
                 self.api_auth.clone(),
                 analytics_sender,
@@ -2467,8 +2454,6 @@ impl RunBuilder {
 
         let BuiltExecutionContext {
             pkg_dep_graph,
-            turbo_json_loader,
-            root_turbo_json,
             task_access,
             env_at_execution_start,
             filtered_pkgs,
@@ -2476,12 +2461,14 @@ impl RunBuilder {
             micro_frontend_configs,
         } = self
             .build_execution_context(ExecutionContextInput {
-                root_package_json,
                 pkg_dep_graph,
                 lazy_plan,
                 scm: &scm,
                 micro_frontend_configs,
                 untracked_scan_scope_tx,
+                turbo_json_loader: &turbo_json_loader,
+                root_turbo_json: &root_turbo_json,
+                task_access_enabled,
                 async_cache: async_cache.clone(),
                 scm_state: scm_state.clone(),
                 probe_env: &probe_env,
@@ -2505,10 +2492,10 @@ impl RunBuilder {
             })
             .await?;
 
-        let repo = build_repo_context(RepoContextInput {
-            repo_root: self.repo_root,
-            color_config: self.color_config,
-            version: self.version,
+        let workspace = Arc::new(Workspace {
+            repo_root,
+            color_config,
+            version,
             scm,
             pkg_dep_graph,
             turbo_json_loader,
@@ -2517,11 +2504,12 @@ impl RunBuilder {
 
         Ok((
             Run {
-                repo,
+                workspace,
                 repo_files: self.repo_files.clone(),
                 execution: ExecutionContext {
                     start_at,
                     opts: Arc::new(self.opts),
+                    filter_selectors: self.filter_selectors.clone(),
                     env_at_execution_start,
                     managed_environment: self.managed_environment,
                     filtered_pkgs,
@@ -3256,6 +3244,10 @@ mod origins_match_tests {
     use super::*;
     use crate::opts::{Ambient, RunInvocation};
 
+    fn parsed<S: AsRef<str>>(patterns: &[S]) -> Vec<TargetSelector> {
+        parse_target_selectors(patterns).unwrap()
+    }
+
     struct MockDiscovery;
 
     impl PackageDiscovery for MockDiscovery {
@@ -3440,14 +3432,37 @@ mod origins_match_tests {
 
         assert!(builder.opts.run_opts.single_package);
         assert!(!discovery.opts.run_opts.single_package);
-        assert!(discovery.pkg_dep_graph.package_scope_directories().count() > 1);
+        assert_eq!(discovery.workspace.repo_root(), repo_root.as_ref());
+        assert_eq!(discovery.workspace.version(), "test");
+        assert!(
+            discovery
+                .workspace
+                .root_turbo_json()
+                .tasks
+                .contains_key(&TaskName::from("build"))
+        );
+        assert!(
+            discovery
+                .workspace
+                .turbo_json_loader
+                .load(&PackageName::Root)
+                .is_ok()
+        );
+        assert!(
+            discovery
+                .workspace
+                .pkg_dep_graph
+                .package_scope_directories()
+                .count()
+                > 1
+        );
     }
 
-    fn injected_repo_context(
+    fn injected_workspace(
         repo_root: &AbsoluteSystemPath,
         pkg_dep_graph: Arc<PackageGraph>,
-    ) -> Arc<RepoContext> {
-        build_repo_context(RepoContextInput {
+    ) -> Arc<Workspace> {
+        Arc::new(Workspace {
             repo_root: repo_root.to_owned(),
             color_config: ColorConfig::new(true),
             version: "test",
@@ -3462,7 +3477,7 @@ mod origins_match_tests {
     }
 
     #[test]
-    fn repo_context_accepts_injected_javascript_package_graph_and_services() {
+    fn workspace_accepts_injected_javascript_package_graph_and_services() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = Arc::new(package_graph_with_dependencies(
@@ -3470,7 +3485,7 @@ mod origins_match_tests {
             &[("web", "shared")],
         ));
 
-        let context = injected_repo_context(&repo_root, graph);
+        let context = injected_workspace(&repo_root, graph);
 
         assert_eq!(context.repo_root(), repo_root.as_ref());
         assert_eq!(context.version(), "test");
@@ -3573,6 +3588,7 @@ mod origins_match_tests {
             let (packages, _, _) = RunBuilder::calculate_filtered_packages(
                 &repo_root,
                 &builder.opts,
+                &builder.filter_selectors,
                 &graph,
                 &scm,
                 &TurboJson::default(),
@@ -3594,11 +3610,11 @@ mod origins_match_tests {
     }
 
     #[tokio::test]
-    async fn repo_context_accepts_injected_mixed_toolchain_package_graph() {
+    async fn workspace_accepts_injected_mixed_toolchain_package_graph() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let package_graph = mixed_graph(&repo_root, "web").await;
-        let context = injected_repo_context(&repo_root, package_graph);
+        let context = injected_workspace(&repo_root, package_graph);
 
         for package in ["web", "rust-app", "go-app", "python-app"] {
             assert!(
@@ -3666,6 +3682,32 @@ mod origins_match_tests {
         .unwrap()
     }
 
+    #[test]
+    fn run_builder_rejects_invalid_filter_selector() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        let Err(error) = RunBuilder::new(
+            crate::RunBuilderInput {
+                repo_root: repo_root.clone(),
+                color_config: ColorConfig::new(true),
+                opts: affected_opts(&repo_root, &["tag:"]),
+                version: "test",
+                managed_environment: None,
+                root_config: None,
+            },
+            None,
+        ) else {
+            panic!("invalid selector must be rejected at construction");
+        };
+
+        assert!(matches!(
+            error,
+            Error::Scope(ResolutionError::InvalidSelector(
+                turborepo_scope::InvalidSelectorError::EmptyTag
+            ))
+        ));
+    }
+
     fn task_engine(
         definitions: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
@@ -3715,6 +3757,7 @@ mod origins_match_tests {
         let (packages, mode, _) = RunBuilder::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
+            &[],
             &graph,
             FixedPackageChanges {
                 calls: calls.clone(),
@@ -3735,11 +3778,13 @@ mod origins_match_tests {
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
         let opts = affected_opts(&repo_root, &["app"]);
+        let selectors = parsed(opts.scope_opts.get_filters());
         let calls = Arc::new(Mutex::new(Vec::new()));
 
         let (packages, mode, _) = RunBuilder::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
+            &selectors,
             &graph,
             FixedPackageChanges {
                 calls: calls.clone(),
@@ -3770,10 +3815,12 @@ mod origins_match_tests {
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["api".to_string()];
+        let selectors = parsed(opts.scope_opts.get_filters());
 
         let error = RunBuilder::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
+            &selectors,
             &graph,
             FixedPackageChanges {
                 calls: Arc::new(Mutex::new(Vec::new())),
@@ -3810,10 +3857,12 @@ mod origins_match_tests {
         )
         .unwrap();
         opts.scope_opts.filter_patterns = vec!["py-app".to_string()];
+        let selectors = parsed(opts.scope_opts.get_filters());
 
         let error = RunBuilder::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
+            &selectors,
             &graph,
             FixedPackageChanges {
                 calls: Arc::new(Mutex::new(Vec::new())),
@@ -4235,11 +4284,7 @@ mod lazy_selector_tests {
     use super::selectors_require_complete_graph;
 
     fn selectors(patterns: &[&str]) -> Vec<TargetSelector> {
-        patterns
-            .iter()
-            .map(|pattern| pattern.parse::<TargetSelector>())
-            .collect::<Result<_, _>>()
-            .unwrap()
+        turborepo_scope::parse_target_selectors(patterns).unwrap()
     }
 
     #[test]

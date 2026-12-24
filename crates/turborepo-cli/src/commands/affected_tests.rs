@@ -9,7 +9,7 @@ use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
 use turborepo_task_id::TaskId;
-use turborepo_trace::{CargoTests, Packages, Repo};
+use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo};
 
 pub(crate) struct CargoAffectedTests;
 
@@ -74,7 +74,7 @@ impl AffectedTests for CargoAffectedTests {
                 Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
                     "affected tests: {} runs the tests of {} of {} crates",
                     task.id,
-                    selected.len(),
+                    selected.packages.len(),
                     crates.len()
                 )),
                 Narrowed::Skip => note(format!(
@@ -101,10 +101,8 @@ fn is_cargo_workspace_test(argv: &[String]) -> bool {
 
 /// Cargo applies `--test` to every package in one invocation. Keep the
 /// per-package names for CI even when the workspace needs a full crate.
-fn narrow_cargo_test(
-    crates: &BTreeSet<String>,
-    selected: &BTreeMap<String, CargoTests>,
-) -> Narrowed {
+fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> Narrowed {
+    let selected = &selection.packages;
     if selected.is_empty() {
         return Narrowed::Skip;
     }
@@ -113,6 +111,11 @@ fn narrow_cargo_test(
         .filter(|name| !selected.contains_key(*name))
         .flat_map(|name| ["--exclude".to_owned(), name.clone()])
         .collect();
+    if !args.is_empty() {
+        for feature in &selection.features {
+            args.push(format!("--features={feature}"));
+        }
+    }
     let mut binaries = BTreeMap::new();
     for (package, tests) in selected {
         if let CargoTests::Integration(names) = tests {
@@ -158,18 +161,23 @@ mod tests {
         }
     }
 
-    fn packages(names: &[&str]) -> BTreeMap<String, CargoTests> {
-        names
-            .iter()
-            .map(|name| ((*name).to_owned(), CargoTests::Package))
-            .collect()
+    fn packages(names: &[&str]) -> CargoSelection {
+        CargoSelection {
+            packages: names
+                .iter()
+                .map(|name| ((*name).to_owned(), CargoTests::Package))
+                .collect(),
+            features: BTreeSet::new(),
+        }
     }
 
     #[test]
     fn only_integration_targets_can_share_test_filters() {
         let crates = set(&["a", "b"]);
         let mut selected = packages(&["b"]);
-        selected.insert("a".into(), CargoTests::Integration(set(&["smoke"])));
+        selected
+            .packages
+            .insert("a".into(), CargoTests::Integration(set(&["smoke"])));
         assert_eq!(
             narrow_cargo_test(&crates, &selected),
             Narrowed::Cargo {
@@ -177,7 +185,7 @@ mod tests {
                 binaries: BTreeMap::from([("a".into(), argv("smoke"))]),
             }
         );
-        selected.insert(
+        selected.packages.insert(
             "b".into(),
             CargoTests::Integration(set(&["smoke", "other"])),
         );
@@ -210,6 +218,9 @@ mod tests {
     #[test]
     fn a_task_without_a_selected_crate_does_not_run() {
         let crates = set(&["a", "b"]);
-        assert_eq!(narrow_cargo_test(&crates, &BTreeMap::new()), Narrowed::Skip);
+        assert_eq!(
+            narrow_cargo_test(&crates, &CargoSelection::default()),
+            Narrowed::Skip
+        );
     }
 }
