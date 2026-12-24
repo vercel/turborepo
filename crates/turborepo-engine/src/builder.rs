@@ -577,7 +577,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 )));
             }
 
-            let mut task_definition = self.task_definition(
+            let mut task_definition = self.task_definition_cached(
                 turbo_json_loader,
                 &task_id,
                 &task_id.as_non_workspace_task_name(),
