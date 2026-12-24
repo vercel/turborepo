@@ -25,7 +25,7 @@ use turborepo_repository::{
     },
 };
 use turborepo_scope::{
-    GitChangeDetector,
+    GitChangeDetector, GitRange,
     filter::{FilterResolver, PackageInference, ResolutionError},
 };
 
@@ -157,14 +157,10 @@ struct HeadChanges(Vec<&'static str>);
 impl GitChangeDetector for HeadChanges {
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        _to_ref: Option<&str>,
-        _include_uncommitted: bool,
-        _allow_unknown_objects: bool,
-        _merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
         assert_eq!(
-            from_ref,
+            range.from_ref.as_deref(),
             Some("HEAD"),
             "the affected range must reach the change detector"
         );

@@ -16,7 +16,7 @@ use turborepo_repository::{
     },
 };
 use turborepo_scope::{
-    GitChangeDetector,
+    GitChangeDetector, GitRange,
     filter::{FilterResolver, ResolutionError},
 };
 
@@ -86,13 +86,9 @@ struct ChangedCrate(&'static str);
 impl GitChangeDetector for ChangedCrate {
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        _to_ref: Option<&str>,
-        _include_uncommitted: bool,
-        _allow_unknown_objects: bool,
-        _merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        assert_eq!(from_ref, Some("HEAD"));
+        assert_eq!(range.from_ref.as_deref(), Some("HEAD"));
         Ok(HashMap::from([(
             PackageName::from(self.0),
             PackageInclusionReason::IncludedByFilter {

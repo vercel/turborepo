@@ -228,13 +228,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         let mode = self.classify_filter_mode(&selectors, affected);
 
         let affected_selector = affected.as_ref().map(|(from_ref, to_ref)| TargetSelector {
-            git_range: Some(GitRange {
-                from_ref: from_ref.clone(),
-                to_ref: to_ref.clone(),
-                include_uncommitted: true,
-                allow_unknown_objects: true,
-                merge_base: true,
-            }),
+            git_range: Some(GitRange::affected(from_ref.as_deref(), to_ref.as_deref())),
             include_dependents: true,
             ..Default::default()
         });
@@ -802,13 +796,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         &self,
         git_range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.change_detector.changed_packages(
-            git_range.from_ref.as_deref(),
-            git_range.to_ref.as_deref(),
-            git_range.include_uncommitted,
-            git_range.allow_unknown_objects,
-            git_range.merge_base,
-        )
+        self.change_detector.changed_packages(git_range)
     }
 
     fn all_packages(&self) -> HashSet<PackageName> {
@@ -1623,15 +1611,14 @@ mod test {
     impl<'a> GitChangeDetector for TestChangeDetector<'a> {
         fn changed_packages(
             &self,
-            from: Option<&str>,
-            to: Option<&str>,
-            _include_uncommitted: bool,
-            _allow_unknown_objects: bool,
-            _merge_base: bool,
+            range: &GitRange,
         ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
             Ok(self
                 .0
-                .get(&(from.expect("expected base branch"), to))
+                .get(&(
+                    range.from_ref.as_deref().expect("expected base branch"),
+                    range.to_ref.as_deref(),
+                ))
                 .map(|h| h.to_owned())
                 .expect("unsupported range"))
         }
@@ -2221,21 +2208,11 @@ mod test {
         impl GitChangeDetector for CountingChangeDetector {
             fn changed_packages(
                 &self,
-                from_ref: Option<&str>,
-                to_ref: Option<&str>,
-                include_uncommitted: bool,
-                allow_unknown_objects: bool,
-                merge_base: bool,
+                range: &GitRange,
             ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
                 self.calls.set(self.calls.get() + 1);
                 TestChangeDetector::new(&[("main", None, &["rust-pkg", "unrelated"])])
-                    .changed_packages(
-                        from_ref,
-                        to_ref,
-                        include_uncommitted,
-                        allow_unknown_objects,
-                        merge_base,
-                    )
+                    .changed_packages(range)
             }
         }
 

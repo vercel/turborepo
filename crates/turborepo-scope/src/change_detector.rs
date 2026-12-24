@@ -47,22 +47,14 @@ pub trait ChangedFilesDetector {
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<HashSet<AnchoredSystemPathBuf>, InvalidRange>, ScmError>;
 
     /// Resolves task input changes without losing tracked-file provenance.
     fn task_input_changes(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<turborepo_types::TaskInputChanges, InvalidRange>, ScmError>;
 
     /// Describes how the lockfile changed over `range`, using the same
@@ -88,57 +80,40 @@ impl ChangedFilesDetector for SCM {
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<HashSet<AnchoredSystemPathBuf>, InvalidRange>, ScmError> {
         SCM::changed_files(
             self,
             turbo_root,
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
+            range.from_ref.as_deref(),
+            range.to_ref.as_deref(),
+            range.include_uncommitted,
+            range.allow_unknown_objects,
+            range.merge_base,
         )
     }
 
     fn task_input_changes(
         &self,
         turbo_root: &AbsoluteSystemPath,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<Result<turborepo_types::TaskInputChanges, InvalidRange>, ScmError> {
-        let files = match self.changed_files(
-            turbo_root,
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        )? {
+        let files = match ChangedFilesDetector::changed_files(self, turbo_root, range)? {
             Ok(files) => files,
             Err(range) => return Ok(Err(range)),
         };
-        if !include_uncommitted || files.is_empty() {
+        if !range.include_uncommitted || files.is_empty() {
             return Ok(Ok(turborepo_types::TaskInputChanges::from_tracked(files)));
         }
-        let mut tracked = match self.changed_files(
-            turbo_root,
-            from_ref,
-            to_ref,
-            false,
-            allow_unknown_objects,
-            merge_base,
-        )? {
-            Ok(files) => files,
-            Err(range) => return Ok(Err(range)),
+        let tracked_range = GitRange {
+            include_uncommitted: false,
+            ..range.clone()
         };
+        let mut tracked =
+            match ChangedFilesDetector::changed_files(self, turbo_root, &tracked_range)? {
+                Ok(files) => files,
+                Err(range) => return Ok(Err(range)),
+            };
         tracked.extend(self.tracked_changed_files(turbo_root, &files)?);
         Ok(Ok(turborepo_types::TaskInputChanges { files, tracked }))
     }
@@ -170,23 +145,10 @@ impl ChangedFilesDetector for SCM {
 
 /// Given two git refs, determine which packages have changed between them.
 pub trait GitChangeDetector {
-    /// Determine which packages have changed between two git refs.
-    ///
-    /// # Arguments
-    /// * `from_ref` - Starting git ref (e.g., "HEAD~1", "main")
-    /// * `to_ref` - Ending git ref; if None with include_uncommitted, uses
-    ///   working tree
-    /// * `include_uncommitted` - Include uncommitted changes in the diff
-    /// * `allow_unknown_objects` - Treat unknown git objects as "all changed"
-    ///   instead of error
-    /// * `merge_base` - Calculate diff from merge-base of the two refs
+    /// Determine which packages have changed in `range`.
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError>;
 }
 
@@ -389,19 +351,15 @@ impl<'a> GitChangeDetector for ScopeChangeDetector<'a> {
     /// get the actual changed packages between two git refs
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        to_ref: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
         let changed_files = match self.scm.changed_files(
             self.turbo_root,
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
+            range.from_ref.as_deref(),
+            range.to_ref.as_deref(),
+            range.include_uncommitted,
+            range.allow_unknown_objects,
+            range.merge_base,
         ) {
             Ok(Ok(changed_files)) => changed_files,
             Ok(Err(InvalidRange { from_ref, to_ref })) => {
@@ -427,10 +385,10 @@ impl<'a> GitChangeDetector for ScopeChangeDetector<'a> {
         };
 
         let lockfile_contents = self.get_lockfile_contents(
-            from_ref,
-            to_ref,
-            include_uncommitted,
-            merge_base,
+            range.from_ref.as_deref(),
+            range.to_ref.as_deref(),
+            range.include_uncommitted,
+            range.merge_base,
             &changed_files,
         );
 

@@ -27,7 +27,7 @@ use turborepo_repository::{
         WorkspaceRoot,
     },
 };
-use turborepo_scope::{GitChangeDetector, ScopeChangeDetector};
+use turborepo_scope::{GitChangeDetector, GitRange, ScopeChangeDetector};
 
 fn write_file(dir: &Path, relative: &str, contents: &str) {
     let path = dir.join(relative);
@@ -183,7 +183,10 @@ async fn changed_packages_since(
     )
     .unwrap();
     detector
-        .changed_packages(Some(from_ref), None, false, false, false)
+        .changed_packages(&GitRange {
+            from_ref: Some(from_ref.to_string()),
+            ..Default::default()
+        })
         .unwrap()
 }
 
@@ -666,7 +669,10 @@ async fn go_changed_packages_since(
     )
     .unwrap();
     detector
-        .changed_packages(Some(from_ref), None, false, false, false)
+        .changed_packages(&GitRange {
+            from_ref: Some(from_ref.to_string()),
+            ..Default::default()
+        })
         .unwrap()
 }
 

@@ -41,13 +41,10 @@ pub fn resolve_affected_tasks(
     managed_setup: bool,
 ) -> Result<HashSet<TaskId<'static>>, crate::Error> {
     let selector = TargetSelector {
-        git_range: Some(GitRange {
-            from_ref: affected_range.0.clone(),
-            to_ref: affected_range.1.clone(),
-            include_uncommitted: true,
-            allow_unknown_objects: true,
-            merge_base: true,
-        }),
+        git_range: Some(GitRange::affected(
+            affected_range.0.as_deref(),
+            affected_range.1.as_deref(),
+        )),
         include_dependents: true,
         ..Default::default()
     };
@@ -522,14 +519,7 @@ fn get_changed_files(
     git_range: &GitRange,
 ) -> Result<Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>, crate::Error>
 {
-    let result = scm.task_input_changes(
-        repo_root,
-        git_range.from_ref.as_deref(),
-        git_range.to_ref.as_deref(),
-        git_range.include_uncommitted,
-        git_range.allow_unknown_objects,
-        git_range.merge_base,
-    )?;
+    let result = scm.task_input_changes(repo_root, git_range)?;
     Ok(result)
 }
 
@@ -741,7 +731,7 @@ mod tests {
         package_manager::PackageManager,
         toolchain::ToolchainId,
     };
-    use turborepo_scope::{ChangedFilesDetector, TargetSelector};
+    use turborepo_scope::{ChangedFilesDetector, GitRange, TargetSelector};
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
 
@@ -819,7 +809,7 @@ mod tests {
         }
     }
 
-    type DetectorCall = (Option<String>, Option<String>, bool, bool, bool);
+    type DetectorCall = GitRange;
 
     struct FixedChangedFiles {
         files: HashSet<AnchoredSystemPathBuf>,
@@ -830,46 +820,25 @@ mod tests {
         fn changed_files(
             &self,
             _turbo_root: &AbsoluteSystemPath,
-            from_ref: Option<&str>,
-            to_ref: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<
             Result<HashSet<AnchoredSystemPathBuf>, turborepo_scm::git::InvalidRange>,
             turborepo_scm::Error,
         > {
-            self.calls.lock().unwrap().push((
-                from_ref.map(str::to_string),
-                to_ref.map(str::to_string),
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            ));
+            self.calls.lock().unwrap().push(range.clone());
             Ok(Ok(self.files.clone()))
         }
 
         fn task_input_changes(
             &self,
             root: &AbsoluteSystemPath,
-            from: Option<&str>,
-            to: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<
             Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
             turborepo_scm::Error,
         > {
-            self.changed_files(
-                root,
-                from,
-                to,
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            )
-            .map(|files| files.map(turborepo_types::TaskInputChanges::from_tracked))
+            self.changed_files(root, range)
+                .map(|files| files.map(turborepo_types::TaskInputChanges::from_tracked))
         }
     }
 
@@ -1093,13 +1062,7 @@ mod tests {
         assert!(affected.contains(&build));
         assert_eq!(
             *detector.calls.lock().unwrap(),
-            [(
-                Some("main".to_string()),
-                Some("HEAD".to_string()),
-                true,
-                true,
-                true
-            )]
+            [GitRange::affected(Some("main"), Some("HEAD"))]
         );
     }
 
