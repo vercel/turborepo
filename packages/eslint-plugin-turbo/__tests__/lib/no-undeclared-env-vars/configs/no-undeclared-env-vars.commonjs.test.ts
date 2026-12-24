@@ -160,6 +160,15 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
   ],
   invalid: [
     {
+      code: "var x = process.env.LEGACY_ONLY_KEY;",
+      ...options(),
+      errors: [
+        {
+          message: "LEGACY_ONLY_KEY is not listed as a dependency in turbo.json"
+        }
+      ]
+    },
+    {
       code: `
           process.env.NODE_OPTIONS += " --enable-source-maps";
           process.env.TZ = process.env.DEFAULT_TZ;

@@ -1,31 +1,19 @@
-import crypto from "node:crypto";
-import path from "node:path";
 import type { WorkspaceConfig } from "@turbo/utils";
-import { getWorkspaceConfigs, readRegularFile } from "@turbo/utils";
+import { getWorkspaceConfigs } from "@turbo/utils";
 import type { PipelineV1, RootSchemaV1, RootSchemaV2 } from "@turbo/types";
 import { forEachTaskDef } from "@turbo/utils/src/get-turbo-configs";
-import { dotEnv } from "./dotenv-processing";
 import { wildcardTests } from "./wildcard-processing";
 
 interface EnvironmentConfig {
-  legacyConfig: Array<string>;
   env: Array<string>;
   passThroughEnv: Array<string> | null;
-  dotEnv: DotEnvConfig | null;
 }
 
 type EnvVar = string;
 type EnvTest = (variable: EnvVar) => boolean;
 interface EnvironmentTest {
-  legacyConfig: EnvTest;
   env: EnvTest;
   passThroughEnv: EnvTest;
-  dotEnv: EnvTest;
-}
-
-interface DotEnvConfig {
-  filePaths: Array<string>;
-  hashes: Record<string, string | null>;
 }
 
 export interface ProjectKey {
@@ -41,33 +29,6 @@ interface ProjectTests {
 }
 
 // Process inputs for `EnvironmentConfig`s
-
-function processLegacyConfig(
-  legacyConfig: Array<string> | undefined
-): Array<string> {
-  if (!legacyConfig) {
-    return [];
-  }
-
-  const processed = legacyConfig
-    // filter for env vars
-    .filter((dep) => dep.startsWith("$"))
-    // remove leading $
-    .map((variable) => variable.slice(1));
-
-  // After processing length is 0, 1, or more than 1.
-  switch (processed.length) {
-    case 0: {
-      return [];
-    }
-    case 1: {
-      return processed;
-    }
-    default: {
-      return [...new Set(processed)].sort();
-    }
-  }
-}
 
 function processEnv(env: Array<string> | undefined): Array<string> {
   if (!env) {
@@ -107,40 +68,9 @@ function processPassThroughEnv(
   }
 }
 
-function processDotEnv(
-  workspacePath: string,
-  filePaths: Array<string> | null | undefined
-): DotEnvConfig | null {
-  if (!filePaths) {
-    return null;
-  }
-
-  const hashEntries: Array<[string, string]> = [];
-  filePaths.reduce((accumulator, filePath) => {
-    const hash = crypto.createHash("sha1");
-    try {
-      const fileContents = readRegularFile(path.join(workspacePath, filePath));
-      hash.update(Uint8Array.from(fileContents));
-      accumulator.push([filePath, hash.digest("hex")]);
-    } catch (_) {
-      // ignore
-    }
-
-    return accumulator;
-  }, hashEntries);
-
-  return {
-    filePaths,
-    hashes: Object.fromEntries(hashEntries)
-  };
-}
-
 // Generate `EnvironmentConfig`s
 
-function processGlobal(
-  workspacePath: string,
-  schema: RootSchemaV1 | RootSchemaV2
-): EnvironmentConfig {
+function processGlobal(schema: RootSchemaV1 | RootSchemaV2): EnvironmentConfig {
   // With `futureFlags.globalConfiguration`, `global.env` and
   // `global.passThroughEnv` replace `globalEnv` and `globalPassThroughEnv`.
   const usesGlobalConfiguration =
@@ -148,7 +78,6 @@ function processGlobal(
   const globalConfig = "global" in schema ? schema.global : undefined;
 
   return {
-    legacyConfig: processLegacyConfig(schema.globalDependencies),
     env: processEnv(
       usesGlobalConfiguration ? globalConfig?.env : schema.globalEnv
     ),
@@ -156,42 +85,23 @@ function processGlobal(
       usesGlobalConfiguration
         ? globalConfig?.passThroughEnv
         : schema.globalPassThroughEnv
-    ),
-    dotEnv: processDotEnv(
-      workspacePath,
-      "globalDotEnv" in schema ? schema.globalDotEnv : undefined
     )
   };
 }
 
-function processTask(
-  workspacePath: string,
-  task: PipelineV1
-): EnvironmentConfig {
+function processTask(task: PipelineV1): EnvironmentConfig {
   return {
-    legacyConfig: processLegacyConfig(task.dependsOn),
     env: processEnv(task.env),
-    passThroughEnv: processPassThroughEnv(task.passThroughEnv),
-    dotEnv: processDotEnv(workspacePath, task.dotEnv)
+    passThroughEnv: processPassThroughEnv(task.passThroughEnv)
   };
 }
 
 const TEST_FALSE = (_: string): boolean => false;
-function generateEnvironmentTest(
-  config: EnvironmentConfig,
-  workspacePath: string | undefined
-): EnvironmentTest {
+function generateEnvironmentTest(config: EnvironmentConfig): EnvironmentTest {
   const output: EnvironmentTest = {
-    legacyConfig: TEST_FALSE,
     env: TEST_FALSE,
-    passThroughEnv: TEST_FALSE,
-    dotEnv: TEST_FALSE
+    passThroughEnv: TEST_FALSE
   };
-
-  if (config.legacyConfig.length > 0) {
-    const dependsOnEnvSet = new Set(config.legacyConfig);
-    output.legacyConfig = (variable: EnvVar) => dependsOnEnvSet.has(variable);
-  }
 
   if (config.env.length > 0) {
     const testables = wildcardTests(config.env);
@@ -203,7 +113,7 @@ function generateEnvironmentTest(
     };
   }
 
-  // c. Check the passThroughEnv configuration.
+  // Check the passThroughEnv configuration.
   if (config.passThroughEnv && config.passThroughEnv.length > 0) {
     const testables = wildcardTests(config.passThroughEnv);
     output.passThroughEnv = (variable: EnvVar) => {
@@ -214,22 +124,11 @@ function generateEnvironmentTest(
     };
   }
 
-  // d. Check to see if the variable is accounted for by dotEnv.
-  if (config.dotEnv && config.dotEnv.filePaths.length > 0) {
-    const dotEnvEnvSet = dotEnv(workspacePath, config.dotEnv);
-    output.dotEnv = (variable: EnvVar) => dotEnvEnvSet.has(variable);
-  }
-
   return output;
 }
 
 function environmentTestArray(envContext: EnvironmentTest) {
-  return [
-    envContext.legacyConfig,
-    envContext.env,
-    envContext.passThroughEnv,
-    envContext.dotEnv
-  ];
+  return [envContext.env, envContext.passThroughEnv];
 }
 
 // Identify where to store `EnvironmentConfig`s
@@ -318,10 +217,8 @@ export class Project {
 
   generateKey(): ProjectKey {
     let global: EnvironmentConfig = {
-      legacyConfig: [],
       env: [],
-      passThroughEnv: null,
-      dotEnv: null
+      passThroughEnv: null
     };
     const globalTasks: Record<string, EnvironmentConfig> = {};
     const workspaceTasks: Record<
@@ -330,12 +227,7 @@ export class Project {
     > = {};
 
     if (this.projectRoot?.turboConfig && !("extends" in this.projectRoot)) {
-      const rootTurboJson = this.projectRoot;
-
-      global = processGlobal(
-        this.projectRoot.workspacePath,
-        this.projectRoot.turboConfig
-      );
+      global = processGlobal(this.projectRoot.turboConfig);
 
       forEachTaskDef(
         this.projectRoot.turboConfig,
@@ -346,15 +238,10 @@ export class Project {
               workspaceName in workspaceTasks
                 ? workspaceTasks[workspaceName]
                 : {};
-            workspaceTasks[workspaceName][scriptName] = processTask(
-              rootTurboJson.workspacePath,
-              taskDefinition
-            );
+            workspaceTasks[workspaceName][scriptName] =
+              processTask(taskDefinition);
           } else {
-            globalTasks[scriptName] = processTask(
-              rootTurboJson.workspacePath,
-              taskDefinition
-            );
+            globalTasks[scriptName] = processTask(taskDefinition);
           }
         }
       );
@@ -381,10 +268,8 @@ export class Project {
             workspaceName in workspaceTasks
               ? workspaceTasks[workspaceName]
               : {};
-          workspaceTasks[workspaceName][scriptName] = processTask(
-            projectWorkspace.workspacePath,
-            taskDefinition
-          );
+          workspaceTasks[workspaceName][scriptName] =
+            processTask(taskDefinition);
         }
       );
     }
@@ -396,38 +281,22 @@ export class Project {
     };
   }
 
-  getWorkspacePath(workspaceName: string): string | undefined {
-    return this.projectWorkspaces.find(
-      (workspaceConfig) => workspaceConfig.workspaceName === workspaceName
-    )?.workspacePath;
-  }
-
   generateTestConfig(): ProjectTests {
     return {
-      global: generateEnvironmentTest(
-        this._key.global,
-        this.projectRoot?.workspacePath
-      ),
+      global: generateEnvironmentTest(this._key.global),
       globalTasks: Object.fromEntries(
         Object.entries(this._key.globalTasks).map(([script, config]) => {
-          return [
-            script,
-            generateEnvironmentTest(config, this.projectRoot?.workspacePath)
-          ];
+          return [script, generateEnvironmentTest(config)];
         })
       ),
       workspaceTasks: Object.fromEntries(
         Object.entries(this._key.workspaceTasks).map(
           ([workspace, taskConfigs]) => {
-            const workspacePath = this.getWorkspacePath(workspace);
             return [
               workspace,
               Object.fromEntries(
                 Object.entries(taskConfigs).map(([script, config]) => {
-                  return [
-                    script,
-                    generateEnvironmentTest(config, workspacePath)
-                  ];
+                  return [script, generateEnvironmentTest(config)];
                 })
               )
             ];

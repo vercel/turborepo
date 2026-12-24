@@ -161,6 +161,15 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
 
   invalid: [
     {
+      code: "var x = import.meta.env.LEGACY_ONLY_KEY;",
+      ...options(),
+      errors: [
+        {
+          message: "LEGACY_ONLY_KEY is not listed as a dependency in turbo.json"
+        }
+      ]
+    },
+    {
       code: "let { X } = import.meta.env;",
       ...options(),
       errors: [{ message: "X is not listed as a dependency in turbo.json" }]

@@ -30,40 +30,25 @@ describe("eslint settings check", () => {
       turbo: {
         cacheKey: {
           global: {
-            legacyConfig: [],
             env: ["CI", "UNORDERED"],
-            passThroughEnv: null,
-            dotEnv: {
-              filePaths: [".env", "missing.env"],
-              hashes: {
-                ".env": "9ad6c5fd4d5bbe7c00e1f2b358ac7ef2aa3521d0"
-              }
-            }
+            passThroughEnv: null
           },
           globalTasks: {
             build: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             },
             test: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             },
             lint: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             },
             deploy: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             }
           },
           workspaceTasks: {}
@@ -91,40 +76,25 @@ describe("eslint settings check", () => {
       turbo: {
         cacheKey: {
           global: {
-            legacyConfig: [],
             env: ["CI", "UNORDERED"],
-            passThroughEnv: null,
-            dotEnv: {
-              filePaths: [".env", "missing.env"],
-              hashes: {
-                ".env": "9ad6c5fd4d5bbe7c00e1f2b358ac7ef2aa3521d0"
-              }
-            }
+            passThroughEnv: null
           },
           globalTasks: {
             build: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             },
             test: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             },
             lint: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             },
             deploy: {
-              legacyConfig: [],
               env: [],
-              passThroughEnv: null,
-              dotEnv: null
+              passThroughEnv: null
             }
           },
           workspaceTasks: {}

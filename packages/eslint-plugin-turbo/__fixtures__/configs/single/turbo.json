@@ -1,8 +1,9 @@
 {
-  // new style, global env dependency
-  "globalEnv": ["NEW_STYLE_GLOBAL_ENV_KEY", "$NEW_STYLE_GLOBAL_ENV_KEY"],
-  // old style, global env dependency (deprecated)
-  "globalDependencies": ["$GLOBAL_ENV_KEY"],
+  // global env dependencies
+  "globalEnv": ["NEW_STYLE_GLOBAL_ENV_KEY", "GLOBAL_ENV_KEY"],
+  // `globalDependencies` holds file globs, so a `$`-prefixed entry declares no
+  // environment variable
+  "globalDependencies": ["$LEGACY_ONLY_KEY"],
   "pipeline": {
     "test": {
       "outputs": ["coverage/**"],
@@ -17,9 +18,8 @@
     "build": {
       "outputs": ["dist/**", ".next/**", "!.next/.cache/**"],
       // task level env var deps
-      "env": ["NEW_STYLE_ENV_KEY"],
-      // old task level env var deps (deprecated)
-      "dependsOn": ["^build", "$TASK_ENV_KEY", "$ANOTHER_ENV_KEY"]
+      "env": ["NEW_STYLE_ENV_KEY", "TASK_ENV_KEY", "ANOTHER_ENV_KEY"],
+      "dependsOn": ["^build"]
     }
   }
 }

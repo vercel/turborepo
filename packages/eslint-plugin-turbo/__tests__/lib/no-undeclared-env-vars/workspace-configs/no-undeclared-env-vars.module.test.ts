@@ -49,13 +49,6 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     },
     {
       code: `
-        const { ROOT_DOT_ENV, WEB_DOT_ENV } = import.meta.env;
-      `,
-      ...options(),
-      filename: webFilename
-    },
-    {
-      code: `
         const { NEXT_PUBLIC_HAHAHAHA } = import.meta.env;
       `,
       ...options(),
@@ -77,6 +70,23 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     }
   ],
   invalid: [
+    {
+      code: `
+        const { ROOT_DOT_ENV, WEB_DOT_ENV } = import.meta.env;
+      `,
+      ...options(),
+      filename: webFilename,
+      errors: [
+        {
+          message:
+            "ROOT_DOT_ENV is not listed as a dependency in the root turbo.json or workspace (apps/web) turbo.json"
+        },
+        {
+          message:
+            "WEB_DOT_ENV is not listed as a dependency in the root turbo.json or workspace (apps/web) turbo.json"
+        }
+      ]
+    },
     {
       code: `
         const env2 = import.meta.env['ENV_3'];
