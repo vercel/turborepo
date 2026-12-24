@@ -353,10 +353,14 @@ fn streams_logs_and_restores_the_terminal_on_shutdown() -> Result<()> {
     )?;
 
     context.session.send(b"\x03")?;
-    context
+    let status = context
         .session
         .wait_for_exit(Duration::from_secs(10))?
         .context("turbo did not exit after Ctrl-C")?;
+    assert!(
+        status.success(),
+        "Ctrl-C inside the terminal UI should end the run successfully: {status:?}"
+    );
     let restored = capture(&mut context.session)?;
     assert!(!restored.frame.text().contains("Tasks (/ - Search)"));
     Ok(())
