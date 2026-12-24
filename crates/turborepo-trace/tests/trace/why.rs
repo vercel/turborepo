@@ -366,6 +366,32 @@ fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
 }
 
 #[test]
+fn a_manifest_name_is_explained_by_its_runtime_read() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"demo","directory":"src/data"}"#,
+    );
+    write(r, "jest.config.js", "module.exports = {};");
+    write(r, "src/data/file.txt", "example");
+    write(
+        r,
+        "read.test.js",
+        "const fs = require('node:fs');\nconst pkg = require('./package.json');\nfunction read(p) \
+         { return fs.readFileSync(p); }\nread(pkg.directory + '/' + process.env.FILE);\n",
+    );
+    let v = why(r, &["--changed", "src/data/file.txt"], "read.test.js");
+    let w = &v["witnesses"][0];
+    assert_eq!(w["link"], "name reference", "{v}");
+    assert_eq!(
+        w["chain"][1]["via"], r#"require "./package.json" at read.test.js:2"#,
+        "{v}"
+    );
+}
+
+#[test]
 fn a_name_reference_is_explained_with_the_name_and_the_read() {
     let d = workspace();
     let r = d.path();
