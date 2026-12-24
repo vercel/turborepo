@@ -63,8 +63,10 @@ pub enum Error {
     #[diagnostic(transparent)]
     TurboJsonParser(#[from] turborepo_turbo_json::parser::BiomeParseError),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageJson(#[from] turborepo_repository::package_json::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageGraph(#[from] package_graph::Error),
     #[error(transparent)]
     RelationshipProjection(
@@ -73,6 +75,7 @@ pub enum Error {
     #[error(transparent)]
     Lockfile(#[from] turborepo_lockfiles::Error),
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageManager(#[from] turborepo_repository::package_manager::Error),
     #[error("`turbo` does not support workspaces at file system root.")]
     WorkspaceAtFilesystemRoot,
@@ -3090,6 +3093,44 @@ mod tests {
                 .read_to_string()
                 .unwrap(),
             "shared"
+        );
+    }
+    #[test]
+    fn test_wrapped_diagnostics_are_forwarded() {
+        use miette::Diagnostic;
+        use turborepo_repository::{package_graph, package_json::PackageJson, package_manager};
+
+        let parse_error = || PackageJson::load_from_str("{", "package.json").unwrap_err();
+
+        let err = Error::PackageJson(parse_error());
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("package_json_parse_error".to_string())
+        );
+        assert!(
+            err.related()
+                .is_some_and(|mut related| related.next().is_some())
+        );
+
+        let err = Error::PackageManager(parse_error().into());
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("package_json_parse_error".to_string())
+        );
+        assert!(
+            err.related()
+                .is_some_and(|mut related| related.next().is_some())
+        );
+
+        let graph_err: package_graph::Error = package_manager::Error::from(parse_error()).into();
+        let err = Error::PackageGraph(graph_err);
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("package_json_parse_error".to_string())
+        );
+        assert!(
+            err.related()
+                .is_some_and(|mut related| related.next().is_some())
         );
     }
 }

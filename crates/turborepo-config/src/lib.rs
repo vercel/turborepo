@@ -176,6 +176,7 @@ pub enum Error {
     // File and IO errors
     // ============================================================
     #[error(transparent)]
+    #[diagnostic(transparent)]
     PackageJson(#[from] turborepo_repository::package_json::Error),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
@@ -194,6 +195,7 @@ pub enum Error {
         error: io::Error,
     },
     #[error(transparent)]
+    #[diagnostic(transparent)]
     Cache(#[from] turborepo_cache::config::Error),
     #[error(transparent)]
     PathError(#[from] turbopath::PathError),
@@ -2061,5 +2063,40 @@ mod test {
             assert_eq!(with_broken_turbo_auth.token(), Some("legacy-vercel-token"));
             assert!(!with_broken_turbo_auth.vercel_dpop_login_detected());
         }
+    }
+    #[test]
+    fn test_wrapped_diagnostics_are_forwarded() {
+        use miette::Diagnostic;
+
+        let package_json_err =
+            turborepo_repository::package_json::PackageJson::load_from_str("{", "package.json")
+                .unwrap_err();
+        let err = crate::Error::PackageJson(package_json_err);
+
+        assert!(matches!(err, crate::Error::PackageJson(_)));
+        assert_eq!(
+            err.code().map(|code| code.to_string()),
+            Some("package_json_parse_error".to_string())
+        );
+        assert!(
+            err.related()
+                .is_some_and(|mut related| related.next().is_some())
+        );
+
+        let cache_err = "local:rx"
+            .parse::<turborepo_cache::CacheConfig>()
+            .unwrap_err();
+        let err = crate::Error::Cache(cache_err);
+
+        assert!(err.source_code().is_some());
+        let labels = err
+            .labels()
+            .expect("cache diagnostic should have a label")
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(
+            &"local:rx"[labels[0].offset()..labels[0].offset() + labels[0].len()],
+            "rx"
+        );
     }
 }
