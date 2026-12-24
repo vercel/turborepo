@@ -12,7 +12,7 @@ concept = "The conformance suite every language plugin must pass, and the shared
 [dependencies]
 insta = { workspace = true }
 serde_json = { workspace = true }
-turborepo-trace-core = { workspace = true }
+turborepo-trace-core = { workspace = true, features = ["trace-mode"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
