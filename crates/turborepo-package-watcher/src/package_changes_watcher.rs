@@ -2548,10 +2548,10 @@ mod test {
 
     /// Send the event a backend emits when it dropped events, as FSEvents does
     /// under a burst of writes.
-    fn send_rescan(hash_events_tx: &WatchEventSender, file_events_tx: &WatchEventSender) {
+    async fn send_rescan(hash_events_tx: &WatchEventSender, file_events_tx: &WatchEventSender) {
         let rescan = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
-        hash_events_tx.send(Ok(rescan.clone())).unwrap();
-        file_events_tx.send(Ok(rescan)).unwrap();
+        hash_events_tx.send(Ok(rescan.clone())).await.unwrap();
+        file_events_tx.send(Ok(rescan)).await.unwrap();
     }
 
     #[tokio::test]
@@ -2572,8 +2572,8 @@ mod test {
                 .create_with_contents(b"ignored")
                 .unwrap();
         }
-        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
-        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx).await;
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx).await;
 
         let event = recv_event(rx, Duration::from_millis(500)).await;
         assert!(event.is_none(), "expected no rerun, got {event:?}");
@@ -2593,7 +2593,7 @@ mod test {
             .join_components(&["packages", "a", "index.ts"])
             .create_with_contents(b"export const a = 2;")
             .unwrap();
-        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx).await;
 
         let event = recv_event(rx, Duration::from_secs(5)).await;
         match event {
@@ -2627,7 +2627,7 @@ mod test {
                     _ = tokio::time::sleep(Duration::from_millis(1)) => {
                         let rescan = notify::Event::new(EventKind::Other)
                             .set_flag(notify::event::Flag::Rescan);
-                        handle.hash_events_tx.send(Ok(rescan)).unwrap();
+                        handle.hash_events_tx.send(Ok(rescan)).await.unwrap();
                     }
                 }
             }
@@ -2635,14 +2635,14 @@ mod test {
         .await;
         assert!(matches!(started, Ok(Some(PackageChangeEvent::Rediscover))));
 
-        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx).await;
         let event = recv_event(rx, Duration::from_secs(5)).await;
         assert!(
             matches!(event, Some(PackageChangeEvent::Rediscover)),
             "expected Rediscover without a baseline, got {event:?}"
         );
 
-        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx).await;
         let event = recv_event(rx, Duration::from_millis(500)).await;
         assert!(event.is_none(), "expected no second rerun, got {event:?}");
     }
@@ -2661,7 +2661,7 @@ mod test {
             .join_component(CONFIG_FILE)
             .create_with_contents(br#"{"tasks":{"build":{},"lint":{}}}"#)
             .unwrap();
-        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx).await;
 
         let event = recv_event(rx, Duration::from_secs(5)).await;
         assert!(
@@ -2716,8 +2716,8 @@ mod test {
         let source = repo_root.join_components(&["packages", "c", "index.ts"]);
         source.create_with_contents(b"export const c = 1;").unwrap();
         let event = make_notify_event_from(&[&source]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Package { name, .. }) if name.to_string() == "c"
@@ -2729,8 +2729,8 @@ mod test {
             )
             .unwrap();
         let event = make_notify_event_from(&[&manifest]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         handle
             .pkg_discovery_tx
             .send(Some(Ok(discovery_for(&repo_root, &["a", "b", "c"]))))
@@ -2806,8 +2806,8 @@ mod test {
         let source = repo_root.join_components(&["packages", "a", "index.ts"]);
         source.create_with_contents(b"export const a = 2;").unwrap();
         let event = make_notify_event_from(&[&source]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Package { name, .. }) if name.to_string() == "a"
@@ -2836,8 +2836,8 @@ mod test {
         let source = repo_root.join_components(&["packages", "a", "index.ts"]);
         source.create_with_contents(b"export const a = 2;").unwrap();
         let event = make_notify_event_from(&[&source]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Package { name, .. }) if name.to_string() == "a"
@@ -2868,8 +2868,8 @@ mod test {
         let source = repo_root.join_components(&["packages", "a", "index.ts"]);
         source.create_with_contents(b"export const a = 2;").unwrap();
         let event = make_notify_event_from(&[&source]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Package { name, .. }) if name.to_string() == "a"
@@ -2899,8 +2899,8 @@ mod test {
         let source = repo_root.join_components(&["packages", "a", "index.ts"]);
         source.create_with_contents(b"export const a = 2;").unwrap();
         let event = make_notify_event_from(&[&source]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Package { name, .. }) if name.to_string() == "a"
@@ -2911,8 +2911,8 @@ mod test {
             .create_with_contents(br#"{"name":"c","scripts":{"build":"echo built"}}"#)
             .unwrap();
         let event = make_notify_event_from(&[&manifest]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Rediscover)
@@ -2936,8 +2936,8 @@ mod test {
             )
             .unwrap();
         let event = make_notify_event_from(&[&manifest]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(matches!(
             recv_event(rx, Duration::from_secs(5)).await,
             Some(PackageChangeEvent::Package { name, .. }) if name.to_string() == "c"
@@ -3073,11 +3073,13 @@ mod test {
         handle
             .hash_events_tx
             .send(Ok(make_notify_event_from(&[&changed_file])))
+            .await
             .unwrap();
         for _ in 0..3 {
             handle
                 .file_events_tx
                 .send(Ok(make_notify_event_from(&[&changed_file])))
+                .await
                 .unwrap();
         }
         tokio::task::yield_now().await;
@@ -3159,8 +3161,8 @@ mod test {
                 .create_with_contents(format!("pub const VALUE: u8 = {value};\n"))
                 .unwrap();
             let event = make_notify_event_from(&[&source]);
-            handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-            handle.file_events_tx.send(Ok(event)).unwrap();
+            handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+            handle.file_events_tx.send(Ok(event)).await.unwrap();
             let mut names = HashSet::new();
             for _ in 0..2 {
                 let event = recv_event(rx, Duration::from_secs(5)).await;
@@ -3181,8 +3183,8 @@ mod test {
 
         // Both identities must also retain their own unchanged-content baseline.
         let event = make_notify_event_from(&[&source]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(recv_event(rx, Duration::from_secs(1)).await.is_none());
     }
 
@@ -3202,8 +3204,8 @@ mod test {
             .create_with_contents(b"export const a = 1;")
             .unwrap();
         let event = make_notify_event_from(&[&unchanged_file]);
-        handle.hash_events_tx.send(Ok(event.clone())).unwrap();
-        handle.file_events_tx.send(Ok(event)).unwrap();
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(150)).await;
 
@@ -3227,6 +3229,7 @@ mod test {
         let turbo_path = repo_root.join_component("turbo.json");
         file_tx
             .send(Ok(make_notify_event_from(&[&turbo_path])))
+            .await
             .unwrap();
 
         let event = recv_event(&mut rx, Duration::from_secs(3)).await;
@@ -3251,6 +3254,7 @@ mod test {
         let git_path = repo_root.join_components(&[".git", "objects", "abc123"]);
         file_tx
             .send(Ok(make_notify_event_from(&[&git_path])))
+            .await
             .unwrap();
 
         // The config sentinel may share a poll tick with the .git event;
@@ -3258,6 +3262,7 @@ mod test {
         let turbo_path = repo_root.join_component("turbo.json");
         file_tx
             .send(Ok(make_notify_event_from(&[&turbo_path])))
+            .await
             .unwrap();
 
         let event = recv_event(&mut rx, Duration::from_secs(3)).await;
@@ -3482,6 +3487,7 @@ mod test {
             repo_root.join_components(&["packages", "a", "node_modules", "foo", "index.js"]);
         file_tx
             .send(Ok(make_notify_event_from(&[&ignored_path])))
+            .await
             .unwrap();
 
         // The config sentinel may share a poll tick with the ignored event;
@@ -3489,6 +3495,7 @@ mod test {
         let turbo_path = repo_root.join_component("turbo.json");
         file_tx
             .send(Ok(make_notify_event_from(&[&turbo_path])))
+            .await
             .unwrap();
 
         let event = recv_event(&mut rx, Duration::from_secs(3)).await;
@@ -3512,6 +3519,7 @@ mod test {
             handle
                 .file_events_tx
                 .send(Ok(make_notify_event_from(&[&ignored_path])))
+                .await
                 .unwrap();
         }
         let source_path = repo_root.join_components(&["packages", "a", "index.ts"]);
@@ -3521,10 +3529,12 @@ mod test {
         handle
             .hash_events_tx
             .send(Ok(make_notify_event_from(&[&source_path])))
+            .await
             .unwrap();
         handle
             .file_events_tx
             .send(Ok(make_notify_event_from(&[&source_path])))
+            .await
             .unwrap();
 
         let event = recv_event(&mut rx, Duration::from_secs(5)).await;

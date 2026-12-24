@@ -387,21 +387,19 @@ impl WatchEventSender {
             .len()
     }
 
-    pub fn send(
+    pub async fn send(
         &self,
         event: Result<Event, NotifyError>,
     ) -> Result<(), broadcast::error::SendError<Result<Event, NotifyError>>> {
         let git_control_changed =
             if let (Some(repository_ignore), Ok(event)) = (&self.repository_ignore, &event) {
-                let invalidates = event
-                    .paths
-                    .iter()
-                    .any(|path| repository_ignore.invalidates_consumers(path));
-                let refresh = event
-                    .paths
-                    .iter()
-                    .any(|path| repository_ignore.should_refresh(path));
-                invalidates || (refresh && repository_ignore.refresh())
+                match repository_ignore.refresh_for_event(&event.paths).await {
+                    Ok(refresh) => refresh.invalidates_consumers,
+                    Err(error) => {
+                        debug!(%error, "repository ignore refresh failed");
+                        false
+                    }
+                }
             } else {
                 false
             };
@@ -1115,6 +1113,60 @@ mod test {
     }
 
     #[tokio::test]
+    async fn synthetic_sender_refreshes_inherited_gitignore_before_invalidating() {
+        let (worktree, _tmp) = temp_dir();
+        let worktree = worktree.to_realpath().unwrap();
+        let repo_root = worktree.join_components(&["nested", "turbo"]);
+        repo_root.create_dir_all().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(worktree.as_std_path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        let inherited = worktree.join_components(&["nested", ".gitignore"]);
+        inherited.create_with_contents("before.txt\n").unwrap();
+        repo_root
+            .join_component("before.txt")
+            .create_with_contents("before")
+            .unwrap();
+        repo_root
+            .join_component("after.txt")
+            .create_with_contents("after")
+            .unwrap();
+
+        let (sender, source) = super::WatchSource::channel_for_root(repo_root.as_std_path());
+        let repository_ignore = source.repository_ignore().unwrap();
+        let before = repo_root.join_component("before.txt");
+        let after = repo_root.join_component("after.txt");
+        assert!(!repository_ignore.is_relevant(before.as_std_path(), false));
+        assert!(repository_ignore.is_relevant(after.as_std_path(), false));
+
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+        inherited.create_with_contents("after.txt\n").unwrap();
+        sender
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(inherited.as_std_path().to_owned())))
+            .await
+            .unwrap();
+
+        let invalidation = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(invalidation.is_invalidation());
+        assert!(
+            repository_ignore.is_relevant(before.as_std_path(), false),
+            "the refreshed snapshot must drop the removed inherited rule"
+        );
+        assert!(
+            !repository_ignore.is_relevant(after.as_std_path(), false),
+            "the refreshed snapshot must apply the new inherited rule"
+        );
+    }
+
+    #[tokio::test]
     async fn fatal_driver_failure_reaches_subscriber_before_close() {
         let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
@@ -1154,6 +1206,7 @@ mod test {
             .send(Ok(Event::new(EventKind::Other)
                 .set_flag(notify::event::Flag::Rescan)
                 .add_path(Path::new("outside-both-scopes").to_path_buf())))
+            .await
             .unwrap();
 
         assert!(first.recv().await.unwrap().is_err());

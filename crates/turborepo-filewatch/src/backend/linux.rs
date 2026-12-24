@@ -85,19 +85,26 @@ impl StartedWatcher {
                 Some(event) = self.recv_file_events.recv().into_future() => {
                     match event {
                         Ok(mut event) => {
-                            let repository_state_changed = event
-                                .paths
-                                .iter()
-                                .any(|path| self.repository_ignore.should_refresh(path));
-                            let previous_controls = repository_state_changed
-                                .then(|| self.repository_ignore.control_paths());
-                            let mut git_control_changed = event
-                                .paths
-                                .iter()
-                                .any(|path| self.repository_ignore.invalidates_consumers(path));
-                            if repository_state_changed {
-                                git_control_changed |= self.repository_ignore.refresh();
-                            }
+                            let refresh = match self
+                                .repository_ignore
+                                .refresh_for_event(&event.paths)
+                                .await
+                            {
+                                Ok(refresh) => refresh,
+                                Err(error) => {
+                                    route_fatal_driver_error(
+                                        &self.registry,
+                                        "failed to refresh Git control watches",
+                                        &WatchError::Setup(format!(
+                                            "repository ignore refresh task failed: {error}"
+                                        )),
+                                    );
+                                    break 'outer;
+                                }
+                            };
+                            let repository_state_changed = refresh.previous_controls.is_some();
+                            let previous_controls = refresh.previous_controls;
+                            let git_control_changed = refresh.invalidates_consumers;
 
                             // Filter ancestor events before manual recursive watching so we
                             // never add watches to siblings of ancestors along the path to root.
