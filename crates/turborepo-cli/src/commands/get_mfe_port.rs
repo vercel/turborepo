@@ -78,7 +78,7 @@ async fn get_port_for_current_package_at(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use turborepo_run_opts::Opts;
+    use turborepo_run_opts::{Ambient, Opts};
     use turborepo_style::ColorConfig;
 
     use super::*;
@@ -111,7 +111,14 @@ mod tests {
 
     fn create_command_base(repo_root: AbsoluteSystemPathBuf) -> CommandBase {
         let config = TurborepoConfigBuilder::new(&repo_root).build().unwrap();
-        let opts = Opts::new(&repo_root, &Default::default(), &Default::default(), config).unwrap();
+        let opts = Opts::new(
+            &repo_root,
+            &Default::default(),
+            &Default::default(),
+            config,
+            Ambient::default(),
+        )
+        .unwrap();
 
         CommandBase::from_opts(
             opts,

@@ -16,7 +16,7 @@ use turborepo_filewatch::PackageChangeEvent;
 use turborepo_log::{LogEvent, LogSink, Logger, TaskEvent};
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::RunBuilderInput;
-use turborepo_run_opts::{ExecutionSelector, Opts, RunSelector};
+use turborepo_run_opts::{Ambient, ExecutionSelector, Opts, RunSelector};
 use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
@@ -158,6 +158,7 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
             ..Default::default()
         },
         turborepo_config::ConfigurationOptions::default(),
+        Ambient::default(),
     )
     .unwrap();
     opts.run_opts.ui_mode = turborepo_types::UIMode::Stream;

@@ -62,7 +62,13 @@ impl CommandBase {
         let (config, root_config) =
             resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
         let (run_selector, execution_selector) = args.selectors();
-        let opts = Opts::new(&repo_root, &run_selector, &execution_selector, config)?;
+        let opts = Opts::new(
+            &repo_root,
+            &run_selector,
+            &execution_selector,
+            config,
+            env.ambient(),
+        )?;
 
         Ok(Self {
             repo_root,
@@ -171,5 +177,84 @@ impl CommandBase {
 
     pub fn version(&self) -> &'static str {
         self.version
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_run_opts::RemoteCacheDisabledReason;
+    use turborepo_style::ColorConfig;
+    use turborepo_types::{ResolvedLogOrder, ResolvedLogPrefix};
+
+    use super::CommandBase;
+    use crate::{Args, Env};
+
+    fn run_args() -> Args {
+        Args::parse_args(
+            ["turbo", "run", "build"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .expect("parse run args")
+    }
+
+    fn snapshot_env(pairs: &[(&str, &str)]) -> Env {
+        Env::from_vars(
+            pairs
+                .iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value))),
+        )
+    }
+
+    #[test]
+    fn command_base_resolves_turbo_token_and_ci_vendor_from_captured_env() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents("{}")
+            .unwrap();
+
+        let with_ambient = CommandBase::new(
+            run_args(),
+            repo_root.clone(),
+            "test",
+            ColorConfig::new(false),
+            &snapshot_env(&[("TURBO_TOKEN", "sentinel"), ("GITHUB_ACTIONS", "true")]),
+        )
+        .unwrap();
+        assert_eq!(
+            with_ambient.opts.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+        );
+        assert!(with_ambient.opts.run_opts.is_github_actions);
+        assert_eq!(
+            with_ambient.opts.run_opts.log_order,
+            ResolvedLogOrder::Grouped
+        );
+        assert!(matches!(
+            with_ambient.opts.run_opts.log_prefix,
+            ResolvedLogPrefix::None
+        ));
+
+        let clean = CommandBase::new(
+            run_args(),
+            repo_root,
+            "test",
+            ColorConfig::new(false),
+            &Env::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            clean.opts.remote_cache_disabled_reason,
+            Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+        );
+        assert!(!clean.opts.run_opts.is_github_actions);
+        assert_eq!(clean.opts.run_opts.log_order, ResolvedLogOrder::Stream);
     }
 }
