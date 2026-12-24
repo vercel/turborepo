@@ -8,7 +8,6 @@ use std::{
     str::FromStr,
 };
 
-use miette::Diagnostic;
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_repository::{
@@ -848,7 +847,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
 }
 
 /// Errors that can occur during scope resolution.
-#[derive(Debug, thiserror::Error, Diagnostic)]
+#[derive(Debug, thiserror::Error)]
 pub enum ResolutionError {
     #[error("missing path for package {0}")]
     MissingPackageInfo(String),
