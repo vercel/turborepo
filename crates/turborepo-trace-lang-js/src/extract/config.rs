@@ -818,6 +818,13 @@ impl ConfigHost for NoLoad {
 /// to *exclude* work must not trust a copy if the module could mutate an alias.
 /// Accept only immutable declarations and a plain export of data.
 pub fn declarative_config(src: &[u8]) -> bool {
+    crate::flow::guarded_parse(src, Dialect::JS, |text| {
+        Some(declarative_config_shallow(text))
+    })
+    .unwrap_or(false)
+}
+
+fn declarative_config_shallow(text: &str) -> bool {
     use oxc_ast::ast::*;
     fn value(e: &Expression<'_>, depth: u8) -> bool {
         let Some(depth) = depth.checked_sub(1) else {
@@ -842,9 +849,6 @@ pub fn declarative_config(src: &[u8]) -> bool {
             _ => false,
         }
     }
-    let Ok(text) = std::str::from_utf8(src) else {
-        return false;
-    };
     let alloc = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&alloc, text, oxc_span::SourceType::unambiguous()).parse();
     if parsed.fatal_error || !parsed.diagnostics.is_empty() {
@@ -5800,5 +5804,30 @@ mod tests {
             "{:?}",
             m.notes
         );
+    }
+
+    /// `declarative_config` parses with Oxc: a config whose unused initializer
+    /// is nested past the analysis guard must be declined instead of parsed
+    /// on the caller's stack. The guard accepts ordinary declarative
+    /// configs.
+    #[test]
+    fn declarative_config_rejects_deep_source_before_parsing() {
+        let n = 200_000;
+        let parens = format!(
+            "const unused = {}1{};\nmodule.exports = {{ transform: {{ '^.+\\.tsx?$': ['ts-jest', \
+             {{ isolatedModules: true }}] }} }};\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        );
+        assert!(!declarative_config(parens.as_bytes()));
+        let chain = format!(
+            "const unused = c{};\nmodule.exports = {{}};\n",
+            " ? a : c".repeat(4000)
+        );
+        assert!(!declarative_config(chain.as_bytes()));
+        assert!(declarative_config(
+            b"const cfg = { transform: { '^.+\\\\.tsx?$': ['ts-jest', { isolatedModules: true }] \
+              } };\nmodule.exports = cfg;\n"
+        ));
     }
 }

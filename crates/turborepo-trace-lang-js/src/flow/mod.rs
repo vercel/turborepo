@@ -332,29 +332,12 @@ fn run(
     env_facts: bool,
     anchors: Option<AnchorRequest<'_>>,
 ) -> Option<FlowOutput> {
-    if src.len() > MAX_BYTES || dialect.dts {
-        return None;
-    }
-    let text = std::str::from_utf8(src).ok()?;
     let timing =
         turborepo_trace_core::debug::var_os("FLOW_TIMING").map(|_| std::time::Instant::now());
-    if !shallow_enough(src, dialect) {
-        return None;
-    }
+    let text = guard_source(src, dialect)?;
     let guard = timing.map(|t| t.elapsed());
-    // The parser and the scope analysis recurse over the syntax tree: give them
-    // their own stack, sized for the nesting bound above. A panic inside (a
-    // parser bug on unusual input) is contained by the join.
-    let out = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("turbo-trace-flow".into())
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || {
-                analyze(text, dialect, file_name, sites, env_facts, anchors)
-            })
-            .ok()?
-            .join()
-            .ok()?
+    let out = parse_on_stack(text, |text| {
+        analyze(text, dialect, file_name, sites, env_facts, anchors)
     });
     if let (Some(t), Some(g)) = (timing, guard) {
         // Debug aid: `flow <total µs> <guard µs> <sites> <bytes> <ok>` per analyzed
@@ -369,6 +352,43 @@ fn run(
         );
     }
     out
+}
+
+/// Bounds, converts, and parses `src` on a dedicated stack. Shared by the flow,
+/// module, facts, and declarative-config parses so recursive syntax cannot
+/// overflow the caller's stack.
+pub(crate) fn guarded_parse<T: Send>(
+    src: &[u8],
+    dialect: Dialect,
+    parse: impl FnOnce(&str) -> Option<T> + Send,
+) -> Option<T> {
+    let text = guard_source(src, dialect)?;
+    parse_on_stack(text, parse)
+}
+
+/// Rejects files too large, declaration files, and syntax too deep to parse
+/// recursively, returning the source text.
+fn guard_source(src: &[u8], dialect: Dialect) -> Option<&str> {
+    if src.len() > MAX_BYTES || dialect.dts {
+        return None;
+    }
+    let text = std::str::from_utf8(src).ok()?;
+    shallow_enough(src, dialect).then_some(text)
+}
+
+/// Runs `parse` on the analysis stack: the parser and scope analysis recurse
+/// over the syntax tree, and a panic inside (a parser bug on unusual input) is
+/// contained by the join.
+fn parse_on_stack<T: Send>(text: &str, parse: impl FnOnce(&str) -> Option<T> + Send) -> Option<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("turbo-trace-parse".into())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || parse(text))
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 /// Whether the syntax tree of `src` is certainly shallow enough to parse
