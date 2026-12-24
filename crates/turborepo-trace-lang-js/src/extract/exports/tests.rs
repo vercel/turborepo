@@ -99,6 +99,12 @@ fn namespace_with_static_members() {
 }
 
 #[test]
+fn literal_namespace_keys_use_the_same_names_as_dot_access() {
+    let s = ts("import * as ns from './x'; ns['a']; ns?.[`b`]; ns.a;");
+    assert_eq!(use_of(&s, "./x"), names(&["a", "b"]));
+}
+
+#[test]
 fn namespace_members_belong_to_the_imported_binding() {
     let s = ts("import d, * as ns from './x'; function local(ns: any) { return ns.b; } ns.a(d);");
     assert_eq!(use_of(&s, "./x"), names(&["a", "default"]));
@@ -125,7 +131,10 @@ fn namespace_used_as_value_uses_everything() {
     for src in [
         "import * as ns from './x';\nf(ns);\n",
         "import * as ns from './x';\nconst { a } = ns;\n",
-        "import * as ns from './x';\nns['a'];\n",
+        "import * as ns from './x';\nns[key];\n",
+        "import * as ns from './x';\nns[`a${key}`];\n",
+        "import * as ns from './x';\nns[/a/];\n",
+        r"import * as ns from './x'; ns['\u0061'];",
         "import * as ns from './x';\nexport { ns };\n",
         "import * as ns from './x';\ntype T = typeof ns;\n",
         "import d, * as ns from './x';\nconsole.log(ns);\n",

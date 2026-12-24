@@ -377,6 +377,10 @@ fn namespace_reads_follow_the_imported_binding_not_a_shadow() {
              test('a', () => expect(api.a()).toBe(local({ b: 1 })));",
         ),
         (
+            "test/literal.test.ts",
+            "import * as api from '../src'; test('a', () => expect(api['a']()).toBe(1));",
+        ),
+        (
             "test/escaped.test.ts",
             r"import * as api from '../src'; test('b', () => expect(api.\u0062).toBe(2));",
         ),

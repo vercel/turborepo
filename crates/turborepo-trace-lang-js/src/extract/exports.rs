@@ -305,6 +305,18 @@ fn namespace_members<'s>(
         let span = semantic.reference_span(r);
         let member = match semantic.nodes().parent_kind(r.node_id()) {
             AstKind::StaticMemberExpression(m) if m.object.span() == span => m.property.span,
+            AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
+                let (key, value) = m.static_property_info()?;
+                let raw = key.source_text(src);
+                // A literal string or template whose contents are exactly the
+                // property name. Oxc also reports regexes, which need coercion.
+                let contents = raw.get(1..raw.len().checked_sub(1)?)?;
+                if value.as_str()? != contents {
+                    return None;
+                }
+                names.push(contents);
+                continue;
+            }
             AstKind::TSQualifiedName(q) if q.left.span() == span => q.right.span,
             _ => return None,
         };
