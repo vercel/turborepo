@@ -1,0 +1,13 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  /* Tasks live under the v1 pipeline key */
+  "pipeline": {
+    "build": {
+      "outputs": ["dist/**"], // build output
+      "dependsOn": ["^build"]
+    },
+    "lint": {}
+  },
+  "ui": "tui"
+}
