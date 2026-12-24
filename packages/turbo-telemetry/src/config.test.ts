@@ -1,8 +1,25 @@
 import { describe, it, mock, afterEach, beforeEach } from "node:test";
 import { strict as assert } from "node:assert";
 import fs from "node:fs";
+import path from "node:path";
 import { TelemetryConfig } from "./config";
 import utils from "./utils";
+
+const OPT_OUT_CASES = JSON.parse(
+  fs.readFileSync(
+    path.join(
+      __dirname,
+      "../../../crates/turborepo-telemetry/tests/fixtures/opt-out/cases.json"
+    ),
+    "utf8"
+  )
+) as {
+  cases: Array<{
+    name: string;
+    env: Record<string, string>;
+    disabled: boolean;
+  }>;
+};
 
 describe("TelemetryConfig", () => {
   let telemetryConfig: TelemetryConfig;
@@ -256,19 +273,8 @@ describe("TelemetryConfig", () => {
   });
 
   describe("isEnabled", () => {
-    const testCases = [
-      { envVar: "DO_NOT_TRACK", value: "1", expectedResult: false },
-      { envVar: "DO_NOT_TRACK", value: "true", expectedResult: false },
-      { envVar: "TURBO_TELEMETRY_DISABLED", value: "1", expectedResult: false },
-      {
-        envVar: "TURBO_TELEMETRY_DISABLED",
-        value: "true",
-        expectedResult: false
-      },
-      { envVar: null, value: null, expectedResult: true }
-    ];
-    for (const { envVar, value, expectedResult } of testCases) {
-      it(`should return ${expectedResult} when ${envVar} is set to '${value}'`, () => {
+    for (const { name, env, disabled } of OPT_OUT_CASES.cases) {
+      it(name, () => {
         const config = new TelemetryConfig({
           configPath: "/path/to/config.json",
           config: {
@@ -278,12 +284,14 @@ describe("TelemetryConfig", () => {
           }
         });
 
-        if (envVar) {
+        delete process.env.DO_NOT_TRACK;
+        delete process.env.TURBO_TELEMETRY_DISABLED;
+        for (const [envVar, value] of Object.entries(env)) {
           process.env[envVar] = value;
         }
 
         const result = config.isEnabled();
-        assert.equal(result, expectedResult);
+        assert.equal(result, !disabled);
       });
     }
   });

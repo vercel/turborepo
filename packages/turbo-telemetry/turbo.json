@@ -12,6 +12,12 @@
         "src/config.test.ts",
         "src/utils.test.ts"
       ],
+      // The opt-out table lives with the Rust crate that owns the policy; the
+      // TypeScript suite reads the same rows.
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/turborepo-telemetry/tests/fixtures/opt-out/**"
+      ],
       "tags": ["ci"]
     },
     "lint:prettier": {

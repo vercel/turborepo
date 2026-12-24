@@ -1,0 +1,116 @@
+{
+  "cases": [
+    {
+      "name": "no opt-out variable",
+      "env": {},
+      "disabled": false
+    },
+    {
+      "name": "DO_NOT_TRACK=1 disables telemetry",
+      "env": {
+        "DO_NOT_TRACK": "1"
+      },
+      "disabled": true
+    },
+    {
+      "name": "DO_NOT_TRACK=true disables telemetry",
+      "env": {
+        "DO_NOT_TRACK": "true"
+      },
+      "disabled": true
+    },
+    {
+      "name": "DO_NOT_TRACK=TRUE disables telemetry",
+      "env": {
+        "DO_NOT_TRACK": "TRUE"
+      },
+      "disabled": true
+    },
+    {
+      "name": "DO_NOT_TRACK=True disables telemetry",
+      "env": {
+        "DO_NOT_TRACK": "True"
+      },
+      "disabled": true
+    },
+    {
+      "name": "DO_NOT_TRACK=0 keeps telemetry enabled",
+      "env": {
+        "DO_NOT_TRACK": "0"
+      },
+      "disabled": false
+    },
+    {
+      "name": "DO_NOT_TRACK=false keeps telemetry enabled",
+      "env": {
+        "DO_NOT_TRACK": "false"
+      },
+      "disabled": false
+    },
+    {
+      "name": "DO_NOT_TRACK=yes keeps telemetry enabled",
+      "env": {
+        "DO_NOT_TRACK": "yes"
+      },
+      "disabled": false
+    },
+    {
+      "name": "DO_NOT_TRACK empty keeps telemetry enabled",
+      "env": {
+        "DO_NOT_TRACK": ""
+      },
+      "disabled": false
+    },
+    {
+      "name": "TURBO_TELEMETRY_DISABLED=1 disables telemetry",
+      "env": {
+        "TURBO_TELEMETRY_DISABLED": "1"
+      },
+      "disabled": true
+    },
+    {
+      "name": "TURBO_TELEMETRY_DISABLED=true disables telemetry",
+      "env": {
+        "TURBO_TELEMETRY_DISABLED": "true"
+      },
+      "disabled": true
+    },
+    {
+      "name": "TURBO_TELEMETRY_DISABLED=TRUE disables telemetry",
+      "env": {
+        "TURBO_TELEMETRY_DISABLED": "TRUE"
+      },
+      "disabled": true
+    },
+    {
+      "name": "TURBO_TELEMETRY_DISABLED=0 keeps telemetry enabled",
+      "env": {
+        "TURBO_TELEMETRY_DISABLED": "0"
+      },
+      "disabled": false
+    },
+    {
+      "name": "TURBO_TELEMETRY_DISABLED=false keeps telemetry enabled",
+      "env": {
+        "TURBO_TELEMETRY_DISABLED": "false"
+      },
+      "disabled": false
+    },
+    {
+      "name": "one disabled variable is enough",
+      "env": {
+        "DO_NOT_TRACK": "0",
+        "TURBO_TELEMETRY_DISABLED": "true"
+      },
+      "disabled": true
+    },
+    {
+      "name": "an enabled variable does not cancel a disabled one",
+      "env": {
+        "DO_NOT_TRACK": "1",
+        "TURBO_TELEMETRY_DISABLED": "0"
+      },
+      "disabled": true
+    }
+  ]
+}
