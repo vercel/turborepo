@@ -190,11 +190,7 @@ pub async fn sso_login<T: Client + TokenClient>(
     // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = if token.is_saved_vercel() {
-                classify_existing_vercel_token(token.expose())?
-            } else {
-                ExistingTokenSource::Other
-            };
+            let token_source = classify_existing_vercel_token(token);
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -204,7 +200,7 @@ pub async fn sso_login<T: Client + TokenClient>(
             if is_vercel_login && should_attempt_vercel_token_refresh(token_source) {
                 match crate::auth::get_token_with_refresh_for_login().await {
                     Ok(Some(token_secret)) => {
-                        if classify_existing_vercel_token(token_secret.expose())?
+                        if classify_existing_vercel_token(&token_secret)
                             != ExistingTokenSource::LegacyAuth
                         {
                             match classify_existing_sso_token_with_recovery(
@@ -262,7 +258,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         } else if is_vercel_login {
             match crate::auth::get_token_with_refresh_for_login().await {
                 Ok(Some(token_secret)) => {
-                    if classify_existing_vercel_token(token_secret.expose())?
+                    if classify_existing_vercel_token(&token_secret)
                         != ExistingTokenSource::LegacyAuth
                     {
                         match classify_existing_sso_token_with_recovery(

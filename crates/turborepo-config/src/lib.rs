@@ -49,7 +49,7 @@ use turborepo_repository::{
     package_graph::PackageName,
 };
 use turborepo_scm::WorktreeInfo;
-use turborepo_secret::Credential;
+use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_turbo_json::{FutureFlags, RootConfig};
 /// Configuration file names, shared with the loader.
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
@@ -483,7 +483,8 @@ impl ConfigurationOptions {
     }
 
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token.map(Credential::from);
+        self.token = token
+            .map(|token| Credential::from(token).with_origin(CredentialOrigin::Flag("--token")));
         self
     }
 
@@ -781,7 +782,8 @@ impl TurborepoConfigBuilder {
     }
 
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.override_config.token = token.map(Credential::from);
+        self.override_config.token = token
+            .map(|token| Credential::from(token).with_origin(CredentialOrigin::Flag("--token")));
         self
     }
 
@@ -1667,7 +1669,7 @@ mod test {
     #[test_case::test_case("env_vercel")]
     #[test_case::test_case("default_vercel")]
     fn coexisting_credentials_follow_source_precedence(url_source: &str) {
-        use turborepo_secret::Credential;
+        use turborepo_secret::{Credential, CredentialOrigin};
 
         const CUSTOM: &str = "http://127.0.0.1:9099";
         for stores in [
@@ -1779,18 +1781,44 @@ mod test {
                     .unwrap();
                 let config = builder.build_with_inputs(environment, inputs).unwrap();
                 assert_eq!(config.api_url(), api, "{url_source}");
-                let expected = if explicit_token != "none" {
-                    Credential::from(format!("explicit-{explicit_token}"))
-                } else if matches!(stores, "generic_only" | "generic_legacy") {
-                    Credential::from("generic-global")
-                } else if matches!(stores, "both" | "auth_only") {
-                    Credential::saved_vercel("dedicated-vercel".into())
-                } else {
-                    Credential::saved_vercel("legacy-vercel".into())
+                let (expected, expected_origin) = match explicit_token {
+                    "cli" => (
+                        Credential::from("explicit-cli"),
+                        CredentialOrigin::Flag("--token"),
+                    ),
+                    "env" => (
+                        Credential::from("explicit-env"),
+                        CredentialOrigin::EnvironmentVariable("TURBO_TOKEN"),
+                    ),
+                    "vercel_env" => (
+                        Credential::from("explicit-vercel_env"),
+                        CredentialOrigin::EnvironmentVariable("VERCEL_ARTIFACTS_TOKEN"),
+                    ),
+                    "local" => (
+                        Credential::from("explicit-local"),
+                        CredentialOrigin::LocalConfigFile,
+                    ),
+                    _ if matches!(stores, "generic_only" | "generic_legacy") => (
+                        Credential::from("generic-global"),
+                        CredentialOrigin::TurboConfigFile,
+                    ),
+                    _ if matches!(stores, "both" | "auth_only") => (
+                        Credential::saved_vercel("dedicated-vercel".into()),
+                        CredentialOrigin::TurboAuthFile,
+                    ),
+                    _ => (
+                        Credential::saved_vercel("legacy-vercel".into()),
+                        CredentialOrigin::LegacyVercelAuthFile,
+                    ),
                 };
                 assert_eq!(
                     config.credential(),
                     Some(&expected),
+                    "{url_source}, {stores}, {explicit_token}"
+                );
+                assert_eq!(
+                    config.credential().unwrap().origin(),
+                    expected_origin,
                     "{url_source}, {stores}, {explicit_token}"
                 );
                 assert_eq!(config.team_id(), Some("team_existing"));

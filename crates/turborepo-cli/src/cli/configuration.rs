@@ -1,5 +1,6 @@
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_config::ExperimentalObservabilityOptions;
+use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_turbo_json::RootConfig;
 
 use super::Args;
@@ -13,7 +14,10 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
         api_url: args.api.clone(),
         login_url: args.login.clone(),
         team_slug: args.team.clone(),
-        token: args.token.clone().map(Into::into),
+        token: args
+            .token
+            .clone()
+            .map(|token| Credential::from(token).with_origin(CredentialOrigin::Flag("--token"))),
         timeout: args.remote_cache_timeout,
         preflight: args.preflight.then_some(true),
         ui: args.ui.map(Into::into),
@@ -101,6 +105,21 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Args {
         Args::parse_args(args.iter().map(OsString::from).collect()).unwrap()
+    }
+
+    #[test]
+    fn test_cli_token_override_records_flag_origin() {
+        use turborepo_secret::CredentialOrigin;
+
+        let args = parse_args(&["turbo", "--token", "sentinel", "run", "build"]);
+        let overrides = cli_overrides_from_args(&args).unwrap();
+        let token = overrides
+            .token
+            .as_ref()
+            .expect("token override is captured");
+
+        assert_eq!(token.expose(), "sentinel");
+        assert_eq!(token.origin(), CredentialOrigin::Flag("--token"));
     }
 
     #[test]
