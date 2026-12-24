@@ -12,6 +12,13 @@ concept = "Task discovery and command recognition: what a task reads and writes,
 [lib]
 bench = false
 
+[features]
+# Python task support: tox environments and nox sessions, Python packaging
+# (`py-dist`), first-party console scripts, and the Python code generators,
+# with the pytest adapter they feed. Off by default: no Python language is
+# compiled in, and its task files are not read.
+python = ["turborepo-trace-frameworks/python"]
+
 [dependencies]
 memchr = { workspace = true }
 serde = { workspace = true }
@@ -25,14 +32,12 @@ turborepo-trace-lang-js = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
-# The snapshots cover pytest projects: the adapter is on for the tests.
+# The snapshots cover pytest projects and Python task files: the support is on
+# for the tests.
 insta = { workspace = true }
 tempfile = { workspace = true }
-turborepo-trace-frameworks = { workspace = true, features = [
-  "go",
-  "python",
-  "rust",
-] }
+turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
+turborepo-trace-tasks = { path = ".", features = ["python"] }
 
 [lints]
 workspace = true

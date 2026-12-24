@@ -33,6 +33,7 @@
 pub mod forward;
 pub mod go;
 pub mod npm;
+#[cfg(feature = "python")]
 pub mod python;
 pub mod wrapper;
 
@@ -277,20 +278,9 @@ pub fn resolve_unknown(
         Some(Found::ThirdParty { package, file }) => {
             third_party(name, &package, file.as_deref(), cmd, cx, &mut spec)
         }
-        None if explicit.is_none() => match python::find(name, cmd, cx) {
-            Ok(Some(cs)) => console_script(name, &cs, cmd, &mut spec),
-            Err(python::LookupLimited) => {
-                cx.whole_package(&mut spec, "python project exceeds the static-trace budget");
-                spec.uncertain(
-                    UncertaintyKind::PatternTooBroad,
-                    "python project exceeds the static-trace budget",
-                );
-                Resolved {
-                    recognizer: ids::CONSOLE_SCRIPT,
-                    recognition: Recognition::Partial,
-                }
-            }
-            Ok(None) => {
+        None if explicit.is_none() => match console_script(name, cmd, cx, &mut spec) {
+            Some(r) => r,
+            None => {
                 if let Some(Found::ThirdParty { package, file }) =
                     npm::declared_dependency(name, cx)
                 {
@@ -522,32 +512,55 @@ fn third_party(
 
 fn console_script(
     name: &str,
-    cs: &python::ConsoleScript,
     cmd: &Command,
+    cx: &RecognizeCx<'_>,
     out: &mut TaskSpec,
-) -> Resolved {
-    out.config(cs.pyproject.clone());
-    let args: Vec<&str> = cmd.args().collect();
-    add_existing_files(cmd, &args, out);
-    let recognition = match &cs.module_file {
-        Some(f) => {
-            out.entry(f.clone(), EntryLang::Python);
-            python_cwd(f, cmd, name, out)
-        }
-        None => {
-            out.entry(cs.probe.clone(), EntryLang::Python);
-            out.uncertain(
-                UncertaintyKind::UnresolvedSpecifier,
-                format!(
-                    "console script `{name}` = `{}`: module file not found",
-                    cs.target
-                ),
-            );
-            Recognition::Partial
-        }
-    };
-    Resolved {
-        recognizer: ids::CONSOLE_SCRIPT,
-        recognition,
+) -> Option<Resolved> {
+    #[cfg(feature = "python")]
+    {
+        let cs = match python::find(name, cmd, cx) {
+            Ok(Some(cs)) => cs,
+            Err(python::LookupLimited) => {
+                cx.whole_package(out, "python project exceeds the static-trace budget");
+                out.uncertain(
+                    UncertaintyKind::PatternTooBroad,
+                    "python project exceeds the static-trace budget",
+                );
+                return Some(Resolved {
+                    recognizer: ids::CONSOLE_SCRIPT,
+                    recognition: Recognition::Partial,
+                });
+            }
+            Ok(None) => return None,
+        };
+        out.config(cs.pyproject.clone());
+        let args: Vec<&str> = cmd.args().collect();
+        add_existing_files(cmd, &args, out);
+        let recognition = match &cs.module_file {
+            Some(f) => {
+                out.entry(f.clone(), EntryLang::Python);
+                python_cwd(f, cmd, name, out)
+            }
+            None => {
+                out.entry(cs.probe.clone(), EntryLang::Python);
+                out.uncertain(
+                    UncertaintyKind::UnresolvedSpecifier,
+                    format!(
+                        "console script `{name}` = `{}`: module file not found",
+                        cs.target
+                    ),
+                );
+                Recognition::Partial
+            }
+        };
+        Some(Resolved {
+            recognizer: ids::CONSOLE_SCRIPT,
+            recognition,
+        })
+    }
+    #[cfg(not(feature = "python"))]
+    {
+        let _ = (name, cmd, cx, out);
+        None
     }
 }

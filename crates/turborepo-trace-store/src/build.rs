@@ -148,14 +148,18 @@ pub struct BuildReport {
 }
 
 /// The build identity, part of the options digest and of packed graphs: turbo's
-/// version (`version.txt`) and the format versions of everything that decides
-/// shard contents. A change to what a shard, a task record or a framework
-/// integration holds bumps one of these constants, so a binary of another
-/// release or format reuses nothing.
+/// version (`version.txt`), the format versions of everything that decides
+/// shard contents, and the support this build compiles in. A change to what a
+/// shard, a task record or a framework integration holds bumps one of these
+/// constants, so a binary of another release or format reuses nothing. The
+/// compiled support ([`turborepo_trace_tasks::support_key`],
+/// [`crate::fw::support_key`]) covers the variation a version cannot: the same
+/// release built with and without a feature-gated group, such as `python`,
+/// records different tasks and inputs for one tree.
 pub fn build_id() -> &'static str {
     static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "turbo-{}/shard-{}/{}/{}/xfile-{}/manifest-{}/artifact-{}",
+            "turbo-{}/shard-{}/{}/{}/xfile-{}/manifest-{}/artifact-{}/{}/{}",
             turbo_version(),
             shard::FORMAT_VERSION,
             crate::tasks::TASKS_VERSION,
@@ -163,6 +167,8 @@ pub fn build_id() -> &'static str {
             turborepo_trace_lang_js::xfile::codec::VERSION,
             crate::manifest::VERSION,
             crate::artifact::VERSION,
+            turborepo_trace_tasks::support_key(),
+            crate::fw::support_key(),
         )
     });
     &ID

@@ -262,6 +262,30 @@ fn build_identity_enters_the_options_digest() {
     assert!(!turborepo_trace_store::build::build_id().is_empty());
 }
 
+/// The build identity names the support this build compiles in: the task
+/// sources and recognizers, and the graph adapters. The same release built
+/// without a feature-gated group (say `python`) discovers fewer tasks and
+/// framework inputs in one tree, so the two must not share a graph.
+#[test]
+fn build_identity_names_the_compiled_support() {
+    let id = turborepo_trace_store::build::build_id();
+    assert!(
+        id.ends_with(&format!(
+            "{}/{}",
+            turborepo_trace_tasks::support_key(),
+            turborepo_trace_store::fw::support_key()
+        )),
+        "{id}"
+    );
+    // The task support names what discovery and recognition run, not a
+    // hand-written group name.
+    let tasks = turborepo_trace_tasks::support_key();
+    let named: Vec<&str> = tasks.split(',').collect();
+    for source in turborepo_trace_tasks::sources::sources() {
+        assert!(named.contains(&source.id()), "{}: {tasks}", source.id());
+    }
+}
+
 /// A store written by a binary with another build identity (another options
 /// digest) is not reused: every first-party shard is traced again, task records
 /// included.
