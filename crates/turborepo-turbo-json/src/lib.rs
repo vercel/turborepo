@@ -438,12 +438,11 @@ pub fn task_outputs_from_processed(
     outputs: ProcessedOutputs,
     turbo_root_path: &RelativeUnixPath,
 ) -> Result<turborepo_types::TaskOutputs, Error> {
-    let mut inclusions = Vec::new();
-    let mut exclusions = Vec::new();
-
     // Resolve all globs with the turbo_root path
     // Absolute path validation was already done during glob parsing
     let resolved = outputs.resolve(turbo_root_path);
+    let mut inclusions = Vec::with_capacity(resolved.len());
+    let mut exclusions = Vec::new();
 
     for glob_str in resolved {
         if let Some(stripped_glob) = glob_str.strip_prefix('!') {
