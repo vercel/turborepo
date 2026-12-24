@@ -16,6 +16,13 @@ export type RawTurboJson = {
  */
 $schema?: string, 
 /**
+ * Controls whether turbo maintains a root `AGENTS.md` block for AI agents.
+ *
+ * Defaults to `false`. Set to `true` to opt in to future automatic
+ * updates.
+ */
+agentGuidance?: boolean, 
+/**
  * This key is only available in Workspace Configs and cannot be used in
  * your root turbo.json.
  *
@@ -49,8 +56,8 @@ globalDependencies?: Array<string>,
  */
 globalEnv?: Array<string>, 
 /**
- * An allowlist of environment variables that should be made available to all tasks,
- * but should not contribute to the task's cache key, e.g.
+ * An allowlist of environment variables that should be made available to
+ * all tasks, but should not contribute to the task's cache key, e.g.
  * `AWS_SECRET_KEY`.
  *
  * Documentation: https://turborepo.dev/docs/reference/configuration#globalpassthroughenv
