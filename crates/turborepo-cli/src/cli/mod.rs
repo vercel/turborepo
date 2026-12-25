@@ -939,7 +939,7 @@ async fn dispatch_command(
                 }
                 let signal = get_signal()?;
                 let handler = SignalHandler::new(signal);
-                let discovered = error::discover_picker_tasks(&base, event.clone(), &handler).await;
+                let discovered = error::discover_picker_tasks(&base, event.clone()).await;
                 let discovered = match discovered {
                     Ok(discovered) => discovered,
                     Err(err) => {

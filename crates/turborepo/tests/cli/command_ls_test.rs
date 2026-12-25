@@ -448,3 +448,59 @@ fn test_ls_closed_stdout_does_not_panic() {
         assert_eq!(status.code(), Some(0), "turbo {args:?}: {stderr}");
     }
 }
+
+#[test]
+fn test_ls_does_not_open_cache_when_task_access_is_off() {
+    for command in [vec!["ls"], vec!["query", "ls"]] {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = tempdir.path();
+        setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+        let output = run_turbo(dir, &command);
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !dir.join(".turbo/cache").exists(),
+            "{command:?} opened a cache it does not use"
+        );
+    }
+}
+
+#[test]
+fn test_ls_keeps_cache_when_task_access_is_on() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"repo","private":true,"packageManager":"npm@10.5.0","workspaces":["packages/*"],"scripts":{"build":"next build"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("packages/web")).unwrap();
+    fs::write(
+        dir.join("packages/web/package.json"),
+        r#"{"name":"web","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"repo","lockfileVersion":3,"requires":true,"packages":{"":{"name":"repo","workspaces":["packages/*"]},"node_modules/web":{"resolved":"packages/web","link":true},"packages/web":{"name":"web","version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    setup::setup_git(dir).unwrap();
+
+    let output = run_turbo(dir, &["ls", "--output=json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["packages"]["items"][0]["name"], "web");
+    assert!(
+        dir.join(".turbo/cache").exists(),
+        "task access needs its cache handle on every command"
+    );
+}

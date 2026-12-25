@@ -1,0 +1,33 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  "pipeline": {
+    // Build task comment
+    "build": {
+      // Keep build depends note
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"] // keep build output note
+    },
+    // Lint task comment
+    "lint": {
+      // Keep lint cache note
+      "cache": true,
+      "outputs": []
+    },
+    // Missing outputs task comment
+    "test": {
+      // Keep test inputs note
+      "inputs": ["src/**"]
+    },
+    // Cached false task comment
+    "dev": {
+      "cache": false
+    },
+    "docs": {
+      // Keep docs schema note
+      "schema": "docs.json",
+      // Docs outputs note
+      "outputs": null // keep docs inline note
+    }
+  }
+}
